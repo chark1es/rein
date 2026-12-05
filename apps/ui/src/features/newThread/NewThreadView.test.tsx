@@ -75,6 +75,8 @@ const mock = vi.hoisted(() => {
     phone: false,
     /** The attachment tray key the draft last asked for. */
     trayKey: "",
+    /** Every tray matcher the draft asked to clear. */
+    clearedTrays: [] as ((key: string) => boolean)[],
   };
 });
 
@@ -132,11 +134,13 @@ vi.mock("@/features/attachments/use-attachments", () => ({
     return mock.attachments;
   },
   clearAttachmentDrafts: (match: (key: string) => boolean) => {
+    mock.clearedTrays.push(match);
     if (match(mock.trayKey)) mock.attachments.clear();
   },
   useAttachShortcut: () => undefined,
 }));
 
+import { newThreadTrayKey } from "@/features/attachments/persistence";
 import { applyCatalog, resetModelStoreForTests } from "@/features/models/modelStore";
 import { setDefaultPermissionMode } from "@/features/threads/settings";
 import {
@@ -1910,27 +1914,25 @@ describe("NewThreadView drafts", () => {
     mock.state.ui.route = { kind: "inbox" };
     mock.state.ui.newThreadPreset = { host: "host_a", workspace: "/tmp/api", auto: true };
 
-    const clear = vi.fn();
-    const before = mock.attachments.clear;
-    mock.attachments.clear = clear;
-    try {
-      const view = render(<NewThreadView />);
-      await waitFor(() => expect(textarea().disabled).toBe(false));
-      expect(mock.closeNewThread).not.toHaveBeenCalled();
-      clear.mockClear();
-      // Another daemon: its host replaces this one.
-      mock.state.hosts = { host_b: host("host_b", "orion") };
-      mock.state.localHostId = "host_b";
-      view.rerender(<NewThreadView />);
-      await waitFor(() => expect(mock.closeNewThread).toHaveBeenCalled());
-      // The old daemon's uploads go with it.
-      expect(clear).toHaveBeenCalled();
-    } finally {
-      mock.attachments.clear = before;
-    }
+    const view = render(<NewThreadView />);
+    await waitFor(() => expect(textarea().disabled).toBe(false));
+    expect(mock.closeNewThread).not.toHaveBeenCalled();
+    mock.clearedTrays = [];
+    // Another daemon: its host replaces this one.
+    mock.state.hosts = { host_b: host("host_b", "orion") };
+    mock.state.localHostId = "host_b";
+    view.rerender(<NewThreadView />);
+    await waitFor(() => expect(mock.closeNewThread).toHaveBeenCalled());
+    // The old daemon's uploads go with it; other hosts' drafts keep theirs.
+    expect(mock.clearedTrays.some((match) => match(newThreadTrayKey("host_a", "/tmp/api")))).toBe(
+      true,
+    );
+    expect(mock.clearedTrays.some((match) => match(newThreadTrayKey("host_b", "/tmp/api")))).toBe(
+      false,
+    );
   });
 
-  it("drops its uploads when the shell unmounts it (Back, navigating)", async () => {
+  it("keeps its uploads when the shell unmounts it (Back, navigating)", async () => {
     mock.state.hosts = { host_a: host("host_a", "atlas") };
     mock.state.localHostId = "host_a";
     const clear = vi.fn();
@@ -1940,8 +1942,10 @@ describe("NewThreadView drafts", () => {
       const view = render(<NewThreadView />);
       await waitFor(() => expect(textarea().disabled).toBe(false));
       clear.mockClear();
+      mock.clearedTrays = [];
       view.unmount();
-      expect(clear).toHaveBeenCalled();
+      expect(clear).not.toHaveBeenCalled();
+      expect(mock.clearedTrays).toHaveLength(0);
     } finally {
       mock.attachments.clear = before;
     }

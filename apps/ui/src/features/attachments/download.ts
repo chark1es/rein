@@ -1,5 +1,6 @@
-import type { AttachmentId } from "@/gen";
+import type { AttachmentId, BlobRange } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
+import { toProtoError } from "@/lib/client/errors";
 import { i18n } from "@/lib/i18n";
 
 import { BinaryKind, binaryRouter } from "./frames";
@@ -23,13 +24,13 @@ const DOWNLOAD_TIMEOUT_MS = 30_000;
 export async function downloadBlob(
   client: ReinClient,
   id: AttachmentId,
-  options: { thumbnail?: boolean; signal?: AbortSignal } = {},
+  options: { thumbnail?: boolean; signal?: AbortSignal; range?: BlobRange } = {},
 ): Promise<DownloadedBlob> {
   binaryRouter.attach(client);
   const response = await client.request({
     type: "get_blob",
     id,
-    range: null,
+    range: options.range ?? null,
     thumbnail: options.thumbnail ?? false,
   });
   if (response.type !== "blob") {
@@ -89,6 +90,22 @@ export async function downloadBlob(
     // An empty blob has no chunk to wait for.
     if (download.size === 0) finish();
   });
+}
+
+/**
+ * Whether the daemon still holds a blob, by asking for its first byte. A
+ * reference kept across a reload can outlive the blob: unsent uploads are
+ * swept after a grace window. Resolves false only when the daemon says the
+ * blob is gone; any other failure (offline, a timeout) throws.
+ */
+export async function blobExists(client: ReinClient, id: AttachmentId): Promise<boolean> {
+  try {
+    await downloadBlob(client, id, { range: { offset: 0, length: 1 } });
+    return true;
+  } catch (error) {
+    if (toProtoError(error).code === "not_found") return false;
+    throw error;
+  }
 }
 
 /** Fetches a blob and wraps it in an object URL the UI can render. */

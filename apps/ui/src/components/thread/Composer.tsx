@@ -12,6 +12,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { useTranslation } from "react-i18next";
 
 import { AttachmentTray } from "@/features/attachments/AttachmentTray";
+import { threadTrayKey } from "@/features/attachments/persistence";
 import { FILE_ACCEPT } from "@/features/attachments/picker";
 import { useAttachmentDrafts, useAttachShortcut } from "@/features/attachments/use-attachments";
 import { useWorkspaceFiles } from "@/features/composer/workspaceFiles";
@@ -265,7 +266,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     : !hostOnline
       ? t("disabled.unreachable", { host: hostName })
       : null;
-  const attachments = useAttachmentDrafts(summary.thread_id, {
+  const attachments = useAttachmentDrafts(threadTrayKey(summary.host, summary.thread_id), {
     enabled: writable,
     disabledReason,
   });

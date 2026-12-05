@@ -19,6 +19,7 @@ import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmente
 import { Switch } from "@/components/ui/switch";
 import { Tip } from "@/components/ui/tooltip";
 import { AttachmentTray } from "@/features/attachments/AttachmentTray";
+import { newThreadTrayKey } from "@/features/attachments/persistence";
 import { FILE_ACCEPT } from "@/features/attachments/picker";
 import {
   clearAttachmentDrafts,
@@ -116,17 +117,6 @@ function expandHome(path: string, home: string | null): string {
   if (trimmed === "~") return folderKey(home);
   if (trimmed.startsWith("~/")) return folderKey(`${home}/${trimmed.slice(2)}`);
   return trimmed;
-}
-
-const TRAY_PREFIX = "new-thread:";
-
-/** The attachment tray of one new-thread draft slot on one host. */
-function newThreadTray(host: string, slot: string): string {
-  return `${TRAY_PREFIX}${host}\u001f${slot}`;
-}
-
-function isNewThreadTray(key: string): boolean {
-  return key.startsWith(TRAY_PREFIX);
 }
 
 /** Something outside the draft that takes typing has the cursor. */
@@ -543,29 +533,26 @@ export function NewThreadView() {
   const offline = connection !== "online";
   // One tray per host and draft slot, like the text: uploads made for one
   // daemon or project never travel to another.
-  const attachments = useAttachmentDrafts(newThreadTray(boundHost, workspace), {
+  const attachments = useAttachmentDrafts(newThreadTrayKey(boundHost, workspace), {
     enabled: !offline && Boolean(boundHost),
     disabledReason: offline ? t("newThread.reconnectToAttach") : t("newThread.pickHostFirst"),
   });
 
   useAttachShortcut(attachments.openPicker, open && !offline && Boolean(boundHost));
 
-  // Closing drops every draft tray's uploads (only the text is kept). The
-  // shell unmounts the draft when it closes (Back, navigating, a finished
-  // start), so this runs on unmount as well as on `open` turning false.
-  useEffect(() => {
-    if (!open) clearAttachmentDrafts(isNewThreadTray);
-  }, [open]);
-  useEffect(() => () => clearAttachmentDrafts(isNewThreadTray), []);
+  // Leaving the draft (Back, navigating, Escape) keeps its attachments, like
+  // its text: they come back with the draft, even after a reload (ADR-072).
+  // Only a finished start, a removal or a replaced daemon empties a tray.
 
   // The start screen chose this draft's project for its host. When the
   // daemon's host changes under it (not a host the person picked), that
-  // folder and its uploads mean nothing there: drop the uploads and close,
-  // and the start screen picks again from that host's own projects.
+  // folder and its uploads mean nothing there: drop the old host's uploads
+  // and close, and the start screen picks again from that host's own projects.
   useEffect(() => {
     if (!open || !preset?.auto || hostChosen.current) return;
     if (boundHost === "" || boundHost === preset.host) return;
-    clearAttachmentDrafts(isNewThreadTray);
+    const oldHost = newThreadTrayKey(preset.host, "");
+    clearAttachmentDrafts((key) => key.startsWith(oldHost));
     closeNewThread();
   }, [open, preset, boundHost]);
 
@@ -676,7 +663,7 @@ export function NewThreadView() {
       if (!isChat) drafts.writeLastWorkspace(submission.host, submission.workspace);
       // Only the tray this start sent: a draft opened for another project
       // while it ran keeps what was added there.
-      const sent = newThreadTray(submission.host, submission.slotWorkspace);
+      const sent = newThreadTrayKey(submission.host, submission.slotWorkspace);
       clearAttachmentDrafts((key) => key === sent);
     },
     [],

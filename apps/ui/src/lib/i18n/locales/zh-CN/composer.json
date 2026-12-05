@@ -125,7 +125,9 @@
       "noStream": "守护进程没有打开上传流。",
       "incomplete": "上传流不完整。",
       "notConfirmed": "守护进程没有确认上传。",
-      "stalled": "守护进程在 {{percent}} 处停止确认 {{name}}。"
+      "stalled": "守护进程在 {{percent}} 处停止确认 {{name}}。",
+      "gone": "该文件已不在这台电脑上。",
+      "goneHint": "请将其移除，然后重新附加该文件。"
     }
   },
   "queue": {

@@ -4062,3 +4062,48 @@ hid); excluding hidden models from totals or offering it as a toggle (two meanin
 one page); hiding account-limit windows named after a model (those are account facts, not
 ledger rows).
 
+
+## ADR-075: Composer attachments are kept with the draft, by reference once committed
+
+**Status:** Accepted
+
+Pasting an image and then leaving lost it while the text stayed. The new-thread draft emptied
+every tray when it closed or unmounted, so Back, a thread, Settings or the IDE dropped its
+uploads. A thread's tray lived only in memory, so a reload dropped it, though the text survives
+a reload (`lib/drafts.ts`).
+
+Trays now live as long as their text. In memory (`draftsByThread`) they outlive the composer,
+with uploads still running, and leaving a draft no longer clears them. Each tray is also
+written to its own `localStorage` key (`rein.attachments.v1.<tray>`, in
+`features/attachments/persistence.ts`), keyed by host and thread, or by host and folder for a
+new-thread draft, like the text:
+
+- A file the daemon has committed is stored as its blob reference (id, name, type, size).
+  After a reload it is restored like a rewind's attachments and sent by id, never uploaded
+  again. The daemon sweeps unreferenced blobs after a grace window (24 hours by default), so a
+  restored reference is checked once with a one-byte `GetBlob` when the host is reachable. A
+  reference the daemon no longer has turns into a "not attached" chip that blocks Send until
+  it is removed, and it leaves storage.
+- A file still uploading, or whose upload failed, is stored with its bytes (base64) while it is
+  at most 768 KiB and the tray's bytes stay within 1 MiB. A reload uploads it again from those
+  bytes once the host is reachable. Blobs are addressed by content, so this can never make a
+  second copy. A larger file in flight at the reload is lost; it is stored by reference the
+  moment it commits. Bytes are dropped from storage once the file commits.
+- Storage is bounded: the byte caps above, at most 50 trays (oldest dropped), 20 items per
+  tray, and the text drafts' 30-day age limit. A write the quota refuses is retried with the
+  references only.
+- Sending, a finished start, or removing a chip writes the tray at once (an emptied tray is
+  deleted without the debounce), so a reload right after a send cannot bring back what was
+  sent. Other changes are debounced and flushed when the page hides.
+- An optimistic thread's tray (`local-thread-…`) stays in memory and moves to the real id with
+  its text, as `moveThreadDraft` does.
+
+rein has no thread deletion, so there is no deletion hook. A tray for a thread that is gone
+ages out with its text. When the daemon under an auto-picked new-thread draft is replaced, only
+that host's draft trays are cleared, not every host's.
+
+Rejected: storing every file's bytes, as T3 Code does with data URLs (it has no daemon-side
+store to point at; here the bytes are already on the daemon, and screenshots would exhaust the
+quota); IndexedDB for the bytes (more machinery for the short window before a commit); syncing
+trays between tabs live (the text adopts another tab's edit, attachments do not: a tray opened
+in two tabs keeps each tab's own until a reload, and both uploads land on the same blob).

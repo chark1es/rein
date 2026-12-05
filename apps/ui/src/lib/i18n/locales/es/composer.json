@@ -131,7 +131,9 @@
       "noStream": "El daemon no abrió un flujo de subida.",
       "incomplete": "El flujo de subida está incompleto.",
       "notConfirmed": "El daemon no confirmó la subida.",
-      "stalled": "El daemon dejó de confirmar {{name}} al {{percent}}."
+      "stalled": "El daemon dejó de confirmar {{name}} al {{percent}}.",
+      "gone": "Ya no está en el ordenador.",
+      "goneHint": "Quítalo y vuelve a adjuntar el archivo."
     }
   },
   "queue": {

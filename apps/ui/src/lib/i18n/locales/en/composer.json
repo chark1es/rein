@@ -128,7 +128,9 @@
       "noStream": "The daemon did not open an upload stream.",
       "incomplete": "The upload stream is incomplete.",
       "notConfirmed": "The daemon did not confirm the upload.",
-      "stalled": "The daemon stopped acknowledging {{name}} at {{percent}}."
+      "stalled": "The daemon stopped acknowledging {{name}} at {{percent}}.",
+      "gone": "It is no longer on the computer.",
+      "goneHint": "Remove it and attach the file again."
     }
   },
   "queue": {
