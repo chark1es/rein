@@ -499,7 +499,7 @@
         "conflict": "Conflict"
       },
       "manageTitle": "Let rein manage these folders",
-      "manageBody": "rein marks each folder as its own without changing the skill's files. A newer version synced from another machine then replaces it, and removing the skill in rein deletes the folder. Off, the folders stay yours and only the registry copy syncs.",
+      "manageBody": "rein marks each folder as its own without changing the skill's files. A newer version synced from another machine then replaces it, and removing the skill in rein deletes the folder, or moves it aside if you changed or added files in it. Off, the folders stay yours and only the registry copy syncs.",
       "found": "Found",
       "scanning": "Scanning…",
       "summary": "{{pending, number}} to bring in · {{handled, number}} already handled",

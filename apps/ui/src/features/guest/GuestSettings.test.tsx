@@ -9,7 +9,8 @@ vi.mock("@/lib/store/appStore", () => ({
   getClient: () => ({ request }),
   getState: () => ({ localHostId: "atlas" }),
   pushToast: vi.fn(),
-  useApp: (selector: (state: unknown) => unknown) => selector({ connection: { status: "online" } }),
+  useApp: (selector: (state: unknown) => unknown) =>
+    selector({ connection: { status: "online" }, localHostId: "atlas" }),
 }));
 
 import { clientProto, ReinRequestError } from "@/lib/client/errors";
@@ -78,6 +79,22 @@ afterEach(async () => {
 });
 
 describe("Settings → Labs", () => {
+  it("says why the managed-skills switch is unavailable when the skills load fails", async () => {
+    const fallback = request.getMockImplementation();
+    request.mockImplementation((body: { type: string }) =>
+      body.type === "skills_list"
+        ? Promise.reject(new ReinRequestError(clientProto("internal", "noHost")))
+        : fallback?.(body),
+    );
+    render(<GuestSettingsForm />);
+    const alerts = await screen.findAllByRole("alert");
+    expect(alerts.length).toBeGreaterThan(0);
+    expect(
+      (screen.getByRole("switch", { name: "Manage skill folders with rein" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+  });
+
   it("keeps managed skill folders off by default and turns them on from the switch", async () => {
     render(<GuestSettingsForm />);
     const name = "Manage skill folders with rein";

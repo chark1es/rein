@@ -386,8 +386,25 @@ pub fn delete_if_pristine(
     let parked = path.with_file_name(format!(".rein-old-{}", uuid::Uuid::now_v7().simple()));
     std::fs::rename(path, &parked)?;
     if is_pristine(&parked, manifest) {
-        std::fs::remove_dir_all(&parked)?;
-        return Ok(true);
+        let Err(error) = std::fs::remove_dir_all(&parked) else {
+            return Ok(true);
+        };
+        // Part of it may be gone; what is left goes back where the harness
+        // reads it rather than hiding in a dot-folder. The inventory reads the
+        // folder itself, so a copy that could not be put back shows as
+        // missing, not installed.
+        let restored = std::fs::rename(&parked, path);
+        return Err(SkillError::Blocked {
+            message: match restored {
+                Ok(()) => format!("{} could not be fully removed: {error}", path.display()),
+                Err(back) => format!(
+                    "{} could not be removed ({error}) or put back ({back}); what is left is at {}",
+                    path.display(),
+                    parked.display()
+                ),
+            },
+            hint: "Check the folder's permissions, then try again".to_owned(),
+        });
     }
     match std::fs::rename(&parked, path) {
         Ok(()) => Ok(false),
@@ -1031,6 +1048,51 @@ mod tests {
         assert_eq!(names, vec!["demo".to_owned()]);
         assert!(!delete_if_pristine(&root.path().join("demo"), None).unwrap());
         assert!(root.path().join("demo").is_dir());
+    }
+
+    // A failed delete of the parked copy puts what is left back where it was,
+    // so nothing hides in a `.rein-old-*` folder, and the caller gets an
+    // error instead of a success.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_delete_puts_the_parked_copy_back() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let src = source.path().join("bundle");
+        std::fs::create_dir_all(src.join("refs")).unwrap();
+        std::fs::write(src.join(SKILL_FILE), "---\nname: demo\n---\n").unwrap();
+        std::fs::write(src.join("refs").join("a.md"), "a").unwrap();
+        let bundle = read_bundle(&src).unwrap();
+        let installed =
+            install_bundle(root.path(), HarnessKind::Codex, "sk_1", &bundle, None).unwrap();
+        // The subfolder's file cannot be unlinked.
+        std::fs::set_permissions(
+            installed.path.join("refs"),
+            std::fs::Permissions::from_mode(0o500),
+        )
+        .unwrap();
+
+        let result = delete_if_pristine(&installed.path, Some(&bundle.manifest));
+        std::fs::set_permissions(
+            installed.path.join("refs"),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+
+        assert!(matches!(result, Err(SkillError::Blocked { .. })));
+        assert!(installed.path.join("refs").join("a.md").is_file());
+        let parked: Vec<_> = std::fs::read_dir(root.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".rein-old-")
+            })
+            .collect();
+        assert!(parked.is_empty());
     }
 
     #[test]

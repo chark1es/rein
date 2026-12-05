@@ -4198,7 +4198,9 @@ Managed mode ships behind **Settings → Labs → Manage skill folders with rein
 (`managed_labs` in `skill_state`, per machine, like the other Labs switches). While it is off the
 Skills page shows no managed-mode controls, the daemon runs no sweep, refuses
 `SkillsManagedPreview` and `SkillsSetManaged`, and reports `managed: false` even if a mode was
-left on. Turning the switch off turns the mode off and puts set-aside folders back.
+left on. Turning the switch off turns the mode off and puts set-aside folders back; turning it
+on also clears a mode left from before, so the review is the only way into managed mode. Both
+the switch and `SkillsSetManaged` read and write it under the same lock as the sweep.
 
 Why: two review rounds found races that only managed mode exposes, because only it moves folders
 the user owns on a timer: a cross-filesystem move or restore racing the harness at the last

@@ -512,7 +512,7 @@
         "conflict": "Conflicto"
       },
       "manageTitle": "Dejar que rein gestione estas carpetas",
-      "manageBody": "rein marca cada carpeta como suya sin cambiar los archivos de la skill. Así, una versión más nueva sincronizada desde otra máquina la reemplaza, y quitar la skill en rein borra la carpeta. Si lo desactivas, las carpetas siguen siendo tuyas y solo se sincroniza la copia del registro.",
+      "manageBody": "rein marca cada carpeta como suya sin cambiar los archivos de la skill. Así, una versión más nueva sincronizada desde otra máquina la reemplaza, y quitar la skill en rein borra la carpeta, o la aparta si cambiaste o añadiste archivos. Si lo desactivas, las carpetas siguen siendo tuyas y solo se sincroniza la copia del registro.",
       "found": "Encontradas",
       "scanning": "Analizando…",
       "summary": "{{pending, number}} por traer · {{handled, number}} ya gestionadas",

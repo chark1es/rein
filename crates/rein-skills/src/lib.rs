@@ -213,13 +213,16 @@ impl SkillsService {
     pub async fn set_managed_labs(&self, enabled: bool) -> Result<SkillInventory, SkillError> {
         let result = {
             let _fs = self.fs.lock().await;
-            if enabled {
-                self.registry.set_state(managed::LABS_KEY, "1").await
-            } else {
-                match self.turn_off_locked().await {
-                    Ok(()) => self.registry.set_state(managed::LABS_KEY, "0").await,
-                    Err(error) => Err(error),
+            // Either way the mode ends up off: turning Labs on never re-arms
+            // a mode left from before without the review, and turning it off
+            // puts set-aside folders back.
+            match self.turn_off_locked().await {
+                Ok(()) => {
+                    self.registry
+                        .set_state(managed::LABS_KEY, if enabled { "1" } else { "0" })
+                        .await
                 }
+                Err(error) => Err(error),
             }
         };
         self.emit_changed();
@@ -986,11 +989,13 @@ impl SkillsService {
         enabled: bool,
         choices: &[SkillManagedChoice],
     ) -> Result<SkillInventory, SkillError> {
-        if !self.managed_labs().await? {
-            return Err(Self::labs_refusal());
-        }
         let result = {
             let _fs = self.fs.lock().await;
+            // Read under the lock, so a Labs turn-off cannot land between the
+            // check and the turn-on.
+            if !self.managed_labs().await? {
+                return Err(Self::labs_refusal());
+            }
             if enabled {
                 match self.turn_on_locked(choices).await {
                     Ok(()) => self.registry.set_state(managed::MODE_KEY, "1").await,
@@ -2300,6 +2305,36 @@ mod tests {
         assert!(!service.managed().await.unwrap());
         assert!(!service.enforce().await.unwrap());
         assert!(root.join("mine").join("SKILL.md").is_file());
+    }
+
+    // Re-enabling Labs never re-arms a mode left on from before: the review
+    // is the only way in.
+    #[tokio::test]
+    async fn turning_labs_on_never_re_arms_a_leftover_mode() {
+        let (_dir, service) = service().await;
+        service
+            .registry
+            .set_state(managed::MODE_KEY, "1")
+            .await
+            .unwrap();
+        let inventory = service.set_managed_labs(true).await.unwrap();
+        assert!(inventory.managed_labs && !inventory.managed);
+        assert_eq!(
+            service
+                .registry
+                .state(managed::MODE_KEY)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("0")
+        );
+
+        // And off then on after a real turn-on leaves it off too.
+        service.set_managed(true, &[]).await.unwrap();
+        assert!(service.managed().await.unwrap());
+        service.set_managed_labs(false).await.unwrap();
+        let inventory = service.set_managed_labs(true).await.unwrap();
+        assert!(!inventory.managed);
     }
 
     #[tokio::test]

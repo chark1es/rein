@@ -284,8 +284,8 @@ Skills selected in rein stay installed as ordinary managed copies.
 
 ### Managed mode: follow-ups before it leaves Labs
 
-From council review rounds 1 and 2. None of these applies while the Labs switch
-is off.
+From council review rounds 1 to 3. Unless marked, none of these applies while
+the Labs switch is off.
 
 - **Cross-filesystem last-moment races.** A move aside across filesystems
   compares the copy with a digest taken before copying, and a restore can race a
@@ -309,6 +309,17 @@ is off.
   rein's copy.
 - **Relay and peer tasks** still read the connect session once at daemon start;
   only skill sync follows a later `reind login`.
+- **Junk files count as the user's.** A `.DS_Store` or editor backup inside a
+  managed copy makes it "not rebuildable", so deselecting or updating that skill
+  sets the folder aside instead of deleting it. Safe, but noisy; the rebuild
+  check could ignore the same junk the bundle excludes. (Applies with Labs off
+  too.)
+- **A parked copy whose delete fails part-way** is renamed back, so what is left
+  is where the harness reads it and the call reports the failure; if even the
+  rename back fails, it stays in a `.rein-old-*` folder that only the error
+  message names. The inventory reads the folder, so the skill shows as missing
+  rather than installed. A later sweep or install should notice and clean up.
+  (Applies with Labs off too; needs a permissions failure to happen.)
 
 ## Wire protocol
 

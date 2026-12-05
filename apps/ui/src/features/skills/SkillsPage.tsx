@@ -54,14 +54,17 @@ export function shortVersion(version: string | null): string {
 }
 
 function SyncBanner() {
-  const sync = useSkills((state) => state.sync);
+  const reported = useSkills((state) => state.sync);
   const syncing = useSkills((state) => state.syncing);
   const connection = useApp((state) => state.connection.status);
   const now = useNow();
   const { t } = useTranslation(["library", "common"]);
 
   const offline = connection === "offline";
-  if (!syncing && sync?.state === "signed_out") return <SignedOutBanner />;
+  // Offline comes first: with the app's connection down the daemon's
+  // sign-in state is stale, and reconnecting is the thing to do.
+  if (!syncing && !offline && reported?.state === "signed_out") return <SignedOutBanner />;
+  const sync = offline && reported?.state === "signed_out" ? null : reported;
   const label = syncing
     ? t("skills.sync.syncing")
     : !sync

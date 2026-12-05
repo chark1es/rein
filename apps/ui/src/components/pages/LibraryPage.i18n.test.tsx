@@ -262,6 +262,39 @@ describe("the library pages in other languages", () => {
     expect(text).not.toContain("not signed in");
   });
 
+  it("shows the offline banner, not the signed-out one, while the app is offline", async () => {
+    setSkillsRequesterForTests((request) =>
+      request.type === "skills_list"
+        ? Promise.resolve({
+            type: "skills",
+            inventory: {
+              ...(inventory as object),
+              sync: {
+                state: "signed_out",
+                last_sync: null,
+                pushed: 0,
+                pulled: 0,
+                conflicts: 0,
+                etag: null,
+                message: null,
+                hint: null,
+              },
+            } as never,
+          })
+        : Promise.resolve({ type: "skill_conflicts", conflicts: [] }),
+    );
+    await loadSkills();
+    mock.app.connection = { status: "offline" };
+    try {
+      render(<SkillsPage />);
+      const text = screen.getByRole("main", { name: "Skills" }).textContent ?? "";
+      expect(text).toContain("Local skills keep working; sync resumes when the daemon is online.");
+      expect(text).not.toContain("Not signed in");
+    } finally {
+      mock.app.connection = { status: "online" };
+    }
+  });
+
   it("asks for a shared tool approval in Spanish", async () => {
     await act(() => setLocalePreference("es"));
     applyMcpEvent({
