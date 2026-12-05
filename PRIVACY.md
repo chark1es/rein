@@ -113,8 +113,8 @@ The rein website has no analytics, advertising, tracking pixels or cookies. It
 remembers your light or dark choice in your browser's storage. To show the
 current version and download links, your browser asks GitHub's public API for
 the latest release, so GitHub sees that request, and downloads come from
-GitHub. The server that hosts the site may keep standard access logs (IP
-address, time and page) for security.
+GitHub. The site is served by the rein server at rein.spwnd.dev, which may
+keep standard access logs (IP address, time and page) for security.
 
 The live demo on the website is the rein app running entirely in your browser
 on made-up data. It connects to nothing, and anything it saves stays in your
