@@ -1,6 +1,7 @@
 {
   "title": "Usage",
   "refresh": "Refresh usage",
+  "loadingStatus": "Loading usage",
   "allThreads": "All threads on every machine",
   "scope": {
     "label": "Scope",
@@ -154,6 +155,7 @@
     "close": "Close",
     "save": "Save prices",
     "saving": "Saving…",
+    "loadingStatus": "Loading prices",
     "error": {
       "model": "Enter a model ID.",
       "duplicate": "This model already has a price.",

@@ -1,6 +1,7 @@
 {
   "title": "Uso",
   "refresh": "Actualizar uso",
+  "loadingStatus": "Cargando el uso",
   "allThreads": "Todos los hilos de todas las máquinas",
   "scope": {
     "label": "Ámbito",
@@ -158,6 +159,7 @@
     "close": "Cerrar",
     "save": "Guardar precios",
     "saving": "Guardando…",
+    "loadingStatus": "Cargando precios",
     "error": {
       "model": "Escribe un ID de modelo.",
       "duplicate": "Este modelo ya tiene un precio.",

@@ -1,6 +1,7 @@
 {
   "title": "用量",
   "refresh": "刷新用量",
+  "loadingStatus": "正在加载用量",
   "allThreads": "所有机器上的全部对话",
   "scope": {
     "label": "范围",
@@ -150,6 +151,7 @@
     "close": "关闭",
     "save": "保存价格",
     "saving": "正在保存…",
+    "loadingStatus": "正在加载价格",
     "error": {
       "model": "请输入模型 ID。",
       "duplicate": "该模型已有价格。",

@@ -587,10 +587,12 @@ export function hiddenModels(
   prices: UsagePrices | null,
   pending: Readonly<Record<string, boolean>> = {},
 ): ReadonlySet<string> {
-  const hidden = new Set(prices?.hidden ?? []);
+  // Ids trimmed, as the daemon saves them: a ledger id with stray spaces
+  // still matches its hidden entry (custom prices match the same way).
+  const hidden = new Set((prices?.hidden ?? []).map((model) => model.trim()));
   for (const [model, hide] of Object.entries(pending)) {
-    if (hide) hidden.add(model);
-    else hidden.delete(model);
+    if (hide) hidden.add(model.trim());
+    else hidden.delete(model.trim());
   }
   return hidden;
 }
@@ -839,6 +841,8 @@ export function refreshUsage(): void {
   void loadUsage();
   void loadLimits();
   void loadResets();
+  // The custom prices and the hidden list: a read that failed is tried again.
+  void loadPrices();
 }
 
 export function setScope(scope: UsageScope): void {

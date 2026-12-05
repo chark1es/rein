@@ -1,6 +1,7 @@
 {
   "title": "使用量",
   "refresh": "使用量を更新",
+  "loadingStatus": "使用状況を読み込み中",
   "allThreads": "すべてのマシンのすべてのスレッド",
   "scope": {
     "label": "範囲",
@@ -150,6 +151,7 @@
     "close": "閉じる",
     "save": "価格を保存",
     "saving": "保存中…",
+    "loadingStatus": "価格を読み込み中",
     "error": {
       "model": "モデル ID を入力してください。",
       "duplicate": "このモデルにはすでに価格があります。",

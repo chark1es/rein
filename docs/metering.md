@@ -101,8 +101,10 @@ web, phone) sees the same ones. `GetUsagePrices` answers with both:
   (table column and tooltip) is each bucket's whole total, hidden models
   included; when every model in the chart is hidden it says so instead of
   drawing an empty plot. Until the hidden list is read (or the read fails) a
-  view split by model stays on placeholders, so a hidden model never flashes
-  in. Hiding from a row offers Undo, bound to the machine it was hidden on:
+  view split by model (or any view whose grouping is still being switched)
+  stays on placeholders, so a hidden model never flashes in and harness rows
+  never get model actions; Refresh reads the list again. Ids match trimmed,
+  as the daemon saves them. Hiding from a row offers Undo, bound to the machine it was hidden on:
   switching machines dismisses it, and a change in flight to the machine left
   behind is dropped rather than sent to the new one. A device that can only
   view prices gets no row actions; the header's *Prices* still opens the

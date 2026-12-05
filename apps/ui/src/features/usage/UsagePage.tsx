@@ -212,8 +212,11 @@ function ViewSwitch({ compact = false }: { compact?: boolean }) {
 function RefreshButton() {
   const { t } = useTranslation("usage");
   const view = useUsage((state) => state.query.view);
+  // Activity is busy while its report or the hidden list it waits on is read.
   const busy = useUsage((state) =>
-    state.query.view === "limits" ? state.accountLimitsLoading : state.reportLoading,
+    state.query.view === "limits"
+      ? state.accountLimitsLoading
+      : state.reportLoading || state.pricesLoading,
   );
   const label = view === "limits" ? t("accountLimits.refresh") : t("refresh");
   return (
@@ -391,7 +394,9 @@ function Breakdown({
   phone?: boolean;
 }) {
   const { t } = useTranslation("usage");
-  const groupBy = useUsage((state) => state.query.groupBy);
+  // The grouping of the report on screen, not the one asked for: while a
+  // switch to "By model" loads, harness rows never get model actions.
+  const groupBy: GroupKey = report.group_by === "model" ? "model" : "harness";
   const metric = useUsage((state) => state.query.metric);
   const prices = useUsage((state) => state.prices);
   const overrides = prices?.overrides;
@@ -413,7 +418,7 @@ function Breakdown({
   );
   // Shares stay of the whole: a hidden model still counts in the totals.
   const whole = sorted.reduce((sum, group) => sum + totalsValue(group.totals, metric), 0);
-  const groups = byModel ? sorted.filter((group) => !hidden.has(group.key)) : sorted;
+  const groups = byModel ? sorted.filter((group) => !hidden.has(group.key.trim())) : sorted;
   // A row menu when any row can have one: its price, or whether it is listed.
   // A row offers a price change only to a device that may make one; the
   // header's Prices button still opens the editor to read them.
@@ -544,7 +549,7 @@ function useHiddenModels(): ReadonlySet<string> {
  */
 export function visibleReport(report: UsageReport, hidden: ReadonlySet<string>): UsageReport {
   if (report.series_group_by !== "model" || hidden.size === 0) return report;
-  return { ...report, series: report.series.filter((series) => !hidden.has(series.key)) };
+  return { ...report, series: report.series.filter((series) => !hidden.has(series.key.trim())) };
 }
 
 function useVisibleReport(report: UsageReport | null): UsageReport | null {
@@ -817,6 +822,20 @@ function LimitHits() {
   );
 }
 
+/**
+ * Says, to assistive tech only, that the Activity view is still being read:
+ * its placeholders are hidden from it. Kept outside the placeholders so the
+ * status is announced when it changes.
+ */
+function LoadingStatus({ loading }: { loading: boolean }) {
+  const { t } = useTranslation("usage");
+  return (
+    <span className="sr-only" role="status">
+      {loading ? t("loadingStatus") : ""}
+    </span>
+  );
+}
+
 function OfflineNote() {
   const { t } = useTranslation(["usage", "common"]);
   const status = useApp((state) => state.connection.status);
@@ -899,7 +918,10 @@ export function UsagePage() {
   // (an older daemon, a failed read). Until then a view split by model
   // waits on placeholders, so a hidden model never flashes in and out.
   const visibilityKnown = prices !== null || pricesError !== null;
-  const waiting = report !== null && groupBy === "model" && !visibilityKnown;
+  // A grouping switch shows placeholders until its report lands, and a view
+  // split by model waits for the hidden list.
+  const regrouping = report !== null && report.group_by !== groupBy;
+  const waiting = report !== null && (regrouping || (groupBy === "model" && !visibilityKnown));
   const visible = useVisibleReport(report);
   const shown = waiting ? null : visible;
   const allHidden =
@@ -993,6 +1015,7 @@ export function UsagePage() {
           )}
           {limits ? <AccountLimitsRemoteNote phone /> : null}
           <OfflineNote />
+          {limits ? null : <LoadingStatus loading={firstLoad || waiting} />}
           {limits ? (
             <>
               <AccountLimits phone />
@@ -1049,6 +1072,7 @@ export function UsagePage() {
             {limits ? <AccountLimitsChecked /> : context}
           </p>
           <OfflineNote />
+          {limits ? null : <LoadingStatus loading={firstLoad || waiting} />}
           {limits ? (
             <>
               <AccountLimits />
@@ -1086,10 +1110,11 @@ export function UsagePage() {
                     <GroupPicker />
                     <MetricPicker />
                   </div>
-                  {shown && allHidden ? <AllHidden /> : null}
-                  {shown && !allHidden ? (
+                  {/* The table keeps its day and total columns with every model hidden. */}
+                  {shown && allHidden && !tableView ? <AllHidden /> : null}
+                  {shown && (!allHidden || tableView) ? (
                     <>
-                      <Legend report={shown} />
+                      {allHidden ? null : <Legend report={shown} />}
                       {tableView ? (
                         <SeriesTable report={shown} metric={metric} />
                       ) : (
@@ -1127,10 +1152,9 @@ export function UsagePage() {
 
 function startPage(): void {
   if (getUsageState().query.scope !== "global" && !selectedThread()) setScope("global");
-  refreshUsage();
-  // Which models have a custom price, for the "By model" table; an older
+  // Also reads which models have a custom price or are hidden; an older
   // daemon says it keeps none and the editor is not offered.
-  void loadPrices();
+  refreshUsage();
   if (getUsageState().query.view === "limits") loadAccountLimitsIfStale();
 }
 

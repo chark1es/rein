@@ -320,7 +320,11 @@ export function UsagePricesDialog({
           <DialogTitle>{t("prices.title")}</DialogTitle>
           <DialogDescription>{t("prices.description")}</DialogDescription>
         </DialogHeader>
-        <DialogBody>
+        {/* Outside the busy body, so the change is announced. */}
+        <span className="sr-only" role="status">
+          {!loaded && !error ? t("prices.loadingStatus") : ""}
+        </span>
+        <DialogBody aria-busy={(!loaded && !error) || undefined}>
           {!loaded ? (
             error ? (
               <p className="q-faint m-0" role="alert">

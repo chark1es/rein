@@ -335,6 +335,86 @@ describe("hidden models and the page's figures", () => {
   });
 });
 
+describe("regrouping, refreshing and stray spaces", () => {
+  it("never offers model actions on harness rows while By model loads", async () => {
+    mock.responses.get_usage = {
+      type: "usage_report",
+      report: {
+        ...report,
+        group_by: "harness",
+        series_group_by: "harness",
+        series: [{ key: "claude-code", points: [point] }],
+        groups: [{ key: "claude-code", totals: totals() }],
+      },
+    };
+    resetUsageStoreForTests();
+    render(<UsagePage />);
+    await screen.findAllByText("Claude Code");
+    mock.held.add("get_usage");
+    await act(async () => setGroupBy("model"));
+    // The harness report is still the one on screen: placeholders, no menus.
+    expect(screen.queryByRole("button", { name: "Actions for claude-code" })).toBeNull();
+    expect(rowNames()).toEqual([]);
+    expect(document.querySelector(".q-usage-tbl thead")).not.toBeNull();
+    expect(mock.requests.some((body) => body.type === "set_hidden_usage_models")).toBe(false);
+  });
+
+  it("reads the hidden list again on Refresh after it failed", async () => {
+    mock.failing.add("get_usage_prices");
+    resetUsageStoreForTests();
+    setGroupBy("model");
+    render(<UsagePage />);
+    await screen.findAllByText("local/scratch");
+    expect(rowNames()).toContain("local/scratch");
+    mock.failing.clear();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Refresh usage" }));
+    });
+    await vi.waitFor(() => expect(rowNames()).toEqual(["team/model-a", "team/model-b"]));
+  });
+
+  it("keeps a model hidden whose ledger id has stray spaces", async () => {
+    mock.responses.get_usage = {
+      type: "usage_report",
+      report: {
+        ...report,
+        series: [
+          { key: "team/model-a", points: [point] },
+          { key: " local/scratch ", points: [point] },
+        ],
+        groups: [
+          { key: "team/model-a", totals: totals() },
+          { key: " local/scratch ", totals: totals({ cost_micros: 5 }) },
+        ],
+      },
+    };
+    resetUsageStoreForTests();
+    setGroupBy("model");
+    render(<UsagePage />);
+    await screen.findAllByText("team/model-a");
+    expect(rowNames()).toEqual(["team/model-a"]);
+    expect(document.querySelector(".q-legend")?.textContent).not.toContain("local/scratch");
+  });
+
+  it("keeps the table's days and totals when every model is hidden", async () => {
+    mock.responses.get_usage_prices = {
+      type: "usage_prices",
+      prices: { ...prices, hidden: ["team/model-a", "local/scratch"] },
+    };
+    resetUsageStoreForTests();
+    setGroupBy("model");
+    setTableView(true);
+    render(<UsagePage />);
+    await screen.findAllByText("team/model-b");
+    const table = document.querySelector(".q-sec table.q-tbl:not(.q-usage-tbl)");
+    expect([...(table?.querySelectorAll("th") ?? [])].map((th) => th.textContent)).toEqual([
+      "Day",
+      "Total",
+    ]);
+    setTableView(false);
+  });
+});
+
 describe("the Usage page while it loads", () => {
   it("draws the layout as placeholders, with no words", async () => {
     mock.held.add("get_usage");
@@ -349,6 +429,10 @@ describe("the Usage page while it loads", () => {
     expect(document.querySelector(".q-usage-tbl")).not.toBeNull();
     // The placeholder has the table's header row and its row-menu column.
     expect(document.querySelectorAll(".q-usage-tbl thead th")).toHaveLength(8);
-    expect(document.body.textContent).not.toMatch(/Loading|Reading/);
+    // No visible "Loading…": only a status for assistive tech says so.
+    const visible = document.body.cloneNode(true) as HTMLElement;
+    for (const node of visible.querySelectorAll(".sr-only")) node.remove();
+    expect(visible.textContent).not.toMatch(/Loading|Reading/);
+    expect(screen.getByRole("status").textContent).toBe("Loading usage");
   });
 });
