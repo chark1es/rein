@@ -51,8 +51,11 @@ describe("Startup settings", () => {
     bridge.current = shell({ autostartEnabled: () => new Promise<boolean>(() => undefined) });
     render(<StartupSettings />);
 
-    expect(screen.getByText("Checking…")).toBeTruthy();
+    // A switch-shaped placeholder stands in; screen readers hear "Checking…"
+    // once the load has run past the 180 ms placeholder delay.
+    expect(document.querySelector(".q-skel-switch")).not.toBeNull();
     expect(screen.queryByRole("switch", { name: "Open at login" })).toBeNull();
+    expect(await screen.findByText("Checking…")).toBeTruthy();
   });
 
   it("hides the row when the shell has no autostart plugin", async () => {
