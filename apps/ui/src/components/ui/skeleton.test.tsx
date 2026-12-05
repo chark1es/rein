@@ -74,9 +74,16 @@ describe("skeleton shapes", () => {
     expect(container.querySelectorAll(".q-skel-switch")).toHaveLength(3);
   });
 
-  it("gives a reading switch the switch's own footprint", () => {
+  it("gives a reading switch the switch's own footprint and place in the row", () => {
     const { container } = render(<SwitchSkeleton label="Checking" />);
     expect(container.querySelector('[aria-busy="true"] .q-skel-switch')).not.toBeNull();
+    // The phone rule that keeps a lone switch on its label's row matches the
+    // placeholder too, so the row does not stack and then shift.
+    expect(container.firstElementChild?.getAttribute("data-slot")).toBe("switch-skeleton");
+    const css = readFileSync("src/styles/quiet.css", "utf8");
+    expect(css).toContain(
+      '.q-field:has(> .ctl > :is([data-slot="switch"], [data-slot="switch-skeleton"]))',
+    );
   });
 
   it("sizes bars and picks the corner treatment", () => {

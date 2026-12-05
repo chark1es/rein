@@ -6708,15 +6708,24 @@
   }
   /* A lone switch stays on the label's row, at its trailing edge. The switch
      renders a hidden checkbox (switch-input) beside it, so "lone" means the
-     control holds nothing else. */
-  .q-field:has(> .ctl > [data-slot="switch"]):not(:has(> .ctl > :not([data-slot^="switch"]))) {
+     control holds nothing else. Its loading placeholder (switch-skeleton)
+     takes the same place, so the row does not move when the switch arrives. */
+  .q-field:has(> .ctl > :is([data-slot="switch"], [data-slot="switch-skeleton"])):not(
+    :has(> .ctl > :not([data-slot^="switch"]))
+  ) {
     flex-direction: row;
     align-items: center;
   }
-  .q-field:has(> .ctl > [data-slot="switch"]):not(:has(> .ctl > :not([data-slot^="switch"]))) .lab {
+  .q-field:has(> .ctl > :is([data-slot="switch"], [data-slot="switch-skeleton"])):not(
+      :has(> .ctl > :not([data-slot^="switch"]))
+    )
+    .lab {
     flex: 1;
   }
-  .q-field:has(> .ctl > [data-slot="switch"]):not(:has(> .ctl > :not([data-slot^="switch"]))) .ctl {
+  .q-field:has(> .ctl > :is([data-slot="switch"], [data-slot="switch-skeleton"])):not(
+      :has(> .ctl > :not([data-slot^="switch"]))
+    )
+    .ctl {
     flex: none;
   }
   .q-field .ctl > .q-input,
@@ -8396,17 +8405,23 @@ button.q-upd-notes:hover {
     align-self: center;
   }
   .q-form
-    .q-field:has(> .ctl > [data-slot="switch"]):not(:has(> .ctl > :not([data-slot^="switch"]))) {
+    .q-field:has(> .ctl > :is([data-slot="switch"], [data-slot="switch-skeleton"])):not(
+      :has(> .ctl > :not([data-slot^="switch"]))
+    ) {
     flex-direction: row;
     align-items: center;
   }
   .q-form
-    .q-field:has(> .ctl > [data-slot="switch"]):not(:has(> .ctl > :not([data-slot^="switch"])))
+    .q-field:has(> .ctl > :is([data-slot="switch"], [data-slot="switch-skeleton"])):not(
+      :has(> .ctl > :not([data-slot^="switch"]))
+    )
     > .lab {
     flex: 1 1 auto;
   }
   .q-form
-    .q-field:has(> .ctl > [data-slot="switch"]):not(:has(> .ctl > :not([data-slot^="switch"])))
+    .q-field:has(> .ctl > :is([data-slot="switch"], [data-slot="switch-skeleton"])):not(
+      :has(> .ctl > :not([data-slot^="switch"]))
+    )
     > .ctl {
     flex: none;
     flex-wrap: nowrap;

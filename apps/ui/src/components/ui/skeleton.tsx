@@ -153,7 +153,7 @@ function SkeletonFields({
 /** A switch that is still reading its value: the toggle's own footprint. */
 function SwitchSkeleton({ label }: { label: string }) {
   return (
-    <LoadingState label={label}>
+    <LoadingState label={label} data-slot="switch-skeleton">
       <Skeleton shape="block" className="q-skel-switch" />
     </LoadingState>
   );
