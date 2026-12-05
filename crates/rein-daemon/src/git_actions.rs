@@ -436,6 +436,28 @@ pub(crate) fn status_blocking(workspace: &Path) -> Result<GitThreadStatus, GitAc
         None
     };
 
+    let default_branch = default_branch(workspace);
+    // On the default branch itself the count would compare the branch with
+    // itself (or with its own remote copy, which `ahead` already covers), so
+    // it is left out rather than read as "nothing to propose".
+    let ahead_of_default = match (&branch, &default_branch) {
+        (Some(current), Some(base)) if current != base => {
+            base_reference(workspace, base).and_then(|reference| {
+                git_opt(
+                    workspace,
+                    &["rev-list", "--count", &format!("{reference}..HEAD")],
+                    STATUS_TIMEOUT,
+                )
+                .and_then(|value| value.trim().parse().ok())
+            })
+        }
+        _ => None,
+    };
+
+    let push_remote = branch
+        .as_deref()
+        .and_then(|branch| push_remote(workspace, branch).ok());
+
     Ok(GitThreadStatus {
         branch,
         upstream,
@@ -445,8 +467,31 @@ pub(crate) fn status_blocking(workspace: &Path) -> Result<GitThreadStatus, GitAc
         unstaged: GitChangeSet::new(unstaged),
         untracked: GitChangeSet::new(untracked),
         operation,
-        default_branch: default_branch(workspace),
+        push_remote,
+        default_branch,
+        ahead_of_default,
     })
+}
+
+/// The ref a branch named `base` is compared against: the forge's copy
+/// (`refs/remotes/origin/<base>`) when the workspace has one, then the local
+/// branch, then whatever git resolves the name to. `None` when nothing does or
+/// the name could be read as an option.
+fn base_reference(workspace: &Path, base: &str) -> Option<String> {
+    if base.starts_with('-') || base.chars().any(char::is_control) {
+        return None;
+    }
+    ["refs/remotes/origin/", "refs/heads/", ""]
+        .iter()
+        .map(|prefix| format!("{prefix}{base}"))
+        .find(|candidate| {
+            git_opt(
+                workspace,
+                &["rev-parse", "--verify", "--quiet", candidate],
+                STATUS_TIMEOUT,
+            )
+            .is_some()
+        })
 }
 
 /// Parses `git rev-list --left-right --count`'s `ahead\tbehind`.
@@ -492,7 +537,7 @@ fn utf8_path(bytes: &[u8]) -> Option<String> {
 }
 
 /// Stages what was asked and commits the index, blocking.
-fn commit_blocking(
+pub(crate) fn commit_blocking(
     workspace: &Path,
     message: &str,
     include_unstaged: bool,
@@ -778,7 +823,10 @@ fn push_command_args(branch: &str, remote: &str) -> Vec<String> {
 }
 
 /// Pushes the current branch, blocking.
-fn push_blocking(workspace: &Path, set_upstream: bool) -> Result<GitPushResult, GitActionError> {
+pub(crate) fn push_blocking(
+    workspace: &Path,
+    set_upstream: bool,
+) -> Result<GitPushResult, GitActionError> {
     let status = status_blocking(workspace)?;
     refuse_in_progress(&status, "pushing")?;
     let branch = status.branch.clone().ok_or_else(|| {
@@ -1404,22 +1452,11 @@ fn pull_request_input_blocking(
             "{base:?} is not a branch name"
         )));
     }
-    let reference = ["refs/remotes/origin/", "refs/heads/", ""]
-        .iter()
-        .map(|prefix| format!("{prefix}{base}"))
-        .find(|candidate| {
-            git_opt(
-                workspace,
-                &["rev-parse", "--verify", "--quiet", candidate],
-                STATUS_TIMEOUT,
-            )
-            .is_some()
-        })
-        .ok_or_else(|| {
-            GitActionError::InvalidRequest(format!(
-                "the workspace has no branch {base} to compare against"
-            ))
-        })?;
+    let reference = base_reference(workspace, &base).ok_or_else(|| {
+        GitActionError::InvalidRequest(format!(
+            "the workspace has no branch {base} to compare against"
+        ))
+    })?;
     let range = format!("{reference}..HEAD");
     let commits = git_text(
         workspace,

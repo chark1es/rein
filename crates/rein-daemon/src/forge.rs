@@ -1901,6 +1901,188 @@ mod tests {
         assert_eq!(body["head"], "main");
     }
 
+    /// The git button's one-click chain, step by step against a real
+    /// repository and a fake forge: the status it decides from, then commit,
+    /// push with an upstream, and open. A forge that refuses the request
+    /// leaves the commit and the push in place and says why.
+    #[tokio::test]
+    async fn the_one_click_chain_commits_pushes_and_opens_from_a_dirty_branch() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let data = tempfile::tempdir().expect("data dir");
+        let service = ForgeService::open(data.path()).expect("forge service");
+        service.shutdown();
+
+        let repo_dir = tempfile::tempdir().expect("repo");
+        let bare = tempfile::tempdir().expect("bare");
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo_dir.path())
+                .args(args)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .output()
+                .expect("git");
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        };
+        let bare_head = |name: &str| {
+            let output = std::process::Command::new("git")
+                .arg("--git-dir")
+                .arg(bare.path())
+                .args(["rev-parse", "--verify", "--quiet", name])
+                .output()
+                .expect("rev-parse");
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        };
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "--bare", "-b", "main"])
+                .arg(bare.path())
+                .status()
+                .expect("init bare")
+                .success()
+        );
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.name", "rein test"]);
+        git(&["config", "user.email", "test@example.invalid"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        git(&[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/acme/widget.git",
+        ]);
+        git(&[
+            "config",
+            &format!("url.file://{}.insteadOf", bare.path().display()),
+            "https://github.com/acme/widget.git",
+        ]);
+        std::fs::write(repo_dir.path().join("a.txt"), "one\n").expect("write");
+        git(&["add", "a.txt"]);
+        git(&["commit", "-m", "Initial commit"]);
+        git(&["push", "-u", "origin", "main"]);
+        git(&["switch", "-c", "feature/widget"]);
+        std::fs::write(repo_dir.path().join("a.txt"), "two\n").expect("write");
+        std::fs::write(repo_dir.path().join("new.txt"), "new\n").expect("write");
+
+        // What the button decides from: a dirty branch with no upstream, a
+        // remote to push to, and nothing ahead of main yet.
+        let status = crate::git_actions::status_blocking(repo_dir.path()).expect("status");
+        assert!(status.is_dirty());
+        assert_eq!(status.upstream, None);
+        assert_eq!(status.push_remote.as_deref(), Some("origin"));
+        assert_eq!(status.default_branch.as_deref(), Some("main"));
+        assert_eq!(status.ahead_of_default, Some(0));
+
+        // Commit everything, as the button does (tracked and new files).
+        let committed =
+            crate::git_actions::commit_blocking(repo_dir.path(), "Grow the widget", true, None)
+                .expect("commit");
+        assert_eq!(committed.subject, "Grow the widget");
+        assert!(!committed.status.is_dirty());
+        assert_eq!(committed.status.ahead_of_default, Some(1));
+
+        // Push with an upstream.
+        let pushed = crate::git_actions::push_blocking(repo_dir.path(), true).expect("push");
+        assert_eq!(pushed.remote_branch, "origin/feature/widget");
+        assert_eq!(
+            pushed.status.upstream.as_deref(),
+            Some("origin/feature/widget")
+        );
+        assert_eq!(pushed.status.ahead, 0);
+        assert_eq!(bare_head("feature/widget"), committed.commit);
+
+        // A forge that refuses: the commit and push stay, and the reason is
+        // the forge's own.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v3/repos/acme/widget/pulls"))
+            .respond_with(ResponseTemplate::new(422).set_body_json(json!({
+                "message": "Validation Failed",
+                "errors": [{"message": "A pull request already exists for acme:feature/widget."}],
+            })))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/v3/repos/acme/widget/pulls"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "number": 7,
+                "title": "Grow the widget",
+                "state": "open",
+                "draft": false,
+                "user": {"login": "alice"},
+                "head": {"ref": "feature/widget", "sha": committed.commit},
+                "base": {"ref": "main", "sha": "def456"},
+                "updated_at": "2024-05-01T12:00:00Z",
+                "html_url": "https://github.com/acme/widget/pull/7",
+                "body": "Grows the widget.",
+            })))
+            .mount(&server)
+            .await;
+        let repo = ForgeRepoRef {
+            forge: ForgeKind::GitHub,
+            base_url: server.uri(),
+            owner: "acme".into(),
+            repo: "widget".into(),
+        };
+        let client = rein_forge::GitHubClient::new(&server.uri(), "", 120).expect("client");
+        let refused = service
+            .open_pr_in(
+                repo_dir.path(),
+                repo.clone(),
+                "origin",
+                "Grow the widget",
+                "Grows the widget.",
+                "main",
+                false,
+                &client,
+            )
+            .await
+            .expect_err("the forge refused");
+        assert!(
+            refused.to_string().contains("already exists")
+                || refused.to_string().contains("Validation Failed"),
+            "the forge's reason is kept: {refused}"
+        );
+        assert_eq!(
+            bare_head("feature/widget"),
+            committed.commit,
+            "the pushed commit is left as it was"
+        );
+
+        // Trying again opens it; the branch is already on the remote, so the
+        // forge is the only thing asked.
+        let pr = service
+            .open_pr_in(
+                repo_dir.path(),
+                repo,
+                "origin",
+                "Grow the widget",
+                "Grows the widget.",
+                "main",
+                false,
+                &client,
+            )
+            .await
+            .expect("open");
+        assert_eq!(pr.summary.number, 7);
+        let requests = server.received_requests().await.expect("requests");
+        let last: serde_json::Value = requests
+            .last()
+            .expect("a request")
+            .body_json()
+            .expect("json");
+        assert_eq!(last["head"], "feature/widget");
+        assert_eq!(last["base"], "main");
+    }
+
     /// A fork's checkout has `upstream` pointing at the parent. Only the
     /// designated remote (`origin`) is a write target; a write aimed at the
     /// parent's repository is refused before a forge client is built.

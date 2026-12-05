@@ -41,4 +41,24 @@ operation: GitOperation | null,
 /**
  * The branch a pull request should target by default.
  */
-default_branch: string | null, };
+default_branch: string | null, 
+/**
+ * Commits on `HEAD` that the default branch lacks, counted against
+ * `origin/<default>` when it exists and the local branch otherwise.
+ *
+ * `None` when there is no default branch, no branch is checked out, the
+ * checked-out branch is the default branch, or the count could not be
+ * read. Unlike `ahead`, it does not need an
+ * upstream, so a branch that was never pushed still says whether it has
+ * anything a pull request could carry. A daemon older than the field
+ * sends nothing, which reads as `None`.
+ */
+ahead_of_default?: number | null, 
+/**
+ * The remote a push from this workspace would publish to, chosen the
+ * way the push itself chooses it (`origin`, else the branch's remote,
+ * else the only remote). `None` when there is no remote, several and
+ * none of them is `origin`, or no branch is checked out. A daemon older than the field sends nothing,
+ * which a client reads as "unknown", not as "no remote".
+ */
+push_remote?: string | null, };

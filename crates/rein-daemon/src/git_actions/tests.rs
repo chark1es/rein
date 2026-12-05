@@ -219,6 +219,63 @@ fn status_counts_staged_unstaged_and_untracked_paths() {
     assert!(status.is_dirty());
     assert_eq!(status.operation, None);
     assert_eq!(status.default_branch.as_deref(), Some("main"));
+    assert_eq!(
+        status.ahead_of_default, None,
+        "the default branch is not compared with itself"
+    );
+    assert_eq!(status.push_remote, None, "a repository without a remote");
+}
+
+#[test]
+fn status_counts_commits_ahead_of_the_default_branch_without_an_upstream() {
+    let (repo, bare) = repo_with_remote();
+    repo.git(&["push", "origin", "main"]);
+    repo.git(&["fetch", "origin"]);
+    repo.git(&["switch", "-c", "feature/widget"]);
+    assert_eq!(
+        status_blocking(repo.path())
+            .expect("status")
+            .ahead_of_default,
+        Some(0),
+        "a fresh branch has nothing a pull request could carry"
+    );
+    repo.write("a.txt", "first\n");
+    repo.git(&["commit", "-am", "First"]);
+    repo.write("a.txt", "second\n");
+    repo.git(&["commit", "-am", "Second"]);
+
+    let status = status_blocking(repo.path()).expect("status");
+    assert_eq!(status.upstream, None);
+    assert_eq!(
+        status.ahead, 0,
+        "ahead follows the upstream, and there is none"
+    );
+    assert_eq!(status.ahead_of_default, Some(2));
+    assert_eq!(status.push_remote.as_deref(), Some("origin"));
+
+    // The forge's copy of main is the base: a local main that moved ahead
+    // without being pushed does not hide the branch's own commits.
+    repo.git(&["switch", "main"]);
+    repo.write("b.txt", "local only\n");
+    repo.git(&["commit", "-am", "Local main"]);
+    repo.git(&["switch", "feature/widget"]);
+    assert_eq!(
+        status_blocking(repo.path())
+            .expect("status")
+            .ahead_of_default,
+        Some(2)
+    );
+    drop(bare);
+}
+
+#[test]
+fn status_has_no_count_against_the_default_branch_on_a_detached_head() {
+    let repo = Repo::new();
+    let head = repo.head();
+    repo.git(&["checkout", "--detach", &head]);
+    let status = status_blocking(repo.path()).expect("status");
+    assert_eq!(status.branch, None);
+    assert_eq!(status.ahead_of_default, None);
 }
 
 #[test]
