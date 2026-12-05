@@ -9,13 +9,33 @@ host that runs the thread. There is no cached guess and no sample row.
 ## The git button
 
 The button reads the workspace's status (and, for a pull request, the forge)
-and offers one action:
+and offers one action. It decides from one record only, the status's
+**push target**, which the daemon resolves once per status:
+
+- the **remote** a push goes to (`origin`, else the branch's remote, else the
+  only remote) and its **effective push URL** (`git remote get-url --push`,
+  so `pushurl`, `insteadOf` and `pushInsteadOf` apply);
+- the **forge repository** that push URL names. The fetch URL is never used:
+  a remote that fetches from the parent and pushes to a fork names the fork.
+  When a rewrite points the push at a transport that is not a forge (a local
+  mirror path), the configured push URL (`pushurl`, else `url`) names it;
+- the **branch** pushed and the **same-name branch on that remote**, which is
+  where the push's refspec lands, with ahead/behind counted against it (not
+  against the tracking upstream: a branch that tracks `origin/main` is still
+  pushed to `origin/<branch>`);
+- the remote's **default branch**, from `<remote>/HEAD` (then `<remote>/main`
+  or `<remote>/master`), whatever the remote is called, and the commits
+  `HEAD` has that it lacks.
+
+What to offer, whether to ask before pushing the default branch, the pull
+request's repository and base, every dialog the chain hands over to, and the
+pin on every write all come from that record.
 
 | Workspace | Button |
 | --- | --- |
 | uncommitted changes, a forge account, no open PR, not the default branch | **Commit, push & PR** |
 | uncommitted changes, otherwise | **Commit & push** |
-| uncommitted changes, branch behind its upstream or no remote | **Commit** |
+| uncommitted changes, behind the remote branch it pushes to, or no remote | **Commit** |
 | clean, commits the remote lacks, a PR is possible | **Push & create PR** |
 | clean, commits the remote lacks, a PR is open or not possible | **Push** |
 | clean, pushed, commits ahead of the default branch, no PR | **Create PR** |
@@ -23,18 +43,17 @@ and offers one action:
 | a rebase/merge/cherry-pick (named even though it detaches `HEAD`), detached `HEAD`, diverged, behind, no remote, several remotes and none chosen, nothing to do | off, with the reason on hover |
 | a chain that could open a PR while the forge has not answered yet | off for that moment, *Checking the forge…* |
 
-"Commits the remote lacks" is `ahead` of the upstream, or, for a branch that
-was never pushed, `ahead_of_default`: the commits `HEAD` has that
-`origin/<default>` (or the local default branch) lacks. A branch with none is
-not offered a pull request, so a branch ahead of its upstream with nothing the
-base lacks is offered **Push**. "No remote" and "several remotes, none of them
+"Commits the remote lacks" is the push target's `ahead`, or, for a branch that
+was never pushed, its `ahead_of_default`. A branch with nothing the default
+branch lacks is not offered a pull request, so a branch ahead of its remote
+branch with nothing the base lacks is offered **Push**. "No remote" and "several remotes, none of them
 `origin` and no `branch.<name>.remote`" (status `remote_count`) are told apart:
 the second is fixed by setting the branch's upstream, not by adding a remote.
 
-The pull request's repository is the forge repository **on the remote the
-branch pushes to** (status `push_remote`), never simply the first forge remote,
-so the push and the request name the same repository. When that remote is not
-a supported forge, the PR step is off and the menu names the remote. The open
+The pull request's repository is the push target's repository, never a
+separately detected remote, so the push and the request name the same
+repository. When the push URL is not a supported forge, the PR step is off and
+the menu names the remote. The open
 pull request comes from the forge (`by_branch` on that repository); a lookup
 that fails or has no signed-in account only removes the PR step, and the menu
 says why.
@@ -53,22 +72,29 @@ pull request…*, *Writing pull request…*, *Opening pull request…*):
    stops the chain instead.
 2. **Push**: the branch is pushed with an upstream, exactly as **Push** in the
    panel does.
-3. **Pull request**: the forge is asked once more for an open request on the
-   branch (one opened in a browser since the button last looked is shown with
-   **View**, not opened twice). Then the title and body are generated against
-   the default branch, or, with no model, written from the commits (one
+3. **Pull request**: the title and body are generated against the push
+   target's default branch, or, with no model, written from the commits (one
    commit: its subject; several: the thread's title, with the commits and the
-   diff stat in the body), and the request is opened as described under *Pull
-   request*. It is linked to the thread, and the toast has a **View** action.
+   diff stat in the body). Then, right before the open, the forge is asked
+   once more for an open request on the branch: one opened in a browser while
+   the text was being written is shown with **View**, not opened twice, and a
+   forge that refuses the open because one already exists resolves to that
+   request too. The request opens on the push target's repository as
+   described under *Pull request*. It is linked to the thread, and the toast
+   has a **View** action.
 
 **The chain is pinned.** It is decided from one status, and every write in it
-(`GitCommit`, `GitPush`, `ForgeOpenPr`) carries that status's branch and push
-remote as `expect`. The daemon refuses the write before it changes anything
-when the workspace no longer matches: another branch is checked out (an agent
-or a terminal switched it while the message was being written), or a push
-would now go to a different remote. `ForgeOpenPr` also refuses a repository
-that is not on the pinned push remote, so one click can never publish the
-branch to two repositories or move its upstream. The refusal names what moved
+(`GitCommit`, `GitPush`, `ForgeOpenPr`) carries that status's branch and, when
+the chain pushes, its push target's remote and push URL as `expect`; a
+commit-only chain pins only the branch, so a remote it never uses cannot stop
+it. The daemon refuses the write before it changes anything when the
+workspace no longer matches: another branch is checked out (an agent or a
+terminal switched it while the message was being written), a push would now go
+to a different remote, or the remote now pushes to a different URL. With a pin,
+`ForgeOpenPr` opens only on the repository the pinned remote's push URL names
+and refuses any other, so one click can never publish the branch to two
+repositories or move its upstream. A confirmation or a dialog that continues a
+chain carries the same status and pin; it never re-decides from a newer one. The refusal names what moved
 ("the workspace is now on main, not feature, so nothing was committed"). The
 panel's own buttons send no `expect`: they act on whatever is checked out.
 
@@ -80,10 +106,11 @@ the failure runs. The status is read again after every chain.
 
 Off the happy path, three things hand over to a dialog instead of guessing:
 
-- **No base.** The repository has no default branch, so the target is the
+- **No base.** The push remote names no default branch, so the target is the
   person's call. The commit and push stay; the **Create pull request** dialog
-  opens for the rest. (It also opens if a daemon older than the fallback
-  returns no pull request text.)
+  opens for the rest, on the push target's repository and with the chain's
+  pin. (It also opens if a daemon older than the fallback returns no pull
+  request text.)
 - **No message from an older daemon.** A daemon that predates the fallback
   answers empty when generation is off; the panel opens with the chain's own
   button (for example **Commit, push & PR**), *Include unstaged changes* on, a

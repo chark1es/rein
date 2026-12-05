@@ -1,4 +1,4 @@
-import type { ForgePrSummary, ForgeRepoRef, GitThreadStatus } from "@/gen";
+import type { ForgePrSummary, ForgeRepoRef, GitPushTarget, GitThreadStatus } from "@/gen";
 
 /**
  * What the git button does, decided from the workspace's live state.
@@ -108,17 +108,20 @@ export function hasChanges(status: GitThreadStatus): boolean {
   return status.staged.count > 0 || status.unstaged.count > 0 || status.untracked.count > 0;
 }
 
-/** Whether the checked-out branch is the repository's default branch. */
-export function onDefaultBranch(status: GitThreadStatus): boolean {
-  return status.branch !== null && status.branch === status.default_branch;
+/**
+ * Where a push goes, as the daemon resolved it for this status. The button
+ * decides only from this record: never the tracking upstream, never a
+ * separately detected remote. `null` when there is nowhere to push (or the
+ * daemon predates the record).
+ */
+export function pushTarget(status: GitThreadStatus): GitPushTarget | null {
+  return status.push_target ?? null;
 }
 
-/**
- * Whether a push has somewhere to go. A daemon older than `push_remote` sends
- * nothing (`undefined`), which is "unknown": the push itself still answers.
- */
-function hasPushRemote(status: GitThreadStatus): boolean {
-  return status.push_remote !== null;
+/** Whether the checked-out branch is the push remote's default branch. */
+export function onDefaultBranch(status: GitThreadStatus): boolean {
+  const target = pushTarget(status);
+  return target !== null && target.default_branch === target.branch;
 }
 
 /**
@@ -144,12 +147,13 @@ export function canOpenPullRequest(status: GitThreadStatus, forge: ForgeContext)
 }
 
 /**
- * Commits a pull request from this branch would carry. Falls back to `ahead`
- * when the daemon could not count against the default branch.
+ * Commits a pull request from this branch would carry: those the push
+ * remote's default branch lacks, else (no default known) those its own
+ * remote branch lacks, else unknown.
  */
-function commitsForPullRequest(status: GitThreadStatus): number | null {
-  if (typeof status.ahead_of_default === "number") return status.ahead_of_default;
-  return status.upstream ? status.ahead : null;
+function commitsForPullRequest(target: GitPushTarget): number | null {
+  if (typeof target.ahead_of_default === "number") return target.ahead_of_default;
+  return target.remote_branch_exists ? target.ahead : null;
 }
 
 /** The one action the button offers for this state. */
@@ -165,34 +169,32 @@ export function resolveQuickAction(
   if (status.operation !== null) return hint("commit", "operation");
   if (status.branch === null) return hint("commit", "detached");
 
-  const pushable = hasPushRemote(status);
-  const prPossible = pushable && canOpenPullRequest(status, forge);
+  const target = pushTarget(status);
+  const prPossible = target !== null && canOpenPullRequest(status, forge);
   const openPr = openPullRequest(forge);
   // A chain that could end in a pull request waits for the forge's answer
   // rather than offering a shorter chain that silently skips the request.
   const forgePending =
-    pushable && forge.kind === "loading" && !onDefaultBranch(status) && status.behind === 0;
+    target !== null && forge.kind === "loading" && !onDefaultBranch(status) && target.behind === 0;
 
   if (hasChanges(status)) {
-    // A branch behind its upstream would have its push rejected; commit only
-    // and let the menu say why push is off.
-    if (status.behind > 0 || !pushable) return run("commit");
+    // Behind the remote branch the push lands on, a push would be rejected;
+    // commit only and let the menu say why push is off.
+    if (target === null || target.behind > 0) return run("commit");
     if (forgePending) return hint("commitPushPr", "forgeLoading");
     return run(prPossible ? "commit_push_pr" : "commit_push");
   }
 
-  if (status.ahead > 0 && status.behind > 0) {
-    return hint("push", "diverged");
-  }
-  if (status.behind > 0) return hint("push", "behind");
-  if (!pushable) return hint("push", noRemoteReason(status));
+  if (target === null) return hint("push", noRemoteReason(status));
+  if (target.ahead > 0 && target.behind > 0) return hint("push", "diverged");
+  if (target.behind > 0) return hint("push", "behind");
 
   // A pull request needs commits the default branch lacks; a push of commits
   // the base already has (a branch reset to main) is only a push.
-  const commits = commitsForPullRequest(status);
+  const commits = commitsForPullRequest(target);
   const prWorthIt = prPossible && (commits ?? 1) > 0;
 
-  if (!status.upstream) {
+  if (!target.remote_branch_exists) {
     if (commits === 0) {
       if (openPr) return viewPullRequest(openPr.web_url);
       return hint("push", "noCommits");
@@ -201,7 +203,7 @@ export function resolveQuickAction(
     return run(prWorthIt ? "push_pr" : "push");
   }
 
-  if (status.ahead > 0) {
+  if (target.ahead > 0) {
     if (forgePending && (commits ?? 1) > 0) return hint("pushPr", "forgeLoading");
     return run(prWorthIt ? "push_pr" : "push");
   }
@@ -253,13 +255,16 @@ export function buildMenuItems(
 
   const commitReason = common() ?? (status && !hasChanges(status) ? "clean" : null);
 
+  const target = status ? pushTarget(status) : null;
   const pushReason = (() => {
     const blocked = common();
     if (blocked || !status) return blocked ?? "loading";
-    if (!hasPushRemote(status)) return noRemoteReason(status);
-    if (status.behind > 0) return "behind";
-    if (status.upstream && status.ahead === 0) return "nothingToPush";
-    if (!status.upstream && commitsForPullRequest(status) === 0) return "nothingToPush";
+    if (target === null) return noRemoteReason(status);
+    if (target.behind > 0) return "behind";
+    if (target.remote_branch_exists && target.ahead === 0) return "nothingToPush";
+    if (!target.remote_branch_exists && commitsForPullRequest(target) === 0) {
+      return "nothingToPush";
+    }
     return null;
   })();
 
@@ -276,27 +281,27 @@ export function buildMenuItems(
   const prReason = (() => {
     const blocked = common();
     if (blocked || !status) return blocked ?? "loading";
-    if (!hasPushRemote(status)) return noRemoteReason(status);
+    if (target === null) return noRemoteReason(status);
     if (forge.kind === "loading") return "forgeLoading";
     if (forge.kind === "none") return forge.pushRemote ? "forgeElsewhere" : "noForge";
     if (forge.kind === "no_account") return "noAccount";
     if (forge.kind === "error") return "forgeError";
     if (onDefaultBranch(status)) return "onDefault";
-    if (status.behind > 0) return "behind";
-    if ((commitsForPullRequest(status) ?? 1) === 0) return "noCommits";
+    if (target.behind > 0) return "behind";
+    if ((commitsForPullRequest(target) ?? 1) === 0) return "noCommits";
     return null;
   })();
   // Creating a request pushes first when the remote lacks the branch's
   // commits; the daemon checks again, so a stale count only adds a no-op push.
   const needsPush =
-    status !== null && (!status.upstream || status.ahead > 0) && pushReason === null;
+    target !== null && (!target.remote_branch_exists || target.ahead > 0) && pushReason === null;
   items.push({ id: "pr", action: needsPush ? "push_pr" : "pr", disabledReason: prReason });
   return items;
 }
 
 /**
- * Whether running `action` would push to the default branch, which asks for a
- * confirmation first, as T3 Code does.
+ * Whether running `action` would push to the push remote's default branch,
+ * which asks for a confirmation first, as T3 Code does.
  */
 export function pushesToDefaultBranch(
   status: GitThreadStatus | null,

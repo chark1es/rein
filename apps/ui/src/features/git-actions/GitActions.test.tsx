@@ -3,7 +3,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { GitThreadStatus, ThreadSummary } from "@/gen";
+import type { GitPushTarget, GitThreadStatus, ThreadSummary } from "@/gen";
 
 const request = vi.hoisted(() => vi.fn());
 const pushToast = vi.hoisted(() => vi.fn());
@@ -21,6 +21,22 @@ import { GitActions } from "./GitActions";
 
 const EMPTY = { count: 0, paths: [], truncated: false };
 
+const REPO = { forge: "github", base_url: "https://github.com", owner: "acme", repo: "widget" };
+
+const URL = "https://github.com/acme/widget.git";
+
+const TARGET: GitPushTarget = {
+  remote: "origin",
+  url: URL,
+  repo: REPO as GitPushTarget["repo"],
+  branch: "feature/widget",
+  remote_branch_exists: false,
+  ahead: 0,
+  behind: 0,
+  default_branch: "main",
+  ahead_of_default: 0,
+};
+
 const DIRTY: GitThreadStatus = {
   branch: "feature/widget",
   upstream: null,
@@ -31,21 +47,26 @@ const DIRTY: GitThreadStatus = {
   untracked: { count: 1, paths: ["src/new.ts"], truncated: false },
   operation: null,
   default_branch: "main",
-  ahead_of_default: 0,
-  push_remote: "origin",
   remote_count: 1,
+  push_target: TARGET,
 };
 
-const COMMITTED_STATUS: GitThreadStatus = {
-  ...DIRTY,
-  unstaged: EMPTY,
-  untracked: EMPTY,
-  ahead_of_default: 1,
-};
+/** A status with its push target changed. */
+function retarget(status: GitThreadStatus, overrides: Partial<GitPushTarget>): GitThreadStatus {
+  return { ...status, push_target: { ...TARGET, ...status.push_target, ...overrides } };
+}
 
-const PUSHED_STATUS: GitThreadStatus = { ...COMMITTED_STATUS, upstream: "origin/feature/widget" };
+const COMMITTED_STATUS: GitThreadStatus = retarget(
+  { ...DIRTY, unstaged: EMPTY, untracked: EMPTY },
+  { ahead_of_default: 1 },
+);
 
-const REPO = { forge: "github", base_url: "https://github.com", owner: "acme", repo: "widget" };
+const PUSHED_STATUS: GitThreadStatus = retarget(
+  { ...COMMITTED_STATUS, upstream: "origin/feature/widget" },
+  { remote_branch_exists: true },
+);
+
+const PINNED = { branch: "feature/widget", push_remote: "origin", push_url: URL };
 
 const OPEN_PR = {
   repo: REPO,
@@ -197,7 +218,7 @@ describe("GitActions button", () => {
     ]);
     // Every write is pinned to the branch and push remote the chain was
     // decided from; the daemon refuses it once the workspace moves.
-    const pinned = { branch: "feature/widget", push_remote: "origin" };
+    const pinned = PINNED;
     const generate = request.mock.calls.find(
       ([body]) => body.type === "generate_git_commit_message",
     )?.[0];
@@ -297,7 +318,8 @@ describe("GitActions button", () => {
         expect.objectContaining({ title: "acme/widget#12 is already open.", variant: "info" }),
       ),
     );
-    expect(writes()).toEqual(["git_push"]);
+    // The check runs after the text was written, right before the open.
+    expect(writes()).toEqual(["git_push", "generate_pull_request_text"]);
   });
 
   it("asks the forge again when the window regains focus", async () => {
@@ -311,23 +333,68 @@ describe("GitActions button", () => {
     expect(writes()).toEqual([]);
   });
 
-  it("opens the PR on the repository the branch pushes to, not the first remote", async () => {
-    const MIRROR = { ...REPO, repo: "mirror" };
+  it("opens the PR on the repository the push URL names, never a detected remote", async () => {
+    // origin fetches the parent and pushes to a fork: the daemon's push
+    // target names the fork, and that is the only repository used.
+    const FORK = { ...REPO, owner: "alice", repo: "fork" };
+    const forkUrl = "https://github.com/alice/fork.git";
     daemon({
-      status: { ...DIRTY, push_remote: "z-work", remote_count: 2 },
-      remotes: [
-        { remote: "a-mirror", repo: MIRROR, url: "https://github.com/acme/mirror.git" },
-        { remote: "z-work", repo: REPO, url: "https://github.com/acme/widget.git" },
-      ],
+      status: retarget(DIRTY, { repo: FORK as GitPushTarget["repo"], url: forkUrl }),
+      remotes: [{ remote: "origin", repo: REPO, url: "https://github.com/acme/widget.git" }],
     });
     renderButton();
     fireEvent.click(await screen.findByRole("button", { name: "Commit, push & PR" }));
     await waitFor(() => expect(writes()).toContain("forge_open_pr"));
     const open = request.mock.calls.find(([body]) => body.type === "forge_open_pr")?.[0];
     expect(open).toMatchObject({
-      repo: REPO,
-      expect: { branch: "feature/widget", push_remote: "z-work" },
+      repo: FORK,
+      expect: { branch: "feature/widget", push_remote: "origin", push_url: forkUrl },
     });
+    expect(request.mock.calls.some(([body]) => body.type === "forge_detect_repo")).toBe(false);
+  });
+
+  it("keeps the chain's pin when the PR dialog takes over for a missing base", async () => {
+    daemon({ status: retarget(COMMITTED_STATUS, { default_branch: null }) });
+    renderButton();
+    fireEvent.click(await screen.findByRole("button", { name: "Push & create PR" }));
+    // The push ran; the base is the person's call, so the dialog opens.
+    const base = await screen.findByLabelText("Base branch");
+    expect(writes()).toEqual(["git_push"]);
+    fireEvent.change(base, { target: { value: "develop" } });
+    fireEvent.click(screen.getByRole("button", { name: "Open pull request" }));
+    await waitFor(() => expect(writes()).toContain("forge_open_pr"));
+    const open = request.mock.calls.find(([body]) => body.type === "forge_open_pr")?.[0];
+    expect(open).toMatchObject({ repo: REPO, base: "develop", expect: PINNED });
+    expect(request.mock.calls.some(([body]) => body.type === "forge_detect_repo")).toBe(false);
+  });
+
+  it("stops offering a chain when a status re-read fails", async () => {
+    daemon({ status: COMMITTED_STATUS });
+    renderButton();
+    await screen.findByRole("button", { name: "Push & create PR" });
+    const base = request.getMockImplementation();
+    request.mockImplementation(async (body: Body) => {
+      if (body.type === "git_status") throw new Error("the workspace is gone");
+      return base?.(body);
+    });
+    fireEvent.focus(window);
+    const off = await screen.findByRole("button", { name: "Commit" });
+    expect(off.getAttribute("aria-disabled")).toBe("true");
+    fireEvent.click(off);
+    expect(writes()).toEqual([]);
+  });
+
+  it("asks before pushing the push remote's default branch, whatever the remote is called", async () => {
+    daemon({
+      status: retarget(
+        { ...DIRTY, branch: "trunk", default_branch: null },
+        { remote: "work", branch: "trunk", default_branch: "trunk", ahead_of_default: null },
+      ),
+    });
+    renderButton();
+    fireEvent.click(await screen.findByRole("button", { name: "Commit & push" }));
+    expect(await screen.findByText("Push to trunk?")).toBeTruthy();
+    expect(writes()).toEqual([]);
   });
 
   it("names the daemon's refusal when the branch moved mid-chain", async () => {
@@ -353,7 +420,7 @@ describe("GitActions button", () => {
     daemon();
     const base = request.getMockImplementation();
     request.mockImplementation(async (body: Body) => {
-      if (body.type === "forge_detect_repo") {
+      if (body.type === "forge_list_accounts") {
         return new Promise((resolve) => {
           answer = resolve;
         });
@@ -364,8 +431,9 @@ describe("GitActions button", () => {
     const pending = await screen.findByRole("button", { name: "Commit, push & PR" });
     expect(pending.getAttribute("aria-disabled")).toBe("true");
     answer({
-      type: "forge_repos",
-      repos: [{ remote: "origin", repo: REPO, url: "https://github.com/acme/widget.git" }],
+      type: "forge_accounts",
+      accounts: [{ account_id: "a1", forge: "github", base_url: "https://github.com" }],
+      capabilities: [],
     });
     await waitFor(() =>
       expect(
@@ -385,12 +453,10 @@ describe("GitActions button", () => {
 
   it("asks before pushing straight to the default branch", async () => {
     daemon({
-      status: {
-        ...DIRTY,
-        branch: "main",
-        upstream: "origin/main",
-        ahead_of_default: null,
-      },
+      status: retarget(
+        { ...DIRTY, branch: "main", upstream: "origin/main" },
+        { branch: "main", ahead_of_default: null },
+      ),
     });
     renderButton();
     fireEvent.click(await screen.findByRole("button", { name: "Commit & push" }));
@@ -403,7 +469,7 @@ describe("GitActions button", () => {
   });
 
   it("shows why there is nothing to do and runs nothing", async () => {
-    daemon({ status: { ...PUSHED_STATUS, ahead_of_default: 0 }, prs: [] });
+    daemon({ status: retarget(PUSHED_STATUS, { ahead_of_default: 0 }), prs: [] });
     renderButton();
     const button = await screen.findByRole("button", { name: "Commit" });
     await waitFor(() => expect(button.getAttribute("aria-disabled")).toBe("true"));

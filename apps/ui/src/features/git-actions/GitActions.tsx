@@ -50,6 +50,9 @@ import {
 import { type GitActionsApi, gitActionsApi } from "./store";
 import { findOpenPullRequest, useGitRepoState } from "./useGitRepoState";
 
+/** A chain and the status it was decided from. */
+type Pinned = { action: GitChainAction; status: GitThreadStatus };
+
 /** A failure stays up long enough to read what finished and what did not. */
 const FAILURE_TOAST_MS = 15_000;
 
@@ -111,7 +114,6 @@ export function GitActions({
   const threadId = summary.thread_id;
   const repoState = useGitRepoState({
     threadId,
-    workspace: summary.workspace_path,
     activity: `${summary.last_activity}\u0000${summary.agent_state}`,
     enabled: showButton,
     git,
@@ -121,9 +123,10 @@ export function GitActions({
 
   const [phase, setPhase] = useState<ChainPhase | null>(null);
   const running = useRef(false);
-  const [confirming, setConfirming] = useState<GitChainAction | null>(null);
+  /** A chain waiting for "push to the default branch?", with the status it was decided from. */
+  const [confirming, setConfirming] = useState<Pinned | null>(null);
   /** The chain the panel continues once the person writes a message. */
-  const [panelChain, setPanelChain] = useState<GitChainAction | null>(null);
+  const [panelChain, setPanelChain] = useState<Pinned | null>(null);
   const [prDetails, setPrDetails] = useState<GitThreadStatus | null>(null);
 
   const deps: ChainDeps = useMemo(
@@ -244,7 +247,7 @@ export function GitActions({
   );
 
   const report = useCallback(
-    (action: GitChainAction, outcome: ChainOutcome) => {
+    (action: GitChainAction, pinned: GitThreadStatus, outcome: ChainOutcome) => {
       switch (outcome.kind) {
         case "done":
           announce(outcome.done);
@@ -261,9 +264,9 @@ export function GitActions({
           return;
         }
         case "needs_message":
-          // Nothing ran yet: the panel continues the same chain once the
-          // person writes the message the generator did not.
-          setPanelChain(action);
+          // Nothing ran yet: the panel continues the same chain, from the
+          // same status, once the person writes the message.
+          setPanelChain({ action, status: pinned });
           onPanelOpenChange(true);
           return;
         case "needs_pr_details":
@@ -275,15 +278,26 @@ export function GitActions({
     [announce, finishedNote, onPanelOpenChange, shown, t],
   );
 
+  /**
+   * Runs `action` decided from `pinned` (the status the button showed when
+   * it was chosen); a confirmation or the panel hands the same status back,
+   * so a continuation never re-decides from a newer one.
+   */
   const runChain = useCallback(
     async (
       action: GitChainAction,
-      options: { message?: string; includeUnstaged?: boolean; confirmed?: boolean } = {},
+      options: {
+        message?: string;
+        includeUnstaged?: boolean;
+        confirmed?: boolean;
+        pinned?: GitThreadStatus;
+      } = {},
     ) => {
       if (running.current) return;
-      if (!status) return;
-      if (!options.confirmed && pushesToDefaultBranch(status, action)) {
-        setConfirming(action);
+      const pinned = options.pinned ?? status;
+      if (!pinned) return;
+      if (!options.confirmed && pushesToDefaultBranch(pinned, action)) {
+        setConfirming({ action, status: pinned });
         return;
       }
       running.current = true;
@@ -293,8 +307,7 @@ export function GitActions({
           {
             threadId,
             action,
-            status,
-            repo: forge.kind === "ready" ? forge.repo : null,
+            status: pinned,
             ...(options.message ? { message: options.message } : {}),
             ...(options.includeUnstaged === undefined
               ? {}
@@ -303,14 +316,14 @@ export function GitActions({
           setPhase,
         );
         if (outcome.done.pr || outcome.done.existingPr) notifyThreadLinks(threadId);
-        report(action, outcome);
+        report(action, pinned, outcome);
       } finally {
         running.current = false;
         setPhase(null);
         void refresh(true);
       }
     },
-    [deps, forge, refresh, report, status, threadId],
+    [deps, refresh, report, status, threadId],
   );
 
   const quick = resolveQuickAction(status, forge, statusError);
@@ -428,7 +441,7 @@ export function GitActions({
     </fieldset>
   ) : null;
 
-  const confirmBranch = status?.branch ?? "";
+  const confirmBranch = confirming?.status.branch ?? "";
 
   return (
     <>
@@ -447,7 +460,7 @@ export function GitActions({
         {...(panelChain
           ? {
               chain: {
-                label: t(`gitButton.action.${CHAIN_LABEL[panelChain]}`),
+                label: t(`gitButton.action.${CHAIN_LABEL[panelChain.action]}`),
                 notice: t("gitButton.needsMessage"),
                 openSettings: () => {
                   setPanelChain(null);
@@ -459,11 +472,11 @@ export function GitActions({
                   });
                 },
                 run: (message: string, includeUnstaged: boolean) => {
-                  const action = panelChain;
+                  const { action, status: pinned } = panelChain;
                   setPanelChain(null);
                   onPanelOpenChange(false);
                   // The quick action already asked about the default branch.
-                  void runChain(action, { message, includeUnstaged, confirmed: true });
+                  void runChain(action, { message, includeUnstaged, confirmed: true, pinned });
                 },
               },
             }
@@ -495,9 +508,11 @@ export function GitActions({
             </Button>
             <Button
               onClick={() => {
-                const action = confirming;
+                const pending = confirming;
                 setConfirming(null);
-                if (action) void runChain(action, { confirmed: true });
+                if (pending) {
+                  void runChain(pending.action, { confirmed: true, pinned: pending.status });
+                }
               }}
             >
               {t("gitButton.confirm.continue", { branch: confirmBranch })}

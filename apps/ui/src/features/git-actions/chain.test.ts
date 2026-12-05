@@ -13,6 +13,15 @@ import { type ChainDeps, type ChainPhase, NO_MESSAGE, runGitChain } from "./chai
 
 const EMPTY = { count: 0, paths: [], truncated: false };
 
+const REPO: ForgeRepoRef = {
+  forge: "github",
+  base_url: "https://github.com",
+  owner: "acme",
+  repo: "widget",
+};
+
+const URL = "https://github.com/acme/widget.git";
+
 const STATUS: GitThreadStatus = {
   branch: "feature/widget",
   upstream: null,
@@ -23,25 +32,34 @@ const STATUS: GitThreadStatus = {
   untracked: EMPTY,
   operation: null,
   default_branch: "main",
-  ahead_of_default: 0,
-  push_remote: "origin",
   remote_count: 1,
+  push_target: {
+    remote: "origin",
+    url: URL,
+    repo: REPO,
+    branch: "feature/widget",
+    remote_branch_exists: false,
+    ahead: 0,
+    behind: 0,
+    default_branch: "main",
+    ahead_of_default: 0,
+  },
 };
 
-const REPO: ForgeRepoRef = {
-  forge: "github",
-  base_url: "https://github.com",
-  owner: "acme",
-  repo: "widget",
-};
+/** STATUS with its push target changed. */
+function withTarget(overrides: Partial<NonNullable<GitThreadStatus["push_target"]>>) {
+  const target = STATUS.push_target;
+  if (!target) throw new Error("STATUS has a push target");
+  return { ...STATUS, push_target: { ...target, ...overrides } };
+}
 
-const PINNED = { branch: "feature/widget", push_remote: "origin" };
+const PINNED = { branch: "feature/widget", push_remote: "origin", push_url: URL };
 
 const COMMITTED: GitCommitResult = {
   commit: "abc1234def",
   short_commit: "abc1234",
   subject: "Add the widget",
-  status: { ...STATUS, unstaged: EMPTY, ahead_of_default: 1 },
+  status: { ...STATUS, unstaged: EMPTY },
 };
 
 const PUSHED: GitPushResult = {
@@ -100,7 +118,7 @@ describe("runGitChain", () => {
     const phases: ChainPhase[] = [];
     const outcome = await runGitChain(
       api,
-      { threadId: "th_1", action: "commit_push_pr", status: STATUS, repo: REPO },
+      { threadId: "th_1", action: "commit_push_pr", status: STATUS },
       (phase) => phases.push(phase),
     );
     expect(outcome.kind).toBe("done");
@@ -109,32 +127,73 @@ describe("runGitChain", () => {
       "generateCommitMessage(true)",
       `commit(Add the widget,true,${pinned})`,
       `push(true,${pinned})`,
-      "findOpenPr(widget,feature/widget)",
       "generatePullRequest(main)",
+      // Asked right before the open, after the slow generation.
+      "findOpenPr(widget,feature/widget)",
       `openPr(${JSON.stringify(REPO)},Add the widget,It helps.,main,${pinned})`,
     ]);
     expect(phases).toEqual([
       "generating_message",
       "committing",
       "pushing",
-      "checking_pr",
       "generating_pr",
+      "checking_pr",
       "opening_pr",
     ]);
   });
 
-  it("views a request opened since the button last asked instead of opening another", async () => {
+  it("views a request opened while the text was being written instead of opening another", async () => {
     const openPr = vi.fn();
     const api = deps({ findOpenPr: async () => EXISTING, openPr });
     const outcome = await runGitChain(api, {
       threadId: "th_1",
       action: "push_pr",
-      status: { ...STATUS, unstaged: EMPTY, ahead_of_default: 1 },
-      repo: REPO,
+      status: withTarget({ ahead_of_default: 1 }),
     });
     expect(outcome).toEqual({ kind: "done", done: { push: PUSHED, existingPr: EXISTING } });
     expect(openPr).not.toHaveBeenCalled();
-    expect(api.calls.some((call) => call.startsWith("generatePullRequest"))).toBe(false);
+  });
+
+  it("resolves a forge's 'already exists' refusal to the request that exists", async () => {
+    let lookups = 0;
+    const api = deps({
+      findOpenPr: async () => (++lookups === 1 ? null : EXISTING),
+      openPr: async () => {
+        throw new Error("A pull request already exists for acme:feature/widget.");
+      },
+    });
+    const outcome = await runGitChain(api, {
+      threadId: "th_1",
+      action: "pr",
+      status: withTarget({ remote_branch_exists: true, ahead_of_default: 1 }),
+    });
+    expect(outcome).toEqual({ kind: "done", done: { existingPr: EXISTING } });
+  });
+
+  it("pins only the branch for a commit-only chain", async () => {
+    const api = deps();
+    await runGitChain(api, { threadId: "th_1", action: "commit", status: STATUS });
+    expect(api.calls).toContain(
+      `commit(Add the widget,true,${JSON.stringify({
+        branch: "feature/widget",
+        push_remote: null,
+        push_url: null,
+      })})`,
+    );
+  });
+
+  it("hands a push remote with no forge repository or default to the dialog, pin kept", async () => {
+    const noRepo = withTarget({ repo: null });
+    const outcome = await runGitChain(deps(), {
+      threadId: "th_1",
+      action: "push_pr",
+      status: noRepo,
+    });
+    expect(outcome).toMatchObject({ kind: "needs_pr_details", status: noRepo });
+    const noBase = withTarget({ default_branch: null });
+    expect(
+      await runGitChain(deps(), { threadId: "th_1", action: "pr", status: noBase }),
+    ).toMatchObject({ kind: "needs_pr_details", status: noBase });
   });
 
   it("notes plain words when no model could write them", async () => {
@@ -146,7 +205,6 @@ describe("runGitChain", () => {
       threadId: "th_1",
       action: "commit_push_pr",
       status: STATUS,
-      repo: REPO,
     });
     expect(outcome.kind).toBe("done");
     expect(outcome.done.plainText).toEqual({ message: true, pr: true });
@@ -159,12 +217,17 @@ describe("runGitChain", () => {
       threadId: "th_1",
       action: "commit",
       status: STATUS,
-      repo: null,
       message: "  Mine  ",
       includeUnstaged: false,
     });
     expect(generateCommitMessage).not.toHaveBeenCalled();
-    expect(api.calls).toEqual([`commit(Mine,false,${pinned})`]);
+    // A commit-only chain pins the branch, not a remote it never uses.
+    const branchOnly = JSON.stringify({
+      branch: "feature/widget",
+      push_remote: null,
+      push_url: null,
+    });
+    expect(api.calls).toEqual([`commit(Mine,false,${branchOnly})`]);
   });
 
   it("stops at the push and keeps the commit it made", async () => {
@@ -177,7 +240,6 @@ describe("runGitChain", () => {
       threadId: "th_1",
       action: "commit_push_pr",
       status: STATUS,
-      repo: REPO,
     });
     expect(outcome).toEqual({
       kind: "failed",
@@ -200,7 +262,6 @@ describe("runGitChain", () => {
       threadId: "th_1",
       action: "commit_push_pr",
       status: STATUS,
-      repo: REPO,
     });
     expect(outcome).toMatchObject({ kind: "failed", step: "commit", done: {} });
     expect(api.calls.some((call) => call.startsWith("push"))).toBe(false);
@@ -216,7 +277,6 @@ describe("runGitChain", () => {
       threadId: "th_1",
       action: "commit_push",
       status: STATUS,
-      repo: null,
     });
     expect(outcome).toMatchObject({ kind: "failed", step: "commit", done: {} });
     expect(api.calls).toEqual([]);
@@ -228,7 +288,6 @@ describe("runGitChain", () => {
       threadId: "th_1",
       action: "commit_push_pr",
       status: STATUS,
-      repo: REPO,
     });
     expect(outcome).toEqual({ kind: "needs_message", done: {} });
     expect(api.calls).toEqual([]);
@@ -239,8 +298,7 @@ describe("runGitChain", () => {
     const outcome = await runGitChain(api, {
       threadId: "th_1",
       action: "push_pr",
-      status: { ...STATUS, unstaged: EMPTY, ahead_of_default: 1 },
-      repo: REPO,
+      status: withTarget({ ahead_of_default: 1 }),
     });
     expect(outcome).toMatchObject({ kind: "needs_pr_details", done: { push: PUSHED } });
     expect(api.calls.some((call) => call.startsWith("openPr"))).toBe(false);
@@ -249,12 +307,11 @@ describe("runGitChain", () => {
   it("never guesses a base: no default branch hands over to the PR dialog", async () => {
     const generatePullRequest = vi.fn();
     const api = deps({ generatePullRequest });
-    const noDefault = { ...STATUS, unstaged: EMPTY, default_branch: null };
+    const noDefault = withTarget({ default_branch: null });
     const outcome = await runGitChain(api, {
       threadId: "th_1",
       action: "pr",
       status: noDefault,
-      repo: REPO,
     });
     expect(outcome.kind).toBe("needs_pr_details");
     expect(generatePullRequest).not.toHaveBeenCalled();
@@ -270,7 +327,6 @@ describe("runGitChain", () => {
       threadId: "th_1",
       action: "commit_push_pr",
       status: STATUS,
-      repo: REPO,
     });
     expect(outcome).toEqual({
       kind: "failed",
@@ -290,7 +346,6 @@ describe("runGitChain", () => {
       threadId: "th_1",
       action: "commit",
       status: STATUS,
-      repo: null,
       message: "x",
     });
     expect(outcome).toMatchObject({ kind: "failed", error: NO_MESSAGE });

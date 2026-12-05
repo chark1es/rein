@@ -469,14 +469,15 @@ export function CreatePullRequestDialog({
   const api = useMemo(gitActionsApi, []);
   // Only a fresh open seeds the fields. A title that changes, or a status that
   // arrives, must not rewrite text the person is editing.
-  const opening = useRef({
-    title: summary.title,
-    base: status?.default_branch ?? "",
-  });
-  opening.current = {
-    title: summary.title,
-    base: status?.default_branch ?? "",
-  };
+  // With a push target (every daemon that sends one), the request opens on
+  // the repository the branch is pushed to, against that remote's default
+  // branch, and the open is pinned to that branch and remote: the same
+  // record the git button decides from. A daemon without it falls back to
+  // the first detected forge remote, as before.
+  const target = status?.push_target ?? null;
+  const defaultBase = target ? (target.default_branch ?? "") : (status?.default_branch ?? "");
+  const opening = useRef({ title: summary.title, base: defaultBase });
+  opening.current = { title: summary.title, base: defaultBase };
   const [title, setTitle] = useState(opening.current.title);
   const [body, setBody] = useState("");
   const [base, setBase] = useState(opening.current.base);
@@ -504,8 +505,15 @@ export function CreatePullRequestDialog({
     setNoRemote(false);
   }, [open]);
 
+  const targetRepo = target?.repo ?? null;
+  const hasTarget = target !== null;
   useEffect(() => {
     if (!open) return;
+    if (hasTarget) {
+      setRepo(targetRepo);
+      setNoRemote(targetRepo === null);
+      return;
+    }
     let cancelled = false;
     void (async () => {
       try {
@@ -523,7 +531,7 @@ export function CreatePullRequestDialog({
     return () => {
       cancelled = true;
     };
-  }, [open, summary.workspace_path]);
+  }, [open, summary.workspace_path, hasTarget, targetRepo]);
 
   const generate = async () => {
     setGenerating(true);
@@ -560,6 +568,7 @@ export function CreatePullRequestDialog({
         body,
         base.trim(),
         draft,
+        target ? { branch: target.branch, push_remote: target.remote, push_url: target.url } : null,
       );
       pushToast({
         title: t("pullRequest.opened", {
@@ -642,7 +651,7 @@ export function CreatePullRequestDialog({
                 onChange={(event) => setBase(event.target.value)}
               />
               <span className="s">
-                {status !== null && !status.default_branch
+                {status !== null && !defaultBase
                   ? t("pullRequest.baseNoDefault")
                   : t("pullRequest.baseHint")}
               </span>

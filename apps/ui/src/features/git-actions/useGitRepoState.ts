@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { accountsForRepo, type ForgeApi } from "@/features/forge/store";
-import type { ForgePrSummary, ForgeRepoRef, GitThreadStatus } from "@/gen";
+import type { ForgePrSummary, ForgeRepoRef, GitPushTarget, GitThreadStatus } from "@/gen";
 
 import { describeError } from "./chain";
 import type { ForgeContext } from "./logic";
@@ -21,36 +21,26 @@ export async function findOpenPullRequest(
 }
 
 /**
- * Asks the forge what the button needs: the repository on the branch's push
- * remote, whether an account can open a request on it, and the open request
- * for `branch`, if any.
+ * Asks the forge what the button needs about the push target's repository:
+ * whether an account can open a request on it, and the open request for
+ * the branch, if any.
  *
- * The repository is the one on `pushRemote`, the remote the daemon says a push
- * goes to, so the push and the pull request always name the same repository.
- * `undefined` (a daemon older than the field) falls back to the first forge
- * remote, as the daemon's own open does. Nothing is cached across calls.
+ * The repository is the daemon's: the one the push remote's push URL names
+ * (`push_target.repo`). Nothing is detected separately, so the button, the
+ * push and the pull request always name the same repository. Nothing is
+ * cached across calls.
  */
 export async function loadForgeContext(
   forge: ForgeApi,
-  workspace: string,
-  branch: string | null,
-  pushRemote: string | null | undefined,
+  target: GitPushTarget | null,
 ): Promise<ForgeContext> {
-  let repo: ForgeRepoRef | null = null;
+  if (!target) return { kind: "none" };
+  const repo = target.repo;
+  if (!repo) return { kind: "none", pushRemote: target.remote };
   try {
-    const remotes = await forge.detectRepo(workspace);
-    const remote =
-      pushRemote === undefined
-        ? remotes[0]
-        : remotes.find((candidate) => candidate.remote === pushRemote);
-    repo = remote?.repo ?? null;
-    if (!repo) {
-      return remotes.length > 0 && pushRemote ? { kind: "none", pushRemote } : { kind: "none" };
-    }
     const { accounts } = await forge.accounts();
     if (accountsForRepo(accounts, repo).length === 0) return { kind: "no_account", repo };
-    if (!branch) return { kind: "ready", repo, openPr: null };
-    return { kind: "ready", repo, openPr: await findOpenPullRequest(forge, repo, branch) };
+    return { kind: "ready", repo, openPr: await findOpenPullRequest(forge, repo, target.branch) };
   } catch (cause) {
     return { kind: "error", repo, message: describeError(cause) };
   }
@@ -71,16 +61,21 @@ export type GitRepoState = {
 /** Waits this long after the thread's last activity before re-reading status. */
 const ACTIVITY_SETTLE_MS = 600;
 
-/** Which branch and push remote a forge answer was read for. */
-type ForgeKey = { branch: string | null; pushRemote: string | null | undefined };
+/** Which push target a forge answer was read for. */
+type ForgeKey = string;
 
-function sameKey(a: ForgeKey | null, status: GitThreadStatus | null): boolean {
-  return (
-    a !== null &&
-    status !== null &&
-    a.branch === status.branch &&
-    a.pushRemote === status.push_remote
-  );
+function keyOf(status: GitThreadStatus): ForgeKey {
+  const target = status.push_target ?? null;
+  return JSON.stringify([
+    status.branch,
+    target?.remote ?? null,
+    target?.url ?? null,
+    target?.repo ?? null,
+  ]);
+}
+
+function sameKey(key: ForgeKey | null, status: GitThreadStatus | null): boolean {
+  return key !== null && status !== null && key === keyOf(status);
 }
 
 /**
@@ -95,14 +90,12 @@ function sameKey(a: ForgeKey | null, status: GitThreadStatus | null): boolean {
  */
 export function useGitRepoState({
   threadId,
-  workspace,
   activity,
   enabled,
   git,
   forge,
 }: {
   threadId: string;
-  workspace: string;
   /** Changes whenever the thread does something; a status re-read follows. */
   activity: string;
   enabled: boolean;
@@ -120,13 +113,14 @@ export function useGitRepoState({
   const forgeKey = useRef<ForgeKey | null>(null);
 
   const loadForge = useCallback(
-    async (key: ForgeKey) => {
+    async (status: GitThreadStatus) => {
       const seq = ++forgeSeq.current;
+      const key = keyOf(status);
       forgeKey.current = key;
-      const context = await loadForgeContext(forge(), workspace, key.branch, key.pushRemote);
+      const context = await loadForgeContext(forge(), status.push_target ?? null);
       if (seq === forgeSeq.current) setForgeAnswer({ key, context });
     },
-    [forge, workspace],
+    [forge],
   );
 
   const refresh = useCallback(
@@ -137,12 +131,16 @@ export function useGitRepoState({
         if (seq !== statusSeq.current) return next;
         setStatus(next);
         setStatusError(null);
-        if (withForge || !sameKey(forgeKey.current, next)) {
-          void loadForge({ branch: next.branch, pushRemote: next.push_remote });
-        }
+        if (withForge || !sameKey(forgeKey.current, next)) void loadForge(next);
         return next;
       } catch (cause) {
-        if (seq === statusSeq.current) setStatusError(describeError(cause));
+        // A failed read leaves nothing to act on: the last status may no
+        // longer be true, so the button says the status is unavailable
+        // instead of offering a chain decided from it.
+        if (seq === statusSeq.current) {
+          setStatus(null);
+          setStatusError(describeError(cause));
+        }
         return null;
       }
     },

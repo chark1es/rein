@@ -58,7 +58,7 @@ export type ChainDeps = {
   findOpenPr(repo: ForgeRepoRef, branch: string): Promise<ForgePrSummary | null>;
   openPr(
     threadId: string,
-    repo: ForgeRepoRef | null,
+    repo: ForgeRepoRef,
     title: string,
     body: string,
     base: string,
@@ -69,10 +69,12 @@ export type ChainDeps = {
 export type ChainInput = {
   threadId: string;
   action: GitChainAction;
-  /** Status the chain was chosen from; its default branch is the PR base. */
+  /**
+   * Status the chain was chosen from. Its push target is the chain's only
+   * source for where it pushes, the pull request's repository and base, and
+   * the pin on every write.
+   */
   status: GitThreadStatus;
-  /** The forge repository on the push remote, or `null` to let the daemon detect it. */
-  repo: ForgeRepoRef | null;
   /** A message the person wrote; generated when absent. */
   message?: string;
   /** Stage tracked changes and new files first. The button always does. */
@@ -98,8 +100,10 @@ export type ChainOutcome =
   /** No commit message came back (an older daemon with generation off). */
   | { kind: "needs_message"; done: ChainDone }
   /**
-   * The pull request needs words or a base the chain could not supply: the
-   * repository has no default branch, or an older daemon wrote no text.
+   * The pull request needs words, a repository or a base the chain could
+   * not supply: the push remote names no forge repository or no default
+   * branch, or an older daemon wrote no text. `status` is the chain's own,
+   * so the dialog keeps its pin.
    */
   | { kind: "needs_pr_details"; done: ChainDone; status: GitThreadStatus };
 
@@ -119,10 +123,20 @@ export function describeError(cause: unknown): string {
   return NO_MESSAGE;
 }
 
-/** The branch and push remote a chain is pinned to, from the status it was chosen from. */
-export function chainTarget(status: GitThreadStatus): GitTarget | null {
+/**
+ * The pin for a chain, from the status it was chosen from: the branch, and,
+ * only when the chain pushes, the push remote and its push URL. A commit-only
+ * chain is not refused over a remote it never uses.
+ */
+export function chainTarget(status: GitThreadStatus, action: GitChainAction): GitTarget | null {
   if (status.branch === null) return null;
-  return { branch: status.branch, push_remote: status.push_remote ?? null };
+  const target = status.push_target ?? null;
+  const pushes = CHAIN_STEPS[action].some((step) => step !== "commit");
+  return {
+    branch: status.branch,
+    push_remote: pushes ? (target?.remote ?? null) : null,
+    push_url: pushes ? (target?.url ?? null) : null,
+  };
 }
 
 export async function runGitChain(
@@ -133,8 +147,8 @@ export async function runGitChain(
   const steps = CHAIN_STEPS[input.action];
   const includeUnstaged = input.includeUnstaged ?? true;
   const done: ChainDone = {};
-  let status = input.status;
-  const target = chainTarget(input.status);
+  const target = chainTarget(input.status, input.action);
+  const pushTarget = input.status.push_target ?? null;
   if (!target) {
     // resolveQuickAction never offers a chain on a detached HEAD; a stale
     // caller still gets the reason instead of a write against no branch.
@@ -157,7 +171,6 @@ export async function runGitChain(
     onPhase("committing");
     try {
       done.commit = await deps.commit(input.threadId, message, includeUnstaged, target);
-      status = done.commit.status;
     } catch (cause) {
       return { kind: "failed", step: "commit", error: describeError(cause), done };
     }
@@ -167,31 +180,18 @@ export async function runGitChain(
     onPhase("pushing");
     try {
       done.push = await deps.push(input.threadId, true, target);
-      status = done.push.status;
     } catch (cause) {
       return { kind: "failed", step: "push", error: describeError(cause), done };
     }
   }
 
   if (steps.includes("pr")) {
-    // A request opened elsewhere since the button last asked (in a browser,
-    // by an agent) is viewed, not opened twice.
-    if (input.repo) {
-      onPhase("checking_pr");
-      try {
-        const existing = await deps.findOpenPr(input.repo, target.branch);
-        if (existing) {
-          done.existingPr = existing;
-          return { kind: "done", done };
-        }
-      } catch (cause) {
-        return { kind: "failed", step: "pr", error: describeError(cause), done };
-      }
-    }
-    const base = status.default_branch ?? input.status.default_branch;
-    // Without a default branch the target is the person's call, not a guess
-    // at `main`: hand over to the pull request dialog.
-    if (!base) return { kind: "needs_pr_details", done, status };
+    const repo = pushTarget?.repo ?? null;
+    const base = pushTarget?.default_branch ?? null;
+    // Without the push remote's repository or default branch the request's
+    // target is the person's call, not a guess: hand over to the dialog,
+    // which keeps this chain's pin.
+    if (!repo || !base) return { kind: "needs_pr_details", done, status: input.status };
     onPhase("generating_pr");
     let text: { title: string; body: string; fallback?: boolean };
     try {
@@ -199,19 +199,31 @@ export async function runGitChain(
     } catch (cause) {
       return { kind: "failed", step: "pr", error: describeError(cause), done };
     }
-    if (!text.title.trim()) return { kind: "needs_pr_details", done, status };
+    if (!text.title.trim()) return { kind: "needs_pr_details", done, status: input.status };
     if (text.fallback) done.plainText = { ...done.plainText, pr: true };
+    // Generating the text takes a while; a request opened meanwhile (in a
+    // browser, by an agent) is viewed, not opened twice. Asked right before
+    // the open, and again if the open fails, since a forge refuses a second
+    // request for the same branch.
+    onPhase("checking_pr");
+    try {
+      const existing = await deps.findOpenPr(repo, target.branch);
+      if (existing) {
+        done.existingPr = existing;
+        return { kind: "done", done };
+      }
+    } catch (cause) {
+      return { kind: "failed", step: "pr", error: describeError(cause), done };
+    }
     onPhase("opening_pr");
     try {
-      done.pr = await deps.openPr(
-        input.threadId,
-        input.repo,
-        text.title.trim(),
-        text.body,
-        base,
-        target,
-      );
+      done.pr = await deps.openPr(input.threadId, repo, text.title.trim(), text.body, base, target);
     } catch (cause) {
+      const existing = await deps.findOpenPr(repo, target.branch).catch(() => null);
+      if (existing) {
+        done.existingPr = existing;
+        return { kind: "done", done };
+      }
       return { kind: "failed", step: "pr", error: describeError(cause), done };
     }
   }

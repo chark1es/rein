@@ -4270,12 +4270,8 @@ step shown in the button, and keeps each step in a menu beside it. rein now does
 
 - **The choice is a pure function of live state** (`resolveQuickAction`, `buildMenuItems`): git
   status from the daemon, plus the forge's answer for the branch. Two status fields were added
-  for it, both optional on the wire so an older daemon still works: `ahead_of_default` (commits
-  `HEAD` has that `origin/<default>` lacks, so a branch that was never pushed still says whether a
-  pull request could carry anything), `push_remote` (the remote a push would use, chosen exactly
-  as the push chooses it, so a repository without one is offered a commit only) and
-  `remote_count` (so "several remotes, none chosen" is not reported as "no remote"). A missing
-  field reads as "unknown", never as "no".
+  for it, both optional on the wire so an older daemon still works: `push_target` (below) and
+  `remote_count` (so "several remotes, none chosen" is not reported as "no remote").
 - **The client orders the steps; the daemon owns each one.** The chain is the existing requests in
   sequence: `GenerateGitCommitMessage`, `GitCommit` (tracked and new files), `GitPush` (with an
   upstream), `GeneratePullRequestText`, `ForgeOpenPr`. Each already validates, runs hooks, redacts
@@ -4287,16 +4283,24 @@ step shown in the button, and keeps each step in a menu beside it. rein now does
   git's or the forge's message, and adds what had already happened ("Committed abc1234; it was not
   pushed."). Nothing finished is undone: reverting a commit or deleting a pushed branch to tidy up
   after a failed later step would be the surprising, destructive choice.
-- **The chain is pinned to the branch and push remote it was decided from.** Each write
-  (`GitCommit`, `GitPush`, `ForgeOpenPr`) carries `expect: GitTarget { branch, push_remote }`, and
-  the daemon refuses it, before changing anything, once the workspace no longer matches. One rule
+- **One push target per chain, resolved by the daemon.** Status carries `push_target`: the
+  remote a push goes to, its effective push URL (`pushurl`, `insteadOf` applied), the forge
+  repository that URL names (never the fetch URL, so a remote that fetches from the parent and
+  pushes to a fork names the fork; a rewrite to a non-forge transport falls back to the configured
+  push URL), the same-name remote branch the push lands on with ahead/behind against it, and the
+  default branch from that remote's `HEAD`. What the button offers, the default-branch
+  confirmation, the pull request's repository and base, every dialog a chain hands over to, and the
+  pin are all derived from this one record. Separate sources (the tracking upstream for
+  readiness, `origin/HEAD` for the default, the first detected forge remote for the repository)
+  each produced a case where the chain pushed one place and judged or opened another.
+- **The chain is pinned.** Each write (`GitCommit`, `GitPush`, `ForgeOpenPr`) carries `expect:
+  GitTarget { branch, push_remote, push_url }` (remote and URL only when the chain pushes), and the
+  daemon refuses it, before changing anything, once the workspace no longer matches. One rule
   covers every way the workspace can move under a running chain (an agent or a terminal switching
-  branches while the message is written, an upstream repointed to another remote) instead of a
-  guard per path. The pull request's repository is the forge repository on that same push remote
-  (the client picks it by remote name, and `ForgeOpenPr` refuses any other), so one click never
-  publishes to two repositories or moves the upstream. The check runs immediately before each
-  write; a switch in the milliseconds between check and write is not covered, and the next status
-  read shows it.
+  branches while the message is written, an upstream or push URL repointed) instead of a guard per
+  path. A pinned `ForgeOpenPr` opens only on the pinned remote's repository. The check runs
+  immediately before each write; a switch in the milliseconds between check and write is not
+  covered, and the next status read shows it.
 - **One click works out of the box.** Commit & PR messages now default to **Coding agent**,
   following the thread's own agent, the same default titles have; a saved **Off** stays Off. The
   button asks for its text with `fallback: true`: when no model can write it (Off, an agent rein
@@ -4305,8 +4309,10 @@ step shown in the button, and keeps each step in a menu beside it. rein now does
   and the reply says so, which the toast repeats quietly. A model that was asked and failed (a
   timeout, a refused key) stops the chain rather than being papered over. The panel's
   **Generate** never asks for the fallback, so it still leaves the field empty with the mode Off.
-- **The forge is asked again before a pull request is created**, and on focus and menu open, so
-  a request opened in a browser is viewed rather than duplicated. An answer read for another
+- **The forge is asked again right before a pull request is created** (after its text is
+  written), when an open is refused, and on focus and menu open, so a request opened in a browser
+  is viewed rather than duplicated. A failed status read clears the status, so nothing is offered
+  from a state that may no longer hold. An answer read for another
   branch is never shown; while the forge has not answered for the current branch, a chain that
   could end in a pull request waits instead of offering a shorter one.
 - **A dialog appears only off the happy path**: when the repository has no default branch (no
