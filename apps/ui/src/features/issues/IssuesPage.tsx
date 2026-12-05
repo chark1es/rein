@@ -405,8 +405,7 @@ export function IssuesPage() {
     const prior = linearOnly.current;
     const addForge =
       reposReady &&
-      prior !== null &&
-      prior.landed &&
+      prior?.landed === true &&
       prior.key === listingKey &&
       prior.token === queryToken.current;
     linearOnly.current = reposReady ? null : { key: listingKey, token: 0, landed: false };
