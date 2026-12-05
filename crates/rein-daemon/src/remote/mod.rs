@@ -130,19 +130,29 @@ impl RemoteState {
         let data_dir = data_dir.into();
         let client =
             std::sync::Arc::new(ConnectClient::new(data_dir.clone(), identity, proof_key)?);
+        Ok(Self::with_client(data_dir, client, devices))
+    }
+
+    /// Wraps an existing connect client, if it is signed in.
+    pub fn with_client(
+        data_dir: impl Into<std::path::PathBuf>,
+        client: std::sync::Arc<ConnectClient>,
+        devices: std::sync::Arc<DeviceRegistry>,
+    ) -> Option<std::sync::Arc<Self>> {
+        let data_dir = data_dir.into();
         if !client.is_logged_in() {
-            return Ok(None);
+            return None;
         }
         let audit = std::sync::Arc::new(RemoteAudit::new(
             data_dir,
             std::sync::Arc::clone(&client),
             std::sync::Arc::clone(&devices),
         ));
-        Ok(Some(std::sync::Arc::new(Self {
+        Some(std::sync::Arc::new(Self {
             client,
             audit,
             devices,
-        })))
+        }))
     }
 }
 

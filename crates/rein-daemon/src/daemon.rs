@@ -646,19 +646,23 @@ impl DaemonBuilder {
             .devices
             .clone()
             .unwrap_or_else(|| Arc::new(DeviceRegistry::open(self.config.devices_path())));
-        let remote = RemoteState::open(
+        let connect = Arc::new(crate::remote::ConnectClient::new(
             &self.config.data_dir,
             identity.clone(),
             proof_key,
+        )?);
+        let remote = RemoteState::with_client(
+            &self.config.data_dir,
+            Arc::clone(&connect),
             Arc::clone(&devices),
-        )?;
+        );
 
         // The skill registry lives beside the journal and is shared by every
-        // client of this daemon. Sync is only wired when connect is signed in;
-        // the service reports `Offline` otherwise instead of hiding the screen.
-        let sync_api: Option<Arc<dyn rein_skills::SkillSyncApi>> = remote
-            .as_ref()
-            .map(|remote| Arc::clone(&remote.client) as Arc<dyn rein_skills::SkillSyncApi>);
+        // client of this daemon. Skills always get the connect client, signed
+        // in or not: it re-reads the stored session before each sync, so a
+        // `reind login` after the daemon started is seen without a restart.
+        let sync_api: Option<Arc<dyn rein_skills::SkillSyncApi>> =
+            Some(connect as Arc<dyn rein_skills::SkillSyncApi>);
         let skills = Arc::new(
             rein_skills::SkillsService::open(&self.config.data_dir, hosts.local_id(), sync_api)
                 .await
@@ -1307,6 +1311,11 @@ impl Daemon {
         // peer set is stable.
         remote_tasks.push(tokio::spawn(mcp.peers().run_retries()));
         remote_tasks.push(self.account_limits.start_polling());
+        // Follows sign-in changes for the Skills screen and, in managed mode,
+        // keeps each harness's skill folder to the selected skills (ADR-073).
+        remote_tasks.push(tokio::spawn(
+            Arc::clone(&self.skills).run_maintenance(std::time::Duration::from_secs(15)),
+        ));
         remote_tasks.push(tokio::spawn(proxy_usage_ingest_loop(
             Arc::clone(&self.proxy),
             Arc::clone(&self.meter),

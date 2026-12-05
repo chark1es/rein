@@ -112,7 +112,16 @@
     "syncFailed": "スキルを同期できませんでした。",
     "localStillWork": "ローカルのスキルは引き続き使えます。",
     "compareFailed": "それらのバージョンを比較できませんでした。",
-    "pickVersions": "レジストリに残っているバージョンを 2 つ選んでください。"
+    "pickVersions": "レジストリに残っているバージョンを 2 つ選んでください。",
+    "restoreKept_other": "{{count, number}} 件のスキルは移動したままです",
+    "restoreKeptBody": "同じ名前のフォルダーがすでにあります。「移動したスキル」から元に戻すか削除してください。",
+    "manageFailed": "スキル管理をオンにできませんでした。",
+    "unmanageFailed": "スキル管理をオフにできませんでした。",
+    "disabledFailed": {
+      "restore": "{{name}} を元に戻せませんでした。",
+      "import": "{{name}} を取り込めませんでした。",
+      "delete": "{{name}} を削除できませんでした。"
+    }
   },
   "guest": {
     "settingsFailed": "ゲストリンクを変更できませんでした",

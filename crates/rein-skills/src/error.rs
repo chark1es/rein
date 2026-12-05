@@ -39,6 +39,14 @@ pub enum SkillError {
     /// Two different versions claim the same name.
     #[error("{0}")]
     Conflict(String),
+    /// A managed-mode step that cannot run in the current state.
+    #[error("{message}")]
+    Blocked {
+        /// What was refused.
+        message: String,
+        /// What to do instead.
+        hint: String,
+    },
     /// A bundle exceeded a hard limit.
     #[error("{0}")]
     TooLarge(String),
@@ -61,6 +69,7 @@ impl SkillError {
                 "Rename or remove {path} by hand; rein never overwrites a skill it did not install"
             )),
             Self::Secrets(findings) => Some(secret_hint(findings)),
+            Self::Blocked { hint, .. } => Some(hint.clone()),
             Self::NotFound(_) => Some("Refresh the skill list and try again".to_owned()),
             Self::Conflict(_) => {
                 Some("Open the conflict and choose which version to keep".to_owned())
@@ -80,7 +89,9 @@ impl SkillError {
         };
         let code = match self {
             Self::NotFound(_) => ProtoErrorCode::NotFound,
-            Self::UserOwned { .. } | Self::Conflict(_) => ProtoErrorCode::Conflict,
+            Self::UserOwned { .. } | Self::Conflict(_) | Self::Blocked { .. } => {
+                ProtoErrorCode::Conflict
+            }
             Self::Secrets(_) => ProtoErrorCode::Forbidden,
             Self::InvalidSkill { .. } | Self::InvalidSource(_) | Self::TooLarge(_) => {
                 ProtoErrorCode::InvalidRequest

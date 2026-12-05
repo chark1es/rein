@@ -80,7 +80,9 @@ Ownership rules:
 - Removing a skill removes only matching managed copies. Unresolvable files are
   logged and the registry row is tombstoned.
 - Enable/disable is per harness **and per machine**. Disabling uninstalls the
-  managed copy but keeps the registry row; enabling reinstalls it.
+  managed copy but keeps the registry row; enabling reinstalls it. The Skills
+  screen shows this as one menu per skill listing the four harnesses, each with
+  the version of its copy; a copy that differs from the registry is marked.
 
 The registry can add a skill without installing it (`harnesses: []`), which is
 useful when the user only wants the version available on another machine.
@@ -171,9 +173,70 @@ registry and sync again.
 
 ### Offline and signed-out
 
-`SkillsSyncNow` always returns a status. When the daemon has no connect session
-the state is `Offline` with a hint to run `reind login --connect`. Registry and
-installed copies still work locally.
+`SkillsSyncNow` always returns a status. Skill sync runs under the **daemon's**
+rein-connect session, which `reind login --connect <url>` creates on that
+computer; signing in to the app does not sign the daemon in. With no session the
+state is `SignedOut`; when connect cannot be reached it is `Offline`. Registry
+and installed copies still work locally either way.
+
+The daemon always gives the skill service its connect client. The client
+re-reads `connect-credentials.json` before each sync and on each status check,
+because `reind login` and `reind logout` run in a separate process while the
+daemon keeps serving (before ADR-073 the session was read once at startup, so a
+sign-in after the daemon started still showed "not signed in"). `SkillsList`
+returns the current status in `inventory.sync`, and a background check every
+15 seconds publishes a `SyncStatus` event when sign-in changes, so the Skills
+screen follows a sign-in or sign-out without a restart or a manual sync.
+
+## Managed mode
+
+Off by default, and per machine. When it is on, each harness's user skill folder
+holds exactly the skills selected for that harness in rein
+([ADR-073](decisions.md#adr-073-managed-skills-rein-decides-what-each-harness-sees-and-moves-the-rest-aside)).
+
+Turning it on opens a review of every skill folder rein does not manage yet
+(`SkillsManagedPreview`):
+
+| Kind | Meaning | Choices |
+| --- | --- | --- |
+| `new` | No registry skill has this name | Bring in (default), Move aside, Delete |
+| `conflict` | The registry has a different version under this name | Move aside (default), Delete |
+| `in_registry` | The registry has this exact version | Kept: rein takes the folder over and selects it for that harness |
+
+`SkillsSetManaged { enabled: true, import, remove }` rescans first. Ids are a
+hash of path and content version, so a folder that changed after the review is
+moved aside rather than deleted. A delete always needs a confirmation that names
+the folders.
+
+**Moved aside** means the folder (or, for a symbolic link, only the link) is
+renamed into `<data_dir>/skills/disabled/<id>/` beside a JSON record of its
+original path and harnesses. Nothing is lost: `SkillsDisabledAction` restores it
+(only while the mode is off), imports it into the registry (installing it for
+the harnesses it came from) or deletes it. `inventory.disabled` lists them.
+
+While the mode is on the daemon sweeps every 15 seconds:
+
+- a folder that appears in a harness folder is moved aside;
+- a selected skill whose managed copy is missing is installed again;
+- rein's own copy of a skill no harness on that folder selects is removed.
+
+The sweep never deletes a folder rein did not install. Imports always take the
+folder over while the mode is on.
+
+Turning it off moves every moved-aside folder back. If a folder with the same
+name now exists, that entry stays under Moved aside and the UI says how many.
+Skills selected in rein stay installed as ordinary managed copies.
+
+Limits:
+
+- Only user roots are managed. Project folders (`.claude/skills`,
+  `.agents/skills`, `.opencode/skills`) are left alone.
+- Hidden folders such as Codex's `.system` are never moved, and only folders
+  directly under the root are considered; a nested skill is not seen.
+- OpenCode also reads Claude Code's and the shared `.agents` skill folders, so a
+  skill selected for Claude Code is visible to OpenCode as well.
+- Skills that come from a harness plugin live outside the user root and are not
+  affected.
 
 ## Wire protocol
 
@@ -187,8 +250,11 @@ Requests are the `skills_*` family in `rein-protocol`:
   `SkillsResolveConflict` implement import and conflict handling.
 - `SkillsDiff` compares any two stored versions by path.
 - `SkillsSyncNow` runs one push/pull cycle.
+- `SkillsManagedPreview`, `SkillsSetManaged` and `SkillsDisabledAction`
+  implement managed mode.
 
 Responses are `Skills`, `SkillAdded`, `SkillDetail`, `SkillsImportPreview`,
+`SkillsManagedPreview`,
 `SkillConflicts`, `SkillDiff` and `SkillSyncStatus`. `SkillsChanged` is a
 transient event carrying the daemon's host id; `SyncStatus` is the transient
 result of a background sync. Neither is written to the thread journal: a client

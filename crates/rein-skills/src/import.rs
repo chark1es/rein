@@ -127,7 +127,7 @@ async fn classify(
     }
 }
 
-fn candidate_id(path: &Path, version: &str) -> String {
+pub(crate) fn candidate_id(path: &Path, version: &str) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(path.to_string_lossy().as_bytes());
     hasher.update(b"\0");

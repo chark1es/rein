@@ -161,7 +161,11 @@
       "offlineDetail": "ローカルのスキルは引き続き使えます。デーモンがオンラインになると同期が再開します。",
       "idleDetail": "同期を 1 回実行して、ローカルの変更を公開し、共有レジストリを取得します。",
       "conflicts_other": "解決が必要な競合が {{count, number}} 件あります。",
-      "syncNow": "今すぐ同期"
+      "syncNow": "今すぐ同期",
+      "signedOut": "未サインイン",
+      "signedOutApp": "このアプリはサインイン済みですが、スキルはこのコンピューターのデーモンから同期され、デーモンはまだサインインしていません。",
+      "signedOutDaemon": "このコンピューターは rein-connect にサインインしていません。",
+      "signedOutHint": "そのコンピューターで <code>{{command}}</code> を実行してください。スキルはこのまま使えます。サインインするとこのページは自動で更新されます。"
     },
     "found": {
       "one": "{{name}} は harness のフォルダーにありますが、rein では管理されていません。",
@@ -191,12 +195,16 @@
     },
     "row": {
       "conflicts_other": "競合 {{count, number}} 件",
-      "installs_other": "harness {{count, number}} 件中 {{installed, number}} 件 · {{source}}",
-      "toggle": "{{harness}} の {{skill}}",
       "noDirectory": "{{harness}} にはこのホスト上のスキルディレクトリがありません",
-      "version": "{{harness}} · {{version}}",
       "notInstalled": "未インストール",
-      "missingCopy": "レジストリでは有効ですが、管理されたコピーが見つかりません"
+      "harnessesAll": "すべての harness",
+      "harnessesNone": "harness なし",
+      "harnessesCount_other": "harness {{count, number}} 件",
+      "harnessesFor": "{{skill}} の harness: {{harnesses}}",
+      "driftTitle": "バージョンが異なる harness があります",
+      "driftFor": "{{harness}} は {{version}}、rein は {{current}} です",
+      "noFolder": "フォルダーなし",
+      "missing": "見つかりません"
     },
     "directories": {
       "title": "Harness のディレクトリ",
@@ -204,6 +212,48 @@
       "noUserRoot": "ユーザーのスキルディレクトリなし",
       "detected": "検出済み",
       "notInstalled": "未インストール"
+    },
+    "managed": {
+      "title": "スキルフォルダーを rein で管理",
+      "body": "各 harness には、ここで選んだスキルだけが表示されます。rein が管理していないフォルダーは削除せず、別の場所へ移動します。",
+      "offTitle": "スキルフォルダーの管理をやめますか？",
+      "offBody_other": "rein が移動したスキル {{count, number}} 件を元のフォルダーに戻します。ここで選んだスキルはインストールされたままです。",
+      "offBodyNone": "ここで選んだスキルはインストールされたままです。harness に新しく追加されたフォルダーには手を加えません。",
+      "offConfirm": "管理をやめる"
+    },
+    "review": {
+      "title": "スキルフォルダーを rein に任せる",
+      "description": "以後、各 harness には rein で選んだスキルだけが表示されます。rein がまだ管理していないフォルダーごとに扱いを選んでください。",
+      "scanning": "harness のフォルダーをスキャンしています…",
+      "none": "すべてのスキルフォルダーはすでに rein が管理しています。",
+      "failed": "harness のフォルダーをスキャンできませんでした。",
+      "import": "取り込む",
+      "disable": "移動する",
+      "remove": "削除",
+      "choiceFor": "{{name}} の扱い",
+      "kept": "rein に登録済み · そのまま",
+      "conflict": "rein に同じ名前の別バージョンがあります。取り込むには競合ビューを使ってください。",
+      "link": "リンクされたフォルダー: リンクだけを移動します",
+      "summaryImport_other": "{{count, number}} 件を取り込み",
+      "summaryDisable_other": "{{count, number}} 件を移動",
+      "summaryRemove_other": "{{count, number}} 件を削除",
+      "confirm": "オンにする",
+      "working": "適用しています…",
+      "deleteTitle_other": "スキルフォルダー {{count, number}} 件を削除しますか？",
+      "deleteBody": "{{names}} をディスクから削除します。元に戻せません。リンクされたフォルダーはリンクだけを削除します。",
+      "deleteConfirm": "削除してオンにする"
+    },
+    "disabled": {
+      "title": "移動したスキル",
+      "aside": "harness からは見えません。元に戻すか、rein に取り込めます。",
+      "asideManaged": "rein がフォルダーを管理している間、harness からは見えません。",
+      "import": "取り込む",
+      "restore": "元に戻す",
+      "delete": "{{name}} を削除",
+      "deleteTitle": "{{name}} を削除しますか？",
+      "deleteBody": "{{path}} にあったフォルダーを削除します。元に戻せません。",
+      "deleteLinkBody": "{{path}} にあったリンクを削除します。リンク先のフォルダーは残ります。",
+      "deleteConfirm": "削除"
     }
   }
 }

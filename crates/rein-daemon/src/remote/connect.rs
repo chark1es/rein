@@ -278,6 +278,36 @@ impl ConnectClient {
         self.credentials().is_some()
     }
 
+    /// Re-reads the stored session, picking up a `reind login` or `reind
+    /// logout` that ran in another process after this client was built.
+    /// Returns whether the session changed. An unreadable file keeps the
+    /// session this client already has.
+    pub fn reload_credentials(&self) -> bool {
+        let stored = match Credentials::load(&self.data_dir) {
+            Ok(stored) => stored,
+            Err(error) => {
+                tracing::debug!(%error, "could not re-read the connect session");
+                return false;
+            }
+        };
+        let mut current = self
+            .credentials
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *current == stored {
+            return false;
+        }
+        if let Some(credentials) = &stored {
+            *self
+                .connect_url
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                Some(credentials.connect_url.clone());
+        }
+        *current = stored;
+        true
+    }
+
     /// The machine id, when signed in as a daemon.
     pub fn machine_id(&self) -> Option<String> {
         self.credentials().and_then(|credentials| {
@@ -967,6 +997,11 @@ impl rein_skills::SkillSyncApi for ConnectClient {
             .await
             .map_err(|error| rein_skills::SkillError::Sync(error.to_string()))
     }
+
+    fn signed_in(&self) -> bool {
+        self.reload_credentials();
+        self.is_logged_in()
+    }
 }
 
 async fn decode<T: DeserializeOwned>(response: reqwest::Response, what: &str) -> Result<T> {
@@ -1027,6 +1062,45 @@ mod tests {
                 .unwrap();
         assert!(!client.is_logged_in());
         assert!(client.machine_id().is_none());
+    }
+
+    // Regression: skill sync read the session once, when the daemon started.
+    // `reind login` runs in another process, so a sign-in after startup kept
+    // the Skills screen saying the daemon was not signed in.
+    #[test]
+    fn skill_sync_sees_a_session_stored_by_another_process() {
+        use rein_skills::SkillSyncApi as _;
+        let dir = tempfile::tempdir().unwrap();
+        let identity = DeviceIdentity::generate().unwrap();
+        let daemon =
+            ConnectClient::new(dir.path(), identity.clone(), ProofKey::ephemeral(identity))
+                .unwrap();
+        assert!(!daemon.signed_in());
+
+        // What `reind login` writes from its own process.
+        let token = |label: &str| format!("{label}-{}", uuid::Uuid::now_v7().simple());
+        Credentials {
+            connect_url: "https://connect.example.com".into(),
+            user_id: "user-1".into(),
+            device_id: "device-1".into(),
+            machine_id: "machine-1".into(),
+            access_token: token("access"),
+            refresh_token: token("refresh"),
+            expires_at: Utc::now().timestamp() + 600,
+            token_type: "Bearer".into(),
+        }
+        .save(dir.path())
+        .unwrap();
+        assert!(daemon.signed_in());
+        assert_eq!(daemon.machine_id().as_deref(), Some("machine-1"));
+        assert_eq!(
+            daemon.public_base_url().as_deref(),
+            Some("https://connect.example.com")
+        );
+
+        // And what `reind logout` removes.
+        Credentials::remove(dir.path()).unwrap();
+        assert!(!daemon.signed_in());
     }
 
     fn stored(path: &Path) -> DeviceIdentity {

@@ -26,6 +26,9 @@ pub(super) fn matches(request: &ClientRequest) -> bool {
             | ClientRequest::SkillsResolveConflict { .. }
             | ClientRequest::SkillsSyncNow
             | ClientRequest::SkillsDiff { .. }
+            | ClientRequest::SkillsManagedPreview { .. }
+            | ClientRequest::SkillsSetManaged { .. }
+            | ClientRequest::SkillsDisabledAction { .. }
     )
 }
 
@@ -177,6 +180,48 @@ pub(super) async fn handle(
                 .diff(&skill_id, from_version.as_deref(), to_version.as_deref())
                 .await
                 .map(|diff| ResponseBody::SkillDiff { diff })
+                .map_err(rein_skills::SkillError::into_proto)
+        }
+        ClientRequest::SkillsManagedPreview { host } => {
+            if let Some(error) = conn.local_host_error(&host) {
+                return Err(error);
+            }
+            conn.state
+                .skills
+                .managed_preview()
+                .await
+                .map(|preview| ResponseBody::SkillsManagedPreview { preview })
+                .map_err(rein_skills::SkillError::into_proto)
+        }
+        ClientRequest::SkillsSetManaged {
+            host,
+            enabled,
+            import,
+            remove,
+        } => {
+            if let Some(error) = conn.local_host_error(&host) {
+                return Err(error);
+            }
+            conn.state
+                .skills
+                .set_managed(enabled, &import, &remove)
+                .await
+                .map(|inventory| ResponseBody::Skills { inventory })
+                .map_err(rein_skills::SkillError::into_proto)
+        }
+        ClientRequest::SkillsDisabledAction {
+            host,
+            entry_id,
+            action,
+        } => {
+            if let Some(error) = conn.local_host_error(&host) {
+                return Err(error);
+            }
+            conn.state
+                .skills
+                .disabled_action(&entry_id, action)
+                .await
+                .map(|inventory| ResponseBody::Skills { inventory })
                 .map_err(rein_skills::SkillError::into_proto)
         }
         other => Err(crate::server::not_implemented(&other)),

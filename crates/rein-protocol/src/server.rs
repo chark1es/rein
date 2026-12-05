@@ -483,6 +483,11 @@ pub enum ResponseBody {
         /// Candidates and conflict counts.
         preview: crate::skills::SkillImportPreview,
     },
+    /// The skill folders managed mode would move aside.
+    SkillsManagedPreview {
+        /// Folders rein does not manage yet.
+        preview: crate::skills::SkillManagedPreview,
+    },
     /// A diff between two skill versions.
     SkillDiff {
         /// Changed files.

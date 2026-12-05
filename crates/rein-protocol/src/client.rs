@@ -897,6 +897,39 @@ pub enum ClientRequest {
     },
     /// Push local changes to connect and apply remote changes.
     SkillsSyncNow,
+    /// List the skill folders rein does not manage, for the managed-mode
+    /// review (ADR-073). Reads only.
+    SkillsManagedPreview {
+        /// Host whose harness directories to scan.
+        host: HostId,
+    },
+    /// Turn managed mode on or off (ADR-073).
+    ///
+    /// On: `import` candidates are brought into rein, `remove` candidates are
+    /// deleted, and every other folder rein does not manage is moved aside
+    /// (reversible). An id whose folder changed since the preview is moved
+    /// aside, never deleted. Off: moved-aside folders go back where they were.
+    SkillsSetManaged {
+        /// Host that owns the harness directories.
+        host: HostId,
+        /// The new mode.
+        enabled: bool,
+        /// Foreign ids from [`ResponseBody::SkillsManagedPreview`] to import.
+        #[serde(default)]
+        import: Vec<String>,
+        /// Foreign ids to delete. Ignored when turning the mode off.
+        #[serde(default)]
+        remove: Vec<String>,
+    },
+    /// Restore, import or delete one skill rein moved aside.
+    SkillsDisabledAction {
+        /// Host that owns the harness directories.
+        host: HostId,
+        /// [`crate::skills::SkillDisabledEntry::id`].
+        entry_id: String,
+        /// What to do.
+        action: crate::skills::SkillDisabledAction,
+    },
     /// Compare two versions of one skill.
     SkillsDiff {
         /// Host that owns the registry.
@@ -2206,6 +2239,9 @@ impl ClientRequest {
             | Self::SkillsImportCommit { .. }
             | Self::SkillsResolveConflict { .. }
             | Self::SkillsSyncNow
+            | Self::SkillsManagedPreview { .. }
+            | Self::SkillsSetManaged { .. }
+            | Self::SkillsDisabledAction { .. }
             | Self::AddProxyProfile { .. }
             | Self::UpdateProxyProfile { .. }
             | Self::RemoveProxyProfile { .. }

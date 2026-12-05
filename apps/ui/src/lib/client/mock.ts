@@ -64,6 +64,7 @@ import type {
   ServerFrame,
   SkillConflict,
   SkillDiff,
+  SkillForeignEntry,
   SkillImportPreview,
   SkillInstallState,
   SkillInventory,
@@ -1383,6 +1384,9 @@ function buildSkillInventory(): SkillInventory {
         project_root: null,
       },
     ],
+    sync: mockSyncStatus(),
+    managed: false,
+    disabled: [],
   };
 }
 
@@ -4568,6 +4572,10 @@ class MockDaemon {
           );
           skill.version = candidate.version;
           skill.description = candidate.description;
+          // The copies hold the scanned version too, so the row shows no drift.
+          skill.installs = skill.installs.map((entry) =>
+            entry.version ? { ...entry, version: candidate.version } : entry,
+          );
           this.skillInventory = {
             ...this.skillInventory,
             skills: [...this.skillInventory.skills, skill].sort((left, right) =>
@@ -4601,6 +4609,117 @@ class MockDaemon {
           );
         }
         this.ok(id, { type: "ack" });
+        this.emitGlobal({ type: "skills_changed", host: "atlas", at: iso() });
+        return;
+      }
+      case "skills_managed_preview": {
+        const preview = buildSkillImportPreview(
+          new Set(this.skillInventory.skills.map((skill) => skill.name)),
+          this.adoptedSkillPaths,
+        );
+        this.skillPreview = preview;
+        const foreign: SkillForeignEntry[] = preview.candidates
+          .filter((candidate) => !candidate.managed)
+          .map((candidate) => ({
+            id: candidate.id,
+            name: candidate.name,
+            description: candidate.description,
+            version: candidate.version,
+            path: candidate.source_path,
+            harnesses: [candidate.harness],
+            link: false,
+            kind: candidate.conflict ? "conflict" : candidate.duplicate ? "in_registry" : "new",
+          }));
+        this.ok(id, { type: "skills_managed_preview", preview: { foreign } });
+        return;
+      }
+      case "skills_set_managed": {
+        const preview = this.skillPreview ?? buildSkillImportPreview();
+        let disabled = this.skillInventory.disabled;
+        let skills = this.skillInventory.skills;
+        if (request.enabled) {
+          for (const candidate of preview.candidates) {
+            if (candidate.managed) continue;
+            this.adoptedSkillPaths.add(candidate.source_path);
+            if (request.remove.includes(candidate.id)) continue;
+            if (candidate.duplicate) continue;
+            if (request.import.includes(candidate.id) && !candidate.conflict) {
+              const skill = skillFromSource(
+                { type: "harness_dir", harness: candidate.harness, path: candidate.source_path },
+                candidate.name,
+                [candidate.harness],
+              );
+              skill.version = candidate.version;
+              skill.description = candidate.description;
+              // The copies hold the scanned version too, so the row shows no drift.
+              skill.installs = skill.installs.map((entry) =>
+                entry.version ? { ...entry, version: candidate.version } : entry,
+              );
+              skills = [...skills, skill].sort((left, right) =>
+                left.name.localeCompare(right.name),
+              );
+              continue;
+            }
+            disabled = [
+              ...disabled,
+              {
+                id: `sd_${candidate.id}`,
+                name: candidate.name,
+                description: candidate.description,
+                harnesses: [candidate.harness],
+                original_path: candidate.source_path,
+                link: false,
+                disabled_at: iso(),
+              },
+            ];
+          }
+        } else {
+          for (const entry of disabled) this.adoptedSkillPaths.delete(entry.original_path);
+          disabled = [];
+        }
+        this.skillInventory = {
+          ...this.skillInventory,
+          skills,
+          disabled,
+          managed: request.enabled,
+        };
+        this.ok(id, { type: "skills", inventory: this.skillInventory });
+        this.emitGlobal({ type: "skills_changed", host: "atlas", at: iso() });
+        return;
+      }
+      case "skills_disabled_action": {
+        const entry = this.skillInventory.disabled.find((item) => item.id === request.entry_id);
+        if (!entry) {
+          this.err(id, "not_found", "That skill is no longer set aside.", "Refresh the list.");
+          return;
+        }
+        if (request.action === "restore" && this.skillInventory.managed) {
+          this.err(
+            id,
+            "conflict",
+            `${entry.name} cannot go back while rein manages the skill folders`,
+            "Bring it into rein, or turn off managed skills first",
+          );
+          return;
+        }
+        let skills = this.skillInventory.skills;
+        if (request.action === "import") {
+          const harness = entry.harnesses[0] ?? "claude_code";
+          const skill = skillFromSource(
+            { type: "harness_dir", harness, path: entry.original_path },
+            entry.name,
+            entry.harnesses,
+          );
+          skill.description = entry.description;
+          skills = [...skills, skill].sort((left, right) => left.name.localeCompare(right.name));
+        }
+        if (request.action === "restore") this.adoptedSkillPaths.delete(entry.original_path);
+        this.skillInventory = {
+          ...this.skillInventory,
+          skills,
+          disabled: this.skillInventory.disabled.filter((item) => item.id !== entry.id),
+        };
+        this.ok(id, { type: "skills", inventory: this.skillInventory });
         this.emitGlobal({ type: "skills_changed", host: "atlas", at: iso() });
         return;
       }

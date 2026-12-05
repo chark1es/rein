@@ -8,7 +8,9 @@
 //! - [`install`] owns the four harness layouts and the `.rein-managed` marker;
 //! - [`import`] previews and commits skills already on disk;
 //! - [`secret`] refuses to upload credentials;
-//! - [`sync`] speaks the connect push/pull protocol.
+//! - [`sync`] speaks the connect push/pull protocol;
+//! - [`managed`] moves folders rein does not manage aside when managed mode
+//!   is on (ADR-073).
 //!
 //! [`SkillsService`] is the object the daemon holds. It is the only place that
 //! mutates the registry and installed copies, so every change emits exactly one
@@ -20,19 +22,22 @@ pub mod error;
 pub mod frontmatter;
 pub mod import;
 pub mod install;
+pub mod managed;
 pub mod model;
 pub mod secret;
 pub mod source;
 pub mod store;
 pub mod sync;
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use chrono::Utc;
 use rein_protocol::{
     HarnessKind, HostId, SkillConflict, SkillConflictResolution, SkillDetail, SkillDiff,
-    SkillImportPreview, SkillInstallState, SkillInventory, SkillSource, SkillSummary,
+    SkillDisabledAction, SkillForeignEntry, SkillForeignKind, SkillImportPreview,
+    SkillInstallState, SkillInventory, SkillManagedPreview, SkillSource, SkillSummary,
     SkillSyncState, SkillSyncStatus,
 };
 use tokio::sync::broadcast;
@@ -63,6 +68,10 @@ pub struct SkillsService {
     sync_api: Option<Arc<dyn SkillSyncApi>>,
     notify: broadcast::Sender<SkillNotice>,
     status: RwLock<SkillSyncStatus>,
+    stash: managed::Stash,
+    /// Serialises every change to the harness directories, so the managed
+    /// sweep never sees a copy whose install row is not written yet.
+    fs: tokio::sync::Mutex<()>,
 }
 
 impl std::fmt::Debug for SkillsService {
@@ -98,6 +107,22 @@ impl SkillsService {
         let registry = store::Registry::open(data_dir).await?;
         let machine_id = registry.machine_id().await?;
         let (notify, _) = broadcast::channel(64);
+        let idle = SkillSyncStatus {
+            state: SkillSyncState::Idle,
+            last_sync: None,
+            pushed: 0,
+            pulled: 0,
+            conflicts: 0,
+            etag: None,
+            message: None,
+            hint: None,
+        };
+        let signed_in = sync_api.as_ref().is_some_and(|api| api.signed_in());
+        let status = if signed_in {
+            idle
+        } else {
+            signed_out_status(&idle)
+        };
         Ok(Self {
             registry,
             layouts,
@@ -105,16 +130,9 @@ impl SkillsService {
             host,
             sync_api,
             notify,
-            status: RwLock::new(SkillSyncStatus {
-                state: SkillSyncState::Idle,
-                last_sync: None,
-                pushed: 0,
-                pulled: 0,
-                conflicts: 0,
-                etag: None,
-                message: None,
-                hint: None,
-            }),
+            status: RwLock::new(status),
+            stash: managed::Stash::new(data_dir),
+            fs: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -139,6 +157,38 @@ impl SkillsService {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+
+    /// Whether this daemon can reach a rein-connect session right now.
+    fn signed_in(&self) -> bool {
+        self.sync_api.as_ref().is_some_and(|api| api.signed_in())
+    }
+
+    /// Re-reads the connect session and, when sign-in changed since the last
+    /// look, publishes the new status. Returns the current status.
+    pub fn refresh_session(&self) -> SkillSyncStatus {
+        let signed_in = self.signed_in();
+        let current = self.sync_status();
+        let next = match (signed_in, current.state) {
+            // A running sync reports its own outcome.
+            (_, SkillSyncState::Syncing) | (false, SkillSyncState::SignedOut) => return current,
+            (false, _) => signed_out_status(&current),
+            (true, SkillSyncState::SignedOut) => SkillSyncStatus {
+                state: SkillSyncState::Idle,
+                message: None,
+                hint: None,
+                ..current
+            },
+            (true, _) => return current,
+        };
+        self.set_status(next.clone());
+        self.emit_sync(next.clone());
+        next
+    }
+
+    /// Whether managed mode is on for this machine.
+    pub async fn managed(&self) -> Result<bool, SkillError> {
+        Ok(self.registry.state(managed::MODE_KEY).await?.as_deref() == Some("1"))
     }
 
     /// The registry and the install matrix.
@@ -175,6 +225,14 @@ impl SkillsService {
                         .as_ref()
                         .map(|path| path.display().to_string()),
                 })
+                .collect(),
+            sync: Some(self.refresh_session()),
+            managed: self.managed().await?,
+            disabled: self
+                .stash
+                .list()
+                .iter()
+                .map(managed::StashRecord::to_entry)
                 .collect(),
         })
     }
@@ -232,6 +290,15 @@ impl SkillsService {
         if let Some(name) = name_override.filter(|name| !name.trim().is_empty()) {
             model::rename_bundle(&mut loaded.bundle, name)?;
         }
+        let _fs = self.fs.lock().await;
+        self.add_loaded(loaded, harnesses).await
+    }
+
+    async fn add_loaded(
+        &self,
+        loaded: source::LoadedSource,
+        harnesses: &[HarnessKind],
+    ) -> Result<SkillSummary, SkillError> {
         if loaded.bundle.manifest.name.trim().is_empty() {
             return Err(SkillError::InvalidSkill {
                 path: "SKILL.md".to_owned(),
@@ -295,6 +362,7 @@ impl SkillsService {
     ) -> Result<SkillSummary, SkillError> {
         let existing = self.registry.get(skill_id).await?;
         let loaded = source::load_source_async(source).await?;
+        let _fs = self.fs.lock().await;
         if loaded.bundle.version() == existing.version {
             return self.summary_now(&existing).await;
         }
@@ -309,6 +377,7 @@ impl SkillsService {
 
     /// Removes a skill and only its managed copies.
     pub async fn remove(&self, skill_id: &str) -> Result<(), SkillError> {
+        let _fs = self.fs.lock().await;
         let record = self.registry.get(skill_id).await?;
         self.uninstall_managed(&record.id).await?;
         self.registry.remove(&record.id, Utc::now()).await?;
@@ -347,6 +416,7 @@ impl SkillsService {
         harness: HarnessKind,
         enabled: bool,
     ) -> Result<SkillSummary, SkillError> {
+        let _fs = self.fs.lock().await;
         let record = self.registry.get(skill_id).await?;
         let layout = self
             .layout(harness)
@@ -395,6 +465,18 @@ impl SkillsService {
     /// keeps the copy current. Returns how many candidates were imported plus
     /// adopted.
     pub async fn import_commit(
+        &self,
+        candidate_ids: &[String],
+        manage: bool,
+    ) -> Result<u32, SkillError> {
+        let _fs = self.fs.lock().await;
+        // In managed mode a folder rein does not own is moved aside by the
+        // next sweep, so an import always takes the folder over.
+        let manage = manage || self.managed().await?;
+        self.import_commit_locked(candidate_ids, manage).await
+    }
+
+    async fn import_commit_locked(
         &self,
         candidate_ids: &[String],
         manage: bool,
@@ -495,6 +577,7 @@ impl SkillsService {
         conflict_id: &str,
         resolution: SkillConflictResolution,
     ) -> Result<(), SkillError> {
+        let _fs = self.fs.lock().await;
         let row = self.registry.conflict(conflict_id).await?;
         if row.resolved {
             return Ok(());
@@ -569,21 +652,19 @@ impl SkillsService {
 
     /// Pushes and pulls through connect.
     pub async fn sync_now(&self) -> Result<SkillSyncStatus, SkillError> {
-        let Some(api) = self.sync_api.clone() else {
-            let status = SkillSyncStatus {
-                state: SkillSyncState::Offline,
-                last_sync: self.sync_status().last_sync,
-                pushed: 0,
-                pulled: 0,
-                conflicts: self.registry.conflicts().await?.len() as u32,
-                etag: self.sync_status().etag,
-                message: Some("the daemon is not signed in to connect".to_owned()),
-                hint: Some("Run `reind login --connect` on this machine".to_owned()),
-            };
-            self.set_status(status.clone());
-            self.emit_sync(status.clone());
-            return Ok(status);
+        let api = match self.sync_api.clone() {
+            Some(api) if api.signed_in() => api,
+            _ => {
+                let status = SkillSyncStatus {
+                    conflicts: self.registry.conflicts().await?.len() as u32,
+                    ..signed_out_status(&self.sync_status())
+                };
+                self.set_status(status.clone());
+                self.emit_sync(status.clone());
+                return Ok(status);
+            }
         };
+        let _fs = self.fs.lock().await;
 
         self.set_status(SkillSyncStatus {
             state: SkillSyncState::Syncing,
@@ -722,6 +803,332 @@ impl SkillsService {
         Ok(())
     }
 
+    // ------------------------------------------------------------------
+    // Managed mode (ADR-073)
+    // ------------------------------------------------------------------
+
+    /// The folders rein does not manage, without touching any of them.
+    pub async fn managed_preview(&self) -> Result<SkillManagedPreview, SkillError> {
+        let records = self.registry.list().await?;
+        let installs = self.registry.installs(&self.machine_id).await?;
+        let mut foreign = Vec::new();
+        for (root, harnesses) in managed::user_roots(&self.layouts) {
+            for entry in managed::scan_entries(&root)? {
+                match verdict(&root, &harnesses, &entry, &records, &installs) {
+                    Verdict::Foreign(found) => foreign.push(found.entry),
+                    // Unmarked but identical to the registry: listed so the
+                    // review shows rein will keep it.
+                    Verdict::InPlace { id, .. } => foreign.push(foreign_entry(
+                        &entry,
+                        &harnesses,
+                        id,
+                        SkillForeignKind::InRegistry,
+                    )),
+                    Verdict::Keep | Verdict::NotSelected { .. } => {}
+                }
+            }
+        }
+        foreign.sort_by(|left, right| {
+            left.name
+                .cmp(&right.name)
+                .then_with(|| left.path.cmp(&right.path))
+        });
+        Ok(SkillManagedPreview { foreign })
+    }
+
+    /// Turns managed mode on or off and returns the new inventory.
+    ///
+    /// On: `import` ids (only [`SkillForeignKind::New`] ones) are brought in
+    /// and taken over, `remove` ids are deleted, and every other folder rein
+    /// does not manage is moved aside. Skills the registry already has at the
+    /// same version stay visible to the harness that had them. Off: every
+    /// moved-aside folder goes back where it was, unless that path is taken.
+    pub async fn set_managed(
+        &self,
+        enabled: bool,
+        import: &[String],
+        remove: &[String],
+    ) -> Result<SkillInventory, SkillError> {
+        {
+            let _fs = self.fs.lock().await;
+            if enabled {
+                let preview = self.managed_preview().await?;
+                let importable: Vec<String> = preview
+                    .foreign
+                    .iter()
+                    .filter(|entry| {
+                        entry.kind == SkillForeignKind::New && import.contains(&entry.id)
+                    })
+                    .map(|entry| entry.id.clone())
+                    .collect();
+                if !importable.is_empty() {
+                    self.import_commit_locked(&importable, true).await?;
+                }
+                self.registry.set_state(managed::MODE_KEY, "1").await?;
+                let remove: BTreeSet<String> = remove.iter().cloned().collect();
+                self.enforce_locked(Some(&remove)).await?;
+            } else {
+                self.registry.set_state(managed::MODE_KEY, "0").await?;
+                for record in self.stash.list() {
+                    if let Err(error) = self.stash.restore(&record) {
+                        tracing::info!(name = %record.name, %error, "left a disabled skill in place");
+                    }
+                }
+            }
+        }
+        self.emit_changed();
+        self.list().await
+    }
+
+    /// Restores, imports or deletes one moved-aside folder.
+    pub async fn disabled_action(
+        &self,
+        entry_id: &str,
+        action: SkillDisabledAction,
+    ) -> Result<SkillInventory, SkillError> {
+        {
+            let _fs = self.fs.lock().await;
+            let record = self.stash.get(entry_id)?;
+            match action {
+                SkillDisabledAction::Restore => {
+                    if self.managed().await? {
+                        return Err(SkillError::Blocked {
+                            message: format!(
+                                "{} cannot go back while rein manages the skill folders",
+                                record.name
+                            ),
+                            hint: "Bring it into rein, or turn off managed skills first".to_owned(),
+                        });
+                    }
+                    self.stash.restore(&record)?;
+                }
+                SkillDisabledAction::Import => {
+                    let content = self.stash.content(&record);
+                    let bundle = model::read_bundle(&content)?;
+                    let harnesses: Vec<HarnessKind> = record
+                        .harnesses
+                        .iter()
+                        .copied()
+                        .filter(|harness| self.layout(*harness).is_some())
+                        .collect();
+                    let loaded = source::LoadedSource {
+                        bundle,
+                        source: SkillSource::HarnessDir {
+                            harness: harnesses
+                                .first()
+                                .copied()
+                                .unwrap_or(HarnessKind::ClaudeCode),
+                            path: record.original_path.display().to_string(),
+                        },
+                    };
+                    self.add_loaded(loaded, &harnesses).await?;
+                    self.stash.delete(&record)?;
+                }
+                SkillDisabledAction::Delete => self.stash.delete(&record)?,
+            }
+        }
+        self.emit_changed();
+        self.list().await
+    }
+
+    /// Brings the harness directories back in line with the registry when
+    /// managed mode is on. Skips the sweep when another change holds the
+    /// directories. Returns whether anything moved.
+    pub async fn enforce(&self) -> Result<bool, SkillError> {
+        if !self.managed().await? {
+            return Ok(false);
+        }
+        let Ok(_fs) = self.fs.try_lock() else {
+            return Ok(false);
+        };
+        let changed = self.enforce_locked(None).await?;
+        drop(_fs);
+        if changed {
+            self.emit_changed();
+        }
+        Ok(changed)
+    }
+
+    /// Re-reads sign-in and runs the managed sweep every `period`, forever.
+    pub async fn run_maintenance(self: Arc<Self>, period: std::time::Duration) {
+        let mut ticker = tokio::time::interval(period);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticker.tick().await;
+            self.refresh_session();
+            if let Err(error) = self.enforce().await {
+                tracing::warn!(%error, "could not apply managed skills");
+            }
+        }
+    }
+
+    /// One sweep. `turn_on` carries the ids the user chose to delete; it is
+    /// `None` for the steady-state sweep, which never deletes a folder it
+    /// did not install.
+    async fn enforce_locked(&self, turn_on: Option<&BTreeSet<String>>) -> Result<bool, SkillError> {
+        let now = Utc::now();
+        let records = self.registry.list().await?;
+        let mut changed = false;
+        for (root, harnesses) in managed::user_roots(&self.layouts) {
+            let installs = self.registry.installs(&self.machine_id).await?;
+            for entry in managed::scan_entries(&root)? {
+                match verdict(&root, &harnesses, &entry, &records, &installs) {
+                    Verdict::Keep => {}
+                    Verdict::NotSelected { skill_id } => {
+                        for harness in &harnesses {
+                            install::uninstall_bundle(&root, *harness, &skill_id)?;
+                        }
+                        if managed::exists(&entry.path) {
+                            self.stash_entry(&entry, &harnesses)?;
+                        }
+                        changed = true;
+                    }
+                    Verdict::InPlace {
+                        skill_id,
+                        enabled_for,
+                        id,
+                    } => {
+                        let adopt_for = match turn_on {
+                            Some(remove) if remove.contains(&id) => {
+                                managed::remove_path(&entry.path)?;
+                                changed = true;
+                                continue;
+                            }
+                            // Turning the mode on keeps what the harness
+                            // already had.
+                            Some(_) => harnesses.clone(),
+                            None => enabled_for,
+                        };
+                        if adopt_for.is_empty() {
+                            self.stash_entry(&entry, &harnesses)?;
+                            changed = true;
+                            continue;
+                        }
+                        let record = self.registry.get(&skill_id).await?;
+                        for harness in &adopt_for {
+                            install::adopt_folder(
+                                &root,
+                                &entry.path,
+                                *harness,
+                                &record.id,
+                                &record.name,
+                                &record.version,
+                            )?;
+                            self.registry
+                                .set_install(
+                                    &record.id,
+                                    *harness,
+                                    &self.machine_id,
+                                    &entry.path.display().to_string(),
+                                    true,
+                                    now,
+                                )
+                                .await?;
+                        }
+                        changed = true;
+                    }
+                    Verdict::Foreign(found) => {
+                        if let Some(remove) = turn_on {
+                            if remove.contains(&found.entry.id) {
+                                managed::remove_path(&entry.path)?;
+                                changed = true;
+                                continue;
+                            }
+                            // The registry has this exact skill: keep the
+                            // harness seeing it, from rein's own copy.
+                            if let Some(skill_id) = &found.same_version_of {
+                                for harness in &harnesses {
+                                    self.registry
+                                        .set_install(
+                                            skill_id,
+                                            *harness,
+                                            &self.machine_id,
+                                            "",
+                                            true,
+                                            now,
+                                        )
+                                        .await?;
+                                }
+                            }
+                        }
+                        self.stash_entry(&entry, &harnesses)?;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed |= self.install_missing().await?;
+        Ok(changed)
+    }
+
+    fn stash_entry(
+        &self,
+        entry: &managed::RootEntry,
+        harnesses: &[HarnessKind],
+    ) -> Result<(), SkillError> {
+        let record = self.stash.put(
+            &entry.path,
+            harnesses.to_vec(),
+            entry.name.clone(),
+            entry.description.clone(),
+        )?;
+        tracing::info!(
+            name = %record.name,
+            from = %record.original_path.display(),
+            "moved a skill rein does not manage aside"
+        );
+        Ok(())
+    }
+
+    /// Installs every enabled skill whose managed copy is missing.
+    async fn install_missing(&self) -> Result<bool, SkillError> {
+        let installs = self.registry.installs(&self.machine_id).await?;
+        let mut changed = false;
+        for row in installs.iter().filter(|row| row.enabled) {
+            let Some(root) = self
+                .layout(row.harness)
+                .and_then(|layout| layout.user_root.clone())
+            else {
+                continue;
+            };
+            let record = match self.registry.get(&row.skill_id).await {
+                Ok(record) => record,
+                Err(SkillError::NotFound(_)) => continue,
+                Err(error) => return Err(error),
+            };
+            let expected = root.join(install::skill_dir_name(&record.name)?);
+            let present = install::read_marker(&expected).is_some_and(|marker| {
+                marker.skill_id == record.id && marker.harnesses.contains(&row.harness)
+            });
+            if present {
+                continue;
+            }
+            let bundle = self.registry.bundle(&record.version).await?;
+            match install::install_bundle(&root, row.harness, &record.id, &bundle) {
+                Ok(copy) => {
+                    self.registry
+                        .set_install(
+                            &record.id,
+                            row.harness,
+                            &self.machine_id,
+                            &copy.path.display().to_string(),
+                            true,
+                            Utc::now(),
+                        )
+                        .await?;
+                    changed = true;
+                }
+                Err(error) => tracing::warn!(
+                    skill = %record.name,
+                    harness = ?row.harness,
+                    %error,
+                    "could not install a selected skill"
+                ),
+            }
+        }
+        Ok(changed)
+    }
+
     fn layout(&self, harness: HarnessKind) -> Option<&SkillLayout> {
         self.layouts.iter().find(|layout| layout.harness == harness)
     }
@@ -739,6 +1146,122 @@ impl SkillsService {
 
     fn emit_sync(&self, status: SkillSyncStatus) {
         let _ = self.notify.send(SkillNotice::Sync(status));
+    }
+}
+
+/// What managed mode does with one folder in a harness user root.
+enum Verdict {
+    /// A managed copy of a skill selected for a harness reading this root.
+    Keep,
+    /// rein's own copy of a skill no harness reading this root has selected.
+    NotSelected { skill_id: String },
+    /// An unmarked folder at the install path with the registry's exact
+    /// version: rein can take it over without changing a file.
+    InPlace {
+        skill_id: String,
+        enabled_for: Vec<HarnessKind>,
+        /// Its foreign id, so a turn-on can still delete it on request.
+        id: String,
+    },
+    /// Anything else: moved aside (or deleted when the user asked).
+    Foreign(Found),
+}
+
+struct Found {
+    entry: SkillForeignEntry,
+    /// The registry skill with this exact version, when there is one.
+    same_version_of: Option<String>,
+}
+
+fn verdict(
+    root: &Path,
+    harnesses: &[HarnessKind],
+    entry: &managed::RootEntry,
+    records: &[store::SkillRecord],
+    installs: &[store::InstallRow],
+) -> Verdict {
+    let enabled_for = |skill_id: &str| -> Vec<HarnessKind> {
+        harnesses
+            .iter()
+            .copied()
+            .filter(|harness| {
+                installs
+                    .iter()
+                    .any(|row| row.skill_id == skill_id && row.harness == *harness && row.enabled)
+            })
+            .collect()
+    };
+    if let Some(marker) = &entry.marker
+        && records.iter().any(|record| record.id == marker.skill_id)
+    {
+        return if enabled_for(&marker.skill_id).is_empty() {
+            Verdict::NotSelected {
+                skill_id: marker.skill_id.clone(),
+            }
+        } else {
+            Verdict::Keep
+        };
+    }
+    let id = import::candidate_id(&entry.path, entry.version.as_deref().unwrap_or_default());
+    let same_version = records.iter().find(|record| {
+        record.name == entry.name && entry.version.as_deref() == Some(record.version.as_str())
+    });
+    if let Some(record) = same_version
+        && entry.marker.is_none()
+        && !entry.link
+        && install::skill_dir_name(&record.name).is_ok_and(|name| root.join(name) == entry.path)
+    {
+        return Verdict::InPlace {
+            skill_id: record.id.clone(),
+            enabled_for: enabled_for(&record.id),
+            id,
+        };
+    }
+    let kind = if same_version.is_some() {
+        SkillForeignKind::InRegistry
+    } else if records.iter().any(|record| record.name == entry.name) {
+        SkillForeignKind::Conflict
+    } else {
+        SkillForeignKind::New
+    };
+    Verdict::Foreign(Found {
+        entry: foreign_entry(entry, harnesses, id, kind),
+        same_version_of: same_version.map(|record| record.id.clone()),
+    })
+}
+
+fn foreign_entry(
+    entry: &managed::RootEntry,
+    harnesses: &[HarnessKind],
+    id: String,
+    kind: SkillForeignKind,
+) -> SkillForeignEntry {
+    SkillForeignEntry {
+        id,
+        name: entry.name.clone(),
+        description: entry.description.clone(),
+        version: entry.version.clone(),
+        path: entry.path.display().to_string(),
+        harnesses: harnesses.to_vec(),
+        link: entry.link,
+        kind,
+    }
+}
+
+/// The status shown while this computer has no rein-connect session.
+fn signed_out_status(previous: &SkillSyncStatus) -> SkillSyncStatus {
+    SkillSyncStatus {
+        state: SkillSyncState::SignedOut,
+        last_sync: previous.last_sync,
+        pushed: 0,
+        pulled: 0,
+        conflicts: previous.conflicts,
+        etag: previous.etag.clone(),
+        message: Some("this computer is not signed in to rein-connect".to_owned()),
+        hint: Some(
+            "Run `reind login --connect <url>` on this computer; skills still install here without it"
+                .to_owned(),
+        ),
     }
 }
 
@@ -958,6 +1481,274 @@ mod tests {
             .unwrap();
         assert_ne!(updated.version, summary.version);
         assert!(updated.installs[1].installed);
+    }
+
+    /// A connect session that can sign in and out while the service runs,
+    /// like `reind login` in another process.
+    struct SwitchableApi {
+        signed_in: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl SkillSyncApi for SwitchableApi {
+        async fn push(
+            &self,
+            _request: rein_protocol::SkillSyncPush,
+        ) -> Result<rein_protocol::SkillSyncPushResponse, SkillError> {
+            Ok(rein_protocol::SkillSyncPushResponse {
+                accepted: Vec::new(),
+                rejected: Vec::new(),
+                conflicts: Vec::new(),
+                etag: Some("etag-1".into()),
+                server_time: Utc::now(),
+            })
+        }
+
+        async fn pull(
+            &self,
+            _request: rein_protocol::SkillSyncPull,
+        ) -> Result<rein_protocol::SkillSyncPullResponse, SkillError> {
+            Ok(rein_protocol::SkillSyncPullResponse {
+                entries: Vec::new(),
+                conflicts: Vec::new(),
+                etag: Some("etag-1".into()),
+                server_time: Utc::now(),
+            })
+        }
+
+        fn signed_in(&self) -> bool {
+            self.signed_in.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    // Regression: the daemon used to decide once, at startup, whether skill
+    // sync had a session. Signing in afterwards (what the hint asks for)
+    // still reported "not signed in" until a restart.
+    #[tokio::test]
+    async fn sign_in_after_start_is_seen_without_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let api = Arc::new(SwitchableApi {
+            signed_in: std::sync::atomic::AtomicBool::new(false),
+        });
+        let service = SkillsService::with_layouts(
+            dir.path(),
+            HostId::new("host_test"),
+            Vec::new(),
+            Some(Arc::clone(&api) as Arc<dyn SkillSyncApi>),
+        )
+        .await
+        .unwrap();
+        let mut notices = service.subscribe();
+
+        let inventory = service.list().await.unwrap();
+        assert_eq!(inventory.sync.unwrap().state, SkillSyncState::SignedOut);
+        assert_eq!(
+            service.sync_now().await.unwrap().state,
+            SkillSyncState::SignedOut
+        );
+        while notices.try_recv().is_ok() {}
+
+        api.signed_in
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(service.refresh_session().state, SkillSyncState::Idle);
+        assert!(matches!(
+            notices.try_recv(),
+            Ok(SkillNotice::Sync(SkillSyncStatus {
+                state: SkillSyncState::Idle,
+                ..
+            }))
+        ));
+        assert_eq!(
+            service.sync_now().await.unwrap().state,
+            SkillSyncState::Synced
+        );
+
+        // Signing out is followed too.
+        api.signed_in
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let inventory = service.list().await.unwrap();
+        assert_eq!(inventory.sync.unwrap().state, SkillSyncState::SignedOut);
+    }
+
+    #[tokio::test]
+    async fn without_a_connect_client_the_status_is_signed_out() {
+        let (_dir, service) = service().await;
+        assert_eq!(service.sync_status().state, SkillSyncState::SignedOut);
+    }
+
+    fn foreign_id(preview: &SkillManagedPreview, name: &str) -> String {
+        preview
+            .foreign
+            .iter()
+            .find(|entry| entry.name == name)
+            .unwrap_or_else(|| panic!("{name} is not in the preview"))
+            .id
+            .clone()
+    }
+
+    #[tokio::test]
+    async fn managed_mode_leaves_exactly_the_selected_skills_and_undoes_cleanly() {
+        let (_dir, service) = service().await;
+        let root = claude_root(&service);
+        // Already in rein and selected for Claude Code.
+        let source = tempfile::tempdir().unwrap();
+        let demo = make_skill(source.path(), "demo", "one");
+        service
+            .add(
+                &SkillSource::LocalFolder {
+                    path: demo.display().to_string(),
+                },
+                &[HarnessKind::ClaudeCode],
+                None,
+            )
+            .await
+            .unwrap();
+        // Three of the user's own skills.
+        write_skill(&root.join("mine"), "mine", "keep the files");
+        std::fs::write(root.join("mine").join("extra.txt"), "byte for byte").unwrap();
+        write_skill(&root.join("bring"), "bring", "import me");
+        write_skill(&root.join("gone"), "gone", "delete me");
+
+        let preview = service.managed_preview().await.unwrap();
+        let names: Vec<&str> = preview.foreign.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["bring", "gone", "mine"]);
+        assert!(
+            preview
+                .foreign
+                .iter()
+                .all(|e| e.kind == SkillForeignKind::New)
+        );
+
+        let inventory = service
+            .set_managed(
+                true,
+                &[foreign_id(&preview, "bring")],
+                &[foreign_id(&preview, "gone")],
+            )
+            .await
+            .unwrap();
+        assert!(inventory.managed);
+        let mut present: Vec<String> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        present.sort();
+        assert_eq!(present, vec!["bring", "demo"]);
+        assert!(install::read_marker(&root.join("bring")).is_some());
+        assert_eq!(inventory.disabled.len(), 1);
+        assert_eq!(inventory.disabled[0].name, "mine");
+        assert!(service.managed_preview().await.unwrap().foreign.is_empty());
+
+        // A skill that shows up later is moved aside by the sweep.
+        write_skill(&root.join("late"), "late", "appeared later");
+        assert!(service.enforce().await.unwrap());
+        assert!(!root.join("late").exists());
+        // Deselecting a skill takes it away; the sweep does not bring it back.
+        let bring = inventory.skills.iter().find(|s| s.name == "bring").unwrap();
+        service
+            .set_enabled(&bring.id, HarnessKind::ClaudeCode, false)
+            .await
+            .unwrap();
+        service.enforce().await.unwrap();
+        assert!(!root.join("bring").exists());
+
+        // Restoring is refused while managed; turning the mode off restores.
+        let mine = service.list().await.unwrap().disabled;
+        let mine = mine.iter().find(|entry| entry.name == "mine").unwrap();
+        assert!(
+            service
+                .disabled_action(&mine.id, SkillDisabledAction::Restore)
+                .await
+                .is_err()
+        );
+        let inventory = service.set_managed(false, &[], &[]).await.unwrap();
+        assert!(!inventory.managed);
+        assert!(inventory.disabled.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(root.join("mine").join("extra.txt")).unwrap(),
+            "byte for byte"
+        );
+        assert!(root.join("late").join("SKILL.md").is_file());
+        assert!(
+            !root.join("gone").exists(),
+            "a confirmed delete stays deleted"
+        );
+        assert!(root.join("demo").join("SKILL.md").is_file());
+    }
+
+    #[tokio::test]
+    async fn turning_managed_on_keeps_a_skill_the_registry_already_has() {
+        let (_dir, service) = service().await;
+        let root = claude_root(&service);
+        write_skill(&root.join("lint"), "lint", "one");
+        // Imported earlier without letting rein manage the folder.
+        let preview = service.import_preview().await.unwrap();
+        service
+            .import_commit(std::slice::from_ref(&preview.candidates[0].id), false)
+            .await
+            .unwrap();
+        assert!(install::read_marker(&root.join("lint")).is_none());
+
+        let managed = service.managed_preview().await.unwrap();
+        assert_eq!(managed.foreign[0].kind, SkillForeignKind::InRegistry);
+        let inventory = service.set_managed(true, &[], &[]).await.unwrap();
+        assert!(inventory.disabled.is_empty());
+        assert!(install::read_marker(&root.join("lint")).is_some());
+        let lint = &inventory.skills[0];
+        let claude = lint
+            .installs
+            .iter()
+            .find(|state| state.harness == HarnessKind::ClaudeCode)
+            .unwrap();
+        assert!(claude.enabled && claude.managed);
+    }
+
+    #[tokio::test]
+    async fn a_disabled_skill_can_be_imported_or_deleted() {
+        let (_dir, service) = service().await;
+        let root = claude_root(&service);
+        write_skill(&root.join("one"), "one", "first");
+        write_skill(&root.join("two"), "two", "second");
+        let inventory = service.set_managed(true, &[], &[]).await.unwrap();
+        assert_eq!(inventory.disabled.len(), 2);
+        let id = |name: &str| {
+            inventory
+                .disabled
+                .iter()
+                .find(|entry| entry.name == name)
+                .unwrap()
+                .id
+                .clone()
+        };
+
+        let after = service
+            .disabled_action(&id("one"), SkillDisabledAction::Import)
+            .await
+            .unwrap();
+        assert_eq!(after.disabled.len(), 1);
+        assert!(install::read_marker(&root.join("one")).is_some());
+        let after = service
+            .disabled_action(&id("two"), SkillDisabledAction::Delete)
+            .await
+            .unwrap();
+        assert!(after.disabled.is_empty());
+        assert!(!root.join("two").exists());
+        // Nothing is left to restore when the mode goes off.
+        service.set_managed(false, &[], &[]).await.unwrap();
+        assert!(!root.join("two").exists());
+    }
+
+    #[tokio::test]
+    async fn a_folder_changed_after_the_preview_is_moved_aside_not_deleted() {
+        let (_dir, service) = service().await;
+        let root = claude_root(&service);
+        write_skill(&root.join("draft"), "draft", "before");
+        let preview = service.managed_preview().await.unwrap();
+        let stale = foreign_id(&preview, "draft");
+        write_skill(&root.join("draft"), "draft", "edited after the preview");
+
+        let inventory = service.set_managed(true, &[], &[stale]).await.unwrap();
+        assert_eq!(inventory.disabled.len(), 1);
     }
 
     #[tokio::test]

@@ -5,6 +5,7 @@ import { protoError, ReinRequestError } from "@/lib/client/errors";
 import { getState, store } from "@/lib/store/appStore";
 import { lastToast } from "@/test/toasts";
 import {
+  actOnDisabledSkill,
   addSkill,
   applySkillEvent,
   getSkillsState,
@@ -13,6 +14,7 @@ import {
   resetSkillsStore,
   resolveSkillConflict,
   setSkillEnabled,
+  setSkillsManaged,
   setSkillsRequesterForTests,
 } from "./store";
 
@@ -67,6 +69,9 @@ function inventory(skills: SkillSummary[] = [skill()]): SkillInventory {
         project_root: ".codex/skills",
       },
     ],
+    sync: null,
+    managed: false,
+    disabled: [],
   };
 }
 
@@ -276,5 +281,114 @@ describe("Skills store", () => {
 
     expect(getSkillsState().sync?.state).toBe("offline");
     expect(getSkillsState().sync?.hint).toContain("retry");
+  });
+
+  it("takes the daemon's live sign-in state from the inventory", async () => {
+    setSkillsRequesterForTests((request) =>
+      request.type === "skills_list"
+        ? ok({
+            type: "skills",
+            inventory: {
+              ...inventory(),
+              sync: {
+                state: "signed_out",
+                last_sync: null,
+                pushed: 0,
+                pulled: 0,
+                conflicts: 0,
+                etag: null,
+                message: null,
+                hint: null,
+              },
+            },
+          })
+        : ok({ type: "skill_conflicts", conflicts: [] }),
+    );
+
+    await loadSkills();
+
+    expect(getSkillsState().sync?.state).toBe("signed_out");
+  });
+
+  it("turns managed mode on with the review's choices", async () => {
+    const sent: unknown[] = [];
+    setSkillsRequesterForTests((request) => {
+      sent.push(request);
+      return ok({ type: "skills", inventory: { ...inventory(), managed: true } });
+    });
+
+    expect(await setSkillsManaged({ enabled: true, import: ["im_a"], remove: ["im_b"] })).toBe(
+      true,
+    );
+
+    expect(sent).toEqual([
+      {
+        type: "skills_set_managed",
+        host: "atlas",
+        enabled: true,
+        import: ["im_a"],
+        remove: ["im_b"],
+      },
+    ]);
+    expect(getSkillsState().inventory?.managed).toBe(true);
+  });
+
+  it("says how many skills stayed aside when the mode goes off", async () => {
+    setSkillsRequesterForTests(() =>
+      ok({
+        type: "skills",
+        inventory: {
+          ...inventory(),
+          disabled: [
+            {
+              id: "sd_1",
+              name: "lint",
+              description: "",
+              harnesses: ["claude_code"],
+              original_path: "/home/atlas/.claude/skills/lint",
+              link: false,
+              disabled_at: "2026-12-05T10:00:00.000Z",
+            },
+          ],
+        },
+      }),
+    );
+
+    expect(await setSkillsManaged({ enabled: false })).toBe(true);
+    expect(lastToast()?.title).toBe("1 skill stayed aside");
+  });
+
+  it("names the skill a disabled-skill action failed for", async () => {
+    setSkillsRequesterForTests((request) =>
+      request.type === "skills_list"
+        ? ok({
+            type: "skills",
+            inventory: {
+              ...inventory(),
+              disabled: [
+                {
+                  id: "sd_1",
+                  name: "lint",
+                  description: "",
+                  harnesses: ["claude_code"],
+                  original_path: "/home/atlas/.claude/skills/lint",
+                  link: false,
+                  disabled_at: "2026-12-05T10:00:00.000Z",
+                },
+              ],
+            },
+          })
+        : request.type === "skills_disabled_action"
+          ? Promise.reject(
+              new ReinRequestError(
+                protoError("conflict", "lint cannot go back", "Bring it into rein"),
+              ),
+            )
+          : ok({ type: "skill_conflicts", conflicts: [] }),
+    );
+    await loadSkills();
+
+    expect(await actOnDisabledSkill("sd_1", "restore")).toBe(false);
+    expect(lastToast()?.title).toBe("Couldn't restore lint.");
   });
 });

@@ -158,6 +158,93 @@ pub struct SkillInventory {
     pub skills: Vec<SkillSummary>,
     /// Harness directories and detection state.
     pub harnesses: Vec<SkillHarnessAvailability>,
+    /// The daemon's current sync status, so a client opening the screen sees
+    /// whether this computer is signed in to rein-connect without running a
+    /// sync. `None` from a daemon that predates the field.
+    #[serde(default)]
+    pub sync: Option<SkillSyncStatus>,
+    /// Whether rein manages the harness skill directories on this machine:
+    /// each harness sees exactly the skills selected for it (ADR-073).
+    #[serde(default)]
+    pub managed: bool,
+    /// Skills rein moved out of a harness directory. They can be restored,
+    /// brought into rein or deleted.
+    #[serde(default)]
+    pub disabled: Vec<SkillDisabledEntry>,
+}
+
+/// A skill folder rein moved out of a harness directory (ADR-073).
+///
+/// The files are kept under the daemon's data directory, so disabling is
+/// reversible; only [`SkillDisabledAction::Delete`] removes them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SkillDisabledEntry {
+    /// Stable id for [`SkillDisabledAction`] requests.
+    pub id: String,
+    /// Frontmatter name, or the folder name when `SKILL.md` was unreadable.
+    pub name: String,
+    /// Frontmatter description.
+    pub description: String,
+    /// Harnesses that read the folder it came from.
+    pub harnesses: Vec<HarnessKind>,
+    /// Where it was; a restore puts it back here.
+    pub original_path: String,
+    /// Whether it was a symbolic link (only the link was moved).
+    pub link: bool,
+    /// When rein moved it.
+    pub disabled_at: DateTime<Utc>,
+}
+
+/// What to do with one disabled skill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillDisabledAction {
+    /// Move it back where it was. Refused while managed mode is on.
+    Restore,
+    /// Add it to the registry and install it for the harnesses it came from.
+    Import,
+    /// Delete the files for good.
+    Delete,
+}
+
+/// How a skill rein does not manage relates to the registry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillForeignKind {
+    /// No registry skill has this name: it can be brought into rein.
+    New,
+    /// The registry has this exact version: rein takes the folder over.
+    InRegistry,
+    /// The registry has a different version under this name.
+    Conflict,
+}
+
+/// A skill folder in a harness directory that rein does not manage.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SkillForeignEntry {
+    /// Candidate id, the same one [`SkillImportCandidate::id`] uses.
+    pub id: String,
+    /// Frontmatter name, or the folder name when `SKILL.md` was unreadable.
+    pub name: String,
+    /// Frontmatter description.
+    pub description: String,
+    /// Content version, when the folder could be read.
+    pub version: Option<String>,
+    /// Absolute folder path.
+    pub path: String,
+    /// Harnesses that read this folder.
+    pub harnesses: Vec<HarnessKind>,
+    /// Whether the folder is a symbolic link.
+    pub link: bool,
+    /// How it relates to the registry.
+    pub kind: SkillForeignKind,
+}
+
+/// What turning managed mode on would do to the harness directories.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SkillManagedPreview {
+    /// Every skill folder rein does not manage yet, sorted by name.
+    pub foreign: Vec<SkillForeignEntry>,
 }
 
 /// A skill plus its full manifest.
@@ -295,8 +382,11 @@ pub enum SkillSyncState {
     Synced,
     /// The last sync was refused by the secret scanner.
     Blocked,
-    /// Connect was not reachable or the daemon is signed out.
+    /// Connect was not reachable.
     Offline,
+    /// This computer's daemon has no rein-connect session, so nothing syncs.
+    /// Signing in to the app does not sign the daemon in.
+    SignedOut,
 }
 
 /// Result of the latest sync, also emitted as a transient event.
