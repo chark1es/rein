@@ -2442,6 +2442,10 @@ impl crate::threads::LinkFactsSource for PrLinkService {
         PrLinkService::watched_pull_requests(self, thread_id)
     }
 
+    async fn stop_watching(&self, thread_id: &ThreadId) {
+        self.unwatch_thread(thread_id).await;
+    }
+
     fn end_watches(&self, thread_id: &ThreadId) {
         if self.drop_thread_watches(thread_id) {
             self.settle_unsaved

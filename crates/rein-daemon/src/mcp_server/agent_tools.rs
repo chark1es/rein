@@ -388,7 +388,7 @@ impl ToolProvider for AgentToolsProvider {
             ),
             wait_tool(
                 "background_wait",
-                "Keep this thread Waiting, not done, while background work you started runs. Pass the task IDs of background commands or Monitors you are waiting for (background agents already count). For work rein cannot see, such as a deploy, pass a name of your own. The mark ends when the harness reports the task finished, after `timeout_minutes` (default 60, at most 1440), or with `waiting=false`. Not for work you leave running, such as a dev server or a watcher. Does not stop tasks.",
+                "Keep this thread Waiting, not done, while background work you started runs. Pass the task IDs of background commands or Monitors you are waiting for (background agents already count). For work rein cannot see, such as a deploy, pass a name of your own and a `label`. The mark ends when the harness reports the task finished, after `timeout_minutes` (default 60, at most 1440), or with `waiting=false`. Not for work you leave running, such as a dev server or a watcher. Does not stop tasks.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -646,7 +646,7 @@ impl ToolProvider for AgentToolsProvider {
                         outcome.matched.join(", ")
                     ),
                     (false, false) => format!("Stopped waiting for {}.", outcome.matched.join(", ")),
-                    (true, true) => "No task matched: the harness reports no background task with that ID. Start the task first, then pass the ID it reported.".into(),
+                    (true, true) => "No task matched: the harness reports no background task with that ID. Pass the ID it reported, or, for work rein cannot see, a name of your own with a `label`.".into(),
                     (false, true) => "No mark matched; nothing changed.".into(),
                 };
                 let text = if outcome.unmatched.is_empty() || outcome.matched.is_empty() {

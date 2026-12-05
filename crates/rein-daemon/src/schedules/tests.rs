@@ -869,10 +869,25 @@ async fn a_slot_picked_before_a_pause_is_not_dispatched() {
     );
 }
 
+/// The permission mode the fake session last ran with: its start, or the last
+/// live switch after it.
+fn effective_mode(settings: &rein_harness::SessionSettings) -> Option<RuntimeMode> {
+    settings
+        .get()
+        .into_iter()
+        .filter_map(|change| match change {
+            rein_harness::SettingChange::Started { runtime_mode, .. } => Some(runtime_mode),
+            rein_harness::SettingChange::Mode(mode) => Some(mode),
+            _ => None,
+        })
+        .next_back()
+}
+
 #[tokio::test]
-async fn a_continuing_run_uses_the_tasks_saved_permissions() {
+async fn a_continuing_run_never_lifts_a_permission_downgrade() {
     let clock = Arc::new(ManualClock::at(Utc::now()));
-    let fixture = fixture(FakeHarness::new(), clock).await;
+    let (harness, settings) = FakeHarness::new().with_session_settings();
+    let fixture = fixture(harness, clock).await;
     let mut first = draft(
         &fixture.workspace_path,
         every_minute(),
@@ -886,6 +901,18 @@ async fn a_continuing_run_uses_the_tasks_saved_permissions() {
     let runs = wait_runs(&fixture.service, &task.task_id, 1).await;
     let thread_id = runs[0].thread_id.clone().expect("thread");
     assert!(wait_idle(&fixture.manager, &thread_id).await);
+
+    // The person lowers the thread to Approval Required after the task was
+    // saved with Full Access.
+    fixture
+        .manager
+        .set_thread_runtime_mode(&thread_id, RuntimeMode::ApprovalRequired)
+        .await
+        .expect("downgrade");
+    fixture.clock.advance(chrono::Duration::seconds(61));
+    fixture.service.run_due().await;
+    wait_runs(&fixture.service, &task.task_id, 2).await;
+    assert!(wait_idle(&fixture.manager, &thread_id).await);
     assert_eq!(
         fixture
             .manager
@@ -893,11 +920,37 @@ async fn a_continuing_run_uses_the_tasks_saved_permissions() {
             .await
             .expect("meta")
             .runtime_mode,
-        RuntimeMode::FullAccess
+        RuntimeMode::ApprovalRequired,
+        "a scheduled run must not put the thread back in Full Access"
     );
+    assert_ne!(
+        effective_mode(&settings),
+        Some(RuntimeMode::FullAccess),
+        "the run itself did not run with Full Access: {:?}",
+        settings.get()
+    );
+}
 
-    // Changing the task to Approval Required must change the next run, not
-    // just the task row.
+#[tokio::test]
+async fn a_continuing_run_is_capped_by_a_stricter_saved_mode() {
+    let clock = Arc::new(ManualClock::at(Utc::now()));
+    let (harness, settings) = FakeHarness::new().with_session_settings();
+    let fixture = fixture(harness, clock).await;
+    let mut first = draft(
+        &fixture.workspace_path,
+        every_minute(),
+        ScheduleDestination::ContinueThread,
+    );
+    first.runtime_mode = RuntimeMode::FullAccess;
+    let task = fixture.service.create(first).await.expect("create");
+    fixture.clock.advance(chrono::Duration::seconds(61));
+    fixture.service.run_due().await;
+    let runs = wait_runs(&fixture.service, &task.task_id, 1).await;
+    let thread_id = runs[0].thread_id.clone().expect("thread");
+    assert!(wait_idle(&fixture.manager, &thread_id).await);
+
+    // The task is narrowed to Approval Required: its next run is capped
+    // there, while the thread keeps the mode the person gave it.
     let mut edit = fixture
         .service
         .task(&task.task_id)
@@ -915,15 +968,240 @@ async fn a_continuing_run_uses_the_tasks_saved_permissions() {
     wait_runs(&fixture.service, &task.task_id, 2).await;
     assert!(wait_idle(&fixture.manager, &thread_id).await);
     assert_eq!(
+        effective_mode(&settings),
+        Some(RuntimeMode::ApprovalRequired),
+        "the run is capped by the task's saved mode: {:?}",
+        settings.get()
+    );
+    assert_eq!(
         fixture
             .manager
             .thread_meta(&thread_id)
             .await
             .expect("meta")
             .runtime_mode,
-        RuntimeMode::ApprovalRequired,
-        "the run must use the settings the task was saved with"
+        RuntimeMode::FullAccess,
+        "the thread's own setting is the person's"
     );
+}
+
+/// A once task that continues `thread_id`: a wake-up (ADR-072).
+async fn wakeup_for(fixture: &Fixture, thread_id: &ThreadId, minutes: i64) -> ScheduleTask {
+    let at = fixture.clock.now() + chrono::Duration::minutes(minutes);
+    let mut wake = draft(
+        &fixture.workspace_path,
+        ScheduleSpec::Once {
+            date: at.format("%Y-%m-%d").to_string(),
+            time: at.format("%H:%M").to_string(),
+        },
+        ScheduleDestination::ContinueThread,
+    );
+    wake.timezone = "UTC".into();
+    fixture
+        .service
+        .create_for_thread(wake, thread_id.clone())
+        .await
+        .expect("wake-up")
+}
+
+async fn a_finished_thread(fixture: &Fixture) -> ThreadId {
+    let task = fixture
+        .service
+        .create(draft(
+            &fixture.workspace_path,
+            every_minute(),
+            ScheduleDestination::ContinueThread,
+        ))
+        .await
+        .expect("create");
+    fixture.service.run_now(&task.task_id).await.expect("run");
+    let thread_id = fixture
+        .service
+        .task(&task.task_id)
+        .await
+        .expect("task")
+        .thread_id
+        .expect("thread");
+    assert!(wait_idle(&fixture.manager, &thread_id).await);
+    fixture.service.delete(&task.task_id).await.expect("delete");
+    thread_id
+}
+
+#[tokio::test]
+async fn a_wakeup_scheduled_in_a_turn_is_in_that_turns_completion() {
+    // The tick is hourly here, so only the commit can name the wake-up.
+    let clock = Arc::new(ManualClock::at(Utc::now()));
+    let (harness, completion) = FakeHarness::new().with_completion_gate();
+    let fixture = fixture(harness, clock).await;
+    fixture.manager.set_wakeup_source(Arc::new(ScheduleService {
+        inner: Arc::clone(&fixture.service.inner),
+    }) as Arc<dyn crate::threads::WakeupSource>);
+    let task = fixture
+        .service
+        .create(draft(
+            &fixture.workspace_path,
+            every_minute(),
+            ScheduleDestination::NewThread,
+        ))
+        .await
+        .expect("create");
+    let mut events = fixture.manager.subscribe();
+    fixture.service.run_now(&task.task_id).await.expect("run");
+    let thread_id = wait_runs(&fixture.service, &task.task_id, 1).await[0]
+        .thread_id
+        .clone()
+        .expect("thread");
+
+    // The agent schedules a wake-up while its turn runs, and the turn ends.
+    let wake = wakeup_for(&fixture, &thread_id, 30).await;
+    completion.release();
+
+    let completed = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut seen_completion = false;
+        loop {
+            let wire = events.recv().await.expect("event");
+            if wire.thread_id != thread_id {
+                continue;
+            }
+            match wire.event {
+                rein_protocol::Event::TurnCompleted { .. } => seen_completion = true,
+                rein_protocol::Event::ThreadUpserted(summary) if seen_completion => {
+                    return summary;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the completion's summary");
+    assert!(completed.active_turn_id.is_none());
+    assert!(
+        completed.lifecycle.working,
+        "the turn ended into a wait, so the thread is not done"
+    );
+    assert!(
+        completed.waits.iter().any(|wait| matches!(
+            wait,
+            rein_protocol::ThreadWait::Wakeup { scheduled_task_id: Some(id), .. } if id == &wake.task_id
+        )),
+        "{:?}",
+        completed.waits
+    );
+    assert!(
+        crate::alerts::is_waiting(&completed),
+        "the phone alert reads the same summary and holds its finish"
+    );
+}
+
+#[tokio::test]
+async fn run_now_on_a_continuing_task_queues_behind_the_running_turn() {
+    let clock = Arc::new(ManualClock::at(Utc::now()));
+    let (harness, completion) = FakeHarness::new().with_completion_gate();
+    let fixture = fixture(harness, clock).await;
+    let task = fixture
+        .service
+        .create(draft(
+            &fixture.workspace_path,
+            ScheduleSpec::Daily {
+                time: "09:00".into(),
+            },
+            ScheduleDestination::ContinueThread,
+        ))
+        .await
+        .expect("create");
+    fixture
+        .service
+        .run_now(&task.task_id)
+        .await
+        .expect("first run");
+    let thread_id = fixture
+        .service
+        .task(&task.task_id)
+        .await
+        .expect("task")
+        .thread_id
+        .expect("thread");
+    assert!(fixture.manager.turn_in_flight(&thread_id).await);
+    let next_run = fixture
+        .service
+        .task(&task.task_id)
+        .await
+        .expect("task")
+        .next_run_at;
+
+    // Asked for from inside the thread's own turn (an agent's
+    // run_scheduled_task_now), the run queues instead of being refused.
+    let run = fixture
+        .service
+        .run_now(&task.task_id)
+        .await
+        .expect("a run into a busy continuing thread queues");
+    assert_eq!(run.outcome, ScheduleRunOutcome::Started);
+    assert_eq!(
+        fixture.manager.thread_queue_len(&thread_id).await,
+        Some(1),
+        "its prompt waits behind the running turn"
+    );
+    assert_eq!(
+        fixture
+            .service
+            .task(&task.task_id)
+            .await
+            .expect("task")
+            .next_run_at,
+        next_run,
+        "the schedule is unchanged"
+    );
+    completion.release();
+}
+
+#[tokio::test]
+async fn running_a_wakeup_by_hand_spends_its_slot() {
+    let clock = Arc::new(ManualClock::at(Utc::now()));
+    let fixture = fixture(FakeHarness::new(), clock).await;
+    let thread_id = a_finished_thread(&fixture).await;
+    let wake = wakeup_for(&fixture, &thread_id, 10).await;
+    assert_eq!(fixture.service.wakeups_for(&thread_id).len(), 1);
+
+    fixture
+        .service
+        .run_now(&wake.task_id)
+        .await
+        .expect("run now");
+    assert!(
+        fixture.service.wakeups_for(&thread_id).is_empty(),
+        "the wake-up already woke the thread"
+    );
+    assert!(wait_idle(&fixture.manager, &thread_id).await);
+    fixture.clock.advance(chrono::Duration::minutes(15));
+    fixture.service.run_due().await;
+    let runs = fixture.service.runs(&wake.task_id).await.expect("runs");
+    assert_eq!(
+        runs.len(),
+        1,
+        "its clock slot does not run it again: {runs:?}"
+    );
+}
+
+#[tokio::test]
+async fn deleting_or_pausing_a_wakeup_takes_it_out_of_the_snapshot() {
+    let clock = Arc::new(ManualClock::at(Utc::now()));
+    let fixture = fixture(FakeHarness::new(), clock).await;
+    let thread_id = a_finished_thread(&fixture).await;
+    let first = wakeup_for(&fixture, &thread_id, 10).await;
+    let second = wakeup_for(&fixture, &thread_id, 20).await;
+    assert_eq!(fixture.service.wakeups_for(&thread_id).len(), 2);
+    fixture
+        .service
+        .set_enabled(&first.task_id, false)
+        .await
+        .expect("pause");
+    fixture
+        .service
+        .delete(&second.task_id)
+        .await
+        .expect("delete");
+    assert!(fixture.service.wakeups_for(&thread_id).is_empty());
 }
 
 #[tokio::test]

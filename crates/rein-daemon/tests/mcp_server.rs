@@ -4866,6 +4866,48 @@ async fn a_thread_waits_on_its_background_work_and_wakeups_until_they_end() {
         unknown.structured_content.as_ref().expect("json")["unmatched"],
         json!(["b1"])
     );
+    // Work rein cannot see is marked with a label instead (a deploy), and
+    // holds the thread until it is cleared.
+    let deploy = provider
+        .call_tool(
+            "background_wait",
+            json!({"task_ids": ["deploy"], "label": "production deploy"}),
+            &context,
+        )
+        .await
+        .expect("mark a deploy");
+    assert_eq!(
+        deploy.structured_content.as_ref().expect("json")["matched"],
+        json!(["deploy"])
+    );
+    summary_until(
+        &daemon,
+        &thread_id,
+        "the deploy to hold the thread",
+        |summary| {
+            summary.lifecycle.working
+            && summary.waits.iter().any(|wait| matches!(
+                wait,
+                ThreadWait::Task { task_id, task: WaitTaskKind::Other, .. } if task_id == "deploy"
+            ))
+        },
+    )
+    .await;
+    provider
+        .call_tool(
+            "background_wait",
+            json!({"task_ids": ["deploy"], "waiting": false}),
+            &context,
+        )
+        .await
+        .expect("clear the deploy");
+    summary_until(
+        &daemon,
+        &thread_id,
+        "the cleared deploy to release it",
+        |summary| summary.waits.is_empty() && !summary.lifecycle.working,
+    )
+    .await;
 
     // The harness reports a background command and a background agent: the
     // agent holds the thread at once, the command only once it is marked.
@@ -5020,5 +5062,216 @@ async fn a_thread_waits_on_its_background_work_and_wakeups_until_they_end() {
     )
     .await;
     assert!(woke.last_activity >= before.last_activity);
+    daemon.stop().await;
+}
+
+/// Builds the agent tools for one thread of a test daemon.
+async fn wait_tools(
+    daemon: &TestDaemon,
+    thread_id: &rein_protocol::ThreadId,
+) -> (
+    rein_daemon::mcp_server::AgentToolsProvider,
+    rein_mcp::provider::ToolCallContext,
+) {
+    use rein_daemon::mcp_server::{AgentToolsProvider, settings::AgentToolSettingsStore};
+    let journal = Arc::new(
+        rein_daemon::journal::SqliteJournal::in_memory()
+            .await
+            .expect("journal"),
+    );
+    let links = rein_daemon::pr_links::PrLinkService::new(
+        journal,
+        Arc::new(MockSource),
+        Arc::new(MockSink),
+    );
+    let forge = rein_daemon::forge::ForgeService::open(daemon.data_dir()).expect("forge");
+    let settings = Arc::new(AgentToolSettingsStore::open(
+        daemon.data_dir(),
+        daemon.host.clone(),
+    ));
+    let provider = AgentToolsProvider::new(
+        Arc::clone(&daemon.manager),
+        links,
+        forge,
+        settings,
+        Arc::new(rein_daemon::mcp_server::Redactor::new()),
+        daemon.host.clone(),
+    )
+    .with_schedules(Arc::clone(&daemon.schedules));
+    let scope = rein_mcp::session::McpScope::harness(
+        HarnessKind::ClaudeCode,
+        daemon.host.clone(),
+        Some(thread_id.clone()),
+    );
+    let context = rein_mcp::provider::ToolCallContext::new(scope, "rein", Duration::from_secs(5));
+    (provider, context)
+}
+
+/// A wait that changes while the thread stays Waiting still publishes, and
+/// Stop ends what it can of the wait (ADR-072).
+#[tokio::test]
+async fn a_wait_only_change_publishes_and_stop_ends_the_wait() {
+    use rein_mcp::provider::ToolProvider;
+    use rein_protocol::ThreadWait;
+
+    let daemon = boot(None).await;
+    let workspace = git_repo_with_remote();
+    let thread_id = daemon
+        .manager
+        .create_thread(new_thread(&daemon.host, workspace.path(), "deploy it"))
+        .await
+        .expect("create thread")
+        .thread_id;
+    wait_for_turn_end(&daemon, &thread_id).await;
+    let (provider, context) = wait_tools(&daemon, &thread_id).await;
+
+    // Nothing to stop yet.
+    assert!(daemon.manager.interrupt(&thread_id).await.is_err());
+
+    provider
+        .call_tool(
+            "background_wait",
+            json!({"task_ids": ["deploy"], "label": "deploy"}),
+            &context,
+        )
+        .await
+        .expect("mark");
+    summary_until(&daemon, &thread_id, "the first wait", |summary| {
+        summary.waits.len() == 1 && summary.lifecycle.working
+    })
+    .await;
+
+    // A second wait changes only `waits`: the thread was already Working.
+    let mut events = daemon.manager.subscribe();
+    provider
+        .call_tool(
+            "background_wait",
+            json!({"task_ids": ["migration"], "label": "migration"}),
+            &context,
+        )
+        .await
+        .expect("mark again");
+    let published = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let wire = events.recv().await.expect("event");
+            if let rein_protocol::Event::ThreadUpserted(summary) = wire.event
+                && summary.thread_id == thread_id
+                && summary.waits.len() == 2
+            {
+                return summary;
+            }
+        }
+    })
+    .await
+    .expect("a wait-only change is published");
+    assert!(published.lifecycle.working);
+
+    // Stop with no turn running ends the agent's marks.
+    daemon
+        .manager
+        .interrupt(&thread_id)
+        .await
+        .expect("stop the wait");
+    summary_until(
+        &daemon,
+        &thread_id,
+        "Stop to release the thread",
+        |summary| summary.waits.is_empty() && !summary.lifecycle.working,
+    )
+    .await;
+
+    // A wake-up is not ended by Stop: it stays until deleted.
+    provider
+        .call_tool(
+            "schedule_wakeup",
+            json!({"delay_minutes": 30, "prompt": "check"}),
+            &context,
+        )
+        .await
+        .expect("wake-up");
+    summary_until(&daemon, &thread_id, "the wake-up", |summary| {
+        summary
+            .waits
+            .iter()
+            .any(|wait| matches!(wait, ThreadWait::Wakeup { .. }))
+    })
+    .await;
+    assert!(
+        daemon.manager.interrupt(&thread_id).await.is_err(),
+        "nothing Stop can end"
+    );
+
+    // A settled thread waits on nothing, whatever is still scheduled.
+    let settled = daemon
+        .manager
+        .settle_thread(&thread_id)
+        .await
+        .expect("settle");
+    assert!(settled.waits.is_empty(), "{:?}", settled.waits);
+    assert!(!settled.lifecycle.working);
+    daemon.stop().await;
+}
+
+/// A turn Claude starts by itself while a prompt of the person's is still
+/// being written does not settle that prompt's turn (ADR-072).
+#[tokio::test]
+async fn a_provider_turn_never_settles_a_send_that_raced_it() {
+    use rein_harness::HarnessEvent;
+    use rein_protocol::AgentState;
+
+    let (fake, gate) = FakeHarness::new().with_send_gate();
+    let (fake, injector) = fake.with_event_injector();
+    let daemon = boot_with(fake, None, None).await;
+    let workspace = git_repo_with_remote();
+    let thread_id = daemon
+        .manager
+        .create_thread(new_thread(&daemon.host, workspace.path(), "first"))
+        .await
+        .expect("create thread")
+        .thread_id;
+    wait_for_turn_end(&daemon, &thread_id).await;
+
+    // The person sends; its write is held, so the prompt is not accepted.
+    daemon
+        .manager
+        .send_message(&thread_id, "second".into(), Vec::new())
+        .await
+        .expect("send");
+    let sent = summary_until(&daemon, &thread_id, "the Send's turn", |summary| {
+        summary.active_turn_id.is_some()
+    })
+    .await;
+    let turn = sent.active_turn_id.clone();
+
+    // Claude wakes by itself first and finishes that turn.
+    injector.emit(HarnessEvent::ProviderTurnStarted);
+    injector.emit(HarnessEvent::TextDelta {
+        text: "The build finished.".into(),
+    });
+    injector.emit(HarnessEvent::ProviderTurnCompleted {
+        status: rein_protocol::TurnStatus::Completed,
+        usage: rein_protocol::Usage::default(),
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let during = daemon
+        .manager
+        .thread_summary(&thread_id)
+        .await
+        .expect("summary");
+    assert_eq!(
+        during.active_turn_id, turn,
+        "the provider's result did not settle the person's turn"
+    );
+
+    // The person's prompt is then taken up and answered.
+    gate.release();
+    let after = summary_until(
+        &daemon,
+        &thread_id,
+        "the Send's own completion",
+        |summary| summary.active_turn_id.is_none() && summary.agent_state == AgentState::Done,
+    )
+    .await;
+    assert!(after.active_turn_id.is_none());
     daemon.stop().await;
 }

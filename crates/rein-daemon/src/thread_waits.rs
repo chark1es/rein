@@ -104,10 +104,13 @@ impl ThreadWaits {
 
     /// Marks or clears tasks the agent waits on.
     ///
-    /// `reports` is whether this harness reports its background tasks
-    /// (Claude Code does): then only a task it reports can be marked, and the
-    /// mark ends when it reports the task gone. Otherwise the task is taken on
-    /// the agent's word and ends at `until` or when cleared.
+    /// A task the harness reports is marked as its own: the mark ends when the
+    /// harness reports it gone. Anything else is work rein cannot see (a
+    /// deploy, a CI run elsewhere), taken on the agent's word and ended at
+    /// `until` or when cleared. `reports` is whether this harness reports its
+    /// background tasks (Claude Code does): there, an id it does not report is
+    /// accepted only with a label, so a mistyped task id is refused instead of
+    /// holding the thread for an hour.
     pub fn mark(
         &mut self,
         task_ids: &[String],
@@ -134,7 +137,7 @@ impl ThreadWaits {
                 continue;
             }
             let native = known.iter().any(|task| &task.task_id == task_id);
-            if reports && !native {
+            if reports && !native && label.is_none() {
                 outcome.unmatched.push(task_id.clone());
                 continue;
             }
@@ -155,16 +158,20 @@ impl ThreadWaits {
         outcome
     }
 
-    /// Ends every wait the harness session held: its own work and the marks
-    /// on it. Called when the session ends or is replaced.
-    pub fn end_session(&mut self) {
-        self.native = None;
-        self.marked.retain(|_, marked| !marked.native);
-    }
-
-    /// Ends every wait the agent set (marks), for a person's Stop.
-    pub fn clear_marks(&mut self) {
+    /// Ends the waits a person's Stop can end: every mark, and the hold of
+    /// the harness's own work and wake-up (the harness keeps running them; a
+    /// later change it reports holds the thread again). Returns whether
+    /// anything was released. Scheduled wake-ups and subagents are not marks:
+    /// they end when deleted or stopped.
+    pub fn release(&mut self) -> bool {
+        let held = !self.marked.is_empty()
+            || self
+                .native
+                .as_ref()
+                .is_some_and(|native| !native.tasks.is_empty() || native.wakeup_at.is_some());
         self.marked.clear();
+        self.native = None;
+        held
     }
 
     /// Works out the thread's own waits (everything but subagent children),
@@ -307,12 +314,42 @@ mod tests {
     }
 
     #[test]
-    fn a_harness_that_reports_tasks_refuses_an_unknown_id() {
+    fn a_harness_that_reports_tasks_refuses_an_unknown_id_without_a_label() {
         let mut waits = ThreadWaits::default();
         waits.set_native(1, vec![task("b", WaitTaskKind::Command)], None);
         let outcome = waits.mark(&["nope".into()], true, None, at(30), Some(1), true);
         assert_eq!(outcome.unmatched, vec!["nope".to_string()]);
         assert!(waits.own_waits(at(0), Some(1), &[], &[]).is_empty());
+    }
+
+    #[test]
+    fn work_rein_cannot_see_is_marked_with_a_label_on_any_harness() {
+        let mut waits = ThreadWaits::default();
+        waits.set_native(1, Vec::new(), None);
+        let outcome = waits.mark(
+            &["deploy".into()],
+            true,
+            Some("production deploy".into()),
+            at(30),
+            Some(1),
+            true,
+        );
+        assert_eq!(outcome.matched, vec!["deploy".to_string()]);
+        let own = waits.own_waits(at(0), Some(1), &[], &[]);
+        assert_eq!(
+            own,
+            vec![ThreadWait::Task {
+                task_id: "deploy".into(),
+                task: WaitTaskKind::Other,
+                label: Some("production deploy".into()),
+                until: Some(at(30)),
+            }]
+        );
+        // It is not the harness's, so a roster change does not end it, and a
+        // replaced session does not either; its deadline does.
+        waits.set_native(2, Vec::new(), None);
+        assert_eq!(waits.own_waits(at(0), Some(2), &[], &[]).len(), 1);
+        assert!(waits.own_waits(at(31), Some(2), &[], &[]).is_empty());
     }
 
     #[test]
@@ -354,9 +391,13 @@ mod tests {
         waits.set_native(1, vec![task("a", WaitTaskKind::Agent)], None);
         waits.mark(&["a".into()], true, None, at(30), Some(1), true);
         waits.mark(&["other".into()], true, None, at(30), Some(1), false);
-        waits.end_session();
-        let own = waits.own_waits(at(0), Some(1), &[], &[]);
+        // The session was replaced: its own work and the mark on it hold
+        // nothing, the unseen mark still does.
+        let own = waits.own_waits(at(0), Some(2), &[], &[]);
         assert_eq!(own.len(), 1, "only the unseen mark is left: {own:?}");
+        assert!(waits.release(), "a Stop releases the rest");
+        assert!(waits.own_waits(at(0), Some(1), &[], &[]).is_empty());
+        assert!(!waits.release(), "nothing left to release");
     }
 
     #[test]
