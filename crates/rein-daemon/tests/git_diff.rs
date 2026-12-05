@@ -213,6 +213,44 @@ fn branch_list_reports_renames_untracked_files_and_their_lines() {
 }
 
 #[test]
+fn an_uncommitted_diff_follows_a_staged_rename_and_keeps_crlf() {
+    let repo = Repo::new("main");
+    repo.write("a.txt", "one\ntwo\nthree\n");
+    repo.write("win.txt", "alpha\r\nbeta\r\n");
+    repo.commit("initial");
+    repo.git(&["mv", "a.txt", "b.txt"]);
+    repo.write("b.txt", "one\ntwo\nthree\nfour\n");
+
+    // The moved file is compared with its old blob, not shown as all new.
+    let diff = repo
+        .service
+        .diff(repo.workspace(), "b.txt", &DiffAgainst::Head)
+        .expect("rename diff");
+    assert_eq!(diff.before.as_deref(), Some("one\ntwo\nthree\n"));
+    assert_eq!(diff.after.as_deref(), Some("one\ntwo\nthree\nfour\n"));
+    assert!(diff.note.is_none(), "a rename is not a new file: {:?}", diff.note);
+
+    // Line endings reach the client as they are; it compares lines without them.
+    repo.write("win.txt", "alpha\r\nbeta\r\ngamma\r\n");
+    let diff = repo
+        .service
+        .diff(repo.workspace(), "win.txt", &DiffAgainst::Head)
+        .expect("crlf diff");
+    assert_eq!(diff.before.as_deref(), Some("alpha\r\nbeta\r\n"));
+    assert_eq!(diff.after.as_deref(), Some("alpha\r\nbeta\r\ngamma\r\n"));
+    assert!(!diff.binary);
+
+    // A file that is new and untracked still says so.
+    repo.write("new.txt", "fresh\n");
+    let diff = repo
+        .service
+        .diff(repo.workspace(), "new.txt", &DiffAgainst::Head)
+        .expect("new file diff");
+    assert!(diff.before.is_none());
+    assert!(diff.note.is_some());
+}
+
+#[test]
 fn commit_diff_reads_the_root_commit_and_the_first_parent() {
     let repo = Repo::new("main");
     repo.write("a.txt", "one\n");

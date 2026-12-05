@@ -702,17 +702,19 @@ impl FsService {
                 // `HEAD:./path` is relative to the workspace, which can be a
                 // subdirectory of the repository; go through the repository
                 // path so the blob is size-checked before it is read.
+                // A rename staged with `git mv` has no blob under its new
+                // name at `HEAD`; follow it, as the branch and commit reviews
+                // do, so the file reads as moved rather than newly added.
                 let before = match git::repository_root(&root) {
                     Some(repo) => {
                         let repo_rel = git_diff::repo_path(&root, &repo, &rel_path);
-                        match git_diff::blob_at(&repo, "HEAD", &repo_rel)? {
-                            git_diff::Blob::Bytes(bytes) => Some(bytes),
-                            git_diff::Blob::TooLarge => {
-                                too_large = true;
-                                None
-                            }
-                            git_diff::Blob::Missing => None,
-                        }
+                        blob_following_rename(
+                            &repo,
+                            "HEAD",
+                            &["HEAD"],
+                            &repo_rel,
+                            &mut too_large,
+                        )?
                     }
                     None => None,
                 };
