@@ -13,7 +13,8 @@ import { DRAFT_MAX_AGE_MS, type DraftStorage, isLocalThreadId } from "@/lib/draf
  * Every tray has its own localStorage key. Storage is bounded three ways: a
  * byte cap per file and per tray, a cap on stored trays (oldest dropped), and
  * the text drafts' age limit. A write the quota refuses gives up stored bytes
- * from the last file back until it fits, and never erases what the key held.
+ * from the last file back until it fits; when nothing fits, the stored record
+ * keeps only the items still in the tray.
  */
 
 export const ATTACHMENT_KEY_PREFIX = "rein.attachments.v1.";
@@ -35,6 +36,12 @@ export type StoredBlobRef = {
 };
 
 export type StoredAttachment = {
+  /**
+   * The tray item's own id, stable across reloads. A submission names the
+   * items it sent by this id, never by blob id: two chips can hold the same
+   * content (the same screenshot pasted twice) and are still two items.
+   */
+  key?: string;
   name: string;
   mime: string;
   size: number;
@@ -108,7 +115,10 @@ function parseBlobRef(value: unknown): StoredBlobRef | null {
 
 function parseItem(value: unknown): StoredAttachment | null {
   if (!isRecord(value)) return null;
-  const { name, mime, size, blob, data } = value;
+  const { key, name, mime, size, blob, data } = value;
+  if (key !== undefined && (typeof key !== "string" || key.length === 0 || key.length > 128)) {
+    return null;
+  }
   if (typeof name !== "string" || typeof mime !== "string") return null;
   if (typeof size !== "number" || !Number.isFinite(size) || size < 0) return null;
   const ref = blob === undefined ? null : parseBlobRef(blob);
@@ -117,6 +127,7 @@ function parseItem(value: unknown): StoredAttachment | null {
   // An item with neither can be neither sent nor uploaded.
   if (!ref && (typeof data !== "string" || data.length === 0)) return null;
   return {
+    ...(typeof key === "string" ? { key } : {}),
     name,
     mime,
     size,
@@ -154,13 +165,19 @@ export function boundTrayItems(items: StoredAttachment[]): StoredAttachment[] {
   const bounded: StoredAttachment[] = [];
   let budget = MAX_STORED_TRAY_BYTES;
   for (const item of items.slice(0, MAX_STORED_ITEMS)) {
+    const base = {
+      ...(item.key === undefined ? {} : { key: item.key }),
+      name: item.name,
+      mime: item.mime,
+      size: item.size,
+    };
     if (item.blob) {
-      bounded.push({ name: item.name, mime: item.mime, size: item.size, blob: item.blob });
+      bounded.push({ ...base, blob: item.blob });
       continue;
     }
     if (!item.data || item.size > MAX_STORED_FILE_BYTES || item.size > budget) continue;
     budget -= item.size;
-    bounded.push({ name: item.name, mime: item.mime, size: item.size, data: item.data });
+    bounded.push({ ...base, data: item.data });
   }
   return bounded;
 }
@@ -279,14 +296,14 @@ export function createAttachmentStore(
     }
     const updatedAt = now();
     // A full quota: give up bytes from the end, one file at a time, until the
-    // tray fits. References (a few bytes each) are never given up. When
-    // nothing fits, what the key already holds is left alone: a refused
-    // write never erases a tray that was stored before.
+    // tray fits. References (a few bytes each) are never given up.
     let fitting = bounded;
+    let written = false;
     for (;;) {
       try {
         const tray: StoredTray = { updatedAt, items: fitting };
         storage.setItem(key, JSON.stringify(tray));
+        written = true;
         break;
       } catch {
         const last = fitting.map((item) => Boolean(item.data)).lastIndexOf(true);
@@ -295,11 +312,33 @@ export function createAttachmentStore(
         if (fitting.length === 0) break;
       }
     }
+    if (!written) keepLiveSubset(key, bounded);
     // A new key may push the store past its cap.
     const keys = storedKeys();
     if (keys.length > maxTrays) {
       swept = false;
       sweep();
+    }
+  }
+
+  /**
+   * Nothing of the new tray fits. The record already stored is kept, but only
+   * the items still in the live tray: an item since sent or removed must not
+   * come back after a reload, and an item still there keeps the bytes it had.
+   */
+  function keepLiveSubset(key: string, live: StoredAttachment[]): void {
+    const previous = readKey(key);
+    if (previous === "unreadable" || previous === null) return;
+    const liveKeys = new Set(live.flatMap((item) => (item.key ? [item.key] : [])));
+    const kept = previous.items.filter((item) => item.key !== undefined && liveKeys.has(item.key));
+    if (kept.length === previous.items.length) return;
+    try {
+      if (kept.length === 0) storage?.removeItem(key);
+      else storage?.setItem(key, JSON.stringify({ ...previous, items: kept }));
+    } catch {
+      // Smaller than what is stored and still refused: drop it rather than
+      // let a sent file come back.
+      removeKey(key);
     }
   }
 

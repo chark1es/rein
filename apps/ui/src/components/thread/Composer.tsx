@@ -460,19 +460,26 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       const action = opposite ? (defaultAction === "steer" ? "queue" : "steer") : defaultAction;
       steer = action === "steer" && canSteer;
     }
+    // A steer belongs to the turn on screen at the press. The file check below
+    // can take a moment; if that turn ends meanwhile, the daemon refuses the
+    // steer instead of the words landing in a newer turn.
+    const observedTurnId = steer ? (summary.active_turn_id ?? null) : null;
     // Store the draft before the send waits so a second tab's edit during the
     // request is not hidden behind this tab's pending write.
     flushDrafts();
     setSending(true);
-    // Capture the files to send and confirm the daemon still holds them. A
-    // composer left idle past the recheck window has not rendered since, so
-    // this is the check that keeps a swept file out of the send.
-    const sentAttachments = await prepareSubmit();
-    if (sentAttachments === null || (!value.trim() && sentAttachments.length === 0)) {
+    // The press's snapshot of the tray, confirmed with the daemon (a composer
+    // idle past the recheck window has not rendered since) and narrowed to
+    // the chips still there: one removed during the check is not sent.
+    const submission = await prepareSubmit();
+    if (submission === null || (!value.trim() && submission.attachments.length === 0)) {
       setSending(false);
       return;
     }
-    const outcome = await sendMessage(submittedThread, value, sentAttachments, { steer });
+    const outcome = await sendMessage(submittedThread, value, submission.attachments, {
+      steer,
+      ...(steer ? { observedTurnId } : {}),
+    });
     setSending(false);
     // A send the daemon could not confirm may already be in the turn. Keep the
     // draft until the recovered "May have been delivered" row appears, so the
@@ -497,7 +504,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     // The sent files leave their tray (and storage) whichever thread is on
     // screen now, so a reload cannot offer them as an unsent draft. Files
     // added while the send waited stay.
-    discardSent(sentAttachments.map((attachment) => attachment.id));
+    discardSent(submission.keys);
     // The pane may have switched threads while the send waited. The new
     // thread's box belongs to that thread, so leave its text and files alone.
     const stillShowing =

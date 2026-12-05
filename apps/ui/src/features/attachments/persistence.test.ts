@@ -48,7 +48,13 @@ function ref(name = "shot.png", size = 2048): StoredAttachment {
 }
 
 function bytes(name: string, size: number): StoredAttachment {
-  return { name, mime: "image/png", size, data: "x".repeat(Math.ceil((size * 4) / 3)) };
+  return {
+    key: `att-${name}`,
+    name,
+    mime: "image/png",
+    size,
+    data: "x".repeat(Math.ceil((size * 4) / 3)),
+  };
 }
 
 describe("tray keys", () => {
@@ -153,6 +159,37 @@ describe("the attachment store", () => {
     storage.quota = 10;
     store.write(tray, [first, bytes("third.png", 600)]);
     expect(store.read(tray)?.items).toEqual([first]);
+  });
+
+  it("never brings back a sent file when the quota refuses the tray after the send", () => {
+    const storage = new MemoryStorage();
+    const store = createAttachmentStore(storage);
+    const tray = threadTrayKey("host_a", "th_1");
+    const sent = { ...ref("sent.png"), key: "restored-sent" };
+    const pending = bytes("pending.png", 600);
+    store.write(tray, [sent, pending]);
+
+    // The send took `sent` out of the tray; storage is now too full for
+    // anything, even the tray without it.
+    storage.quota = 10;
+    store.write(tray, [pending]);
+    const items = store.read(tray)?.items ?? [];
+    expect(items.map((item) => item.key)).not.toContain("restored-sent");
+  });
+
+  it("keeps the stored items still in the tray when nothing new fits", () => {
+    const storage = new MemoryStorage();
+    const store = createAttachmentStore(storage);
+    const tray = threadTrayKey("host_a", "th_1");
+    const kept = { ...ref("kept.png"), key: "restored-kept" };
+    const gone = { ...ref("gone.png"), key: "restored-gone" };
+    store.write(tray, [kept, gone]);
+    const before = storage.getItem(attachmentStorageKey(tray))?.length ?? 0;
+
+    // Only the trimmed record fits now.
+    storage.quota = before - 1;
+    store.write(tray, [kept, bytes("big.png", 6_000)]);
+    expect(store.read(tray)?.items.map((item) => item.key)).toEqual(["restored-kept"]);
   });
 
   it("drops expired and corrupt trays, then the oldest past the cap", () => {

@@ -4063,7 +4063,7 @@ one page); hiding account-limit windows named after a model (those are account f
 ledger rows).
 
 
-## ADR-075: Composer attachments are kept with the draft, by reference once committed
+## ADR-075: Composer attachments are kept with the draft; a send is a snapshot of tray items
 
 **Status:** Accepted
 
@@ -4072,55 +4072,79 @@ every tray when it closed or unmounted, so Back, a thread, Settings or the IDE d
 uploads. A thread's tray lived only in memory, so a reload dropped it, though the text survives
 a reload (`lib/drafts.ts`).
 
-Trays now live as long as their text. In memory (`draftsByThread`) they outlive the composer,
+**Trays live as long as their text.** In memory (`draftsByThread`) they outlive the composer,
 with uploads still running, and leaving a draft no longer clears them. Each tray is also
 written to its own `localStorage` key (`rein.attachments.v1.<tray>`, in
 `features/attachments/persistence.ts`), keyed by host and thread, or by host and folder for a
-new-thread draft, like the text:
+new-thread draft, like the text. Every chip is a **tray item** with its own id, kept in
+storage, so it is the same item after a reload. Two chips holding the same file (one
+screenshot pasted twice) are two items: blob ids are content addresses and never identify a
+chip.
 
-- A file the daemon has committed is stored as its blob reference (id, name, type, size).
-  After a reload it is restored like a rewind's attachments and sent by id, never uploaded
-  again. The daemon sweeps unreferenced blobs after a grace window (24 hours by default), so a
-  committed file is checked with a one-byte `GetBlob` before it can be sent whenever the
-  daemon has not vouched for it in the last 10 minutes: a reference a reload restored, or a
-  draft (thread or new-thread) reopened or left open in the same session. The commit itself,
-  and a rewind (the thread holds its files), count as vouching. Send is blocked while the
-  check runs ("Checking the attachments are still on the computer…"). Both composers follow
-  one rule at submit: the files are captured when Send or Start is pressed, those files are
-  confirmed with the daemon there and then (awaited, so a composer left idle past the window,
-  which has not rendered since, still checks), and only those files, by id, leave the tray
-  when the daemon accepts the message or the start. Files added while it waited stay. A saved
-  start sent again after a reload takes its own recorded files out the same way; it is not
-  checked again, because it re-asks for a start that was confirmed when first sent. A reference the daemon
-  no longer has turns into a "not attached" chip; Send then asks only for its removal (Retry
-  cannot bring it back), and it leaves storage. A check that gets no answer (a timeout) lets
-  the send go ahead, and the daemon refuses a missing file with its own message.
-- The daemon's `has_thumbnail` is stored with the reference, so a restored image without a
-  thumbnail is not asked for one; a restored image's thumbnail is fetched again when the
-  connection comes back.
+- A file the daemon has committed is stored as its blob reference (id, name, type, size,
+  whether it has a thumbnail). After a reload it is restored like a rewind's attachments and
+  sent by id, never uploaded again.
 - A file still uploading, or whose upload failed, is stored with its bytes (base64) while it is
   at most 768 KiB and the tray's bytes stay within 1 MiB. A reload uploads it again from those
-  bytes once the host is reachable. Blobs are addressed by content, so this can never make a
-  second copy. A larger file in flight at the reload is lost; it is stored by reference the
-  moment it commits. Bytes are dropped from storage once the file commits.
-- Storage is bounded: the byte caps above, at most 50 trays (oldest dropped), 20 items per
-  tray, and the text drafts' 30-day age limit. A write the quota refuses gives up stored bytes
-  from the last file back until it fits (references are never given up); when nothing fits,
-  what the key already held is left alone.
-- Sending, a finished start, or removing a chip writes the tray at once (an emptied tray is
-  deleted without the debounce), so a reload right after a send cannot bring back what was
-  sent. A send removes exactly the files it carried, from the tray it was sent from, even when
-  the pane shows another thread or project by the time the daemon answers. Other changes are debounced and flushed when the page hides.
-- An optimistic thread's tray (`local-thread-…`) stays in memory and moves to the real id with
-  its text, as `moveThreadDraft` does. A start that fails drops the temporary thread's tray
-  with its text, and stops any upload in it.
+  bytes once the host is reachable; blobs are addressed by content, so this never stores the
+  file twice. A larger file in flight at the reload is lost; it is stored by reference the
+  moment it commits, and bytes leave storage once the file commits.
 
-rein has no thread deletion, so there is no deletion hook. A tray for a thread that is gone
-ages out with its text. When the daemon under an auto-picked new-thread draft is replaced, the
-draft closes and its trays stay saved under the old host, like its text.
+**A submission is a snapshot.** When Send (a thread) or Start (a new-thread draft) is pressed,
+the composer takes one snapshot: the target (the thread, or the host and folder slot), for a
+steer the turn on screen, and the tray item ids. The rest of the send works from that
+snapshot only:
+
+1. The snapshot's committed files are confirmed with the daemon, awaited, whenever the daemon
+   has not vouched for one in the last 10 minutes (a reference a reload restored, or a draft
+   left open or reopened). The daemon sweeps unreferenced blobs after a grace window (24 hours
+   by default); the check is a one-byte `GetBlob`. A commit and a rewind (the thread holds its
+   files) count as vouching. The check runs at the press, not at render: a composer idle past
+   the window has not rendered since. Send also shows "Checking the attachments are still on
+   the computer…" while a check runs. A file found gone becomes a "not attached" chip and the
+   send stops; Send then asks only for its removal (Retry cannot bring it back). A check with
+   no answer (a timeout) lets the send go ahead; the daemon refuses a missing file itself.
+2. Verification never changes the target. A steer carries the turn id seen at the press
+   (`SendOptions.observedTurnId`), so a turn that ended during the check is refused by the
+   daemon instead of the words landing in a newer turn.
+3. After the check, the snapshot is intersected with the live tray: a chip removed while the
+   check ran is not sent, and a chip added meanwhile is not part of this send.
+4. When the daemon accepts, exactly the snapshot's items leave the tray they came from (by
+   item id), wherever the pane is by then; every other chip stays, including one holding the
+   same file. A start records its item ids in the saved start (`attachmentKeys`), so a start
+   sent again after a reload takes out the same chips.
+
+A saved start is sent again exactly as it was saved (same start id, same payload), so the
+draft's current chips (a failed or swept one, an upload still running) do not gate it; they
+gate a fresh start only. It is not checked again: it re-asks for a start that was confirmed
+when first sent.
+
+**Storage is bounded**: the byte caps above, at most 50 trays (oldest dropped), 20 items per
+tray, and the text drafts' 30-day age limit. A write the quota refuses gives up stored bytes
+from the last file back until it fits; references are never given up. When nothing fits, the
+record already stored is trimmed to the items still in the live tray, so an item since sent or
+removed cannot come back after a reload; if even that is refused, the key is removed.
+
+**Writes**: an emptied tray, a send or start, and removing a chip are written at once, so a
+reload right after cannot bring back what was sent or removed. Adding chips and upload
+progress are debounced and flushed when the page hides.
+
+**Thumbnails**: a restored image whose reference says it has no thumbnail is not asked for one,
+and a thumbnail the daemon answers `not_found` for is remembered for the session
+(`use-blob.ts`), so a rewound image without one is not asked again on every mount. A restored
+image's thumbnail is fetched again when the connection comes back.
+
+**Thread lifecycle**: an optimistic thread's tray (`local-thread-…`) stays in memory and moves
+to the real id with its text, as `moveThreadDraft` does. A start that fails discards the
+temporary thread's draft (`onThreadDraftDiscarded`), which drops its tray and stops any upload
+in it. rein has no thread deletion, so a tray for a thread that is gone ages out with its
+text. When the daemon under an auto-picked new-thread draft is replaced, the draft closes and
+its trays stay saved under the old host, like its text.
 
 Rejected: storing every file's bytes, as T3 Code does with data URLs (it has no daemon-side
 store to point at; here the bytes are already on the daemon, and screenshots would exhaust the
-quota); IndexedDB for the bytes (more machinery for the short window before a commit); syncing
-trays between tabs live (the text adopts another tab's edit, attachments do not: a tray opened
-in two tabs keeps each tab's own until a reload, and both uploads land on the same blob).
+quota); IndexedDB for the bytes (more machinery for the short window before a commit); naming
+sent files by blob id (two chips can share one); dropping removed chips from a saved start's
+payload (its start id must replay the same request); syncing trays between tabs live (the text
+adopts another tab's edit, attachments do not: a tray opened in two tabs keeps each tab's own
+until a reload, and both uploads land on the same blob).

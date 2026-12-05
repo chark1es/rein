@@ -604,8 +604,11 @@ export function NewThreadView() {
   }, [open, home]);
 
   const target = (): string => (chat ? "" : (fixedWorkspace ?? workspace));
+  // A saved start is sent again exactly as it was saved, so the draft's
+  // current chips (a failed or swept one, an upload still running) do not
+  // gate it; they gate only a fresh start.
   const disabledReason =
-    attachments.blockedReason ??
+    (savedStart ? null : attachments.blockedReason) ??
     (offline
       ? t("newThread.reconnectToStart")
       : !boundHost || !hostEligible(boundHost)
@@ -647,7 +650,7 @@ export function NewThreadView() {
 
   /** Clears what a successful start sent, unless newer text replaced it. */
   const settleStarted = useCallback(
-    (submission: PendingDraftStart["submission"], isChat: boolean, sentIds: readonly string[]) => {
+    (submission: PendingDraftStart["submission"], isChat: boolean, sentKeys: readonly string[]) => {
       const session = sessionRef.current;
       if (session) {
         // Only the text's own slot, and only while it still holds the
@@ -662,9 +665,13 @@ export function NewThreadView() {
         );
       }
       if (!isChat) drafts.writeLastWorkspace(submission.host, submission.workspace);
-      // Only the files this start sent, from the tray it sent them from:
-      // files added while it ran, here or in another project's draft, stay.
-      discardAttachmentDrafts(newThreadTrayKey(submission.host, submission.slotWorkspace), sentIds);
+      // Only the chips this start sent (by item id), from the tray it sent
+      // them from: chips added while it ran, here or in another project's
+      // draft, stay, even one holding the same file.
+      discardAttachmentDrafts(
+        newThreadTrayKey(submission.host, submission.slotWorkspace),
+        sentKeys,
+      );
     },
     [],
   );
@@ -678,8 +685,11 @@ export function NewThreadView() {
       setSavedStart(null);
       const result = await runStart(pending, pending.input, pending.startId);
       if (result.ok) {
-        const sentIds = (pending.input.attachments ?? []).map((attachment) => attachment.id);
-        settleStarted(pending.submission, pending.input.chat === true, sentIds);
+        settleStarted(
+          pending.submission,
+          pending.input.chat === true,
+          pending.attachmentKeys ?? [],
+        );
       } else if (result.error.code === "origin_unavailable") setOriginError(result.error);
     },
     [runStart, settleStarted],
@@ -701,11 +711,13 @@ export function NewThreadView() {
   }, [open, boundHost, workspace, resendSaved]);
 
   const submit = async (options: { fromOrigin?: boolean } = {}) => {
-    if (starting || attachments.blockedReason) return;
+    if (starting) return;
     if (savedStart) {
+      // Sent again exactly as saved: the draft's current chips do not gate it.
       await resendSaved(savedStart);
       return;
     }
+    if (attachments.blockedReason) return;
     if (!preset) return;
     // Cmd+Enter with no host yet: nothing has been committed or saved.
     const session = draftSession();
@@ -713,19 +725,20 @@ export function NewThreadView() {
     if (!draft || !hostEligible(draft.host)) return;
     if (!model.trim()) return;
     if (!draft.text.trim() && attachments.attachments.length === 0) return;
-    // Capture the files to start with and confirm the daemon still holds
-    // them, awaited: a draft left idle past the recheck window has not
-    // rendered since. A second press while it checks is ignored.
+    // The press's snapshot: the slot (`draft`, above) and the tray's chips,
+    // confirmed with the daemon (awaited: a draft left idle past the recheck
+    // window has not rendered since) and narrowed to the chips still there.
+    // A second press while it checks is ignored.
     if (preparing.current) return;
     preparing.current = true;
-    let sentAttachments: Awaited<ReturnType<typeof attachments.prepareSubmit>>;
+    let sent: Awaited<ReturnType<typeof attachments.prepareSubmit>>;
     try {
-      sentAttachments = await attachments.prepareSubmit();
+      sent = await attachments.prepareSubmit();
     } finally {
       preparing.current = false;
     }
-    if (sentAttachments === null) return;
-    if (!draft.text.trim() && sentAttachments.length === 0) return;
+    if (sent === null) return;
+    if (!draft.text.trim() && sent.attachments.length === 0) return;
     const origin = options.fromOrigin ?? fromOrigin;
     const input: PendingDraftStart["input"] = {
       host: draft.host,
@@ -737,7 +750,7 @@ export function NewThreadView() {
       workspacePath: chat ? "" : (fixedWorkspace ?? draft.workspace),
       model: model.trim(),
       prompt: draft.text.trim(),
-      attachments: sentAttachments,
+      attachments: sent.attachments,
       runtimeMode,
       reasoningEffort,
       fast,
@@ -748,16 +761,18 @@ export function NewThreadView() {
     // Saved with the draft's slot before it is sent, so a lost answer is
     // asked for again under the same id instead of starting twice.
     const pending: PendingDraftStart | null = startIdsSupported()
-      ? { startId: newStartId(), input, submission: draft, at: Date.now() }
+      ? {
+          startId: newStartId(),
+          input,
+          submission: draft,
+          attachmentKeys: sent.keys,
+          at: Date.now(),
+        }
       : null;
     if (pending) writePendingDraftStart(pending);
     const result = await runStart(pending, input, pending?.startId ?? "local");
     if (result.ok) {
-      settleStarted(
-        draft,
-        chat,
-        sentAttachments.map((attachment) => attachment.id),
-      );
+      settleStarted(draft, chat, sent.keys);
       return;
     }
     if (result.error.code === "origin_unavailable") setOriginError(result.error);

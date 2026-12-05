@@ -27,10 +27,17 @@ const mock = vi.hoisted(() => {
   const restoreAttachments = vi.fn((attachments: typeof restoredAttachments) => {
     restoredAttachments.push(...attachments);
   });
-  /** Each tray `discard` records the tray it was bound to and the file ids. */
-  const discarded: { threadId: string; ids: readonly string[] }[] = [];
-  /** What `prepareSubmit` answers: the tray's files, or null for a gone file. */
-  const prepare = { gone: false, calls: [] as string[] };
+  /** Each tray `discard` records the tray it was bound to and the item ids. */
+  const discarded: { threadId: string; keys: readonly string[] }[] = [];
+  /**
+   * What `prepareSubmit` answers: the tray's items, or null for a gone file.
+   * `hold`, when set, keeps the check out until the test resolves it.
+   */
+  const prepare = {
+    gone: false,
+    calls: [] as string[],
+    hold: null as Promise<void> | null,
+  };
   const state: {
     connection: { status: string };
     hosts: Record<string, { online: boolean; name: string }>;
@@ -112,10 +119,14 @@ const mock = vi.hoisted(() => {
       clear: () => undefined,
       prepareSubmit: async () => {
         prepare.calls.push(threadId);
-        return prepare.gone ? null : [...restoredAttachments];
+        const items = [...restoredAttachments];
+        if (prepare.hold) await prepare.hold;
+        return prepare.gone
+          ? null
+          : { keys: items.map((_, index) => `restored-${index}`), attachments: items };
       },
-      discard: (ids: readonly string[]) => {
-        discarded.push({ threadId, ids });
+      discard: (keys: readonly string[]) => {
+        discarded.push({ threadId, keys });
       },
       restore: restoreAttachments,
     }),
@@ -379,6 +390,7 @@ beforeEach(() => {
   mock.restoredAttachments.length = 0;
   mock.discarded.length = 0;
   mock.prepare.gone = false;
+  mock.prepare.hold = null;
   mock.prepare.calls.length = 0;
   mock.state.connection.status = "online";
   mock.state.ui.phone = false;
@@ -882,7 +894,7 @@ describe("Composer drafts and history", () => {
 
     // Discarded from the first thread's tray, not the one now on screen.
     expect(mock.discarded).toEqual([
-      { threadId: threadTrayKey(HOST, THREAD), ids: ["ab".repeat(32)] },
+      { threadId: threadTrayKey(HOST, THREAD), keys: ["restored-0"] },
     ]);
   });
 
@@ -1754,6 +1766,7 @@ describe("follow-up behaviour and queued messages", () => {
 
   const running: Partial<ThreadSummary> = {
     agent_state: "thinking",
+    active_turn_id: "turn_running",
     steer: true,
     queued_count: 0,
     queue_revision: 0,
@@ -1799,6 +1812,28 @@ describe("follow-up behaviour and queued messages", () => {
     setMultilineEnter(false);
   });
 
+  it("steers the turn on screen at the press, not one that started during the file check", async () => {
+    setFollowUpBehavior("steer");
+    let release: () => void = () => undefined;
+    mock.prepare.hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const view = render(showQueued({ active_turn_id: "turn_a" }));
+    fireEvent.change(textarea(), { target: { value: "about this turn" } });
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    await waitFor(() => expect(mock.prepare.calls).toHaveLength(1));
+
+    // Turn A ends and turn B starts while the attachments are checked.
+    view.rerender(showQueued({ active_turn_id: "turn_b" }));
+    await act(async () => release());
+
+    await waitFor(() => expect(mock.sendMessage).toHaveBeenCalledTimes(1));
+    expect(mock.sendMessage).toHaveBeenLastCalledWith(THREAD, "about this turn", [], {
+      steer: true,
+      observedTurnId: "turn_a",
+    });
+  });
+
   it("shows Queue while running and sends the opposite action with Cmd/Ctrl+Enter", async () => {
     render(showQueued());
     const input = textarea();
@@ -1819,6 +1854,7 @@ describe("follow-up behaviour and queued messages", () => {
     await waitFor(() =>
       expect(mock.sendMessage).toHaveBeenLastCalledWith(THREAD, "steer this", [], {
         steer: true,
+        observedTurnId: "turn_running",
       }),
     );
   });
@@ -1834,6 +1870,7 @@ describe("follow-up behaviour and queued messages", () => {
     await waitFor(() =>
       expect(mock.sendMessage).toHaveBeenLastCalledWith(THREAD, "into the turn", [], {
         steer: true,
+        observedTurnId: "turn_running",
       }),
     );
     await waitFor(() => expect(input.value).toBe(""));
@@ -1885,6 +1922,7 @@ describe("follow-up behaviour and queued messages", () => {
     await waitFor(() =>
       expect(mock.sendMessage).toHaveBeenLastCalledWith(THREAD, "one\ntwo", [], {
         steer: true,
+        observedTurnId: "turn_running",
       }),
     );
   });

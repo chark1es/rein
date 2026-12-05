@@ -39,12 +39,18 @@ const mock = vi.hoisted(() => {
     rows: [],
     loaded: false,
   };
+  type Submission = { keys: string[]; attachments: unknown[] };
+  /** The press's snapshot of the tray: chip i has item id `att-i`. */
+  const submissionOf = (items: unknown[]): Submission => ({
+    keys: items.map((_, index) => `att-${index}`),
+    attachments: [...items],
+  });
   const attachments = {
     attachments: [] as unknown[],
     tasks: [] as unknown[],
     uploading: false,
-    failed: false,
-    blockedReason: null,
+    failed: false as boolean,
+    blockedReason: null as string | null,
     inputRef: { current: null },
     addFiles: () => undefined,
     addPastedText: () => false,
@@ -54,9 +60,10 @@ const mock = vi.hoisted(() => {
     retry: () => undefined,
     clear: () => undefined,
     /** What Start captures and confirms; null when the check found a file gone. */
-    prepareSubmit: async (): Promise<unknown[] | null> => attachments.attachments,
+    prepareSubmit: async (): Promise<Submission | null> => submissionOf(attachments.attachments),
   };
   return {
+    submissionOf,
     projects: [] as Array<{ host: string; path: string; git: boolean }>,
     home: null as string | null,
     state,
@@ -80,7 +87,7 @@ const mock = vi.hoisted(() => {
     /** Every tray matcher the draft asked to clear. */
     clearedTrays: [] as ((key: string) => boolean)[],
     /** Every tray and file ids a finished start took its files out of. */
-    discarded: [] as { key: string; ids: readonly string[] }[],
+    discarded: [] as { key: string; keys: readonly string[] }[],
   };
 });
 
@@ -141,8 +148,8 @@ vi.mock("@/features/attachments/use-attachments", () => ({
     mock.clearedTrays.push(match);
     if (match(mock.trayKey)) mock.attachments.clear();
   },
-  discardAttachmentDrafts: (key: string, ids: readonly string[]) => {
-    mock.discarded.push({ key, ids });
+  discardAttachmentDrafts: (key: string, keys: readonly string[]) => {
+    mock.discarded.push({ key, keys });
   },
   useAttachShortcut: () => undefined,
 }));
@@ -384,7 +391,9 @@ describe("NewThreadView drafts", () => {
     mock.running.clear();
     mock.attachments.clear = () => undefined;
     mock.attachments.attachments = [];
-    mock.attachments.prepareSubmit = async () => mock.attachments.attachments;
+    mock.attachments.prepareSubmit = async () => mock.submissionOf(mock.attachments.attachments);
+    mock.attachments.blockedReason = null;
+    mock.attachments.failed = false;
     mock.discarded = [];
     mock.clearedTrays = [];
     mock.startError = { code: "conflict", message: "refused", hint: null };
@@ -1324,7 +1333,8 @@ describe("NewThreadView drafts", () => {
     await act(async () => finish(true));
 
     await waitFor(() => expect(mock.discarded).toHaveLength(1));
-    expect(mock.discarded[0]).toEqual({ key: mock.trayKey, ids: [sent.id] });
+    // The chip it sent, by its own item id; the one pasted later stays.
+    expect(mock.discarded[0]).toEqual({ key: mock.trayKey, keys: ["att-0"] });
     expect(clear).not.toHaveBeenCalled();
   });
 
@@ -1333,10 +1343,10 @@ describe("NewThreadView drafts", () => {
     mock.attachments.attachments = [
       { id: "ab".repeat(32), name: "a.png", mime: "image/png", size: 4, local_path: "" },
     ];
-    let answer: (value: unknown[] | null) => void = () => undefined;
+    let answer: (value: ReturnType<typeof mock.submissionOf> | null) => void = () => undefined;
     const prepareSubmit = vi.fn(
       () =>
-        new Promise<unknown[] | null>((resolve) => {
+        new Promise<ReturnType<typeof mock.submissionOf> | null>((resolve) => {
           answer = resolve;
         }),
     );
@@ -1456,10 +1466,15 @@ describe("NewThreadView drafts", () => {
         slotWorkspace: DEFAULT_NEW_THREAD_WORKSPACE,
         revision: null,
       },
+      attachmentKeys: ["att-saved"],
       at: Date.now(),
     });
     mock.state.hosts = { host_a: host("host_a", "atlas") };
     mock.state.localHostId = "host_a";
+    // A chip added since then failed: it gates a fresh start, not the
+    // saved one, which is sent again exactly as it was saved.
+    mock.attachments.failed = true;
+    mock.attachments.blockedReason = "Retry or remove the failed attachment.";
 
     render(<NewThreadView />);
 
@@ -1487,7 +1502,7 @@ describe("NewThreadView drafts", () => {
     expect(mock.discarded).toEqual([
       {
         key: newThreadTrayKey("host_a", DEFAULT_NEW_THREAD_WORKSPACE),
-        ids: ["ab".repeat(32)],
+        keys: ["att-saved"],
       },
     ]);
   });

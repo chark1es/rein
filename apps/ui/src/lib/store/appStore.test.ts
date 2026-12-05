@@ -1603,6 +1603,31 @@ describe("queued messages", () => {
     expect(fake.request).not.toHaveBeenCalled();
   });
 
+  it("steers into the turn the composer saw at the press, not the one running now", async () => {
+    seedQueue({ active_turn_id: "turn_b" });
+    fake.request.mockResolvedValueOnce({ type: "message_accepted", queued_message_id: null });
+
+    await sendMessage("queue_thread", "about turn a", [], {
+      steer: true,
+      observedTurnId: "turn_a",
+    });
+
+    const request = fake.request.mock.calls.at(-1)?.[0] as { type: string; turn_id?: string };
+    expect(request.type).toBe("send_message");
+    // The daemon refuses a steer whose turn has ended; it never lands in B.
+    expect(request.turn_id).toBe("turn_a");
+  });
+
+  it("reads the running turn when the caller names none", async () => {
+    seedQueue({ active_turn_id: "turn_b" });
+    fake.request.mockResolvedValueOnce({ type: "message_accepted", queued_message_id: null });
+
+    await sendMessage("queue_thread", "into whatever runs", [], { steer: true });
+
+    const request = fake.request.mock.calls.at(-1)?.[0] as { turn_id?: string };
+    expect(request.turn_id).toBe("turn_b");
+  });
+
   it("reports an unclear steer as possibly delivered and keeps the draft", async () => {
     fake.request.mockRejectedValueOnce(
       new ReinRequestError(

@@ -81,19 +81,20 @@ export type AttachmentDrafts = {
   retry: (key: string) => void;
   clear: () => void;
   /**
-   * What Send or Start may submit now, captured and confirmed: every
-   * committed file in the tray, each checked with the daemon first when it
-   * has not vouched for it lately. Null when the tray cannot be sent (an
-   * upload still running, a failure, or a file the check found gone).
+   * Snapshots the tray at the press (call it there: the snapshot is taken
+   * before its first await), confirms the snapshot's files with the daemon,
+   * and returns those still in the live tray with their item ids. Null when
+   * the snapshot cannot be sent (an upload still running, a failure, or a
+   * file the check found gone).
    */
-  prepareSubmit: () => Promise<Attachment[] | null>;
+  prepareSubmit: () => Promise<AttachmentSubmission | null>;
   /**
-   * Removes the submitted files (by id) from this tray, wherever the composer
-   * is now: a send that finished after the pane moved to another thread
-   * still takes what it sent out of the tray it was sent from, and files
-   * added while it waited stay.
+   * Removes the submitted items (by item id) from this tray, wherever the
+   * composer is now: a send that finished after the pane moved to another
+   * thread still takes what it sent out of the tray it was sent from, and
+   * every other chip stays, even one holding the same file.
    */
-  discard: (ids: readonly string[]) => void;
+  discard: (keys: readonly string[]) => void;
   /** Puts already-committed attachments back in the tray, without re-uploading. */
   restore: (attachments: Attachment[]) => void;
 };
@@ -134,11 +135,16 @@ function storedItem(task: DraftTask): StoredAttachment | null {
   if (task.restored) {
     const { id, name, mime, size } = task.restored;
     const thumbnail = task.thumbnail === undefined ? {} : { thumbnail: task.thumbnail };
-    return { name, mime, size, blob: { id, name, mime, size, ...thumbnail } };
+    return { key: task.key, name, mime, size, blob: { id, name, mime, size, ...thumbnail } };
   }
   const snapshot = task.uploader.getSnapshot();
   if (snapshot.phase === "cancelled") return null;
-  const base = { name: task.file.name, mime: task.uploader.mime, size: task.file.size };
+  const base = {
+    key: task.key,
+    name: task.file.name,
+    mime: task.uploader.mime,
+    size: task.file.size,
+  };
   if (snapshot.phase === "done" && snapshot.blob) {
     const { id, name, mime, size, has_thumbnail } = snapshot.blob;
     return { ...base, blob: { id, name, mime, size, thumbnail: has_thumbnail } };
@@ -214,10 +220,26 @@ function keepBytes(task: DraftTask): void {
     });
 }
 
-function uploadTask(file: File, data?: string): DraftTask {
+/**
+ * A tray item's id: unique, and kept in storage, so a submission (and a start
+ * saved before a reload) names exactly the chips it sent. Two chips with the
+ * same content are still two items.
+ */
+function newItemKey(prefix: string): string {
   taskCounter += 1;
+  try {
+    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+      return `${prefix}-${crypto.randomUUID()}`;
+    }
+  } catch {
+    // Fall through: it only has to be unique.
+  }
+  return `${prefix}-${Date.now().toString(36)}-${taskCounter}-${Math.random().toString(36).slice(2)}`;
+}
+
+function uploadTask(file: File, data?: string, key?: string): DraftTask {
   const task: DraftTask = {
-    key: `att-${taskCounter}`,
+    key: key ?? newItemKey("att"),
     file,
     uploader: new AttachmentUploader(getClient(), file),
     previewUrl: file.type.startsWith("image/") ? URL.createObjectURL(file) : null,
@@ -237,11 +259,11 @@ function restoredTask(
   attachment: Attachment,
   checkedAt: number | null,
   thumbnail?: boolean,
+  key?: string,
 ): DraftTask {
-  taskCounter += 1;
   const file = new File([], attachment.name, { type: attachment.mime });
   return {
-    key: `restored-${taskCounter}`,
+    key: key ?? newItemKey("restored"),
     file,
     uploader: new AttachmentUploader(getClient(), file),
     previewUrl: null,
@@ -309,14 +331,26 @@ function attachmentOf(task: DraftTask): Attachment | null {
 }
 
 /**
- * Captures what a tray would send right now and confirms it with the daemon
- * (awaited), so an idle composer that crossed the recheck window, which
- * renders nothing, still never submits a file the daemon has swept.
+ * What one Send or Start submits: the tray items it carries, by their own
+ * ids, and the attachments they send. Success discards exactly `keys`.
  */
-async function prepareSubmission(key: string): Promise<Attachment[] | null> {
-  const tasks = draftsByThread.get(key) ?? [];
+export type AttachmentSubmission = { keys: string[]; attachments: Attachment[] };
+
+/**
+ * Takes the tray's snapshot when Send or Start is pressed, confirms it with
+ * the daemon (awaited: a composer idle past the recheck window has not
+ * rendered since), then keeps only the items still in the live tray. A chip
+ * removed while the check ran is not sent; a chip added meanwhile is not part
+ * of this submission. Null when the snapshot cannot be sent: an upload still
+ * running, a failure, or a file the check found gone.
+ *
+ * The snapshot is taken synchronously, before the first await, so the caller
+ * captures it at the press by calling this there.
+ */
+async function prepareSubmission(trayKey: string): Promise<AttachmentSubmission | null> {
+  const snapshot = [...(draftsByThread.get(trayKey) ?? [])];
   const captured: DraftTask[] = [];
-  for (const task of tasks) {
+  for (const task of snapshot) {
     if (task.invalid) return null;
     if (committedId(task) !== null) {
       captured.push(task);
@@ -329,38 +363,39 @@ async function prepareSubmission(key: string): Promise<Attachment[] | null> {
   await Promise.all(
     captured.filter((task) => task.checking || needsCheck(task, now)).map((task) => check(task)),
   );
-  const attachments: Attachment[] = [];
+  const live = new Set(draftsByThread.get(trayKey) ?? []);
+  const submission: AttachmentSubmission = { keys: [], attachments: [] };
   for (const task of captured) {
+    if (!live.has(task)) continue;
     const attachment = task.invalid ? null : attachmentOf(task);
     if (!attachment) return null;
-    attachments.push(attachment);
+    submission.keys.push(task.key);
+    submission.attachments.push(attachment);
   }
-  return attachments;
+  return submission;
 }
 
 /**
- * Removes the submitted files from one tray, by id, mounted or not and in
- * memory or only in storage (a saved start sent again after a reload).
- * Anything else in the tray, such as a file added while the send waited,
- * stays.
+ * Removes submitted items from one tray by their item ids, mounted or not and
+ * in memory or only in storage (a saved start sent again after a reload).
+ * Every other chip stays, including one holding the same file.
  */
-export function discardAttachmentDrafts(key: string, ids: readonly string[]): void {
-  if (ids.length === 0) return;
-  hydrate(key);
-  const sent = new Set(ids);
-  const tasks = draftsByThread.get(key) ?? [];
+export function discardAttachmentDrafts(trayKey: string, keys: readonly string[]): void {
+  if (keys.length === 0) return;
+  hydrate(trayKey);
+  const sent = new Set(keys);
+  const tasks = draftsByThread.get(trayKey) ?? [];
   const kept: DraftTask[] = [];
   for (const task of tasks) {
-    const id = committedId(task);
-    if (id !== null && sent.has(id)) {
+    if (sent.has(task.key)) {
       if (task.previewUrl) URL.revokeObjectURL(task.previewUrl);
       continue;
     }
     kept.push(task);
   }
   if (kept.length === tasks.length) return;
-  draftsByThread.set(key, kept);
-  persistNow(key);
+  draftsByThread.set(trayKey, kept);
+  persistNow(trayKey);
   notifyTrays();
 }
 
@@ -380,7 +415,7 @@ function hydrate(key: string): void {
   for (const item of stored.items) {
     if (item.blob) {
       const { thumbnail, ...blob } = item.blob;
-      tasks.push(restoredTask({ ...blob, local_path: "" }, null, thumbnail));
+      tasks.push(restoredTask({ ...blob, local_path: "" }, null, thumbnail, item.key));
       continue;
     }
     if (!item.data) continue;
@@ -388,7 +423,7 @@ function hydrate(key: string): void {
     if (!bytes || bytes.byteLength !== item.size) continue;
     const buffer = new ArrayBuffer(bytes.byteLength);
     new Uint8Array(buffer).set(bytes);
-    tasks.push(uploadTask(new File([buffer], item.name, { type: item.mime }), item.data));
+    tasks.push(uploadTask(new File([buffer], item.name, { type: item.mime }), item.data, item.key));
   }
   if (tasks.length > 0) draftsByThread.set(key, tasks);
 }
@@ -594,8 +629,11 @@ export function useAttachmentDrafts(
         if (task?.previewUrl) URL.revokeObjectURL(task.previewUrl);
         return current.filter((candidate) => candidate.key !== key);
       });
+      // Written at once, like a send: a reload right after removing a chip
+      // must not bring it back.
+      persistNow(threadId);
     },
-    [setTasks],
+    [setTasks, threadId],
   );
 
   const retry = useCallback(
@@ -648,7 +686,7 @@ export function useAttachmentDrafts(
 
   const prepareSubmit = useCallback(() => prepareSubmission(threadId), [threadId]);
   const discard = useCallback(
-    (ids: readonly string[]) => discardAttachmentDrafts(threadId, ids),
+    (keys: readonly string[]) => discardAttachmentDrafts(threadId, keys),
     [threadId],
   );
 

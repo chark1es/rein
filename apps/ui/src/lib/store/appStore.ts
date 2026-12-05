@@ -2391,6 +2391,13 @@ function harnessName(harness: ThreadSummary["harness"]): string | null {
 export type SendOptions = {
   /** Deliver into the running turn instead of queuing for the next one. */
   steer?: boolean;
+  /**
+   * The turn the person saw when they pressed Send, for a steer. A composer
+   * that waits (it checks its files first) passes it so a turn that ended in
+   * the meantime is refused rather than a newer one caught. Read from the
+   * store at the call when left out.
+   */
+  observedTurnId?: string | null;
 };
 
 /**
@@ -2427,7 +2434,11 @@ export async function sendMessage(
 
   // A steer names the turn the client saw, so a turn that ended in the
   // meantime is refused instead of catching a newer one.
-  const observedTurn = options.steer ? getState().threads[threadId]?.active_turn_id : undefined;
+  const observedTurn = options.steer
+    ? options.observedTurnId !== undefined
+      ? options.observedTurnId
+      : getState().threads[threadId]?.active_turn_id
+    : undefined;
   try {
     const response = await getClient().request({
       type: "send_message",

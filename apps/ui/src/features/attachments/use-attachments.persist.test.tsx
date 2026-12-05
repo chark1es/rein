@@ -364,7 +364,7 @@ describe("composer attachments that outlive the composer", { timeout: 20_000 }, 
     await waitFor(() => expect(stored(a)).toHaveLength(1), SLOW);
     // What the composer captured when Send was pressed.
     const discard = latest?.discard;
-    const sent = latest?.tasks.map((task) => task.restored?.id ?? "") ?? [];
+    const sent = latest?.tasks.map((task) => task.key) ?? [];
 
     // The pane shows thread B, which has a draft file of its own.
     view.rerender(<Probe tray={b} />);
@@ -395,7 +395,7 @@ describe("composer attachments that outlive the composer", { timeout: 20_000 }, 
     const prepare = latest?.prepareSubmit;
 
     // Fresh: submit sends it without asking the daemon.
-    await expect(prepare?.()).resolves.toMatchObject([{ id: ID }]);
+    await expect(prepare?.()).resolves.toMatchObject({ attachments: [{ id: ID }] });
     expect(requested("get_blob")).toBe(0);
 
     // The composer sits idle past the window: nothing renders, and the
@@ -403,7 +403,7 @@ describe("composer attachments that outlive the composer", { timeout: 20_000 }, 
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(Date.now() + hook.RECHECK_AFTER_MS + 1_000);
     expect(latest?.blockedReason).toBeNull();
-    await expect(prepare?.()).resolves.toMatchObject([{ id: ID }]);
+    await expect(prepare?.()).resolves.toMatchObject({ attachments: [{ id: ID }] });
     expect(requested("get_blob")).toBe(1);
 
     // Past the window again, and the daemon has swept it meanwhile.
@@ -440,8 +440,10 @@ describe("composer attachments that outlive the composer", { timeout: 20_000 }, 
     act(() => {
       latest?.restore([attachment(ID)]);
     });
-    const sent = (await latest?.prepareSubmit())?.map((a) => a.id) ?? [];
-    expect(sent).toEqual([ID]);
+    const submission = await latest?.prepareSubmit();
+    expect(submission?.attachments.map((a) => a.id)).toEqual([ID]);
+    const sent = submission?.keys ?? [];
+    expect(sent).toEqual([latest?.tasks[0]?.key]);
     act(() => {
       latest?.restore([attachment("ef".repeat(32))]);
     });
@@ -469,5 +471,83 @@ describe("composer attachments that outlive the composer", { timeout: 20_000 }, 
     });
     expect(latest?.tasks).toEqual([]);
     expect(upload?.getSnapshot().phase).toBe("cancelled");
+  });
+
+  it("keeps a second chip of the same screenshot pasted while the first was sent", async () => {
+    daemon.commitAs = ID;
+    await load();
+    render(<Probe tray={TRAY} />);
+    const screenshot = () =>
+      new File([new Uint8Array([1, 2, 3])], "shot.png", { type: "image/png" });
+    act(() => {
+      latest?.addFiles([screenshot()]);
+    });
+    await waitFor(() => expect(latest?.attachments).toHaveLength(1), SLOW);
+    const submission = await latest?.prepareSubmit();
+    expect(submission?.keys).toHaveLength(1);
+
+    // The same screenshot again while the send is out: same content, same
+    // blob id, but a different chip.
+    act(() => {
+      latest?.addFiles([screenshot()]);
+    });
+    await waitFor(() => expect(latest?.attachments).toHaveLength(2), SLOW);
+    expect(latest?.attachments.map((a) => a.id)).toEqual([ID, ID]);
+
+    act(() => {
+      latest?.discard(submission?.keys ?? []);
+    });
+    expect(latest?.tasks).toHaveLength(1);
+    expect(latest?.tasks[0]?.key).not.toBe(submission?.keys[0]);
+    await waitFor(() => expect(stored(TRAY)).toHaveLength(1), SLOW);
+    expect(stored(TRAY)?.[0]?.key).toBe(latest?.tasks[0]?.key);
+  });
+
+  it("keeps each chip's own id across a reload, so a saved start can discard it", async () => {
+    seed(TRAY, [
+      { ...storedRef(), key: "restored-kept" },
+      { ...storedRef(), key: "restored-sent" },
+    ]);
+    await load();
+    render(<Probe tray={TRAY} />);
+    expect(latest?.tasks.map((task) => task.key)).toEqual(["restored-kept", "restored-sent"]);
+    act(() => {
+      hook.discardAttachmentDrafts(TRAY, ["restored-sent"]);
+    });
+    expect(latest?.tasks.map((task) => task.key)).toEqual(["restored-kept"]);
+    expect(stored(TRAY)?.map((item) => item.key)).toEqual(["restored-kept"]);
+  });
+
+  it("does not send a chip removed while the submit check ran", async () => {
+    const other = "ef".repeat(32);
+    seed(TRAY, [
+      { ...storedRef(), key: "keep" },
+      {
+        name: "other.png",
+        mime: "image/png",
+        size: 4,
+        key: "drop",
+        blob: { id: other, name: "other.png", mime: "image/png", size: 4 },
+      },
+    ]);
+    await load();
+    // The host is unreachable at first, so nothing checks the references
+    // until Send asks.
+    const view = render(<Probe tray={TRAY} enabled={false} />);
+    view.rerender(<Probe tray={TRAY} enabled />);
+    let pending: Promise<unknown> | undefined;
+    act(() => {
+      pending = latest?.prepareSubmit();
+      // Removed while the check is out.
+      latest?.remove("drop");
+    });
+    let submission: unknown;
+    await act(async () => {
+      submission = await pending;
+    });
+    expect(submission).toEqual({
+      keys: ["keep"],
+      attachments: [expect.objectContaining({ id: ID })],
+    });
   });
 });
