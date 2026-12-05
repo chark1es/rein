@@ -195,7 +195,15 @@ account_limits?: boolean,
  * Omitted (`false`) by a daemon that predates custom prices, for the
  * same reason as `account_limits`.
  */
-usage_prices?: boolean, } | { "type": "hosts", 
+usage_prices?: boolean, 
+/**
+ * Whether the daemon answers `SetHiddenUsageModels` and reports
+ * `UsagePrices::hidden`.
+ *
+ * Omitted (`false`) by a daemon that predates hidden models, for the
+ * same reason as `account_limits`.
+ */
+usage_hidden_models?: boolean, } | { "type": "hosts", 
 /**
  * Reachable hosts.
  */

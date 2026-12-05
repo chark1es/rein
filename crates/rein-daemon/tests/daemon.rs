@@ -678,11 +678,13 @@ async fn creates_streams_and_moves_between_active_pinned_and_settled() {
             hosts,
             account_limits,
             usage_prices,
+            usage_hidden_models,
             ..
         } => {
             assert_eq!(protocol_version, rein_protocol::PROTOCOL_VERSION);
             assert!(account_limits, "this daemon reads account limits");
             assert!(usage_prices, "this daemon keeps custom prices");
+            assert!(usage_hidden_models, "this daemon keeps hidden models");
             assert!(hosts[0].online);
             assert_eq!(hosts[0].host_id, host);
             // The fake harness stands in for Claude Code. The host lists only
@@ -6869,4 +6871,30 @@ async fn custom_model_prices_are_saved_cleared_and_checked() {
             .expect("clear prices"),
     );
     assert!(cleared.overrides.is_empty());
+
+    let mut hide = std::collections::BTreeMap::new();
+    hide.insert("team/model-x".to_owned(), true);
+    let hidden = prices(
+        client
+            .request(ClientRequest::SetHiddenUsageModels { changes: hide })
+            .await
+            .expect("hide a model"),
+    );
+    assert!(hidden.hidden.contains("team/model-x"));
+    let reread = prices(
+        client
+            .request(ClientRequest::GetUsagePrices)
+            .await
+            .expect("get prices"),
+    );
+    assert!(reread.hidden.contains("team/model-x"), "hiding is saved");
+    let mut show = std::collections::BTreeMap::new();
+    show.insert("team/model-x".to_owned(), false);
+    let shown = prices(
+        client
+            .request(ClientRequest::SetHiddenUsageModels { changes: show })
+            .await
+            .expect("show a model"),
+    );
+    assert!(shown.hidden.is_empty());
 }

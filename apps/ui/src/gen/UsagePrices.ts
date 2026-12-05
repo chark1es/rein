@@ -17,4 +17,9 @@ models: Array<UsagePriceModel>,
 /**
  * Whether this connection may change the prices (it holds `admin`).
  */
-editable: boolean, };
+editable: boolean, 
+/**
+ * Models hidden from the Usage page's model lists, sorted. Their turns
+ * still count in every total. Empty from a daemon that predates them.
+ */
+hidden?: Array<string>, };

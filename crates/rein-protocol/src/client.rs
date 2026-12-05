@@ -1125,6 +1125,16 @@ pub enum ClientRequest {
         /// Model id to its new price, or `None` to remove it.
         changes: std::collections::BTreeMap<String, Option<crate::usage::ModelPriceOverride>>,
     },
+    /// Hide models from the Usage page's model lists, or show them again.
+    /// Hiding only declutters the view: a hidden model's turns still count in
+    /// every total. Models not named keep their setting.
+    ///
+    /// Answered with the saved [`crate::ResponseBody::UsagePrices`]. Only a
+    /// daemon that reports `hello.usage_hidden_models` understands it.
+    SetHiddenUsageModels {
+        /// Model id to `true` to hide it or `false` to show it again.
+        changes: std::collections::BTreeMap<String, bool>,
+    },
     /// List persisted auto-resume schedules and limit history.
     ListResets,
     /// Cancel auto-resume for one thread.
@@ -2228,6 +2238,7 @@ impl ClientRequest {
             | Self::SetRewindSettingsEnabled { .. }
             | Self::SetAccountLimitsSettings { .. }
             | Self::SetUsagePrices { .. }
+            | Self::SetHiddenUsageModels { .. }
             | Self::AddTextGenerator { .. }
             | Self::UpdateTextGenerator { .. }
             | Self::RemoveTextGenerator { .. }
