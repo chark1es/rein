@@ -54,6 +54,25 @@ const LOADING_DELAY_MS = 180;
  * - The bars only appear after that delay (`q-skel-wait`), so a fast load
  *   never flashes.
  */
+/**
+ * The visually hidden `role="status"` that names a load. It mounts empty and
+ * gets its text after 180 ms: a live region announces changes, not the text it
+ * was created with, and a load that ends sooner announces nothing. Place it
+ * beside the busy content, never inside an `aria-busy` element.
+ */
+function LoadingAnnouncement({ label }: { label: string }) {
+  const [announced, setAnnounced] = useState(false);
+  useEffect(() => {
+    const timer = window.setTimeout(() => setAnnounced(true), LOADING_DELAY_MS);
+    return () => window.clearTimeout(timer);
+  }, []);
+  return (
+    <span role="status" className="sr-only">
+      {announced ? label : ""}
+    </span>
+  );
+}
+
 function LoadingState({
   label,
   className,
@@ -68,18 +87,11 @@ function LoadingState({
   inline?: boolean;
   children: React.ReactNode;
 }) {
-  const [announced, setAnnounced] = useState(false);
-  useEffect(() => {
-    const timer = window.setTimeout(() => setAnnounced(true), LOADING_DELAY_MS);
-    return () => window.clearTimeout(timer);
-  }, []);
   const Outer = inline ? "span" : "div";
   const Body = inline ? "span" : "div";
   return (
     <Outer className={className} {...props}>
-      <span role="status" className="sr-only">
-        {announced ? label : ""}
-      </span>
+      <LoadingAnnouncement label={label} />
       <Body aria-busy="true" className={cn("q-skel-wait", inline && "block", bodyClassName)}>
         {children}
       </Body>
@@ -147,4 +159,11 @@ function SwitchSkeleton({ label }: { label: string }) {
   );
 }
 
-export { LoadingState, Skeleton, SkeletonFields, SkeletonText, SwitchSkeleton };
+export {
+  LoadingAnnouncement,
+  LoadingState,
+  Skeleton,
+  SkeletonFields,
+  SkeletonText,
+  SwitchSkeleton,
+};

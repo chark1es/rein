@@ -17,7 +17,7 @@ import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { RefreshButton } from "@/components/common/RefreshButton";
-import { Skeleton } from "@/components/ui/skeleton";
+import { LoadingAnnouncement, Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import type {
   ConnectDevice,
@@ -481,6 +481,10 @@ export function LiveHostsForm({ pairing: pairFirst = false }: { pairing?: boolea
       <div className="q-group" style={{ marginBottom: 0 }}>
         <h2>{t("hosts.table.hosts")}</h2>
       </div>
+      {/* Announced beside the busy table, not from a hidden row inside it. */}
+      {rows.length === 0 && phase === "loading" ? (
+        <LoadingAnnouncement label={t("hosts.loadingHosts")} />
+      ) : null}
       <table
         className="q-tbl mb-9"
         aria-busy={(rows.length === 0 && phase === "loading") || undefined}
@@ -498,11 +502,6 @@ export function LiveHostsForm({ pairing: pairFirst = false }: { pairing?: boolea
         <tbody>
           {rows.length === 0 && phase === "loading" ? (
             <>
-              <tr className="sr-only">
-                <td colSpan={6} role="status">
-                  {t("hosts.loadingHosts")}
-                </td>
-              </tr>
               {["40%", "56%"].map((width) => (
                 <tr key={width} className="q-skel-wait">
                   <td>

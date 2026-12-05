@@ -279,12 +279,27 @@ function Diagnostics({ diagnostics }: { diagnostics: ProxyDiagnostic[] }) {
   );
 }
 
+function ModelTableHead() {
+  const { t } = useTranslation(["settings", "common"]);
+  return (
+    <thead>
+      <tr>
+        <th>{t("proxy.models.model")}</th>
+        <th>{t("proxy.models.mapsTo")}</th>
+        <th className="r">{t("proxy.models.context")}</th>
+      </tr>
+    </thead>
+  );
+}
+
 function ModelTable({ models, loading }: { models: ProxyModel[]; loading: boolean }) {
   const { t } = useTranslation(["settings", "common"]);
   if (loading && models.length === 0) {
     return (
       <LoadingState label={t("proxy.models.reading")}>
         <table className="q-tbl">
+          {/* The real table's header, so the columns do not move when rows arrive. */}
+          <ModelTableHead />
           <tbody>
             {["52%", "38%", "60%"].map((width) => (
               <tr key={width}>
@@ -313,13 +328,7 @@ function ModelTable({ models, loading }: { models: ProxyModel[]; loading: boolea
   }
   return (
     <table className="q-tbl">
-      <thead>
-        <tr>
-          <th>{t("proxy.models.model")}</th>
-          <th>{t("proxy.models.mapsTo")}</th>
-          <th className="r">{t("proxy.models.context")}</th>
-        </tr>
-      </thead>
+      <ModelTableHead />
       <tbody>
         {models.map((model) => (
           <tr key={`${model.id}:${model.source}`} className="hov">
