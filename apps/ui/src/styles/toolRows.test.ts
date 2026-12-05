@@ -26,12 +26,19 @@ describe("tool rows", () => {
     expect(meta).toMatch(/white-space: nowrap/);
   });
 
-  it("keeps room for what kinds ran beside a long running tool", () => {
-    expect(rule(".q-tool-group .tgt.kinds {")).toMatch(/min-width: 4\.5rem/);
+  it("ends a squeezed count and kinds in an ellipsis instead of clipping them", () => {
+    for (const selector of [".q-tool-group .cnt {", ".q-tool-group .tgt.kinds {"]) {
+      const r = rule(selector);
+      expect(r).toMatch(/min-width: 0/);
+      expect(r).toMatch(/text-overflow: ellipsis/);
+      expect(r).toMatch(/white-space: nowrap/);
+    }
+    // The kinds give way before the count does.
+    expect(rule(".q-tool-group .tgt.kinds {")).toMatch(/flex: 0 1000 auto/);
+    expect(rule(".q-tool-group .cnt {")).toMatch(/flex: 0 1 auto/);
   });
 
-  it("keeps the count and chevron from shrinking", () => {
-    expect(rule(".q-tool-group .cnt {")).toMatch(/flex: none/);
+  it("keeps the chevron from shrinking", () => {
     expect(rule(".q-tool .q-icon.chev {")).toMatch(/flex: none/);
   });
 });

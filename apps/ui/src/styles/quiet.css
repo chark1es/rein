@@ -1868,16 +1868,24 @@
 /* A folded run of calls: the count, then what kinds ran, in the quieter
    text colour so the agent's own words stay the loudest thing in the turn. */
 .q-tool-group .cnt {
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   color: var(--fg-2);
 }
 .q-tool-group .tgt.kinds {
   font-family: inherit;
   font-size: 12px;
   color: var(--fg-3);
-  /* What kinds ran is the fold's only explanation: a long running tool name
-     gives way before it does. */
-  min-width: 4.5rem;
+  /* Narrow rows shrink the kinds first, then the count, each ending in an
+     ellipsis rather than being clipped mid-word. */
+  flex: 0 1000 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 /* "running <tool>" can name a long MCP tool: it takes at most two fifths of the line
    and ends in an ellipsis, so the count and the chevron always fit. */
@@ -1888,6 +1896,13 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+/* On the narrowest phones the running tool name gives up more room, so the
+   count and what kinds ran stay readable. */
+@media (max-width: 360px) {
+  .q-tool-group .m {
+    max-width: 30%;
+  }
 }
 /* The open fold hangs under its summary on a hairline, so the calls read as
    that line's contents rather than as more of the turn. */
