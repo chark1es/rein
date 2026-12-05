@@ -182,4 +182,24 @@ expect "docker-compose: site context" "$(value "$json" services site build conte
 json=$(render deploy/docker-compose.yml "${NEW[@]}")
 [[ -z "$(value "$json" services site)" ]] || fail "docker-compose: site must run only with its profile"
 
+# The relay serves what the site service copies into the shared volume.
+site_mounts() {
+  python3 -c '
+import json, sys
+services = json.loads(sys.stdin.read())["services"]
+def mount(name):
+    return ",".join(
+        "%s:%s:%s" % (v["source"], v["target"], "ro" if v.get("read_only") else "rw")
+        for v in services[name].get("volumes", []) if v.get("source") == "site")
+print(mount("connect") + "|" + mount("site"))
+' <<<"$1"
+}
+json=$(env -i PATH="$PATH" HOME="${HOME:-/tmp}" "${NEW[@]}" docker compose \
+  --project-directory "$ROOT" -f "$ROOT/deploy/coolify.compose.yml" config --format json)
+expect "coolify: web dir" "$(value "$json" services connect environment REIN_CONNECT_WEB_DIR)" /srv/site
+expect "coolify: site volume" "$(site_mounts "$json")" "site:/srv/site:ro|site:/srv/site:rw"
+json=$(render deploy/docker-compose.yml --profile site "${NEW[@]}")
+expect "docker-compose: web dir" "$(value "$json" services connect environment REIN_CONNECT_WEB_DIR)" /srv/site
+expect "docker-compose: site volume" "$(site_mounts "$json")" "site:/srv/site:ro|site:/srv/site:rw"
+
 echo "test-compose-legacy: ok"

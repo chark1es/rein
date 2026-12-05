@@ -11,18 +11,19 @@ bun run --cwd apps/site preview    # serve dist/ on :1431
 
 ## Hosting
 
-The compose files run it as the `site` service (`deploy/site.Dockerfile`:
-the build above, served by nginx on port 8080).
+The relay serves it on its own port (ADR-071). Both compose files have a
+`site` service (`deploy/site.Dockerfile`) that runs the build above, copies
+`dist/` into the `site` volume and exits; the relay mounts that volume as
+`REIN_CONNECT_WEB_DIR`.
 
 ```sh
-docker compose -f deploy/docker-compose.yml --profile site up -d --build site   # http://127.0.0.1:8080
+docker compose -f deploy/docker-compose.yml --profile site up -d --build   # http://127.0.0.1:8787
 ```
 
 On Coolify it is part of `deploy/coolify.compose.yml`, so every deploy of
-main rebuilds it; give the `site` service its domain there. Elsewhere, `dist/`
-is static, but `/demo/*` must fall back to `/demo/index.html` so a reload
-inside the demo keeps working (the app routes by path under its `/demo/` base).
-`deploy/site.nginx.conf` has the rules.
+main rebuilds it, and it shows on the relay's domains. Another static host
+works too, as long as `/demo/*` falls back to `/demo/index.html` (the demo
+routes by path under its `/demo/` base).
 
 ## Screenshots
 

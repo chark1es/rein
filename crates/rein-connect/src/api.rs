@@ -39,7 +39,6 @@ use rein_protocol::{
 };
 use rein_skills::SkillBundle;
 use tower_http::cors::{Any, CorsLayer};
-use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
@@ -226,8 +225,7 @@ pub fn router(state: AppState) -> Router {
         }));
 
     if let Some(dir) = &state.config.web_dir {
-        let index = dir.join("index.html");
-        app = app.fallback_service(ServeDir::new(dir).not_found_service(ServeFile::new(index)));
+        app = app.fallback_service(crate::web::service(dir));
     }
 
     if let Some(cors) = cors_layer(&state.config) {

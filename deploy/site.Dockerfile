@@ -1,10 +1,11 @@
 # syntax=docker/dockerfile:1.7
 
 # The rein website (apps/site): the landing page, the privacy policy and terms,
-# and the real app on its mock daemon at /demo/. The build output is static,
-# so the image is nginx serving it; the demo is client-side and needs no
-# daemon or relay. `site.Dockerfile.dockerignore` (not the root
-# `.dockerignore`, which is the relay's) picks the build context.
+# and the real app on its mock daemon at /demo/. The relay serves it on its
+# own port: this image copies the static build into the volume the relay reads
+# as REIN_CONNECT_WEB_DIR, then exits. The demo is client-side and needs no
+# daemon. `site.Dockerfile.dockerignore` (not the root `.dockerignore`, which
+# is the relay's) picks the build context.
 
 # The output is the same on every architecture, so the build runs natively.
 FROM --platform=$BUILDPLATFORM oven/bun:1.4.4 AS builder
@@ -27,12 +28,10 @@ COPY apps/ui apps/ui
 COPY apps/site apps/site
 RUN bun run --cwd apps/site build
 
-FROM nginxinc/nginx-unprivileged:1.28-alpine AS runtime
+FROM busybox:1.37 AS runtime
 
-COPY deploy/site.nginx.conf /etc/nginx/conf.d/default.conf
-COPY --from=builder /src/apps/site/dist /usr/share/nginx/html
+COPY --from=builder /src/apps/site/dist /site
 
-EXPOSE 8080
-
-HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
-    CMD wget -qO /dev/null http://127.0.0.1:8080/ || exit 1
+# Replaces the volume's contents with this build. The relay reads files per
+# request, so it needs no restart.
+CMD ["/bin/sh", "-c", "rm -rf /srv/site/* && cp -R /site/. /srv/site/ && echo 'copied the website to /srv/site'"]

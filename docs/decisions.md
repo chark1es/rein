@@ -3940,3 +3940,32 @@ is logged and retried on the next tick; it never stops the relay.
 Rejected: a Postgres `pg_cron` job (another extension to install, and invisible to the code
 and its tests); deleting on read (rows a user never reads again would never go); default
 windows for audit and usage (that is a policy change for the owner to make, not a cleanup).
+
+## ADR-071: The relay serves the website on its own port
+
+**Status:** Accepted
+
+The website (`apps/site`: landing page, privacy policy, terms and the mock demo at `/demo/`)
+needed a home. The owner wanted it on the relay's port rather than a second domain, so
+`rein.spwnd.dev/` is the website and `rein.spwnd.dev/v1/...` is still the API.
+
+- **The relay serves it as its web directory.** Both compose files add a `site` service that
+  builds the site from the repository (`deploy/site.Dockerfile`), copies it into a `site`
+  volume and exits. The relay mounts that volume read-only as `REIN_CONNECT_WEB_DIR`
+  (`/srv/site`). The relay image stays the published one, and every deploy of main rebuilds
+  the website, so a `PRIVACY.md` change is live with it. On Coolify the build context is `.`:
+  Coolify passes the repository root as `--project-directory`, which relative paths resolve
+  against; `docker-compose.yml` uses `..`. `restart: "no"` keeps Coolify's health status off
+  the one-shot container.
+- **Sub-path apps survive a reload.** A path with no file gets the `index.html` of its nearest
+  directory below the root that has one (`/demo/t/x` → `/demo/index.html`, 200). Anything else
+  gets the root page with a 404, as before.
+- **The API's misses don't change.** Paths under `/v1` and requests other than GET or HEAD get
+  the router's plain 404, so a newer client probing an older relay for an endpoint gets the
+  same answer with or without a web directory.
+
+Rejected: nginx in front of the relay on one port (it would move every API and WebSocket
+request onto a new proxy hop and change whose `X-Forwarded-For` the relay trusts); baking the
+site into the relay image (the site would then change only on a release, and self-hosters
+would ship a page about someone else's service); a separate domain (the owner asked for one
+port).

@@ -7,6 +7,5 @@
 !apps/*/package.json
 !apps/site
 !apps/ui
-!deploy/site.nginx.conf
 **/node_modules
 **/dist
