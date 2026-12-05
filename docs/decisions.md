@@ -3977,11 +3977,13 @@ port).
 Many surfaces said what they were doing while they waited ("Reading trackers…", "Loading
 commits…", "Checking providers…"). The owner asked for skeletons and a cleaner look instead.
 
-- **One wrapper, `LoadingState`** (`components/ui/skeleton.tsx`). It is a `role="status"`
-  region with `aria-busy`, a visually hidden label naming what is loading, and an
-  `aria-hidden` body of placeholder bars. The old sentence keys survive only as those hidden
-  labels. `inline` renders spans so a placeholder can sit inside a `<p>` or a dialog
-  description.
+- **One wrapper, `LoadingState`** (`components/ui/skeleton.tsx`). The placeholder area is
+  `aria-busy` and its bars are `aria-hidden`. Beside it, never inside it, a visually hidden
+  `role="status"` element mounts empty and receives the name of what is loading after the
+  same 180 ms the bars wait: a live region announces changes rather than its initial text,
+  `aria-busy` would hold back an announcement inside it, and a fast load announces nothing.
+  The old sentence keys survive only as those hidden labels. `inline` renders spans so a
+  placeholder can sit inside a `<p>` or a dialog description.
 - **Placeholders take the shape of what replaces them.** They reuse the real row classes
   (`q-issue-row`, `q-row`, `q-field`, `q-cmt`, `q-chk`, `q-commit`, `q-fb-row`, ...) with bars
   in place of text, so nothing moves when data arrives. `SkeletonFields`, `SkeletonText` and

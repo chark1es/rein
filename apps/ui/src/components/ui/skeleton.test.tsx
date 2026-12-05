@@ -1,27 +1,56 @@
 // @vitest-environment jsdom
 
 import { readFileSync } from "node:fs";
-import { cleanup, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { act, cleanup, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { LoadingState, Skeleton, SkeletonFields, SwitchSkeleton } from "./skeleton";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
 
 describe("LoadingState", () => {
-  it("is a busy status region named by a visually hidden label, with the bars hidden", () => {
-    render(
+  it("keeps its announcement outside the busy area and sets it after the delay", () => {
+    vi.useFakeTimers();
+    const { container } = render(
       <LoadingState label="Loading issues">
         <Skeleton width={120} height={10} />
       </LoadingState>,
     );
-    const region = screen.getByRole("status");
-    expect(region.getAttribute("aria-busy")).toBe("true");
-    expect(region.textContent).toBe("Loading issues");
-    expect(screen.getByText("Loading issues").className).toContain("sr-only");
-    const body = region.querySelector(".q-skel-wait");
-    expect(body?.getAttribute("aria-hidden")).toBe("true");
-    expect(body?.querySelector(".q-skel")).not.toBeNull();
+    const status = screen.getByRole("status");
+    const busy = container.querySelector('[aria-busy="true"]');
+    expect(busy?.classList.contains("q-skel-wait")).toBe(true);
+    // The live region is never inside aria-busy content, so nothing defers it.
+    expect(status.closest('[aria-busy="true"]')).toBeNull();
+    expect(status.className).toContain("sr-only");
+    // A live region announces changes: it mounts empty, so a fast load says nothing.
+    expect(status.textContent).toBe("");
+    act(() => {
+      vi.advanceTimersByTime(180);
+    });
+    expect(status.textContent).toBe("Loading issues");
+    // The placeholder bars stay hidden from assistive tech.
+    expect(busy?.querySelector(".q-skel")?.getAttribute("aria-hidden")).toBe("true");
+  });
+
+  it("announces nothing when the load ends before the delay", () => {
+    vi.useFakeTimers();
+    const { unmount } = render(
+      <LoadingState label="Loading issues">
+        <Skeleton width={120} height={10} />
+      </LoadingState>,
+    );
+    act(() => {
+      vi.advanceTimersByTime(100);
+    });
+    expect(screen.getByRole("status").textContent).toBe("");
+    unmount();
+    act(() => {
+      vi.advanceTimersByTime(200);
+    });
+    expect(screen.queryByRole("status")).toBeNull();
   });
 
   it("renders spans when inline, so it can sit inside a paragraph", () => {
@@ -45,8 +74,8 @@ describe("skeleton shapes", () => {
   });
 
   it("gives a reading switch the switch's own footprint", () => {
-    render(<SwitchSkeleton label="Checking" />);
-    expect(screen.getByRole("status").querySelector(".q-skel-switch")).not.toBeNull();
+    const { container } = render(<SwitchSkeleton label="Checking" />);
+    expect(container.querySelector('[aria-busy="true"] .q-skel-switch')).not.toBeNull();
   });
 
   it("sizes bars and picks the corner treatment", () => {

@@ -557,10 +557,9 @@ describe("the Issues page", () => {
     mock.state.loaded = false;
     try {
       render(<IssuesPage />);
-      const busy = await screen.findByRole("status");
-      expect(busy.getAttribute("aria-busy")).toBe("true");
-      expect(busy.textContent).toBe("Reading trackers…");
-      expect(busy.querySelector(".q-issue-row")).not.toBeNull();
+      const status = await screen.findByRole("status");
+      await waitFor(() => expect(status.textContent).toBe("Reading trackers…"));
+      expect(document.querySelector('.q-skel-wait[aria-busy="true"] .q-issue-row')).not.toBeNull();
       expect(screen.queryByText("No issues to show")).toBeNull();
       expect(requestsOfType("forge_list_issues")).toHaveLength(0);
     } finally {

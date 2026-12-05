@@ -1,4 +1,5 @@
 import type * as React from "react";
+import { useEffect, useState } from "react";
 
 import { cn } from "@/lib/utils";
 
@@ -37,11 +38,21 @@ function Skeleton({
   );
 }
 
+/** How long a load runs before its placeholders show (matches `q-skel-wait`). */
+const LOADING_DELAY_MS = 180;
+
 /**
- * The accessible wrapper for every loading placeholder. The region is
- * `role="status"` + `aria-busy`, a visually hidden label names what is loading,
- * and the bars themselves are hidden from assistive tech. The bars only appear
- * after a short delay (`q-skel-wait`, 180 ms) so a fast load never flashes.
+ * The accessible wrapper for every loading placeholder.
+ *
+ * - The placeholder area is `aria-busy` and its bars are hidden from assistive
+ *   tech.
+ * - The name of what is loading goes to a visually hidden `role="status"`
+ *   element that sits beside the busy area, not inside it, so `aria-busy`
+ *   never holds the announcement back. It mounts empty and gets its text after
+ *   the same 180 ms the bars wait: a live region announces changes, not the
+ *   text it was created with, and a fast load announces nothing at all.
+ * - The bars only appear after that delay (`q-skel-wait`), so a fast load
+ *   never flashes.
  */
 function LoadingState({
   label,
@@ -57,12 +68,19 @@ function LoadingState({
   inline?: boolean;
   children: React.ReactNode;
 }) {
+  const [announced, setAnnounced] = useState(false);
+  useEffect(() => {
+    const timer = window.setTimeout(() => setAnnounced(true), LOADING_DELAY_MS);
+    return () => window.clearTimeout(timer);
+  }, []);
   const Outer = inline ? "span" : "div";
   const Body = inline ? "span" : "div";
   return (
-    <Outer role="status" aria-busy="true" className={className} {...props}>
-      <span className="sr-only">{label}</span>
-      <Body aria-hidden="true" className={cn("q-skel-wait", inline && "block", bodyClassName)}>
+    <Outer className={className} {...props}>
+      <span role="status" className="sr-only">
+        {announced ? label : ""}
+      </span>
+      <Body aria-busy="true" className={cn("q-skel-wait", inline && "block", bodyClassName)}>
         {children}
       </Body>
     </Outer>

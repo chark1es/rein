@@ -179,15 +179,20 @@ const PR_SKEL_WIDTHS = ["58%", "44%", "66%", "52%", "38%", "61%"];
  * rows (comments, commits, checks or changed files), so nothing jumps when
  * the data arrives.
  */
-function TabLoading({
-  label,
-  kind,
-}: {
-  label: string;
-  kind: "comments" | "commits" | "checks" | "files";
-}) {
+function TabLoading({ label, kind }: { label: string; kind: TabSkeletonKind }) {
   return (
     <LoadingState label={label}>
+      <TabSkeleton kind={kind} />
+    </LoadingState>
+  );
+}
+
+type TabSkeletonKind = "comments" | "commits" | "checks" | "files";
+
+/** The placeholder rows for one tab, without their own loading region. */
+function TabSkeleton({ kind }: { kind: TabSkeletonKind }) {
+  return (
+    <>
       {kind === "comments"
         ? PR_SKEL_WIDTHS.slice(0, 2).map((width) => (
             <div className="q-cmt" key={width}>
@@ -236,7 +241,7 @@ function TabLoading({
             </div>
           ))
         : null}
-    </LoadingState>
+    </>
   );
 }
 
@@ -1369,7 +1374,7 @@ function PrDetail({
         <LoadingState className="q-page" label={t("loading")}>
           <div style={{ maxWidth: 860, margin: "0 auto", padding: "24px 32px" }}>
             <SkeletonText lines={4} />
-            <TabLoading kind="comments" label={t("conversation.loading")} />
+            <TabSkeleton kind="comments" />
           </div>
         </LoadingState>
       </main>
