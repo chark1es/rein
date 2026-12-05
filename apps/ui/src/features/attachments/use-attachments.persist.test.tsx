@@ -17,16 +17,51 @@ const daemon = vi.hoisted(() => ({
   requests: [] as { type: string; [key: string]: unknown }[],
   /** Which blob ids the daemon has swept. */
   swept: new Set<string>(),
+  /** When set, uploads run to the end and commit under this id. */
+  commitAs: null as string | null,
+  /** Binary listeners of every module copy's frame router. */
+  binary: new Set<(data: ArrayBuffer) => void>(),
 }));
 
 vi.mock("./picker", () => ({ pickWithDesktop: () => Promise.resolve([]) }));
 
 vi.mock("@/lib/store/appStore", () => ({
   getClient: () => ({
-    onBinary: () => () => undefined,
-    sendBinary: () => undefined,
+    onBinary: (listener: (data: ArrayBuffer) => void) => {
+      daemon.binary.add(listener);
+      return () => daemon.binary.delete(listener);
+    },
+    // Acknowledge every chunk at once: an ack is the chunk's header with the
+    // Ack kind (5) and no payload.
+    sendBinary: (frame: Uint8Array) => {
+      const ack = new Uint8Array(16);
+      ack.set(frame.subarray(0, 16));
+      ack[3] = 5;
+      queueMicrotask(() => {
+        for (const listener of daemon.binary) listener(ack.buffer);
+      });
+    },
     request: (request: Request) => {
       daemon.requests.push(request as { type: string });
+      if (daemon.commitAs && request.type === "begin_upload") {
+        return Promise.resolve({
+          type: "upload_started",
+          upload: { upload_id: "up_1", stream_id: 7, chunk_size: 65_536 },
+        });
+      }
+      if (daemon.commitAs && request.type === "commit_upload") {
+        return Promise.resolve({
+          type: "upload_committed",
+          blob: {
+            id: daemon.commitAs,
+            name: "paste.png",
+            mime: "image/png",
+            size: 3,
+            created_at: "2026-12-05T00:00:00Z",
+            has_thumbnail: false,
+          },
+        });
+      }
       if (request.type === "get_blob") {
         const id = (request as { id: string }).id;
         if (daemon.swept.has(id)) {
@@ -60,6 +95,9 @@ let latest: ReturnType<Hook["useAttachmentDrafts"]> | undefined;
 
 /** Reading a file, hashing it and the store's debounce, on a loaded machine. */
 const SLOW = { timeout: 5_000 };
+
+const CHECKING = "Checking the attachments are still on the computer…";
+const REMOVE_FAILED = "Remove the attachment that could not be attached.";
 
 /** The module copy the current test loaded. */
 let hook: Hook;
@@ -115,11 +153,14 @@ beforeEach(() => {
   localStorage.clear();
   daemon.requests = [];
   daemon.swept.clear();
+  daemon.commitAs = null;
+  daemon.binary.clear();
   URL.createObjectURL = vi.fn(() => "blob:preview");
   URL.revokeObjectURL = vi.fn();
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   cleanup();
   latest = undefined;
 });
@@ -183,7 +224,10 @@ describe("composer attachments that outlive the composer", { timeout: 20_000 }, 
     render(<Probe tray={TRAY} />);
     expect(latest?.tasks[0]?.restored?.id).toBe(ID);
     expect(latest?.attachments.map((attachment) => attachment.id)).toEqual([ID]);
-    await waitFor(() => expect(requested("get_blob")).toBe(1), SLOW);
+    // Not sendable until the daemon confirms it still has the file.
+    expect(latest?.blockedReason).toBe(CHECKING);
+    await waitFor(() => expect(latest?.blockedReason).toBeNull(), SLOW);
+    expect(requested("get_blob")).toBe(1);
     expect(latest?.failed).toBe(false);
     expect(requested("begin_upload")).toBe(0);
   });
@@ -196,7 +240,8 @@ describe("composer attachments that outlive the composer", { timeout: 20_000 }, 
     await waitFor(() => expect(latest?.failed).toBe(true), SLOW);
     expect(latest?.attachments).toEqual([]);
     expect(latest?.tasks[0]?.failure).toMatchObject({ kind: "error" });
-    expect(latest?.blockedReason).not.toBeNull();
+    // Retry cannot bring it back, so the reason asks only for removal.
+    expect(latest?.blockedReason).toBe(REMOVE_FAILED);
     await waitFor(() => expect(stored(TRAY)).toBeNull(), SLOW);
   });
 
@@ -254,5 +299,88 @@ describe("composer attachments that outlive the composer", { timeout: 20_000 }, 
     expect(stored(real)).toHaveLength(1);
     view.rerender(<Probe tray={real} />);
     expect(latest?.tasks.map((task) => task.restored?.id)).toEqual([ID]);
+  });
+
+  it("checks a finished upload again when its draft is reopened after a long time", async () => {
+    daemon.commitAs = ID;
+    await load();
+    const view = render(<Probe tray={TRAY} />);
+    act(() => {
+      latest?.addFiles([new File([new Uint8Array([1, 2, 3])], "paste.png", { type: "image/png" })]);
+    });
+    await waitFor(() => expect(latest?.attachments.map((a) => a.id)).toEqual([ID]), SLOW);
+    // The commit is the daemon's word for now: no check, nothing blocks Send.
+    expect(latest?.blockedReason).toBeNull();
+    expect(requested("get_blob")).toBe(0);
+    // Stored by reference, with the daemon's answer on whether it has a thumbnail.
+    await waitFor(() => expect(stored(TRAY)?.[0]?.blob).toMatchObject({ id: ID }), SLOW);
+    expect(stored(TRAY)?.[0]?.blob?.thumbnail).toBe(false);
+    view.unmount();
+
+    // Reopened soon: still trusted.
+    const soon = render(<Probe tray={TRAY} />);
+    expect(latest?.blockedReason).toBeNull();
+    soon.unmount();
+
+    // Reopened after the daemon's sweep could have run.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(Date.now() + hook.RECHECK_AFTER_MS + 1_000);
+    daemon.swept.add(ID);
+    render(<Probe tray={TRAY} />);
+    expect(latest?.blockedReason).toBe(CHECKING);
+    await waitFor(() => expect(latest?.failed).toBe(true), SLOW);
+    expect(requested("get_blob")).toBe(1);
+    expect(latest?.attachments).toEqual([]);
+    expect(latest?.blockedReason).toBe(REMOVE_FAILED);
+  });
+
+  it("keeps a restored reference's missing thumbnail from being asked for", async () => {
+    seed(TRAY, [
+      {
+        ...storedRef(),
+        blob: { id: ID, name: "shot.png", mime: "image/png", size: 4, thumbnail: false },
+      },
+    ]);
+    await load();
+    render(<Probe tray={TRAY} />);
+    expect(latest?.tasks[0]?.thumbnail).toBe(false);
+  });
+
+  it("takes sent files out of the tray they were sent from after the pane moved", async () => {
+    await load();
+    const a = TRAY;
+    const b = threadTrayKey("host_a", `${TRAY}-other`);
+    const attachment = (id: string): Attachment => ({
+      id,
+      name: `${id.slice(0, 4)}.png`,
+      mime: "image/png",
+      size: 4,
+      local_path: "",
+    });
+    const view = render(<Probe tray={a} />);
+    act(() => {
+      latest?.restore([attachment(ID)]);
+    });
+    await waitFor(() => expect(stored(a)).toHaveLength(1), SLOW);
+    // What the composer captured when Send was pressed.
+    const discard = latest?.discard;
+    const sent = latest?.tasks.map((task) => task.key) ?? [];
+
+    // The pane shows thread B, which has a draft file of its own.
+    view.rerender(<Probe tray={b} />);
+    act(() => {
+      latest?.restore([attachment("ef".repeat(32))]);
+    });
+    await waitFor(() => expect(stored(b)).toHaveLength(1), SLOW);
+
+    // The send for A finishes now.
+    act(() => {
+      discard?.(sent);
+    });
+    expect(stored(a)).toBeNull();
+    expect(stored(b)).toHaveLength(1);
+    expect(latest?.tasks).toHaveLength(1);
+    view.rerender(<Probe tray={a} />);
+    expect(latest?.tasks).toEqual([]);
   });
 });

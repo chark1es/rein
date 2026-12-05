@@ -25,7 +25,14 @@ export const MAX_STORED_TRAYS = 50;
 /** More than a message can carry, for a rewind that put extra back. */
 export const MAX_STORED_ITEMS = 20;
 
-export type StoredBlobRef = { id: string; name: string; mime: string; size: number };
+export type StoredBlobRef = {
+  id: string;
+  name: string;
+  mime: string;
+  size: number;
+  /** Whether the daemon made a thumbnail; absent when not known. */
+  thumbnail?: boolean;
+};
 
 export type StoredAttachment = {
   name: string;
@@ -92,11 +99,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function parseBlobRef(value: unknown): StoredBlobRef | null {
   if (!isRecord(value)) return null;
-  const { id, name, mime, size } = value;
+  const { id, name, mime, size, thumbnail } = value;
   if (typeof id !== "string" || id.length === 0) return null;
   if (typeof name !== "string" || typeof mime !== "string") return null;
   if (typeof size !== "number" || !Number.isFinite(size) || size < 0) return null;
-  return { id, name, mime, size };
+  return { id, name, mime, size, ...(typeof thumbnail === "boolean" ? { thumbnail } : {}) };
 }
 
 function parseItem(value: unknown): StoredAttachment | null {

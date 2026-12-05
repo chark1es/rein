@@ -110,7 +110,9 @@
     "blocked": {
       "uploading": "请等待附件上传完成。",
       "failed": "请重试或移除失败的附件。",
-      "tooMany_other": "一条消息最多可带 {{max}} 个附件。发送前请移除 {{count, number}} 个。"
+      "tooMany_other": "一条消息最多可带 {{max}} 个附件。发送前请移除 {{count, number}} 个。",
+      "removeFailed": "请移除无法附加的附件。",
+      "checking": "正在确认附件仍在这台电脑上…"
     },
     "errors": {
       "empty": "此文件为空。",

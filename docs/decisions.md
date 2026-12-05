@@ -4081,9 +4081,17 @@ new-thread draft, like the text:
 - A file the daemon has committed is stored as its blob reference (id, name, type, size).
   After a reload it is restored like a rewind's attachments and sent by id, never uploaded
   again. The daemon sweeps unreferenced blobs after a grace window (24 hours by default), so a
-  restored reference is checked once with a one-byte `GetBlob` when the host is reachable. A
-  reference the daemon no longer has turns into a "not attached" chip that blocks Send until
-  it is removed, and it leaves storage.
+  committed file is checked with a one-byte `GetBlob` before it can be sent whenever the
+  daemon has not vouched for it in the last 10 minutes: a reference a reload restored, or a
+  draft (thread or new-thread) reopened or left open in the same session. The commit itself,
+  and a rewind (the thread holds its files), count as vouching. Send is blocked while the
+  check runs ("Checking the attachments are still on the computer…"). A reference the daemon
+  no longer has turns into a "not attached" chip; Send then asks only for its removal (Retry
+  cannot bring it back), and it leaves storage. A check that gets no answer (a timeout) lets
+  the send go ahead, and the daemon refuses a missing file with its own message.
+- The daemon's `has_thumbnail` is stored with the reference, so a restored image without a
+  thumbnail is not asked for one; a restored image's thumbnail is fetched again when the
+  connection comes back.
 - A file still uploading, or whose upload failed, is stored with its bytes (base64) while it is
   at most 768 KiB and the tray's bytes stay within 1 MiB. A reload uploads it again from those
   bytes once the host is reachable. Blobs are addressed by content, so this can never make a
@@ -4094,13 +4102,15 @@ new-thread draft, like the text:
   references only.
 - Sending, a finished start, or removing a chip writes the tray at once (an emptied tray is
   deleted without the debounce), so a reload right after a send cannot bring back what was
-  sent. Other changes are debounced and flushed when the page hides.
+  sent. A thread's send removes exactly the files it carried, from the tray it was sent from,
+  even when the pane shows another thread by the time the daemon answers; files added while it
+  waited stay. Other changes are debounced and flushed when the page hides.
 - An optimistic thread's tray (`local-thread-…`) stays in memory and moves to the real id with
   its text, as `moveThreadDraft` does.
 
 rein has no thread deletion, so there is no deletion hook. A tray for a thread that is gone
-ages out with its text. When the daemon under an auto-picked new-thread draft is replaced, only
-that host's draft trays are cleared, not every host's.
+ages out with its text. When the daemon under an auto-picked new-thread draft is replaced, the
+draft closes and its trays stay saved under the old host, like its text.
 
 Rejected: storing every file's bytes, as T3 Code does with data URLs (it has no daemon-side
 store to point at; here the bytes are already on the daemon, and screenshots would exhaust the

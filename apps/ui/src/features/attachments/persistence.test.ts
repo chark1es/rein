@@ -83,6 +83,17 @@ describe("stored trays", () => {
     expect(parseStoredTray(JSON.stringify({ updatedAt: 1, items: [] }))).toBeNull();
   });
 
+  it("keep whether the daemon made a thumbnail, and drop a malformed flag", () => {
+    const blob = { id: ID, name: "a.png", mime: "image/png", size: 1 };
+    const raw = (thumbnail: unknown) =>
+      JSON.stringify({
+        updatedAt: 1,
+        items: [{ name: "a.png", mime: "image/png", size: 1, blob: { ...blob, thumbnail } }],
+      });
+    expect(parseStoredTray(raw(false))?.items[0]?.blob?.thumbnail).toBe(false);
+    expect(parseStoredTray(raw("yes"))?.items[0]?.blob).toEqual(blob);
+  });
+
   it("keep only a reference once a file is committed", () => {
     const committed = { ...ref(), data: "AAAA" };
     expect(boundTrayItems([committed])).toEqual([ref()]);

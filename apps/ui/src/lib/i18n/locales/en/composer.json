@@ -113,7 +113,9 @@
       "uploading": "Wait for the attachments to finish uploading.",
       "failed": "Retry or remove the failed attachment.",
       "tooMany_one": "A message can carry {{max}} attachments. Remove {{count, number}} before sending.",
-      "tooMany_other": "A message can carry {{max}} attachments. Remove {{count, number}} before sending."
+      "tooMany_other": "A message can carry {{max}} attachments. Remove {{count, number}} before sending.",
+      "removeFailed": "Remove the attachment that could not be attached.",
+      "checking": "Checking the attachments are still on the computer…"
     },
     "errors": {
       "empty": "This file is empty.",

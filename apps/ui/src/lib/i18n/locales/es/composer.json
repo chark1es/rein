@@ -116,7 +116,9 @@
       "failed": "Reintenta o quita el adjunto fallido.",
       "tooMany_one": "Un mensaje admite {{max}} adjuntos. Quita {{count, number}} antes de enviarlo.",
       "tooMany_many": "Un mensaje admite {{max}} adjuntos. Quita {{count, number}} antes de enviarlo.",
-      "tooMany_other": "Un mensaje admite {{max}} adjuntos. Quita {{count, number}} antes de enviarlo."
+      "tooMany_other": "Un mensaje admite {{max}} adjuntos. Quita {{count, number}} antes de enviarlo.",
+      "removeFailed": "Quita el adjunto que no se pudo adjuntar.",
+      "checking": "Comprobando que los adjuntos siguen en el ordenador…"
     },
     "errors": {
       "empty": "Este archivo está vacío.",

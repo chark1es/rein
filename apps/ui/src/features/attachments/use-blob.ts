@@ -9,13 +9,16 @@ import { blobObjectUrl } from "./download";
 /** Resolves a content address to an object URL, revoked on unmount. */
 export function useBlobUrl(
   id: AttachmentId,
-  options: { thumbnail?: boolean } = {},
+  options: { thumbnail?: boolean; enabled?: boolean } = {},
 ): {
   url: string | null;
   loading: boolean;
   error: string | null;
 } {
   const thumbnail = options.thumbnail ?? false;
+  // Off while the daemon cannot answer; turning back on fetches again, so a
+  // preview that failed while offline appears once the connection returns.
+  const enabled = options.enabled ?? true;
   const [state, setState] = useState<{
     url: string | null;
     loading: boolean;
@@ -26,6 +29,7 @@ export function useBlobUrl(
     let disposed = false;
     let url: string | null = null;
     setState({ url: null, loading: true, error: null });
+    if (!enabled) return;
 
     blobObjectUrl(getClient(), id, thumbnail)
       .then((next) => {
@@ -49,7 +53,7 @@ export function useBlobUrl(
       disposed = true;
       if (url) URL.revokeObjectURL(url);
     };
-  }, [id, thumbnail]);
+  }, [id, thumbnail, enabled]);
 
   return state;
 }

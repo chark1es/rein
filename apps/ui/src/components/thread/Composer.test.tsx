@@ -12,6 +12,7 @@ import {
 } from "@testing-library/react";
 import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { threadTrayKey } from "@/features/attachments/persistence";
 import type { MessageRole, ThreadSummary } from "@/gen";
 import type { StreamTurn, ThreadLog, TurnItem } from "@/lib/store/projection";
 
@@ -26,6 +27,8 @@ const mock = vi.hoisted(() => {
   const restoreAttachments = vi.fn((attachments: typeof restoredAttachments) => {
     restoredAttachments.push(...attachments);
   });
+  /** Each tray `discard` records the tray it was bound to and the keys. */
+  const discarded: { threadId: string; keys: readonly string[] }[] = [];
   const state: {
     connection: { status: string };
     hosts: Record<string, { online: boolean; name: string }>;
@@ -76,7 +79,8 @@ const mock = vi.hoisted(() => {
     openNewThread: vi.fn(),
     consumeComposerRestore: vi.fn(),
     restoreAttachments,
-    attachments: () => ({
+    discarded,
+    attachments: (threadId: string) => ({
       attachments: restoredAttachments,
       tasks: restoredAttachments.map((attachment, index) => ({
         key: `restored-${index}`,
@@ -85,6 +89,7 @@ const mock = vi.hoisted(() => {
           phase: "done",
           totalBytes: attachment.size,
           sentBytes: attachment.size,
+          blob: { ...attachment, created_at: "", has_thumbnail: false },
         },
         failure: null,
         invalid: null,
@@ -102,6 +107,9 @@ const mock = vi.hoisted(() => {
       remove: () => undefined,
       retry: () => undefined,
       clear: () => undefined,
+      discard: (keys: readonly string[]) => {
+        discarded.push({ threadId, keys });
+      },
       restore: restoreAttachments,
     }),
   };
@@ -125,7 +133,7 @@ vi.mock("@/lib/store/appStore", () => ({
 }));
 
 vi.mock("@/features/attachments/use-attachments", () => ({
-  useAttachmentDrafts: () => mock.attachments(),
+  useAttachmentDrafts: (tray: string) => mock.attachments(tray),
   useAttachShortcut: () => undefined,
 }));
 
@@ -361,6 +369,8 @@ beforeEach(() => {
   });
   mock.state.logs = {};
   mock.state.queues = {};
+  mock.restoredAttachments.length = 0;
+  mock.discarded.length = 0;
   mock.state.connection.status = "online";
   mock.state.ui.phone = false;
   mock.state.ui.layout = { terminalOpen: false, view: "thread" };
@@ -830,6 +840,41 @@ describe("Composer drafts and history", () => {
     expect(textarea().value).toBe("second thread draft");
     expect(readThreadDraft(HOST, secondThread)).toBe("second thread draft");
     expect(readThreadDraft(HOST, THREAD)).toBe("");
+  });
+
+  it("takes a sent file out of its own thread's tray when the send lands after a switch", async () => {
+    mock.restoredAttachments.push({
+      id: "ab".repeat(32),
+      name: "notes.txt",
+      mime: "text/plain",
+      size: 4,
+      local_path: "",
+    });
+    let finish: (ok: "sent" | "unclear" | "failed") => void = () => undefined;
+    mock.sendMessage.mockReturnValue(
+      new Promise<"sent" | "unclear" | "failed">((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const secondThread = "thread_ui_two";
+    const view = renderComposer();
+    fireEvent.change(textarea(), { target: { value: "see the diagram" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send reply" }));
+    await waitFor(() => expect(mock.sendMessage).toHaveBeenCalled());
+
+    view.rerender(
+      <WorkspaceFilesContext.Provider value={fileLister}>
+        <Composer summary={{ ...summary, thread_id: secondThread }} />
+      </WorkspaceFilesContext.Provider>,
+    );
+    await act(async () => {
+      finish("sent");
+    });
+
+    // Discarded from the first thread's tray, not the one now on screen.
+    expect(mock.discarded).toEqual([
+      { threadId: threadTrayKey(HOST, THREAD), keys: ["restored-0"] },
+    ]);
   });
 
   it("re-renders when a flush gives up its queued edit to newer text", () => {

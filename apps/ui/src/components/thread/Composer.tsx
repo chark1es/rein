@@ -440,6 +440,15 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     const submitted = revision.current;
     const submittedHost = summary.host;
     const submittedThread = summary.thread_id;
+    // The files this send carries, and the tray they sit in. `discard` is
+    // bound to this thread's tray, so it still empties the right one if the
+    // pane shows another thread by the time the daemon answers.
+    const sentAttachments = attachments.attachments;
+    const sentIds = new Set(sentAttachments.map((attachment) => attachment.id));
+    const sentTasks = attachments.tasks
+      .filter((task) => !task.invalid && task.snapshot.blob && sentIds.has(task.snapshot.blob.id))
+      .map((task) => task.key);
+    const discardSent = attachments.discard;
     // A recalled prompt is not the stored draft: recall left the user's
     // in-progress text in storage on purpose, so a successful send of the
     // recalled text must not clear it. Remember whether this send came from
@@ -460,7 +469,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     // request is not hidden behind this tab's pending write.
     flushDrafts();
     setSending(true);
-    const outcome = await sendMessage(submittedThread, value, attachments.attachments, { steer });
+    const outcome = await sendMessage(submittedThread, value, sentAttachments, { steer });
     setSending(false);
     // A send the daemon could not confirm may already be in the turn. Keep the
     // draft until the recovered "May have been delivered" row appears, so the
@@ -482,6 +491,10 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     const cleared = recalled
       ? false
       : clearThreadDraftIfRevision(submittedHost, submittedThread, submitted);
+    // The sent files leave their tray (and storage) whichever thread is on
+    // screen now, so a reload cannot offer them as an unsent draft. Files
+    // added while the send waited stay.
+    discardSent(sentTasks);
     // The pane may have switched threads while the send waited. The new
     // thread's box belongs to that thread, so leave its text and files alone.
     const stillShowing =
@@ -502,7 +515,6 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       revision.current = null;
       setText("");
     }
-    attachments.clear();
     requestAnimationFrame(autosize);
   };
 

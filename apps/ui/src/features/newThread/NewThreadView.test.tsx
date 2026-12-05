@@ -1908,7 +1908,7 @@ describe("NewThreadView drafts", () => {
     await waitFor(() => expect(providerShown()).toBe("Free agent"));
   });
 
-  it("closes a draft the start screen picked when the host changes under it", async () => {
+  it("closes a draft the start screen picked when the host changes under it, keeping its files", async () => {
     mock.state.hosts = { host_a: host("host_a", "atlas") };
     mock.state.localHostId = "host_a";
     mock.state.ui.route = { kind: "inbox" };
@@ -1923,13 +1923,12 @@ describe("NewThreadView drafts", () => {
     mock.state.localHostId = "host_b";
     view.rerender(<NewThreadView />);
     await waitFor(() => expect(mock.closeNewThread).toHaveBeenCalled());
-    // The old daemon's uploads go with it; other hosts' drafts keep theirs.
+    // The old host's draft keeps its attachments, like its text: nothing is
+    // cleared, so they come back when the draft is opened on that host.
     expect(mock.clearedTrays.some((match) => match(newThreadTrayKey("host_a", "/tmp/api")))).toBe(
-      true,
-    );
-    expect(mock.clearedTrays.some((match) => match(newThreadTrayKey("host_b", "/tmp/api")))).toBe(
       false,
     );
+    expect(mock.clearedTrays).toHaveLength(0);
   });
 
   it("keeps its uploads when the shell unmounts it (Back, navigating)", async () => {
