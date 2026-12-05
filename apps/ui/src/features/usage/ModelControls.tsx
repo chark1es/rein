@@ -68,7 +68,7 @@ export function ModelRowMenu({
       <MenuTrigger className="q-ibtn q-usage-menu" aria-label={t("rowMenu.label", { model })}>
         <MoreHorizontalIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
       </MenuTrigger>
-      <MenuContent align="end" className="w-52">
+      <MenuContent align="end" className="w-52 text-start">
         {onEditPrice ? (
           <MenuItem icon={<TagIcon />} onSelect={() => onEditPrice(model)}>
             {custom ? t("rowMenu.editPrice") : t("rowMenu.setPrice")}
@@ -103,7 +103,7 @@ export function HiddenModelsNote({ hidden, canShow }: { hidden: string[]; canSho
             {count}
             <ChevronDownIcon className="q-icon s12" strokeWidth={1.5} aria-hidden />
           </MenuTrigger>
-          <MenuContent align="start" className="w-64">
+          <MenuContent align="start" className="w-64 text-start">
             <MenuGroup>
               <MenuGroupLabel>{t("hidden.menuTitle")}</MenuGroupLabel>
               {hidden.map((model) => (

@@ -829,6 +829,8 @@ function EmptyOrError({ report, phone = false }: { report: UsageReport | null; p
   const { t } = useTranslation(["usage", "common"]);
   const loading = useUsage((state) => state.reportLoading);
   const error = useUsage((state) => state.reportError);
+  // Before the first read (still connecting) the chart is drawn as a placeholder too.
+  const connecting = useApp((state) => state.connection.status !== "online");
   if (error && !report) {
     return (
       <div className="q-empty" style={{ padding: "28px 0" }}>
@@ -842,7 +844,7 @@ function EmptyOrError({ report, phone = false }: { report: UsageReport | null; p
       </div>
     );
   }
-  if (!report && loading) return <ChartSkeleton phone={phone} />;
+  if (!report && (loading || connecting)) return <ChartSkeleton phone={phone} />;
   return null;
 }
 

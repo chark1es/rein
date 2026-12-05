@@ -3559,6 +3559,7 @@ dl.q-tool-io-in {
     position: absolute;
     top: 0;
     right: 0;
+    width: auto;
     padding: 0;
   }
   .q-usage-tbl .q-usage-menu {
