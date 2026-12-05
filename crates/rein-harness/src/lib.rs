@@ -288,6 +288,18 @@ pub enum HarnessEvent {
     /// settles like any other turn (ADR-072). Only an adapter that can tell a
     /// provider-started turn apart from late output reports this.
     ProviderTurnStarted,
+    /// A turn the provider started by itself ([`Self::ProviderTurnStarted`])
+    /// finished.
+    ///
+    /// Kept apart from [`Self::TurnCompleted`]: a prompt of rein's can be
+    /// queued in the provider behind such a turn, and this result must never
+    /// settle it.
+    ProviderTurnCompleted {
+        /// How it ended.
+        status: TurnStatus,
+        /// Final usage for the turn.
+        usage: Usage,
+    },
     /// The harness's own background work for this session changed (ADR-072).
     ///
     /// Carries the full current set, not a delta: the daemon replaces what it

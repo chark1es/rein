@@ -288,6 +288,16 @@ impl ClaudeStreamParser {
             _ => false,
         };
         let ends_turn = matches!(frame, Frame::Result(_));
+        // rein's own prompt, echoed as Claude takes it up: that prompt's turn
+        // starts here (`--replay-user-messages`). A control request's local
+        // command echo is not a prompt.
+        if let Frame::User(user) = &frame
+            && user.is_replay
+            && user.parent_tool_use_id.is_none()
+            && !is_local_command_echo(&user.message.content)
+        {
+            self.background.note_prompt_echo();
+        }
         let mut events = if root_output {
             self.background.root_output(Utc::now())
         } else {
@@ -302,8 +312,17 @@ impl ClaudeStreamParser {
             Frame::RateLimit(frame) => self.on_rate_limit(frame),
             Frame::ControlResponse | Frame::Other => Vec::new(),
         });
-        if ends_turn {
-            self.background.turn_ended();
+        if ends_turn && self.background.turn_ended() == super::background::TurnOwner::Provider {
+            // The result of a turn Claude started by itself must not settle a
+            // prompt of rein's that waits behind it.
+            for event in &mut events {
+                if let HarnessEvent::TurnCompleted { status, usage } = event {
+                    *event = HarnessEvent::ProviderTurnCompleted {
+                        status: *status,
+                        usage: std::mem::take(usage),
+                    };
+                }
+            }
         }
         events.extend(self.background.observe_line(line));
         events
@@ -951,6 +970,24 @@ struct UserFrame {
     tool_use_result: Value,
     #[serde(default)]
     parent_tool_use_id: Option<String>,
+    /// Set on the CLI's echo of a user frame rein wrote.
+    #[serde(default, rename = "isReplay")]
+    is_replay: bool,
+}
+
+/// Whether a replayed user frame is a control request's local command output
+/// (`/model` and the like) rather than one of rein's prompts.
+fn is_local_command_echo(content: &Value) -> bool {
+    let text = match content {
+        Value::String(text) => text.as_str(),
+        Value::Array(blocks) => blocks
+            .first()
+            .and_then(|block| block.get("text"))
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+        _ => "",
+    };
+    text.trim_start().starts_with("<local-command-")
 }
 
 #[derive(Debug, Deserialize)]

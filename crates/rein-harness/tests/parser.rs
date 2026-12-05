@@ -18,6 +18,9 @@ fn fixture(name: &str) -> String {
 
 fn replay(name: &str) -> (ClaudeStreamParser, Vec<HarnessEvent>) {
     let mut parser = ClaudeStreamParser::new();
+    // Each fixture is the reply to one prompt, which the adapter writes (and
+    // counts) before any of the reply is read.
+    parser.note_prompt_sent();
     let mut events = Vec::new();
     for line in fixture(name).lines() {
         events.extend(parser.push_line(line));

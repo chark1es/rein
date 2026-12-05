@@ -6,7 +6,8 @@
 //!
 //! ```text
 //! claude -p --input-format stream-json --output-format stream-json \
-//!        --verbose --include-partial-messages [--model <m>] [--resume <id>] \
+//!        --verbose --include-partial-messages --replay-user-messages \
+//!        [--model <m>] [--resume <id>] \
 //!        [--mcp-config <0600 tempfile> --strict-mcp-config] \
 //!        [--permission-mode <m>] [--permission-prompt-tool <mcp tool>]
 //! ```
@@ -256,6 +257,10 @@ impl Harness for ClaudeCodeHarness {
                 "stream-json",
                 "--verbose",
                 "--include-partial-messages",
+                // The CLI echoes each prompt as it takes it up, which is how a
+                // turn of rein's is told from one Claude starts by itself
+                // (ADR-072).
+                "--replay-user-messages",
             ])
             .current_dir(&spec.workspace)
             .stdin(std::process::Stdio::piped())
@@ -878,12 +883,17 @@ fn spawn_stdout_reader(
                 }
             }
 
-            let completed = events
-                .iter()
-                .any(|event| matches!(event, HarnessEvent::TurnCompleted { .. }));
+            let completed = events.iter().any(|event| {
+                matches!(
+                    event,
+                    HarnessEvent::TurnCompleted { .. } | HarnessEvent::ProviderTurnCompleted { .. }
+                )
+            });
             if completed && interrupt_requested.swap(false, Ordering::SeqCst) {
                 for event in &mut events {
-                    if let HarnessEvent::TurnCompleted { status, .. } = event {
+                    if let HarnessEvent::TurnCompleted { status, .. }
+                    | HarnessEvent::ProviderTurnCompleted { status, .. } = event
+                    {
                         // The CLI reports an interrupted turn as an error
                         // result; the user's intent wins on the wire.
                         *status = TurnStatus::Interrupted;

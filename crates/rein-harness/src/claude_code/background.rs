@@ -9,8 +9,14 @@
 //!   `task_notification` and `background_tasks_changed` system frames, plus
 //!   the launching tool to tell a Monitor from a plain background command),
 //!   and when a `ScheduleWakeup` will fire (its tool result's `scheduledFor`);
-//! - whether a turn is open, so root output that arrives with none open is
-//!   reported as a turn the provider started ([`HarnessEvent::ProviderTurnStarted`]).
+//! - who owns the open turn. rein runs Claude with `--replay-user-messages`,
+//!   so the CLI echoes each prompt of rein's when it starts that prompt's
+//!   turn, after the previous turn's `result`. Every turn opens with a
+//!   `system init`; one whose root output arrives with no echoed prompt is a
+//!   turn Claude started by itself ([`HarnessEvent::ProviderTurnStarted`]),
+//!   and its `result` is reported as [`HarnessEvent::ProviderTurnCompleted`]
+//!   so it can never settle a prompt of rein's that is still queued in the
+//!   CLI behind it.
 //!
 //! The tracker reads frames the main parser has already decoded only where it
 //! must: lines that cannot carry a background fact are skipped by a substring
@@ -48,22 +54,48 @@ pub(crate) struct BackgroundTracker {
     /// Tool-use ids of `ScheduleWakeup` calls still waiting for their result.
     wakeup_calls: HashSet<String>,
     wakeup_at: Option<DateTime<Utc>>,
-    /// Whether a turn is open: rein sent a prompt, or the provider started
-    /// one, and its `result` has not arrived.
-    turn_open: bool,
+    /// Who owns the open turn, until its `result` arrives.
+    turn: Option<TurnOwner>,
+    /// Whether this CLI echoes rein's prompts. Every rein turn starts with an
+    /// echo when it does, so this is known from the first turn on.
+    echoes: bool,
+    /// Prompts rein wrote whose turn has not started, for a CLI that does not
+    /// echo them: root output is then taken as the oldest one's turn.
+    unstarted_prompts: u32,
+}
+
+/// Who started a turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TurnOwner {
+    /// A prompt rein wrote.
+    Rein,
+    /// Claude, by itself.
+    Provider,
 }
 
 impl BackgroundTracker {
-    /// Records that rein wrote a prompt, so the output that follows is that
-    /// prompt's turn.
+    /// Records that rein wrote a prompt.
     pub(crate) fn note_prompt_sent(&mut self) {
-        self.turn_open = true;
+        self.unstarted_prompts = self.unstarted_prompts.saturating_add(1);
     }
 
-    /// Whether a turn is open.
+    /// Records the CLI echoing one of rein's prompts: that prompt's turn starts.
+    ///
+    /// A prompt is echoed only once Claude takes it up, so an echo while a
+    /// turn of Claude's own is open cannot happen; if it ever did, the open
+    /// turn keeps its owner rather than being handed to rein mid-turn.
+    pub(crate) fn note_prompt_echo(&mut self) {
+        self.echoes = true;
+        self.unstarted_prompts = self.unstarted_prompts.saturating_sub(1);
+        if self.turn != Some(TurnOwner::Provider) {
+            self.turn = Some(TurnOwner::Rein);
+        }
+    }
+
+    /// The owner of the open turn.
     #[cfg(test)]
-    pub(crate) fn turn_open(&self) -> bool {
-        self.turn_open
+    pub(crate) fn turn(&self) -> Option<TurnOwner> {
+        self.turn
     }
 
     /// Called before a root content frame (assistant text, a stream event)
@@ -71,10 +103,17 @@ impl BackgroundTracker {
     /// no turn is open: the turn start, then the roster when opening it spent
     /// a due wake-up.
     pub(crate) fn root_output(&mut self, now: DateTime<Utc>) -> Vec<HarnessEvent> {
-        if self.turn_open {
+        if self.turn.is_some() {
             return Vec::new();
         }
-        self.turn_open = true;
+        if !self.echoes && self.unstarted_prompts > 0 {
+            // A CLI that does not echo prompts: the first output after a
+            // prompt is that prompt's turn, as before echoes existed.
+            self.unstarted_prompts -= 1;
+            self.turn = Some(TurnOwner::Rein);
+            return Vec::new();
+        }
+        self.turn = Some(TurnOwner::Provider);
         let mut events = vec![HarnessEvent::ProviderTurnStarted];
         // A wake-up that is due (Claude fires it up to a minute early) is the
         // likely cause of this turn. It is spent either way, and holding the
@@ -89,9 +128,21 @@ impl BackgroundTracker {
         events
     }
 
-    /// Records that a `result` frame ended the open turn.
-    pub(crate) fn turn_ended(&mut self) {
-        self.turn_open = false;
+    /// Records that a `result` frame ended the open turn, and says whose it
+    /// was. A result with no turn open (a failure before any output) is
+    /// rein's, as it always was.
+    pub(crate) fn turn_ended(&mut self) -> TurnOwner {
+        match self.turn.take() {
+            Some(owner) => owner,
+            None => {
+                if !self.echoes {
+                    // A failure before any output still answered the oldest
+                    // prompt of a CLI that does not echo it.
+                    self.unstarted_prompts = self.unstarted_prompts.saturating_sub(1);
+                }
+                TurnOwner::Rein
+            }
+        }
     }
 
     /// Reads one stdout line for background facts. Returns the new roster
@@ -318,6 +369,106 @@ mod tests {
     const RESULT: &str =
         r#"{"type":"result","subtype":"success","is_error":false,"duration_ms":1}"#;
 
+    const INIT: &str = r#"{"type":"system","subtype":"init","session_id":"s1"}"#;
+
+    /// The CLI's echo of a prompt rein wrote (`--replay-user-messages`).
+    fn echo(text: &str) -> String {
+        serde_json::json!({
+            "type": "user",
+            "isReplay": true,
+            "message": {"role": "user", "content": [{"type": "text", "text": text}]},
+            "parent_tool_use_id": null
+        })
+        .to_string()
+    }
+
+    fn completions(events: &[HarnessEvent]) -> (usize, usize) {
+        let rein = events
+            .iter()
+            .filter(|event| matches!(event, HarnessEvent::TurnCompleted { .. }))
+            .count();
+        let provider = events
+            .iter()
+            .filter(|event| matches!(event, HarnessEvent::ProviderTurnCompleted { .. }))
+            .count();
+        (rein, provider)
+    }
+
+    #[test]
+    fn a_prompt_written_during_a_provider_turn_is_not_settled_by_its_result() {
+        // The order the CLI really produces (probed against Claude Code): a
+        // prompt rein writes while Claude runs its own turn is echoed only
+        // after that turn's result.
+        let mut parser = ClaudeStreamParser::new();
+        parser.note_prompt_sent();
+        parser.push_line(INIT);
+        parser.push_line(&echo("start the build"));
+        parser.push_line(&assistant_text("started"));
+        assert_eq!(completions(&parser.push_line(RESULT)), (1, 0));
+
+        // Claude wakes by itself, and rein writes the person's prompt meanwhile.
+        parser.push_line(INIT);
+        let events = parser.push_line(&assistant_text("the build finished"));
+        assert!(matches!(
+            events.first(),
+            Some(HarnessEvent::ProviderTurnStarted)
+        ));
+        parser.note_prompt_sent();
+        assert_eq!(
+            completions(&parser.push_line(RESULT)),
+            (0, 1),
+            "the wake's result is the provider's own"
+        );
+
+        // Then the prompt is echoed and answered: that result is rein's.
+        parser.push_line(INIT);
+        parser.push_line(&echo("what now?"));
+        let events = parser.push_line(&assistant_text("ship it"));
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, HarnessEvent::ProviderTurnStarted))
+        );
+        assert_eq!(completions(&parser.push_line(RESULT)), (1, 0));
+    }
+
+    #[test]
+    fn with_echoes_a_turn_with_no_echo_is_the_providers_even_after_a_prompt() {
+        let mut parser = ClaudeStreamParser::new();
+        parser.note_prompt_sent();
+        parser.push_line(&echo("first"));
+        parser.push_line(&assistant_text("one"));
+        parser.push_line(RESULT);
+        // A prompt is written but Claude starts its own turn before it.
+        parser.note_prompt_sent();
+        let events = parser.push_line(&assistant_text("woke"));
+        assert!(matches!(
+            events.first(),
+            Some(HarnessEvent::ProviderTurnStarted)
+        ));
+    }
+
+    #[test]
+    fn a_local_command_echo_does_not_start_a_turn_of_reins() {
+        let mut parser = ClaudeStreamParser::new();
+        parser.push_line(&echo("first"));
+        parser.push_line(&assistant_text("one"));
+        parser.push_line(RESULT);
+        let local = serde_json::json!({
+            "type": "user",
+            "isReplay": true,
+            "message": {"role": "user", "content": "<local-command-stdout>Set model</local-command-stdout>"}
+        })
+        .to_string();
+        parser.push_line(&local);
+        let events = parser.push_line(&assistant_text("woke"));
+        assert!(matches!(
+            events.first(),
+            Some(HarnessEvent::ProviderTurnStarted)
+        ));
+        assert_eq!(completions(&parser.push_line(RESULT)), (0, 1));
+    }
+
     #[test]
     fn output_after_a_prompt_is_that_prompts_turn() {
         let mut parser = ClaudeStreamParser::new();
@@ -448,8 +599,8 @@ mod tests {
     #[test]
     fn a_stopped_wakeup_clears() {
         let mut tracker = BackgroundTracker::default();
-        tracker.note_prompt_sent();
-        assert!(tracker.turn_open());
+        tracker.note_prompt_echo();
+        assert_eq!(tracker.turn(), Some(TurnOwner::Rein));
         tracker.observe_line(&tool_use("toolu_wake", "ScheduleWakeup"));
         let stop = serde_json::json!({
             "type": "user",
