@@ -301,7 +301,7 @@
     "active": "アクティブ {{duration}}",
     "context": "コンテキスト",
     "tokensEstimated": "約 {{tokens}} トークン",
-    "estimatedHint": "エージェントが正確な数を報告するまで、ストリーミングされた返答から推定しています",
+    "estimatedHint": "実行中のターンのストリーミング返答から推定した約 {{tokens}} トークンを含みます。エージェントが正確な数を報告すると置き換わります",
     "contextOf": "{{used}} / {{window}}",
     "contextHint": "コンテキスト使用率 {{percent}} · {{window}} トークン中 {{used}}",
     "contextTokensHint": "コンテキスト：{{used}} トークン使用"

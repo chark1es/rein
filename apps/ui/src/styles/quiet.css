@@ -2826,9 +2826,9 @@ dl.q-tool-io-in {
   border-radius: 4px;
   outline: none;
 }
+/* Amber marks only the hairline; red, near the end, takes the numbers too. */
 .q-ctxmeter[data-tone="warn"] {
   --ctx-tone: var(--warn);
-  color: var(--warn);
 }
 .q-ctxmeter[data-tone="danger"] {
   --ctx-tone: var(--danger);

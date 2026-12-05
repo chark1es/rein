@@ -319,7 +319,7 @@
     "active": "{{duration}} activo",
     "context": "Contexto",
     "tokensEstimated": "~{{tokens}} tokens",
-    "estimatedHint": "Estimado a partir de la respuesta transmitida hasta que el agente informe los recuentos exactos",
+    "estimatedHint": "Incluye unos {{tokens}} tokens estimados a partir de la respuesta transmitida del turno en curso; los recuentos exactos del agente los sustituyen",
     "contextOf": "{{used}} / {{window}}",
     "contextHint": "Contexto usado: {{percent}} · {{used}} de {{window}} tokens",
     "contextTokensHint": "Contexto: {{used}} tokens usados"

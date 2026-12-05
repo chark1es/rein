@@ -42,8 +42,8 @@ export type LiveUsage = {
   usage: Usage;
   ttft_ms: number | null;
   tps: number | null;
-  /** Tokens counted from the streamed text until the harness reports them. */
-  estimated: boolean;
+  /** Output tokens counted from the streamed text until the harness reports them. */
+  estimated_tokens: number;
   /** Tokens the conversation holds now, when the harness reported them. */
   context_tokens: number | null;
   /** The model's context window, when known. */
@@ -1051,7 +1051,7 @@ export function startUsageWatch(): void {
             ttft_ms: event.ttft_ms ?? null,
             tps: event.tps,
             // An older daemon sends none of these.
-            estimated: event.estimated === true,
+            estimated_tokens: event.estimated_tokens ?? 0,
             context_tokens: event.context_tokens ?? null,
             context_window: event.context_window ?? null,
             elapsed_ms: event.elapsed_ms,

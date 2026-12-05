@@ -39,7 +39,7 @@ function tick(runId: string, overrides: Partial<Usage> = {}, extra: Record<strin
     usage: usage(overrides),
     ttft_ms: 5_700,
     tps: null,
-    estimated: false,
+    estimated_tokens: 0,
     context_tokens: null,
     context_window: null,
     ...extra,
@@ -99,13 +99,32 @@ describe("the usage footer", () => {
     mock.live.thread_1 = tick(
       "turn_now",
       { input_tokens: 2_000, output_tokens: 400, cost_micros: 120_000 },
-      { estimated: true, tps: 31 },
+      { estimated_tokens: 400, tps: 31 },
     );
 
     render(<UsageFooter threadId="thread_1" />);
     expect(screen.getByText("~2.4K tokens")).toBeTruthy();
     expect(screen.getByText("$0.12 est.")).toBeTruthy();
     expect(screen.getByText("31 tok/s")).toBeTruthy();
+  });
+
+  it("does not flag a long thread's total for a few estimated tokens", () => {
+    // 40 estimated tokens against 120K: the total is exact enough.
+    mock.threads.thread_1 = {
+      usage: usage({ input_tokens: 110_000, output_tokens: 8_000 }),
+      ttft_ms: 640,
+      context_fill_percent: null,
+      active_turn_id: "turn_now",
+    };
+    mock.live.thread_1 = tick(
+      "turn_now",
+      { input_tokens: 1_900, output_tokens: 100 },
+      { estimated_tokens: 40 },
+    );
+
+    render(<UsageFooter threadId="thread_1" />);
+    expect(screen.getByText("120K tokens")).toBeTruthy();
+    expect(screen.queryByText(/^~/)).toBeNull();
   });
 
   it("leaves out what nothing has measured yet instead of showing dashes", () => {

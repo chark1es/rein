@@ -28,9 +28,10 @@ import { useUsage } from "./usageStore";
  *
  * A harness that counts a request only when it ends (Claude Code, and
  * Antigravity for the whole turn) has its streamed text counted meanwhile;
- * the daemon marks such a tick, the total reads "~", and the exact counters
- * replace it as they arrive. A stat with nothing measured yet is left out
- * rather than shown as a dash.
+ * the tick says how many tokens that is, and the exact counters replace them
+ * as they arrive. The total reads "~" only while the estimate is a share of
+ * it worth flagging; a few estimated tokens on a long thread are not. A stat
+ * with nothing measured yet is left out rather than shown as a dash.
  */
 export function UsageFooter({ threadId }: { threadId: string }) {
   const summary = useApp((state) => state.threads[threadId]);
@@ -52,7 +53,8 @@ export function UsageFooter({ threadId }: { threadId: string }) {
   const tps = running ? live?.tps : done.tps;
   const ttft = running ? live?.ttft_ms : summary.ttft_ms;
   const active = done.duration_ms + (live?.elapsed_ms ?? 0);
-  const estimated = live?.estimated === true;
+  const estimatedTokens = live?.estimated_tokens ?? 0;
+  const estimated = isMeaningfulEstimate(estimatedTokens, total);
   const context = contextFill(
     live?.context_tokens ?? summary.context_tokens,
     live?.context_window ?? summary.context_window,
@@ -63,7 +65,11 @@ export function UsageFooter({ threadId }: { threadId: string }) {
   return (
     <div className="q-usage-foot q-num">
       {estimated ? (
-        <Tip label={t("footer.estimatedHint")} type="description" side="top">
+        <Tip
+          label={t("footer.estimatedHint", { tokens: formatTokens(estimatedTokens) })}
+          type="description"
+          side="top"
+        >
           <span
             // biome-ignore lint/a11y/noNoninteractiveTabindex: the hint needs a keyboard path
             tabIndex={0}
@@ -84,6 +90,13 @@ export function UsageFooter({ threadId }: { threadId: string }) {
       {context ? <ContextMeter context={context} /> : null}
     </div>
   );
+}
+
+/** An estimate worth a "~": at least one token in twenty of the total. */
+const ESTIMATE_SHARE = 0.05;
+
+export function isMeaningfulEstimate(estimated: number, total: number): boolean {
+  return estimated > 0 && total > 0 && estimated >= total * ESTIMATE_SHARE;
 }
 
 /**

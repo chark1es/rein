@@ -32,11 +32,12 @@ ttft_ms: number | null,
  */
 tps: number | null, 
 /**
- * Whether `usage` includes tokens counted from the streamed text
- * because the harness has not reported them yet. Its exact counters
- * replace the estimate when it does, at the latest when the turn ends.
+ * Output tokens in `usage` counted from the streamed text because the
+ * harness has not reported them yet; 0 when every count is the
+ * harness's own. Its exact counters replace the estimate when it
+ * reports them, at the latest when the turn ends.
  */
-estimated: boolean, 
+estimated_tokens: number, 
 /**
  * Tokens the conversation holds now, as last reported.
  */
