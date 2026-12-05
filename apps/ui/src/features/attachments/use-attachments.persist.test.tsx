@@ -364,7 +364,7 @@ describe("composer attachments that outlive the composer", { timeout: 20_000 }, 
     await waitFor(() => expect(stored(a)).toHaveLength(1), SLOW);
     // What the composer captured when Send was pressed.
     const discard = latest?.discard;
-    const sent = latest?.tasks.map((task) => task.key) ?? [];
+    const sent = latest?.tasks.map((task) => task.restored?.id ?? "") ?? [];
 
     // The pane shows thread B, which has a draft file of its own.
     view.rerender(<Probe tray={b} />);
@@ -382,5 +382,92 @@ describe("composer attachments that outlive the composer", { timeout: 20_000 }, 
     expect(latest?.tasks).toHaveLength(1);
     view.rerender(<Probe tray={a} />);
     expect(latest?.tasks).toEqual([]);
+  });
+
+  it("confirms files at submit even when an idle composer crossed the window", async () => {
+    daemon.commitAs = ID;
+    await load();
+    render(<Probe tray={TRAY} />);
+    act(() => {
+      latest?.addFiles([new File([new Uint8Array([1, 2, 3])], "paste.png", { type: "image/png" })]);
+    });
+    await waitFor(() => expect(latest?.attachments.map((a) => a.id)).toEqual([ID]), SLOW);
+    const prepare = latest?.prepareSubmit;
+
+    // Fresh: submit sends it without asking the daemon.
+    await expect(prepare?.()).resolves.toMatchObject([{ id: ID }]);
+    expect(requested("get_blob")).toBe(0);
+
+    // The composer sits idle past the window: nothing renders, and the
+    // render-time reason still allows Send.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(Date.now() + hook.RECHECK_AFTER_MS + 1_000);
+    expect(latest?.blockedReason).toBeNull();
+    await expect(prepare?.()).resolves.toMatchObject([{ id: ID }]);
+    expect(requested("get_blob")).toBe(1);
+
+    // Past the window again, and the daemon has swept it meanwhile.
+    vi.setSystemTime(Date.now() + hook.RECHECK_AFTER_MS + 1_000);
+    daemon.swept.add(ID);
+    let answer: unknown;
+    await act(async () => {
+      answer = await prepare?.();
+    });
+    expect(answer).toBeNull();
+    expect(requested("get_blob")).toBe(2);
+    expect(latest?.blockedReason).toBe(REMOVE_FAILED);
+  });
+
+  it("submits nothing while an upload is still running", async () => {
+    await load();
+    render(<Probe tray={TRAY} />);
+    act(() => {
+      latest?.addFiles([new File([new Uint8Array([1])], "slow.png", { type: "image/png" })]);
+    });
+    await expect(latest?.prepareSubmit()).resolves.toBeNull();
+  });
+
+  it("keeps a file added while the send waited", async () => {
+    await load();
+    const attachment = (id: string): Attachment => ({
+      id,
+      name: `${id.slice(0, 4)}.png`,
+      mime: "image/png",
+      size: 4,
+      local_path: "",
+    });
+    render(<Probe tray={TRAY} />);
+    act(() => {
+      latest?.restore([attachment(ID)]);
+    });
+    const sent = (await latest?.prepareSubmit())?.map((a) => a.id) ?? [];
+    expect(sent).toEqual([ID]);
+    act(() => {
+      latest?.restore([attachment("ef".repeat(32))]);
+    });
+    act(() => {
+      latest?.discard(sent);
+    });
+    expect(latest?.tasks.map((task) => task.restored?.id)).toEqual(["ef".repeat(32)]);
+    expect(stored(TRAY)?.map((item) => item.blob?.id)).toEqual(["ef".repeat(32)]);
+  });
+
+  it("drops a failed start's tray and stops its upload", async () => {
+    await load();
+    const { drafts } = await import("@/lib/drafts");
+    const local = threadTrayKey("host_a", `local-thread-${trayCounter}`);
+    render(<Probe tray={local} />);
+    act(() => {
+      latest?.addFiles([new File([new Uint8Array([1])], "a.png", { type: "image/png" })]);
+    });
+    const upload = latest?.tasks[0]?.uploader;
+    expect(upload).toBeDefined();
+
+    // What `failStart` does for the thread that never existed.
+    act(() => {
+      drafts.clearThreadDraft("host_a", `local-thread-${trayCounter}`);
+    });
+    expect(latest?.tasks).toEqual([]);
+    expect(upload?.getSnapshot().phase).toBe("cancelled");
   });
 });

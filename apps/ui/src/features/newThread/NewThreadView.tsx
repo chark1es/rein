@@ -22,7 +22,7 @@ import { AttachmentTray } from "@/features/attachments/AttachmentTray";
 import { newThreadTrayKey } from "@/features/attachments/persistence";
 import { FILE_ACCEPT } from "@/features/attachments/picker";
 import {
-  clearAttachmentDrafts,
+  discardAttachmentDrafts,
   useAttachmentDrafts,
   useAttachShortcut,
 } from "@/features/attachments/use-attachments";
@@ -241,6 +241,8 @@ export function NewThreadView() {
   const hostResolved = useRef(false);
   /** The user picked the host; the view must not rebind it underneath them. */
   const hostChosen = useRef(false);
+  /** Start is confirming its files with the daemon; a second press waits for it. */
+  const preparing = useRef(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const originSwitchId = useId();
 
@@ -645,7 +647,7 @@ export function NewThreadView() {
 
   /** Clears what a successful start sent, unless newer text replaced it. */
   const settleStarted = useCallback(
-    (submission: PendingDraftStart["submission"], isChat: boolean) => {
+    (submission: PendingDraftStart["submission"], isChat: boolean, sentIds: readonly string[]) => {
       const session = sessionRef.current;
       if (session) {
         // Only the text's own slot, and only while it still holds the
@@ -660,10 +662,9 @@ export function NewThreadView() {
         );
       }
       if (!isChat) drafts.writeLastWorkspace(submission.host, submission.workspace);
-      // Only the tray this start sent: a draft opened for another project
-      // while it ran keeps what was added there.
-      const sent = newThreadTrayKey(submission.host, submission.slotWorkspace);
-      clearAttachmentDrafts((key) => key === sent);
+      // Only the files this start sent, from the tray it sent them from:
+      // files added while it ran, here or in another project's draft, stay.
+      discardAttachmentDrafts(newThreadTrayKey(submission.host, submission.slotWorkspace), sentIds);
     },
     [],
   );
@@ -676,8 +677,10 @@ export function NewThreadView() {
     async (pending: PendingDraftStart) => {
       setSavedStart(null);
       const result = await runStart(pending, pending.input, pending.startId);
-      if (result.ok) settleStarted(pending.submission, pending.input.chat === true);
-      else if (result.error.code === "origin_unavailable") setOriginError(result.error);
+      if (result.ok) {
+        const sentIds = (pending.input.attachments ?? []).map((attachment) => attachment.id);
+        settleStarted(pending.submission, pending.input.chat === true, sentIds);
+      } else if (result.error.code === "origin_unavailable") setOriginError(result.error);
     },
     [runStart, settleStarted],
   );
@@ -710,6 +713,19 @@ export function NewThreadView() {
     if (!draft || !hostEligible(draft.host)) return;
     if (!model.trim()) return;
     if (!draft.text.trim() && attachments.attachments.length === 0) return;
+    // Capture the files to start with and confirm the daemon still holds
+    // them, awaited: a draft left idle past the recheck window has not
+    // rendered since. A second press while it checks is ignored.
+    if (preparing.current) return;
+    preparing.current = true;
+    let sentAttachments: Awaited<ReturnType<typeof attachments.prepareSubmit>>;
+    try {
+      sentAttachments = await attachments.prepareSubmit();
+    } finally {
+      preparing.current = false;
+    }
+    if (sentAttachments === null) return;
+    if (!draft.text.trim() && sentAttachments.length === 0) return;
     const origin = options.fromOrigin ?? fromOrigin;
     const input: PendingDraftStart["input"] = {
       host: draft.host,
@@ -721,7 +737,7 @@ export function NewThreadView() {
       workspacePath: chat ? "" : (fixedWorkspace ?? draft.workspace),
       model: model.trim(),
       prompt: draft.text.trim(),
-      attachments: attachments.attachments,
+      attachments: sentAttachments,
       runtimeMode,
       reasoningEffort,
       fast,
@@ -737,7 +753,11 @@ export function NewThreadView() {
     if (pending) writePendingDraftStart(pending);
     const result = await runStart(pending, input, pending?.startId ?? "local");
     if (result.ok) {
-      settleStarted(draft, chat);
+      settleStarted(
+        draft,
+        chat,
+        sentAttachments.map((attachment) => attachment.id),
+      );
       return;
     }
     if (result.error.code === "origin_unavailable") setOriginError(result.error);

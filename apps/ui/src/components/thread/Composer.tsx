@@ -440,15 +440,10 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     const submitted = revision.current;
     const submittedHost = summary.host;
     const submittedThread = summary.thread_id;
-    // The files this send carries, and the tray they sit in. `discard` is
-    // bound to this thread's tray, so it still empties the right one if the
-    // pane shows another thread by the time the daemon answers.
-    const sentAttachments = attachments.attachments;
-    const sentIds = new Set(sentAttachments.map((attachment) => attachment.id));
-    const sentTasks = attachments.tasks
-      .filter((task) => !task.invalid && task.snapshot.blob && sentIds.has(task.snapshot.blob.id))
-      .map((task) => task.key);
-    const discardSent = attachments.discard;
+    // This thread's tray: `prepareSubmit` and `discard` are bound to it, so
+    // the files sent are the ones captured here, and they leave this tray even
+    // if the pane shows another thread by the time the daemon answers.
+    const { prepareSubmit, discard: discardSent } = attachments;
     // A recalled prompt is not the stored draft: recall left the user's
     // in-progress text in storage on purpose, so a successful send of the
     // recalled text must not clear it. Remember whether this send came from
@@ -469,6 +464,14 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     // request is not hidden behind this tab's pending write.
     flushDrafts();
     setSending(true);
+    // Capture the files to send and confirm the daemon still holds them. A
+    // composer left idle past the recheck window has not rendered since, so
+    // this is the check that keeps a swept file out of the send.
+    const sentAttachments = await prepareSubmit();
+    if (sentAttachments === null || (!value.trim() && sentAttachments.length === 0)) {
+      setSending(false);
+      return;
+    }
     const outcome = await sendMessage(submittedThread, value, sentAttachments, { steer });
     setSending(false);
     // A send the daemon could not confirm may already be in the turn. Keep the
@@ -494,7 +497,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     // The sent files leave their tray (and storage) whichever thread is on
     // screen now, so a reload cannot offer them as an unsent draft. Files
     // added while the send waited stay.
-    discardSent(sentTasks);
+    discardSent(sentAttachments.map((attachment) => attachment.id));
     // The pane may have switched threads while the send waited. The new
     // thread's box belongs to that thread, so leave its text and files alone.
     const stillShowing =

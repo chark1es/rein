@@ -4085,7 +4085,13 @@ new-thread draft, like the text:
   daemon has not vouched for it in the last 10 minutes: a reference a reload restored, or a
   draft (thread or new-thread) reopened or left open in the same session. The commit itself,
   and a rewind (the thread holds its files), count as vouching. Send is blocked while the
-  check runs ("Checking the attachments are still on the computer…"). A reference the daemon
+  check runs ("Checking the attachments are still on the computer…"). Both composers follow
+  one rule at submit: the files are captured when Send or Start is pressed, those files are
+  confirmed with the daemon there and then (awaited, so a composer left idle past the window,
+  which has not rendered since, still checks), and only those files, by id, leave the tray
+  when the daemon accepts the message or the start. Files added while it waited stay. A saved
+  start sent again after a reload takes its own recorded files out the same way; it is not
+  checked again, because it re-asks for a start that was confirmed when first sent. A reference the daemon
   no longer has turns into a "not attached" chip; Send then asks only for its removal (Retry
   cannot bring it back), and it leaves storage. A check that gets no answer (a timeout) lets
   the send go ahead, and the daemon refuses a missing file with its own message.
@@ -4098,15 +4104,16 @@ new-thread draft, like the text:
   second copy. A larger file in flight at the reload is lost; it is stored by reference the
   moment it commits. Bytes are dropped from storage once the file commits.
 - Storage is bounded: the byte caps above, at most 50 trays (oldest dropped), 20 items per
-  tray, and the text drafts' 30-day age limit. A write the quota refuses is retried with the
-  references only.
+  tray, and the text drafts' 30-day age limit. A write the quota refuses gives up stored bytes
+  from the last file back until it fits (references are never given up); when nothing fits,
+  what the key already held is left alone.
 - Sending, a finished start, or removing a chip writes the tray at once (an emptied tray is
   deleted without the debounce), so a reload right after a send cannot bring back what was
-  sent. A thread's send removes exactly the files it carried, from the tray it was sent from,
-  even when the pane shows another thread by the time the daemon answers; files added while it
-  waited stay. Other changes are debounced and flushed when the page hides.
+  sent. A send removes exactly the files it carried, from the tray it was sent from, even when
+  the pane shows another thread or project by the time the daemon answers. Other changes are debounced and flushed when the page hides.
 - An optimistic thread's tray (`local-thread-…`) stays in memory and moves to the real id with
-  its text, as `moveThreadDraft` does.
+  its text, as `moveThreadDraft` does. A start that fails drops the temporary thread's tray
+  with its text, and stops any upload in it.
 
 rein has no thread deletion, so there is no deletion hook. A tray for a thread that is gone
 ages out with its text. When the daemon under an auto-picked new-thread draft is replaced, the

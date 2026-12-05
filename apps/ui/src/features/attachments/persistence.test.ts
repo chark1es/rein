@@ -136,6 +136,25 @@ describe("the attachment store", () => {
     expect(store.read(tray)?.items).toEqual([ref()]);
   });
 
+  it("gives up bytes from the end on a full quota, never erasing what was stored", () => {
+    const storage = new MemoryStorage();
+    const store = createAttachmentStore(storage);
+    const tray = threadTrayKey("host_a", "th_1");
+    const first = bytes("first.png", 600);
+    store.write(tray, [first]);
+    expect(store.read(tray)?.items).toEqual([first]);
+
+    // A second pending file no longer fits: the first keeps its bytes.
+    storage.quota = 1_400;
+    store.write(tray, [first, bytes("second.png", 600)]);
+    expect(store.read(tray)?.items).toEqual([first]);
+
+    // Nothing fits at all: what the key held stays.
+    storage.quota = 10;
+    store.write(tray, [first, bytes("third.png", 600)]);
+    expect(store.read(tray)?.items).toEqual([first]);
+  });
+
   it("drops expired and corrupt trays, then the oldest past the cap", () => {
     const storage = new MemoryStorage();
     const now = 10 * DRAFT_MAX_AGE_MS;

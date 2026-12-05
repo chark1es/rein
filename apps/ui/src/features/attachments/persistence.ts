@@ -12,8 +12,8 @@ import { DRAFT_MAX_AGE_MS, type DraftStorage, isLocalThreadId } from "@/lib/draf
  *
  * Every tray has its own localStorage key. Storage is bounded three ways: a
  * byte cap per file and per tray, a cap on stored trays (oldest dropped), and
- * the text drafts' age limit. A write the quota refuses is retried without
- * bytes, so references always land.
+ * the text drafts' age limit. A write the quota refuses gives up stored bytes
+ * from the last file back until it fits, and never erases what the key held.
  */
 
 export const ATTACHMENT_KEY_PREFIX = "rein.attachments.v1.";
@@ -277,17 +277,22 @@ export function createAttachmentStore(
       removeKey(key);
       return;
     }
-    const tray: StoredTray = { updatedAt: now(), items: bounded };
-    try {
-      storage.setItem(key, JSON.stringify(tray));
-    } catch {
-      // A full quota: keep the references, which are a few bytes each.
-      const refs = bounded.filter((item) => item.blob);
+    const updatedAt = now();
+    // A full quota: give up bytes from the end, one file at a time, until the
+    // tray fits. References (a few bytes each) are never given up. When
+    // nothing fits, what the key already holds is left alone: a refused
+    // write never erases a tray that was stored before.
+    let fitting = bounded;
+    for (;;) {
       try {
-        if (refs.length === 0) storage.removeItem(key);
-        else storage.setItem(key, JSON.stringify({ ...tray, items: refs }));
+        const tray: StoredTray = { updatedAt, items: fitting };
+        storage.setItem(key, JSON.stringify(tray));
+        break;
       } catch {
-        // Storage is unusable; the tray lives in memory for this session.
+        const last = fitting.map((item) => Boolean(item.data)).lastIndexOf(true);
+        if (last < 0) break;
+        fitting = fitting.filter((_, index) => index !== last);
+        if (fitting.length === 0) break;
       }
     }
     // A new key may push the store past its cap.

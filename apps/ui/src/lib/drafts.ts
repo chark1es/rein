@@ -249,6 +249,21 @@ export function onThreadDraftMoved(listener: ThreadDraftMoveListener): () => voi
   };
 }
 
+const threadDraftDiscardListeners = new Set<(host: HostId, threadId: ThreadId) => void>();
+
+/**
+ * Told when a thread's draft is thrown away for good (a start that failed,
+ * so the thread never existed), so its attachments go with the text.
+ */
+export function onThreadDraftDiscarded(
+  listener: (host: HostId, threadId: ThreadId) => void,
+): () => void {
+  threadDraftDiscardListeners.add(listener);
+  return () => {
+    threadDraftDiscardListeners.delete(listener);
+  };
+}
+
 export function createDraftStore(storage: DraftStorage | null, options: DraftStoreOptions = {}) {
   const delayMs = options.delayMs ?? DRAFT_WRITE_DELAY_MS;
   const maxDrafts = options.maxDrafts ?? MAX_STORED_DRAFTS;
@@ -667,6 +682,7 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
 
   function clearThread(host: HostId, threadId: ThreadId): void {
     remove("thread", host, threadId);
+    for (const listener of threadDraftDiscardListeners) listener(host, threadId);
   }
 
   function threadRevision(host: HostId, threadId: ThreadId): DraftRevision | null {

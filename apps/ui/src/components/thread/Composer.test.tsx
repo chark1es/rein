@@ -27,8 +27,10 @@ const mock = vi.hoisted(() => {
   const restoreAttachments = vi.fn((attachments: typeof restoredAttachments) => {
     restoredAttachments.push(...attachments);
   });
-  /** Each tray `discard` records the tray it was bound to and the keys. */
-  const discarded: { threadId: string; keys: readonly string[] }[] = [];
+  /** Each tray `discard` records the tray it was bound to and the file ids. */
+  const discarded: { threadId: string; ids: readonly string[] }[] = [];
+  /** What `prepareSubmit` answers: the tray's files, or null for a gone file. */
+  const prepare = { gone: false, calls: [] as string[] };
   const state: {
     connection: { status: string };
     hosts: Record<string, { online: boolean; name: string }>;
@@ -80,6 +82,7 @@ const mock = vi.hoisted(() => {
     consumeComposerRestore: vi.fn(),
     restoreAttachments,
     discarded,
+    prepare,
     attachments: (threadId: string) => ({
       attachments: restoredAttachments,
       tasks: restoredAttachments.map((attachment, index) => ({
@@ -107,8 +110,12 @@ const mock = vi.hoisted(() => {
       remove: () => undefined,
       retry: () => undefined,
       clear: () => undefined,
-      discard: (keys: readonly string[]) => {
-        discarded.push({ threadId, keys });
+      prepareSubmit: async () => {
+        prepare.calls.push(threadId);
+        return prepare.gone ? null : [...restoredAttachments];
+      },
+      discard: (ids: readonly string[]) => {
+        discarded.push({ threadId, ids });
       },
       restore: restoreAttachments,
     }),
@@ -371,6 +378,8 @@ beforeEach(() => {
   mock.state.queues = {};
   mock.restoredAttachments.length = 0;
   mock.discarded.length = 0;
+  mock.prepare.gone = false;
+  mock.prepare.calls.length = 0;
   mock.state.connection.status = "online";
   mock.state.ui.phone = false;
   mock.state.ui.layout = { terminalOpen: false, view: "thread" };
@@ -873,8 +882,29 @@ describe("Composer drafts and history", () => {
 
     // Discarded from the first thread's tray, not the one now on screen.
     expect(mock.discarded).toEqual([
-      { threadId: threadTrayKey(HOST, THREAD), keys: ["restored-0"] },
+      { threadId: threadTrayKey(HOST, THREAD), ids: ["ab".repeat(32)] },
     ]);
+  });
+
+  it("confirms the files at Send and sends nothing when one is gone", async () => {
+    mock.restoredAttachments.push({
+      id: "ab".repeat(32),
+      name: "notes.txt",
+      mime: "text/plain",
+      size: 4,
+      local_path: "",
+    });
+    mock.sendMessage.mockResolvedValue("sent");
+    mock.prepare.gone = true;
+    renderComposer();
+    fireEvent.change(textarea(), { target: { value: "see the notes" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send reply" }));
+
+    await waitFor(() => expect(mock.prepare.calls).toEqual([threadTrayKey(HOST, THREAD)]));
+    expect(mock.sendMessage).not.toHaveBeenCalled();
+    expect(mock.discarded).toEqual([]);
+    // The text stays for the person to send once the file is dealt with.
+    expect(textarea().value).toBe("see the notes");
   });
 
   it("re-renders when a flush gives up its queued edit to newer text", () => {
@@ -1777,16 +1807,20 @@ describe("follow-up behaviour and queued messages", () => {
 
     fireEvent.change(input, { target: { value: "follow up" } });
     fireEvent.keyDown(input, { key: "Enter" });
-    expect(mock.sendMessage).toHaveBeenLastCalledWith(THREAD, "follow up", [], {
-      steer: false,
-    });
+    await waitFor(() =>
+      expect(mock.sendMessage).toHaveBeenLastCalledWith(THREAD, "follow up", [], {
+        steer: false,
+      }),
+    );
     await waitFor(() => expect(input.value).toBe(""));
 
     fireEvent.change(input, { target: { value: "steer this" } });
     fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
-    expect(mock.sendMessage).toHaveBeenLastCalledWith(THREAD, "steer this", [], {
-      steer: true,
-    });
+    await waitFor(() =>
+      expect(mock.sendMessage).toHaveBeenLastCalledWith(THREAD, "steer this", [], {
+        steer: true,
+      }),
+    );
   });
 
   it("shows Steer when the client default is Steer and the agent can take it", async () => {
@@ -1797,20 +1831,24 @@ describe("follow-up behaviour and queued messages", () => {
     expect(screen.getByRole("button", { name: "Send reply" }).dataset.action).toBe("steer");
     fireEvent.change(input, { target: { value: "into the turn" } });
     fireEvent.keyDown(input, { key: "Enter" });
-    expect(mock.sendMessage).toHaveBeenLastCalledWith(THREAD, "into the turn", [], {
-      steer: true,
-    });
+    await waitFor(() =>
+      expect(mock.sendMessage).toHaveBeenLastCalledWith(THREAD, "into the turn", [], {
+        steer: true,
+      }),
+    );
     await waitFor(() => expect(input.value).toBe(""));
 
     // Cmd/Ctrl+Enter is the opposite action, so it queues.
     fireEvent.change(input, { target: { value: "wait a turn" } });
     fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
-    expect(mock.sendMessage).toHaveBeenLastCalledWith(THREAD, "wait a turn", [], {
-      steer: false,
-    });
+    await waitFor(() =>
+      expect(mock.sendMessage).toHaveBeenLastCalledWith(THREAD, "wait a turn", [], {
+        steer: false,
+      }),
+    );
   });
 
-  it("never offers Steer for a harness without mid-turn input", () => {
+  it("never offers Steer for a harness without mid-turn input", async () => {
     setFollowUpBehavior("steer");
     render(showQueued({ steer: false }));
     const input = textarea();
@@ -1818,9 +1856,11 @@ describe("follow-up behaviour and queued messages", () => {
     expect(screen.getByRole("button", { name: "Send reply" }).dataset.action).toBe("queue");
     fireEvent.change(input, { target: { value: "queued" } });
     fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
-    expect(mock.sendMessage).toHaveBeenLastCalledWith(THREAD, "queued", [], {
-      steer: false,
-    });
+    await waitFor(() =>
+      expect(mock.sendMessage).toHaveBeenLastCalledWith(THREAD, "queued", [], {
+        steer: false,
+      }),
+    );
   });
 
   it("sends with Cmd/Ctrl+Enter and opposite with Shift when Enter is multiline", async () => {
@@ -1833,16 +1873,20 @@ describe("follow-up behaviour and queued messages", () => {
     expect(mock.sendMessage).not.toHaveBeenCalled();
 
     fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
-    expect(mock.sendMessage).toHaveBeenLastCalledWith(THREAD, "one\ntwo", [], {
-      steer: false,
-    });
+    await waitFor(() =>
+      expect(mock.sendMessage).toHaveBeenLastCalledWith(THREAD, "one\ntwo", [], {
+        steer: false,
+      }),
+    );
     await waitFor(() => expect(input.value).toBe(""));
 
     fireEvent.change(input, { target: { value: "one\ntwo" } });
     fireEvent.keyDown(input, { key: "Enter", ctrlKey: true, shiftKey: true });
-    expect(mock.sendMessage).toHaveBeenLastCalledWith(THREAD, "one\ntwo", [], {
-      steer: true,
-    });
+    await waitFor(() =>
+      expect(mock.sendMessage).toHaveBeenLastCalledWith(THREAD, "one\ntwo", [], {
+        steer: true,
+      }),
+    );
   });
 
   it("edits the newest queued message with Option+Up and Cancel restores the draft", () => {
