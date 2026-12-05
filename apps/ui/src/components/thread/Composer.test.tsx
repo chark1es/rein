@@ -43,6 +43,8 @@ const mock = vi.hoisted(() => {
     hosts: Record<string, { online: boolean; name: string }>;
     logs: Record<string, unknown>;
     queues: Record<string, { queued: unknown[]; total: number; revision: number }>;
+    /** The model picker reads other threads' reported models. */
+    threads: Record<string, unknown>;
     ui: {
       focusComposerNonce: number;
       newThreadOpen: boolean;
@@ -60,6 +62,7 @@ const mock = vi.hoisted(() => {
     hosts: { host_ui: { online: true, name: "atlas" } },
     logs: {},
     queues: {},
+    threads: {},
     ui: {
       focusComposerNonce: 0,
       newThreadOpen: false,

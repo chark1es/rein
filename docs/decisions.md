@@ -4510,3 +4510,35 @@ but the review question is what the agent changed, and the daemon's counts alrea
 endings); normalising endings in the daemon (the editor and Revert need the real bytes); keeping
 the regex tokenizer with more rules (every language would need its own); a second highlighter
 such as Shiki (another large dependency for grammars the bundle already has).
+
+## ADR-081: Pickers offer no "Default" placeholder; they start on the model the harness reports
+
+Every native model list used to start with a `default` alias row ("Default (Opus 5.5)"), and
+every reasoning column with a "Default" level. A thread on either passed no model or level, so
+the harness's own configuration decided. People read both as rein inventing an option, and
+T3 Code offers neither.
+
+Detection now drops the alias and marks `is_default` on the concrete model the harness itself
+would run: the model Claude Code's alias resolves to (by id or by its `resolvedModel`), Codex's
+configured `model` (else `model/list`'s `isDefault`), OpenCode's configured model, an ACP
+session's `currentModelId`. A configured model the list does not name is added, so the mark
+always points at a row. `HarnessModel.default_effort` carries the level a model runs at when
+none is named (Codex's `defaultReasoningEffort`, an ACP agent's opening thought level), and a
+configured agent's probe now stores the model and level its session opened on. Pickers start
+on the marked model (else the first) and on its default level, and send both explicitly. A
+model that reports no default level starts with no level checked and sends none until one is
+picked; rein still never names a model or a level itself.
+
+The wire keeps working for what already exists: every adapter still treats a blank or
+`default` model as "pass none", the daemon still accepts it from an older client, a cached list
+an older daemon wrote loses its placeholder on load, and a thread left on `default` is shown on
+the model the harness reports as its default.
+
+Trade-off: a thread now names its model, so a later edit to the harness's own configuration no
+longer moves an existing thread. That is the behaviour the person asked for (the picker shows
+what will run) and matches T3 Code.
+
+Rejected: hiding the alias only in the UI (the label was the only place its resolution lived);
+pre-selecting a level rein chose when the CLI names none (a guessed default is a hard-coded
+one).
+

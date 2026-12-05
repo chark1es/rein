@@ -1,20 +1,27 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 
-import { useHarnesses } from "@/features/harnesses/harnessStore";
+import { ConfirmDialog } from "@/components/common/ConfirmDialog";
+import { useAcpAgents, useHarnesses, useHarnessVersions } from "@/features/harnesses/harnessStore";
+import { keptEffort } from "@/features/models/effortChoice";
 import { ModelStatus } from "@/features/models/ModelField";
 import { type ModelPickerGroup, modelOptions } from "@/features/models/ModelPicker";
-import { ModelSelector } from "@/features/models/ModelSelector";
-import { detectedModel, useHarnessModels } from "@/features/models/modelStore";
+import { type ModelProvider, ModelSelector } from "@/features/models/ModelSelector";
+import { shownModel } from "@/features/models/modelChoice";
+import { catalogKey, detectedModel, listDetecting, useModels } from "@/features/models/modelStore";
 import { proxyModelsFor, useProxyCatalog } from "@/features/proxy/proxyStore";
 import { useThreadSettings } from "@/features/threads/settings";
-import type { ThreadSummary } from "@/gen";
-import { threadHarnessLabel } from "@/lib/entities";
+import type { HarnessKind, HarnessModel, ThreadSummary } from "@/gen";
+import { harnessLabel, threadHarnessLabel } from "@/lib/entities";
+import { formatList } from "@/lib/i18n";
 import {
+  pushToast,
   setThreadFast,
   setThreadModel,
   setThreadReasoningEffort,
   setThreadRuntimeMode,
+  switchThreadHarness,
+  useApp,
 } from "@/lib/store/appStore";
 import {
   isDefaultModelChoice,
@@ -26,14 +33,56 @@ import {
   threadModelChoices,
 } from "@/lib/threadControls";
 
+import { droppedLabel, reportedModels } from "./HarnessSwitch";
 import { PermissionPicker } from "./PermissionPicker";
+
+/** The built-in harnesses, in the order the picker's rail shows them. */
+const BUILT_IN: HarnessKind[] = ["claude_code", "codex", "opencode", "antigravity"];
+
+const NO_MODELS: HarnessModel[] = [];
+
+/** A provider the thread could move to, and the model picked for it. */
+type PendingSwitch = {
+  harness: HarnessKind;
+  agentId: string | null;
+  label: string;
+  model: string;
+  modelLabel: string;
+};
+
+/**
+ * A provider's model groups: its own list (or its live session's), then the
+ * models a proxy profile routes it to.
+ */
+function providerGroups(
+  native: readonly string[],
+  proxy: readonly string[],
+  detected: readonly HarnessModel[],
+  nativeLabel: string,
+  proxyLabel: string,
+): ModelPickerGroup[] {
+  const groups: ModelPickerGroup[] = [
+    { key: "harness", label: nativeLabel, options: modelOptions(native, detected) },
+  ];
+  const routed = proxy.filter((id) => !native.includes(id));
+  if (routed.length > 0) {
+    groups.push({ key: "proxy", label: proxyLabel, options: modelOptions(routed, []) });
+  }
+  return groups;
+}
 
 /**
  * The thread's controls in the composer footer: the model picker (T3 Code's
- * panel, with the model, its reasoning level and the speed tier) and the
- * permission mode. Each offers only what the harness really does; a change
- * applies to the next turn. The harness itself changes from the header's
- * switch, so the picker's rail holds only the thread's own.
+ * panel, with the providers down the side, the model, its reasoning level and
+ * the speed tier) and the permission mode. Each offers only what the harness
+ * really does; a change applies to the next turn.
+ *
+ * The rail lists every harness and configured agent, as T3 Code's does.
+ * Picking a model under another one moves the thread there (after a
+ * confirmation, since the next turn starts a new session from a handoff), by
+ * the same switch the header offers (see docs/provider-switch.md). One that
+ * is not installed, or any other while a turn runs or messages wait, is shown
+ * but cannot be picked, with the reason beside it.
  *
  * A harness without a real effort control or fast tier shows no control for
  * it, an ACP agent shows only the modes it advertised, and Fast follows the
@@ -41,11 +90,21 @@ import { PermissionPicker } from "./PermissionPicker";
  * hides the row unless Fast is already on, so it can be turned off.
  */
 export function ThreadControls({ summary }: { summary: ThreadSummary }) {
-  const { t } = useTranslation(["composer", "common"]);
+  const { t } = useTranslation(["composer", "common", "thread", "settings"]);
   useProxyCatalog();
+  useHarnessVersions();
+  useAcpAgents();
+  const rows = useHarnesses((value) => value.rows);
+  const rowsLoaded = useHarnesses((value) => value.loaded);
   const agents = useHarnesses((value) => value.agents);
+  const catalogs = useModels((value) => value.catalogs);
+  const modelsLoaded = useModels((value) => value.loaded);
+  const modelsError = useModels((value) => value.error);
+  const threads = useApp((state) => state.threads);
+  const threadValues = useMemo(() => Object.values(threads), [threads]);
   const threadSettings = useThreadSettings();
   const [permissionsOpen, setPermissionsOpen] = useState(false);
+  const [pending, setPending] = useState<PendingSwitch | null>(null);
 
   // The permission shortcut opens the permission menu on the thread in view.
   useEffect(() => {
@@ -59,75 +118,200 @@ export function ThreadControls({ summary }: { summary: ThreadSummary }) {
     : undefined;
   // What the harness itself listed: names for the list, and each model's own
   // effort levels before a session reports them.
-  const detected = useHarnessModels(summary.harness, summary.agent_id ?? null);
+  const detected =
+    catalogs[catalogKey(summary.harness, summary.agent_id ?? null)]?.models ?? NO_MODELS;
+  // A thread an older client left on the `default` placeholder is shown on
+  // the model the harness reports as its default, which is what it runs.
+  const model = shownModel(summary.model, detected);
   const modes = threadModeChoices(
     summary.harness,
     agent?.modes.map((mode) => mode.id),
   );
-  // A configured agent's probed levels describe its default model only, so
-  // they stand in only while the thread is on it and no session has reported
-  // its own catalogue.
+  // A configured agent's probed levels describe the model its session opened
+  // on only, so they stand in only while the thread is on it and no session
+  // has reported its own catalogue.
+  const chosen = detectedModel(detected, model);
   const efforts = threadEffortChoices(
     summary.harness,
     summary.harness === "acp" ? reportedEfforts(summary) : (summary.reasoning_efforts ?? []),
-    modelEffortsOf(detectedModel(detected, summary.model)),
-    isDefaultModelChoice(summary.model, detected) ? agent?.efforts : undefined,
+    modelEffortsOf(chosen),
+    isDefaultModelChoice(model, detected) ? agent?.efforts : undefined,
   );
+  // No level chosen runs the model's own default: show that one as chosen.
+  const effort = summary.reasoning_effort ?? keptEffort(chosen?.default_effort ?? null, efforts);
   const fastOffered = threadFastSupported(summary);
-  // A configured agent names its own models; proxy profiles route the built-in harnesses.
-  const proxy =
-    summary.harness === "acp" ? [] : proxyModelsFor(summary.harness).map((model) => model.id);
-  const native = threadModelChoices(
-    summary.harness,
-    summary.model,
-    agent?.models.map((model) => model.id) ?? [],
-    [],
-    summary.models ?? [],
-    detected.map((model) => model.id),
-  );
   const harnessName = threadHarnessLabel(summary.harness, agent?.name || summary.agent_id);
-  // Grouped by where the model comes from: the harness's own list (or its
-  // live session's), then models routed through a proxy profile.
-  const groups: ModelPickerGroup[] = [
-    { key: "harness", label: harnessName, options: modelOptions(native, detected) },
-  ];
-  const routed = proxy.filter((id) => !native.includes(id));
-  if (routed.length > 0) {
-    groups.push({ key: "proxy", label: t("controls.viaProxy"), options: modelOptions(routed, []) });
+  const providerKey = summary.harness === "acp" ? `acp:${summary.agent_id ?? ""}` : summary.harness;
+  const viaProxy = t("controls.viaProxy");
+  // A switch happens between turns; the daemon refuses one before that.
+  const busy = summary.active_turn_id != null || summary.queued_count > 0;
+  const busyHint = t("thread:switchProvider.betweenTurns");
+  const detecting = (harness: HarnessKind, agentId: string | null) =>
+    listDetecting(catalogs[catalogKey(harness, agentId)], {
+      loaded: modelsLoaded,
+      error: modelsError,
+    });
+
+  const own: ModelProvider = {
+    key: providerKey,
+    harness: summary.harness,
+    label: harnessName,
+    groups: providerGroups(
+      threadModelChoices(
+        summary.harness,
+        summary.model,
+        agent?.models.map((entry) => entry.id) ?? [],
+        [],
+        summary.models ?? [],
+        detected.map((entry) => entry.id),
+      ),
+      // A configured agent names its own models; proxy profiles route the
+      // built-in harnesses.
+      summary.harness === "acp" ? [] : proxyModelsFor(summary.harness).map((entry) => entry.id),
+      detected,
+      harnessName,
+      viaProxy,
+    ),
+    loading: detecting(summary.harness, summary.agent_id ?? null),
+    status: (
+      <ModelStatus
+        harness={summary.harness}
+        agentId={summary.agent_id ?? null}
+        name={harnessName}
+        quietWhileDetecting
+      />
+    ),
+  };
+
+  // Every built-in harness this host knows of, the thread's own in its
+  // place, then every configured agent. What each other one lists comes from
+  // its own detection, then what this host's threads on it reported, then
+  // proxy models; rein adds none.
+  const providers: ModelProvider[] = [];
+  if (rowsLoaded) {
+    for (const harness of BUILT_IN) {
+      if (harness === summary.harness) {
+        providers.push(own);
+        continue;
+      }
+      const row = rows.find((entry) => entry.harness === harness);
+      const list = catalogs[catalogKey(harness)]?.models ?? NO_MODELS;
+      const label = harnessLabel(harness);
+      const installed = row?.installed != null;
+      const disabledHint = !installed
+        ? t("thread:switchProvider.notInstalled", { harness: label })
+        : busy
+          ? busyHint
+          : undefined;
+      providers.push({
+        key: harness,
+        harness,
+        label,
+        groups: providerGroups(
+          threadModelChoices(
+            harness,
+            "",
+            [],
+            [],
+            reportedModels(harness, summary.host, threadValues),
+            list.map((entry) => entry.id),
+          ),
+          proxyModelsFor(harness).map((entry) => entry.id),
+          list,
+          label,
+          viaProxy,
+        ),
+        ...(disabledHint ? { disabled: true, disabledHint } : {}),
+        loading: installed && detecting(harness, null),
+        status: <ModelStatus harness={harness} name={label} quietWhileDetecting />,
+      });
+    }
+  }
+  if (!providers.includes(own)) providers.unshift(own);
+  for (const entry of agents) {
+    const key = `acp:${entry.id}`;
+    if (key === providerKey) continue;
+    const list = catalogs[catalogKey("acp", entry.id)]?.models ?? NO_MODELS;
+    const label = threadHarnessLabel("acp", entry.name || entry.id);
+    const disabledHint = !entry.installed
+      ? t("settings:harnesses.acp.notInstalledOption", { name: entry.name || entry.id })
+      : busy
+        ? busyHint
+        : undefined;
+    providers.push({
+      key,
+      harness: "acp",
+      label,
+      groups: providerGroups(
+        threadModelChoices(
+          "acp",
+          "",
+          entry.models.map((candidate) => candidate.id),
+          [],
+          [],
+          list.map((candidate) => candidate.id),
+        ),
+        [],
+        list,
+        label,
+        viaProxy,
+      ),
+      ...(disabledHint ? { disabled: true, disabledHint } : {}),
+      loading: entry.installed && detecting("acp", entry.id),
+      status: <ModelStatus harness="acp" agentId={entry.id} name={label} quietWhileDetecting />,
+    });
   }
   const mode = summary.runtime_mode ?? "approval_required";
-  const providerKey = summary.harness === "acp" ? `acp:${summary.agent_id ?? ""}` : summary.harness;
+
+  const confirmSwitch = async (target: PendingSwitch) => {
+    const result = await switchThreadHarness(
+      summary.thread_id,
+      target.harness,
+      target.model,
+      target.agentId,
+    );
+    // A refusal is already a toast with the daemon's reason; a switch shows
+    // its divider in the transcript, so only what it dropped needs saying.
+    if (!result.ok || result.dropped.length === 0) return;
+    pushToast({
+      variant: "success",
+      title: t("thread:harnessSwitch.switched", { harness: target.label }),
+      description: t("thread:harnessSwitch.dropped", {
+        settings: formatList(result.dropped.map(droppedLabel)),
+      }),
+    });
+  };
 
   return (
     <div className="q-tctrls">
       <ModelSelector
         label={t("controls.model")}
-        providers={[
-          {
-            key: providerKey,
-            harness: summary.harness,
-            label: harnessName,
-            groups,
-            status: (
-              <ModelStatus
-                harness={summary.harness}
-                agentId={summary.agent_id ?? null}
-                name={harnessName}
-                value={summary.model}
-              />
-            ),
-          },
-        ]}
+        providers={providers}
         provider={providerKey}
-        value={summary.model}
-        onPick={(_provider, model) => {
-          const next = model.trim();
-          if (next && next !== summary.model) void setThreadModel(summary.thread_id, next);
+        value={model}
+        onPick={(key, picked) => {
+          const next = picked.trim();
+          if (!next) return false;
+          if (key === providerKey) {
+            if (next !== summary.model) void setThreadModel(summary.thread_id, next);
+            return;
+          }
+          const target = providers.find((entry) => entry.key === key);
+          if (!target || target.disabled) return false;
+          const option = target.groups
+            .flatMap((group) => group.options)
+            .find((candidate) => candidate.id === next);
+          setPending({
+            harness: target.harness,
+            agentId: key.startsWith("acp:") ? key.slice(4) : null,
+            label: target.label,
+            model: next,
+            modelLabel: option?.label ?? next,
+          });
         }}
         efforts={efforts}
-        effort={summary.reasoning_effort ?? null}
-        defaultHint={t("controls.harnessDefaultHint")}
-        onEffort={(effort) => void setThreadReasoningEffort(summary.thread_id, effort)}
+        effort={effort}
+        onEffort={(level) => void setThreadReasoningEffort(summary.thread_id, level)}
         fast={{
           offered: fastOffered,
           value: summary.fast ?? false,
@@ -147,6 +331,22 @@ export function ThreadControls({ summary }: { summary: ThreadSummary }) {
         open={permissionsOpen}
         onOpenChange={setPermissionsOpen}
         onChange={(next) => void setThreadRuntimeMode(summary.thread_id, next)}
+      />
+      <ConfirmDialog
+        open={pending !== null}
+        tone="default"
+        title={t("thread:switchProvider.title", { harness: pending?.label ?? "" })}
+        description={t("thread:switchProvider.body", {
+          harness: pending?.label ?? "",
+          model: pending?.modelLabel ?? "",
+        })}
+        confirmLabel={t("thread:switchProvider.confirm")}
+        onOpenChange={(open) => {
+          if (!open) setPending(null);
+        }}
+        onConfirm={() => {
+          if (pending) void confirmSwitch(pending);
+        }}
       />
     </div>
   );

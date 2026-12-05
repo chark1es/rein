@@ -216,6 +216,13 @@
     "droppedFast": "快速模式",
     "unlisted": "{{harnesses}} 尚未列出模型。输入模型 ID 即可使用。"
   },
+  "switchProvider": {
+    "title": "切换到 {{harness}}？",
+    "body": "下一轮将在 {{harness}} 上用 {{model}} 开启新会话，并从本对话的交接内容继续。{{harness}} 不支持的设置会恢复为其默认值。",
+    "confirm": "切换",
+    "notInstalled": "此主机未安装 {{harness}}。",
+    "betweenTurns": "请在本轮结束且没有排队消息后再切换提供方。"
+  },
   "panel": {
     "label": "对话面板",
     "tabs": "面板",

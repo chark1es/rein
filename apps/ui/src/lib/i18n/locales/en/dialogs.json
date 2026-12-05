@@ -103,7 +103,6 @@
       "where": "Where the agent works",
       "local": "Local",
       "worktree": "New worktree",
-      "localHint": "Works in your checkout at {{path}}.",
       "fromOrigin": "From origin",
       "fromOriginLabel": "Start the worktree from the remote's default branch",
       "fromOriginHint": "Fetches the remote first and branches from its default branch (like origin/main), so the thread starts on what is published now. Off: branches from your local checkout.",

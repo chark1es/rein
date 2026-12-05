@@ -3,6 +3,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
+import { resetModelStoreForTests } from "@/features/models/modelStore";
 import type { ThreadSummary } from "@/gen";
 import { installPopupStubs } from "@/test/popups";
 import { ThreadControls } from "./ThreadControls";
@@ -13,13 +14,25 @@ const mock = vi.hoisted(() => ({
     setThreadModel: vi.fn(async () => true),
     setThreadReasoningEffort: vi.fn(async () => true),
     setThreadRuntimeMode: vi.fn(async () => true),
+    switchThreadHarness: vi.fn(
+      async (): Promise<{ ok: true; dropped: { setting: string; value: string }[] }> => ({
+        ok: true,
+        dropped: [],
+      }),
+    ),
+    pushToast: vi.fn(),
   },
   agents: [] as {
     id: string;
+    name?: string;
+    installed?: boolean;
     modes: { id: string }[];
     models: { id: string }[];
     efforts?: string[];
   }[],
+  /** The host's harness rows; the rail lists the other harnesses once loaded. */
+  rows: [] as { harness: string; installed: string | null }[],
+  loaded: false,
 }));
 
 vi.mock("@/lib/store/appStore", () => ({
@@ -27,10 +40,18 @@ vi.mock("@/lib/store/appStore", () => ({
   setThreadModel: mock.actions.setThreadModel,
   setThreadReasoningEffort: mock.actions.setThreadReasoningEffort,
   setThreadRuntimeMode: mock.actions.setThreadRuntimeMode,
+  switchThreadHarness: mock.actions.switchThreadHarness,
+  pushToast: mock.actions.pushToast,
+  useApp: (selector: (state: { threads: Record<string, never> }) => unknown) =>
+    selector({ threads: {} }),
 }));
 
 vi.mock("@/features/harnesses/harnessStore", () => ({
-  useHarnesses: () => mock.agents,
+  useHarnesses: (
+    selector: (state: { agents: unknown; rows: unknown; loaded: boolean }) => unknown,
+  ) => selector({ agents: mock.agents, rows: mock.rows, loaded: mock.loaded }),
+  useHarnessVersions: () => undefined,
+  useAcpAgents: () => undefined,
 }));
 
 vi.mock("@/features/proxy/proxyStore", () => ({
@@ -91,6 +112,8 @@ afterEach(() => {
   cleanup();
   vi.clearAllMocks();
   mock.agents = [];
+  mock.rows = [];
+  mock.loaded = false;
   window.localStorage.clear();
 });
 
@@ -256,7 +279,8 @@ describe("ThreadControls", () => {
       <ThreadControls summary={summary({ harness: "acp", agent_id: "demo", model: "default" })} />,
     );
     openModelPanel();
-    expect(levelsOffered()).toEqual(["Default", "Low", "High"]);
+    // No "Default" level: only what the agent names.
+    expect(levelsOffered()).toEqual(["Low", "High"]);
     cleanup();
 
     // The probe said nothing about a concrete model's levels.
@@ -267,7 +291,7 @@ describe("ThreadControls", () => {
     expect(effortGroup()).toBeNull();
   });
 
-  it("can always reset a saved level, even one no longer offered", () => {
+  it("keeps showing a saved level, even one no longer offered", () => {
     mock.agents = [{ id: "demo", modes: [], models: [{ id: "m-1" }], efforts: [] }];
     render(
       <ThreadControls
@@ -282,11 +306,9 @@ describe("ThreadControls", () => {
       />,
     );
     openModelPanel();
-    // The saved level still shows, checked, beside the default that clears it.
-    expect(levelsOffered()).toEqual(["Default", "Max"]);
+    // The saved level still shows, checked; there is no "Default" row.
+    expect(levelsOffered()).toEqual(["Max"]);
     expect(level("Max").getAttribute("aria-pressed")).toBe("true");
-    fireEvent.click(level("Default"));
-    expect(mock.actions.setThreadReasoningEffort).toHaveBeenCalledWith("th_1", null);
   });
 
   it("trusts a live ACP session that reports no levels", () => {
@@ -327,7 +349,7 @@ describe("ThreadControls", () => {
     });
 
     const panel = openModelPanel();
-    // A thread's rail holds only its own harness.
+    // Before the host's harnesses are read, the rail holds the thread's own.
     expect(
       within(screen.getByRole("toolbar", { name: "Harnesses" }))
         .getAllByRole("button")
@@ -358,5 +380,108 @@ describe("ThreadControls", () => {
     fireEvent.change(search, { target: { value: "my-alias" } });
     fireEvent.click(screen.getByRole("option", { name: /Use “my-alias”/ }));
     expect(mock.actions.setThreadModel).toHaveBeenCalledWith("th_1", "my-alias");
+  });
+
+  it("shows placeholder rows while another provider's first list is read", () => {
+    resetModelStoreForTests();
+    mock.loaded = true;
+    mock.rows = [
+      { harness: "claude_code", installed: "2.1.329" },
+      { harness: "opencode", installed: "1.0.0" },
+    ];
+    render(<ThreadControls summary={summary()} />);
+    openModelPanel();
+    fireEvent.click(
+      within(screen.getByRole("toolbar", { name: "Harnesses" })).getByRole("button", {
+        name: "OpenCode",
+      }),
+    );
+    expect(screen.getByRole("status", { name: "Reading OpenCode models" })).toBeTruthy();
+    expect(screen.queryByText(/Detecting/)).toBeNull();
+  });
+
+  it("lists every provider, and switches the thread after a confirmation", async () => {
+    resetModelStoreForTests({ loaded: true });
+    mock.loaded = true;
+    mock.rows = [
+      { harness: "claude_code", installed: "2.1.329" },
+      { harness: "codex", installed: null },
+      { harness: "opencode", installed: "1.0.0" },
+      { harness: "antigravity", installed: null },
+    ];
+    mock.agents = [
+      { id: "demo", name: "Demo", installed: true, modes: [], models: [{ id: "d-1" }] },
+    ];
+    mock.actions.switchThreadHarness.mockResolvedValueOnce({
+      ok: true,
+      dropped: [{ setting: "fast", value: "true" }],
+    });
+    render(<ThreadControls summary={summary({ model: "claude-sonnet-5-5" })} />);
+    openModelPanel();
+    const rail = within(screen.getByRole("toolbar", { name: "Harnesses" }));
+    expect(rail.getAllByRole("button").map((tab) => tab.getAttribute("aria-label"))).toEqual([
+      "Favorites",
+      "Claude Code",
+      "Codex",
+      "OpenCode",
+      "Antigravity",
+      "ACP · Demo",
+    ]);
+
+    // A harness that is not installed is shown, but its models cannot be picked.
+    fireEvent.click(rail.getByRole("button", { name: "Codex" }));
+    // Said beside the list (and in the rail's tooltip).
+    expect(screen.getAllByText("Codex isn’t installed on this host.").length).toBeGreaterThan(0);
+
+    // Another provider's model asks first, then switches with that model.
+    fireEvent.click(rail.getByRole("button", { name: "ACP · Demo" }));
+    fireEvent.click(screen.getByRole("option", { name: /d-1/ }));
+    expect(mock.actions.switchThreadHarness).not.toHaveBeenCalled();
+    const confirm = await screen.findByRole("alertdialog");
+    expect(confirm.textContent).toContain("Switch to ACP · Demo?");
+    expect(confirm.textContent).toContain("handoff");
+    fireEvent.click(within(confirm).getByRole("button", { name: "Switch" }));
+    await waitFor(() =>
+      expect(mock.actions.switchThreadHarness).toHaveBeenCalledWith("th_1", "acp", "d-1", "demo"),
+    );
+    // What the new provider dropped is said; the model itself is not changed in place.
+    await waitFor(() =>
+      expect(mock.actions.pushToast).toHaveBeenCalledWith(
+        expect.objectContaining({ title: "Switched to ACP · Demo." }),
+      ),
+    );
+    expect(mock.actions.setThreadModel).not.toHaveBeenCalled();
+  });
+
+  it("does not switch when the confirmation is cancelled, or while a turn runs", async () => {
+    resetModelStoreForTests({ loaded: true });
+    mock.loaded = true;
+    mock.rows = [
+      { harness: "claude_code", installed: "2.1.329" },
+      { harness: "opencode", installed: "1.0.0" },
+    ];
+    render(<ThreadControls summary={summary({ models: [] })} />);
+    openModelPanel();
+    const rail = within(screen.getByRole("toolbar", { name: "Harnesses" }));
+    fireEvent.click(rail.getByRole("button", { name: "OpenCode" }));
+    const search = screen.getByRole("combobox", { name: "Search OpenCode models" });
+    fireEvent.change(search, { target: { value: "a/b" } });
+    fireEvent.click(screen.getByRole("option", { name: /Use “a\/b”/ }));
+    const confirm = await screen.findByRole("alertdialog");
+    fireEvent.click(within(confirm).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(mock.actions.switchThreadHarness).not.toHaveBeenCalled();
+    cleanup();
+
+    render(<ThreadControls summary={summary({ active_turn_id: "turn_1" })} />);
+    openModelPanel();
+    fireEvent.click(
+      within(screen.getByRole("toolbar", { name: "Harnesses" })).getByRole("button", {
+        name: "OpenCode",
+      }),
+    );
+    expect(
+      screen.getAllByText("Switch providers once the turn ends and nothing is queued.").length,
+    ).toBeGreaterThan(0);
   });
 });

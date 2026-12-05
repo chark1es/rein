@@ -224,6 +224,13 @@
     "droppedFast": "modo rápido",
     "unlisted": "{{harnesses}} aún no ha listado modelos. Escribe un id de modelo para usar uno."
   },
+  "switchProvider": {
+    "title": "¿Cambiar a {{harness}}?",
+    "body": "El siguiente turno inicia una nueva sesión de {{harness}} con {{model}} y continúa a partir de un traspaso de esta conversación. Los ajustes que {{harness}} no ofrece vuelven a sus valores predeterminados.",
+    "confirm": "Cambiar",
+    "notInstalled": "{{harness}} no está instalado en este equipo.",
+    "betweenTurns": "Cambia de proveedor cuando termine el turno y no haya nada en cola."
+  },
   "panel": {
     "label": "Panel del hilo",
     "tabs": "Panel",

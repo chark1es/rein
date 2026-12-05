@@ -105,7 +105,6 @@
       "where": "Dónde trabaja el agente",
       "local": "Local",
       "worktree": "Nuevo worktree",
-      "localHint": "Trabaja en tu copia de {{path}}.",
       "fromOrigin": "Desde origin",
       "fromOriginLabel": "Crear el worktree desde la rama por defecto del remoto",
       "fromOriginHint": "Primero obtiene el remoto y crea la rama desde su rama por defecto (como origin/main), para que el hilo empiece en lo que está publicado ahora. Desactivado: crea la rama desde tu copia local.",

@@ -41,6 +41,7 @@ import { useModelChoice } from "@/features/models/modelChoice";
 import {
   catalogKey,
   detectedModel,
+  listDetecting,
   useHarnessModels,
   useModels,
 } from "@/features/models/modelStore";
@@ -194,10 +195,10 @@ export function NewThreadView() {
   const [boundHost, setBoundHost] = useState<HostId | "">("");
   const [harness, setHarness] = useState<HarnessKind>("claude_code");
   const [agentId, setAgentId] = useState<string | null>(null);
-  // The model starts on the harness's own default (its `default` alias: no
-  // model is passed) and follows the detected list until the person picks
-  // one. A new open, host, harness or agent starts over; rein never names a
-  // model itself.
+  // The model starts on the one the harness reports as its default (else its
+  // first) and follows the detected list until the person picks one. A new
+  // open, host, harness or agent starts over; rein never names a model
+  // itself, and the picker offers no "Default" placeholder.
   const modelTarget = (nextHarness: HarnessKind, nextAgent: string | null) =>
     `${open ? "open" : "closed"}|${boundHost}|${nextHarness}|${nextAgent ?? ""}`;
   const { model, pick: setModel } = useModelChoice(
@@ -206,6 +207,10 @@ export function NewThreadView() {
     modelTarget(harness, agentId),
   );
   const catalogs = useModels((value) => value.catalogs);
+  const modelsLoaded = useModels((value) => value.loaded);
+  const modelsError = useModels((value) => value.error);
+  const isDetecting = (kind: HarnessKind, agent: string | null) =>
+    listDetecting(catalogs[catalogKey(kind, agent)], { loaded: modelsLoaded, error: modelsError });
   const detected = useHarnessModels(harness, harness === "acp" ? agentId : null);
   const [workspace, setWorkspace] = useState(DEFAULT_NEW_THREAD_WORKSPACE);
   const threadSettings = useThreadSettings();
@@ -450,7 +455,6 @@ export function NewThreadView() {
     harness === "acp"
       ? (selectedAgent?.name ?? t("newThread.agent.theAgent"))
       : HARNESS_LABELS[harness],
-    model,
   );
   // Only a mode rein can actually select is offered; an agent that names its
   // own modes is left alone.
@@ -473,7 +477,11 @@ export function NewThreadView() {
       ? acpEffortChoices(probe, probeFailed, selectedAgent?.efforts)
       : undefined;
   const efforts = threadEffortChoices(harness, undefined, modelEfforts, agentEfforts);
-  const [reasoningEffort, setReasoningEffort] = useEffortChoice(efforts);
+  // The level starts on the one the chosen model reports as its default.
+  const [reasoningEffort, setReasoningEffort] = useEffortChoice(
+    efforts,
+    detectedModel(detected, model.trim())?.default_effort ?? null,
+  );
   const effortKey = efforts.join(",");
   // biome-ignore lint/correctness/useExhaustiveDependencies: a new set of levels is a new model or harness, whose fast tier is its own.
   useEffect(() => {
@@ -851,13 +859,8 @@ export function NewThreadView() {
         harness: kind,
         label: HARNESS_LABELS[kind],
         groups: [{ key: "harness", label: "", options: modelOptions(ids, list) }],
-        status: (
-          <ModelStatus
-            harness={kind}
-            name={HARNESS_LABELS[kind]}
-            {...(kind === harness ? { value: model } : {})}
-          />
-        ),
+        loading: isDetecting(kind, null),
+        status: <ModelStatus harness={kind} name={HARNESS_LABELS[kind]} quietWhileDetecting />,
       };
     }),
     ...agents.map((agent): ModelProvider => {
@@ -882,13 +885,11 @@ export function NewThreadView() {
         label: agent.name,
         groups: [{ key: "harness", label: "", options: modelOptions(ids, list) }],
         ...(disabledHint ? { disabled: true, disabledHint } : {}),
+        // Its handshake names its models: placeholder rows while it is read.
+        loading:
+          agent.installed && (probingAgents[agent.id] === true || isDetecting("acp", agent.id)),
         status: (
-          <ModelStatus
-            harness="acp"
-            agentId={agent.id}
-            name={agent.name}
-            {...(key === harnessValue ? { value: model } : {})}
-          />
+          <ModelStatus harness="acp" agentId={agent.id} name={agent.name} quietWhileDetecting />
         ),
       };
     }),
@@ -907,13 +908,9 @@ export function NewThreadView() {
     >
       <ModelSelector
         label={t("fields.model")}
-        placeholder={
-          providers.length > 0
-            ? t("common:models.choose")
-            : installed === null
-              ? t("newThread.detectingHarnesses")
-              : t("newThread.noHarness")
-        }
+        placeholder={providers.length > 0 ? t("common:models.choose") : t("newThread.noHarness")}
+        // While the harnesses are read, a skeleton stands in for the model.
+        loading={installed === null}
         providers={providers}
         // With no harness installed there is nothing to choose.
         disabled={providers.length === 0}
@@ -949,7 +946,6 @@ export function NewThreadView() {
         efforts={efforts}
         effort={reasoningEffort}
         onEffort={setReasoningEffort}
-        defaultHint={t("composer:controls.harnessDefaultHint")}
         fast={{
           offered: fastAvailable,
           value: fast,
@@ -968,15 +964,13 @@ export function NewThreadView() {
     </div>
   );
 
-  // Only a problem with the model list needs words here; the count and what
-  // `default` means are in the suggestions themselves.
+  // Only a problem with the model list needs words here; the picker shows
+  // the rest.
   const modelProblem = modelStatus.line?.tone === "error" ? modelStatus.line.text : null;
   const note = modelProblem
     ? modelProblem
-    : harness === "acp" && (probing || probe?.error || probeError)
-      ? probing
-        ? t("newThread.agent.readingModels")
-        : (probe?.error ?? t("newThread.agent.probeFailed", { error: probeError }))
+    : harness === "acp" && !probing && (probe?.error || probeError)
+      ? (probe?.error ?? t("newThread.agent.probeFailed", { error: probeError }))
       : harness !== "acp" &&
           HARNESS_THINKING[harness] &&
           efforts.length === 0 &&
@@ -1050,11 +1044,7 @@ export function NewThreadView() {
             </Tip>
           </label>
         </>
-      ) : (
-        <span className="min-w-0 truncate text-xs text-fg-3">
-          {t("newThread.branch.localHint", { path: shownPath })}
-        </span>
-      )}
+      ) : null}
     </div>
   ) : preset ? (
     <p className="m-0 flex min-w-0 items-center gap-1.5 text-xs text-fg-3">

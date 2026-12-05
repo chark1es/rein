@@ -220,6 +220,13 @@
     "droppedFast": "fast mode",
     "unlisted": "{{harnesses}} listed no models yet. Type a model id to use one."
   },
+  "switchProvider": {
+    "title": "Switch to {{harness}}?",
+    "body": "The next turn starts a new {{harness}} session on {{model}} and continues from a handoff of this conversation. Settings {{harness}} doesn’t offer go back to its defaults.",
+    "confirm": "Switch",
+    "notInstalled": "{{harness}} isn’t installed on this host.",
+    "betweenTurns": "Switch providers once the turn ends and nothing is queued."
+  },
   "panel": {
     "label": "Thread panel",
     "tabs": "Panel",

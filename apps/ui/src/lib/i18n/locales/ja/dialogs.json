@@ -101,7 +101,6 @@
       "where": "エージェントの作業場所",
       "local": "ローカル",
       "worktree": "新しい worktree",
-      "localHint": "{{path}} のチェックアウトで作業します。",
       "fromOrigin": "リモートから",
       "fromOriginLabel": "リモートのデフォルトブランチから worktree を作成",
       "fromOriginHint": "先にリモートを取得し、そのデフォルトブランチ（origin/main など）からブランチを作成するので、スレッドは今公開されている内容から始まります。オフのときはローカルのチェックアウトからブランチを作成します。",

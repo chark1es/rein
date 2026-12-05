@@ -216,6 +216,13 @@
     "droppedFast": "高速モード",
     "unlisted": "{{harnesses}} はまだモデルを一覧にしていません。使うにはモデル ID を入力してください。"
   },
+  "switchProvider": {
+    "title": "{{harness}} に切り替えますか？",
+    "body": "次のターンでは {{model}} で新しい {{harness}} セッションを開始し、この会話の引き継ぎから続行します。{{harness}} にない設定はその既定値に戻ります。",
+    "confirm": "切り替える",
+    "notInstalled": "このホストには {{harness}} がインストールされていません。",
+    "betweenTurns": "ターンが終わり、キューが空になってからプロバイダーを切り替えてください。"
+  },
   "panel": {
     "label": "スレッドパネル",
     "tabs": "パネル",
