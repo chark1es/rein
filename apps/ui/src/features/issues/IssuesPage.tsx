@@ -167,6 +167,7 @@ function filterSupported(groups: Group[], filter: ForgeIssueFilter): boolean {
 export function IssuesPage() {
   const { t } = useTranslation(["issues", "common"]);
   const projects = useProjects((state) => state.projects);
+  const projectsLoaded = useProjects((state) => state.loaded);
   const selectedThreadId = useApp((state) => state.ui.selectedThreadId);
   const connection = useApp((state) => state.connection.status);
 
@@ -183,6 +184,9 @@ export function IssuesPage() {
   const [linearAccounts, setLinearAccounts] = useState<LinearAccount[]>([]);
   const [mappings, setMappings] = useState<LinearProjectTeam[]>([]);
   const [repos, setRepos] = useState<Record<string, ForgeRepoRef>>({});
+  // Whether forge remotes were detected for the current project list. Until
+  // then the list shows its skeleton, not "No issues to show".
+  const [reposReady, setReposReady] = useState(false);
   const [hidden, setHidden] = useState<Set<string>>(() => readHidden());
   const [accountChoices, setAccountChoices] = useState<Record<string, string>>(() =>
     readProjectAccounts(),
@@ -271,8 +275,13 @@ export function IssuesPage() {
   // Detect one forge remote per project; a project without one simply has no
   // forge group.
   useEffect(() => {
-    if (connection === "connecting" || projects.length === 0) return;
+    if (connection === "connecting") return;
+    if (projects.length === 0) {
+      setReposReady(true);
+      return;
+    }
     let cancelled = false;
+    setReposReady(false);
     void (async () => {
       const found: Record<string, ForgeRepoRef> = {};
       for (const project of projects) {
@@ -283,7 +292,10 @@ export function IssuesPage() {
           // A workspace without a forge remote is not an error.
         }
       }
-      if (!cancelled) setRepos(found);
+      if (!cancelled) {
+        setRepos(found);
+        setReposReady(true);
+      }
     })();
     return () => {
       cancelled = true;
@@ -316,6 +328,12 @@ export function IssuesPage() {
   useEffect(() => {
     void refresh;
     if (connection === "connecting") return;
+    // The groups depend on the projects, their remotes and the accounts; until
+    // all three are read the list keeps its skeleton.
+    if (!projectsLoaded || !reposReady || !accountsReady) {
+      setLoading(true);
+      return;
+    }
     let cancelled = false;
     setLoading(true);
     setError(null);
@@ -470,6 +488,9 @@ export function IssuesPage() {
       cancelled = true;
     };
   }, [
+    projectsLoaded,
+    reposReady,
+    accountsReady,
     accounts,
     forgeCapabilities,
     linearCapabilities,

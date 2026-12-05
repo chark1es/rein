@@ -109,6 +109,8 @@ const mock = vi.hoisted(() => {
     threads: {},
     connection: { status: "ready" },
     ui: { selectedThreadId: "th_1" },
+    // The project list has been read; the page waits for it before listing.
+    loaded: true,
     projects: [
       {
         id: "proj_1",
@@ -535,6 +537,21 @@ async function openIssue() {
 }
 
 describe("the Issues page", () => {
+  it("shows the list skeleton, not the empty state, until the projects are read", async () => {
+    mock.state.loaded = false;
+    try {
+      render(<IssuesPage />);
+      const busy = await screen.findByRole("status");
+      expect(busy.getAttribute("aria-busy")).toBe("true");
+      expect(busy.textContent).toBe("Reading trackers…");
+      expect(busy.querySelector(".q-issue-row")).not.toBeNull();
+      expect(screen.queryByText("No issues to show")).toBeNull();
+      expect(requestsOfType("forge_list_issues")).toHaveLength(0);
+    } finally {
+      mock.state.loaded = true;
+    }
+  });
+
   it("groups by tracker account and reads the project's repository with that account", async () => {
     render(<IssuesPage />);
     expect(await screen.findByText("GitHub · alice")).toBeTruthy();
