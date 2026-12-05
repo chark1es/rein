@@ -40,6 +40,10 @@ describe("tool presentation", () => {
     expect(toolKind("Task")).toBe("agent");
     expect(toolKind("TodoWrite")).toBe("plan");
     expect(toolKind("mcp__github__get_me")).toBe("mcp");
+    // An MCP tool's verbs are about the server's data, not files.
+    expect(toolKind("mcp__github__create_issue")).toBe("mcp");
+    expect(toolKind("mcp__slack__search_messages")).toBe("mcp");
+    expect(toolKind("mcp__fs__write_file")).toBe("mcp");
     expect(toolKind("ScheduleWakeup")).toBe("other");
   });
 
@@ -75,6 +79,12 @@ describe("tool presentation", () => {
       "Check CI",
     );
     expect(toolSummary(call({ summary: '{"other":1}', input }))).toBe('{"other":1}');
+    // serde writes a whole float with `.0`; it is still the input's own JSON.
+    const float = { delaySeconds: 1200, prompt: "Check CI" };
+    expect(
+      toolSummary(call({ summary: '{"delaySeconds":1200.0,"prompt":"Check CI"}', input: float })),
+    ).toBe("Check CI");
+    expect(toolSummary(call({ summary: "[not json", input: float }))).toBe("[not json");
   });
 
   it("lists an object input as fields and anything else as text", () => {

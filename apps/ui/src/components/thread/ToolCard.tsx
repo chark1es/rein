@@ -59,7 +59,13 @@ const callKey = (scope: string, call: ToolCall) => `${scope}|call|${call.tool_ca
 /** A row's open state: what the person last chose, else `fallback`. */
 function useOpenRow(key: string, fallback: () => boolean = () => false) {
   const [, rerender] = useReducer((count: number) => count + 1, 0);
-  const open = openRows.get(key) ?? fallback();
+  let open = openRows.get(key);
+  if (open === undefined) {
+    open = fallback();
+    // A row opened by its fallback stays open until the person closes it,
+    // even when what made the fallback true changes later.
+    if (open) openRows.set(key, true);
+  }
   const toggle = () => {
     openRows.set(key, !open);
     rerender();
@@ -151,6 +157,7 @@ function ToolDetail({
   const running = toolCall.status === "running";
   const output = toolCall.output ?? "";
   const input = inputFields(toolCall.input);
+  const summary = toolSummary(toolCall);
   const follow = useFollowTail(running, output);
   // The row shows the name as words; when those differ, the exact name (with
   // an MCP tool's server) is what the person searches logs and settings for.
@@ -166,6 +173,13 @@ function ToolDetail({
       tabIndex={0}
     >
       {exactName ? <div className="q-tool-io-name">{toolCall.name}</div> : null}
+      {/* With no input to show, the summary is the only full account of what
+          the call worked on; the row may have cut it short. */}
+      {!input && summary ? (
+        <div className="q-tool-io-sec">
+          <p className="q-tool-io-in">{summary}</p>
+        </div>
+      ) : null}
       {input ? (
         <div className="q-tool-io-sec">
           <span className="sr-only">{t("tool.input")}</span>
@@ -287,8 +301,9 @@ export function ToolGroup({
   const { t } = useTranslation("thread");
   // A lone call the person opened stays open when the next call arrives and
   // folds it: the fold starts open until the person closes it.
-  const [expanded, toggle] = useOpenRow(`${scope}|group|${calls[0]?.tool_call_id ?? ""}`, () =>
-    calls.some((call) => openRows.get(callKey(scope, call)) === true),
+  const [expanded, toggle] = useOpenRow(
+    `${scope}|group|${calls[0]?.tool_call_id ?? ""}`,
+    () => calls.length > 1 && calls.some((call) => openRows.get(callKey(scope, call)) === true),
   );
   const listId = useId();
 

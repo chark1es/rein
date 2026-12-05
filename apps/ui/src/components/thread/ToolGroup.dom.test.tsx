@@ -315,4 +315,39 @@ describe("tool calls in a turn", () => {
       "true",
     );
   });
+
+  it("keeps a fold that opened around an open call open after that call closes", () => {
+    const { rerender } = show(turn([call("t1", "Read")]));
+    fireEvent.click(screen.getByRole("button", { name: /Read target/ }));
+    rerender(
+      block(
+        turn([call("t1", "Read"), call("t2", "Bash", { status: "running", completed_at: null })]),
+      ),
+    );
+    const fold = screen.getByRole("button", { name: /^2 tool calls/ });
+    expect(fold.getAttribute("aria-expanded")).toBe("true");
+
+    // Closing the call inside is not closing the fold, even after the turn re-renders.
+    fireEvent.click(screen.getByRole("button", { name: /Read target/ }));
+    rerender(block(turn([call("t1", "Read"), call("t2", "Bash")])));
+    expect(
+      screen.getByRole("button", { name: /^2 tool calls/ }).getAttribute("aria-expanded"),
+    ).toBe("true");
+    expect(screen.getAllByRole("button", { name: /target/ })).toHaveLength(2);
+  });
+
+  it("shows the whole summary in the details when there is no input to show", () => {
+    const title = `Read ${"very/".repeat(30)}deep/file.rs`;
+    show(turn([call("t1", "read_file", { summary: title, input: null, output: "fn main() {}" })]));
+    fireEvent.click(screen.getByRole("button", { name: /Read file/ }));
+    const detail = screen.getByRole("region");
+    expect(detail.textContent).toContain(title);
+    expect(detail.textContent).toContain("fn main() {}");
+
+    // With an input, its fields carry the target and the summary is not repeated.
+    cleanup();
+    show(turn([call("t2", "Grep")]));
+    fireEvent.click(screen.getByRole("button", { name: /Grep target/ }));
+    expect(screen.getByRole("region").textContent).not.toContain("Grep target");
+  });
 });

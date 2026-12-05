@@ -38,8 +38,10 @@ export function toolLabel(name: string): string {
 
 /** The kind of work a tool does, read from its name. */
 export function toolKind(name: string): ToolKind {
-  const mcp = splitMcp(name);
-  const word = (mcp?.tool ?? name).toLowerCase().replace(/[\s_\-.]+/g, "");
+  // An MCP tool's name says what it does to the server's own data (an issue,
+  // a message), not to files: the plug says where it ran instead.
+  if (splitMcp(name)) return "mcp";
+  const word = name.toLowerCase().replace(/[\s_\-.]+/g, "");
   if (/todo|plan/.test(word)) return "plan";
   if (/^(task|agent|subagent|spawnagent|delegate)/.test(word)) return "agent";
   if (/^think/.test(word)) return "think";
@@ -48,7 +50,7 @@ export function toolKind(name: string): ToolKind {
   if (/edit|write|patch|create|replace|notebook/.test(word)) return "edit";
   if (/^(read|view|cat|ls|list|open)/.test(word)) return "read";
   if (/bash|shell|exec|command|run|terminal|powershell/.test(word)) return "run";
-  return mcp ? "mcp" : "other";
+  return "other";
 }
 
 /** Fields that usually say what a call is for, most telling first (as in rein-harness). */
@@ -95,7 +97,15 @@ function isRawInput(summary: string, input: ToolCall["input"]): boolean {
   if (input === null || input === undefined || typeof input === "string") return false;
   const json = JSON.stringify(input);
   if (summary === json) return true;
-  return summary.endsWith("…") && summary.length > 1 && json.startsWith(summary.slice(0, -1));
+  if (summary.endsWith("…")) return summary.length > 1 && json.startsWith(summary.slice(0, -1));
+  // serde writes a whole float as `1200.0` where JavaScript writes `1200`, so
+  // a whole summary is also compared by value.
+  if (!/^[[{]/.test(summary)) return false;
+  try {
+    return JSON.stringify(JSON.parse(summary)) === json;
+  } catch {
+    return false;
+  }
 }
 
 /**
