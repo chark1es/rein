@@ -216,6 +216,10 @@ export function IssuesPage() {
   // after a project was hidden or an account changed belongs to a listing that
   // no longer exists and is dropped.
   const sourceSignature = useRef<string | null>(null);
+  // The Linear-only listing read while git remotes were still being detected.
+  // When detection finishes, forge groups are added beside it: its rows,
+  // cursors and generation stay, so a Linear "Load more" is not undone.
+  const linearOnly = useRef<{ key: string; token: number; landed: boolean } | null>(null);
 
   // Choosing the filter or search already applied is not a new query: it
   // must leave the list alone instead of blanking it with no effect to rerun.
@@ -389,6 +393,26 @@ export function IssuesPage() {
       }
     }
     const sources = [...forgeSources, ...linearSources];
+    const listingKey = [
+      linearSources.map(sourceSignatureKey).join("|"),
+      filter,
+      search,
+      String(refresh),
+    ].join("\n");
+    // Remote detection finishing only adds forge trackers. If the Linear-only
+    // listing for the same query already landed, read just the forge sources
+    // and keep every other tracker's rows and cursor.
+    const prior = linearOnly.current;
+    const addForge =
+      reposReady &&
+      prior !== null &&
+      prior.landed &&
+      prior.key === listingKey &&
+      prior.token === queryToken.current;
+    linearOnly.current = reposReady ? null : { key: listingKey, token: 0, landed: false };
+    if (addForge) {
+      sourceSignature.current = sources.map(sourceSignatureKey).join("|");
+    }
     // A different set of sources starts a new generation. Pages still in
     // flight for the old set are discarded when they land, so a hidden
     // project's delayed page cannot add its rows back to the list. The
@@ -402,13 +426,16 @@ export function IssuesPage() {
       setGeneration(queryToken.current);
     }
     const token = queryToken.current;
-    if (sources.length === 0) {
-      setGroups([]);
+    if (linearOnly.current) linearOnly.current.token = token;
+    const fetched = addForge ? forgeSources : sources;
+    if (fetched.length === 0) {
+      if (!addForge) setGroups([]);
+      if (linearOnly.current) linearOnly.current.landed = true;
       setLoading(!reposReady);
       return;
     }
     void Promise.all(
-      sources.map(async (source) => {
+      fetched.map(async (source) => {
         try {
           if (source.kind === "forge") {
             const result = await api().listForgeIssues(
@@ -487,7 +514,11 @@ export function IssuesPage() {
         group.sources.push(result.source);
         byAccount.set(key, group);
       }
-      setGroups([...byAccount.values()]);
+      const built = [...byAccount.values()];
+      setGroups((current) =>
+        addForge ? [...current.filter((group) => group.kind !== "forge"), ...built] : built,
+      );
+      if (linearOnly.current) linearOnly.current.landed = true;
       setLoading(!reposReady);
     });
     return () => {

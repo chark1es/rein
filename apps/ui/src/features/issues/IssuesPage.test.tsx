@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { readFileSync } from "node:fs";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type {
@@ -783,6 +783,47 @@ describe("the Issues page", () => {
     // no forge tracker has been asked yet.
     expect(screen.queryByText("No issues to show")).toBeNull();
     expect(requestsOfType("forge_list_issues")).toHaveLength(0);
+  });
+
+  it("keeps Linear's loaded pages and cursor when a slow GitHub remote is found", async () => {
+    resetTracker({
+      mappings: [
+        {
+          project_id: "proj_1",
+          account_id: "lin_1",
+          team_id: "team_1",
+          team_key: "ENG",
+          team_name: "Engineering",
+        },
+      ],
+      linearAccounts: [
+        { account_id: "lin_1", name: "Acme", email: null, created_at: "2026-01-01T00:00:00Z" },
+      ],
+    });
+    let releaseDetect: () => void = () => undefined;
+    const detected = new Promise<void>((resolve) => {
+      releaseDetect = resolve;
+    });
+    mock.request.mockImplementation(async (request: ClientRequest) => {
+      if (request.type === "forge_detect_repo") await detected;
+      return mock.defaultRequest(request);
+    });
+    render(<IssuesPage />);
+    expect(await screen.findByText("Linear · Acme")).toBeTruthy();
+    fireEvent.click(await screen.findByRole("button", { name: "Load more" }));
+    expect(await screen.findByText("Stale Linear page row")).toBeTruthy();
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Load more" })).toBeNull());
+
+    await act(async () => releaseDetect());
+    expect(await screen.findByText("GitHub · alice")).toBeTruthy();
+    // Linear's second page is still shown, its cursor is still spent (no Load
+    // more comes back), and Linear's first page was not read again.
+    expect(screen.getByText("Stale Linear page row")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Load more" })).toBeNull();
+    const firstPages = requestsOfType("linear_list_issues").filter(
+      (value) => value.type === "linear_list_issues" && value.cursor === null,
+    );
+    expect(firstPages).toHaveLength(1);
   });
 
   it("drives Linear's comment box and filters from the accounts response", async () => {
