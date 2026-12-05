@@ -62,10 +62,21 @@ export function ActiveIdleSkeleton() {
 const ROWS = ["a", "b", "c", "d"];
 
 /**
- * The "By model" / "By harness" table: its real header and columns, with a
- * bar in place of each value, so the widths match the table that replaces it.
+ * The "By model" / "By harness" table: its header, columns and (by model)
+ * the row-menu column, with a bar in place of each label and value, so the
+ * widths and height match the table that replaces it.
  */
-export function BreakdownSkeleton({ phone = false }: { phone?: boolean }) {
+export function BreakdownSkeleton({
+  phone = false,
+  menu = false,
+}: {
+  phone?: boolean;
+  /** Leave room for each row's menu, as the "By model" table has. */
+  menu?: boolean;
+}) {
+  const bar = (width: string) => (
+    <Skeleton className={cn("inline-block h-2.5 rounded-sm align-middle", width)} />
+  );
   const cell = (width: string, extra = "") => (
     <td className={cn("r", extra)}>
       <Skeleton className={cn("ms-auto h-3 rounded-sm", width)} />
@@ -78,7 +89,19 @@ export function BreakdownSkeleton({ phone = false }: { phone?: boolean }) {
           <Skeleton className="h-3 w-20 rounded-sm" />
         </div>
       )}
-      <table className="q-tbl q-usage-tbl">
+      <table className={cn("q-tbl q-usage-tbl", menu && "has-menu")}>
+        <thead>
+          <tr>
+            <th>{bar("w-12")}</th>
+            <th className="r">{bar("w-12")}</th>
+            <th className="r">{bar("w-8")}</th>
+            <th className="r opt">{bar("w-8")}</th>
+            <th className="r opt">{bar("w-8")}</th>
+            <th className="r">{bar("w-8")}</th>
+            <th className="r opt">{bar("w-10")}</th>
+            {menu ? <th className="q-usage-act" /> : null}
+          </tr>
+        </thead>
         <tbody>
           {ROWS.map((key, index) => (
             <tr key={key}>
@@ -94,6 +117,11 @@ export function BreakdownSkeleton({ phone = false }: { phone?: boolean }) {
               {cell("w-10", "opt")}
               {cell("w-6")}
               {cell("w-10", "opt")}
+              {menu ? (
+                <td className="q-usage-act">
+                  <span className="inline-block size-6" />
+                </td>
+              ) : null}
             </tr>
           ))}
         </tbody>

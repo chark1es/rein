@@ -14,6 +14,10 @@ const mock = vi.hoisted(() => ({
   responses: {} as Record<string, unknown>,
   /** Requests whose answer is held back, by type. */
   held: new Set<string>(),
+  /** Requests refused, by type. */
+  failing: new Set<string>(),
+  /** Held requests, to answer by hand. */
+  waiting: [] as Array<{ type: string; resolve: (value: unknown) => void }>,
   requests: [] as Array<{ type: string; [key: string]: unknown }>,
 }));
 
@@ -23,7 +27,10 @@ vi.mock("@/lib/store/appStore", () => ({
   getClient: () => ({
     request: async (body: { type: string; [key: string]: unknown }) => {
       mock.requests.push(body);
-      if (mock.held.has(body.type)) return new Promise(() => {});
+      if (mock.failing.has(body.type)) throw new Error("refused");
+      if (mock.held.has(body.type)) {
+        return new Promise((resolve) => mock.waiting.push({ type: body.type, resolve }));
+      }
       return mock.responses[body.type];
     },
   }),
@@ -40,10 +47,11 @@ vi.mock("@/lib/toast", () => ({
     toasts.pushed.push(input);
     return "t";
   },
+  dismissToast: () => undefined,
 }));
 
 const { UsagePage } = await import("./UsagePage");
-const { resetUsageStoreForTests, setGroupBy } = await import("./usageStore");
+const { resetUsageStoreForTests, setGroupBy, setTableView } = await import("./usageStore");
 
 function totals(overrides: Partial<UsageTotals> = {}): UsageTotals {
   return {
@@ -109,6 +117,8 @@ beforeAll(installPopupStubs);
 beforeEach(() => {
   mock.app.connection.status = "online";
   mock.held.clear();
+  mock.failing.clear();
+  mock.waiting = [];
   mock.requests = [];
   toasts.pushed = [];
   mock.responses = {
@@ -247,17 +257,98 @@ describe("series colours", () => {
   });
 });
 
+describe("hidden models and the page's figures", () => {
+  it("never shows a hidden model while the hidden list is still on its way", async () => {
+    mock.held.add("get_usage_prices");
+    // The setup's reads answered; start from nothing, with the prices held.
+    resetUsageStoreForTests();
+    setGroupBy("model");
+    render(<UsagePage />);
+    await screen.findByText("Tokens per day by model");
+    await act(async () => {});
+    // The report is in, the hidden list is not: the model views wait.
+    expect(document.body.textContent).not.toContain("local/scratch");
+    expect(document.body.textContent).not.toContain("team/model-a");
+    expect(document.querySelectorAll('[data-slot="skeleton"]').length).toBeGreaterThan(0);
+    await act(async () => {
+      for (const held of mock.waiting) held.resolve({ type: "usage_prices", prices });
+    });
+    await screen.findAllByText("team/model-a");
+    expect(rowNames()).toEqual(["team/model-a", "team/model-b"]);
+    expect(document.body.textContent).not.toContain("local/scratch");
+  });
+
+  it("shows the models as they are when the hidden list cannot be read", async () => {
+    mock.failing.add("get_usage_prices");
+    resetUsageStoreForTests();
+    setGroupBy("model");
+    render(<UsagePage />);
+    await screen.findAllByText("local/scratch");
+    // A failed read settles: nothing is known to be hidden, so nothing waits.
+    expect(rowNames()).toEqual(["local/scratch", "team/model-a", "team/model-b"]);
+  });
+
+  it("totals each day in the table with hidden models included", async () => {
+    const day = { ...point, totals: totals({ input_tokens: 90_000, output_tokens: 10_000 }) };
+    mock.responses.get_usage = { type: "usage_report", report: { ...report, buckets: [day] } };
+    resetUsageStoreForTests();
+    setGroupBy("model");
+    setTableView(true);
+    render(<UsagePage />);
+    await screen.findAllByText("team/model-a");
+    const table = document.querySelector(".q-sec table.q-tbl:not(.q-usage-tbl)");
+    const cells = [...(table?.querySelectorAll("tbody td") ?? [])].map((cell) => cell.textContent);
+    // Day, team/model-a, then the whole day's total, not team/model-a's alone.
+    expect(cells).toHaveLength(3);
+    expect(cells[1]).toBe("12.4K");
+    expect(cells[2]).toBe("100K");
+    setTableView(false);
+  });
+
+  it("says every model is hidden instead of drawing an empty chart", async () => {
+    mock.responses.get_usage_prices = {
+      type: "usage_prices",
+      prices: { ...prices, hidden: ["team/model-a", "local/scratch"] },
+    };
+    resetUsageStoreForTests();
+    setGroupBy("model");
+    render(<UsagePage />);
+    await screen.findAllByText("team/model-b");
+    expect(
+      screen.getByText("Every model in this chart is hidden. They still count in the totals."),
+    ).toBeTruthy();
+    expect(document.querySelector(".q-legend")).toBeNull();
+  });
+
+  it("offers no price change from a row to a device that can only view prices", async () => {
+    mock.responses.get_usage_prices = {
+      type: "usage_prices",
+      prices: { ...prices, editable: false },
+    };
+    render(<UsagePage />);
+    await screen.findAllByText("team/model-a");
+    // View-only can neither price nor hide, so rows have no menu at all.
+    expect(screen.queryByRole("button", { name: "Actions for team/model-a" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Set a price for team/model-a" })).toBeNull();
+    // The header still opens the prices to read.
+    expect(screen.getByRole("button", { name: "Prices" })).toBeTruthy();
+  });
+});
+
 describe("the Usage page while it loads", () => {
   it("draws the layout as placeholders, with no words", async () => {
     mock.held.add("get_usage");
     // The report read in setup answered; start from nothing again.
     resetUsageStoreForTests();
+    setGroupBy("model");
     render(<UsagePage />);
     await act(async () => {});
     expect(document.querySelectorAll('[data-slot="skeleton"]').length).toBeGreaterThan(10);
     // The table's placeholder, not "Nothing metered", while the report is on the way.
     expect(screen.queryByText("Nothing metered in this range.")).toBeNull();
     expect(document.querySelector(".q-usage-tbl")).not.toBeNull();
+    // The placeholder has the table's header row and its row-menu column.
+    expect(document.querySelectorAll(".q-usage-tbl thead th")).toHaveLength(8);
     expect(document.body.textContent).not.toMatch(/Loading|Reading/);
   });
 });

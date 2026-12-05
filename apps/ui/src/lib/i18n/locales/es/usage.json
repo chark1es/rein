@@ -57,6 +57,7 @@
     "viewTable": "Ver como tabla",
     "viewChart": "Ver como gráfico",
     "empty": "Aún no hay turnos medidos en este periodo.",
+    "allHidden": "Todos los modelos de este gráfico están ocultos. Siguen contando en los totales.",
     "lineLabel": "Uso a lo largo del tiempo; usa las flechas para leer cada punto",
     "pointReadout": "{{label}}: {{values}}",
     "pointValue": "{{name}} {{value}}",

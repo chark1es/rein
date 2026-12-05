@@ -193,6 +193,27 @@ let hiddenApplied = 0;
 /** Which hide or show last set each model's pending value. */
 const hiddenOwner = new Map<string, number>();
 /**
+ * Work tied to the client that started it (an Undo offered for its hide);
+ * each runs once when that client is replaced, and is then forgotten.
+ */
+const clientReplaced = new Set<() => void>();
+
+/** The client the store talks through now; a hide's Undo is bound to it. */
+export function usageClientGeneration(): number {
+  return clientGeneration;
+}
+
+/**
+ * Runs `listener` once, when the current client is replaced (another
+ * machine, a sign-in or a pairing). Returns a function that cancels it.
+ */
+export function onUsageClientReplaced(listener: () => void): () => void {
+  clientReplaced.add(listener);
+  return () => {
+    clientReplaced.delete(listener);
+  };
+}
+/**
  * Moves on whenever the transport client is replaced (a machine switch,
  * sign-in or pairing): an answer to a request made through an older client
  * describes another machine and is dropped.
@@ -247,6 +268,9 @@ function forgetAccountLimits(): void {
   });
   hiddenOwner.clear();
   hiddenApplied = hiddenSeq;
+  const replaced = [...clientReplaced];
+  clientReplaced.clear();
+  for (const listener of replaced) listener();
 }
 
 /** How many Usage pages are on screen; a proxy edit re-reads the Limits view only while one is. */
@@ -588,7 +612,18 @@ export function canHideModels(prices: UsagePrices | null): boolean {
  */
 export async function setModelsHidden(
   changes: Record<string, boolean>,
-): Promise<{ ok: true } | { ok: false; error: ProtoError | null }> {
+  options: {
+    /**
+     * Only through this client (`usageClientGeneration()` when the change was
+     * offered); once it is replaced nothing is sent. An Undo passes the one
+     * its hide was saved through, so it never changes another machine.
+     */
+    generation?: number;
+  } = {},
+): Promise<{ ok: true; generation: number } | { ok: false; error: ProtoError | null }> {
+  if (options.generation !== undefined && options.generation !== clientGeneration) {
+    return { ok: false, error: null };
+  }
   const generation = clientGeneration;
   const seq = ++hiddenSeq;
   const models = Object.keys(changes);
@@ -618,7 +653,7 @@ export async function setModelsHidden(
       return { ok: false, error: null };
     }
     settle(response.prices);
-    return { ok: true };
+    return { ok: true, generation };
   } catch (error) {
     settle();
     if (generation !== clientGeneration) return { ok: false, error: null };
@@ -1050,6 +1085,7 @@ export function resetUsageStoreForTests(): void {
   savesInFlight = 0;
   hiddenOwner.clear();
   hiddenApplied = hiddenSeq;
+  clientReplaced.clear();
   configRevision = 0;
   reconnectedSinceReport = false;
   for (const listener of listeners) listener();

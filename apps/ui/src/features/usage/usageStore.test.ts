@@ -1073,7 +1073,7 @@ describe("hidden models", () => {
       changes: { "team/model-x": true },
     });
     answers[0]?.resolve({ type: "usage_prices", prices: prices(["team/model-x"]) });
-    expect(await saving).toEqual({ ok: true });
+    expect(await saving).toMatchObject({ ok: true });
     expect(getUsageState().hiddenPending).toEqual({});
     expect(getUsageState().prices?.hidden).toEqual(["team/model-x"]);
   });

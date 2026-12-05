@@ -318,11 +318,8 @@ function SeriesTable({ report, metric }: { report: UsageReport; metric: ChartMet
       </thead>
       <tbody>
         {report.buckets.map((point, index) => {
-          const rowTotal = report.series.reduce(
-            (sum, series) =>
-              sum + (series.points[index] ? bucketTotal(series.points[index], metric) : 0),
-            0,
-          );
+          // The bucket's whole total: a hidden model still counts in it.
+          const rowTotal = bucketTotal(point, metric);
           return (
             <tr key={point.start} className="hov">
               <td>{bucketLabel(point, report.bucket)}</td>
@@ -418,7 +415,10 @@ function Breakdown({
   const whole = sorted.reduce((sum, group) => sum + totalsValue(group.totals, metric), 0);
   const groups = byModel ? sorted.filter((group) => !hidden.has(group.key)) : sorted;
   // A row menu when any row can have one: its price, or whether it is listed.
-  const menus = byModel && (onEditPrices !== null || canHide);
+  // A row offers a price change only to a device that may make one; the
+  // header's Prices button still opens the editor to read them.
+  const editRow = prices?.editable ? onEditPrices : null;
+  const menus = byModel && (editRow !== null || canHide);
   return (
     <div className="q-sec">
       <div className={cn("q-sec-h", phone && "justify-end")}>
@@ -479,13 +479,13 @@ function Breakdown({
                     {formatTokens(group.totals.input_tokens + group.totals.output_tokens)}
                   </td>
                   <td className="r num" data-label={t("breakdown.cost")}>
-                    {groupBy === "model" && onEditPrices && priceable(group.key) ? (
+                    {groupBy === "model" && editRow && priceable(group.key) ? (
                       <button
                         type="button"
                         className={cn("q-usage-cost", group.totals.cost_micros <= 0 && "q-faint")}
                         aria-label={t("prices.editFor", { model: group.key })}
                         title={t("prices.editFor", { model: group.key })}
-                        onClick={() => onEditPrices(group.key)}
+                        onClick={() => editRow(group.key)}
                       >
                         {formatCost(group.totals.cost_micros)}
                       </button>
@@ -513,7 +513,7 @@ function Breakdown({
                         <ModelRowMenu
                           model={group.key}
                           custom={custom}
-                          onEditPrice={onEditPrices}
+                          onEditPrice={editRow}
                           canHide={canHide}
                         />
                       ) : null}
@@ -837,7 +837,16 @@ function OfflineNote() {
   );
 }
 
-function EmptyOrError({ report, phone = false }: { report: UsageReport | null; phone?: boolean }) {
+function EmptyOrError({
+  report,
+  phone = false,
+  waiting = false,
+}: {
+  report: UsageReport | null;
+  phone?: boolean;
+  /** The report is here but which models are hidden is not known yet. */
+  waiting?: boolean;
+}) {
   const { t } = useTranslation(["usage", "common"]);
   const loading = useUsage((state) => state.reportLoading);
   const error = useUsage((state) => state.reportError);
@@ -856,8 +865,18 @@ function EmptyOrError({ report, phone = false }: { report: UsageReport | null; p
       </div>
     );
   }
-  if (!report && (loading || connecting)) return <ChartSkeleton phone={phone} />;
+  if (waiting || (!report && (loading || connecting))) return <ChartSkeleton phone={phone} />;
   return null;
+}
+
+/** Every model in the chart is hidden: say so instead of drawing an empty plot. */
+function AllHidden() {
+  const { t } = useTranslation("usage");
+  return (
+    <p className="q-empty q-faint" style={{ padding: "28px 0", margin: 0 }}>
+      {t("chart.allHidden")}
+    </p>
+  );
 }
 
 export function UsagePage() {
@@ -870,10 +889,21 @@ export function UsagePage() {
   const reportError = useUsage((state) => state.reportError);
   // The first read has not answered: the layout is drawn as placeholders.
   const firstLoad = !report && !reportError && (reportLoading || connection !== "online");
-  const shown = useVisibleReport(report);
   const tableView = useUsage((state) => state.query.tableView);
   const metric = useUsage((state) => state.query.metric);
   const groupBy = useUsage((state) => state.query.groupBy);
+  const prices = useUsage((state) => state.prices);
+  const pricesLoading = useUsage((state) => state.pricesLoading);
+  const pricesError = useUsage((state) => state.pricesError);
+  // Which models are hidden is known once the prices are read, or cannot be
+  // (an older daemon, a failed read). Until then a view split by model
+  // waits on placeholders, so a hidden model never flashes in and out.
+  const visibilityKnown = prices !== null || pricesError !== null;
+  const waiting = report !== null && groupBy === "model" && !visibilityKnown;
+  const visible = useVisibleReport(report);
+  const shown = waiting ? null : visible;
+  const allHidden =
+    shown !== null && shown.series.length === 0 && report !== null && report.series.length > 0;
   const scope = useUsage((state) => state.query.scope);
   const scopeId = useUsage((state) => state.query.scopeId);
   const thread = useApp((state) =>
@@ -901,6 +931,14 @@ export function UsagePage() {
   }, [connection]);
 
   useEffect(() => usagePageOpened(), []);
+
+  // The report answered and no prices read is under way or done (a machine
+  // switch forgot them): ask, so a view split by model does not wait forever.
+  useEffect(() => {
+    if (connection === "online" && report && prices === null && !pricesLoading && !pricesError) {
+      void loadPrices();
+    }
+  }, [connection, report, prices, pricesLoading, pricesError]);
 
   useEffect(() => {
     if (scope === "global") return;
@@ -973,14 +1011,15 @@ export function UsagePage() {
                   <GroupPicker />
                   <MetricPicker />
                 </div>
-                {shown ? <UsageLineChart report={shown} metric={metric} /> : null}
-                {shown ? <Legend report={shown} /> : null}
-                {!report ? <EmptyOrError report={report} phone /> : null}
+                {shown && allHidden ? <AllHidden /> : null}
+                {shown && !allHidden ? <UsageLineChart report={shown} metric={metric} /> : null}
+                {shown && !allHidden ? <Legend report={shown} /> : null}
+                {!shown ? <EmptyOrError report={report} waiting={waiting} phone /> : null}
               </div>
               <div className="q-ph-gh">{t(`breakdown.title.${groupBy}`)}</div>
               <div className="q-ph-group pt-1 px-4 pb-3">
-                {firstLoad ? (
-                  <BreakdownSkeleton phone />
+                {firstLoad || waiting ? (
+                  <BreakdownSkeleton phone menu={groupBy === "model"} />
                 ) : (
                   <Breakdown report={report ?? emptyReport()} onEditPrices={editPrices} phone />
                 )}
@@ -1047,7 +1086,8 @@ export function UsagePage() {
                     <GroupPicker />
                     <MetricPicker />
                   </div>
-                  {shown ? (
+                  {shown && allHidden ? <AllHidden /> : null}
+                  {shown && !allHidden ? (
                     <>
                       <Legend report={shown} />
                       {tableView ? (
@@ -1057,7 +1097,7 @@ export function UsagePage() {
                       )}
                     </>
                   ) : null}
-                  <EmptyOrError report={report} />
+                  <EmptyOrError report={report} waiting={waiting} />
                 </div>
 
                 {report ? (
@@ -1067,10 +1107,10 @@ export function UsagePage() {
                 ) : null}
               </div>
 
-              {report ? (
+              {report && !waiting ? (
                 <Breakdown report={report} onEditPrices={editPrices} />
-              ) : firstLoad ? (
-                <BreakdownSkeleton />
+              ) : firstLoad || waiting ? (
+                <BreakdownSkeleton menu={groupBy === "model"} />
               ) : null}
               <p className="q-usage-foot-note q-faint">
                 <ClockIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />

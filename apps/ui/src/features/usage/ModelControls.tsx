@@ -12,17 +12,26 @@ import {
 } from "@/components/ui/menu";
 import { errorWords } from "@/lib/client/errors";
 import { i18n } from "@/lib/i18n";
-import { pushToast } from "@/lib/toast";
+import { dismissToast, pushToast } from "@/lib/toast";
 
-import { setModelsHidden } from "./usageStore";
+import { onUsageClientReplaced, setModelsHidden } from "./usageStore";
 
 /**
  * Hides or shows models and says so. Hiding offers Undo, since the row it was
  * chosen from leaves the list; a refused save says why.
+ *
+ * `generation` binds the change to one client (see `setModelsHidden`). The
+ * Undo is bound to the client its hide was saved through, and its toast goes
+ * away when that client is replaced, so it never changes another machine.
  */
-export async function hideModels(models: string[], hidden: boolean): Promise<void> {
+export async function hideModels(
+  models: string[],
+  hidden: boolean,
+  generation?: number,
+): Promise<void> {
   if (models.length === 0) return;
-  const result = await setModelsHidden(Object.fromEntries(models.map((model) => [model, hidden])));
+  const changes = Object.fromEntries(models.map((model) => [model, hidden]));
+  const result = await setModelsHidden(changes, generation === undefined ? {} : { generation });
   if (!result.ok) {
     if (!result.error) return;
     pushToast({
@@ -33,7 +42,8 @@ export async function hideModels(models: string[], hidden: boolean): Promise<voi
     return;
   }
   if (!hidden) return;
-  pushToast({
+  let stop = () => {};
+  const id = pushToast({
     title:
       models.length === 1
         ? i18n.t("usage:hidden.hidden", { model: models[0] })
@@ -41,9 +51,13 @@ export async function hideModels(models: string[], hidden: boolean): Promise<voi
     description: i18n.t("usage:hidden.toastBody"),
     action: {
       label: i18n.t("usage:hidden.undo"),
-      onClick: () => void hideModels(models, false),
+      onClick: () => {
+        stop();
+        void hideModels(models, false, result.generation);
+      },
     },
   });
+  stop = onUsageClientReplaced(() => dismissToast(id));
 }
 
 /**

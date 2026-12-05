@@ -57,6 +57,7 @@
     "viewTable": "以表格查看",
     "viewChart": "以图表查看",
     "empty": "此时间范围内还没有计量的回合。",
+    "allHidden": "此图表中的模型均已隐藏。它们仍计入合计。",
     "lineLabel": "用量随时间的变化；用方向键逐点查看",
     "pointReadout": "{{label}}：{{values}}",
     "pointValue": "{{name}} {{value}}",

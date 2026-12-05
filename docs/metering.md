@@ -97,8 +97,16 @@ web, phone) sees the same ones. `GetUsagePrices` answers with both:
   series and legend, but every total (the stat strip, the harness rows, the
   shares of the remaining rows, the thread usage line) still counts it. A note
   under the table says how many models are hidden and that they are still
-  counted, and opens a menu that shows any of them again. Hiding from a row
-  offers Undo. Only a daemon that reports `hello.usage_hidden_models` keeps
+  counted, and opens a menu that shows any of them again. The chart's "Total"
+  (table column and tooltip) is each bucket's whole total, hidden models
+  included; when every model in the chart is hidden it says so instead of
+  drawing an empty plot. Until the hidden list is read (or the read fails) a
+  view split by model stays on placeholders, so a hidden model never flashes
+  in. Hiding from a row offers Undo, bound to the machine it was hidden on:
+  switching machines dismisses it, and a change in flight to the machine left
+  behind is dropped rather than sent to the new one. A device that can only
+  view prices gets no row actions; the header's *Prices* still opens the
+  editor read-only. Only a daemon that reports `hello.usage_hidden_models` keeps
   hidden models; an older one sends no `hidden` and the page offers no hiding.
   Changing either setting needs the `admin` scope.
 

@@ -57,6 +57,7 @@
     "viewTable": "表で表示",
     "viewChart": "グラフで表示",
     "empty": "この期間に計測されたターンはまだありません。",
+    "allHidden": "このグラフのモデルはすべて非表示です。合計には含まれます。",
     "lineLabel": "使用量の推移。矢印キーで各時点を読み上げます",
     "pointReadout": "{{label}}：{{values}}",
     "pointValue": "{{name}} {{value}}",

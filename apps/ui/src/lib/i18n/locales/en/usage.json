@@ -57,6 +57,7 @@
     "viewTable": "View as table",
     "viewChart": "View as chart",
     "empty": "No metered turns in this range yet.",
+    "allHidden": "Every model in this chart is hidden. They still count in the totals.",
     "lineLabel": "Usage over time; use the arrow keys to read each point",
     "pointReadout": "{{label}}: {{values}}",
     "pointValue": "{{name}} {{value}}",
