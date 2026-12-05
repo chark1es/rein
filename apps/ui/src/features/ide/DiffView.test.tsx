@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { FsDiff, FsDiffFiles, ThreadId } from "@/gen";
 
-import { DiffView } from "./DiffView";
+import { DiffView, LINE_PAGE } from "./DiffView";
 import { addReviewComment, listReviewComments, resetReviewComments } from "./reviewComments";
 
 const thread = "th_1" as ThreadId;
@@ -222,7 +222,7 @@ describe("diff review", () => {
       }),
     );
     expect(screen.getByRole("complementary", { name: "Changed files" })).toBeTruthy();
-    expect(screen.getByText(/Both sides are binary/)).toBeTruthy();
+    expect(screen.getByText(/binary on at least one side/)).toBeTruthy();
     expect(screen.queryByRole("region", { name: "Diff lines" })).toBeNull();
   });
 
@@ -400,5 +400,126 @@ describe("diff review", () => {
     );
     expect(screen.getByText("binary")).toBeTruthy();
     expect(screen.getByText("no counts")).toBeTruthy();
+  });
+
+  it("numbers the old and the new side in their own columns", () => {
+    render(view({ diff: { ...diff, before: "a\nb\nc\n", after: "a\nB\nc\n" } }));
+    const lines = screen.getByRole("region", { name: "Diff lines" });
+    const numbers = (name: RegExp) =>
+      Array.from(within(lines).getByRole("button", { name }).querySelectorAll(".n")).map(
+        (cell) => cell.textContent,
+      );
+    expect(numbers(/Line 2: b$/)).toEqual(["2", ""]);
+    expect(numbers(/Line 2: B$/)).toEqual(["", "2"]);
+    expect(numbers(/Line 3: c$/)).toEqual(["3", "3"]);
+  });
+
+  it("says a file has no changes instead of showing an empty pane", () => {
+    render(view({ diff: { ...diff, before: "same\n", after: "same\n" } }));
+    expect(screen.getByText("No changes: both sides read the same.")).toBeTruthy();
+    expect(screen.queryByRole("region", { name: "Diff lines" })).toBeNull();
+  });
+
+  it("says a rename kept its lines", () => {
+    render(
+      view({
+        source: "branch",
+        path: "b.txt",
+        files,
+        scopeLabel: "vs main",
+        diff: {
+          ...diff,
+          path: "b.txt",
+          against: { kind: "base", base: "main" },
+          label: "vs main",
+          before: "kept\n",
+          after: "kept\n",
+        },
+      }),
+    );
+    expect(screen.getByText("Renamed from old-b.txt with no changes to its lines.")).toBeTruthy();
+  });
+
+  it("names a line-ending change and shows only the lines that really changed", () => {
+    render(view({ diff: { ...diff, before: "a\nb\n", after: "a\r\nB\r\n" } }));
+    expect(screen.getByText(/Line endings changed from LF to CRLF/)).toBeTruthy();
+    const lines = screen.getByRole("region", { name: "Diff lines" });
+    expect(within(lines).getAllByRole("button")).toHaveLength(3);
+    expect(within(lines).getByRole("button", { name: "Line 1: a" })).toBeTruthy();
+  });
+
+  it("says when only the line endings changed", () => {
+    render(view({ diff: { ...diff, before: "a\nb\n", after: "a\r\nb\r\n" } }));
+    expect(screen.getByText("Only the line endings changed.")).toBeTruthy();
+  });
+
+  it("marks the line that lost its final newline", () => {
+    render(view({ diff: { ...diff, before: "a\nb\n", after: "a\nb" } }));
+    expect(screen.getByText("No newline at end of file")).toBeTruthy();
+    expect(screen.getByText("+1").closest(".q-diff-bar")).toBeTruthy();
+  });
+
+  it("counts the lines on screen, not a turn list read earlier", () => {
+    render(
+      view({
+        source: "agent",
+        diff: {
+          ...diff,
+          against: { kind: "agent_turn", thread_id: thread, turn_id: "turn_1" as never },
+          label: "Turn 1",
+          before: "a\n",
+          after: "a\nb\nc\nd\n",
+        },
+        changes: {
+          thread_id: thread,
+          turn_id: "turn_1" as never,
+          complete: true,
+          note: null,
+          // The agent added one line when the turn was listed; the file has
+          // grown since, and the diff on screen shows three.
+          files: [{ path: "a.txt", added: 1, removed: 0, before_etag: null, after_etag: null }],
+        },
+      }),
+    );
+    const bar = screen.getByText("Turn 1").closest(".q-diff-bar") as HTMLElement;
+    expect(within(bar).getByText("+3")).toBeTruthy();
+  });
+
+  it("hides counts for a binary file that has none", () => {
+    render(view({ diff: { ...diff, before: null, after: null, binary: true } }));
+    expect(screen.getByText(/binary on at least one side/)).toBeTruthy();
+    const bar = screen.getByText("HEAD").closest(".q-diff-bar") as HTMLElement;
+    expect(within(bar).queryByText("+0")).toBeNull();
+  });
+
+  it("mounts a long diff a page at a time", () => {
+    const total = LINE_PAGE + 500;
+    const after = `${Array.from({ length: total }, (_, index) => `row ${index}`).join("\n")}\n`;
+    render(view({ diff: { ...diff, before: null, after } }));
+    const lines = screen.getByRole("region", { name: "Diff lines" });
+    expect(within(lines).getAllByRole("button", { name: /^Line / })).toHaveLength(LINE_PAGE);
+    fireEvent.click(screen.getByRole("button", { name: "Show more · 500 lines not shown" }));
+    expect(within(lines).getAllByRole("button", { name: /^Line / })).toHaveLength(total);
+    expect(screen.queryByRole("button", { name: /Show more/ })).toBeNull();
+  });
+
+  it("keeps a commented line mounted past the first page", () => {
+    const total = LINE_PAGE + 10;
+    const after = `${Array.from({ length: total }, (_, index) => `row ${index}`).join("\n")}\n`;
+    addReviewComment({
+      threadId: thread,
+      path: "a.txt",
+      side: "new",
+      startLine: total,
+      endLine: total,
+      lines: [],
+      text: "Far down the file.",
+      scope: "head",
+      source: "head",
+      sourceLabel: "HEAD",
+    });
+    render(view({ diff: { ...diff, before: null, after } }));
+    const lines = screen.getByRole("region", { name: "Diff lines" });
+    expect(within(lines).getByText("Far down the file.")).toBeTruthy();
   });
 });

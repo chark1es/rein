@@ -3,8 +3,8 @@ import { useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
-import { highlightCode } from "@/features/ide/DiffView";
-import { collapseDiff, computeDiff, type DiffRow } from "@/features/ide/diff";
+import { collapseDiff, computeDiff, type DiffLine, type DiffRow } from "@/features/ide/diff";
+import { renderTokens, useDiffTokens } from "@/features/ide/highlight";
 import type { FsDiff } from "@/gen";
 import { cn } from "@/lib/utils";
 
@@ -35,7 +35,12 @@ export function FileDiff({
   /** The phone sheet labels the file itself, so skip the sticky header. */
   bare?: boolean;
 }) {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation(["thread", "ide"]);
+  const tokens = useDiffTokens(path, diff?.before ?? null, diff?.after ?? null);
+  const lineTokens = (row: DiffLine) =>
+    row.kind === "removed"
+      ? tokens.before?.[(row.oldLine ?? 0) - 1]
+      : tokens.after?.[(row.newLine ?? 0) - 1];
   const rows = useMemo(() => {
     if (!diff) return [];
     const all = collapseDiff(computeDiff(diff.before ?? "", diff.after ?? ""), 4);
@@ -100,11 +105,15 @@ export function FileDiff({
                 key={key}
                 className={cn("q-ln", row.kind === "added" && "a", row.kind === "removed" && "d")}
               >
-                <span className="n">{row.newLine ?? row.oldLine ?? ""}</span>
+                <span className="n">{row.oldLine ?? ""}</span>
+                <span className="n">{row.newLine ?? ""}</span>
                 <span className="sg" aria-hidden>
                   {row.kind === "added" ? "+" : row.kind === "removed" ? "−" : " "}
                 </span>
-                <span className="q-cx">{row.text ? highlightCode(row.text) : " "}</span>
+                <span className="q-cx">
+                  {row.text ? renderTokens(row.text, lineTokens(row)) : " "}
+                  {row.noNewline ? <span className="q-nonl">{t("ide:diff.noNewline")}</span> : null}
+                </span>
               </div>
             ),
           )}
