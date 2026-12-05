@@ -8,22 +8,35 @@
  * all context however long it is. Only past an edit budget does the middle
  * degrade to "all before removed, all after added", so a huge rewrite cannot
  * freeze the pane.
+ *
+ * Lines are compared without their line ending, the way the daemon counts a
+ * turn's changes: a file whose only change is LF to CRLF (a Windows checkout,
+ * an editor's setting) is not a wall of removed and added lines. The pane
+ * names a line-ending change separately (`lineEndings`). A missing newline at
+ * the end of a side is part of the last line, as in git, so adding or removing
+ * it is a change and the line says so.
  */
 export type DiffLineKind = "context" | "added" | "removed";
 
 export type DiffLine = {
   kind: DiffLineKind;
+  /** The line's text without its line ending. */
   text: string;
   /** One-based line number on the old side, when present. */
   oldLine: number | null;
   /** One-based line number on the new side, when present. */
   newLine: number | null;
+  /** The line ends its side's text without a newline. */
+  noNewline?: boolean;
 };
 
 export type DiffStats = {
   added: number;
   removed: number;
 };
+
+/** How a side ends its lines; `null` for an empty side or a single unterminated line. */
+export type LineEnding = "lf" | "crlf" | "mixed" | null;
 
 /** The most added plus removed lines the aligner looks for in the middle. */
 const MAX_EDITS = 2_000;
@@ -35,12 +48,53 @@ const REMOVE = 1;
 const ADD = 2;
 type Op = typeof KEEP | typeof REMOVE | typeof ADD;
 
-export function computeDiff(before: string, after: string): DiffLine[] {
-  const left = before.length === 0 ? [] : before.split("\n");
-  const right = after.length === 0 ? [] : after.split("\n");
+type Side = {
+  /** Display text of each line, without `\r\n` or `\n`. */
+  text: string[];
+  /** What the aligner compares: the text, plus a marker on an unterminated last line. */
+  keys: string[];
+  /** The last line has no newline after it. */
+  open: boolean;
+};
+
+/** A key no line can contain, so an unterminated last line never equals a terminated one. */
+const OPEN = "\n";
+
+function splitSide(source: string): Side {
+  if (source.length === 0) return { text: [], keys: [], open: false };
+  const text = source.split("\n");
   // A trailing newline produces a final empty element; it is not a real line.
-  if (left.at(-1) === "") left.pop();
-  if (right.at(-1) === "") right.pop();
+  const open = text.at(-1) !== "";
+  if (!open) text.pop();
+  for (let index = 0; index < text.length; index += 1) {
+    const line = text[index] ?? "";
+    if (line.endsWith("\r")) text[index] = line.slice(0, -1);
+  }
+  const keys = text.slice();
+  if (open && keys.length > 0) keys[keys.length - 1] = `${keys.at(-1)}${OPEN}`;
+  return { text, keys, open };
+}
+
+/** The line ending a side uses; a file with both kinds is `mixed`. */
+export function lineEndings(source: string | null): LineEnding {
+  if (!source) return null;
+  let crlf = 0;
+  let lf = 0;
+  for (let index = source.indexOf("\n"); index >= 0; index = source.indexOf("\n", index + 1)) {
+    if (index > 0 && source.charCodeAt(index - 1) === 13) crlf += 1;
+    else lf += 1;
+  }
+  if (crlf === 0 && lf === 0) return null;
+  if (crlf === 0) return "lf";
+  if (lf === 0) return "crlf";
+  return "mixed";
+}
+
+export function computeDiff(before: string, after: string): DiffLine[] {
+  const leftSide = splitSide(before);
+  const rightSide = splitSide(after);
+  const left = leftSide.keys;
+  const right = rightSide.keys;
 
   // Shared lines at either end are context whatever happens in between.
   let head = 0;
@@ -55,16 +109,39 @@ export function computeDiff(before: string, after: string): DiffLine[] {
   const lines: DiffLine[] = [];
   let i = 0;
   let j = 0;
+  const leftOpen = (index: number) => leftSide.open && index === left.length - 1;
+  const rightOpen = (index: number) => rightSide.open && index === right.length - 1;
   const emit = (op: Op) => {
     if (op === KEEP) {
-      lines.push({ kind: "context", text: left[i] ?? "", oldLine: i + 1, newLine: j + 1 });
+      const line: DiffLine = {
+        kind: "context",
+        text: leftSide.text[i] ?? "",
+        oldLine: i + 1,
+        newLine: j + 1,
+      };
+      if (leftOpen(i) && rightOpen(j)) line.noNewline = true;
+      lines.push(line);
       i += 1;
       j += 1;
     } else if (op === REMOVE) {
-      lines.push({ kind: "removed", text: left[i] ?? "", oldLine: i + 1, newLine: null });
+      const line: DiffLine = {
+        kind: "removed",
+        text: leftSide.text[i] ?? "",
+        oldLine: i + 1,
+        newLine: null,
+      };
+      if (leftOpen(i)) line.noNewline = true;
+      lines.push(line);
       i += 1;
     } else {
-      lines.push({ kind: "added", text: right[j] ?? "", oldLine: null, newLine: j + 1 });
+      const line: DiffLine = {
+        kind: "added",
+        text: rightSide.text[j] ?? "",
+        oldLine: null,
+        newLine: j + 1,
+      };
+      if (rightOpen(j)) line.noNewline = true;
+      lines.push(line);
       j += 1;
     }
   };
@@ -178,13 +255,18 @@ export type DiffHunk = {
 
 export type DiffRow = DiffLine | DiffHunk;
 
-/** The nearest non-blank context line before `start`, trimmed for the header. */
+/**
+ * The hunk's trailing label, chosen the way git's default does: the nearest
+ * line before the hunk, on the old side, that starts with a letter, `_` or `$`
+ * (a declaration rather than an indented body line or a closing brace).
+ */
 function hunkContext(lines: DiffLine[], start: number): string | null {
   for (let index = start - 1; index >= 0; index -= 1) {
     const line = lines[index];
-    if (line?.kind !== "context") continue;
-    const text = line.text.trim();
-    if (text.length > 0) return text.length > 72 ? `${text.slice(0, 71)}…` : text;
+    if (!line || line.kind === "added") continue;
+    if (!/^[A-Za-z_$]/.test(line.text)) continue;
+    const text = line.text.trimEnd();
+    return text.length > 72 ? `${text.slice(0, 71)}…` : text;
   }
   return null;
 }
@@ -222,7 +304,6 @@ export function collapseDiff(lines: DiffLine[], context = 3): DiffRow[] {
       if (line?.oldLine != null) lastOld = line.oldLine;
       if (line?.newLine != null) lastNew = line.newLine;
     }
-    const first = lines[firstIndex];
     let oldCount = 0;
     let newCount = 0;
     for (const index of indices) {
@@ -230,11 +311,15 @@ export function collapseDiff(lines: DiffLine[], context = 3): DiffRow[] {
       if (line?.kind !== "added") oldCount += 1;
       if (line?.kind !== "removed") newCount += 1;
     }
+    // An empty side starts at the line before the hunk, as in git: a new
+    // file reads `-0,0`, a deleted one `+0,0`.
+    const firstOld = indices.map((index) => lines[index]?.oldLine).find((line) => line != null);
+    const firstNew = indices.map((index) => lines[index]?.newLine).find((line) => line != null);
     rows.push({
       kind: "hunk",
-      oldStart: first?.oldLine ?? lastOld + 1,
+      oldStart: oldCount === 0 ? lastOld : (firstOld ?? lastOld + 1),
       oldCount,
-      newStart: first?.newLine ?? lastNew + 1,
+      newStart: newCount === 0 ? lastNew : (firstNew ?? lastNew + 1),
       newCount,
       context: hunkContext(lines, firstIndex),
     });
