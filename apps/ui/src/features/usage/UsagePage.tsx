@@ -871,7 +871,9 @@ function EmptyOrError({
   const error = useUsage((state) => state.reportError);
   // Before the first read (still connecting) the chart is drawn as a placeholder too.
   const connecting = useApp((state) => state.connection.status !== "online");
-  if (error && !report) {
+  // A read that failed while placeholders wait on it (the first read, or a
+  // grouping switch whose report never came) says so instead of loading forever.
+  if (error && !loading && (!report || waiting)) {
     return (
       <div className="q-empty" style={{ padding: "28px 0" }}>
         <p className="m-0">{error.message}</p>

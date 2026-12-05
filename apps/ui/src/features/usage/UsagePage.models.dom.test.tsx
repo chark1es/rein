@@ -359,6 +359,27 @@ describe("regrouping, refreshing and stray spaces", () => {
     expect(mock.requests.some((body) => body.type === "set_hidden_usage_models")).toBe(false);
   });
 
+  it("shows the error, not endless placeholders, when the By model read fails", async () => {
+    mock.responses.get_usage = {
+      type: "usage_report",
+      report: {
+        ...report,
+        group_by: "harness",
+        series_group_by: "harness",
+        series: [{ key: "claude-code", points: [point] }],
+        groups: [{ key: "claude-code", totals: totals() }],
+      },
+    };
+    resetUsageStoreForTests();
+    setGroupBy("harness");
+    render(<UsagePage />);
+    await screen.findAllByText("Claude Code");
+    mock.failing.add("get_usage");
+    await act(async () => setGroupBy("model"));
+    expect((await screen.findAllByRole("button", { name: "Try again" })).length).toBeGreaterThan(0);
+    expect(screen.queryByRole("button", { name: "Actions for claude-code" })).toBeNull();
+  });
+
   it("reads the hidden list again on Refresh after it failed", async () => {
     mock.failing.add("get_usage_prices");
     resetUsageStoreForTests();
