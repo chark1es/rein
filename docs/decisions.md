@@ -4473,3 +4473,28 @@ model has the window.
 
 Rejected: estimating context from the transcript's text (a guess the harness can answer exactly);
 a fixed table of context windows per model (it would go stale, and rein hard-codes no models).
+
+## ADR-080: The review pane compares lines without their line endings and colours them with the editor's grammar
+
+The IDE diff compared raw `\n`-split lines. A file whose only change was LF to CRLF (a Windows
+checkout with `core.autocrlf`, an editor setting) showed every line removed and added, while
+the daemon's turn counts, which split with Rust's `lines()`, said nothing changed. A change to
+only the final newline showed an empty pane with `+0 −0`, and so did an unchanged file.
+
+Lines are now compared and shown without their `\r\n` or `\n`, the same rule the daemon's counts
+use. The pane names a line-ending change in a note above the diff (`Line endings changed from LF
+to CRLF`), and says `Only the line endings changed` when that is all. A missing final newline is
+part of the last line, as in git: adding or removing it is a change, and the line is marked
+`No newline at end of file`. A file with no differences says so instead of drawing nothing.
+
+Syntax colour comes from the CodeMirror grammar the editor already loads lazily from
+`@codemirror/language-data`. Each side is parsed whole, so a string or comment that spans lines
+is coloured on every line, and Rust's `'a` lifetimes, Python's `#` comments and apostrophes in
+Markdown prose are no longer read as TypeScript. A file with no grammar, or a side over 512 KiB,
+is plain text; the plain diff shows first and the colour follows once the grammar has loaded.
+
+Rejected: showing every line as changed when only the endings differ (git without autocrlf does,
+but the review question is what the agent changed, and the daemon's counts already ignore
+endings); normalising endings in the daemon (the editor and Revert need the real bytes); keeping
+the regex tokenizer with more rules (every language would need its own); a second highlighter
+such as Shiki (another large dependency for grammars the bundle already has).

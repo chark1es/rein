@@ -127,6 +127,24 @@ until you press Send. The comments then leave the pane.
   change made while a Branch or Commits list is still loading, or the **Refresh** button pressed
   then, keeps that list's tab: the new comparison reopens the tab the read was started for, and a
   round-trip in the middle of it still reads its list once.
+- Each line shows two numbers: its line on the old side, then on the new side. A removed line has
+  only the first, an added line only the second, so the numbers never jump back across a change.
+  The hunk header's trailing label is the nearest line above the hunk that starts a declaration
+  (it begins with a letter, `_` or `$`), as git's default is.
+- Lines are compared without their line endings, the way the daemon counts a turn's changes. A
+  file that only changed from LF to CRLF (or back) says `Only the line endings changed`; a
+  line-ending change next to real edits is named in a note above the diff and only the edited
+  lines are marked. Removing or adding the final newline changes the last line, which is marked
+  `No newline at end of file`. A file whose sides read the same says `No changes`, and a branch
+  rename that kept every line says it was renamed.
+- The counts in the diff bar are the lines of the diff on screen. A list's counts (a turn's, read
+  when the turn was listed) stand in only for a file with no text diff to count.
+- Syntax colour comes from the grammar the editor uses for the file's extension. A file with no
+  grammar, or a side over 512 KiB, is shown plain.
+- A long diff mounts 2,000 lines at a time; **Show more** adds the next page. A line with a
+  review comment, or one reached with the keyboard, is always on screen.
+- In Uncommitted, a rename staged with `git mv` is compared with the old path's `HEAD` blob, as
+  Branch and Commits already do, so it reads as a move with a real diff rather than a new file.
 - Binary files and files over the 2 MiB read limit say so instead of showing mojibake, in the diff
   body only: the file list, source bar and comment actions stay usable, so another file or source
   is one click away. Both sides of `HEAD` and commit diffs are size-checked before they are read.
