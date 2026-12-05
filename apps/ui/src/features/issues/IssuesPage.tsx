@@ -329,8 +329,11 @@ export function IssuesPage() {
     void refresh;
     if (connection === "connecting") return;
     // The groups depend on the projects, their remotes and the accounts; until
-    // all three are read the list keeps its skeleton.
-    if (!projectsLoaded || !reposReady || !accountsReady) {
+    // all three are read the list keeps its skeleton. An offline window may
+    // never get a project list (no host to ask), so offline stops waiting for
+    // it and the page shows what account discovery said instead.
+    const projectsSettled = projectsLoaded || connection === "offline";
+    if (!projectsSettled || !reposReady || !accountsReady) {
       setLoading(true);
       return;
     }

@@ -537,6 +537,22 @@ async function openIssue() {
 }
 
 describe("the Issues page", () => {
+  it("ends the skeleton on a cold offline launch that never lists projects", async () => {
+    mock.state.loaded = false;
+    mock.state.connection = { status: "offline" };
+    mock.state.projects = [];
+    mock.request.mockImplementation(async (request: ClientRequest) => {
+      throw new Error(`${request.type}: not connected`);
+    });
+    try {
+      render(<IssuesPage />);
+      expect((await screen.findByRole("alert")).textContent).toContain("not connected");
+      await waitFor(() => expect(screen.queryByRole("status")).toBeNull());
+    } finally {
+      mock.state.loaded = true;
+    }
+  });
+
   it("shows the list skeleton, not the empty state, until the projects are read", async () => {
     mock.state.loaded = false;
     try {
