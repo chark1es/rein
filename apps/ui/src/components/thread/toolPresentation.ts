@@ -134,11 +134,13 @@ export function inputFields(
 ): { kind: "fields"; fields: [string, string][] } | { kind: "text"; text: string } | null {
   if (input === null || input === undefined) return null;
   if (typeof input === "object" && !Array.isArray(input)) {
+    // Keep every field the tool was given: an empty replacement or an explicit
+    // null is part of what it was asked to do (an Edit that deletes a line).
     const fields = Object.entries(input)
-      .filter(([, value]) => value !== null && value !== undefined && value !== "")
+      .filter(([, value]) => value !== undefined)
       .map(([key, value]): [string, string] => [
         key,
-        typeof value === "string" ? value : JSON.stringify(value, null, 2),
+        value === "" ? '""' : typeof value === "string" ? value : JSON.stringify(value, null, 2),
       ]);
     return fields.length > 0 ? { kind: "fields", fields } : null;
   }

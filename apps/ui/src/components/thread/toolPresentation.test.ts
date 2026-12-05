@@ -107,6 +107,16 @@ describe("tool presentation", () => {
       fields: [
         ["path", "/a"],
         ["depth", "2"],
+        ["skip", "null"],
+        ["empty", '""'],
+      ],
+    });
+    // An Edit that deletes a line passes an empty replacement; it must show.
+    expect(inputFields({ old_string: "obsolete();", new_string: "" })).toEqual({
+      kind: "fields",
+      fields: [
+        ["old_string", "obsolete();"],
+        ["new_string", '""'],
       ],
     });
     expect(inputFields("ls -la")).toEqual({ kind: "text", text: "ls -la" });
