@@ -204,7 +204,9 @@
       "driftTitle": "バージョンが異なる harness があります",
       "driftFor": "{{harness}} は {{version}}、rein は {{current}} です",
       "noFolder": "フォルダーなし",
-      "missing": "見つかりません"
+      "missing": "見つかりません",
+      "via": "{{harness}} 経由",
+      "viaTitle": "{{harness}} は {{other}} のスキルフォルダーも読むため、このスキルが見えます。"
     },
     "directories": {
       "title": "Harness のディレクトリ",
@@ -231,7 +233,6 @@
       "disable": "移動する",
       "remove": "削除",
       "choiceFor": "{{name}} の扱い",
-      "kept": "rein に登録済み · そのまま",
       "conflict": "rein に同じ名前の別バージョンがあります。取り込むには競合ビューを使ってください。",
       "link": "リンクされたフォルダー: リンクだけを移動します",
       "summaryImport_other": "{{count, number}} 件を取り込み",
@@ -241,7 +242,13 @@
       "working": "適用しています…",
       "deleteTitle_other": "スキルフォルダー {{count, number}} 件を削除しますか？",
       "deleteBody": "{{names}} をディスクから削除します。元に戻せません。リンクされたフォルダーはリンクだけを削除します。",
-      "deleteConfirm": "削除してオンにする"
+      "deleteConfirm": "削除してオンにする",
+      "keep": "そのまま",
+      "useReins": "rein のコピーを使う",
+      "clash": "同じ名前で別のバージョンを持つフォルダーがあります。両方を取り込むと、解決が必要な競合になります。",
+      "inRegistry": "rein と同じバージョンです。そのまま残します。",
+      "inRegistryElsewhere": "rein と同じバージョンですが、別のフォルダー名かリンクです。rein のコピーをインストールし、こちらは移動します。",
+      "summaryKeep_other": "{{count, number}} 件をそのまま"
     },
     "disabled": {
       "title": "移動したスキル",
@@ -253,7 +260,9 @@
       "deleteTitle": "{{name}} を削除しますか？",
       "deleteBody": "{{path}} にあったフォルダーを削除します。元に戻せません。",
       "deleteLinkBody": "{{path}} にあったリンクを削除します。リンク先のフォルダーは残ります。",
-      "deleteConfirm": "削除"
+      "deleteConfirm": "削除",
+      "imported": "{{name}} として rein に取り込み済みです。元のフォルダーは削除するまで残ります。",
+      "incomplete": "ここにあるコピーは完全ですが、{{path}} から元のフォルダーを完全には削除できませんでした。"
     }
   }
 }

@@ -152,8 +152,13 @@ pub enum CommitOutcome {
         /// Folder that holds the identical copy.
         target: ImportTarget,
     },
-    /// A conflict row was written.
-    Conflict(String),
+    /// A conflict row was written; the folder stays as it is.
+    Conflict {
+        /// Conflict id.
+        conflict_id: String,
+        /// Folder holding the rejected version.
+        target: ImportTarget,
+    },
 }
 
 /// Commits the selected candidates by re-reading their directories.
@@ -180,35 +185,40 @@ pub async fn commit(
             harness: target.harness,
             path: target.path.display().to_string(),
         };
-        if candidate.duplicate {
-            let existing = registry
-                .find_by_name(&bundle.manifest.name)
-                .await?
-                .ok_or_else(|| SkillError::NotFound(candidate.name.clone()))?;
-            outcomes.push(CommitOutcome::Duplicate {
-                skill_id: existing.id,
-                target,
-            });
-            continue;
-        }
-        if candidate.conflict.is_some() {
-            let existing = registry
-                .find_by_name(&bundle.manifest.name)
-                .await?
-                .ok_or_else(|| SkillError::NotFound(candidate.name.clone()))?;
-            let conflict = registry
-                .record_conflict(
-                    &existing.id,
-                    &existing.name,
-                    Some(&existing.version),
-                    &bundle,
-                    &source,
-                    &candidate.conflict.unwrap_or_default(),
-                    now,
-                )
-                .await?;
-            outcomes.push(CommitOutcome::Conflict(conflict.id));
-            continue;
+        // Classified now, not from the scan: an earlier candidate in this
+        // same commit may have added the name (two harness folders with the
+        // same skill), and a second insert would break the unique name.
+        let version = bundle.version();
+        match registry.find_by_name(&bundle.manifest.name).await? {
+            Some(existing) if existing.version == version => {
+                outcomes.push(CommitOutcome::Duplicate {
+                    skill_id: existing.id,
+                    target,
+                });
+                continue;
+            }
+            Some(existing) => {
+                let reason = candidate.conflict.clone().unwrap_or_else(|| {
+                    "another folder brought in a different version under this name".to_owned()
+                });
+                let conflict = registry
+                    .record_conflict(
+                        &existing.id,
+                        &existing.name,
+                        Some(&existing.version),
+                        &bundle,
+                        &source,
+                        &reason,
+                        now,
+                    )
+                    .await?;
+                outcomes.push(CommitOutcome::Conflict {
+                    conflict_id: conflict.id,
+                    target,
+                });
+                continue;
+            }
+            None => {}
         }
         let record = registry.insert(&bundle, &source, now).await?;
         outcomes.push(CommitOutcome::Added {
@@ -249,6 +259,7 @@ mod tests {
             project_root: None,
             shared_project_root: false,
             detected: true,
+            also_reads: Vec::new(),
         }
     }
 
@@ -300,8 +311,50 @@ mod tests {
         let outcomes = commit(&layouts, &registry, &[id], chrono::Utc::now())
             .await
             .unwrap();
-        assert!(matches!(outcomes[0], CommitOutcome::Conflict(_)));
+        assert!(matches!(outcomes[0], CommitOutcome::Conflict { .. }));
         assert_eq!(registry.conflicts().await.unwrap().len(), 1);
+    }
+
+    // P1: the same new skill in two harness folders imports once; the
+    // second is a duplicate, and a different version becomes a conflict
+    // instead of a raw unique-name error.
+    #[tokio::test]
+    async fn a_name_brought_in_twice_in_one_commit_is_classified_at_commit() {
+        let (_dir, registry) = registry().await;
+        let home = tempfile::tempdir().unwrap();
+        let claude = home.path().join("claude");
+        let codex = home.path().join("codex");
+        let opencode = home.path().join("opencode");
+        for (root, note) in [(&claude, "one"), (&codex, "one"), (&opencode, "two")] {
+            let dir = root.join("lint");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join(SKILL_FILE),
+                format!("---\nname: lint\ndescription: d\n---\n\n{note}\n"),
+            )
+            .unwrap();
+        }
+        let layouts = vec![layout(claude), layout(codex), layout(opencode)];
+        let preview = scan(&layouts, &registry).await.unwrap().preview;
+        let ids: Vec<String> = preview.candidates.iter().map(|c| c.id.clone()).collect();
+        assert_eq!(ids.len(), 3);
+        let outcomes = commit(&layouts, &registry, &ids, chrono::Utc::now())
+            .await
+            .unwrap();
+        let added = outcomes
+            .iter()
+            .filter(|o| matches!(o, CommitOutcome::Added { .. }))
+            .count();
+        let duplicates = outcomes
+            .iter()
+            .filter(|o| matches!(o, CommitOutcome::Duplicate { .. }))
+            .count();
+        let conflicts = outcomes
+            .iter()
+            .filter(|o| matches!(o, CommitOutcome::Conflict { .. }))
+            .count();
+        assert_eq!((added, duplicates, conflicts), (1, 1, 1));
+        assert_eq!(registry.list().await.unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -311,7 +364,14 @@ mod tests {
         let source = tempfile::tempdir().unwrap();
         let bundle = make_skill(source.path(), "demo", "one");
         let harness_root = root.path().join("skills");
-        install_bundle(&harness_root, HarnessKind::ClaudeCode, "sk_1", &bundle).unwrap();
+        install_bundle(
+            &harness_root,
+            HarnessKind::ClaudeCode,
+            "sk_1",
+            &bundle,
+            None,
+        )
+        .unwrap();
         registry
             .insert(
                 &bundle,

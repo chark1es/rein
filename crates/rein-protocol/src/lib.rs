@@ -141,10 +141,10 @@ pub use skills::{
     SkillBundleFile, SkillConflict, SkillConflictResolution, SkillDetail, SkillDiff, SkillDiffFile,
     SkillDisabledAction, SkillDisabledEntry, SkillFile, SkillFileChange, SkillForeignEntry,
     SkillForeignKind, SkillHarnessAvailability, SkillImportCandidate, SkillImportPreview,
-    SkillInstallState, SkillInventory, SkillManagedPreview, SkillManifest, SkillSource,
-    SkillSummary, SkillSyncAck, SkillSyncConflict, SkillSyncEntry, SkillSyncPull,
-    SkillSyncPullResponse, SkillSyncPush, SkillSyncPushResponse, SkillSyncState, SkillSyncStatus,
-    SkillVersionVector,
+    SkillInstallState, SkillInventory, SkillManagedAction, SkillManagedChoice, SkillManagedPreview,
+    SkillManifest, SkillSource, SkillSummary, SkillSyncAck, SkillSyncConflict, SkillSyncEntry,
+    SkillSyncPull, SkillSyncPullResponse, SkillSyncPush, SkillSyncPushResponse, SkillSyncState,
+    SkillSyncStatus, SkillVersionVector,
 };
 pub use subagents::{
     DEFAULT_MAX_DEPTH, DEFAULT_MAX_TOKENS, DEFAULT_MAX_TURNS, DEFAULT_MAX_WALL_TIME_SECS,

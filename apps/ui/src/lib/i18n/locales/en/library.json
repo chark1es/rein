@@ -215,7 +215,9 @@
       "driftTitle": "A harness has a different version",
       "driftFor": "{{harness}} has {{version}}; rein has {{current}}",
       "noFolder": "No folder",
-      "missing": "missing"
+      "missing": "missing",
+      "via": "via {{harness}}",
+      "viaTitle": "{{harness}} also reads {{other}}'s skill folder, so it sees this skill."
     },
     "directories": {
       "title": "Harness directories",
@@ -243,7 +245,6 @@
       "disable": "Move aside",
       "remove": "Delete",
       "choiceFor": "What to do with {{name}}",
-      "kept": "In rein already · kept",
       "conflict": "rein has a different version under this name; bringing it in needs the conflict view.",
       "link": "Linked folder: only the link moves",
       "summaryImport_one": "{{count, number}} brought in",
@@ -257,7 +258,14 @@
       "deleteTitle_one": "Delete {{count, number}} skill folder?",
       "deleteTitle_other": "Delete {{count, number}} skill folders?",
       "deleteBody": "{{names}} will be deleted from disk and can't be restored. A linked folder loses only its link.",
-      "deleteConfirm": "Delete and turn on"
+      "deleteConfirm": "Delete and turn on",
+      "keep": "Keep",
+      "useReins": "Use rein's copy",
+      "clash": "Another folder has a different version under this name; bringing in both makes a conflict to settle.",
+      "inRegistry": "Same version as in rein: kept as it is.",
+      "inRegistryElsewhere": "Same version as in rein, but in another folder or behind a link: rein installs its own copy and sets this one aside.",
+      "summaryKeep_one": "{{count, number}} kept",
+      "summaryKeep_other": "{{count, number}} kept"
     },
     "disabled": {
       "title": "Moved aside",
@@ -269,7 +277,9 @@
       "deleteTitle": "Delete {{name}}?",
       "deleteBody": "This deletes the folder that was at {{path}}. It can't be undone.",
       "deleteLinkBody": "This removes the link that was at {{path}}. The folder it pointed to is kept.",
-      "deleteConfirm": "Delete"
+      "deleteConfirm": "Delete",
+      "imported": "In rein as {{name}}. This original is kept until you delete it.",
+      "incomplete": "The copy here is complete, but part of the original could not be removed from {{path}}."
     }
   }
 }

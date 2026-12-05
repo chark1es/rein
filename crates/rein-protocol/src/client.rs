@@ -905,21 +905,18 @@ pub enum ClientRequest {
     },
     /// Turn managed mode on or off (ADR-073).
     ///
-    /// On: `import` candidates are brought into rein, `remove` candidates are
-    /// deleted, and every other folder rein does not manage is moved aside
-    /// (reversible). An id whose folder changed since the preview is moved
-    /// aside, never deleted. Off: moved-aside folders go back where they were.
+    /// On: each reviewed folder gets its choice, and any folder without a
+    /// valid choice (including one that changed since the review, whose id
+    /// no longer matches) is set aside. The mode is recorded only after every
+    /// folder is handled. Off: set-aside folders go back where they were.
     SkillsSetManaged {
         /// Host that owns the harness directories.
         host: HostId,
         /// The new mode.
         enabled: bool,
-        /// Foreign ids from [`ResponseBody::SkillsManagedPreview`] to import.
+        /// Per-folder choices from [`ResponseBody::SkillsManagedPreview`].
         #[serde(default)]
-        import: Vec<String>,
-        /// Foreign ids to delete. Ignored when turning the mode off.
-        #[serde(default)]
-        remove: Vec<String>,
+        choices: Vec<crate::skills::SkillManagedChoice>,
     },
     /// Restore, import or delete one skill rein moved aside.
     SkillsDisabledAction {

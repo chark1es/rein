@@ -4,7 +4,7 @@
  * the person confirms a delete for that folder by name.
  */
 import { Link2Icon, Trash2Icon } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
@@ -21,37 +21,56 @@ import {
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { Switch } from "@/components/ui/switch";
 import { TruncatedText } from "@/components/ui/tooltip";
-import type { SkillDisabledEntry, SkillForeignEntry, SkillManagedPreview } from "@/gen";
+import type {
+  SkillDisabledEntry,
+  SkillForeignEntry,
+  SkillManagedAction,
+  SkillManagedChoice,
+  SkillManagedPreview,
+} from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { HARNESS_LABELS } from "@/lib/entities";
-import { formatList } from "@/lib/i18n";
+import { formatList, i18n } from "@/lib/i18n";
+import { cn } from "@/lib/utils";
 import { actOnDisabledSkill, previewManagedSkills, setSkillsManaged, useSkills } from "./store";
 
 /** A stable empty list, so the store selector does not change on every read. */
 const NONE_DISABLED: SkillDisabledEntry[] = [];
+const NONE_FOREIGN: SkillForeignEntry[] = [];
 
 /** What the review does with one folder rein does not manage. */
-export type ManagedChoice = "import" | "disable" | "remove";
+export type ManagedChoice = SkillManagedAction;
 
-/** The default keeps what the agent sees today wherever rein can. */
-export function defaultChoice(entry: SkillForeignEntry): ManagedChoice | null {
-  if (entry.kind === "in_registry") return null;
-  return entry.kind === "new" ? "import" : "disable";
+/** The actions each kind of folder offers, in display order. */
+export function choicesFor(entry: SkillForeignEntry): ManagedChoice[] {
+  switch (entry.kind) {
+    case "new":
+      return ["import", "disable", "remove"];
+    case "in_registry":
+      return ["keep", "disable", "remove"];
+    case "conflict":
+      return ["disable", "remove"];
+  }
 }
 
-/** Splits the review's choices into the request's lists. */
-export function managedRequest(
+/** The default keeps what the agent sees today wherever rein can. */
+export function defaultChoice(entry: SkillForeignEntry): ManagedChoice {
+  return choicesFor(entry)[0] ?? "disable";
+}
+
+/**
+ * One explicit choice per reviewed folder. The daemon sets aside any folder
+ * without a valid choice, so every row is sent, defaults included.
+ */
+export function managedChoices(
   foreign: SkillForeignEntry[],
-  choices: Record<string, ManagedChoice>,
-): { import: string[]; remove: string[]; disable: string[] } {
-  const result = { import: [] as string[], remove: [] as string[], disable: [] as string[] };
-  for (const entry of foreign) {
-    const choice = choices[entry.id] ?? defaultChoice(entry);
-    if (choice === "import" && entry.kind === "new") result.import.push(entry.id);
-    else if (choice === "remove") result.remove.push(entry.id);
-    else if (choice !== null) result.disable.push(entry.id);
-  }
-  return result;
+  picked: Record<string, ManagedChoice>,
+): SkillManagedChoice[] {
+  return foreign.map((entry) => {
+    const choice = picked[entry.id];
+    const action = choice && choicesFor(entry).includes(choice) ? choice : defaultChoice(entry);
+    return { id: entry.id, action };
+  });
 }
 
 function harnessList(harnesses: SkillForeignEntry["harnesses"]): string {
@@ -110,6 +129,22 @@ export function ManagedMode() {
   );
 }
 
+function choiceLabel(entry: SkillForeignEntry, choice: ManagedChoice): string {
+  switch (choice) {
+    case "import":
+      return i18n.t("library:skills.review.import");
+    case "keep":
+      // Kept as it is, or replaced by rein's own copy with the original set aside.
+      return entry.in_place
+        ? i18n.t("library:skills.review.keep")
+        : i18n.t("library:skills.review.useReins");
+    case "disable":
+      return i18n.t("library:skills.review.disable");
+    case "remove":
+      return i18n.t("library:skills.review.remove");
+  }
+}
+
 function ChoiceControl({
   entry,
   value,
@@ -120,20 +155,22 @@ function ChoiceControl({
   onChange: (next: ManagedChoice) => void;
 }) {
   const { t } = useTranslation(["library", "common"]);
+  const options = choicesFor(entry);
   return (
     <SegmentedControl
       size="sm"
       aria-label={t("skills.review.choiceFor", { name: entry.name })}
       value={value}
       onValueChange={(next) => {
-        if (next === "import" || next === "disable" || next === "remove") onChange(next);
+        const match = options.find((option) => option === next);
+        if (match) onChange(match);
       }}
     >
-      {entry.kind === "new" ? (
-        <SegmentedControlItem value="import">{t("skills.review.import")}</SegmentedControlItem>
-      ) : null}
-      <SegmentedControlItem value="disable">{t("skills.review.disable")}</SegmentedControlItem>
-      <SegmentedControlItem value="remove">{t("skills.review.remove")}</SegmentedControlItem>
+      {options.map((option) => (
+        <SegmentedControlItem key={option} value={option}>
+          {choiceLabel(entry, option)}
+        </SegmentedControlItem>
+      ))}
     </SegmentedControl>
   );
 }
@@ -144,11 +181,21 @@ function ReviewRow({
   onChange,
 }: {
   entry: SkillForeignEntry;
-  choice: ManagedChoice | null;
+  choice: ManagedChoice;
   onChange: (next: ManagedChoice) => void;
 }) {
   const { t } = useTranslation(["library", "common"]);
   const isPhone = useIsPhone();
+  const note =
+    entry.kind === "conflict"
+      ? t("skills.review.conflict")
+      : entry.clash
+        ? t("skills.review.clash")
+        : entry.kind === "in_registry"
+          ? entry.in_place
+            ? t("skills.review.inRegistry")
+            : t("skills.review.inRegistryElsewhere")
+          : null;
   return (
     <div className="q-li" style={{ flexWrap: isPhone ? "wrap" : undefined }}>
       <div className="grow">
@@ -164,15 +211,18 @@ function ReviewRow({
         <TruncatedText className="s">
           {`${harnessList(entry.harnesses)} · ${entry.path}`}
         </TruncatedText>
-        {entry.kind === "conflict" ? (
-          <div className="q-warn text-xs mt-0.5">{t("skills.review.conflict")}</div>
+        {note ? (
+          <div
+            className={cn(
+              "text-xs mt-0.5",
+              entry.kind === "conflict" || entry.clash ? "q-warn" : "q-faint",
+            )}
+          >
+            {note}
+          </div>
         ) : null}
       </div>
-      {choice === null ? (
-        <span className="q-faint text-xs shrink-0">{t("skills.review.kept")}</span>
-      ) : (
-        <ChoiceControl entry={entry} value={choice} onChange={onChange} />
-      )}
+      <ChoiceControl entry={entry} value={choice} onChange={onChange} />
     </div>
   );
 }
@@ -185,43 +235,49 @@ export function ManagedReviewDialog({ open, onClose }: { open: boolean; onClose:
   const [choices, setChoices] = useState<Record<string, ManagedChoice>>({});
   const [busy, setBusy] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
-  const [wasOpen, setWasOpen] = useState(false);
 
-  // Scan once per opening; a fresh opening rescans.
-  if (open !== wasOpen) {
-    setWasOpen(open);
-    if (open) {
-      setPreview(null);
-      setChoices({});
-      setScanning(true);
-      void previewManagedSkills().then((result) => {
-        setPreview(result);
-        setScanning(false);
-      });
+  // Scan once per opening, after render; a fresh opening rescans. The ref
+  // marks the opening being scanned, so StrictMode's second effect run (and
+  // any re-render) never sends a second request, and a result that arrives
+  // after the dialog closed or reopened is dropped.
+  const opening = useRef<object | null>(null);
+  useEffect(() => {
+    if (!open) {
+      opening.current = null;
+      return;
     }
-  }
+    if (opening.current) return;
+    const current = {};
+    opening.current = current;
+    setPreview(null);
+    setChoices({});
+    setScanning(true);
+    void previewManagedSkills().then((result) => {
+      if (opening.current !== current) return;
+      setPreview(result);
+      setScanning(false);
+    });
+  }, [open]);
 
-  const foreign = preview?.foreign ?? [];
-  const plan = managedRequest(foreign, choices);
-  const deleting = foreign.filter((entry) => plan.remove.includes(entry.id));
+  const foreign = preview?.foreign ?? NONE_FOREIGN;
+  const plan = managedChoices(foreign, choices);
+  const count = (action: ManagedChoice) => plan.filter((choice) => choice.action === action).length;
+  const deleting = foreign.filter((entry) =>
+    plan.some((choice) => choice.id === entry.id && choice.action === "remove"),
+  );
 
   const apply = async () => {
     setBusy(true);
-    const ok = await setSkillsManaged({
-      enabled: true,
-      import: plan.import,
-      remove: plan.remove,
-    });
+    const ok = await setSkillsManaged({ enabled: true, choices: plan });
     setBusy(false);
     if (ok) onClose();
   };
 
   const summary = [
-    plan.import.length > 0 ? t("skills.review.summaryImport", { count: plan.import.length }) : null,
-    plan.disable.length > 0
-      ? t("skills.review.summaryDisable", { count: plan.disable.length })
-      : null,
-    plan.remove.length > 0 ? t("skills.review.summaryRemove", { count: plan.remove.length }) : null,
+    count("import") > 0 ? t("skills.review.summaryImport", { count: count("import") }) : null,
+    count("keep") > 0 ? t("skills.review.summaryKeep", { count: count("keep") }) : null,
+    count("disable") > 0 ? t("skills.review.summaryDisable", { count: count("disable") }) : null,
+    count("remove") > 0 ? t("skills.review.summaryRemove", { count: count("remove") }) : null,
   ]
     .filter(Boolean)
     .join(" · ");
@@ -313,12 +369,24 @@ function DisabledRow({ entry, managed }: { entry: SkillDisabledEntry; managed: b
         <TruncatedText className="s">
           {`${harnessList(entry.harnesses)} · ${entry.original_path}`}
         </TruncatedText>
+        {entry.imported_as ? (
+          <div className="q-faint text-xs mt-0.5">
+            {t("skills.disabled.imported", { name: entry.imported_as })}
+          </div>
+        ) : null}
+        {entry.original_incomplete ? (
+          <div className="q-warn text-xs mt-0.5">
+            {t("skills.disabled.incomplete", { path: entry.original_path })}
+          </div>
+        ) : null}
       </div>
       <div className="flex shrink-0 items-center gap-1">
-        <Button variant="secondary" size="sm" disabled={busy} onClick={() => run("import")}>
-          {t("skills.disabled.import")}
-        </Button>
-        {managed ? null : (
+        {entry.imported_as ? null : (
+          <Button variant="secondary" size="sm" disabled={busy} onClick={() => run("import")}>
+            {t("skills.disabled.import")}
+          </Button>
+        )}
+        {managed || entry.imported_as ? null : (
           <Button variant="ghost" size="sm" disabled={busy} onClick={() => run("restore")}>
             {t("skills.disabled.restore")}
           </Button>

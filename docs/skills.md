@@ -183,7 +183,9 @@ The daemon always gives the skill service its connect client. The client
 re-reads `connect-credentials.json` before each sync and on each status check,
 because `reind login` and `reind logout` run in a separate process while the
 daemon keeps serving (before ADR-073 the session was read once at startup, so a
-sign-in after the daemon started still showed "not signed in"). `SkillsList`
+sign-in after the daemon started still showed "not signed in"). When the
+session changes it also re-reads the proof key: a `reind login` after connect
+revoked the device rotates that key first. `SkillsList`
 returns the current status in `inventory.sync`, and a background check every
 15 seconds publishes a `SyncStatus` event when sign-in changes, so the Skills
 screen follows a sign-in or sign-out without a restart or a manual sync.
@@ -194,47 +196,76 @@ Off by default, and per machine. When it is on, each harness's user skill folder
 holds exactly the skills selected for that harness in rein
 ([ADR-073](decisions.md#adr-073-managed-skills-rein-decides-what-each-harness-sees-and-moves-the-rest-aside)).
 
-Turning it on opens a review of every skill folder rein does not manage yet
-(`SkillsManagedPreview`):
+### How rein removes files
+
+rein deletes only a copy it can rebuild: a managed folder whose files are
+exactly a stored registry version and nothing else. Every other folder is
+**set aside**: renamed (or, across filesystems, copied, compared and only then
+removed) into `<data_dir>/skills/disabled/<id>/`, byte for byte, `.git`,
+dotfiles and links included. The only delete is of a set-aside entry the user
+confirmed, and it runs only while the entry still has the digest recorded when
+it was moved. rein never writes through a symbolic link: a link is moved or
+deleted as a link and its target is untouched.
+
+This also applies outside managed mode: deselecting a harness for a skill whose
+folder gained files rein did not install sets that folder aside instead of
+deleting it.
+
+### Turning it on
+
+The review (`SkillsManagedPreview`) lists every folder rein does not manage:
 
 | Kind | Meaning | Choices |
 | --- | --- | --- |
 | `new` | No registry skill has this name | Bring in (default), Move aside, Delete |
+| `in_registry` | The registry has this exact version | Keep (default), Move aside, Delete |
 | `conflict` | The registry has a different version under this name | Move aside (default), Delete |
-| `in_registry` | The registry has this exact version | Kept: rein takes the folder over and selects it for that harness |
 
-`SkillsSetManaged { enabled: true, import, remove }` rescans first. Ids are a
-hash of path and content version, so a folder that changed after the review is
-moved aside rather than deleted. A delete always needs a confirmation that names
-the folders.
+For `in_registry`, `in_place` says whether Keep leaves the folder as it is or,
+for a folder under another name or behind a link, installs rein's own copy and
+sets this one aside. `clash` marks two new folders with one name and different
+versions; bringing in both leaves a conflict to settle.
 
-**Moved aside** means the folder (or, for a symbolic link, only the link) is
-renamed into `<data_dir>/skills/disabled/<id>/` beside a JSON record of its
-original path and harnesses. Nothing is lost: `SkillsDisabledAction` restores it
-(only while the mode is off), imports it into the registry (installing it for
-the harnesses it came from) or deletes it. `inventory.disabled` lists them.
+`SkillsSetManaged { enabled: true, choices }` takes one choice per folder.
+Review ids cover the path and a digest of everything in the folder, so a folder
+that changed after the review gets no choice and is set aside. Set-asides and
+deletes run first, then imports (classified against the registry as each is
+committed), then keeps, then the ordinary sweep. The mode is recorded only after
+all of it succeeds; if anything fails it stays off and whatever was already set
+aside is listed under Moved aside.
 
-While the mode is on the daemon sweeps every 15 seconds:
+### While it is on
 
-- a folder that appears in a harness folder is moved aside;
+The daemon sweeps every 15 seconds, under the same lock as every other change
+to the skill folders, and reads the mode under that lock:
+
+- a folder that appears in a harness folder is set aside;
 - a selected skill whose managed copy is missing is installed again;
-- rein's own copy of a skill no harness on that folder selects is removed.
+- rein's own copy of a skill no harness on that folder selects is dropped
+  (deleted only if rein can rebuild it).
 
-The sweep never deletes a folder rein did not install. Imports always take the
-folder over while the mode is on.
+Leftovers of an original that could not be fully removed are left in place and
+flagged on the set-aside entry.
 
-Turning it off moves every moved-aside folder back. If a folder with the same
-name now exists, that entry stays under Moved aside and the UI says how many.
+`SkillsDisabledAction` restores an entry (only while the mode is off), brings
+it in (adds it to the registry and installs it; the original stays set aside
+until deleted) or deletes it.
+
+### Turning it off
+
+Every set-aside folder goes back where it was. An entry stays listed when a
+folder with the same name now exists, or when it was brought into rein.
 Skills selected in rein stay installed as ordinary managed copies.
 
-Limits:
+### Limits
 
 - Only user roots are managed. Project folders (`.claude/skills`,
   `.agents/skills`, `.opencode/skills`) are left alone.
 - Hidden folders such as Codex's `.system` are never moved, and only folders
   directly under the root are considered; a nested skill is not seen.
-- OpenCode also reads Claude Code's and the shared `.agents` skill folders, so a
-  skill selected for Claude Code is visible to OpenCode as well.
+- OpenCode also reads Claude Code's skill folder, so a skill selected for
+  Claude Code is visible to OpenCode. The harness menu shows this as "via
+  Claude Code" on the OpenCode row (`SkillHarnessAvailability::also_reads`).
 - Skills that come from a harness plugin live outside the user root and are not
   affected.
 

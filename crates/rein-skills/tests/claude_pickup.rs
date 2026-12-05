@@ -88,6 +88,7 @@ async fn claude_code_discovers_an_rein_installed_skill() {
         project_root: None,
         shared_project_root: false,
         detected: true,
+        also_reads: Vec::new(),
     };
     let service = SkillsService::with_layouts(
         data.path(),

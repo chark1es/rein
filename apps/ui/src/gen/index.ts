@@ -301,6 +301,8 @@ export type * from "./SkillImportCandidate";
 export type * from "./SkillImportPreview";
 export type * from "./SkillInstallState";
 export type * from "./SkillInventory";
+export type * from "./SkillManagedAction";
+export type * from "./SkillManagedChoice";
 export type * from "./SkillManagedPreview";
 export type * from "./SkillManifest";
 export type * from "./SkillSource";

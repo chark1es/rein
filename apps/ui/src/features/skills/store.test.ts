@@ -61,12 +61,14 @@ function inventory(skills: SkillSummary[] = [skill()]): SkillInventory {
         detected: true,
         user_root: "/home/atlas/.claude/skills",
         project_root: ".claude/skills",
+        also_reads: [],
       },
       {
         harness: "codex",
         detected: true,
         user_root: "/home/atlas/.codex/skills",
         project_root: ".codex/skills",
+        also_reads: [],
       },
     ],
     sync: null,
@@ -310,27 +312,43 @@ describe("Skills store", () => {
     expect(getSkillsState().sync?.state).toBe("signed_out");
   });
 
-  it("turns managed mode on with the review's choices", async () => {
+  it("turns managed mode on with one explicit choice per folder", async () => {
     const sent: unknown[] = [];
     setSkillsRequesterForTests((request) => {
       sent.push(request);
       return ok({ type: "skills", inventory: { ...inventory(), managed: true } });
     });
 
-    expect(await setSkillsManaged({ enabled: true, import: ["im_a"], remove: ["im_b"] })).toBe(
-      true,
+    const choices = [
+      { id: "mf_a", action: "import" as const },
+      { id: "mf_b", action: "remove" as const },
+    ];
+    expect(await setSkillsManaged({ enabled: true, choices })).toBe(true);
+
+    expect(sent).toEqual([{ type: "skills_set_managed", host: "atlas", enabled: true, choices }]);
+    expect(getSkillsState().inventory?.managed).toBe(true);
+  });
+
+  it("fills fields an older daemon leaves out", async () => {
+    const old = inventory() as unknown as Record<string, unknown>;
+    delete old.managed;
+    delete old.disabled;
+    delete old.sync;
+    old.harnesses = (old.harnesses as Array<Record<string, unknown>>).map(
+      ({ also_reads: _drop, ...rest }) => rest,
+    );
+    setSkillsRequesterForTests((request) =>
+      request.type === "skills_list"
+        ? ok({ type: "skills", inventory: old as never })
+        : ok({ type: "skill_conflicts", conflicts: [] }),
     );
 
-    expect(sent).toEqual([
-      {
-        type: "skills_set_managed",
-        host: "atlas",
-        enabled: true,
-        import: ["im_a"],
-        remove: ["im_b"],
-      },
-    ]);
-    expect(getSkillsState().inventory?.managed).toBe(true);
+    await loadSkills();
+
+    const loaded = getSkillsState().inventory;
+    expect(loaded?.managed).toBe(false);
+    expect(loaded?.disabled).toEqual([]);
+    expect(loaded?.harnesses.every((entry) => Array.isArray(entry.also_reads))).toBe(true);
   });
 
   it("says how many skills stayed aside when the mode goes off", async () => {
@@ -348,6 +366,8 @@ describe("Skills store", () => {
               original_path: "/home/atlas/.claude/skills/lint",
               link: false,
               disabled_at: "2026-12-05T10:00:00.000Z",
+              imported_as: null,
+              original_incomplete: false,
             },
           ],
         },
@@ -374,6 +394,8 @@ describe("Skills store", () => {
                   original_path: "/home/atlas/.claude/skills/lint",
                   link: false,
                   disabled_at: "2026-12-05T10:00:00.000Z",
+                  imported_as: null,
+                  original_incomplete: false,
                 },
               ],
             },

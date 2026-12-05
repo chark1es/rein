@@ -21,6 +21,7 @@ import type {
   SkillImportCandidate,
   SkillImportPreview,
   SkillInventory,
+  SkillManagedChoice,
   SkillManagedPreview,
   SkillSource,
   SkillSummary,
@@ -127,7 +128,15 @@ function normalise(inventory: SkillInventory): SkillInventory {
     ...inventory,
     sync: inventory.sync ?? null,
     managed: inventory.managed ?? false,
-    disabled: inventory.disabled ?? [],
+    disabled: (inventory.disabled ?? []).map((entry) => ({
+      ...entry,
+      imported_as: entry.imported_as ?? null,
+      original_incomplete: entry.original_incomplete ?? false,
+    })),
+    harnesses: inventory.harnesses.map((entry) => ({
+      ...entry,
+      also_reads: entry.also_reads ?? [],
+    })),
   };
 }
 
@@ -460,13 +469,13 @@ export async function previewManagedSkills(): Promise<SkillManagedPreview | null
 }
 
 /**
- * Turns managed mode on (with the review's choices) or off. Every folder not
- * listed in `import` or `remove` is moved aside, never deleted.
+ * Turns managed mode on (with one explicit choice per reviewed folder) or
+ * off. A folder without a valid choice is set aside, never deleted. A failed
+ * turn-on leaves the mode off; the reload shows anything already set aside.
  */
 export async function setSkillsManaged(input: {
   enabled: boolean;
-  import?: string[];
-  remove?: string[];
+  choices?: SkillManagedChoice[];
 }): Promise<boolean> {
   const host = skillsHost();
   if (!host) return false;
@@ -475,8 +484,7 @@ export async function setSkillsManaged(input: {
       type: "skills_set_managed",
       host,
       enabled: input.enabled,
-      import: input.import ?? [],
-      remove: input.remove ?? [],
+      choices: input.choices ?? [],
     });
     if (response.type !== "skills") {
       // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state

@@ -502,7 +502,8 @@
         "scanFailed": "扫描未完成：{{message}}",
         "scanFailedRetry": "扫描未完成。请重试。",
         "partial": "部分技能未能引入。请重新扫描后再试剩下的。"
-      }
+      },
+      "manageForced": "rein 正在管理你的技能文件夹，所以导入的每个文件夹都会由 rein 接管。"
     },
     "details": {
       "version": "版本",

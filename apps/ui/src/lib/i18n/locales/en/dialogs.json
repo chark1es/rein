@@ -517,7 +517,8 @@
         "scanFailed": "The scan did not finish: {{message}}",
         "scanFailedRetry": "The scan did not finish. Try again.",
         "partial": "Some skills were not brought in. Rescan and try the remaining ones."
-      }
+      },
+      "manageForced": "rein manages your skill folders, so every folder you bring in is taken over."
     },
     "details": {
       "version": "Version",

@@ -37,6 +37,7 @@ import type { ScheduleDraft } from "./ScheduleDraft";
 import type { ScheduleTaskId } from "./ScheduleTaskId";
 import type { SkillConflictResolution } from "./SkillConflictResolution";
 import type { SkillDisabledAction } from "./SkillDisabledAction";
+import type { SkillManagedChoice } from "./SkillManagedChoice";
 import type { SkillSource } from "./SkillSource";
 import type { SubagentRequest } from "./SubagentRequest";
 import type { TerminalId } from "./TerminalId";
@@ -905,13 +906,9 @@ host: HostId,
  */
 enabled: boolean, 
 /**
- * Foreign ids from [`ResponseBody::SkillsManagedPreview`] to import.
+ * Per-folder choices from [`ResponseBody::SkillsManagedPreview`].
  */
-import: Array<string>, 
-/**
- * Foreign ids to delete. Ignored when turning the mode off.
- */
-remove: Array<string>, } | { "type": "skills_disabled_action", 
+choices: Array<SkillManagedChoice>, } | { "type": "skills_disabled_action", 
 /**
  * Host that owns the harness directories.
  */

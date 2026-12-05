@@ -196,15 +196,14 @@ pub(super) async fn handle(
         ClientRequest::SkillsSetManaged {
             host,
             enabled,
-            import,
-            remove,
+            choices,
         } => {
             if let Some(error) = conn.local_host_error(&host) {
                 return Err(error);
             }
             conn.state
                 .skills
-                .set_managed(enabled, &import, &remove)
+                .set_managed(enabled, &choices)
                 .await
                 .map(|inventory| ResponseBody::Skills { inventory })
                 .map_err(rein_skills::SkillError::into_proto)

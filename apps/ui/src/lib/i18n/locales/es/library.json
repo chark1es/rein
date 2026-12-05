@@ -226,7 +226,9 @@
       "driftTitle": "Un harness tiene otra versión",
       "driftFor": "{{harness}} tiene {{version}}; rein tiene {{current}}",
       "noFolder": "Sin carpeta",
-      "missing": "falta"
+      "missing": "falta",
+      "via": "vía {{harness}}",
+      "viaTitle": "{{harness}} también lee la carpeta de skills de {{other}}, así que ve esta skill."
     },
     "directories": {
       "title": "Directorios de los harnesses",
@@ -255,7 +257,6 @@
       "disable": "Apartar",
       "remove": "Borrar",
       "choiceFor": "Qué hacer con {{name}}",
-      "kept": "Ya está en rein · se mantiene",
       "conflict": "rein tiene otra versión con este nombre; para traerla usa la vista de conflictos.",
       "link": "Carpeta enlazada: solo se mueve el enlace",
       "summaryImport_one": "{{count, number}} traída",
@@ -273,7 +274,15 @@
       "deleteTitle_many": "¿Borrar {{count, number}} carpetas de skills?",
       "deleteTitle_other": "¿Borrar {{count, number}} carpetas de skills?",
       "deleteBody": "{{names}} se borrará del disco y no se podrá recuperar. De una carpeta enlazada solo se quita el enlace.",
-      "deleteConfirm": "Borrar y activar"
+      "deleteConfirm": "Borrar y activar",
+      "keep": "Conservar",
+      "useReins": "Usar la copia de rein",
+      "clash": "Otra carpeta tiene una versión distinta con este nombre; traer las dos crea un conflicto que resolver.",
+      "inRegistry": "Misma versión que en rein: se conserva tal cual.",
+      "inRegistryElsewhere": "Misma versión que en rein, pero en otra carpeta o tras un enlace: rein instala su propia copia y aparta esta.",
+      "summaryKeep_one": "{{count, number}} conservada",
+      "summaryKeep_many": "{{count, number}} conservadas",
+      "summaryKeep_other": "{{count, number}} conservadas"
     },
     "disabled": {
       "title": "Apartadas",
@@ -285,7 +294,9 @@
       "deleteTitle": "¿Borrar {{name}}?",
       "deleteBody": "Se borra la carpeta que estaba en {{path}}. No se puede deshacer.",
       "deleteLinkBody": "Se quita el enlace que estaba en {{path}}. La carpeta a la que apuntaba se conserva.",
-      "deleteConfirm": "Borrar"
+      "deleteConfirm": "Borrar",
+      "imported": "En rein como {{name}}. Este original se guarda hasta que lo borres.",
+      "incomplete": "La copia de aquí está completa, pero no se pudo quitar del todo el original de {{path}}."
     }
   }
 }

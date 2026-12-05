@@ -37,4 +37,15 @@ link: boolean,
 /**
  * How it relates to the registry.
  */
-kind: SkillForeignKind, };
+kind: SkillForeignKind, 
+/**
+ * For [`SkillForeignKind::InRegistry`]: rein can keep this folder as it
+ * is. When false (another folder name, or a link), keeping the skill
+ * means setting this folder aside and installing rein's own copy.
+ */
+in_place: boolean, 
+/**
+ * Another folder in the review has a different version under the same
+ * name; bringing in both makes a conflict to settle.
+ */
+clash: boolean, };

@@ -39,6 +39,13 @@ pub enum SkillError {
     /// Two different versions claim the same name.
     #[error("{0}")]
     Conflict(String),
+    /// A managed copy holds files rein cannot rebuild, so it must be moved
+    /// to the stash before rein replaces or removes it.
+    #[error("{path} has files rein did not install")]
+    Retire {
+        /// The folder to stash.
+        path: String,
+    },
     /// A managed-mode step that cannot run in the current state.
     #[error("{message}")]
     Blocked {
@@ -70,6 +77,7 @@ impl SkillError {
             )),
             Self::Secrets(findings) => Some(secret_hint(findings)),
             Self::Blocked { hint, .. } => Some(hint.clone()),
+            Self::Retire { .. } => Some("rein keeps folders it cannot rebuild; retry".to_owned()),
             Self::NotFound(_) => Some("Refresh the skill list and try again".to_owned()),
             Self::Conflict(_) => {
                 Some("Open the conflict and choose which version to keep".to_owned())
@@ -89,9 +97,10 @@ impl SkillError {
         };
         let code = match self {
             Self::NotFound(_) => ProtoErrorCode::NotFound,
-            Self::UserOwned { .. } | Self::Conflict(_) | Self::Blocked { .. } => {
-                ProtoErrorCode::Conflict
-            }
+            Self::UserOwned { .. }
+            | Self::Conflict(_)
+            | Self::Blocked { .. }
+            | Self::Retire { .. } => ProtoErrorCode::Conflict,
             Self::Secrets(_) => ProtoErrorCode::Forbidden,
             Self::InvalidSkill { .. } | Self::InvalidSource(_) | Self::TooLarge(_) => {
                 ProtoErrorCode::InvalidRequest

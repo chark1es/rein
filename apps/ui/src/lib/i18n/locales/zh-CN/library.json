@@ -204,7 +204,9 @@
       "driftTitle": "有 harness 的版本不同",
       "driftFor": "{{harness}} 是 {{version}}；rein 中是 {{current}}",
       "noFolder": "无文件夹",
-      "missing": "缺失"
+      "missing": "缺失",
+      "via": "通过 {{harness}}",
+      "viaTitle": "{{harness}} 也会读取 {{other}} 的技能文件夹，所以能看到这个技能。"
     },
     "directories": {
       "title": "Harness 目录",
@@ -231,7 +233,6 @@
       "disable": "移到一旁",
       "remove": "删除",
       "choiceFor": "如何处理 {{name}}",
-      "kept": "已在 rein 中 · 保留",
       "conflict": "rein 中有同名的不同版本；要导入它，请使用冲突视图。",
       "link": "链接的文件夹：只移动链接",
       "summaryImport_other": "导入 {{count, number}} 个",
@@ -241,7 +242,13 @@
       "working": "正在应用…",
       "deleteTitle_other": "删除 {{count, number}} 个技能文件夹？",
       "deleteBody": "{{names}} 将从磁盘删除，无法恢复。链接的文件夹只会删除链接。",
-      "deleteConfirm": "删除并开启"
+      "deleteConfirm": "删除并开启",
+      "keep": "保留",
+      "useReins": "使用 rein 的副本",
+      "clash": "另一个文件夹中有同名的不同版本；两个都导入会产生需要处理的冲突。",
+      "inRegistry": "与 rein 中的版本相同：保持原样。",
+      "inRegistryElsewhere": "与 rein 中的版本相同，但位于其他文件夹或链接后：rein 会安装自己的副本，并把这个移到一旁。",
+      "summaryKeep_other": "保留 {{count, number}} 个"
     },
     "disabled": {
       "title": "已移到一旁",
@@ -253,7 +260,9 @@
       "deleteTitle": "删除 {{name}}？",
       "deleteBody": "这会删除原位于 {{path}} 的文件夹，无法撤销。",
       "deleteLinkBody": "这会删除原位于 {{path}} 的链接，它指向的文件夹会保留。",
-      "deleteConfirm": "删除"
+      "deleteConfirm": "删除",
+      "imported": "已作为 {{name}} 导入 rein。原件会保留，直到你删除它。",
+      "incomplete": "这里的副本是完整的，但无法从 {{path}} 完全删除原件。"
     }
   }
 }

@@ -4157,52 +4157,76 @@ what the agent gets, and a skill they do not bring over can be disabled or remov
 rein only added marked copies beside whatever else lived in a harness's skill folder (ADR-034),
 so the agent saw rein's skills plus everything else.
 
+### One rule for removing files
+
+Every path that could remove a folder in a harness's skill directory follows one rule
+(`crates/rein-skills/src/managed.rs`):
+
+1. **rein deletes only what it can rebuild.** A managed copy whose files are exactly a stored
+   registry version (`install::is_pristine`: same paths, sizes and digests, plus rein's marker,
+   nothing else) may be deleted. Anything else, including an adopted folder that later gained a
+   `.git`, is never deleted in place: deselecting, upgrading or removing the skill takes rein's
+   marker off and sets the folder aside.
+2. **Setting aside is a byte-for-byte move.** `Stash::put` writes its record, then renames the
+   folder into `<data_dir>/skills/disabled/<id>/`. Across filesystems it copies the tree (links
+   as links, dotfiles and `.git` included), compares a digest of both trees, and only then removes
+   the source. Once the copy is verified it and its record are never discarded: if removing the
+   source fails part-way, the entry says so and the sweep leaves the leftovers alone.
+3. **There is one delete, and it verifies first.** `Stash::delete_verified` removes a set-aside
+   tree only while its digest is the one recorded when it was moved. A delete chosen in the
+   turn-on review goes through `quarantine_delete`: move aside, compare with the digest of the
+   folder the user reviewed, and delete only on a match. The review id covers the path and that
+   digest (links not followed), so a folder that changed after the review, even by a link or a
+   `.git` the bundle version cannot see, is kept.
+4. **rein never writes through a link.** Markers are never written into, and copies never
+   installed over, a symbolic link; a link is moved or deleted as a link.
+
+Bringing a set-aside skill into rein installs managed copies from its bundle but keeps the
+original (which may hold files the bundle leaves out) until the user deletes it.
+
+### The mode
+
 Managed mode is a per-machine setting (`managed_mode` in the registry's `skill_state`; it does
 not sync). When it is on, each harness's **user** skill folder holds exactly the skills selected
-for that harness on this machine:
+for that harness on this machine.
 
-- **Nothing is deleted on rein's own initiative.** A folder rein does not manage is moved into
-  `<data_dir>/skills/disabled/<id>/`, with a JSON record of where it was and which harnesses read
-  it. A symbolic link moves as a link, so a skill linked in from a shared folder (`npx skills`)
-  keeps its target. Restore puts it back; Import adds it to the registry and installs it; Delete
-  removes it, behind a confirmation that names it. A rename that crosses filesystems falls back
-  to copy-then-remove.
-- **Turning it on is reviewed.** `SkillsManagedPreview` lists every folder rein does not manage,
-  classified against the registry: `new` (offered as Bring in, Move aside or Delete; Bring in is
-  the default), `conflict` (a different version under the same name: Move aside or Delete) and
-  `in_registry` (the exact version rein has: kept, and selected for the harness that had it, so
-  turning the mode on never takes away a skill the agent already sees). `SkillsSetManaged`
-  rescans before acting; ids are content hashes of path and version, so a folder edited after the
-  review is moved aside, never deleted.
-- **It stays true afterwards.** The daemon sweeps every 15 seconds: a folder that appears later
-  is moved aside, a selected skill whose copy went missing is reinstalled, and rein's own copy of
-  a skill no harness here selects is removed (its bundle is in the registry). The sweep never
-  deletes a folder it did not install. Imports always take the folder over while the mode is on,
-  since an unmarked folder would otherwise be moved aside on the next sweep.
-- **Turning it off restores.** Every moved-aside folder goes back where it was, unless something
-  now occupies that path; those stay listed under Moved aside with a toast saying why. Skills
-  selected in rein stay installed as ordinary managed copies. A folder deleted on confirmation is
-  gone.
+- **Turning it on is reviewed, folder by folder.** `SkillsManagedPreview` lists every folder rein
+  does not manage: `new` (Bring in, Move aside, Delete; Bring in is the default), `in_registry`
+  (the exact version rein has: Keep, Move aside, Delete; `in_place` says whether Keep leaves the
+  folder as it is or installs rein's copy and sets this one aside) and `conflict` (Move aside,
+  Delete). Two new folders with one name and different versions are flagged (`clash`).
+  `SkillsSetManaged` carries one explicit choice per folder. Set-asides and deletes run first,
+  then imports (each classified against the registry when it is committed, so the same skill in
+  two folders imports once and a second version becomes a conflict to settle), then keeps, then
+  the ordinary sweep, which sets aside anything without a valid choice. The mode is recorded only
+  after all of that succeeds; on an error it stays off and anything already set aside is listed.
+- **It stays true afterwards.** The daemon sweeps every 15 seconds, reading the mode under the
+  same lock it holds for the moves, so a turn-off can never land between the check and the moves.
+  A folder that appears later is set aside, a selected skill whose copy went missing is
+  reinstalled, and rein's own copy of a skill nothing here selects is dropped under rule 1.
+  Imports always take the folder over while the mode is on.
+- **Turning it off restores.** Every set-aside folder goes back where it was, unless something
+  now occupies that path or it was brought into rein; those stay listed. Skills selected in rein
+  stay installed as ordinary managed copies.
 
-Hidden folders (Codex's `.system`) and project-scope folders are never touched. Every change to
-the harness folders takes one lock in `SkillsService`, so the sweep cannot catch a copy between
-writing its files and recording its install row; the sweep skips a tick rather than wait.
+Hidden folders (Codex's `.system`) and project-scope folders are never touched. OpenCode also
+reads Claude Code's user skill folder (`SkillHarnessAvailability::also_reads`), so the harness
+menu shows a skill selected for Claude Code as visible to OpenCode "via Claude Code".
 
-Known limits, also in `docs/skills.md`: OpenCode also reads `~/.claude/skills` and
-`.agents/skills`, so a skill selected for Claude Code is visible to OpenCode too; skills nested
-deeper than one folder, and plugin-provided skills, are outside the user root rein manages.
+### Sign-in for skill sync
 
-The same change fixes the Skills sync banner. The daemon decided once, at startup, whether skill
-sync had a rein-connect session, and `reind login` runs in a separate process, so signing in after
-the daemon started (what the banner's own hint said to do) kept reporting "not signed in" until a
-restart. Skills now always hold the connect client, which re-reads the stored session before each
-sync and on every status check; the inventory carries the current status, the sweep publishes a
-change within 15 seconds, and a new `signed_out` state lets the UI say that the app's own sign-in
-does not sign the computer's daemon in.
+The daemon decided once, at startup, whether skill sync had a rein-connect session, and `reind
+login` runs in a separate process, so signing in after the daemon started (what the banner's own
+hint said to do) kept reporting "not signed in" until a restart. Skills now always hold the
+connect client, which re-reads the stored session before each sync and on every status check. A
+new session also re-reads the proof key, because a login after connect revoked the device
+rotates it first. The inventory carries the current status, the sweep publishes a change within
+15 seconds, and a `signed_out` state lets the UI say that the app's own sign-in does not sign the
+computer's daemon in.
 
 Rejected: renaming folders in place to a hidden name (each harness's scanning rules for hidden or
-nested folders differ and are not all verified, so the agent might still load them); deleting
-foreign folders when the mode turns on (irreversible by default); pointing harnesses at a rein
-folder through their config (not every harness has a setting, and it would hide the user's
-folder rather than make the choice visible); a filesystem watcher for the sweep (four roots, some
+nested folders differ and are not all verified); deleting on a bundle-version match (the version
+ignores `.git` and links, so it cannot prove what a delete removes); deleting an imported
+original (the bundle is not the whole folder); pointing harnesses at a rein folder through their
+config (not every harness has a setting); a filesystem watcher for the sweep (four roots, some
 missing, on three platforms, for a check that costs a directory listing).

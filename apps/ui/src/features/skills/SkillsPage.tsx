@@ -20,7 +20,13 @@ import { PhoneLargeTitle, PhoneNavButton } from "@/components/shell/PhoneNav";
 import { Button } from "@/components/ui/button";
 import { Menu, MenuCheckboxItem, MenuContent, MenuGroup, MenuTrigger } from "@/components/ui/menu";
 import { TruncatedText } from "@/components/ui/tooltip";
-import type { HarnessKind, SkillConflict, SkillInstallState, SkillSummary } from "@/gen";
+import type {
+  HarnessKind,
+  SkillConflict,
+  SkillHarnessAvailability,
+  SkillInstallState,
+  SkillSummary,
+} from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { useNow } from "@/hooks/use-now";
 import { HARNESS_LABELS } from "@/lib/entities";
@@ -247,8 +253,12 @@ function drifted(skill: SkillSummary, install: SkillInstallState): boolean {
  * only thing that takes colour, and only inside the menu and as one small mark
  * on the trigger.
  */
+/** Which harnesses read another harness's skill folder (OpenCode reads Claude Code's). */
+const NO_AVAILABILITY: SkillHarnessAvailability[] = [];
+
 function HarnessPicker({ skill }: { skill: SkillSummary }) {
   const pending = useSkills((state) => state.pending);
+  const availability = useSkills((state) => state.inventory?.harnesses ?? NO_AVAILABILITY);
   const { t } = useTranslation(["library", "common"]);
   const installs = new Map<HarnessKind, SkillInstallState>(
     skill.installs.map((install) => [install.harness, install]),
@@ -281,13 +291,22 @@ function HarnessPicker({ skill }: { skill: SkillSummary }) {
             const enabled = install?.enabled ?? false;
             const off = !install;
             const late = install ? drifted(skill, install) : false;
-            const trailing = off
-              ? t("skills.row.noFolder")
-              : install.enabled && !install.installed
-                ? t("skills.row.missing")
-                : install.version
-                  ? shortVersion(install.version)
-                  : null;
+            // Not selected here, but this harness also reads the folder of
+            // one that is: the agent still sees the skill.
+            const via = enabled
+              ? undefined
+              : availability
+                  .find((entry) => entry.harness === harness)
+                  ?.also_reads.find((other) => installs.get(other)?.enabled);
+            const trailing = via
+              ? t("skills.row.via", { harness: HARNESS_LABELS[via] })
+              : off
+                ? t("skills.row.noFolder")
+                : install.enabled && !install.installed
+                  ? t("skills.row.missing")
+                  : install.version
+                    ? shortVersion(install.version)
+                    : null;
             return (
               <MenuCheckboxItem
                 key={harness}
@@ -301,22 +320,27 @@ function HarnessPicker({ skill }: { skill: SkillSummary }) {
                 <span
                   className="flex min-w-0 items-center justify-between gap-3"
                   title={
-                    off
-                      ? t("skills.row.noDirectory", { harness: HARNESS_LABELS[harness] })
-                      : late
-                        ? t("skills.row.driftFor", {
-                            harness: HARNESS_LABELS[harness],
-                            version: install.installed
-                              ? shortVersion(install.version)
-                              : t("skills.row.notInstalled"),
-                            current: shortVersion(skill.version),
-                          })
-                        : undefined
+                    via
+                      ? t("skills.row.viaTitle", {
+                          harness: HARNESS_LABELS[harness],
+                          other: HARNESS_LABELS[via],
+                        })
+                      : off
+                        ? t("skills.row.noDirectory", { harness: HARNESS_LABELS[harness] })
+                        : late
+                          ? t("skills.row.driftFor", {
+                              harness: HARNESS_LABELS[harness],
+                              version: install.installed
+                                ? shortVersion(install.version)
+                                : t("skills.row.notInstalled"),
+                              current: shortVersion(skill.version),
+                            })
+                          : undefined
                   }
                 >
                   <span className="truncate">{HARNESS_LABELS[harness]}</span>
                   {trailing ? (
-                    <span className={cn("q-mono text-xs", late ? "q-warn" : "q-faint")}>
+                    <span className={cn("text-xs", !via && "q-mono", late ? "q-warn" : "q-faint")}>
                       {trailing}
                     </span>
                   ) : null}

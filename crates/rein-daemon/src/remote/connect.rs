@@ -174,6 +174,33 @@ impl ProofKey {
             .clone()
     }
 
+    /// Re-reads the stored key, picking up a rotation another process made
+    /// (`reind login` replaces a revoked key before signing in again).
+    /// Returns whether the key changed; a missing or unreadable file keeps
+    /// the key in memory.
+    fn reload(&self) -> bool {
+        let Some(path) = &self.path else {
+            return false;
+        };
+        let stored = match FileKeyStore::new(path).load() {
+            Ok(Some(identity)) => identity,
+            Ok(None) => return false,
+            Err(error) => {
+                tracing::debug!(%error, "could not re-read the connect identity");
+                return false;
+            }
+        };
+        let mut current = self
+            .identity
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if current.public().signing_public == stored.public().signing_public {
+            return false;
+        }
+        *current = stored;
+        true
+    }
+
     /// Replaces the key with a new one.
     ///
     /// The new key is written beside the old file and renamed over it, so a
@@ -296,6 +323,12 @@ impl ConnectClient {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if *current == stored {
             return false;
+        }
+        // A new session from `reind login` may come with a new proof key: a
+        // login after connect revoked this device rotates the key first, and
+        // signing with the old one would be refused.
+        if stored.is_some() {
+            self.proof_key.reload();
         }
         if let Some(credentials) = &stored {
             *self
@@ -1101,6 +1134,48 @@ mod tests {
         // And what `reind logout` removes.
         Credentials::remove(dir.path()).unwrap();
         assert!(!daemon.signed_in());
+    }
+
+    // P1 (#7): after connect revoked this device, `reind login` (another
+    // process) rotates the proof key and stores a new session. The running
+    // daemon must sign with the new key, not just see the new session.
+    #[test]
+    fn a_relogin_after_revocation_switches_to_the_rotated_proof_key() {
+        use rein_skills::SkillSyncApi as _;
+        let dir = tempfile::tempdir().unwrap();
+        let transport = dir.path().join("transport.key");
+        let proof_path = dir.path().join("connect.key");
+        let identity = DeviceIdentity::generate().unwrap();
+        FileKeyStore::new(&transport).store(&identity).unwrap();
+        let daemon = ConnectClient::new(
+            dir.path(),
+            identity.clone(),
+            ProofKey::load(&proof_path, &transport).unwrap(),
+        )
+        .unwrap();
+        let old_key = daemon.proof_public_key();
+
+        // The CLI's own client, as `reind login` builds it.
+        let cli = ProofKey::load(&proof_path, &transport).unwrap();
+        cli.rotate().unwrap();
+        let rotated = cli.current().public().signing_public;
+        assert_ne!(rotated, old_key);
+        let token = |label: &str| format!("{label}-{}", uuid::Uuid::now_v7().simple());
+        Credentials {
+            connect_url: "https://connect.example.com".into(),
+            user_id: "user-1".into(),
+            device_id: "device-2".into(),
+            machine_id: "machine-1".into(),
+            access_token: token("access"),
+            refresh_token: token("refresh"),
+            expires_at: Utc::now().timestamp() + 600,
+            token_type: "Bearer".into(),
+        }
+        .save(dir.path())
+        .unwrap();
+
+        assert!(daemon.signed_in());
+        assert_eq!(daemon.proof_public_key(), rotated);
     }
 
     fn stored(path: &Path) -> DeviceIdentity {

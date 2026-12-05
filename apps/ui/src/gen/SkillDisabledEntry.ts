@@ -35,4 +35,14 @@ link: boolean,
 /**
  * When rein moved it.
  */
-disabled_at: string, };
+disabled_at: string, 
+/**
+ * The registry name it was brought in as. The original stays set aside
+ * until it is deleted.
+ */
+imported_as: string | null, 
+/**
+ * The copy is complete, but rein could not fully remove the original:
+ * what is left of it is still at `original_path`.
+ */
+original_incomplete: boolean, };

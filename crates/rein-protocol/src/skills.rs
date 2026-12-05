@@ -124,6 +124,10 @@ pub struct SkillHarnessAvailability {
     pub user_root: Option<String>,
     /// Project-scope skill directory, when the harness has one.
     pub project_root: Option<String>,
+    /// Harnesses whose user skill folder this one also reads: a skill
+    /// selected for them is visible to this harness too.
+    #[serde(default)]
+    pub also_reads: Vec<HarnessKind>,
 }
 
 /// One skill row in the inventory.
@@ -193,6 +197,14 @@ pub struct SkillDisabledEntry {
     pub link: bool,
     /// When rein moved it.
     pub disabled_at: DateTime<Utc>,
+    /// The registry name it was brought in as. The original stays set aside
+    /// until it is deleted.
+    #[serde(default)]
+    pub imported_as: Option<String>,
+    /// The copy is complete, but rein could not fully remove the original:
+    /// what is left of it is still at `original_path`.
+    #[serde(default)]
+    pub original_incomplete: bool,
 }
 
 /// What to do with one disabled skill.
@@ -238,6 +250,38 @@ pub struct SkillForeignEntry {
     pub link: bool,
     /// How it relates to the registry.
     pub kind: SkillForeignKind,
+    /// For [`SkillForeignKind::InRegistry`]: rein can keep this folder as it
+    /// is. When false (another folder name, or a link), keeping the skill
+    /// means setting this folder aside and installing rein's own copy.
+    #[serde(default)]
+    pub in_place: bool,
+    /// Another folder in the review has a different version under the same
+    /// name; bringing in both makes a conflict to settle.
+    #[serde(default)]
+    pub clash: bool,
+}
+
+/// What turning managed mode on does with one folder in the review.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillManagedAction {
+    /// Add it to the registry ([`SkillForeignKind::New`] only).
+    Import,
+    /// Keep the skill the registry already has ([`SkillForeignKind::InRegistry`]).
+    Keep,
+    /// Set the folder aside, reversibly. The default for anything not chosen.
+    Disable,
+    /// Delete the folder, only if it is still exactly what was reviewed.
+    Remove,
+}
+
+/// One per-folder choice from the managed-mode review.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SkillManagedChoice {
+    /// [`SkillForeignEntry::id`].
+    pub id: String,
+    /// What to do.
+    pub action: SkillManagedAction,
 }
 
 /// What turning managed mode on would do to the harness directories.

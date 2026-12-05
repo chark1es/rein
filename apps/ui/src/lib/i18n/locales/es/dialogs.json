@@ -532,7 +532,8 @@
         "scanFailed": "El análisis no terminó: {{message}}",
         "scanFailedRetry": "El análisis no terminó. Vuelve a intentarlo.",
         "partial": "Algunas skills no se trajeron. Vuelve a analizar y prueba con las que faltan."
-      }
+      },
+      "manageForced": "rein gestiona tus carpetas de skills, así que toma el control de cada carpeta que traigas."
     },
     "details": {
       "version": "Versión",
