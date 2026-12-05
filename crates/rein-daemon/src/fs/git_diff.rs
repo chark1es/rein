@@ -24,6 +24,7 @@ use chrono::{DateTime, Utc};
 use rein_protocol::{FsDiffCommit, FsDiffCommitList, FsDiffFile, GitFileStatus};
 
 use super::git::repository_root;
+use super::line_count::count_lines;
 use super::paths::{FsError, MAX_READ_BYTES};
 use super::text;
 
@@ -378,17 +379,17 @@ fn name_status(
     Ok(parsed)
 }
 
-fn num_stat(repo: &Path, range: &[&str]) -> Result<BTreeMap<String, (u32, u32, bool)>, FsError> {
-    // Counted the way the review pane and a turn's counts are: a line whose
-    // only change is its CR before the newline is not a changed line, so a
-    // CRLF conversion lists as `+0 −0` rather than every line twice.
-    let mut args = vec![
-        "diff",
-        "--numstat",
-        "-z",
-        "--find-renames",
-        "--ignore-cr-at-eol",
-    ];
+/// `git diff --numstat`, as git counts (`ignore_cr: false`) or ignoring a CR
+/// before the newline (`ignore_cr: true`).
+fn num_stat(
+    repo: &Path,
+    range: &[&str],
+    ignore_cr: bool,
+) -> Result<BTreeMap<String, (u32, u32, bool)>, FsError> {
+    let mut args = vec!["diff", "--numstat", "-z", "--find-renames"];
+    if ignore_cr {
+        args.push("--ignore-cr-at-eol");
+    }
     args.extend_from_slice(range);
     args.push("--");
     let out = run_git(repo, &args)?;
@@ -423,18 +424,57 @@ fn num_stat(repo: &Path, range: &[&str]) -> Result<BTreeMap<String, (u32, u32, b
     Ok(parsed)
 }
 
+/// The tracked files a range changed, each counted by the review pane's rule
+/// (`line_count::count_lines`).
+///
+/// git's own count differs from that rule only for a CR before a newline (git
+/// counts it, the pane does not) and for a change to the final newline (git
+/// counts it; `--ignore-cr-at-eol` hides it). Where the two numstats agree,
+/// neither applies and git's count is the pane's. Where they differ, the file
+/// is re-counted from its two sides, so a CRLF conversion lists as `+0 −0` and
+/// a dropped final newline as `+1 −1`, exactly as the diff will show.
 fn tracked_changes(repo: &Path, range: &[&str], prefix: &str) -> Result<Vec<RawChange>, FsError> {
     let statuses = name_status(repo, range)?;
-    let stats = num_stat(repo, range)?;
+    let exact = num_stat(repo, range, false)?;
+    let loose = num_stat(repo, range, true)?;
     let mut changes = Vec::new();
-    for (path, status, old_path) in statuses {
+    for (path, mut status, old_path) in statuses {
         if !in_scope(&path, prefix) {
             continue;
         }
-        let (added, removed, binary) = stats.get(&path).copied().unwrap_or((0, 0, false));
+        // The shared rename rule: a file moved in from outside the workspace
+        // is listed as added, with no old path, and counted as a new file.
+        let (old_repo_path, old_path, moved_in) = match old_path {
+            Some(old) => match bounded_old_path(&old, prefix) {
+                Some(shown) => (Some(old), Some(shown), false),
+                None => (None, None, true),
+            },
+            None => (None, None, false),
+        };
+        if moved_in && status == GitFileStatus::Renamed {
+            status = GitFileStatus::Added;
+        }
+        let git_counts = match (exact.get(&path), loose.get(&path)) {
+            (Some(exact), Some(loose)) if exact == loose => Some(*exact),
+            (Some(exact), _) if exact.2 => Some(*exact),
+            _ => None,
+        };
+        let earlier = if moved_in {
+            None
+        } else {
+            Some(old_repo_path.as_deref().unwrap_or(&path))
+        };
+        let counts = if moved_in {
+            recount(repo, range, None, &path)
+        } else {
+            git_counts.or_else(|| recount(repo, range, earlier, &path))
+        }
+        .or_else(|| loose.get(&path).or_else(|| exact.get(&path)).copied())
+        .unwrap_or((0, 0, false));
+        let (added, removed, binary) = counts;
         changes.push(RawChange {
             path: workspace_relative(&path, prefix),
-            old_path: old_path.map(|old| workspace_relative(&old, prefix)),
+            old_path,
             status,
             added,
             removed,
@@ -443,6 +483,56 @@ fn tracked_changes(repo: &Path, range: &[&str], prefix: &str) -> Result<Vec<RawC
         });
     }
     Ok(changes)
+}
+
+/// One side's text for a re-count: `Ok(None)` when the side does not exist,
+/// `Err(())` when it cannot be counted here (binary, oversized, unreadable).
+type SideText = Result<Option<String>, ()>;
+
+fn blob_text(repo: &Path, rev: &str, path: &str) -> SideText {
+    match blob_at(repo, rev, path) {
+        Ok(Blob::Bytes(bytes)) => text::decode(&bytes)
+            .map(|decoded| Some(decoded.text))
+            .ok_or(()),
+        Ok(Blob::Missing) => Ok(None),
+        Ok(Blob::TooLarge) | Err(_) => Err(()),
+    }
+}
+
+fn working_text(repo: &Path, path: &str) -> SideText {
+    let absolute = repo.join(path);
+    let Ok(meta) = std::fs::symlink_metadata(&absolute) else {
+        return Ok(None);
+    };
+    // A symlink is not followed out of the tree, and a large file is not read.
+    if !meta.is_file() || meta.len() > MAX_READ_BYTES {
+        return Err(());
+    }
+    let bytes = std::fs::read(&absolute).map_err(|_| ())?;
+    text::decode(&bytes)
+        .map(|decoded| Some(decoded.text))
+        .ok_or(())
+}
+
+/// Counts one file from its two sides by the review pane's rule. `range` is
+/// `[base]` (against the working tree) or `[parent, commit]`.
+fn recount(
+    repo: &Path,
+    range: &[&str],
+    earlier: Option<&str>,
+    path: &str,
+) -> Option<(u32, u32, bool)> {
+    let base = range.first()?;
+    let before = match earlier {
+        Some(old) => blob_text(repo, base, old).ok()?,
+        None => None,
+    };
+    let after = match range.get(1) {
+        Some(commit) => blob_text(repo, commit, path).ok()?,
+        None => working_text(repo, path).ok()?,
+    };
+    let (added, removed) = count_lines(before.as_deref(), after.as_deref());
+    Some((added, removed, false))
 }
 
 /// Reads NUL-separated untracked paths, stopping as soon as one more than the
@@ -562,7 +652,7 @@ fn untracked_changes(repo: &Path, prefix: &str) -> Result<(Vec<RawChange>, bool)
                 Ok(bytes) => {
                     budget = budget.saturating_sub(bytes.len() as u64);
                     match text::decode(&bytes) {
-                        Some(decoded) => added = decoded.text.lines().count() as u32,
+                        Some(decoded) => added = count_lines(None, Some(&decoded.text)).0,
                         None => binary = true,
                     }
                 }
@@ -747,11 +837,17 @@ pub fn repo_path(workspace: &Path, repo: &Path, rel: &str) -> String {
     }
 }
 
-/// A repository path as the workspace names it, or `None` when it lies outside
-/// the workspace (a workspace can be a subdirectory of its repository).
-pub fn workspace_path_of(workspace: &Path, repo: &Path, repo_rel: &str) -> Option<String> {
-    let prefix = workspace_prefix(repo, workspace);
-    in_scope(repo_rel, &prefix).then(|| workspace_relative(repo_rel, &prefix))
+/// The rename rule every comparison shares, for the file list and the diff
+/// alike: a rename's old path is followed only when it lies inside the
+/// workspace (which can be a subdirectory of its repository), and is then
+/// named workspace-relative. A file moved in from outside reads as added, so
+/// neither the list nor the diff reads or names a path outside the workspace.
+pub fn bounded_rename(workspace: &Path, repo: &Path, old_repo_path: &str) -> Option<String> {
+    bounded_old_path(old_repo_path, &workspace_prefix(repo, workspace))
+}
+
+fn bounded_old_path(old_repo_path: &str, prefix: &str) -> Option<String> {
+    in_scope(old_repo_path, prefix).then(|| workspace_relative(old_repo_path, prefix))
 }
 
 /// The old path of a rename in `range`, as `git diff --name-status` sees it.

@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use rein_daemon::fs::{FsError, FsService, MAX_READ_BYTES};
-use rein_protocol::{DiffAgainst, GitFileStatus};
+use rein_protocol::{DiffAgainst, DiffBaseline, GitFileStatus, ThreadId, TurnId};
 
 fn run_git(dir: &std::path::Path, args: &[&str]) -> String {
     let output = Command::new("git")
@@ -229,7 +229,10 @@ fn an_uncommitted_diff_follows_a_staged_rename_and_keeps_crlf() {
     assert_eq!(diff.before.as_deref(), Some("one\ntwo\nthree\n"));
     assert_eq!(diff.after.as_deref(), Some("one\ntwo\nthree\nfour\n"));
     // A rename is not a new file; the note names where it came from.
-    assert_eq!(diff.note.as_deref(), Some("Renamed from a.txt."));
+    // The rename is structured metadata the client words in its language.
+    assert_eq!(diff.old_path.as_deref(), Some("a.txt"));
+    assert_eq!(diff.baseline, Some(DiffBaseline::Present));
+    assert_eq!(diff.note, None);
 
     // Line endings reach the client as they are; it compares lines without them.
     repo.write("win.txt", "alpha\r\nbeta\r\ngamma\r\n");
@@ -264,7 +267,10 @@ fn a_pure_staged_rename_says_where_it_came_from() {
         .expect("rename diff");
     assert_eq!(diff.before.as_deref(), Some("same\n"));
     assert_eq!(diff.after.as_deref(), Some("same\n"));
-    assert_eq!(diff.note.as_deref(), Some("Renamed from a.txt."));
+    // The rename is structured metadata the client words in its language.
+    assert_eq!(diff.old_path.as_deref(), Some("a.txt"));
+    assert_eq!(diff.baseline, Some(DiffBaseline::Present));
+    assert_eq!(diff.note, None);
 }
 
 #[test]
@@ -296,7 +302,7 @@ fn a_rename_into_a_sub_workspace_never_reads_the_source_outside_it() {
         .diff(app, "kept.txt", &DiffAgainst::Head)
         .expect("inside rename");
     assert_eq!(diff.before.as_deref(), Some("keep\n"));
-    assert_eq!(diff.note.as_deref(), Some("Renamed from keep.txt."));
+    assert_eq!(diff.old_path.as_deref(), Some("keep.txt"));
 }
 
 #[test]
@@ -326,6 +332,109 @@ fn a_line_ending_conversion_lists_without_counted_lines() {
         .find(|file| file.path == "real.txt")
         .expect("listed");
     assert_eq!((real.added, real.removed), (1, 1));
+}
+
+#[test]
+fn an_uncommitted_diff_follows_a_staged_rename_after_a_rewrite() {
+    let repo = Repo::new("main");
+    repo.write("a.txt", "one\ntwo\nthree\n");
+    repo.commit("initial");
+    repo.git(&["mv", "a.txt", "b.txt"]);
+    // Rewritten past git's similarity threshold: the working tree alone now
+    // reads as a delete and an add, but the index still records the move.
+    repo.write("b.txt", "completely\ndifferent\ncontent\nhere\n");
+
+    let diff = repo
+        .service
+        .diff(repo.workspace(), "b.txt", &DiffAgainst::Head)
+        .expect("rename diff");
+    assert_eq!(diff.before.as_deref(), Some("one\ntwo\nthree\n"));
+    assert_eq!(diff.old_path.as_deref(), Some("a.txt"));
+    assert_eq!(diff.baseline, Some(DiffBaseline::Present));
+}
+
+#[test]
+fn the_list_and_the_diff_agree_on_a_rename_from_outside_the_workspace() {
+    let repo = Repo::new("main");
+    repo.write("other/old.txt", "one\ntwo\n");
+    repo.write("app/keep.txt", "keep\n");
+    repo.commit("initial");
+    repo.git(&["checkout", "-q", "-b", "feature"]);
+    repo.git(&["mv", "other/old.txt", "app/new.txt"]);
+    let sha = repo.commit("move in");
+
+    let app = repo.workspace.join("app");
+    repo.service.allow_root(&app).expect("allow sub root");
+    let app = app.to_str().expect("utf-8");
+    for against in [base(Some("main")), commit_against(&sha)] {
+        let files = repo.service.diff_files(app, &against).expect("list");
+        let moved = files
+            .files
+            .iter()
+            .find(|file| file.path == "new.txt")
+            .expect("listed");
+        // The same rule as the diff: added, no old path outside, counted new.
+        assert_eq!(moved.status, GitFileStatus::Added, "{against:?}");
+        assert_eq!(moved.old_path, None, "{against:?}");
+        assert_eq!((moved.added, moved.removed), (2, 0), "{against:?}");
+
+        let diff = repo.service.diff(app, "new.txt", &against).expect("diff");
+        assert_eq!(diff.before, None, "{against:?}");
+        assert_eq!(diff.old_path, None, "{against:?}");
+        assert_eq!(diff.baseline, Some(DiffBaseline::Absent), "{against:?}");
+    }
+}
+
+#[test]
+fn list_counts_follow_the_review_pane_for_the_final_newline() {
+    let repo = Repo::new("main");
+    repo.write("tail.txt", "a\nb\n");
+    repo.write("both.txt", "a\nb\n");
+    repo.commit("initial");
+    repo.git(&["checkout", "-q", "-b", "feature"]);
+    repo.write("tail.txt", "a\nb");
+    repo.write("both.txt", "a\r\nB");
+    let sha = repo.commit("tails");
+
+    for against in [base(Some("main")), commit_against(&sha)] {
+        let files = repo
+            .service
+            .diff_files(repo.workspace(), &against)
+            .expect("list");
+        let count = |name: &str| {
+            let file = files
+                .files
+                .iter()
+                .find(|file| file.path == name)
+                .expect("listed");
+            (file.added, file.removed)
+        };
+        // Dropping the final newline changes the last line, as the diff shows.
+        assert_eq!(count("tail.txt"), (1, 1), "{against:?}");
+        // A CRLF on an unchanged line is not counted; the edit and the tail are.
+        assert_eq!(count("both.txt"), (1, 1), "{against:?}");
+    }
+}
+
+#[test]
+fn a_turn_without_a_snapshot_has_an_unavailable_baseline() {
+    let repo = Repo::new("main");
+    repo.write("emptied.txt", "");
+    let diff = repo
+        .service
+        .diff(
+            repo.workspace(),
+            "emptied.txt",
+            &DiffAgainst::AgentTurn {
+                thread_id: ThreadId::new("th_1"),
+                turn_id: TurnId::new("turn_1"),
+            },
+        )
+        .expect("turn diff");
+    // Not an addition: nothing is known about the file before the turn.
+    assert_eq!(diff.before, None);
+    assert_eq!(diff.baseline, Some(DiffBaseline::Unavailable));
+    assert!(diff.note.is_some());
 }
 
 #[test]

@@ -353,6 +353,35 @@ pub struct FsDiff {
     pub too_large: bool,
     /// Why one side is missing, when that is not self-evident.
     pub note: Option<String>,
+    /// The file's earlier path when the comparison followed a rename,
+    /// workspace-relative. A rename from outside the workspace is not followed:
+    /// the file reads as added and this is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub old_path: Option<String>,
+    /// Whether the earlier side exists, did not exist, or could not be read.
+    /// Absent from a daemon older than 2.3; a client then infers it from
+    /// `before`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub baseline: Option<DiffBaseline>,
+}
+
+/// The earlier side of a file diff, as the comparison found it.
+///
+/// `before: None` alone cannot tell a file that was added from one whose
+/// earlier version is simply not known (a turn that started before snapshots
+/// were taken), and a review must never call the second an addition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffBaseline {
+    /// The file existed on the earlier side. Its text is in `before` unless
+    /// it is binary or too large.
+    Present,
+    /// The file did not exist on the earlier side: the comparison adds it.
+    Absent,
+    /// There is no earlier side to compare with, so nothing is known about it.
+    Unavailable,
 }
 
 /// One line match from workspace search.

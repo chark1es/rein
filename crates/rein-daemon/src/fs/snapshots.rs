@@ -21,8 +21,9 @@ use chrono::{DateTime, Utc};
 use rein_protocol::{FsTurnChanges, FsTurnFile, ThreadId, TurnId};
 use serde::{Deserialize, Serialize};
 
+use super::line_count::count_lines;
 use super::paths::{FsError, ResolveMode, normalize_relative, relative_of, resolve_inside};
-use super::{count_line_delta, text};
+use super::text;
 
 /// One captured file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -263,12 +264,12 @@ impl SnapshotStore {
             let before = entry.blob.as_deref().and_then(|blob| self.read_blob(blob));
             let before_text = before.as_deref().and_then(text::decode);
             let after_text = current.as_deref().and_then(text::decode);
-            let (added, removed) = match (&before_text, &after_text) {
-                (Some(before), Some(after)) => count_line_delta(&before.text, &after.text),
-                (None, Some(after)) => (after.text.lines().count() as u32, 0),
-                (Some(before), None) => (0, before.text.lines().count() as u32),
-                (None, None) => (0, 0),
-            };
+            // Counted by the review pane's rule, so the change set and the
+            // diff it opens never disagree.
+            let (added, removed) = count_lines(
+                before_text.as_ref().map(|decoded| decoded.text.as_str()),
+                after_text.as_ref().map(|decoded| decoded.text.as_str()),
+            );
             if added == 0 && removed == 0 && entry.etag == current.as_deref().map(text::etag) {
                 continue;
             }

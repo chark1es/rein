@@ -82,7 +82,7 @@ pub use common::{
 pub use connect::*;
 pub use forge::*;
 pub use fs::{
-    DiffAgainst, FileEntry, FileEntryKind, FsBranchList, FsChangeKind, FsCreateKind,
+    DiffAgainst, DiffBaseline, FileEntry, FileEntryKind, FsBranchList, FsChangeKind, FsCreateKind,
     FsDeleteResult, FsDiff, FsDiffCommit, FsDiffCommitList, FsDiffFile, FsDiffFiles, FsFileContent,
     FsListing, FsOmitted, FsSearchBatch, FsSearchMatch, FsTurnChanges, FsTurnFile, FsWriteConflict,
     FsWriteResult, GitFileStatus,

@@ -22,6 +22,7 @@
 
 pub mod git;
 pub mod git_diff;
+pub mod line_count;
 pub mod paths;
 pub mod search;
 pub mod snapshots;
@@ -29,7 +30,6 @@ pub mod text;
 pub mod trash;
 pub mod watcher;
 
-use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -39,9 +39,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Utc};
 use rein_protocol::{
-    DiffAgainst, FileEntry, FileEntryKind, FsBranchList, FsCreateKind, FsDeleteResult, FsDiff,
-    FsDiffCommitList, FsDiffFiles, FsFileContent, FsListing, FsOmitted, FsSearchBatch,
-    FsTurnChanges, FsWriteConflict, FsWriteResult, ProtoError, ProtoErrorCode, ThreadId, TurnId,
+    DiffAgainst, DiffBaseline, FileEntry, FileEntryKind, FsBranchList, FsCreateKind,
+    FsDeleteResult, FsDiff, FsDiffCommitList, FsDiffFiles, FsFileContent, FsListing, FsOmitted,
+    FsSearchBatch, FsTurnChanges, FsWriteConflict, FsWriteResult, ProtoError, ProtoErrorCode,
+    ThreadId, TurnId,
 };
 use tokio::sync::mpsc;
 
@@ -704,21 +705,25 @@ impl FsService {
                 // path so the blob is size-checked before it is read.
                 // A rename staged with `git mv` has no blob under its new
                 // name at `HEAD`; follow it, as the branch and commit reviews
-                // do, so the file reads as moved rather than newly added.
-                let (before, renamed_from) = match git::repository_root(&root) {
+                // do, so the file reads as moved rather than newly added. The
+                // working tree is asked first; when the file was rewritten
+                // past git's similarity threshold after the move, the index
+                // still records the rename, so it is asked next.
+                let earlier = match git::repository_root(&root) {
                     Some(repo) => {
                         let repo_rel = git_diff::repo_path(&root, &repo, &rel_path);
-                        blob_following_rename(
+                        earlier_side(
                             &root,
                             &repo,
                             "HEAD",
-                            &["HEAD"],
+                            &[&["HEAD"], &["--cached", "HEAD"]],
                             &repo_rel,
                             &mut too_large,
                         )?
                     }
-                    None => (None, None),
+                    None => EarlierSide::absent(),
                 };
+                let before = earlier.bytes;
                 let before_text = before.as_deref().and_then(text::decode);
                 let binary = working.binary
                     || before
@@ -733,33 +738,41 @@ impl FsService {
                     after: working.after,
                     binary,
                     too_large,
-                    // Uncommitted has no file list to show a rename, so the
-                    // diff names it.
                     note: if too_large {
                         Some("This file is too large to diff.".into())
-                    } else if let Some(old) = renamed_from {
-                        Some(format!("Renamed from {old}."))
-                    } else if before.is_none() {
+                    } else if earlier.baseline == DiffBaseline::Absent {
                         Some("No HEAD version: the file is new or not tracked by git.".into())
                     } else {
                         None
                     },
+                    old_path: earlier.old_path,
+                    baseline: Some(earlier.baseline),
                 })
             }
             DiffAgainst::AgentTurn { thread_id, turn_id } => {
                 let working = working_side(path.as_deref());
                 let entry = self.snapshots.entry(thread_id, turn_id, &rel_path);
-                let (before, note) = match entry {
+                // A missing snapshot is not an addition: the turn may have
+                // found the file in any state, so the baseline is unknown.
+                let (before, note, baseline) = match entry {
                     Some(entry) if entry.existed => {
                         let bytes = entry
                             .blob
                             .as_deref()
                             .and_then(|blob| self.snapshots.read_blob(blob));
-                        (bytes, None)
+                        match bytes {
+                            Some(bytes) => (Some(bytes), None, DiffBaseline::Present),
+                            None => (
+                                None,
+                                Some("The pre-turn snapshot of this file could not be read.".into()),
+                                DiffBaseline::Unavailable,
+                            ),
+                        }
                     }
                     Some(_) => (
                         None,
                         Some("The file did not exist when this turn started.".into()),
+                        DiffBaseline::Absent,
                     ),
                     None => (
                         None,
@@ -767,6 +780,7 @@ impl FsService {
                             "No pre-turn snapshot for this file. The daemon records snapshots when a turn's file tools first report the path."
                                 .into(),
                         ),
+                        DiffBaseline::Unavailable,
                     ),
                 };
                 let before_text = before.as_deref().and_then(text::decode);
@@ -788,6 +802,8 @@ impl FsService {
                     } else {
                         note
                     },
+                    old_path: None,
+                    baseline: Some(baseline),
                 })
             }
             DiffAgainst::Base { base } => {
@@ -798,15 +814,15 @@ impl FsService {
                 let info = git_diff::resolve_base(&root, base.as_deref())?;
                 let repo_rel = git_diff::repo_path(&root, &repo, &rel_path);
                 let mut too_large = working.too_large;
-                let range = [&info.merge_base[..]];
-                let (before, _) = blob_following_rename(
+                let earlier = earlier_side(
                     &root,
                     &repo,
                     &info.merge_base,
-                    &range,
+                    &[&[&info.merge_base[..]]],
                     &repo_rel,
                     &mut too_large,
                 )?;
+                let before = earlier.bytes;
                 let before_text = before.as_deref().and_then(text::decode);
                 let binary = working.binary
                     || before
@@ -815,7 +831,7 @@ impl FsService {
                         .unwrap_or(false);
                 let note = if too_large {
                     Some("This file is too large to diff.".into())
-                } else if before.is_none() {
+                } else if earlier.baseline == DiffBaseline::Absent {
                     Some("No base version: the file is new since the merge base.".into())
                 } else if !working.present {
                     Some("This file was deleted since the merge base.".into())
@@ -831,6 +847,8 @@ impl FsService {
                     binary,
                     too_large,
                     note,
+                    old_path: earlier.old_path,
+                    baseline: Some(earlier.baseline),
                 })
             }
             DiffAgainst::Commit { sha } => {
@@ -844,15 +862,15 @@ impl FsService {
                 // A commit review shows the commit's own blobs. The working
                 // tree may be any size; it is not part of this answer.
                 let mut too_large = false;
-                let range = [&parent[..], &full[..]];
-                let (before, _) = blob_following_rename(
+                let earlier = earlier_side(
                     &root,
                     &repo,
                     &parent,
-                    &range,
+                    &[&[&parent[..], &full[..]]],
                     &repo_rel,
                     &mut too_large,
                 )?;
+                let before = earlier.bytes;
                 let committed = match git_diff::blob_at(&repo, &full, &repo_rel)? {
                     git_diff::Blob::Bytes(bytes) => Some(bytes),
                     git_diff::Blob::TooLarge => {
@@ -874,11 +892,11 @@ impl FsService {
                 let root_commit = parent == git_diff::EMPTY_TREE;
                 let note = if too_large {
                     Some("This file is too large to diff.".into())
-                } else if before.is_none() && committed.is_none() {
+                } else if earlier.baseline == DiffBaseline::Absent && committed.is_none() {
                     Some("This commit does not change this path.".into())
-                } else if before.is_none() && root_commit {
+                } else if earlier.baseline == DiffBaseline::Absent && root_commit {
                     Some("The root commit adds this file.".into())
-                } else if before.is_none() {
+                } else if earlier.baseline == DiffBaseline::Absent {
                     Some("Added by this commit.".into())
                 } else if committed.is_none() {
                     Some("Deleted by this commit.".into())
@@ -894,6 +912,8 @@ impl FsService {
                     binary,
                     too_large,
                     note,
+                    old_path: earlier.old_path,
+                    baseline: Some(earlier.baseline),
                 })
             }
         }
@@ -1281,107 +1301,78 @@ fn working_side(path: Option<&Path>) -> WorkingSide {
     }
 }
 
-/// Reads a path from a tree, following a detected rename.
-///
-/// A renamed file has no blob under its new name at the base, so the review
-/// would otherwise look like the file was newly added. When git reports the
-/// rename in `range`, the old path supplies the real base content, and its
-/// workspace-relative name comes back beside the bytes.
-///
-/// The old path is held to the same boundary as every other read: a file moved
-/// into the workspace from elsewhere in the repository reads as added, never
-/// as the contents of a path outside the workspace.
-fn blob_following_rename(
-    workspace: &Path,
-    repo: &Path,
-    rev: &str,
-    range: &[&str],
-    repo_rel: &str,
-    too_large: &mut bool,
-) -> Result<(Option<Vec<u8>>, Option<String>), FsError> {
-    match git_diff::blob_at(repo, rev, repo_rel)? {
-        git_diff::Blob::Bytes(bytes) => Ok((Some(bytes), None)),
-        git_diff::Blob::TooLarge => {
-            *too_large = true;
-            Ok((None, None))
-        }
-        git_diff::Blob::Missing => {
-            let Some(old) = git_diff::renamed_from_range(repo, range, repo_rel) else {
-                return Ok((None, None));
-            };
-            let Some(shown) = git_diff::workspace_path_of(workspace, repo, &old) else {
-                return Ok((None, None));
-            };
-            match git_diff::blob_at(repo, rev, &old)? {
-                git_diff::Blob::Bytes(bytes) => Ok((Some(bytes), Some(shown))),
-                git_diff::Blob::TooLarge => {
-                    *too_large = true;
-                    Ok((None, Some(shown)))
-                }
-                git_diff::Blob::Missing => Ok((None, None)),
-            }
+/// The earlier side of one file in a comparison: its bytes, the path it was
+/// renamed from, and whether it existed at all.
+struct EarlierSide {
+    bytes: Option<Vec<u8>>,
+    /// Workspace-relative, and only for a rename inside the workspace.
+    old_path: Option<String>,
+    baseline: DiffBaseline,
+}
+
+impl EarlierSide {
+    fn absent() -> Self {
+        Self {
+            bytes: None,
+            old_path: None,
+            baseline: DiffBaseline::Absent,
         }
     }
 }
 
-/// Added and removed line counts between two texts.
+/// Reads a path from a tree, following a detected rename.
 ///
-/// Uses an LCS for ordinary files and a multiset comparison for very large
-/// ones, where the quadratic table would cost more than the number is worth.
-pub fn count_line_delta(before: &str, after: &str) -> (u32, u32) {
-    let left: Vec<&str> = before.lines().collect();
-    let right: Vec<&str> = after.lines().collect();
-    if left == right {
-        return (0, 0);
+/// A renamed file has no blob under its new name at the base, so the review
+/// would otherwise look like the file was newly added. When git reports the
+/// rename in one of `ranges` (asked in order), the old path supplies the real
+/// base content. The rename rule is the file list's
+/// (`git_diff::bounded_rename`): an old path outside the workspace is not
+/// followed, so the file reads as added and nothing outside is read.
+fn earlier_side(
+    workspace: &Path,
+    repo: &Path,
+    rev: &str,
+    ranges: &[&[&str]],
+    repo_rel: &str,
+    too_large: &mut bool,
+) -> Result<EarlierSide, FsError> {
+    let present = |blob: git_diff::Blob, too_large: &mut bool, old_path: Option<String>| match blob
+    {
+        git_diff::Blob::Bytes(bytes) => Some(EarlierSide {
+            bytes: Some(bytes),
+            old_path,
+            baseline: DiffBaseline::Present,
+        }),
+        git_diff::Blob::TooLarge => {
+            *too_large = true;
+            Some(EarlierSide {
+                bytes: None,
+                old_path,
+                baseline: DiffBaseline::Present,
+            })
+        }
+        git_diff::Blob::Missing => None,
+    };
+    if let Some(side) = present(git_diff::blob_at(repo, rev, repo_rel)?, too_large, None) {
+        return Ok(side);
     }
-    if left.len().saturating_mul(right.len()) > 2_250_000 {
-        let mut counts: BTreeMap<&str, i64> = BTreeMap::new();
-        for line in &left {
-            *counts.entry(line).or_default() -= 1;
+    for range in ranges {
+        let Some(old) = git_diff::renamed_from_range(repo, range, repo_rel) else {
+            continue;
+        };
+        let Some(shown) = git_diff::bounded_rename(workspace, repo, &old) else {
+            return Ok(EarlierSide::absent());
+        };
+        if let Some(side) = present(git_diff::blob_at(repo, rev, &old)?, too_large, Some(shown)) {
+            return Ok(side);
         }
-        for line in &right {
-            *counts.entry(line).or_default() += 1;
-        }
-        let mut added = 0u32;
-        let mut removed = 0u32;
-        for delta in counts.values() {
-            if *delta > 0 {
-                added += *delta as u32;
-            } else {
-                removed += (-*delta) as u32;
-            }
-        }
-        return (added, removed);
     }
-
-    let mut previous = vec![0usize; right.len() + 1];
-    let mut current = vec![0usize; right.len() + 1];
-    for left_line in &left {
-        for (index, right_line) in right.iter().enumerate() {
-            current[index + 1] = if left_line == right_line {
-                previous[index] + 1
-            } else {
-                current[index].max(previous[index + 1])
-            };
-        }
-        std::mem::swap(&mut previous, &mut current);
-        current.fill(0);
-    }
-    let common = previous[right.len()] as u32;
-    (right.len() as u32 - common, left.len() as u32 - common)
+    Ok(EarlierSide::absent())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn line_delta_counts_additions_and_removals() {
-        assert_eq!(count_line_delta("a\nb\n", "a\nb\n"), (0, 0));
-        assert_eq!(count_line_delta("a\nb\n", "a\nc\n"), (1, 1));
-        assert_eq!(count_line_delta("a\n", "a\nb\n"), (1, 0));
-        assert_eq!(count_line_delta("a\nb\n", "a\n"), (0, 1));
-    }
 
     #[test]
     fn relative_paths_use_forward_slashes() {
