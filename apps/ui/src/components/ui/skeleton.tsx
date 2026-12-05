@@ -137,13 +137,25 @@ function SkeletonFields({
             <Skeleton width={width} height={10} />
             <Skeleton width="72%" height={8} />
           </div>
-          {control === "button" ? <Skeleton shape="block" width={72} height={28} /> : null}
+          {/* Controls sit in `.ctl` like the real ones, so the responsive row
+              rules (stacking, the lone-switch row on a phone) apply alike. */}
+          {control === "button" ? (
+            <div className="ctl" style={{ flex: "0 1 auto" }}>
+              <Skeleton shape="block" width={72} height={28} />
+            </div>
+          ) : null}
           {control === "input" ? (
             <div className="ctl">
               <Skeleton shape="block" width="100%" height={30} />
             </div>
           ) : null}
-          {control === "switch" ? <Skeleton shape="block" className="q-skel-switch" /> : null}
+          {control === "switch" ? (
+            <div className="ctl" style={{ flex: "0 1 auto" }}>
+              <span data-slot="switch-skeleton">
+                <Skeleton shape="block" className="q-skel-switch" />
+              </span>
+            </div>
+          ) : null}
         </div>
       ))}
     </>

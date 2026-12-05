@@ -68,10 +68,15 @@ describe("LoadingState", () => {
 });
 
 describe("skeleton shapes", () => {
-  it("draws settings rows with the control the real row has", () => {
+  it("draws settings rows with the control the real row has, inside .ctl", () => {
     const { container } = render(<SkeletonFields rows={3} control="switch" />);
     expect(container.querySelectorAll(".q-field")).toHaveLength(3);
-    expect(container.querySelectorAll(".q-skel-switch")).toHaveLength(3);
+    // The phone lone-switch rule matches `.q-field > .ctl > [data-slot=switch-skeleton]`.
+    expect(
+      container.querySelectorAll('.q-field > .ctl > [data-slot="switch-skeleton"] .q-skel-switch'),
+    ).toHaveLength(3);
+    const buttons = render(<SkeletonFields rows={2} />).container;
+    expect(buttons.querySelectorAll(".q-field > .lab + .ctl > .q-skel")).toHaveLength(2);
   });
 
   it("gives a reading switch the switch's own footprint and place in the row", () => {
