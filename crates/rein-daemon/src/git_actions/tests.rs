@@ -219,11 +219,16 @@ fn status_counts_staged_unstaged_and_untracked_paths() {
     assert!(status.is_dirty());
     assert_eq!(status.operation, None);
     assert_eq!(status.default_branch.as_deref(), Some("main"));
-    assert_eq!(
-        status.ahead_of_default, None,
-        "the default branch is not compared with itself"
-    );
-    assert_eq!(status.push_remote, None, "a repository without a remote");
+    assert_eq!(status.push_target, None, "a repository without a remote");
+}
+
+/// The ahead-of-default count of a status's push target.
+fn ahead_of_default(repo: &Repo) -> Option<u32> {
+    status_blocking(repo.path())
+        .expect("status")
+        .push_target
+        .expect("a push target")
+        .ahead_of_default
 }
 
 #[test]
@@ -233,9 +238,7 @@ fn status_counts_commits_ahead_of_the_default_branch_without_an_upstream() {
     repo.git(&["fetch", "origin"]);
     repo.git(&["switch", "-c", "feature/widget"]);
     assert_eq!(
-        status_blocking(repo.path())
-            .expect("status")
-            .ahead_of_default,
+        ahead_of_default(&repo),
         Some(0),
         "a fresh branch has nothing a pull request could carry"
     );
@@ -250,8 +253,11 @@ fn status_counts_commits_ahead_of_the_default_branch_without_an_upstream() {
         status.ahead, 0,
         "ahead follows the upstream, and there is none"
     );
-    assert_eq!(status.ahead_of_default, Some(2));
-    assert_eq!(status.push_remote.as_deref(), Some("origin"));
+    let target = status.push_target.expect("a push target");
+    assert_eq!(target.ahead_of_default, Some(2));
+    assert_eq!(target.remote, "origin");
+    assert!(!target.remote_branch_exists);
+    assert_eq!(target.default_branch.as_deref(), Some("main"));
 
     // The forge's copy of main is the base: a local main that moved ahead
     // without being pushed does not hide the branch's own commits.
@@ -259,12 +265,7 @@ fn status_counts_commits_ahead_of_the_default_branch_without_an_upstream() {
     repo.write("b.txt", "local only\n");
     repo.git(&["commit", "-am", "Local main"]);
     repo.git(&["switch", "feature/widget"]);
-    assert_eq!(
-        status_blocking(repo.path())
-            .expect("status")
-            .ahead_of_default,
-        Some(2)
-    );
+    assert_eq!(ahead_of_default(&repo), Some(2));
     drop(bare);
 }
 
@@ -275,7 +276,7 @@ fn status_has_no_count_against_the_default_branch_on_a_detached_head() {
     repo.git(&["checkout", "--detach", &head]);
     let status = status_blocking(repo.path()).expect("status");
     assert_eq!(status.branch, None);
-    assert_eq!(status.ahead_of_default, None);
+    assert_eq!(status.push_target, None);
 }
 
 #[test]
@@ -1841,6 +1842,7 @@ fn a_pinned_target_matches_until_the_branch_or_push_remote_moves() {
     let pinned = GitTarget {
         branch: "feature".into(),
         push_remote: Some("origin".into()),
+        push_url: None,
     };
     check_target(repo.path(), &pinned, "pushed").expect("the workspace matches");
 
@@ -1853,6 +1855,7 @@ fn a_pinned_target_matches_until_the_branch_or_push_remote_moves() {
     let work = GitTarget {
         branch: "feature".into(),
         push_remote: Some("work".into()),
+        push_url: None,
     };
     check_target(repo.path(), &work, "pushed").expect("work is the push remote");
     repo.git(&["config", "branch.feature.remote", "mirror"]);
@@ -1882,7 +1885,7 @@ fn status_counts_remotes_so_several_without_origin_is_not_no_remote() {
     repo.git(&["remote", "add", "a", a.path().to_str().unwrap()]);
     repo.git(&["remote", "add", "b", b.path().to_str().unwrap()]);
     let status = status_blocking(repo.path()).expect("status");
-    assert_eq!(status.push_remote, None);
+    assert_eq!(status.push_target, None);
     assert_eq!(status.remote_count, Some(2));
     assert_eq!(
         status_blocking(Repo::new().path())
@@ -1933,4 +1936,195 @@ fn pull_request_input_lists_subjects_newest_first_for_the_fallback() {
         body.starts_with("## Commits\n\n- First\n- Second"),
         "{body}"
     );
+}
+
+/// A status with its push target's forge repository named, as the daemon
+/// answers `GitStatus`, with github.com known.
+fn status_with_repo(repo: &Repo) -> GitThreadStatus {
+    let mut hosts = rein_forge::ForgeHosts::empty();
+    hosts.insert(
+        "github.com",
+        rein_protocol::ForgeKind::GitHub,
+        "https://github.com",
+    );
+    let mut status = status_blocking(repo.path()).expect("status");
+    if let Some(target) = status.push_target.as_mut() {
+        resolve_push_repo(repo.path(), target, &hosts);
+    }
+    status
+}
+
+#[test]
+fn a_remote_that_fetches_the_parent_and_pushes_to_a_fork_names_the_fork() {
+    let repo = Repo::new();
+    repo.git(&[
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/acme/parent.git",
+    ]);
+    repo.git(&[
+        "remote",
+        "set-url",
+        "--push",
+        "origin",
+        "https://github.com/alice/fork.git",
+    ]);
+    repo.git(&["switch", "-c", "feature"]);
+    let target = status_with_repo(&repo).push_target.expect("a push target");
+    assert_eq!(target.remote, "origin");
+    assert_eq!(target.url, "https://github.com/alice/fork.git");
+    let repo_ref = target.repo.expect("a forge repository");
+    assert_eq!(
+        (repo_ref.owner.as_str(), repo_ref.repo.as_str()),
+        ("alice", "fork"),
+        "the pull request opens where the branch is pushed, not on the fetch URL's repository"
+    );
+
+    // A pinned chain refuses once the same remote name pushes elsewhere.
+    let pinned = GitTarget {
+        branch: "feature".into(),
+        push_remote: Some("origin".into()),
+        push_url: Some(target.url),
+    };
+    check_target(repo.path(), &pinned, "pushed").expect("unchanged");
+    repo.git(&[
+        "remote",
+        "set-url",
+        "--push",
+        "origin",
+        "https://github.com/acme/parent.git",
+    ]);
+    let error = check_target(repo.path(), &pinned, "pushed").expect_err("the push URL moved");
+    assert!(
+        error
+            .to_string()
+            .contains("origin now pushes to https://github.com/acme/parent.git"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_rewrite_to_a_local_transport_keeps_the_configured_repository() {
+    let (repo, bare) = repo_with_remote();
+    repo.git(&[
+        "remote",
+        "set-url",
+        "origin",
+        "https://github.com/acme/widget.git",
+    ]);
+    repo.git(&[
+        "config",
+        &format!("url.{}.pushInsteadOf", bare.path().to_str().unwrap()),
+        "https://github.com/acme/widget.git",
+    ]);
+    repo.git(&["switch", "-c", "feature"]);
+    let target = status_with_repo(&repo).push_target.expect("a push target");
+    assert_eq!(
+        target.url,
+        bare.path().to_str().unwrap(),
+        "git's own push URL"
+    );
+    assert_eq!(target.repo.map(|repo| repo.repo), Some("widget".to_owned()));
+}
+
+#[test]
+fn the_default_branch_comes_from_the_push_remotes_head_even_when_it_is_not_origin() {
+    // A clone whose remote is called `work` and whose default is `trunk`,
+    // with no main or master anywhere.
+    let source = tempfile::tempdir().expect("source");
+    let git_in = |dir: &Path, args: &[&str]| {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .expect("git");
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git_in(source.path(), &["init", "-b", "trunk"]);
+    git_in(source.path(), &["config", "user.name", "rein test"]);
+    git_in(
+        source.path(),
+        &["config", "user.email", "test@example.invalid"],
+    );
+    git_in(source.path(), &["config", "commit.gpgsign", "false"]);
+    std::fs::write(source.path().join("a.txt"), "one\n").expect("write");
+    git_in(source.path(), &["add", "a.txt"]);
+    git_in(source.path(), &["commit", "-m", "Initial commit"]);
+    let parent = tempfile::tempdir().expect("clone parent");
+    let clone = parent.path().join("clone");
+    let output = Command::new("git")
+        .args(["clone", "--origin", "work"])
+        .arg(source.path())
+        .arg(&clone)
+        .output()
+        .expect("clone");
+    assert!(output.status.success());
+
+    let status = status_blocking(&clone).expect("status");
+    assert_eq!(status.branch.as_deref(), Some("trunk"));
+    let target = status.push_target.expect("a push target");
+    assert_eq!(target.remote, "work");
+    assert_eq!(
+        target.default_branch.as_deref(),
+        Some("trunk"),
+        "read from work/HEAD, so pushing trunk is known to push the default branch"
+    );
+    assert_eq!(target.ahead_of_default, None, "the default branch itself");
+}
+
+#[test]
+fn push_readiness_follows_the_same_name_remote_branch_not_the_tracking_upstream() {
+    let (repo, bare) = repo_with_remote();
+    repo.git(&["push", "-q", "origin", "main"]);
+    repo.git(&["switch", "-c", "feature"]);
+    repo.write("a.txt", "feature\n");
+    repo.git(&["commit", "-qam", "Feature"]);
+    repo.git(&["push", "-q", "-u", "origin", "feature"]);
+    // The branch tracks origin/main, and main moves on the remote.
+    repo.git(&["fetch", "-q", "origin"]);
+    repo.git(&["branch", "--set-upstream-to=origin/main"]);
+    advance_remote(&bare);
+    repo.git(&["fetch", "-q", "origin"]);
+
+    let status = status_blocking(repo.path()).expect("status");
+    assert_eq!(status.upstream.as_deref(), Some("origin/main"));
+    assert_eq!(status.behind, 1, "behind its tracking upstream");
+    let target = status.push_target.expect("a push target");
+    assert!(target.remote_branch_exists);
+    assert_eq!(
+        (target.ahead, target.behind),
+        (0, 0),
+        "origin/feature, where the push lands, is level"
+    );
+
+    repo.write("a.txt", "more\n");
+    repo.git(&["commit", "-qam", "More"]);
+    let target = status_blocking(repo.path())
+        .expect("status")
+        .push_target
+        .expect("a push target");
+    assert_eq!((target.ahead, target.behind), (1, 0), "one commit to push");
+    // And the push itself agrees: it lands on origin/feature.
+    let pushed = push_blocking(repo.path(), true).expect("push");
+    assert_eq!(pushed.remote_branch, "origin/feature");
+}
+
+#[test]
+fn a_commit_only_pin_ignores_the_remote() {
+    let (repo, _bare) = repo_with_remote();
+    repo.git(&["switch", "-c", "feature"]);
+    let pinned = GitTarget {
+        branch: "feature".into(),
+        push_remote: None,
+        push_url: None,
+    };
+    repo.git(&["remote", "remove", "origin"]);
+    check_target(repo.path(), &pinned, "committed").expect("a commit needs no remote");
 }

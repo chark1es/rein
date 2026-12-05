@@ -674,7 +674,8 @@ result: GitCommitResult, } | { "type": "git_pushed",
  */
 result: GitPushResult, } | { "type": "generated_commit_message", 
 /**
- * The message, or an empty string when the mode is Off.
+ * The message: a model's, plain words from the change (`fallback`),
+ * or an empty string when the mode is Off and no fallback was asked.
  */
 message: string, 
 /**

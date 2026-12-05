@@ -1055,17 +1055,14 @@ impl ForgeService {
     ) -> Result<ForgePullRequest, ForgeServiceError> {
         let snapshot = manager.get_thread(thread_id, 0).await?;
         let workspace = PathBuf::from(&snapshot.summary.workspace_path);
-        let remotes = detect_repos(&workspace, &self.hosts)?;
         if let Some(expect) = expect {
-            pinned_remote(&remotes, repo.as_ref(), expect)?;
-            let workspace = workspace.clone();
-            let expect = expect.clone();
-            tokio::task::spawn_blocking(move || {
-                crate::git_actions::check_target(&workspace, &expect, "pushed or opened")
-            })
-            .await
-            .map_err(|error| ForgeServiceError::Local(format!("git check failed: {error}")))??;
+            return self
+                .open_pinned_pr(
+                    &workspace, thread_id, repo, title, body, base, draft, expect,
+                )
+                .await;
         }
+        let remotes = detect_repos(&workspace, &self.hosts)?;
         let repo = match repo {
             Some(repo) => repo,
             None => remotes
@@ -1104,6 +1101,94 @@ impl ForgeService {
             json!({"base": base, "thread": thread_id.as_ref(), "draft": draft}),
         );
         Ok(pr)
+    }
+
+    /// Opens a pull request for a pinned chain: on the forge repository the
+    /// pinned remote's effective push URL names, after the same push the
+    /// chain made, and only while the workspace still matches the pin.
+    ///
+    /// The repository is never taken from a separately detected remote (a
+    /// remote's fetch URL can name the parent while it pushes to a fork), so
+    /// the branch is published to one repository and the request opens there.
+    #[allow(clippy::too_many_arguments)]
+    async fn open_pinned_pr(
+        &self,
+        workspace: &Path,
+        thread_id: &ThreadId,
+        repo: Option<ForgeRepoRef>,
+        title: &str,
+        body: &str,
+        base: &str,
+        draft: bool,
+        expect: &rein_protocol::GitTarget,
+    ) -> Result<ForgePullRequest, ForgeServiceError> {
+        let push_remote = expect.push_remote.clone().ok_or_else(|| {
+            ForgeError::InvalidRequest(
+                "a pull request needs the remote its branch is pushed to".into(),
+            )
+        })?;
+        let pinned = {
+            let workspace = workspace.to_path_buf();
+            let expect = expect.clone();
+            let hosts = self.hosts.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::git_actions::check_target(&workspace, &expect, "pushed or opened")?;
+                let mut target =
+                    crate::git_actions::push_target_blocking(&workspace, &expect.branch)
+                        .ok_or_else(|| {
+                            crate::git_actions::GitActionError::Conflict(format!(
+                                "{} has no remote to push to, so nothing was pushed or opened",
+                                expect.branch
+                            ))
+                        })?;
+                crate::git_actions::resolve_push_repo(&workspace, &mut target, &hosts);
+                Ok::<_, crate::git_actions::GitActionError>(target)
+            })
+            .await
+            .map_err(|error| ForgeServiceError::Local(format!("git check failed: {error}")))??
+        };
+        let pinned_repo = pinned.repo.clone().ok_or_else(|| {
+            ForgeError::Conflict(format!(
+                "{push_remote} pushes to {}, which is not a supported forge repository; nothing was pushed or opened",
+                pinned.url
+            ))
+        })?;
+        if let Some(asked) = &repo
+            && asked != &pinned_repo
+        {
+            return Err(ForgeError::Conflict(format!(
+                "{}/{} is not where {} pushes ({push_remote} pushes to {}/{}); nothing was pushed or opened",
+                asked.owner, asked.repo, expect.branch, pinned_repo.owner, pinned_repo.repo
+            ))
+            .into());
+        }
+        let (account, client) = self.resolve_client(None, &pinned_repo)?;
+        let pr = self
+            .open_pr_in(
+                workspace,
+                pinned_repo.clone(),
+                &push_remote,
+                title,
+                body,
+                base,
+                draft,
+                client.as_ref(),
+            )
+            .await?;
+        self.watch(&account, &pinned_repo, pr.summary.number);
+        self.audit.record(
+            "pr.opened",
+            &account,
+            &pinned_repo,
+            pr.summary.number,
+            json!({"base": base, "thread": thread_id.as_ref(), "draft": draft}),
+        );
+        Ok(pr)
+    }
+
+    /// The forge host table, for naming a push URL's repository.
+    pub fn hosts(&self) -> ForgeHosts {
+        self.hosts.clone()
     }
 
     /// Pushes when the remote needs it, then opens the PR with `client`.
@@ -1551,34 +1636,6 @@ fn checks_signature(checks: &ForgeChecks) -> String {
     signature
 }
 
-/// With a pinned chain, the repository a pull request opens on must be the
-/// forge repository of the remote the chain pushes to. Otherwise one click
-/// would publish the branch to two repositories (and move its upstream), so
-/// the open is refused before anything is pushed.
-fn pinned_remote(
-    remotes: &[ForgeRemote],
-    repo: Option<&ForgeRepoRef>,
-    expect: &rein_protocol::GitTarget,
-) -> Result<(), ForgeError> {
-    let Some(push_remote) = expect.push_remote.as_deref() else {
-        return Ok(());
-    };
-    let remote = match repo {
-        Some(repo) => remotes.iter().find(|remote| &remote.repo == repo),
-        None => remotes.first(),
-    };
-    match remote {
-        Some(remote) if remote.remote == push_remote => Ok(()),
-        Some(remote) => Err(ForgeError::Conflict(format!(
-            "{}/{} is on the remote {}, but {} pushes to {push_remote}; nothing was pushed or opened",
-            remote.repo.owner, remote.repo.repo, remote.remote, expect.branch
-        ))),
-        None => Err(ForgeError::Conflict(format!(
-            "no supported forge repository is on the remote {push_remote}; nothing was pushed or opened"
-        ))),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2015,9 +2072,10 @@ mod tests {
         let status = crate::git_actions::status_blocking(repo_dir.path()).expect("status");
         assert!(status.is_dirty());
         assert_eq!(status.upstream, None);
-        assert_eq!(status.push_remote.as_deref(), Some("origin"));
+        let target = status.push_target.clone().expect("a push target");
+        assert_eq!(target.remote, "origin");
         assert_eq!(status.default_branch.as_deref(), Some("main"));
-        assert_eq!(status.ahead_of_default, Some(0));
+        assert_eq!(target.ahead_of_default, Some(0));
 
         // Commit everything, as the button does (tracked and new files).
         let committed =
@@ -2025,7 +2083,14 @@ mod tests {
                 .expect("commit");
         assert_eq!(committed.subject, "Grow the widget");
         assert!(!committed.status.is_dirty());
-        assert_eq!(committed.status.ahead_of_default, Some(1));
+        assert_eq!(
+            committed
+                .status
+                .push_target
+                .as_ref()
+                .and_then(|target| target.ahead_of_default),
+            Some(1)
+        );
 
         // Push with an upstream.
         let pushed = crate::git_actions::push_blocking(repo_dir.path(), true).expect("push");

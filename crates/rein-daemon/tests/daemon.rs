@@ -6673,14 +6673,14 @@ async fn a_pinned_git_chain_refuses_every_write_once_the_workspace_moves() {
                 &format!("https://forge.test/acme/{slug}.git"),
             ],
         );
+        // Pushes travel to a local bare repository; the configured URL
+        // still names the forge repository.
         git_in(
             repo.path(),
             &[
-                "remote",
-                "set-url",
-                "--push",
-                name,
-                &format!("file://{}", bare.to_str().unwrap()),
+                "config",
+                &format!("url.file://{}.pushInsteadOf", bare.to_str().unwrap()),
+                &format!("https://forge.test/acme/{slug}.git"),
             ],
         );
     }
@@ -6731,11 +6731,18 @@ async fn a_pinned_git_chain_refuses_every_write_once_the_workspace_moves() {
         ResponseBody::GitStatus { status } => status,
         other => panic!("unexpected status response: {other:?}"),
     };
-    assert_eq!(status.push_remote.as_deref(), Some("z-work"));
     assert_eq!(status.remote_count, Some(2));
+    let target = status.push_target.expect("a push target");
+    assert_eq!(target.remote, "z-work");
+    assert_eq!(
+        target.repo.as_ref().map(|repo| repo.repo.as_str()),
+        Some("widget"),
+        "the repository the push goes to"
+    );
     let pinned = rein_protocol::GitTarget {
         branch: "feature".into(),
-        push_remote: Some("z-work".into()),
+        push_remote: Some(target.remote.clone()),
+        push_url: Some(target.url.clone()),
     };
 
     // A pull request on the mirror's repository is refused before any push.
@@ -6757,7 +6764,13 @@ async fn a_pinned_git_chain_refuses_every_write_once_the_workspace_moves() {
         })
         .await
         .expect_err("the mirror is not where the branch pushes");
-    assert!(refused.message.contains("a-mirror"), "{}", refused.message);
+    assert!(
+        refused
+            .message
+            .contains("acme/mirror is not where feature pushes"),
+        "{}",
+        refused.message
+    );
     let mirror_feature = std::process::Command::new("git")
         .arg("--git-dir")
         .arg(mirror.path())
@@ -6818,6 +6831,168 @@ async fn a_pinned_git_chain_refuses_every_write_once_the_workspace_moves() {
         .output()
         .expect("rev-parse");
     assert!(!work_main.status.success(), "main was not pushed");
+
+    daemon.stop().await;
+}
+
+/// The git button asks for text with a fallback. With no model able to write
+/// it (here: generation Off) the daemon answers with plain words from the
+/// change and says so; without the fallback it still answers empty; and a
+/// model that was asked and refused is reported, never papered over.
+#[tokio::test]
+async fn git_text_falls_back_to_plain_words_only_when_no_model_can_write() {
+    use rein_protocol::{
+        SourceControlModelMode, SourceControlModelSetting, TextGenerationSettings,
+        TextGeneratorDraft, TextGeneratorKind, TitleModelSetting,
+    };
+    use wiremock::matchers::method;
+    use wiremock::{Mock, ResponseTemplate};
+
+    // A text generator whose provider refuses its key.
+    let server = wiremock::MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
+            "error": { "message": "bad key" }
+        })))
+        .mount(&server)
+        .await;
+    let support = tempfile::tempdir().expect("support dir");
+    let service = Arc::new(
+        rein_daemon::text_generation::TextGenerationService::open(support.path())
+            .expect("open text generation")
+            .with_file_keys()
+            .expect("file keys"),
+    );
+    let generator = service
+        .add_generator(TextGeneratorDraft {
+            name: "Refuses its key".into(),
+            kind: TextGeneratorKind::OpenAiCompatible,
+            base_url: format!("{}/v1", server.uri()),
+            model: "tiny-model".into(),
+            api_key: None,
+        })
+        .await
+        .expect("add generator");
+    service
+        .set_settings(TextGenerationSettings {
+            title: TitleModelSetting::off(),
+            source_control: SourceControlModelSetting::off(),
+        })
+        .await
+        .expect("messages off");
+    let daemon = boot_inner_with_text_generation(
+        ThreadManagerOptions::default(),
+        FakeHarness::new(),
+        true,
+        Some(Arc::clone(&service)),
+    )
+    .await;
+    let host = host_id_for(&daemon).await;
+    let mut client = Client::connect(&daemon).await;
+    client.hello().await;
+
+    // A branch with two commits ahead of main and one uncommitted change.
+    let repo = git_repo();
+    git_in(repo.path(), &["switch", "-c", "feature"]);
+    std::fs::write(repo.path().join("a.txt"), "first\n").expect("write");
+    git_in(repo.path(), &["commit", "-am", "First change"]);
+    std::fs::write(repo.path().join("a.txt"), "second\n").expect("write");
+    git_in(repo.path(), &["commit", "-am", "Second change"]);
+    std::fs::write(repo.path().join("b.txt"), "dirty\n").expect("write");
+
+    let summary = create_in_workspace(
+        &mut client,
+        host,
+        repo.path().to_str().unwrap(),
+        "Grow the widget",
+        HarnessKind::ClaudeCode,
+        "fake-model",
+    )
+    .await;
+    client.wait_for_turn_completed().await;
+
+    let commit_text = |fallback: bool| ClientRequest::GenerateGitCommitMessage {
+        thread_id: summary.thread_id.clone(),
+        include_unstaged: true,
+        paths: None,
+        fallback,
+    };
+    match client.request(commit_text(true)).await.expect("fallback") {
+        ResponseBody::GeneratedCommitMessage { message, fallback } => {
+            assert_eq!(message, "Update b.txt");
+            assert!(fallback, "the reply says the words are plain");
+        }
+        other => panic!("unexpected response: {other:?}"),
+    }
+    match client.request(commit_text(false)).await.expect("off") {
+        ResponseBody::GeneratedCommitMessage { message, fallback } => {
+            assert_eq!(message, "", "the panel's Generate still leaves it empty");
+            assert!(!fallback);
+        }
+        other => panic!("unexpected response: {other:?}"),
+    }
+
+    match client
+        .request(ClientRequest::GeneratePullRequestText {
+            thread_id: summary.thread_id.clone(),
+            base: Some("main".into()),
+            fallback: true,
+        })
+        .await
+        .expect("fallback")
+    {
+        ResponseBody::GeneratedPullRequestText {
+            title,
+            body,
+            fallback,
+        } => {
+            assert!(fallback);
+            assert_eq!(
+                title, "Grow the widget",
+                "several commits take the thread title"
+            );
+            assert!(
+                body.starts_with("## Commits\n\n- First change\n- Second change"),
+                "{body}"
+            );
+        }
+        other => panic!("unexpected response: {other:?}"),
+    }
+
+    // A model that is asked and refuses is an error, fallback or not.
+    service
+        .set_settings(TextGenerationSettings {
+            title: TitleModelSetting::off(),
+            source_control: SourceControlModelSetting {
+                mode: SourceControlModelMode::TextGenerator,
+                generator_id: Some(generator.id.clone()),
+                ..SourceControlModelSetting::off()
+            },
+        })
+        .await
+        .expect("use the generator");
+    let refused = client
+        .request(commit_text(true))
+        .await
+        .expect_err("the provider refused its key");
+    assert!(
+        refused.message.contains("rejected its key"),
+        "{}",
+        refused.message
+    );
+    let refused = client
+        .request(ClientRequest::GeneratePullRequestText {
+            thread_id: summary.thread_id.clone(),
+            base: Some("main".into()),
+            fallback: true,
+        })
+        .await
+        .expect_err("the provider refused its key");
+    assert!(
+        refused.message.contains("rejected its key"),
+        "{}",
+        refused.message
+    );
 
     daemon.stop().await;
 }

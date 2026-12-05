@@ -430,7 +430,7 @@
   },
   "sourceControl": {
     "title": "Source control & issues",
-    "lead": "Commit messages and pull request text can be written by a model when you ask for them. A request you write yourself is never replaced, and Generate never commits or opens anything. Linear teams are chosen per project below.",
+    "lead": "A model writes commit messages and pull request text when you click Generate and when the git button runs; by default it is the thread's own agent. With no model available, the git button writes plain words from the change instead. A message you write yourself is never replaced, and Generate never commits or opens anything. Linear teams are chosen per project below.",
     "readingSetting": "Reading the setting…",
     "messages": "Commit & PR messages",
     "modeLabel": "Commit and pull request model",

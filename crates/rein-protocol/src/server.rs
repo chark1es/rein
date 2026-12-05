@@ -728,9 +728,11 @@ pub enum ResponseBody {
         /// The branch, its upstream and the fresh status.
         result: crate::git_actions::GitPushResult,
     },
-    /// A generated commit message. Empty when generation is off.
+    /// A generated commit message. Empty when generation is off and the
+    /// request asked for no fallback.
     GeneratedCommitMessage {
-        /// The message, or an empty string when the mode is Off.
+        /// The message: a model's, plain words from the change (`fallback`),
+        /// or an empty string when the mode is Off and no fallback was asked.
         message: String,
         /// The message was written from the change, not by a model, because
         /// the request asked for a fallback and no model could write it.
@@ -738,7 +740,8 @@ pub enum ResponseBody {
         #[serde(default)]
         fallback: bool,
     },
-    /// Generated pull request text. Empty when generation is off.
+    /// Generated pull request text. Empty when generation is off and the
+    /// request asked for no fallback.
     GeneratedPullRequestText {
         /// One-line title.
         title: String,

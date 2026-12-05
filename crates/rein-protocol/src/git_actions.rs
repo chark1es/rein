@@ -87,28 +87,20 @@ pub struct GitThreadStatus {
     pub operation: Option<GitOperation>,
     /// The branch a pull request should target by default.
     pub default_branch: Option<String>,
-    /// Commits on `HEAD` that the default branch lacks, counted against
-    /// `origin/<default>` when it exists and the local branch otherwise.
+    /// Where a push of the checked-out branch goes, resolved once by the
+    /// daemon: the remote, its effective push URL, the forge repository that
+    /// URL names, the same-name remote branch and that remote's default
+    /// branch. `None` with a detached `HEAD` or no remote a push would choose.
     ///
-    /// `None` when there is no default branch, no branch is checked out, the
-    /// checked-out branch is the default branch, or the count could not be
-    /// read. Unlike `ahead`, it does not need an
-    /// upstream, so a branch that was never pushed still says whether it has
-    /// anything a pull request could carry. A daemon older than the field
-    /// sends nothing, which reads as `None`.
-    #[serde(default)]
-    #[ts(optional, type = "number | null")]
-    pub ahead_of_default: Option<u32>,
-    /// The remote a push from this workspace would publish to, chosen the
-    /// way the push itself chooses it (`origin`, else the branch's remote,
-    /// else the only remote). `None` when there is no remote, several and
-    /// none of them is `origin`, or no branch is checked out. A daemon older than the field sends nothing,
-    /// which a client reads as "unknown", not as "no remote".
-    #[serde(default)]
-    #[ts(optional, type = "string | null")]
-    pub push_remote: Option<String>,
+    /// Everything a one-click chain decides (what to offer, whether to ask
+    /// before pushing the default branch, the pull request's repository and
+    /// base, the pin on every write) comes from this one record, never from
+    /// the branch's tracking upstream or a separately detected remote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub push_target: Option<GitPushTarget>,
     /// How many git remotes the workspace has, so a client can tell "no
-    /// remote" from "several and none chosen" when `push_remote` is `None`.
+    /// remote" from "several and none chosen" when `push_target` is `None`.
     /// A daemon older than the field sends nothing.
     #[serde(default)]
     #[ts(optional, type = "number | null")]
@@ -129,9 +121,52 @@ pub struct GitThreadStatus {
 pub struct GitTarget {
     /// The branch that must be checked out.
     pub branch: String,
-    /// The remote a push must go to; `None` when the chain does not push.
+    /// The remote a push must go to; `None` when the chain does not push, so
+    /// a commit-only chain is not refused over a remote it never uses.
     #[serde(default)]
     pub push_remote: Option<String>,
+    /// That remote's effective push URL (credentials redacted) as the chain
+    /// saw it. A `pushurl` or `insteadOf` changed since is refused too: the
+    /// same remote name can name another repository.
+    #[serde(default)]
+    pub push_url: Option<String>,
+}
+
+/// Where a push of the checked-out branch goes, as the daemon resolved it.
+///
+/// The push itself names `refs/heads/<branch>:refs/heads/<branch>` on
+/// `remote`, so the branch lands on the same-name branch there; `ahead` and
+/// `behind` are counted against that branch, not the tracking upstream.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct GitPushTarget {
+    /// The remote a push goes to (`origin`, else the branch's remote, else
+    /// the only remote).
+    pub remote: String,
+    /// The remote's effective push URL (`pushurl` and `insteadOf` applied),
+    /// with any credentials redacted.
+    pub url: String,
+    /// The forge repository that URL names, when it is a supported forge.
+    /// A pull request from a chain opens here and nowhere else.
+    #[serde(default)]
+    pub repo: Option<crate::forge::ForgeRepoRef>,
+    /// The branch pushed; it lands on the same name on `remote`.
+    pub branch: String,
+    /// Whether `<remote>/<branch>` is known locally (the branch was pushed).
+    pub remote_branch_exists: bool,
+    /// Commits on `HEAD` that `<remote>/<branch>` lacks; 0 when it is missing.
+    #[ts(type = "number")]
+    pub ahead: u32,
+    /// Commits on `<remote>/<branch>` that `HEAD` lacks; 0 when it is missing.
+    #[ts(type = "number")]
+    pub behind: u32,
+    /// The remote's default branch, from `<remote>/HEAD` (then `<remote>/main`
+    /// or `<remote>/master`). `None` when the remote names none: the pull
+    /// request's base is then the person's call.
+    pub default_branch: Option<String>,
+    /// Commits on `HEAD` that `<remote>/<default>` lacks. `None` on the
+    /// default branch itself or without a default branch.
+    #[ts(type = "number | null")]
+    pub ahead_of_default: Option<u32>,
 }
 
 impl GitThreadStatus {

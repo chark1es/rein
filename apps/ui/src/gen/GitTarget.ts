@@ -18,6 +18,13 @@ export type GitTarget = {
  */
 branch: string, 
 /**
- * The remote a push must go to; `None` when the chain does not push.
+ * The remote a push must go to; `None` when the chain does not push, so
+ * a commit-only chain is not refused over a remote it never uses.
  */
-push_remote: string | null, };
+push_remote: string | null, 
+/**
+ * That remote's effective push URL (credentials redacted) as the chain
+ * saw it. A `pushurl` or `insteadOf` changed since is refused too: the
+ * same remote name can name another repository.
+ */
+push_url: string | null, };

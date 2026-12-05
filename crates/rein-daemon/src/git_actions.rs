@@ -23,8 +23,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rein_protocol::{
-    GitChangeSet, GitCommitResult, GitOperation, GitPushResult, GitTarget, GitThreadStatus,
-    ProtoError, ProtoErrorCode, ThreadId,
+    GitChangeSet, GitCommitResult, GitOperation, GitPushResult, GitPushTarget, GitTarget,
+    GitThreadStatus, ProtoError, ProtoErrorCode, ThreadId,
 };
 
 use crate::threads::ThreadManager;
@@ -221,6 +221,22 @@ pub async fn status(
     blocking(move || status_blocking(&workspace)).await
 }
 
+/// [`status`] with the push target's forge repository named, from the
+/// forge host table.
+pub async fn status_with_repo(
+    manager: &Arc<ThreadManager>,
+    thread_id: &ThreadId,
+    hosts: rein_forge::ForgeHosts,
+) -> Result<GitThreadStatus, GitActionError> {
+    let workspace = workspace(manager, thread_id).await?;
+    blocking(move || {
+        let mut status = status_blocking(&workspace)?;
+        name_repo(&workspace, &mut status, Some(&hosts));
+        Ok(status)
+    })
+    .await
+}
+
 /// Stages what was asked and commits the index.
 ///
 /// With `expect`, nothing is staged or committed unless the workspace still
@@ -232,15 +248,30 @@ pub async fn commit(
     include_unstaged: bool,
     paths: Option<Vec<String>>,
     expect: Option<GitTarget>,
+    hosts: Option<rein_forge::ForgeHosts>,
 ) -> Result<GitCommitResult, GitActionError> {
     let workspace = workspace(manager, thread_id).await?;
     blocking(move || {
         if let Some(expect) = &expect {
             check_target(&workspace, expect, "committed")?;
         }
-        commit_blocking(&workspace, &message, include_unstaged, paths.as_deref())
+        let mut result = commit_blocking(&workspace, &message, include_unstaged, paths.as_deref())?;
+        name_repo(&workspace, &mut result.status, hosts.as_ref());
+        Ok(result)
     })
     .await
+}
+
+/// Names the forge repository of a status's push target, when the host
+/// table is at hand, so every status a client receives carries it.
+fn name_repo(
+    workspace: &Path,
+    status: &mut GitThreadStatus,
+    hosts: Option<&rein_forge::ForgeHosts>,
+) {
+    if let (Some(target), Some(hosts)) = (status.push_target.as_mut(), hosts) {
+        resolve_push_repo(workspace, target, hosts);
+    }
 }
 
 /// Pushes the current branch, optionally creating its upstream on `origin`.
@@ -251,13 +282,16 @@ pub async fn push(
     thread_id: &ThreadId,
     set_upstream: bool,
     expect: Option<GitTarget>,
+    hosts: Option<rein_forge::ForgeHosts>,
 ) -> Result<GitPushResult, GitActionError> {
     let workspace = workspace(manager, thread_id).await?;
     blocking(move || {
         if let Some(expect) = &expect {
             check_target(&workspace, expect, "pushed")?;
         }
-        push_blocking(&workspace, set_upstream)
+        let mut result = push_blocking(&workspace, set_upstream)?;
+        name_repo(&workspace, &mut result.status, hosts.as_ref());
+        Ok(result)
     })
     .await
 }
@@ -298,6 +332,15 @@ pub(crate) fn check_target(
                 expect.branch,
                 now.as_deref().unwrap_or("no remote"),
             )));
+        }
+        if let Some(url) = &expect.push_url {
+            let now = effective_push_url(workspace, remote).map(|url| redact_url_credentials(&url));
+            if now.as_deref() != Some(url.as_str()) {
+                return Err(GitActionError::Conflict(format!(
+                    "{remote} now pushes to {}, not {url}, so nothing was {done}; run the action again to use the new address",
+                    now.as_deref().unwrap_or("nowhere"),
+                )));
+            }
         }
     }
     Ok(())
@@ -582,26 +625,9 @@ pub(crate) fn status_blocking(workspace: &Path) -> Result<GitThreadStatus, GitAc
     };
 
     let default_branch = default_branch(workspace);
-    // On the default branch itself the count would compare the branch with
-    // itself (or with its own remote copy, which `ahead` already covers), so
-    // it is left out rather than read as "nothing to propose".
-    let ahead_of_default = match (&branch, &default_branch) {
-        (Some(current), Some(base)) if current != base => {
-            base_reference(workspace, base).and_then(|reference| {
-                git_opt(
-                    workspace,
-                    &["rev-list", "--count", &format!("{reference}..HEAD")],
-                    STATUS_TIMEOUT,
-                )
-                .and_then(|value| value.trim().parse().ok())
-            })
-        }
-        _ => None,
-    };
-
-    let push_remote = branch
+    let push_target = branch
         .as_deref()
-        .and_then(|branch| push_remote(workspace, branch).ok());
+        .and_then(|branch| push_target_blocking(workspace, branch));
     let remote_count = git_opt(workspace, &["remote"], STATUS_TIMEOUT).map(|value| {
         u32::try_from(value.lines().filter(|line| !line.trim().is_empty()).count())
             .unwrap_or(u32::MAX)
@@ -616,11 +642,155 @@ pub(crate) fn status_blocking(workspace: &Path) -> Result<GitThreadStatus, GitAc
         unstaged: GitChangeSet::new(unstaged),
         untracked: GitChangeSet::new(untracked),
         operation,
-        push_remote,
+        push_target,
         remote_count,
+        default_branch,
+    })
+}
+
+/// Where a push of `branch` goes, resolved the way the push resolves it.
+///
+/// The remote is the one [`push_remote`] picks; its URL is git's own answer
+/// for a push (`remote get-url --push`, so `pushurl`, `insteadOf` and
+/// `pushInsteadOf` apply); ahead and behind compare `HEAD` with the same-name
+/// branch on that remote, which is where the push's refspec lands; and the
+/// default branch is that remote's `HEAD`. `repo` is left empty here: naming
+/// a forge repository needs the forge host table (see [`resolve_push_repo`]).
+pub(crate) fn push_target_blocking(workspace: &Path, branch: &str) -> Option<GitPushTarget> {
+    if validate_branch(branch).is_err() {
+        return None;
+    }
+    let remote = push_remote(workspace, branch).ok()?;
+    validate_remote(&remote).ok()?;
+    let url = effective_push_url(workspace, &remote)?;
+    let tracking = format!("refs/remotes/{remote}/{branch}");
+    let remote_branch_exists = ref_exists(workspace, &tracking);
+    let (ahead, behind) = if remote_branch_exists {
+        git_opt(
+            workspace,
+            &[
+                "rev-list",
+                "--left-right",
+                "--count",
+                &format!("HEAD...{tracking}"),
+            ],
+            STATUS_TIMEOUT,
+        )
+        .and_then(|value| parse_ahead_behind(&value))
+        .unwrap_or((0, 0))
+    } else {
+        (0, 0)
+    };
+    let default_branch = remote_default_branch(workspace, &remote);
+    let ahead_of_default = default_branch
+        .as_deref()
+        .filter(|base| *base != branch)
+        .map(|base| format!("refs/remotes/{remote}/{base}"))
+        .filter(|reference| ref_exists(workspace, reference))
+        .and_then(|reference| {
+            git_opt(
+                workspace,
+                &["rev-list", "--count", &format!("{reference}..HEAD")],
+                STATUS_TIMEOUT,
+            )
+            .and_then(|value| value.trim().parse().ok())
+        });
+    Some(GitPushTarget {
+        remote,
+        url: redact_url_credentials(&url),
+        repo: None,
+        branch: branch.to_owned(),
+        remote_branch_exists,
+        ahead,
+        behind,
         default_branch,
         ahead_of_default,
     })
+}
+
+/// Fills in the forge repository a push target's URL names.
+///
+/// The effective push URL decides when it names a forge. When a rewrite
+/// (`insteadOf`, `pushInsteadOf`) points it at a transport that is not a
+/// forge, such as a local mirror path, the configured push URL (`pushurl`,
+/// else `url`) names the repository instead: the rewrite only changes how the
+/// bytes travel. The fetch URL is never used, so a remote that fetches from
+/// the parent and pushes to a fork names the fork.
+pub(crate) fn resolve_push_repo(
+    workspace: &Path,
+    target: &mut GitPushTarget,
+    hosts: &rein_forge::ForgeHosts,
+) {
+    let detect = |url: String| rein_forge::detect_remote(&target.remote, &url, hosts);
+    target.repo = effective_push_url(workspace, &target.remote)
+        .and_then(detect)
+        .or_else(|| configured_push_url(workspace, &target.remote).and_then(detect))
+        .map(|remote| remote.repo);
+}
+
+/// The push URL as configured, before any rewrite: `remote.<name>.pushurl`,
+/// else `remote.<name>.url`.
+fn configured_push_url(workspace: &Path, remote: &str) -> Option<String> {
+    validate_remote(remote).ok()?;
+    ["pushurl", "url"].into_iter().find_map(|key| {
+        git_opt(
+            workspace,
+            &["config", "--get", &format!("remote.{remote}.{key}")],
+            STATUS_TIMEOUT,
+        )
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+    })
+}
+
+/// A remote's push URL as git resolves it for a push, unredacted.
+pub(crate) fn effective_push_url(workspace: &Path, remote: &str) -> Option<String> {
+    validate_remote(remote).ok()?;
+    git_opt(
+        workspace,
+        &["remote", "get-url", "--push", remote],
+        STATUS_TIMEOUT,
+    )
+    .and_then(|value| value.lines().next().map(|line| line.trim().to_owned()))
+    .filter(|value| !value.is_empty())
+}
+
+/// Whether a full ref name resolves.
+fn ref_exists(workspace: &Path, reference: &str) -> bool {
+    git_opt(
+        workspace,
+        &["rev-parse", "--verify", "--quiet", reference],
+        STATUS_TIMEOUT,
+    )
+    .is_some()
+}
+
+/// A remote's default branch: `<remote>/HEAD`, else `<remote>/main` or
+/// `<remote>/master` when the remote has one of them.
+fn remote_default_branch(workspace: &Path, remote: &str) -> Option<String> {
+    if let Some(head) = git_opt(
+        workspace,
+        &[
+            "symbolic-ref",
+            "--quiet",
+            "--short",
+            &format!("refs/remotes/{remote}/HEAD"),
+        ],
+        STATUS_TIMEOUT,
+    ) {
+        let head = head.trim();
+        let name = head
+            .strip_prefix(&format!("{remote}/"))
+            .unwrap_or(head)
+            .to_owned();
+        if !name.is_empty() {
+            return Some(name);
+        }
+    }
+    ["main", "master"]
+        .into_iter()
+        .find(|candidate| ref_exists(workspace, &format!("refs/remotes/{remote}/{candidate}")))
+        .map(ToOwned::to_owned)
 }
 
 /// The ref a branch named `base` is compared against: the forge's copy

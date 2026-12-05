@@ -439,7 +439,7 @@
   },
   "sourceControl": {
     "title": "Control de versiones e incidencias",
-    "lead": "Un modelo puede escribir los mensajes de commit y el texto de los pull requests cuando lo pidas. Lo que escribes tú nunca se sustituye, y Generar nunca hace commits ni abre nada. Los equipos de Linear se eligen por proyecto más abajo.",
+    "lead": "Un modelo escribe los mensajes de commit y el texto de los pull requests cuando pulsas Generar y cuando se usa el botón de git; por defecto es el propio agente del hilo. Si no hay ningún modelo disponible, el botón de git escribe un texto sencillo a partir del cambio. Lo que escribes tú nunca se sustituye, y Generar nunca hace commits ni abre nada. Los equipos de Linear se eligen por proyecto más abajo.",
     "readingSetting": "Leyendo el ajuste…",
     "messages": "Mensajes de commit y PR",
     "modeLabel": "Modelo para commits y pull requests",

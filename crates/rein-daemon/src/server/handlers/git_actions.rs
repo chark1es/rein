@@ -46,7 +46,12 @@ pub(super) async fn handle(
 ) -> Result<ResponseBody, ProtoError> {
     match request {
         ClientRequest::GitStatus { thread_id } => {
-            let status = git_actions::status(&conn.state.manager, &thread_id).await?;
+            let status = git_actions::status_with_repo(
+                &conn.state.manager,
+                &thread_id,
+                conn.state.forge.hosts(),
+            )
+            .await?;
             Ok(ResponseBody::GitStatus { status })
         }
         // The read loop defers these; handling one here is the same work.
@@ -71,7 +76,9 @@ async fn run(
 ) -> Result<ResponseBody, ProtoError> {
     match request {
         ClientRequest::GitStatus { thread_id } => {
-            let status = git_actions::status(&state.manager, &thread_id).await?;
+            let status =
+                git_actions::status_with_repo(&state.manager, &thread_id, state.forge.hosts())
+                    .await?;
             Ok(ResponseBody::GitStatus { status })
         }
         ClientRequest::GitCommit {
@@ -88,6 +95,7 @@ async fn run(
                 include_unstaged,
                 paths,
                 expect,
+                Some(state.forge.hosts()),
             )
             .await?;
             crate::server::record_audit(
@@ -108,8 +116,14 @@ async fn run(
             set_upstream,
             expect,
         } => {
-            let result =
-                git_actions::push(&state.manager, &thread_id, set_upstream, expect).await?;
+            let result = git_actions::push(
+                &state.manager,
+                &thread_id,
+                set_upstream,
+                expect,
+                Some(state.forge.hosts()),
+            )
+            .await?;
             crate::server::record_audit(
                 state,
                 origin,
@@ -279,4 +293,36 @@ async fn thread_harness(
         .await
         .map_err(|error| error.into_proto())?;
     Ok(snapshot.summary.harness)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::no_model_can_write;
+    use crate::text_generation::TextGenerationError as E;
+
+    /// Only "no model can write this here" falls back to plain words; a
+    /// model that was asked and failed is reported.
+    #[test]
+    fn only_an_unavailable_model_falls_back() {
+        for error in [
+            E::Disabled,
+            E::NotConfigured("no agent installed".into()),
+            E::UnsupportedHarness("Codex".into()),
+            E::EmptyOutput,
+        ] {
+            assert!(no_model_can_write(&error), "{error:?}");
+        }
+        for error in [
+            E::Timeout,
+            E::Unauthorized,
+            E::Provider("overloaded".into()),
+            E::OversizedOutput,
+            E::LeakedKey,
+            E::InvalidRequest("bad".into()),
+            E::NotFound("gone".into()),
+            E::Local("disk".into()),
+        ] {
+            assert!(!no_model_can_write(&error), "{error:?}");
+        }
+    }
 }
