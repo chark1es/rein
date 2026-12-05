@@ -37,7 +37,7 @@ import { useEffortChoice } from "@/features/models/effortChoice";
 import { ModelStatus, useModelStatus } from "@/features/models/ModelField";
 import { modelOptions } from "@/features/models/ModelPicker";
 import { type ModelProvider, ModelSelector } from "@/features/models/ModelSelector";
-import { modelToSend, useModelChoice } from "@/features/models/modelChoice";
+import { isNativeList, modelToSend, useModelChoice } from "@/features/models/modelChoice";
 import {
   catalogKey,
   detectedModel,
@@ -775,7 +775,11 @@ export function NewThreadView() {
       model:
         agentPicksModel && !model.trim()
           ? HARNESS_DEFAULT_MODEL
-          : modelToSend(model, modelPicked, detected),
+          : modelToSend(
+              model,
+              modelPicked,
+              isNativeList(catalogs[catalogKey(harness, harness === "acp" ? agentId : null)]),
+            ),
       prompt: draft.text.trim(),
       attachments: sent.attachments,
       runtimeMode,

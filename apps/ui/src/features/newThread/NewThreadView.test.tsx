@@ -1584,6 +1584,56 @@ describe("NewThreadView drafts", () => {
     });
   });
 
+  it("leaves an untouched model to a harness that names no default", async () => {
+    mock.createThread.mockResolvedValue(true);
+    mock.state.hosts = {
+      host_a: { ...host("host_a", "atlas"), harnesses: ["opencode"] },
+    };
+    mock.state.localHostId = "host_a";
+    mock.harness.loaded = true;
+    mock.harness.rows = [{ harness: "opencode", installed: "1.0.0" }];
+    // OpenCode's global config names no model (a workspace one may): the
+    // list marks none, so the draft shows its first.
+    resetModelStoreForTests({
+      catalogs: { opencode: native("opencode", [listed("provider/a"), listed("provider/b")]) },
+      loaded: true,
+    });
+
+    render(<NewThreadView />);
+    await waitFor(() => expect(modelValue()).toBe("provider/a"));
+    fireEvent.change(textarea(), { target: { value: "build it" } });
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+    // Not pinned to provider/a: OpenCode resolves its own (workspace) config.
+    expect(mock.createThread.mock.calls[0]?.[0]).toMatchObject({ model: "default" });
+  });
+
+  it("sends a proxy catalogue's shown model, which has no config behind it", async () => {
+    mock.createThread.mockResolvedValue(true);
+    mock.state.hosts = {
+      host_a: { ...host("host_a", "atlas"), harnesses: ["codex"] },
+    };
+    mock.state.localHostId = "host_a";
+    mock.harness.loaded = true;
+    mock.harness.rows = [{ harness: "codex", installed: "0.171.0" }];
+    resetModelStoreForTests({
+      catalogs: {
+        codex: {
+          ...native("codex", [listed("routed-a"), listed("routed-b")]),
+          source: { kind: "proxy", profile_id: "proxy_a" },
+        },
+      },
+      loaded: true,
+    });
+
+    render(<NewThreadView />);
+    await waitFor(() => expect(modelValue()).toBe("routed-a"));
+    fireEvent.change(textarea(), { target: { value: "build it" } });
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+    expect(mock.createThread.mock.calls[0]?.[0]).toMatchObject({ model: "routed-a" });
+  });
+
   it("sends the model and level the person picked, even the shown defaults", async () => {
     mock.createThread.mockResolvedValue(true);
     mock.state.hosts = {

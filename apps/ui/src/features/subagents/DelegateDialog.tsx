@@ -18,8 +18,8 @@ import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
 import { useHarnesses, useHarnessVersions } from "@/features/harnesses/harnessStore";
 import { modelSuggestions } from "@/features/models/ModelField";
-import { modelToSend, useModelChoice } from "@/features/models/modelChoice";
-import { useHarnessModels } from "@/features/models/modelStore";
+import { isNativeList, modelToSend, useModelChoice } from "@/features/models/modelChoice";
+import { catalogKey, useHarnessModels, useModels } from "@/features/models/modelStore";
 import type { HarnessKind, HostId, SubagentIsolation, ThreadSummary } from "@/gen";
 import { HARNESS_LABELS, HARNESS_SLUGS } from "@/lib/entities";
 import { hostEnabled } from "@/lib/host-switch";
@@ -79,6 +79,7 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
   );
   const [host, setHost] = useState<HostId>(thread.host);
   const detected = useHarnessModels(harness);
+  const catalog = useModels((state) => state.catalogs[catalogKey(harness)]);
   const [isolation, setIsolation] = useState<SubagentIsolation>("worktree");
   const [maxTurns, setMaxTurns] = useState("");
   const [maxMinutes, setMaxMinutes] = useState("");
@@ -155,7 +156,7 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
       host: host || null,
       // Untouched, the child gets no model and the daemon resolves it (the
       // parent's on its harness, else the harness's own configuration).
-      model: sentModel(modelToSend(model, modelPicked, detected)),
+      model: sentModel(modelToSend(model, modelPicked, isNativeList(catalog))),
       isolation,
       maxTurns: parseCount(maxTurns),
       maxWallTimeSecs: minutes === null ? null : minutes * 60,

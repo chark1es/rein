@@ -20,13 +20,19 @@ import {
   useHarnesses,
 } from "@/features/harnesses/harnessStore";
 import { ModelField } from "@/features/models/ModelField";
-import { modelToSend, useModelChoice } from "@/features/models/modelChoice";
-import { useHarnessModels } from "@/features/models/modelStore";
+import {
+  isNativeList,
+  modelToSend,
+  realModels,
+  useModelChoice,
+} from "@/features/models/modelChoice";
+import { catalogKey, listDetecting, useModels } from "@/features/models/modelStore";
 import { useProjects } from "@/features/projects/store";
 import type { HarnessKind, ScheduleDraft, ScheduleRun, ScheduleTask, ScheduleTaskId } from "@/gen";
 import { onScheduleFrame } from "@/lib/client/frames";
 import { HARNESS_LABELS, harnessLabel } from "@/lib/entities";
 import { i18n } from "@/lib/i18n";
+import { HARNESS_DEFAULT_MODEL } from "@/lib/models";
 import { openThread, pushToast, useApp } from "@/lib/store/appStore";
 import { MODE_CHOICES } from "@/lib/threadControls";
 import {
@@ -381,7 +387,7 @@ function ScheduleEditor({
   timezone: string;
   onClose: () => void;
 }) {
-  const { t } = useTranslation(["settings", "common"]);
+  const { t } = useTranslation(["settings", "common", "dialogs"]);
   const [draft, setDraft] = useState<ScheduleDraft>(() =>
     task ? draftOf(task) : emptyDraft(host, timezone),
   );
@@ -426,7 +432,12 @@ function ScheduleEditor({
   // A new task starts on the harness's (or agent's) own default as the daemon
   // detected it and follows that list until the person picks or types a
   // model; a stored task keeps its model while it keeps its harness.
-  const listed = useHarnessModels(draft.harness, agentId);
+  const catalog = useModels((state) => state.catalogs[catalogKey(draft.harness, agentId)]);
+  const modelsLoaded = useModels((state) => state.loaded);
+  const modelsError = useModels((state) => state.error);
+  // The model a stored task keeps while it keeps its harness and agent.
+  const stored =
+    task && task.harness === draft.harness && task.agent_id === agentId ? task.model : null;
   const {
     model,
     picked: modelPicked,
@@ -435,14 +446,33 @@ function ScheduleEditor({
     draft.harness,
     agentId,
     `${task?.task_id ?? "new"}|${draft.harness}|${agentId ?? ""}`,
-    task && task.harness === draft.harness && task.agent_id === agentId ? task.model : null,
+    stored,
   );
+  // A configured agent that names no models picks its own, as on the
+  // new-thread form: the task runs with no model.
+  const agent = agentId ? agents.find((entry) => entry.id === agentId) : undefined;
+  const agentPicksModel =
+    agent?.installed === true &&
+    agent.models.length === 0 &&
+    realModels(catalog?.models ?? []).length === 0 &&
+    !listDetecting(catalog, { loaded: modelsLoaded, error: modelsError });
   const patch = (next: Partial<ScheduleDraft>) => setDraft({ ...draft, ...next });
   const save = async () => {
-    // An untouched field saves the harness's own default as the placeholder,
-    // so each run resolves the harness's configuration then (see
-    // `modelToSend`); a model the person picked is saved as it is.
-    const current = { ...draft, model: modelToSend(model, modelPicked, listed) };
+    // What the person picked is saved as it is. An untouched field keeps a
+    // stored task's model (the placeholder included); on a new task it saves
+    // the placeholder for the harness's own list, so each run resolves the
+    // harness's configuration then (see `modelToSend`), and likewise for an
+    // agent that picks its own model.
+    const untouched = !modelPicked && !model.trim();
+    const current = {
+      ...draft,
+      model:
+        !modelPicked && stored?.trim()
+          ? stored
+          : untouched && agentPicksModel
+            ? HARNESS_DEFAULT_MODEL
+            : modelToSend(model, modelPicked, isNativeList(catalog)),
+    };
     const found = validateDraft(current);
     // Choosing a harness that is not installed is refused; a stored task left
     // on its own harness may still be saved (its run reports the missing CLI).
@@ -627,6 +657,7 @@ function ScheduleEditor({
             value={model}
             onChange={pickModel}
             ariaLabel={t("sourceControl.model")}
+            {...(agentPicksModel ? { placeholder: t("dialogs:newThread.agent.agentPicks") } : {})}
             className="w-60"
           />
         </div>

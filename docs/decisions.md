@@ -4533,12 +4533,20 @@ built-in pick whatever is configured (checked on 2.1.333: neither `ANTHROPIC_MOD
 settings `model` moves it), so the probe marks `ANTHROPIC_MODEL`, else the user settings'
 `model`, ahead of it; a model set only in a project's settings cannot be seen from a probe.
 Codex's `config/read` `model_reasoning_effort` likewise outranks `model/list`'s per-model
-default. So a form sends only what the person picked: an untouched form shows the reported
-default but sends the `default` placeholder and no level, and the harness resolves its own
-configuration at start, exactly as before. A list that marks no default (a proxy catalogue,
-a harness that names none) sends the model shown, since that is what the form says will run.
-A configured agent that names no models is chosen as it is ("Agent picks the model") and sends
-no model.
+default. So "untouched" is decided once, from what the person did, and holds end to end: a
+shown default is only a label. An untouched model is sent as the `default` placeholder and an
+untouched level not at all, and nothing downstream fills either in: the adapters pass no model
+for the placeholder, and the Codex adapter names no `effort` on a turn until the thread carries
+a level rein named (picked, given at start, or from an earlier session). Codex keeps a named
+level for later turns, so clearing one restores the workspace's configured
+`model_reasoning_effort` (read with `config/read` and the thread's `cwd`), else the model's own
+default. The harness's own list is decided by its catalogue source, not by whether it marks a
+default: an untouched OpenCode list that names none still sends the placeholder, so a workspace
+config applies. Only a proxy catalogue, which has no configuration behind it, sends the model
+it shows. Saved forms keep what they stored: a scheduled task's untouched model field saves its
+stored value, placeholder included. A configured agent that names no models is chosen as it is
+("Agent picks the model"), from a new thread, a thread's picker or a new scheduled task, and
+sends no model.
 
 The wire keeps working for what already exists: every adapter still treats a blank or
 `default` model as "pass none", the daemon still accepts it from an older client, a cached list

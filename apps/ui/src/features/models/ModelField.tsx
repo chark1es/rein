@@ -48,6 +48,7 @@ export function ModelField({
   onChange,
   extra = [],
   ariaLabel,
+  placeholder,
   className,
 }: {
   id?: string;
@@ -60,6 +61,8 @@ export function ModelField({
   /** More ids to offer after the detected ones (a live session's catalogue). */
   extra?: readonly string[];
   ariaLabel?: string;
+  /** The empty field's hint; "Choose a model" by default. */
+  placeholder?: string;
   className?: string;
 }) {
   const { t } = useTranslation("common");
@@ -74,7 +77,7 @@ export function ModelField({
         onValueChange={onChange}
         suggestions={modelSuggestions(ids, models)}
         showLabel={t("showSuggestions")}
-        placeholder={t("models.choose")}
+        placeholder={placeholder ?? t("models.choose")}
         mono
       />
       <ModelStatus harness={harness} agentId={agentId} name={name} />

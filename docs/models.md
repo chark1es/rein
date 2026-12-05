@@ -47,8 +47,12 @@ start screen, `InboxStart`), a harness switch, a scheduled task and a delegated 
 harness start on the marked model (else the first listed) and on that model's `default_effort`,
 and follow the list until the person picks or types a model. Until they do, the form sends the
 `default` placeholder (no model) and no level, so the harness resolves its own configuration at
-start, including what a probe cannot see (a model set only in a project's Claude Code settings).
-A list that marks no default sends the model shown. Codex's configured `model_reasoning_effort`
+start, including what a probe cannot see (a model set only in a project's Claude Code settings,
+or a workspace OpenCode config). That holds for every harness list, marked or not; only a proxy
+catalogue sends the model shown. Nothing downstream fills an untouched value in: the Codex
+adapter names no turn `effort` until the thread carries a level rein named, and clearing one
+restores the workspace's configured `model_reasoning_effort`. An edited scheduled task keeps its
+stored model while the field is untouched. Codex's configured `model_reasoning_effort`
 is each model's `default_effort` when the model takes it. A configured agent that names no models
 is chosen as it is ("Agent picks the model") and sends no model. With nothing detected the field
 stays empty and Start is disabled. The daemon refuses a blank model.

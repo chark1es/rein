@@ -1,6 +1,6 @@
 import { useState } from "react";
 
-import type { HarnessKind, HarnessModel } from "@/gen";
+import type { HarnessKind, HarnessModel, HarnessModelCatalog } from "@/gen";
 import { HARNESS_DEFAULT_MODEL, isModelPlaceholder } from "@/lib/models";
 
 import { useHarnessModels } from "./modelStore";
@@ -43,25 +43,30 @@ export function preferredModel(models: readonly HarnessModel[]): string {
 }
 
 /**
+ * Whether a model list is the harness's own (or a configured agent's), as
+ * opposed to a proxy profile's catalogue. Only a harness has a configuration
+ * of its own to fall back on. A list not read yet counts as the harness's.
+ */
+export function isNativeList(catalog: HarnessModelCatalog | undefined): boolean {
+  return catalog?.source.kind !== "proxy";
+}
+
+/**
  * The model a form sends for `model`.
  *
- * A model the person picked is sent as it is. A form they did not touch shows
- * the harness's reported default but sends the placeholder instead, so the
- * harness resolves its own configuration when the session starts: what a
- * probe cannot see (a model set only in a project's Claude Code settings) and
- * what changed since the list was read still apply. A list that marks no
- * default (a proxy catalogue, a harness that names none) sends the model shown,
- * since that is what the form says will run.
+ * Whether the person touched the field decides it, not what the list says. A
+ * model they picked is sent as it is. On the harness's own list an untouched
+ * field sends the placeholder whatever it shows (the reported default, or the
+ * first model when the harness names none), so the harness resolves its own
+ * configuration when the session starts: a model set only in a project's
+ * settings, which no probe sees, still applies. A proxy catalogue has no
+ * configuration behind it (the daemon refuses the placeholder there), so it
+ * sends the model shown.
  */
-export function modelToSend(
-  model: string,
-  picked: boolean,
-  models: readonly HarnessModel[],
-): string {
+export function modelToSend(model: string, picked: boolean, native: boolean): string {
   const trimmed = model.trim();
-  if (picked || trimmed === "") return trimmed;
-  const marked = realModels(models).find((entry) => entry.is_default)?.id;
-  return marked === trimmed ? HARNESS_DEFAULT_MODEL : trimmed;
+  if (picked || trimmed === "" || !native) return trimmed;
+  return HARNESS_DEFAULT_MODEL;
 }
 
 /**
