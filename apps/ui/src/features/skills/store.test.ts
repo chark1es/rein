@@ -13,6 +13,7 @@ import {
   removeSkill,
   resetSkillsStore,
   resolveSkillConflict,
+  setManagedSkillsLabs,
   setSkillEnabled,
   setSkillsManaged,
   setSkillsRequesterForTests,
@@ -73,6 +74,7 @@ function inventory(skills: SkillSummary[] = [skill()]): SkillInventory {
     ],
     sync: null,
     managed: false,
+    managed_labs: false,
     disabled: [],
   };
 }
@@ -412,5 +414,19 @@ describe("Skills store", () => {
 
     expect(await actOnDisabledSkill("sd_1", "restore")).toBe(false);
     expect(lastToast()?.title).toBe("Couldn't restore lint.");
+  });
+
+  it("turns the managed-skills Labs switch on through the daemon", async () => {
+    const sent: unknown[] = [];
+    setSkillsRequesterForTests((request) => {
+      sent.push(request);
+      return ok({ type: "skills", inventory: { ...inventory(), managed_labs: true } });
+    });
+
+    expect(await setManagedSkillsLabs(true)).toBe(true);
+
+    expect(sent).toEqual([{ type: "skills_set_managed_labs", host: "atlas", enabled: true }]);
+    expect(getSkillsState().inventory?.managed_labs).toBe(true);
+    expect(getSkillsState().pending.labs).toBeUndefined();
   });
 });

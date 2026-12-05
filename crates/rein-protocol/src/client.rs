@@ -918,6 +918,15 @@ pub enum ClientRequest {
         #[serde(default)]
         choices: Vec<crate::skills::SkillManagedChoice>,
     },
+    /// Turn the Labs switch for managed skills on or off for this machine.
+    /// Off also turns managed mode off, putting set-aside folders back.
+    /// Answered with the new [`ResponseBody::Skills`] inventory.
+    SkillsSetManagedLabs {
+        /// Host that owns the harness directories.
+        host: HostId,
+        /// Whether the Labs switch is on.
+        enabled: bool,
+    },
     /// Restore, import or delete one skill rein moved aside.
     SkillsDisabledAction {
         /// Host that owns the harness directories.
@@ -2238,6 +2247,7 @@ impl ClientRequest {
             | Self::SkillsSyncNow
             | Self::SkillsManagedPreview { .. }
             | Self::SkillsSetManaged { .. }
+            | Self::SkillsSetManagedLabs { .. }
             | Self::SkillsDisabledAction { .. }
             | Self::AddProxyProfile { .. }
             | Self::UpdateProxyProfile { .. }

@@ -40,6 +40,7 @@ const managedInventory: SkillInventory = {
   harnesses: [],
   sync: null,
   managed: true,
+  managed_labs: true,
   disabled: [],
 };
 

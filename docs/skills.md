@@ -192,7 +192,15 @@ screen follows a sign-in or sign-out without a restart or a manual sync.
 
 ## Managed mode
 
-Off by default, and per machine. When it is on, each harness's user skill folder
+A **Labs** feature: Settings → Labs → **Manage skill folders with rein**, off by
+default and per machine. While the switch is off the Skills page has no managed
+controls, the daemon runs no sweep and refuses `SkillsManagedPreview` and
+`SkillsSetManaged`; `SkillsSetManagedLabs` turns it on or off, and off also
+turns managed mode off and puts set-aside folders back. See
+[ADR-073](decisions.md#adr-073-managed-skills-rein-decides-what-each-harness-sees-and-moves-the-rest-aside)
+for why it is Labs-only.
+
+When it is on, each harness's user skill folder
 holds exactly the skills selected for that harness in rein
 ([ADR-073](decisions.md#adr-073-managed-skills-rein-decides-what-each-harness-sees-and-moves-the-rest-aside)).
 
@@ -207,9 +215,14 @@ confirmed, and it runs only while the entry still has the digest recorded when
 it was moved. rein never writes through a symbolic link: a link is moved or
 deleted as a link and its target is untouched.
 
-This also applies outside managed mode: deselecting a harness for a skill whose
-folder gained files rein did not install sets that folder aside instead of
-deleting it.
+This also applies outside managed mode, so updating, deselecting and removing a
+skill are never worse than before: rein used to delete the old copy outright;
+now it renames the copy to a hidden sibling, checks it there, and deletes it only
+if it is still exactly the stored version. Otherwise it goes back and is set
+aside (listed under Moved aside, restorable). The one remaining window is a
+process that already has the folder open writing into the hidden sibling during
+the check. A `.rein-managed` entry that is a link is never read or written
+through, and markers are written to a new file and renamed into place.
 
 ### Turning it on
 
@@ -269,6 +282,34 @@ Skills selected in rein stay installed as ordinary managed copies.
 - Skills that come from a harness plugin live outside the user root and are not
   affected.
 
+### Managed mode: follow-ups before it leaves Labs
+
+From council review rounds 1 and 2. None of these applies while the Labs switch
+is off.
+
+- **Cross-filesystem last-moment races.** A move aside across filesystems
+  compares the copy with a digest taken before copying, and a restore can race a
+  folder recreated after its existence check. Restore should copy to a sibling
+  temp folder and rename it into place; the move should re-check the source
+  after copying.
+- **Find Existing in managed mode** reports success for a linked or misnamed
+  folder that the next sweep sets aside. It should install rein's copy and say
+  the original was set aside, as the turn-on review does.
+- **A selected skill whose `SKILL.md` was renamed** is no longer a skill folder
+  to the scan, so it disappears while the inventory still says installed. The
+  sweep should notice the marked folder and report or repair it.
+- **An unreadable `SKILL.md` is offered as Bring in**, then set aside when the
+  import cannot read it. Version-less entries should offer only Move aside and
+  Delete.
+- **The sweep hashes every file every 15 seconds**, and one unreadable file stops
+  the whole sweep. Digests should be computed lazily (only for review and
+  delete) and a per-entry failure should not stop the rest.
+- **A review-time Bring in that is not adoptable** sets the original aside
+  without marking it as brought in, so turning the mode off restores it beside
+  rein's copy.
+- **Relay and peer tasks** still read the connect session once at daemon start;
+  only skill sync follows a later `reind login`.
+
 ## Wire protocol
 
 Requests are the `skills_*` family in `rein-protocol`:
@@ -281,8 +322,8 @@ Requests are the `skills_*` family in `rein-protocol`:
   `SkillsResolveConflict` implement import and conflict handling.
 - `SkillsDiff` compares any two stored versions by path.
 - `SkillsSyncNow` runs one push/pull cycle.
-- `SkillsManagedPreview`, `SkillsSetManaged` and `SkillsDisabledAction`
-  implement managed mode.
+- `SkillsManagedPreview`, `SkillsSetManaged`, `SkillsSetManagedLabs` and
+  `SkillsDisabledAction` implement managed mode.
 
 Responses are `Skills`, `SkillAdded`, `SkillDetail`, `SkillsImportPreview`,
 `SkillsManagedPreview`,

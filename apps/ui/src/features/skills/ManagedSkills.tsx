@@ -85,7 +85,11 @@ function harnessList(harnesses: SkillForeignEntry["harnesses"]): string {
 export function ManagedMode() {
   const { t } = useTranslation(["library", "common"]);
   const managed = useSkills((state) => state.inventory?.managed ?? false);
-  const disabled = useSkills((state) => state.inventory?.disabled.length ?? 0);
+  // Only folders that go back when the mode turns off: a brought-in
+  // original stays aside.
+  const disabled = useSkills(
+    (state) => state.inventory?.disabled.filter((entry) => !entry.imported_as).length ?? 0,
+  );
   const loaded = useSkills((state) => state.inventory !== null);
   const [reviewOpen, setReviewOpen] = useState(false);
   const [offOpen, setOffOpen] = useState(false);

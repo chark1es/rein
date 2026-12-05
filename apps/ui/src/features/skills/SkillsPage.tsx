@@ -526,7 +526,8 @@ export function SkillsPage() {
               onRetry={() => void loadSkills({ force: true })}
             />
 
-            <ManagedMode />
+            {/* Managed mode is a Labs feature (ADR-073); off, the page has none of it. */}
+            {inventory?.managed_labs ? <ManagedMode /> : null}
 
             <Conflicts conflicts={conflicts} />
 

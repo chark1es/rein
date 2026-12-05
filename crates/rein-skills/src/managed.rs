@@ -44,6 +44,9 @@ pub const DISABLED_DIR: &str = "disabled";
 /// Registry state key that records the mode.
 pub(crate) const MODE_KEY: &str = "managed_mode";
 
+/// Registry state key for Settings → Labs → Manage skill folders with rein.
+pub(crate) const LABS_KEY: &str = "managed_labs";
+
 /// One moved-aside folder.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct StashRecord {

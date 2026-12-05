@@ -1276,7 +1276,11 @@
     "sidebar": "侧边栏",
     "groupByProject": "按项目分组对话",
     "groupByProjectHint": "把活跃的对话放进各自项目的文件夹。已置顶的在文件夹上方，稍后提醒和已了结的在下方。此模式下没有“进行中”分区。",
-    "groupByProjectNote": "仅对这台设备生效。默认关闭，侧边栏是一个列表。"
+    "groupByProjectNote": "仅对这台设备生效。默认关闭，侧边栏是一个列表。",
+    "skills": "技能",
+    "managedSkills": "由 rein 管理技能文件夹",
+    "managedSkillsHint": "每个 harness 只会看到“技能”页面中选中的技能；rein 不管理的文件夹会被移到一旁，而不是删除。在完善之前默认关闭。",
+    "managedSkillsOffNote": "关闭后也会停止管理技能文件夹，并把 rein 移到一旁的文件夹放回原处。无论是否开启，都可以安装、更新和移除技能。"
   },
   "access": {
     "title": "共享与访问",

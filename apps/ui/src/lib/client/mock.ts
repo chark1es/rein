@@ -1390,6 +1390,7 @@ function buildSkillInventory(): SkillInventory {
     ],
     sync: mockSyncStatus(),
     managed: false,
+    managed_labs: false,
     disabled: [],
   };
 }
@@ -4696,6 +4697,19 @@ class MockDaemon {
           skills,
           disabled,
           managed: request.enabled,
+        };
+        this.ok(id, { type: "skills", inventory: this.skillInventory });
+        this.emitGlobal({ type: "skills_changed", host: "atlas", at: iso() });
+        return;
+      }
+      case "skills_set_managed_labs": {
+        this.skillInventory = {
+          ...this.skillInventory,
+          managed_labs: request.enabled,
+          managed: request.enabled ? this.skillInventory.managed : false,
+          disabled: request.enabled
+            ? this.skillInventory.disabled
+            : this.skillInventory.disabled.filter((entry) => entry.imported_as),
         };
         this.ok(id, { type: "skills", inventory: this.skillInventory });
         this.emitGlobal({ type: "skills_changed", host: "atlas", at: iso() });

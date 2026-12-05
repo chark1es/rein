@@ -25,8 +25,15 @@ sync: SkillSyncStatus | null,
 /**
  * Whether rein manages the harness skill directories on this machine:
  * each harness sees exactly the skills selected for it (ADR-073).
+ * Always false while [`Self::managed_labs`] is off.
  */
 managed: boolean, 
+/**
+ * Whether Settings → Labs → **Manage skill folders with rein** is on for
+ * this machine. Off by default; while it is off the daemon offers no
+ * managed mode, runs no sweep and refuses `SkillsSetManaged`.
+ */
+managed_labs: boolean, 
 /**
  * Skills rein moved out of a harness directory. They can be restored,
  * brought into rein or deleted.

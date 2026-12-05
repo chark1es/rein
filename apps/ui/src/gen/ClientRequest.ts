@@ -908,7 +908,15 @@ enabled: boolean,
 /**
  * Per-folder choices from [`ResponseBody::SkillsManagedPreview`].
  */
-choices: Array<SkillManagedChoice>, } | { "type": "skills_disabled_action", 
+choices: Array<SkillManagedChoice>, } | { "type": "skills_set_managed_labs", 
+/**
+ * Host that owns the harness directories.
+ */
+host: HostId, 
+/**
+ * Whether the Labs switch is on.
+ */
+enabled: boolean, } | { "type": "skills_disabled_action", 
 /**
  * Host that owns the harness directories.
  */

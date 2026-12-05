@@ -169,8 +169,14 @@ pub struct SkillInventory {
     pub sync: Option<SkillSyncStatus>,
     /// Whether rein manages the harness skill directories on this machine:
     /// each harness sees exactly the skills selected for it (ADR-073).
+    /// Always false while [`Self::managed_labs`] is off.
     #[serde(default)]
     pub managed: bool,
+    /// Whether Settings → Labs → **Manage skill folders with rein** is on for
+    /// this machine. Off by default; while it is off the daemon offers no
+    /// managed mode, runs no sweep and refuses `SkillsSetManaged`.
+    #[serde(default)]
+    pub managed_labs: bool,
     /// Skills rein moved out of a harness directory. They can be restored,
     /// brought into rein or deleted.
     #[serde(default)]
@@ -234,7 +240,9 @@ pub enum SkillForeignKind {
 /// A skill folder in a harness directory that rein does not manage.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct SkillForeignEntry {
-    /// Candidate id, the same one [`SkillImportCandidate::id`] uses.
+    /// Review id covering the path and its tree digest (everything in the
+    /// folder, `.git`, dotfiles and links included, links not followed), so a
+    /// choice never applies to a folder that changed after the review.
     pub id: String,
     /// Frontmatter name, or the folder name when `SKILL.md` was unreadable.
     pub name: String,

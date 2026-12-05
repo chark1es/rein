@@ -4179,10 +4179,34 @@ Every path that could remove a folder in a harness's skill directory follows one
    digest (links not followed), so a folder that changed after the review, even by a link or a
    `.git` the bundle version cannot see, is kept.
 4. **rein never writes through a link.** Markers are never written into, and copies never
-   installed over, a symbolic link; a link is moved or deleted as a link.
+   installed over, a symbolic link; a link is moved or deleted as a link. A `.rein-managed`
+   entry that is itself a link is never read as a marker or written through; markers are written
+   to a new file that cannot already exist and renamed into place.
+5. **A delete is checked where it happens.** Before deleting a managed copy (an upgrade, a
+   deselect, a removal) rein renames it to a hidden sibling, so the harness no longer sees it,
+   checks it there, and deletes it only if it is still exactly the stored version; otherwise it
+   goes back and is set aside. Compared with deleting the folder outright, the only window left
+   is a process that already holds the folder open writing into the hidden sibling during the
+   check.
 
 Bringing a set-aside skill into rein installs managed copies from its bundle but keeps the
 original (which may hold files the bundle leaves out) until the user deletes it.
+
+### Labs only, for now
+
+Managed mode ships behind **Settings → Labs → Manage skill folders with rein**, off by default
+(`managed_labs` in `skill_state`, per machine, like the other Labs switches). While it is off the
+Skills page shows no managed-mode controls, the daemon runs no sweep, refuses
+`SkillsManagedPreview` and `SkillsSetManaged`, and reports `managed: false` even if a mode was
+left on. Turning the switch off turns the mode off and puts set-aside folders back.
+
+Why: two review rounds found races that only managed mode exposes, because only it moves folders
+the user owns on a timer: a cross-filesystem move or restore racing the harness at the last
+moment, Find Existing reporting success for a folder the sweep then sets aside, a selected skill
+whose `SKILL.md` was renamed vanishing while the inventory says installed, and the sweep hashing
+every file every 15 seconds. They are listed in `docs/skills.md` under "Managed mode: follow-ups"
+and must be closed before the switch leaves Labs. The compact page, the sign-in fix and the
+removal rule above ship without it, and the removal rule applies with Labs off too.
 
 ### The mode
 
@@ -4222,7 +4246,8 @@ connect client, which re-reads the stored session before each sync and on every 
 new session also re-reads the proof key, because a login after connect revoked the device
 rotates it first. The inventory carries the current status, the sweep publishes a change within
 15 seconds, and a `signed_out` state lets the UI say that the app's own sign-in does not sign the
-computer's daemon in.
+computer's daemon in. Only skill sync picks a later `reind login` up: the relay connection and
+peer tasks are still started once at daemon start and need a restart.
 
 Rejected: renaming folders in place to a hidden name (each harness's scanning rules for hidden or
 nested folders differ and are not all verified); deleting on a bundle-version match (the version

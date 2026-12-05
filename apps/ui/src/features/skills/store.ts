@@ -128,6 +128,7 @@ function normalise(inventory: SkillInventory): SkillInventory {
     ...inventory,
     sync: inventory.sync ?? null,
     managed: inventory.managed ?? false,
+    managed_labs: inventory.managed_labs ?? false,
     disabled: (inventory.disabled ?? []).map((entry) => ({
       ...entry,
       imported_as: entry.imported_as ?? null,
@@ -509,6 +510,37 @@ export async function setSkillsManaged(input: {
     });
     await loadSkills({ force: true });
     return false;
+  }
+}
+
+/**
+ * Settings → Labs → Manage skill folders with rein. Off also turns managed
+ * mode off; the daemon puts set-aside folders back.
+ */
+export async function setManagedSkillsLabs(enabled: boolean): Promise<boolean> {
+  const host = skillsHost();
+  if (!host) return false;
+  set({ pending: { ...state.pending, labs: true } });
+  try {
+    const response = await send({ type: "skills_set_managed_labs", host, enabled });
+    if (response.type !== "skills") {
+      // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
+      throw new Error(`The daemon answered \`${response.type}\`, not the skill inventory.`);
+    }
+    set({ inventory: normalise(response.inventory), checkedAt: Date.now() });
+    return true;
+  } catch (error) {
+    const proto = toProtoError(error);
+    pushToast({
+      title: i18n.t(enabled ? "shell:skills.manageFailed" : "shell:skills.unmanageFailed"),
+      description: joinSentences([proto.message, proto.hint]),
+      variant: "error",
+    });
+    return false;
+  } finally {
+    const pending = { ...state.pending };
+    delete pending.labs;
+    set({ pending });
   }
 }
 

@@ -187,8 +187,44 @@ impl SkillsService {
     }
 
     /// Whether managed mode is on for this machine.
+    ///
+    /// Managed mode is a Labs feature (ADR-073): it is on only while both the
+    /// Labs switch and the mode itself are on.
     pub async fn managed(&self) -> Result<bool, SkillError> {
-        Ok(self.registry.state(managed::MODE_KEY).await?.as_deref() == Some("1"))
+        Ok(self.managed_labs().await?
+            && self.registry.state(managed::MODE_KEY).await?.as_deref() == Some("1"))
+    }
+
+    /// Whether Settings → Labs → Manage skill folders with rein is on.
+    pub async fn managed_labs(&self) -> Result<bool, SkillError> {
+        Ok(self.registry.state(managed::LABS_KEY).await?.as_deref() == Some("1"))
+    }
+
+    fn labs_refusal() -> SkillError {
+        SkillError::Blocked {
+            message: "managed skill folders are a Labs feature, and it is off on this machine"
+                .to_owned(),
+            hint: "Turn on Settings → Labs → Manage skill folders with rein first".to_owned(),
+        }
+    }
+
+    /// Turns the Labs switch on or off. Off also turns managed mode off and
+    /// puts set-aside folders back, as turning the mode off does.
+    pub async fn set_managed_labs(&self, enabled: bool) -> Result<SkillInventory, SkillError> {
+        let result = {
+            let _fs = self.fs.lock().await;
+            if enabled {
+                self.registry.set_state(managed::LABS_KEY, "1").await
+            } else {
+                match self.turn_off_locked().await {
+                    Ok(()) => self.registry.set_state(managed::LABS_KEY, "0").await,
+                    Err(error) => Err(error),
+                }
+            }
+        };
+        self.emit_changed();
+        result?;
+        self.list().await
     }
 
     /// The registry and the install matrix.
@@ -229,6 +265,7 @@ impl SkillsService {
                 .collect(),
             sync: Some(self.refresh_session()),
             managed: self.managed().await?,
+            managed_labs: self.managed_labs().await?,
             disabled: self
                 .stash
                 .list()
@@ -903,6 +940,9 @@ impl SkillsService {
 
     /// The folders rein does not manage, without touching any of them.
     pub async fn managed_preview(&self) -> Result<SkillManagedPreview, SkillError> {
+        if !self.managed_labs().await? {
+            return Err(Self::labs_refusal());
+        }
         let mut foreign: Vec<SkillForeignEntry> = self
             .survey()
             .await?
@@ -946,6 +986,9 @@ impl SkillsService {
         enabled: bool,
         choices: &[SkillManagedChoice],
     ) -> Result<SkillInventory, SkillError> {
+        if !self.managed_labs().await? {
+            return Err(Self::labs_refusal());
+        }
         let result = {
             let _fs = self.fs.lock().await;
             if enabled {
@@ -954,27 +997,34 @@ impl SkillsService {
                     Err(error) => Err(error),
                 }
             } else {
-                match self.registry.set_state(managed::MODE_KEY, "0").await {
-                    Ok(()) => {
-                        for record in self.stash.list() {
-                            // The original of a skill brought into rein stays
-                            // aside: putting it back would show it twice.
-                            if record.imported_as.is_some() {
-                                continue;
-                            }
-                            if let Err(error) = self.stash.restore(&record) {
-                                tracing::info!(name = %record.name, %error, "left a set-aside skill in place");
-                            }
-                        }
-                        Ok(())
-                    }
-                    Err(error) => Err(error),
-                }
+                self.turn_off_locked().await
             }
         };
         self.emit_changed();
         result?;
         self.list().await
+    }
+
+    /// Records the mode as off and puts set-aside folders back. Only a mode
+    /// that was on restores anything: folders set aside outside managed mode
+    /// (a copy with files rein did not install) stay listed for the user.
+    async fn turn_off_locked(&self) -> Result<(), SkillError> {
+        let was_on = self.registry.state(managed::MODE_KEY).await?.as_deref() == Some("1");
+        self.registry.set_state(managed::MODE_KEY, "0").await?;
+        if !was_on {
+            return Ok(());
+        }
+        for record in self.stash.list() {
+            // The original of a skill brought into rein stays aside: putting
+            // it back would show it twice.
+            if record.imported_as.is_some() {
+                continue;
+            }
+            if let Err(error) = self.stash.restore(&record) {
+                tracing::info!(name = %record.name, %error, "left a set-aside skill in place");
+            }
+        }
+        Ok(())
     }
 
     async fn turn_on_locked(&self, choices: &[SkillManagedChoice]) -> Result<(), SkillError> {
@@ -1854,6 +1904,7 @@ mod tests {
     #[tokio::test]
     async fn managed_mode_leaves_exactly_the_selected_skills_and_undoes_cleanly() {
         let (_dir, service) = service().await;
+        service.set_managed_labs(true).await.unwrap();
         let root = claude_root(&service);
         let source = tempfile::tempdir().unwrap();
         let demo = make_skill(source.path(), "demo", "one");
@@ -1950,6 +2001,7 @@ mod tests {
     #[tokio::test]
     async fn turning_managed_on_keeps_a_skill_the_registry_already_has() {
         let (_dir, service) = service().await;
+        service.set_managed_labs(true).await.unwrap();
         let root = claude_root(&service);
         write_skill(&root.join("lint"), "lint", "one");
         let preview = service.import_preview().await.unwrap();
@@ -1982,6 +2034,7 @@ mod tests {
     #[tokio::test]
     async fn bring_in_keeps_the_set_aside_original() {
         let (_dir, service) = service().await;
+        service.set_managed_labs(true).await.unwrap();
         let root = claude_root(&service);
         write_skill(&root.join("one"), "one", "first");
         std::fs::create_dir_all(root.join("one").join(".git")).unwrap();
@@ -2032,6 +2085,7 @@ mod tests {
     #[tokio::test]
     async fn a_folder_changed_after_the_review_is_kept_not_deleted() {
         let (_dir, service) = service().await;
+        service.set_managed_labs(true).await.unwrap();
         let root = claude_root(&service);
         write_skill(&root.join("draft"), "draft", "before");
         let preview = service.managed_preview().await.unwrap();
@@ -2053,6 +2107,7 @@ mod tests {
     #[tokio::test]
     async fn move_aside_is_honoured_for_a_copy_another_import_matches() {
         let (_dir, service) = service().await;
+        service.set_managed_labs(true).await.unwrap();
         write_skill(&claude_root(&service).join("lint"), "lint", "same");
         write_skill(&codex_root(&service).join("lint"), "lint", "same");
         let preview = service.managed_preview().await.unwrap();
@@ -2089,6 +2144,7 @@ mod tests {
     #[tokio::test]
     async fn the_same_skill_in_two_folders_turns_managed_on() {
         let (_dir, service) = service().await;
+        service.set_managed_labs(true).await.unwrap();
         write_skill(&claude_root(&service).join("lint"), "lint", "same");
         write_skill(&codex_root(&service).join("lint"), "lint", "same");
         let preview = service.managed_preview().await.unwrap();
@@ -2112,6 +2168,7 @@ mod tests {
     #[tokio::test]
     async fn two_versions_under_one_name_are_flagged_and_end_as_a_conflict() {
         let (_dir, service) = service().await;
+        service.set_managed_labs(true).await.unwrap();
         write_skill(&claude_root(&service).join("lint"), "lint", "one");
         write_skill(&codex_root(&service).join("lint"), "lint", "two");
         let preview = service.managed_preview().await.unwrap();
@@ -2134,6 +2191,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_turn_on_leaves_the_mode_off() {
         let (dir, service) = service().await;
+        service.set_managed_labs(true).await.unwrap();
         let root = claude_root(&service);
         write_skill(&root.join("mine"), "mine", "x");
         // The stash folder cannot be created: a file sits where it goes.
@@ -2150,6 +2208,7 @@ mod tests {
     #[tokio::test]
     async fn keep_for_a_linked_copy_sets_the_link_aside_and_installs_reins_copy() {
         let (_dir, service) = service().await;
+        service.set_managed_labs(true).await.unwrap();
         let root = claude_root(&service);
         let home = tempfile::tempdir().unwrap();
         let shared = home.path().join("shared").join("lint");
@@ -2213,6 +2272,50 @@ mod tests {
                 .join("HEAD")
                 .is_file()
         );
+    }
+
+    // Managed mode is Labs-only: with the switch off (the default) there is
+    // no review, no turn-on and no sweep.
+    #[tokio::test]
+    async fn with_labs_off_managed_mode_is_refused_and_nothing_moves() {
+        let (_dir, service) = service().await;
+        let root = claude_root(&service);
+        write_skill(&root.join("mine"), "mine", "x");
+        let inventory = service.list().await.unwrap();
+        assert!(!inventory.managed_labs && !inventory.managed);
+        assert!(matches!(
+            service.managed_preview().await,
+            Err(SkillError::Blocked { .. })
+        ));
+        assert!(matches!(
+            service.set_managed(true, &[]).await,
+            Err(SkillError::Blocked { .. })
+        ));
+        // Even a mode left on from before stays inert while Labs is off.
+        service
+            .registry
+            .set_state(managed::MODE_KEY, "1")
+            .await
+            .unwrap();
+        assert!(!service.managed().await.unwrap());
+        assert!(!service.enforce().await.unwrap());
+        assert!(root.join("mine").join("SKILL.md").is_file());
+    }
+
+    #[tokio::test]
+    async fn turning_labs_off_turns_managed_mode_off_and_restores() {
+        let (_dir, service) = service().await;
+        service.set_managed_labs(true).await.unwrap();
+        let root = claude_root(&service);
+        write_skill(&root.join("mine"), "mine", "x");
+        let inventory = service.set_managed(true, &[]).await.unwrap();
+        assert!(inventory.managed);
+        assert!(!root.join("mine").exists());
+
+        let inventory = service.set_managed_labs(false).await.unwrap();
+        assert!(!inventory.managed_labs && !inventory.managed);
+        assert!(root.join("mine").join("SKILL.md").is_file());
+        assert!(inventory.disabled.is_empty());
     }
 
     #[tokio::test]

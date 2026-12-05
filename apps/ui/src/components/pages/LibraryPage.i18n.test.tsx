@@ -207,8 +207,26 @@ describe("the library pages in other languages", () => {
     expect(text).toContain("すべての harness");
     expect(text).toContain("競合 2 件");
     expect(text).toContain("Review a diff before it lands.");
-    expect(text).toContain("スキルフォルダーを rein で管理");
+    // Managed mode is a Labs feature and the switch is off by default.
+    expect(text).not.toContain("スキルフォルダーを rein で管理");
     expect(text).not.toMatch(/Installed skills|harnesses|Manage skill folders|conflicts|Sync now/);
+  });
+
+  it("offers managed skill folders only once the Labs switch is on", async () => {
+    setSkillsRequesterForTests((request) =>
+      request.type === "skills_list"
+        ? Promise.resolve({
+            type: "skills",
+            inventory: { ...(inventory as object), managed_labs: true } as never,
+          })
+        : Promise.resolve({ type: "skill_conflicts", conflicts: [] }),
+    );
+    await loadSkills();
+    await act(() => setLocalePreference("ja"));
+
+    render(<SkillsPage />);
+    const text = screen.getByRole("main", { name: "スキル" }).textContent ?? "";
+    expect(text).toContain("スキルフォルダーを rein で管理");
   });
 
   it("tells a signed-in app that the computer's daemon is the one to sign in, in Spanish", async () => {

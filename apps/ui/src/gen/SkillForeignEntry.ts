@@ -7,7 +7,9 @@ import type { SkillForeignKind } from "./SkillForeignKind";
  */
 export type SkillForeignEntry = { 
 /**
- * Candidate id, the same one [`SkillImportCandidate::id`] uses.
+ * Review id covering the path and its tree digest (everything in the
+ * folder, `.git`, dotfiles and links included, links not followed), so a
+ * choice never applies to a folder that changed after the review.
  */
 id: string, 
 /**

@@ -5,6 +5,7 @@ import { GroupByProjectSetting } from "@/features/threads/ThreadSettings";
 import { errorWords } from "@/lib/client/errors";
 import { loadOutsideAgentSettings, setOutsideAgentEnabled, useAccess } from "../access/store";
 import { loadRewindSettings, setRewindFilesEnabled, useRewindSettings } from "../rewind/settings";
+import { loadSkills, setManagedSkillsLabs, useSkills } from "../skills/store";
 import { guestErrorText, loadGuestSettings, setGuestLinksEnabled, useGuest } from "./guestStore";
 
 /**
@@ -27,10 +28,16 @@ export function GuestSettingsForm() {
     error: rewindError,
   } = useRewindSettings();
 
+  const skillsLabs = useSkills((state) =>
+    state.inventory ? state.inventory.managed_labs === true : null,
+  );
+  const skillsLabsSaving = useSkills((state) => Boolean(state.pending.labs));
+
   useEffect(() => {
     void loadGuestSettings();
     void loadOutsideAgentSettings();
     void loadRewindSettings();
+    void loadSkills();
   }, []);
 
   return (
@@ -60,6 +67,24 @@ export function GuestSettingsForm() {
           </p>
         ) : null}
         <p className="q-field-note">{t("labs.rewindOffNote")}</p>
+      </div>
+      <div className="q-group">
+        <h2>{t("labs.skills")}</h2>
+        <div className="q-field">
+          <div className="lab">
+            <div className="t">{t("labs.managedSkills")}</div>
+            <div className="s">{t("labs.managedSkillsHint")}</div>
+          </div>
+          <div className="ctl">
+            <Switch
+              checked={skillsLabs === true}
+              aria-label={t("labs.managedSkills")}
+              disabled={skillsLabs === null || skillsLabsSaving}
+              onCheckedChange={() => void setManagedSkillsLabs(skillsLabs !== true)}
+            />
+          </div>
+        </div>
+        <p className="q-field-note">{t("labs.managedSkillsOffNote")}</p>
       </div>
       <div className="q-group">
         <h2>{t("labs.sharing")}</h2>

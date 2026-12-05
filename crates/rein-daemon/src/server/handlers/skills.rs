@@ -28,6 +28,7 @@ pub(super) fn matches(request: &ClientRequest) -> bool {
             | ClientRequest::SkillsDiff { .. }
             | ClientRequest::SkillsManagedPreview { .. }
             | ClientRequest::SkillsSetManaged { .. }
+            | ClientRequest::SkillsSetManagedLabs { .. }
             | ClientRequest::SkillsDisabledAction { .. }
     )
 }
@@ -204,6 +205,17 @@ pub(super) async fn handle(
             conn.state
                 .skills
                 .set_managed(enabled, &choices)
+                .await
+                .map(|inventory| ResponseBody::Skills { inventory })
+                .map_err(rein_skills::SkillError::into_proto)
+        }
+        ClientRequest::SkillsSetManagedLabs { host, enabled } => {
+            if let Some(error) = conn.local_host_error(&host) {
+                return Err(error);
+            }
+            conn.state
+                .skills
+                .set_managed_labs(enabled)
                 .await
                 .map(|inventory| ResponseBody::Skills { inventory })
                 .map_err(rein_skills::SkillError::into_proto)
