@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
+import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import {
   AUTO_SETTLE_DEFAULT_DAYS,
@@ -163,7 +163,9 @@ export function AutoSettleSettings() {
             </button>
           </div>
         ) : (
-          <div className="q-skel h-30" role="status" aria-busy="true" />
+          <LoadingState label={t("common:loading")}>
+            <SkeletonFields rows={3} control="switch" />
+          </LoadingState>
         )}
       </div>
     );

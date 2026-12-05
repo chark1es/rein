@@ -769,7 +769,9 @@ export function HarnessSettings() {
           </div>
         </div>
         {!loaded ? (
-          <div className="q-skel h-30" />
+          <LoadingState label={t("common:loading")}>
+            <SkeletonFields rows={4} />
+          </LoadingState>
         ) : error ? (
           <p className="q-muted">{error.message}</p>
         ) : (
@@ -794,7 +796,9 @@ export function HarnessSettings() {
         </div>
         <p className="desc">{t("harnesses.acp.hint")}</p>
         {!agentsLoaded ? (
-          <div className="q-skel h-20" />
+          <LoadingState label={t("common:loading")}>
+            <SkeletonFields rows={1} />
+          </LoadingState>
         ) : agentsError ? (
           <p className="q-muted">{agentsError.message}</p>
         ) : agents.length === 0 ? (

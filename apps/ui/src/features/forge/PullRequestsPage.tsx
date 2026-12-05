@@ -1359,15 +1359,19 @@ function PrDetail({
 
   if (loading) {
     return (
-      <main className="q-main" aria-label={t("detail.label")} aria-busy="true">
+      <main className="q-main q-skel-wait" aria-label={t("detail.label")} aria-busy="true">
         <header className="q-page-head q-pr-head">
-          <div className="flex-1">
-            <div className="q-skel w-80 h-5.5" />
+          <div className="flex flex-1 flex-col gap-2">
+            <Skeleton width={320} height={16} />
+            <Skeleton width={180} height={9} />
           </div>
         </header>
-        <div className="q-page">
-          <div className="q-skel h-65 my-6 mx-8" />
-        </div>
+        <LoadingState className="q-page" label={t("loading")}>
+          <div style={{ maxWidth: 860, margin: "0 auto", padding: "24px 32px" }}>
+            <SkeletonText lines={4} />
+            <TabLoading kind="comments" label={t("conversation.loading")} />
+          </div>
+        </LoadingState>
       </main>
     );
   }
