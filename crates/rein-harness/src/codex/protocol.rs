@@ -25,6 +25,7 @@ use rein_protocol::{
 use serde_json::{Value, json};
 
 use super::limit;
+use crate::tool_summary::input_summary;
 use crate::{HarnessEvent, TurnReport};
 
 const OUTPUT_PREVIEW_CHARS: usize = 2_000;
@@ -403,7 +404,7 @@ impl CodexParser {
         let server = item["server"].as_str().unwrap_or("mcp");
         let tool = item["tool"].as_str().unwrap_or("tool");
         let name = format!("mcp__{server}__{tool}");
-        let summary = value_summary(&item["arguments"]);
+        let summary = input_summary(&item["arguments"]);
         let input = Some(item["arguments"].clone()).filter(|value| !value.is_null());
         let status = if completed {
             tool_status(item["status"].as_str())
@@ -429,7 +430,7 @@ impl CodexParser {
 
     fn on_dynamic_tool(&mut self, item: &Value, completed: bool) -> Vec<HarnessEvent> {
         let name = item["tool"].as_str().unwrap_or("tool");
-        let summary = value_summary(&item["arguments"]);
+        let summary = input_summary(&item["arguments"]);
         let input = Some(item["arguments"].clone()).filter(|value| !value.is_null());
         let status = if completed {
             tool_status(item["status"].as_str())
@@ -997,31 +998,6 @@ fn u64_field(value: &Value, key: &str) -> u64 {
         .unwrap_or(0)
 }
 
-fn value_summary(value: &Value) -> String {
-    match value {
-        Value::Null => String::new(),
-        Value::String(text) => truncate_chars(text.trim(), SUMMARY_CHARS),
-        Value::Object(object) => {
-            for key in [
-                "query",
-                "path",
-                "file_path",
-                "command",
-                "description",
-                "name",
-            ] {
-                if let Some(text) = object.get(key).and_then(Value::as_str)
-                    && !text.is_empty()
-                {
-                    return truncate_chars(text.trim(), SUMMARY_CHARS);
-                }
-            }
-            truncate_chars(&value.to_string(), SUMMARY_CHARS)
-        }
-        other => truncate_chars(&other.to_string(), SUMMARY_CHARS),
-    }
-}
-
 fn value_preview(value: &Value) -> String {
     match value {
         Value::Null => String::new(),
@@ -1103,6 +1079,43 @@ mod tests {
             }
         }));
         assert!(completed.is_empty());
+    }
+
+    #[test]
+    fn an_mcp_call_summarises_its_arguments_as_words_not_json() {
+        let mut parser = CodexParser::new();
+        let events = parser.push_value(&json!({
+            "method": "item/started",
+            "params": item_started(json!({
+                "type": "mcpToolCall",
+                "id": "mcp-1",
+                "server": "github",
+                "tool": "create_issue",
+                "arguments": { "owner": "rein", "title": "Flaky auth test", "draft": true },
+                "status": "inProgress"
+            }))
+        }));
+        assert!(matches!(
+            events.as_slice(),
+            [HarnessEvent::ToolCall { tool_call }]
+                if tool_call.name == "mcp__github__create_issue"
+                    && tool_call.summary == "Flaky auth test"
+        ));
+
+        let silent = parser.push_value(&json!({
+            "method": "item/started",
+            "params": item_started(json!({
+                "type": "dynamicToolCall",
+                "id": "dyn-1",
+                "tool": "sleep",
+                "arguments": { "seconds": 5 },
+                "status": "inProgress"
+            }))
+        }));
+        assert!(matches!(
+            silent.as_slice(),
+            [HarnessEvent::ToolCall { tool_call }] if tool_call.summary.is_empty()
+        ));
     }
 
     #[test]

@@ -42,6 +42,7 @@ pub mod registry;
 pub mod stats;
 #[cfg(test)]
 mod test_scripts;
+mod tool_summary;
 pub mod versions;
 
 pub use controls::{

@@ -33,6 +33,7 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::acp::{GroupSignal, StderrRing, signal_group, spawn_agent, spawn_stderr_reader};
+use crate::tool_summary::{input_summary, one_line};
 use crate::{
     AttachmentRef, HarnessError, HarnessEvent, HarnessInstall, HarnessSession, SessionSpec,
     TurnReport, UserInput, detect_limit,
@@ -230,12 +231,14 @@ impl AgyStreamParser {
                 .and_then(Value::as_str)
                 .unwrap_or("tool")
                 .to_string();
+            let input = tool_call.get("rawInput").cloned();
             let summary = tool_call
                 .get("title")
                 .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            let input = tool_call.get("rawInput").cloned();
+                .map(one_line)
+                .filter(|title| !title.is_empty())
+                .or_else(|| input.as_ref().map(input_summary))
+                .unwrap_or_default();
             for path in step_paths(&tool_call) {
                 if self.touched.len() < TOUCHED_PATH_LIMIT && !self.touched.contains(&path) {
                     self.touched.push(path);
