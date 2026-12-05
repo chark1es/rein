@@ -590,7 +590,7 @@ pub struct UsagePriceModel {
 pub struct UsagePrices {
     /// Custom prices, keyed by model id.
     pub overrides: std::collections::BTreeMap<String, ModelPriceOverride>,
-    /// Models that ran here or have a custom price, sorted by id.
+    /// Models that ran here, have a custom price or are hidden, sorted by id.
     pub models: Vec<UsagePriceModel>,
     /// Whether this connection may change the prices (it holds `admin`).
     pub editable: bool,

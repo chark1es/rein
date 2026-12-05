@@ -94,6 +94,12 @@ export type UsageState = {
   pricesError: ProtoError | null;
   /** The daemon predates custom prices (`hello.usage_prices`). */
   pricesUnsupported: boolean;
+  /**
+   * Hide (`true`) or show (`false`) changes sent and not yet answered, by
+   * model. The page shows them at once; `prices.hidden` stays what the
+   * daemon last confirmed, so a refused change simply drops out.
+   */
+  hiddenPending: Record<string, boolean>;
   pending: Record<ThreadId, "cancel" | "resume" | "failover" | undefined>;
   /** What each limit-hit thread could fail over to, as the daemon last said. */
   failover: Record<ThreadId, FailoverOptions | undefined>;
@@ -156,6 +162,7 @@ function initialState(): UsageState {
     pricesSaving: false,
     pricesError: null,
     pricesUnsupported: false,
+    hiddenPending: {},
     pending: {},
     failover: {},
     actionError: null,
@@ -179,6 +186,12 @@ let limitsRequest = 0;
 let pricesRequest = 0;
 /** Price saves sent and not yet answered. */
 let savesInFlight = 0;
+/** Moves on with every hide or show sent. */
+let hiddenSeq = 0;
+/** The newest hide or show whose answer is on screen. */
+let hiddenApplied = 0;
+/** Which hide or show last set each model's pending value. */
+const hiddenOwner = new Map<string, number>();
 /**
  * Moves on whenever the transport client is replaced (a machine switch,
  * sign-in or pairing): an answer to a request made through an older client
@@ -230,7 +243,10 @@ function forgetAccountLimits(): void {
     pricesSaving: false,
     pricesError: null,
     pricesUnsupported: false,
+    hiddenPending: {},
   });
+  hiddenOwner.clear();
+  hiddenApplied = hiddenSeq;
 }
 
 /** How many Usage pages are on screen; a proxy edit re-reads the Limits view only while one is. */
@@ -463,6 +479,7 @@ export async function loadLimits(options: { quiet?: boolean } = {}): Promise<voi
 export async function loadPrices(): Promise<void> {
   const generation = clientGeneration;
   const request = ++pricesRequest;
+  const hidden = hiddenSeq;
   patch({ pricesLoading: true, pricesError: null });
   try {
     const response = await getClient().request({ type: "get_usage_prices" });
@@ -473,7 +490,11 @@ export async function loadPrices(): Promise<void> {
     ) {
       return;
     }
-    patch({ prices: response.prices, pricesLoading: false, pricesUnsupported: false });
+    patch({
+      prices: keepNewerHidden(response.prices, hidden),
+      pricesLoading: false,
+      pricesUnsupported: false,
+    });
   } catch (error) {
     if (generation !== clientGeneration || request !== pricesRequest) return;
     const proto = toProtoError(error);
@@ -496,6 +517,7 @@ export async function savePrices(
   const generation = clientGeneration;
   // A read still in flight began before this save; its answer is older.
   const request = ++pricesRequest;
+  const hidden = hiddenSeq;
   // Saving stays shown until the last of overlapping saves answers.
   savesInFlight += 1;
   patch({ pricesSaving: true, pricesError: null, pricesLoading: false });
@@ -512,7 +534,7 @@ export async function savePrices(
       settle();
       return false;
     }
-    settle(request === pricesRequest ? { prices: response.prices } : {});
+    settle(request === pricesRequest ? { prices: keepNewerHidden(response.prices, hidden) } : {});
     void loadUsage({ quiet: true });
     return true;
   } catch (error) {
@@ -521,9 +543,32 @@ export async function savePrices(
   }
 }
 
-/** Models hidden from the Usage page's model lists; empty from an older daemon. */
-export function hiddenModels(prices: UsagePrices | null): ReadonlySet<string> {
-  return new Set(prices?.hidden ?? []);
+/**
+ * Prices read or saved by a request that began before a hide or show did
+ * (`startedAt` is the hide count then): their hidden list may predate that
+ * change, so the one on screen is kept.
+ */
+function keepNewerHidden(prices: UsagePrices, startedAt: number): UsagePrices {
+  if (startedAt === hiddenSeq && hiddenOwner.size === 0) return prices;
+  const current = state.prices?.hidden;
+  if (current === undefined || prices.hidden === undefined) return prices;
+  return { ...prices, hidden: current };
+}
+
+/**
+ * Models hidden from the Usage page's model lists: what the daemon confirmed,
+ * with changes still on their way laid over it. Empty from an older daemon.
+ */
+export function hiddenModels(
+  prices: UsagePrices | null,
+  pending: Readonly<Record<string, boolean>> = {},
+): ReadonlySet<string> {
+  const hidden = new Set(prices?.hidden ?? []);
+  for (const [model, hide] of Object.entries(pending)) {
+    if (hide) hidden.add(model);
+    else hidden.delete(model);
+  }
+  return hidden;
 }
 
 /**
@@ -536,44 +581,47 @@ export function canHideModels(prices: UsagePrices | null): boolean {
 
 /**
  * Hides models from the Usage page's model lists (`true`) or shows them again
- * (`false`). The lists change at once; a refused save puts them back. Hiding
- * is only a view: every total still counts a hidden model. Returns whether
- * the save went through, with the daemon's error when it did not.
+ * (`false`). The lists change at once; a refused change drops out and the
+ * daemon's last answer shows again. Hiding is only a view: every total still
+ * counts a hidden model. Returns whether the save went through, with the
+ * daemon's error when it did not.
  */
 export async function setModelsHidden(
   changes: Record<string, boolean>,
 ): Promise<{ ok: true } | { ok: false; error: ProtoError | null }> {
   const generation = clientGeneration;
-  // A read still in flight began before this save; its answer is older.
-  const request = ++pricesRequest;
-  const before = state.prices;
-  if (before) {
-    const next = new Set(before.hidden ?? []);
-    for (const [model, hidden] of Object.entries(changes)) {
-      if (hidden) next.add(model);
-      else next.delete(model);
+  const seq = ++hiddenSeq;
+  const models = Object.keys(changes);
+  for (const model of models) hiddenOwner.set(model, seq);
+  patch({ hiddenPending: { ...state.hiddenPending, ...changes } });
+  // Each model's pending value goes once the change that set it last is answered.
+  const settle = (prices?: UsagePrices) => {
+    if (generation !== clientGeneration) return;
+    const pending = { ...state.hiddenPending };
+    for (const model of models) {
+      if (hiddenOwner.get(model) !== seq) continue;
+      hiddenOwner.delete(model);
+      delete pending[model];
     }
-    patch({ prices: { ...before, hidden: [...next].sort() } });
-  }
+    // An older answer never replaces a newer one's list.
+    const next: Partial<UsageState> = { hiddenPending: pending };
+    if (prices && seq > hiddenApplied && state.prices) {
+      hiddenApplied = seq;
+      next.prices = { ...state.prices, hidden: prices.hidden ?? [] };
+    }
+    patch(next);
+  };
   try {
     const response = await getClient().request({ type: "set_hidden_usage_models", changes });
     if (generation !== clientGeneration || response.type !== "usage_prices") {
+      settle();
       return { ok: false, error: null };
     }
-    if (request === pricesRequest) patch({ prices: response.prices });
+    settle(response.prices);
     return { ok: true };
   } catch (error) {
+    settle();
     if (generation !== clientGeneration) return { ok: false, error: null };
-    // Only this change goes back: a later save may have answered since.
-    if (request === pricesRequest && state.prices && before) {
-      const back = new Set(state.prices.hidden ?? []);
-      const was = new Set(before.hidden ?? []);
-      for (const model of Object.keys(changes)) {
-        if (was.has(model)) back.add(model);
-        else back.delete(model);
-      }
-      patch({ prices: { ...state.prices, hidden: [...back].sort() } });
-    }
     return { ok: false, error: toProtoError(error) };
   }
 }
@@ -1000,6 +1048,8 @@ export function resetUsageStoreForTests(): void {
   limitsRequest += 1;
   pricesRequest += 1;
   savesInFlight = 0;
+  hiddenOwner.clear();
+  hiddenApplied = hiddenSeq;
   configRevision = 0;
   reconnectedSinceReport = false;
   for (const listener of listeners) listener();

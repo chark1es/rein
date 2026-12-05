@@ -11,7 +11,7 @@ export type UsagePrices = {
  */
 overrides: { [key in string]?: ModelPriceOverride }, 
 /**
- * Models that ran here or have a custom price, sorted by id.
+ * Models that ran here, have a custom price or are hidden, sorted by id.
  */
 models: Array<UsagePriceModel>, 
 /**

@@ -398,15 +398,18 @@ function Breakdown({
   const metric = useUsage((state) => state.query.metric);
   const prices = useUsage((state) => state.prices);
   const overrides = prices?.overrides;
-  const hidden = useMemo(() => hiddenModels(prices), [prices]);
+  const hidden = useHiddenModels();
   const canHide = canHideModels(prices);
   const byModel = groupBy === "model";
   // Any model the ledger names can be priced, including one first seen after
   // the prices were read; "unknown" stands for rows with no model at all,
   // which no price would match.
   const priceable = (key: string) => key !== "unknown";
-  // Largest first by what the chart shows, so the table reads as its legend.
-  const order = new Map(report.series.map((series, index) => [series.key, index]));
+  // Largest first by what the chart shows, so the table reads as its legend;
+  // each row takes its series' colour from the series the chart draws.
+  const order = new Map(
+    visibleReport(report, hidden).series.map((series, index) => [series.key, index]),
+  );
   const sorted = [...report.groups].sort(
     (a, b) =>
       totalsValue(b.totals, metric) - totalsValue(a.totals, metric) || a.key.localeCompare(b.key),
@@ -527,17 +530,26 @@ function Breakdown({
   );
 }
 
+/** Hidden models as the page shows them: confirmed, with changes on their way. */
+function useHiddenModels(): ReadonlySet<string> {
+  const prices = useUsage((state) => state.prices);
+  const pending = useUsage((state) => state.hiddenPending);
+  return useMemo(() => hiddenModels(prices, pending), [prices, pending]);
+}
+
 /**
  * The report as the chart draws it: a series per hidden model is left out
- * when the chart is split by model. Totals keep them.
+ * when the chart is split by model. Totals keep them. Series colours follow
+ * this report's order, so the chart, its legend and the table agree.
  */
+export function visibleReport(report: UsageReport, hidden: ReadonlySet<string>): UsageReport {
+  if (report.series_group_by !== "model" || hidden.size === 0) return report;
+  return { ...report, series: report.series.filter((series) => !hidden.has(series.key)) };
+}
+
 function useVisibleReport(report: UsageReport | null): UsageReport | null {
-  const prices = useUsage((state) => state.prices);
-  return useMemo(() => {
-    const hidden = hiddenModels(prices);
-    if (report?.series_group_by !== "model" || hidden.size === 0) return report;
-    return { ...report, series: report.series.filter((series) => !hidden.has(series.key)) };
-  }, [report, prices]);
+  const hidden = useHiddenModels();
+  return useMemo(() => (report ? visibleReport(report, hidden) : null), [report, hidden]);
 }
 
 /**

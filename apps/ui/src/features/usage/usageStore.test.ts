@@ -1044,38 +1044,108 @@ describe("hidden models", () => {
     editable: true,
     ...(hidden ? { hidden } : {}),
   });
+  /** What the page shows: the daemon's list with changes on their way. */
+  const shown = () => {
+    const current = getUsageState();
+    return [...hiddenModels(current.prices, current.hiddenPending)].sort();
+  };
+  /** Requests answered by hand, in the order they were sent. */
+  const held = () => {
+    const answers: Array<{ resolve: (value: unknown) => void; reject: (error: unknown) => void }> =
+      [];
+    request.mockImplementation(
+      () => new Promise((resolve, reject) => answers.push({ resolve, reject })),
+    );
+    return answers;
+  };
+  const refused = () =>
+    new ReinRequestError(clientProto("unsupported", "usageHiddenModelsUnsupported"));
 
   it("hides a model at once and keeps what the daemon saved", async () => {
     request.mockResolvedValueOnce({ type: "usage_prices", prices: prices([]) });
     await loadPrices();
-    let answer: (value: unknown) => void = () => {};
-    request.mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          answer = resolve;
-        }),
-    );
+    const answers = held();
     const saving = setModelsHidden({ "team/model-x": true });
     // The list changes before the daemon answers.
-    expect(getUsageState().prices?.hidden).toEqual(["team/model-x"]);
+    expect(shown()).toEqual(["team/model-x"]);
     expect(request).toHaveBeenLastCalledWith({
       type: "set_hidden_usage_models",
       changes: { "team/model-x": true },
     });
-    answer({ type: "usage_prices", prices: prices(["team/model-x"]) });
+    answers[0]?.resolve({ type: "usage_prices", prices: prices(["team/model-x"]) });
     expect(await saving).toEqual({ ok: true });
-    expect([...hiddenModels(getUsageState().prices)]).toEqual(["team/model-x"]);
+    expect(getUsageState().hiddenPending).toEqual({});
+    expect(getUsageState().prices?.hidden).toEqual(["team/model-x"]);
   });
 
   it("puts a model back when the daemon refuses to hide it", async () => {
     request.mockResolvedValueOnce({ type: "usage_prices", prices: prices(["a"]) });
     await loadPrices();
-    request.mockRejectedValueOnce(
-      new ReinRequestError(clientProto("unsupported", "usageHiddenModelsUnsupported")),
-    );
+    request.mockRejectedValueOnce(refused());
     const result = await setModelsHidden({ b: true, a: false });
     expect(result.ok).toBe(false);
-    expect(getUsageState().prices?.hidden).toEqual(["a"]);
+    expect(shown()).toEqual(["a"]);
+  });
+
+  it("puts every model back when overlapping hides are both refused", async () => {
+    request.mockResolvedValueOnce({ type: "usage_prices", prices: prices([]) });
+    await loadPrices();
+    const answers = held();
+    const first = setModelsHidden({ a: true });
+    const second = setModelsHidden({ b: true });
+    expect(shown()).toEqual(["a", "b"]);
+    // Either order: the first answer to arrive must not strand the other.
+    answers[0]?.reject(refused());
+    await first;
+    expect(shown()).toEqual(["b"]);
+    answers[1]?.reject(refused());
+    await second;
+    expect(shown()).toEqual([]);
+    expect(getUsageState().hiddenPending).toEqual({});
+  });
+
+  it("keeps a later change when an earlier one for the same model fails", async () => {
+    request.mockResolvedValueOnce({ type: "usage_prices", prices: prices([]) });
+    await loadPrices();
+    const answers = held();
+    const hide = setModelsHidden({ a: true });
+    const show = setModelsHidden({ a: false });
+    answers[0]?.reject(refused());
+    await hide;
+    // The show is still on its way and still wins.
+    expect(shown()).toEqual([]);
+    answers[1]?.resolve({ type: "usage_prices", prices: prices([]) });
+    await show;
+    expect(shown()).toEqual([]);
+  });
+
+  it("never lets an older answer undo a newer one", async () => {
+    request.mockResolvedValueOnce({ type: "usage_prices", prices: prices([]) });
+    await loadPrices();
+    const answers = held();
+    const first = setModelsHidden({ a: true });
+    const second = setModelsHidden({ b: true });
+    answers[1]?.resolve({ type: "usage_prices", prices: prices(["a", "b"]) });
+    await second;
+    answers[0]?.resolve({ type: "usage_prices", prices: prices(["a"]) });
+    await first;
+    expect(shown()).toEqual(["a", "b"]);
+  });
+
+  it("settles a prices read that a hide overtook, and keeps the newer list", async () => {
+    request.mockResolvedValueOnce({ type: "usage_prices", prices: prices([]) });
+    await loadPrices();
+    const answers = held();
+    const reading = loadPrices();
+    expect(getUsageState().pricesLoading).toBe(true);
+    const hiding = setModelsHidden({ a: true });
+    answers[1]?.resolve({ type: "usage_prices", prices: prices(["a"]) });
+    await hiding;
+    // The read was sent before the hide; its list is older.
+    answers[0]?.resolve({ type: "usage_prices", prices: prices([]) });
+    await reading;
+    expect(getUsageState().pricesLoading).toBe(false);
+    expect(shown()).toEqual(["a"]);
   });
 
   it("offers hiding only on a daemon that keeps hidden models, to a device that may change them", () => {

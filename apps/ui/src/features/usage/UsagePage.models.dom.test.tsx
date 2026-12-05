@@ -210,6 +210,43 @@ describe("models on the Usage page", () => {
   });
 });
 
+describe("series colours", () => {
+  it("gives a row the colour its line has once an earlier series is hidden", async () => {
+    mock.responses.get_usage = {
+      type: "usage_report",
+      report: {
+        ...report,
+        series: [
+          { key: "local/scratch", points: [point] },
+          { key: "team/model-a", points: [point] },
+          { key: "team/model-b", points: [point] },
+        ],
+      },
+    };
+    render(<UsagePage />);
+    await screen.findAllByText("team/model-a");
+    const legendColour = (model: string) => {
+      const entry = [...document.querySelectorAll(".q-legend > span")].find((node) =>
+        node.textContent?.includes(model),
+      );
+      return entry?.querySelector("i")?.getAttribute("style");
+    };
+    const rowColour = (model: string) => {
+      const row = [...document.querySelectorAll(".q-usage-tbl tbody tr")].find(
+        (node) => node.querySelector(".q-usage-key")?.textContent === model,
+      );
+      return row
+        ?.querySelector(".q-usage-share i")
+        ?.getAttribute("style")
+        ?.match(/background:[^;]+/)?.[0];
+    };
+    for (const model of ["team/model-a", "team/model-b"]) {
+      expect(legendColour(model)).toBeTruthy();
+      expect(legendColour(model)).toContain(rowColour(model));
+    }
+  });
+});
+
 describe("the Usage page while it loads", () => {
   it("draws the layout as placeholders, with no words", async () => {
     mock.held.add("get_usage");

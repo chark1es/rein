@@ -95,7 +95,7 @@ export function HiddenModelsNote({ hidden, canShow }: { hidden: string[]; canSho
   if (hidden.length === 0) return null;
   const count = t("hidden.count", { count: hidden.length });
   return (
-    <p className="q-usage-hidden q-faint">
+    <div className="q-usage-hidden q-faint">
       <EyeOffIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
       {canShow ? (
         <Menu>
@@ -134,6 +134,6 @@ export function HiddenModelsNote({ hidden, canShow }: { hidden: string[]; canSho
       )}
       <span aria-hidden>·</span>
       <span>{t("hidden.counted")}</span>
-    </p>
+    </div>
   );
 }
