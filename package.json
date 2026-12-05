@@ -2,6 +2,7 @@
   "name": "rein",
   "private": true,
   "version": "2.2.0",
+  "license": "MIT",
   "type": "module",
   "packageManager": "bun@1.4.4",
   "workspaces": [

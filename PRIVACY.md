@@ -137,7 +137,10 @@ Android Keystore. App settings stay in the app's own storage on the phone.
 - **Revoking a device** (Settings → Connect) ends its sessions, removes its
   pairings and push registration, and cuts it off from your computers.
 - **Account limit snapshots** are deleted after 24 hours. Pairing codes stop
-  working after 5 minutes.
+  working after 5 minutes, and an unused code is deleted a day later.
+- **Sign-in sessions** expire 30 days after a device last renewed them, and are
+  deleted, with the IP address and user agent recorded for them, a day after
+  that. Unfinished sign-ins are deleted a day after they expire.
 - **Everything else** in your account is kept while your account exists.
 
 ### Deleting your account

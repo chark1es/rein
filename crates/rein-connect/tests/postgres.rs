@@ -4973,3 +4973,194 @@ async fn deleting_the_account_removes_every_row_and_ends_every_session() {
 
     server.abort();
 }
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn the_retention_sweep_deletes_only_expired_state_and_opted_in_history() {
+    use chrono::TimeZone as _;
+
+    let state = test_state().await;
+    let daemon = actor(&state, ConnectDeviceKind::Daemon, Some("sweep-box")).await;
+    let pool = state.store.pool();
+    let user = daemon.user.id;
+    let device = daemon.device.id;
+    let machine = daemon.device.machine_id.unwrap();
+    // Far-past times keep this test from touching rows other tests make while
+    // it runs: the sweep below only deletes before `cutoff`.
+    let old = Utc.with_ymd_and_hms(1999, 1, 1, 0, 0, 0).unwrap();
+    let cutoff = Utc.with_ymd_and_hms(2001, 1, 1, 0, 0, 0).unwrap();
+    let kept = Utc.with_ymd_and_hms(2002, 1, 1, 0, 0, 0).unwrap();
+    let marker = Uuid::now_v7().to_string();
+
+    for (label, expires) in [("old", old), ("kept", kept)] {
+        sqlx::query(
+            "INSERT INTO auth_flows (id, provider_id, state, nonce, pkce_verifier, redirect_uri,
+             device_kind, device_name, proof_public_key, expires_at)
+             VALUES ($1, 'test', $2, 'n', 'v', 'http://localhost/cb', 'desktop', 'd', $3, $4)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(format!("{marker}-{label}"))
+        .bind(random_bytes(32))
+        .bind(expires)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO device_authorizations (id, provider_id, device_code, user_code,
+             verification_uri, expires_at, device_kind, device_name, proof_public_key, user_id,
+             refresh_ciphertext)
+             VALUES ($1, 'test', $2, 'CODE', 'http://localhost', $3, 'daemon', 'd', $4, $5, $6)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(format!("{marker}-{label}"))
+        .bind(expires)
+        .bind(random_bytes(32))
+        .bind(user)
+        .bind(random_bytes(48))
+        .execute(pool)
+        .await
+        .unwrap();
+        for pairing_state in ["pending", "expired", "revoked", "claimed"] {
+            sqlx::query(
+                "INSERT INTO pairings (id, machine_id, created_by_device_id, secret_hash, state,
+                 expires_at)
+                 VALUES ($1, $2, $3, $4, $5, $6)",
+            )
+            .bind(Uuid::now_v7())
+            .bind(machine)
+            .bind(device)
+            .bind(format!("{marker}-{label}-{pairing_state}"))
+            .bind(pairing_state)
+            .bind(expires)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO sessions (id, family_id, user_id, device_id, refresh_hash, access_jti,
+             expires_at, ip, user_agent)
+             VALUES ($1, $1, $2, $3, $4, $1, $5, '192.0.2.1', 'sweep-test')",
+        )
+        .bind(Uuid::now_v7())
+        .bind(user)
+        .bind(device)
+        .bind(format!("{marker}-{label}"))
+        .bind(expires)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO audit_log (user_id, action, target_id, at) VALUES ($1, 'sweep.test', $2, $3)",
+        )
+        .bind(user)
+        .bind(format!("{marker}-{label}"))
+        .bind(expires)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO usage_events (user_id, machine_id, thread_id, ts) VALUES ($1, $2, $3, $4)",
+        )
+        .bind(user)
+        .bind(machine)
+        .bind(format!("{marker}-{label}"))
+        .bind(expires)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO account_limit_snapshots (user_id, machine_id, report, received_at)
+         VALUES ($1, $2, '{}', $3)",
+    )
+    .bind(user)
+    .bind(machine)
+    .bind(old)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let count = |sql: &'static str| {
+        let marker = marker.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(sql)
+                .bind(format!("{marker}%"))
+                .fetch_one(pool)
+                .await
+                .unwrap()
+        }
+    };
+
+    // Without a retention window, audit and usage history stay.
+    let swept = state
+        .store
+        .sweep_expired(cutoff, cutoff, None, None)
+        .await
+        .unwrap();
+    assert!(swept.auth_flows >= 1 && swept.device_grants >= 1 && swept.sessions >= 1);
+    assert!(swept.pairings >= 3 && swept.limit_snapshots >= 1);
+    assert_eq!((swept.audit, swept.usage), (0, 0));
+    assert_eq!(
+        count("SELECT count(*) FROM auth_flows WHERE state LIKE $1").await,
+        1
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM device_authorizations WHERE device_code LIKE $1").await,
+        1
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM sessions WHERE refresh_hash LIKE $1").await,
+        1
+    );
+    // Every fresh pairing stays, and an expired claimed one is a live link.
+    assert_eq!(
+        count("SELECT count(*) FROM pairings WHERE secret_hash LIKE $1").await,
+        5
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pairings WHERE secret_hash = $1")
+            .bind(format!("{marker}-old-claimed"))
+            .fetch_one(pool)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM account_limit_snapshots WHERE user_id = $1"
+        )
+        .bind(user)
+        .fetch_one(pool)
+        .await
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM audit_log WHERE target_id LIKE $1").await,
+        2
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM usage_events WHERE thread_id LIKE $1").await,
+        2
+    );
+
+    // With windows set, only the history older than them goes.
+    let swept = state
+        .store
+        .sweep_expired(cutoff, cutoff, Some(cutoff), Some(cutoff))
+        .await
+        .unwrap();
+    assert!(swept.audit >= 1 && swept.usage >= 1);
+    assert_eq!(
+        count("SELECT count(*) FROM audit_log WHERE target_id LIKE $1").await,
+        1
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM usage_events WHERE thread_id LIKE $1").await,
+        1
+    );
+
+    // The actor's own live session was never touched.
+    let (status, _) = send(&state, request(Method::GET, "/v1/me", Some(&daemon), None)).await;
+    assert_eq!(status, StatusCode::OK);
+}

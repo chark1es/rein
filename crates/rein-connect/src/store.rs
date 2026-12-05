@@ -473,6 +473,31 @@ pub fn classify_reuse(
     }
 }
 
+/// Rows one retention sweep deleted, per table (ADR-070).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SweepCounts {
+    pub auth_flows: u64,
+    pub device_grants: u64,
+    pub pairings: u64,
+    pub sessions: u64,
+    pub limit_snapshots: u64,
+    pub audit: u64,
+    pub usage: u64,
+}
+
+impl SweepCounts {
+    /// Every deleted row.
+    pub fn total(&self) -> u64 {
+        self.auth_flows
+            + self.device_grants
+            + self.pairings
+            + self.sessions
+            + self.limit_snapshots
+            + self.audit
+            + self.usage
+    }
+}
+
 /// The relay's Postgres handle.
 #[derive(Clone, Debug)]
 pub struct Store {
@@ -587,6 +612,66 @@ impl Store {
             .await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Deletes rows that no longer do anything (ADR-070): login flows, device
+    /// grants and unclaimed pairings that expired before `expired_before`,
+    /// refresh sessions whose token expired before it, and account-limit
+    /// snapshots older than `limits_before`. Audit and usage rows go only when
+    /// the operator sets a retention window, which arrives as `audit_before`
+    /// and `usage_before`.
+    pub async fn sweep_expired(
+        &self,
+        expired_before: DateTime<Utc>,
+        limits_before: DateTime<Utc>,
+        audit_before: Option<DateTime<Utc>>,
+        usage_before: Option<DateTime<Utc>>,
+    ) -> Result<SweepCounts> {
+        let delete = |sql: &'static str, before: DateTime<Utc>| async move {
+            sqlx::query(sql)
+                .bind(before)
+                .execute(&self.pool)
+                .await
+                .map(|done| done.rows_affected())
+        };
+        let mut counts = SweepCounts {
+            auth_flows: delete(
+                "DELETE FROM auth_flows WHERE expires_at < $1",
+                expired_before,
+            )
+            .await?,
+            // A grant holds a sealed refresh token until it expires; once it
+            // has, nothing can redeem it.
+            device_grants: delete(
+                "DELETE FROM device_authorizations WHERE expires_at < $1",
+                expired_before,
+            )
+            .await?,
+            // A claimed pairing is the record of a live link and stays until
+            // the device is revoked; the rest are dead codes.
+            pairings: delete(
+                "DELETE FROM pairings WHERE state <> 'claimed' AND expires_at < $1",
+                expired_before,
+            )
+            .await?,
+            // An expired refresh token is refused whether or not its row
+            // exists, so the row (with its IP and user agent) has no use left.
+            sessions: delete("DELETE FROM sessions WHERE expires_at < $1", expired_before).await?,
+            limit_snapshots: delete(
+                "DELETE FROM account_limit_snapshots WHERE received_at < $1",
+                limits_before,
+            )
+            .await?,
+            audit: 0,
+            usage: 0,
+        };
+        if let Some(before) = audit_before {
+            counts.audit = delete("DELETE FROM audit_log WHERE at < $1", before).await?;
+        }
+        if let Some(before) = usage_before {
+            counts.usage = delete("DELETE FROM usage_events WHERE ts < $1", before).await?;
+        }
+        Ok(counts)
     }
 
     /// Upserts the identity and device for a successful login.

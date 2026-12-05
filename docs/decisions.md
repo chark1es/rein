@@ -978,7 +978,7 @@ order, behind the updates the reader had already taken.
 
 ## ADR-027: Push notifications are metadata-only wake signals
 
-**Status:** Proposed
+**Status:** Superseded by ADR-051 (alerts carry a thread title and project name)
 
 Mobile push goes through rein-connect to APNs/FCM as a **wake signal only**: the payload contains a
 thread id and a coarse state change, never a prompt, a file path, a diff, or a token. The app
@@ -3906,3 +3906,37 @@ easy to describe in review notes and invisible to everyone else); a hidden gestu
 describe, easy to miss); a separate fake written for review (two fakes drift; the mock is
 already exercised by the screenshot and e2e suites); a hosted demo relay (it would need an
 always-on daemon and would send review traffic over the network).
+
+## ADR-070: Connect deletes expired sign-in state on a schedule
+
+**Status:** Accepted
+
+Nothing ever removed rows whose job was over. Login flows (a PKCE verifier and nonce), device
+grants (each with a sealed provider refresh token), pairing codes that were never claimed, and
+refresh sessions (with the IP address and user agent recorded at their last renewal) stayed in
+Postgres for good, and account-limit snapshots were swept only when that same user wrote a new
+one. None of it can be used once expired: an expired refresh token is refused whether or not
+its row exists, and an expired grant or flow cannot be redeemed. Keeping it only grew the
+database and the personal data a breach would expose.
+
+`rein_connect::retention` runs a sweep on `REIN_CONNECT_RETENTION_SWEEP_SECS` (default hourly,
+first a minute after start, `0` turns it off), from `serve` so tests that build the state are
+unaffected. One sweep, `Store::sweep_expired`, deletes:
+
+- login flows, device grants and pairings that are not `claimed`, a day after they expire. A
+  claimed pairing is the record of a live link and goes when the device is revoked or the
+  account is deleted;
+- refresh sessions a day after their token expires. `rotate_session` refuses an expired token
+  before it checks for reuse, so an expired row can never trigger reuse detection (ADR-011)
+  and deleting it changes no answer; rotated and revoked rows that are still live stay;
+- account-limit snapshots older than their 24-hour window, for every user.
+
+The day of grace leaves a failed sign-in's rows readable while it is being debugged. Audit and
+usage rows are history people read, and PRIVACY.md says they are kept while the account
+exists, so the sweep deletes them only when the operator sets
+`REIN_CONNECT_AUDIT_RETENTION_DAYS` or `REIN_CONNECT_USAGE_RETENTION_DAYS`. A sweep that fails
+is logged and retried on the next tick; it never stops the relay.
+
+Rejected: a Postgres `pg_cron` job (another extension to install, and invisible to the code
+and its tests); deleting on read (rows a user never reads again would never go); default
+windows for audit and usage (that is a policy change for the owner to make, not a cleanup).

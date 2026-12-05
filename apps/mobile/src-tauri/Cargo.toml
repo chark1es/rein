@@ -4,6 +4,7 @@
 name = "rein-mobile"
 version = "2.2.0"
 edition = "2024"
+license = "MIT"
 publish = false
 
 [lib]

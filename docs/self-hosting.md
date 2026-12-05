@@ -183,6 +183,9 @@ both, using the snake_case names shown below.
 | `REIN_CONNECT_PUSH_GROUP_WINDOW_MS` | `1000` | Window that groups simultaneous transitions into one alert. |
 | `REIN_CONNECT_PUSH_COMPLETION_MAX_AGE_SECS` | `120` | Finished work older than this never alerts. |
 | `REIN_CONNECT_GUEST_ANSWER_TIMEOUT_SECS` | `120` | How long Connect waits for a relayed guest exchange's answer before forgetting the exchange. |
+| `REIN_CONNECT_RETENTION_SWEEP_SECS` | `3600` | How often the retention sweep deletes expired sign-in state (ADR-070). `0` turns it off. |
+| `REIN_CONNECT_AUDIT_RETENTION_DAYS` | `0` | Audit-log rows older than this many days are deleted by the sweep. `0` keeps them while the account exists. |
+| `REIN_CONNECT_USAGE_RETENTION_DAYS` | `0` | Synced usage rows older than this many days are deleted by the sweep. `0` keeps them while the account exists. |
 
 `RUST_LOG` controls tracing. The relay logs metadata (ids, status,
 frame sizes), never payloads or secrets.
@@ -306,6 +309,13 @@ still return the JSON error envelope.
   or their keys, then `DELETE FROM users WHERE id = $1`; everything else cascades. Done by
   hand, the account's open relay sockets stay up until they drop or the relay restarts, but
   nothing can sign in or refresh with them again.
+- **Retention:** a background sweep runs hourly, first a minute after start (ADR-070). It
+  deletes login flows, device grants and unclaimed pairings a day after they expire, refresh
+  sessions (with the IP address and user agent of their last renewal) a day after their token
+  expires, and account-limit snapshots older than 24 hours. Audit and usage rows stay while the
+  account exists unless `REIN_CONNECT_AUDIT_RETENTION_DAYS` or
+  `REIN_CONNECT_USAGE_RETENTION_DAYS` sets a window; if you set one, say so in your privacy
+  policy. Each sweep that deletes anything logs the counts per table.
 - **Audit:** `/v1/audit` is metadata-only and cursor-paged (`before_id`, `limit`). Pairing,
   device, host and logout events are recorded; payloads and secrets never are. A signed-in
   daemon also mirrors remote-action records (`thread.created`, `terminal.opened`,

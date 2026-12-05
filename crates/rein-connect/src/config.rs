@@ -260,6 +260,16 @@ pub struct Config {
     /// A daemon that takes longer is answered with an unavailable error and
     /// the exchange is forgotten, so no waiter or half-arrived body survives.
     pub guest_answer_timeout_secs: u64,
+    /// How often expired sign-in state is deleted
+    /// (`REIN_CONNECT_RETENTION_SWEEP_SECS`, ADR-070). Zero turns the sweep
+    /// off.
+    pub retention_sweep_secs: u64,
+    /// Days to keep audit-log rows (`REIN_CONNECT_AUDIT_RETENTION_DAYS`).
+    /// Zero keeps them while the account exists.
+    pub audit_retention_days: u64,
+    /// Days to keep synced usage rows (`REIN_CONNECT_USAGE_RETENTION_DAYS`).
+    /// Zero keeps them while the account exists.
+    pub usage_retention_days: u64,
 }
 
 impl Default for Config {
@@ -298,6 +308,9 @@ impl Default for Config {
             push_group_window_ms: 1_000,
             push_completion_max_age_secs: 120,
             guest_answer_timeout_secs: 120,
+            retention_sweep_secs: 3600,
+            audit_retention_days: 0,
+            usage_retention_days: 0,
         }
     }
 }
@@ -336,6 +349,9 @@ impl fmt::Debug for Config {
             .field("apns_topics", &self.apns_topics)
             .field("apns_url", &self.apns_url)
             .field("guest_answer_timeout_secs", &self.guest_answer_timeout_secs)
+            .field("retention_sweep_secs", &self.retention_sweep_secs)
+            .field("audit_retention_days", &self.audit_retention_days)
+            .field("usage_retention_days", &self.usage_retention_days)
             .finish()
     }
 }
@@ -541,6 +557,15 @@ impl Config {
         if let Some(value) = env("REIN_CONNECT_GUEST_ANSWER_TIMEOUT_SECS") {
             self.guest_answer_timeout_secs =
                 parse_u64("REIN_CONNECT_GUEST_ANSWER_TIMEOUT_SECS", &value)?;
+        }
+        if let Some(value) = env("REIN_CONNECT_RETENTION_SWEEP_SECS") {
+            self.retention_sweep_secs = parse_u64("REIN_CONNECT_RETENTION_SWEEP_SECS", &value)?;
+        }
+        if let Some(value) = env("REIN_CONNECT_AUDIT_RETENTION_DAYS") {
+            self.audit_retention_days = parse_u64("REIN_CONNECT_AUDIT_RETENTION_DAYS", &value)?;
+        }
+        if let Some(value) = env("REIN_CONNECT_USAGE_RETENTION_DAYS") {
+            self.usage_retention_days = parse_u64("REIN_CONNECT_USAGE_RETENTION_DAYS", &value)?;
         }
         Ok(())
     }
@@ -850,6 +875,28 @@ mod tests {
         }
         applied.expect("apply env");
         assert_eq!(config.push_completion_max_age_secs, 45);
+    }
+
+    #[test]
+    fn retention_variables_are_read() {
+        // SAFETY: this is the only test that touches these variables, and no
+        // other test reads them.
+        unsafe {
+            std::env::set_var("REIN_CONNECT_RETENTION_SWEEP_SECS", "0");
+            std::env::set_var("REIN_CONNECT_AUDIT_RETENTION_DAYS", "90");
+            std::env::set_var("REIN_CONNECT_USAGE_RETENTION_DAYS", "400");
+        }
+        let mut config = base();
+        let applied = config.apply_env();
+        unsafe {
+            std::env::remove_var("REIN_CONNECT_RETENTION_SWEEP_SECS");
+            std::env::remove_var("REIN_CONNECT_AUDIT_RETENTION_DAYS");
+            std::env::remove_var("REIN_CONNECT_USAGE_RETENTION_DAYS");
+        }
+        applied.expect("apply env");
+        assert_eq!(config.retention_sweep_secs, 0);
+        assert_eq!(config.audit_retention_days, 90);
+        assert_eq!(config.usage_retention_days, 400);
     }
 
     #[test]

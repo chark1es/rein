@@ -14,6 +14,7 @@
 //! - [`store`] is the Postgres system of record;
 //! - [`pairing`] creates and claims `rein://pair?...` payloads;
 //! - [`relay`] routes opaque frames and broadcasts presence;
+//! - [`retention`] deletes expired sign-in state on an interval;
 //! - [`api`] exposes the REST surface and serves the built web UI.
 
 use std::net::SocketAddr;
@@ -32,6 +33,7 @@ pub mod pairing;
 pub mod push;
 pub mod rate_limit;
 pub mod relay;
+pub mod retention;
 pub mod store;
 
 pub use api::{AppState, build_state, router};
@@ -47,6 +49,7 @@ pub fn default_addr() -> SocketAddr {
 pub async fn serve(addr: SocketAddr, state: AppState) -> std::io::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(%addr, "rein-connect listening");
+    let _sweep = retention::spawn(state.store.clone(), state.config.clone());
     axum::serve(
         listener,
         router(state).into_make_service_with_connect_info::<SocketAddr>(),
