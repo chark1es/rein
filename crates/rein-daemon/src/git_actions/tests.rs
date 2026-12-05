@@ -1833,3 +1833,104 @@ fn a_message_for_named_paths_works_before_the_first_commit() {
         assert!(input.recent_subjects.is_empty());
     }
 }
+
+#[test]
+fn a_pinned_target_matches_until_the_branch_or_push_remote_moves() {
+    let (repo, _bare) = repo_with_remote();
+    repo.git(&["switch", "-c", "feature"]);
+    let pinned = GitTarget {
+        branch: "feature".into(),
+        push_remote: Some("origin".into()),
+    };
+    check_target(repo.path(), &pinned, "pushed").expect("the workspace matches");
+
+    // Without origin, the branch's own remote decides; repointing it moves
+    // the push and the pinned chain stops.
+    let other = Bare::new();
+    repo.git(&["remote", "rename", "origin", "work"]);
+    repo.git(&["remote", "add", "mirror", other.path().to_str().unwrap()]);
+    repo.git(&["config", "branch.feature.remote", "work"]);
+    let work = GitTarget {
+        branch: "feature".into(),
+        push_remote: Some("work".into()),
+    };
+    check_target(repo.path(), &work, "pushed").expect("work is the push remote");
+    repo.git(&["config", "branch.feature.remote", "mirror"]);
+    let error = check_target(repo.path(), &work, "pushed").expect_err("the remote moved");
+    assert!(
+        error
+            .to_string()
+            .contains("would now go to mirror, not work"),
+        "{error}"
+    );
+
+    repo.git(&["switch", "main"]);
+    let error = check_target(repo.path(), &pinned, "committed").expect_err("branch moved");
+    assert!(
+        error
+            .to_string()
+            .contains("now on main, not feature, so nothing was committed"),
+        "{error}"
+    );
+}
+
+#[test]
+fn status_counts_remotes_so_several_without_origin_is_not_no_remote() {
+    let repo = Repo::new();
+    let a = Bare::new();
+    let b = Bare::new();
+    repo.git(&["remote", "add", "a", a.path().to_str().unwrap()]);
+    repo.git(&["remote", "add", "b", b.path().to_str().unwrap()]);
+    let status = status_blocking(repo.path()).expect("status");
+    assert_eq!(status.push_remote, None);
+    assert_eq!(status.remote_count, Some(2));
+    assert_eq!(
+        status_blocking(Repo::new().path())
+            .expect("status")
+            .remote_count,
+        Some(0)
+    );
+}
+
+#[test]
+fn the_fallback_message_names_what_the_commit_would_record() {
+    let repo = Repo::new();
+    repo.write("a.txt", "changed\n");
+    repo.write("new.txt", "new\n");
+    repo.git(&["rm", "-q", "b.txt"]);
+
+    let all = commit_changes_blocking(repo.path(), true, None).expect("changes");
+    assert_eq!(
+        fallback::commit_message(&all).as_deref(),
+        Some(
+            "Update a.txt, b.txt and new.txt\n\n- updated a.txt\n- deleted b.txt\n- added new.txt"
+        )
+    );
+    // Without unstaged changes only the index counts: the staged delete.
+    let staged = commit_changes_blocking(repo.path(), false, None).expect("changes");
+    assert_eq!(
+        fallback::commit_message(&staged).as_deref(),
+        Some("Delete b.txt")
+    );
+}
+
+#[test]
+fn pull_request_input_lists_subjects_newest_first_for_the_fallback() {
+    let repo = Repo::new();
+    repo.git(&["switch", "-c", "feature"]);
+    repo.write("a.txt", "1\n");
+    repo.git(&["commit", "-qam", "First"]);
+    repo.write("a.txt", "2\n");
+    repo.git(&["commit", "-qam", "Second"]);
+    let input = pull_request_input_blocking(repo.path(), Some("main")).expect("input");
+    assert_eq!(
+        input.subjects,
+        vec!["Second".to_owned(), "First".to_owned()]
+    );
+    let (title, body) = input.fallback_text("Grow the widget");
+    assert_eq!(title, "Grow the widget");
+    assert!(
+        body.starts_with("## Commits\n\n- First\n- Second"),
+        "{body}"
+    );
+}

@@ -676,7 +676,13 @@ result: GitPushResult, } | { "type": "generated_commit_message",
 /**
  * The message, or an empty string when the mode is Off.
  */
-message: string, } | { "type": "generated_pull_request_text", 
+message: string, 
+/**
+ * The message was written from the change, not by a model, because
+ * the request asked for a fallback and no model could write it.
+ * A daemon older than the field sends nothing, which reads as false.
+ */
+fallback: boolean, } | { "type": "generated_pull_request_text", 
 /**
  * One-line title.
  */
@@ -684,7 +690,12 @@ title: string,
 /**
  * Markdown body.
  */
-body: string, } | { "type": "forge_handoff", 
+body: string, 
+/**
+ * The text was written from the branch's commits, not by a model.
+ * A daemon older than the field sends nothing, which reads as false.
+ */
+fallback: boolean, } | { "type": "forge_handoff", 
 /**
  * Thread, turn and the exact markdown sent.
  */

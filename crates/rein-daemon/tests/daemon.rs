@@ -6314,6 +6314,7 @@ async fn opening_a_pr_from_a_thread_links_it() {
             body: String::new(),
             base: "main".into(),
             draft: false,
+            expect: None,
         })
         .await
         .expect("open the PR");
@@ -6397,6 +6398,7 @@ async fn git_actions_answer_on_the_wire_and_never_block_the_socket() {
             message: "Change a".into(),
             include_unstaged: false,
             paths: None,
+            expect: None,
         })
         .await;
     let hosts_id = client.send(ClientRequest::ListHosts).await;
@@ -6557,6 +6559,7 @@ async fn a_pull_request_opened_from_the_git_actions_dialog_is_linked_to_its_thre
             body: "Fixes the widget.".into(),
             base: "main".into(),
             draft: false,
+            expect: None,
         })
         .await
         .expect("open the pull request");
@@ -6587,6 +6590,234 @@ async fn a_pull_request_opened_from_the_git_actions_dialog_is_linked_to_its_thre
         }
         other => panic!("unexpected thread pull requests response: {other:?}"),
     }
+
+    daemon.stop().await;
+}
+
+/// The git button pins the branch and push remote it decided from, and the
+/// daemon refuses every write in the chain once the workspace stops matching:
+/// a pull request on a repository other than the one the branch pushes to
+/// (which would publish the branch twice and move its upstream), and a commit
+/// or push after the branch was switched mid-chain. Nothing is written.
+#[tokio::test]
+async fn a_pinned_git_chain_refuses_every_write_once_the_workspace_moves() {
+    use wiremock::matchers::{method, path_regex};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path_regex("^/api/v3/user$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "login": "alice",
+        })))
+        .mount(&server)
+        .await;
+    // No pull request may be asked for.
+    Mock::given(method("POST"))
+        .and(path_regex("/pulls$"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let data = tempfile::tempdir().expect("data dir");
+    std::fs::write(
+        data.path().join("forge-hosts.json"),
+        serde_json::json!({
+            "hosts": [{"host": "forge.test", "forge": "github", "base_url": server.uri()}]
+        })
+        .to_string(),
+    )
+    .expect("forge hosts");
+    let daemon = boot_in_dir(
+        data,
+        ThreadManagerOptions {
+            settings: LifecycleSettings::default()
+                .with_working_exit_grace(chrono::TimeDelta::milliseconds(80))
+                .with_stale_bypass(chrono::TimeDelta::seconds(60)),
+            tick_interval: Duration::from_millis(20),
+            clock: None,
+        },
+        FakeHarness::new(),
+        false,
+        None,
+        None,
+    )
+    .await;
+    let host = host_id_for(&daemon).await;
+    let mut client = Client::connect(&daemon).await;
+    client.hello().await;
+
+    // No origin: a mirror sorts first, and the branch tracks the work remote.
+    let repo = git_repo();
+    let mirror = tempfile::tempdir().expect("mirror");
+    let work = tempfile::tempdir().expect("work");
+    for bare in [mirror.path(), work.path()] {
+        let output = std::process::Command::new("git")
+            .args(["init", "--bare", "-b", "main"])
+            .arg(bare)
+            .output()
+            .expect("init bare");
+        assert!(output.status.success());
+    }
+    for (name, slug, bare) in [
+        ("a-mirror", "mirror", mirror.path()),
+        ("z-work", "widget", work.path()),
+    ] {
+        git_in(
+            repo.path(),
+            &[
+                "remote",
+                "add",
+                name,
+                &format!("https://forge.test/acme/{slug}.git"),
+            ],
+        );
+        git_in(
+            repo.path(),
+            &[
+                "remote",
+                "set-url",
+                "--push",
+                name,
+                &format!("file://{}", bare.to_str().unwrap()),
+            ],
+        );
+    }
+    git_in(repo.path(), &["switch", "-c", "feature"]);
+    std::fs::write(repo.path().join("a.txt"), "feature\n").expect("write");
+    git_in(repo.path(), &["commit", "-am", "Feature work"]);
+    git_in(repo.path(), &["push", "-u", "z-work", "feature"]);
+    git_in(
+        repo.path(),
+        &["config", "branch.feature.merge", "refs/heads/feature"],
+    );
+
+    let added = client
+        .request(ClientRequest::ForgeAddAccount {
+            forge: ForgeKind::GitHub,
+            base_url: server.uri(),
+            token: "test-token".into(),
+            username: Some("alice".into()),
+            source: ForgeCredentialSource::Pat,
+            repository: None,
+        })
+        .await
+        .expect("add forge account");
+    assert!(
+        matches!(added, ResponseBody::ForgeAccount { .. }),
+        "{added:?}"
+    );
+
+    let summary = create_in_workspace(
+        &mut client,
+        host,
+        repo.path().to_str().unwrap(),
+        "Pinned chain",
+        HarnessKind::ClaudeCode,
+        "fake-model",
+    )
+    .await;
+    client.wait_for_turn_completed().await;
+
+    // What the button decides from.
+    let status = match client
+        .request(ClientRequest::GitStatus {
+            thread_id: summary.thread_id.clone(),
+        })
+        .await
+        .expect("status")
+    {
+        ResponseBody::GitStatus { status } => status,
+        other => panic!("unexpected status response: {other:?}"),
+    };
+    assert_eq!(status.push_remote.as_deref(), Some("z-work"));
+    assert_eq!(status.remote_count, Some(2));
+    let pinned = rein_protocol::GitTarget {
+        branch: "feature".into(),
+        push_remote: Some("z-work".into()),
+    };
+
+    // A pull request on the mirror's repository is refused before any push.
+    let mirror_repo = rein_protocol::ForgeRepoRef {
+        forge: ForgeKind::GitHub,
+        base_url: server.uri(),
+        owner: "acme".into(),
+        repo: "mirror".into(),
+    };
+    let refused = client
+        .request(ClientRequest::ForgeOpenPr {
+            thread_id: summary.thread_id.clone(),
+            repo: Some(mirror_repo),
+            title: "Feature".into(),
+            body: String::new(),
+            base: "main".into(),
+            draft: false,
+            expect: Some(pinned.clone()),
+        })
+        .await
+        .expect_err("the mirror is not where the branch pushes");
+    assert!(refused.message.contains("a-mirror"), "{}", refused.message);
+    let mirror_feature = std::process::Command::new("git")
+        .arg("--git-dir")
+        .arg(mirror.path())
+        .args(["rev-parse", "--verify", "--quiet", "refs/heads/feature"])
+        .output()
+        .expect("rev-parse");
+    assert!(
+        !mirror_feature.status.success(),
+        "nothing was pushed to the mirror"
+    );
+    assert_eq!(
+        git_in(
+            repo.path(),
+            &["rev-parse", "--abbrev-ref", "feature@{upstream}"]
+        ),
+        "z-work/feature",
+        "the upstream did not move"
+    );
+
+    // The branch is switched while the commit message is being written.
+    git_in(repo.path(), &["switch", "main"]);
+    std::fs::write(repo.path().join("b.txt"), "dirty on main\n").expect("write");
+    let main_before = git_in(repo.path(), &["rev-parse", "main"]);
+    let commit = client
+        .request(ClientRequest::GitCommit {
+            thread_id: summary.thread_id.clone(),
+            message: "Feature work, part two".into(),
+            include_unstaged: true,
+            paths: None,
+            expect: Some(pinned.clone()),
+        })
+        .await
+        .expect_err("main is not the pinned branch");
+    assert!(commit.message.contains("now on main"), "{}", commit.message);
+    assert_eq!(git_in(repo.path(), &["rev-parse", "main"]), main_before);
+    assert_eq!(
+        git_in(repo.path(), &["status", "--porcelain"]),
+        "M b.txt",
+        "nothing was staged"
+    );
+    let push = client
+        .request(ClientRequest::GitPush {
+            thread_id: summary.thread_id.clone(),
+            set_upstream: true,
+            expect: Some(pinned),
+        })
+        .await
+        .expect_err("main is not the pinned branch");
+    assert!(
+        push.message.contains("nothing was pushed"),
+        "{}",
+        push.message
+    );
+    let work_main = std::process::Command::new("git")
+        .arg("--git-dir")
+        .arg(work.path())
+        .args(["rev-parse", "--verify", "--quiet", "refs/heads/main"])
+        .output()
+        .expect("rev-parse");
+    assert!(!work_main.status.success(), "main was not pushed");
 
     daemon.stop().await;
 }

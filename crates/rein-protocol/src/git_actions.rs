@@ -107,6 +107,31 @@ pub struct GitThreadStatus {
     #[serde(default)]
     #[ts(optional, type = "string | null")]
     pub push_remote: Option<String>,
+    /// How many git remotes the workspace has, so a client can tell "no
+    /// remote" from "several and none chosen" when `push_remote` is `None`.
+    /// A daemon older than the field sends nothing.
+    #[serde(default)]
+    #[ts(optional, type = "number | null")]
+    pub remote_count: Option<u32>,
+}
+
+/// The branch and remote a git chain was decided from, pinned for every write
+/// in it.
+///
+/// A client that decides "commit, push and open a pull request" from one
+/// status sends this with each write. The daemon refuses the write, before it
+/// changes anything, when the workspace no longer matches: another branch is
+/// checked out, or a push would go to a different remote. One rule covers
+/// every way the workspace can move under a running chain (an agent switching
+/// branches, a terminal, a changed upstream) without each step guarding its
+/// own case.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct GitTarget {
+    /// The branch that must be checked out.
+    pub branch: String,
+    /// The remote a push must go to; `None` when the chain does not push.
+    #[serde(default)]
+    pub push_remote: Option<String>,
 }
 
 impl GitThreadStatus {

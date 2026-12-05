@@ -17,6 +17,7 @@ import type { ForgeKind } from "./ForgeKind";
 import type { ForgePrFilter } from "./ForgePrFilter";
 import type { ForgeRepoRef } from "./ForgeRepoRef";
 import type { FsCreateKind } from "./FsCreateKind";
+import type { GitTarget } from "./GitTarget";
 import type { HarnessKind } from "./HarnessKind";
 import type { HostId } from "./HostId";
 import type { IssueScope } from "./IssueScope";
@@ -1382,7 +1383,13 @@ base: string,
 /**
  * Open as a draft.
  */
-draft: boolean, } | { "type": "forge_list_issues", 
+draft: boolean, 
+/**
+ * The branch and remote the client decided from; the daemon refuses
+ * the open (and its push) when the workspace no longer matches. `None` skips the
+ * check (the panel's own buttons act on whatever is checked out).
+ */
+expect?: GitTarget, } | { "type": "forge_list_issues", 
 /**
  * Account to use; the only matching one when omitted.
  */
@@ -1574,7 +1581,13 @@ include_unstaged: boolean,
 /**
  * Workspace-relative paths to stage; `None` stages everything.
  */
-paths: Array<string> | null, } | { "type": "git_push", 
+paths: Array<string> | null, 
+/**
+ * The branch and remote the client decided from; the daemon refuses
+ * the write when the workspace no longer matches. `None` skips the
+ * check (the panel's own buttons act on whatever is checked out).
+ */
+expect?: GitTarget, } | { "type": "git_push", 
 /**
  * Thread whose branch is pushed.
  */
@@ -1582,7 +1595,13 @@ thread_id: ThreadId,
 /**
  * Create an upstream on `origin` when the branch has none.
  */
-set_upstream: boolean, } | { "type": "generate_git_commit_message", 
+set_upstream: boolean, 
+/**
+ * The branch and remote the client decided from; the daemon refuses
+ * the write when the workspace no longer matches. `None` skips the
+ * check (the panel's own buttons act on whatever is checked out).
+ */
+expect?: GitTarget, } | { "type": "generate_git_commit_message", 
 /**
  * Thread whose workspace the diff comes from.
  */
@@ -1595,7 +1614,13 @@ include_unstaged: boolean,
 /**
  * Workspace-relative paths the commit would include.
  */
-paths: Array<string> | null, } | { "type": "generate_pull_request_text", 
+paths: Array<string> | null, 
+/**
+ * When no model can write the text (generation is off, the thread's
+ * agent is not supported, or none is installed), write a plain one
+ * from the change instead of answering empty. The reply says so.
+ */
+fallback: boolean, } | { "type": "generate_pull_request_text", 
 /**
  * Thread whose branch is summarised.
  */
@@ -1604,7 +1629,13 @@ thread_id: ThreadId,
  * Branch the pull request would target; `None` uses the detected
  * default branch.
  */
-base: string | null, } | { "type": "forge_hand_pr_to_agent", 
+base: string | null, 
+/**
+ * When no model can write the text (generation is off, the thread's
+ * agent is not supported, or none is installed), write a plain one
+ * from the change instead of answering empty. The reply says so.
+ */
+fallback: boolean, } | { "type": "forge_hand_pr_to_agent", 
 /**
  * Account to use.
  */

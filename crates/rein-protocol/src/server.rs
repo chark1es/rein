@@ -732,6 +732,11 @@ pub enum ResponseBody {
     GeneratedCommitMessage {
         /// The message, or an empty string when the mode is Off.
         message: String,
+        /// The message was written from the change, not by a model, because
+        /// the request asked for a fallback and no model could write it.
+        /// A daemon older than the field sends nothing, which reads as false.
+        #[serde(default)]
+        fallback: bool,
     },
     /// Generated pull request text. Empty when generation is off.
     GeneratedPullRequestText {
@@ -739,6 +744,10 @@ pub enum ResponseBody {
         title: String,
         /// Markdown body.
         body: String,
+        /// The text was written from the branch's commits, not by a model.
+        /// A daemon older than the field sends nothing, which reads as false.
+        #[serde(default)]
+        fallback: bool,
     },
     /// A PR context block was handed to a thread.
     ForgeHandoff {

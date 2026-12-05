@@ -1,8 +1,10 @@
 import type {
+  ForgePrSummary,
   ForgePullRequest,
   ForgeRepoRef,
   GitCommitResult,
   GitPushResult,
+  GitTarget,
   GitThreadStatus,
 } from "@/gen";
 
@@ -16,6 +18,13 @@ import { CHAIN_STEPS, type GitChainAction, type GitStep } from "./logic";
  * running, and stops at the first failure. Steps that finished stay finished
  * (a commit is not undone because the push after it failed), and the outcome
  * names them, so nothing is left half-done without saying so.
+ *
+ * Every write carries the chain's pinned target: the branch and push remote
+ * the chain was decided from. The daemon refuses a write once the workspace
+ * no longer matches (a branch switched while the message was being written,
+ * an upstream moved to another remote), so a chain decided for `feature`
+ * never commits or pushes `main`, and its pull request opens on the
+ * repository it pushed to.
  */
 
 /** What the button shows while a chain runs. */
@@ -23,24 +32,37 @@ export type ChainPhase =
   | "generating_message"
   | "committing"
   | "pushing"
+  | "checking_pr"
   | "generating_pr"
   | "opening_pr";
 
 /** The daemon calls a chain makes. */
 export type ChainDeps = {
-  generateCommitMessage(threadId: string, includeUnstaged: boolean): Promise<string>;
-  commit(threadId: string, message: string, includeUnstaged: boolean): Promise<GitCommitResult>;
-  push(threadId: string, setUpstream: boolean): Promise<GitPushResult>;
+  /** With `fallback`, a plain message from the change when no model can write one. */
+  generateCommitMessage(
+    threadId: string,
+    includeUnstaged: boolean,
+  ): Promise<{ message: string; fallback: boolean }>;
+  commit(
+    threadId: string,
+    message: string,
+    includeUnstaged: boolean,
+    expect: GitTarget,
+  ): Promise<GitCommitResult>;
+  push(threadId: string, setUpstream: boolean, expect: GitTarget): Promise<GitPushResult>;
   generatePullRequest(
     threadId: string,
-    base: string | null,
-  ): Promise<{ title: string; body: string }>;
+    base: string,
+  ): Promise<{ title: string; body: string; fallback?: boolean }>;
+  /** The pull request already open for `branch`, asked right before creating one. */
+  findOpenPr(repo: ForgeRepoRef, branch: string): Promise<ForgePrSummary | null>;
   openPr(
     threadId: string,
     repo: ForgeRepoRef | null,
     title: string,
     body: string,
     base: string,
+    expect: GitTarget,
   ): Promise<ForgePullRequest>;
 };
 
@@ -49,7 +71,7 @@ export type ChainInput = {
   action: GitChainAction;
   /** Status the chain was chosen from; its default branch is the PR base. */
   status: GitThreadStatus;
-  /** The forge repository the button found, or `null` to let the daemon detect it. */
+  /** The forge repository on the push remote, or `null` to let the daemon detect it. */
   repo: ForgeRepoRef | null;
   /** A message the person wrote; generated when absent. */
   message?: string;
@@ -62,6 +84,10 @@ export type ChainDone = {
   commit?: GitCommitResult;
   push?: GitPushResult;
   pr?: ForgePullRequest;
+  /** The request was already open, so none was created. */
+  existingPr?: ForgePrSummary;
+  /** Which texts were written from the change because no model could. */
+  plainText?: { message?: boolean; pr?: boolean };
 };
 
 export type ChainOutcome =
@@ -69,11 +95,11 @@ export type ChainOutcome =
   | { kind: "done"; done: ChainDone }
   /** `step` failed with `error`; `done` lists what finished before it. */
   | { kind: "failed"; step: GitStep; error: string; done: ChainDone }
-  /** Generation is off or wrote nothing: the person writes the commit message. */
+  /** No commit message came back (an older daemon with generation off). */
   | { kind: "needs_message"; done: ChainDone }
   /**
-   * The pull request needs words or a base the chain could not supply:
-   * generation is off, or the repository has no default branch.
+   * The pull request needs words or a base the chain could not supply: the
+   * repository has no default branch, or an older daemon wrote no text.
    */
   | { kind: "needs_pr_details"; done: ChainDone; status: GitThreadStatus };
 
@@ -93,6 +119,12 @@ export function describeError(cause: unknown): string {
   return NO_MESSAGE;
 }
 
+/** The branch and push remote a chain is pinned to, from the status it was chosen from. */
+export function chainTarget(status: GitThreadStatus): GitTarget | null {
+  if (status.branch === null) return null;
+  return { branch: status.branch, push_remote: status.push_remote ?? null };
+}
+
 export async function runGitChain(
   deps: ChainDeps,
   input: ChainInput,
@@ -102,13 +134,21 @@ export async function runGitChain(
   const includeUnstaged = input.includeUnstaged ?? true;
   const done: ChainDone = {};
   let status = input.status;
+  const target = chainTarget(input.status);
+  if (!target) {
+    // resolveQuickAction never offers a chain on a detached HEAD; a stale
+    // caller still gets the reason instead of a write against no branch.
+    return { kind: "failed", step: steps[0] ?? "commit", error: NO_MESSAGE, done };
+  }
 
   if (steps.includes("commit")) {
     let message = input.message?.trim() ?? "";
     if (!message) {
       onPhase("generating_message");
       try {
-        message = (await deps.generateCommitMessage(input.threadId, includeUnstaged)).trim();
+        const written = await deps.generateCommitMessage(input.threadId, includeUnstaged);
+        message = written.message.trim();
+        if (written.fallback) done.plainText = { ...done.plainText, message: true };
       } catch (cause) {
         return { kind: "failed", step: "commit", error: describeError(cause), done };
       }
@@ -116,7 +156,7 @@ export async function runGitChain(
     }
     onPhase("committing");
     try {
-      done.commit = await deps.commit(input.threadId, message, includeUnstaged);
+      done.commit = await deps.commit(input.threadId, message, includeUnstaged, target);
       status = done.commit.status;
     } catch (cause) {
       return { kind: "failed", step: "commit", error: describeError(cause), done };
@@ -126,7 +166,7 @@ export async function runGitChain(
   if (steps.includes("push")) {
     onPhase("pushing");
     try {
-      done.push = await deps.push(input.threadId, true);
+      done.push = await deps.push(input.threadId, true, target);
       status = done.push.status;
     } catch (cause) {
       return { kind: "failed", step: "push", error: describeError(cause), done };
@@ -134,21 +174,43 @@ export async function runGitChain(
   }
 
   if (steps.includes("pr")) {
+    // A request opened elsewhere since the button last asked (in a browser,
+    // by an agent) is viewed, not opened twice.
+    if (input.repo) {
+      onPhase("checking_pr");
+      try {
+        const existing = await deps.findOpenPr(input.repo, target.branch);
+        if (existing) {
+          done.existingPr = existing;
+          return { kind: "done", done };
+        }
+      } catch (cause) {
+        return { kind: "failed", step: "pr", error: describeError(cause), done };
+      }
+    }
     const base = status.default_branch ?? input.status.default_branch;
     // Without a default branch the target is the person's call, not a guess
     // at `main`: hand over to the pull request dialog.
     if (!base) return { kind: "needs_pr_details", done, status };
     onPhase("generating_pr");
-    let text: { title: string; body: string };
+    let text: { title: string; body: string; fallback?: boolean };
     try {
       text = await deps.generatePullRequest(input.threadId, base);
     } catch (cause) {
       return { kind: "failed", step: "pr", error: describeError(cause), done };
     }
     if (!text.title.trim()) return { kind: "needs_pr_details", done, status };
+    if (text.fallback) done.plainText = { ...done.plainText, pr: true };
     onPhase("opening_pr");
     try {
-      done.pr = await deps.openPr(input.threadId, input.repo, text.title.trim(), text.body, base);
+      done.pr = await deps.openPr(
+        input.threadId,
+        input.repo,
+        text.title.trim(),
+        text.body,
+        base,
+        target,
+      );
     } catch (cause) {
       return { kind: "failed", step: "pr", error: describeError(cause), done };
     }

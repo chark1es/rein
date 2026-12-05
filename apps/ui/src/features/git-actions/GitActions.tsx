@@ -48,7 +48,7 @@ import {
   resolveQuickAction,
 } from "./logic";
 import { type GitActionsApi, gitActionsApi } from "./store";
-import { useGitRepoState } from "./useGitRepoState";
+import { findOpenPullRequest, useGitRepoState } from "./useGitRepoState";
 
 /** A failure stays up long enough to read what finished and what did not. */
 const FAILURE_TOAST_MS = 15_000;
@@ -128,13 +128,18 @@ export function GitActions({
 
   const deps: ChainDeps = useMemo(
     () => ({
+      // The one-click chain always gets words: a model's, or plain ones from
+      // the change when no model can write them (generation off, an agent
+      // rein does not run for text). The toast says which.
       generateCommitMessage: (id, includeUnstaged) =>
-        git.generateCommitMessage(id, includeUnstaged, null),
-      commit: (id, message, includeUnstaged) => git.commit(id, message, includeUnstaged, null),
-      push: (id, setUpstream) => git.push(id, setUpstream),
-      generatePullRequest: (id, base) => git.generatePullRequest(id, base),
-      openPr: (id, repo, title, body, base) =>
-        forgeApi().openPr(id, repo, title, body, base, false),
+        git.writeCommitMessage(id, includeUnstaged, null, true),
+      commit: (id, message, includeUnstaged, expect) =>
+        git.commit(id, message, includeUnstaged, null, expect),
+      push: (id, setUpstream, expect) => git.push(id, setUpstream, expect),
+      generatePullRequest: (id, base) => git.generatePullRequest(id, base, true),
+      findOpenPr: (repo, branch) => findOpenPullRequest(forgeApi(), repo, branch),
+      openPr: (id, repo, title, body, base, expect) =>
+        forgeApi().openPr(id, repo, title, body, base, false, expect),
     }),
     [git, forgeApi],
   );
@@ -164,11 +169,39 @@ export function GitActions({
   /** A success toast for the steps that finished. */
   const announce = useCallback(
     (done: ChainDone) => {
+      // Said quietly, once: which words were written from the change.
+      const plain = done.plainText?.message
+        ? t("gitButton.after.plainMessage")
+        : done.plainText?.pr
+          ? t("gitButton.after.plainPr")
+          : null;
+      const withPlain = (text: string | undefined) =>
+        plain ? (text ? `${sentence(text)} ${plain}` : plain) : text;
+      if (done.existingPr) {
+        const pr = done.existingPr;
+        const description = withPlain(
+          done.push
+            ? t("git.pushed", { branch: done.push.branch, upstream: done.push.upstream })
+            : undefined,
+        );
+        pushToast({
+          title: t("gitButton.alreadyOpen", {
+            ref: `${pr.repo.owner}/${pr.repo.repo}#${pr.number}`,
+          }),
+          ...(description ? { description } : {}),
+          variant: "info",
+          action: {
+            label: t("gitButton.viewPr"),
+            onClick: () => void openExternalUrl(pr.web_url),
+          },
+        });
+        return;
+      }
       if (done.pr) {
         const pr = done.pr.summary;
         pushToast({
           title: t("pullRequest.opened", { ref: `${pr.repo.owner}/${pr.repo.repo}#${pr.number}` }),
-          description: pr.title,
+          description: withPlain(pr.title) ?? pr.title,
           variant: "success",
           action: {
             label: t("gitButton.viewPr"),
@@ -182,10 +215,13 @@ export function GitActions({
           title: t("git.pushed", { branch: done.push.branch, upstream: done.push.upstream }),
           ...(done.commit
             ? {
-                description: t("git.committed", {
-                  commit: done.commit.short_commit,
-                  subject: done.commit.subject,
-                }),
+                description:
+                  withPlain(
+                    t("git.committed", {
+                      commit: done.commit.short_commit,
+                      subject: done.commit.subject,
+                    }),
+                  ) ?? "",
               }
             : {}),
           variant: "success",
@@ -193,11 +229,13 @@ export function GitActions({
         return;
       }
       if (done.commit) {
+        const description = withPlain(undefined);
         pushToast({
           title: t("git.committed", {
             commit: done.commit.short_commit,
             subject: done.commit.subject,
           }),
+          ...(description ? { description } : {}),
           variant: "success",
         });
       }
@@ -264,7 +302,7 @@ export function GitActions({
           },
           setPhase,
         );
-        if (outcome.done.pr) notifyThreadLinks(threadId);
+        if (outcome.done.pr || outcome.done.existingPr) notifyThreadLinks(threadId);
         report(action, outcome);
       } finally {
         running.current = false;
@@ -283,6 +321,9 @@ export function GitActions({
       return t("gitButton.reason.noAccount", { forge: forgeLabel(forge.repo.forge) });
     }
     if (reason === "forgeError" && forge.kind === "error") return shown(forge.message);
+    if (reason === "forgeElsewhere" && forge.kind === "none" && forge.pushRemote) {
+      return t("gitButton.reason.forgeElsewhere", { remote: forge.pushRemote });
+    }
     if (reason === "noCommits" && status?.default_branch) {
       return t("gitButton.reason.noCommitsAhead", { base: status.default_branch });
     }
@@ -349,7 +390,8 @@ export function GitActions({
       )}
       <Menu
         onOpenChange={(open) => {
-          if (open) void refresh(forge.kind === "error");
+          // The menu is where a person looks for the PR: ask the forge again.
+          if (open) void refresh(true);
         }}
       >
         <MenuTrigger

@@ -212,7 +212,8 @@
       "committing": "Haciendo commit…",
       "pushing": "Haciendo push…",
       "generating_pr": "Escribiendo la pull request…",
-      "opening_pr": "Abriendo la pull request…"
+      "opening_pr": "Abriendo la pull request…",
+      "checking_pr": "Buscando una pull request abierta…"
     },
     "hint": {
       "loading": "Leyendo el estado de git…",
@@ -224,7 +225,9 @@
       "behind": "La rama va por detrás de su upstream. Haz pull o rebase primero.",
       "noRemote": "Este espacio de trabajo no tiene un remoto al que hacer push.",
       "noCommits": "Aún no hay commits para hacer push.",
-      "upToDate": "Al día: nada que confirmar ni enviar."
+      "upToDate": "Al día: nada que confirmar ni enviar.",
+      "ambiguousRemote": "Hay varios remotos y ninguno es origin. Configura primero el upstream de esta rama y el push lo usará.",
+      "forgeLoading": "Consultando la forja…"
     },
     "menu": {
       "commit": "Commit…",
@@ -247,7 +250,9 @@
       "forgeLoading": "Consultando la forja…",
       "onDefault": "Estás en la rama predeterminada.",
       "noCommits": "Aún no hay commits para una pull request.",
-      "noCommitsAhead": "Aún no hay commits por delante de {{base}}."
+      "noCommitsAhead": "Aún no hay commits por delante de {{base}}.",
+      "ambiguousRemote": "Hay varios remotos y ninguno es origin; configura primero el upstream de esta rama.",
+      "forgeElsewhere": "Esta rama hace push a {{remote}}, que no es un remoto de forja compatible."
     },
     "failed": {
       "commit": "El commit falló",
@@ -257,13 +262,16 @@
     "after": {
       "committedNotPushed": "Se hizo commit de {{commit}}; no se envió.",
       "pushedNoPr": "Se envió {{branch}}; no se abrió ninguna pull request.",
-      "committedNoPr": "Se hizo commit de {{commit}}; no se abrió ninguna pull request."
+      "committedNoPr": "Se hizo commit de {{commit}}; no se abrió ninguna pull request.",
+      "plainMessage": "El mensaje se escribió a partir de los archivos cambiados; no lo escribió ningún modelo.",
+      "plainPr": "El texto de la pull request se escribió a partir de los commits; no lo escribió ningún modelo."
     },
     "confirm": {
       "title": "¿Hacer push a {{branch}}?",
       "body": "{{branch}} es la rama predeterminada del repositorio. Esto envía los cambios directamente, sin pull request.",
       "continue": "Push a {{branch}}"
-    }
+    },
+    "alreadyOpen": "{{ref}} ya está abierta."
   },
   "guest": {
     "title": "Compartir con un invitado",

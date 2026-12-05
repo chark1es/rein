@@ -270,6 +270,7 @@ pub(super) async fn handle(
             body,
             base,
             draft,
+            expect,
         } => {
             let result = conn
                 .state
@@ -282,6 +283,7 @@ pub(super) async fn handle(
                     &body,
                     &base,
                     draft,
+                    expect.as_ref(),
                 )
                 .await;
             if let Ok(pr) = &result {

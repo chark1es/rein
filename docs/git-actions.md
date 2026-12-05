@@ -20,27 +20,57 @@ and offers one action:
 | clean, commits the remote lacks, a PR is open or not possible | **Push** |
 | clean, pushed, commits ahead of the default branch, no PR | **Create PR** |
 | clean, a PR is open for the branch | **View PR** |
-| detached `HEAD`, a rebase/merge/cherry-pick, diverged, behind, no remote, nothing to do | off, with the reason on hover |
+| a rebase/merge/cherry-pick (named even though it detaches `HEAD`), detached `HEAD`, diverged, behind, no remote, several remotes and none chosen, nothing to do | off, with the reason on hover |
+| a chain that could open a PR while the forge has not answered yet | off for that moment, *Checking the forge…* |
 
 "Commits the remote lacks" is `ahead` of the upstream, or, for a branch that
 was never pushed, `ahead_of_default`: the commits `HEAD` has that
 `origin/<default>` (or the local default branch) lacks. A branch with none is
-not offered a push or a pull request. The open pull request comes from the
-forge (`by_branch` on the detected repository); a lookup that fails or has no
-signed-in account only removes the PR step, and the menu says why.
+not offered a pull request, so a branch ahead of its upstream with nothing the
+base lacks is offered **Push**. "No remote" and "several remotes, none of them
+`origin` and no `branch.<name>.remote`" (status `remote_count`) are told apart:
+the second is fixed by setting the branch's upstream, not by adding a remote.
+
+The pull request's repository is the forge repository **on the remote the
+branch pushes to** (status `push_remote`), never simply the first forge remote,
+so the push and the request name the same repository. When that remote is not
+a supported forge, the PR step is off and the menu names the remote. The open
+pull request comes from the forge (`by_branch` on that repository); a lookup
+that fails or has no signed-in account only removes the PR step, and the menu
+says why.
 
 One click runs the chain step by step, and the button shows the step it is on
-(*Writing commit message…*, *Committing…*, *Pushing…*, *Writing pull
-request…*, *Opening pull request…*):
+(*Writing commit message…*, *Committing…*, *Pushing…*, *Checking for an open
+pull request…*, *Writing pull request…*, *Opening pull request…*):
 
 1. **Commit**: the message is generated from the diff (see *Generated
    messages* below), then tracked changes and new files are staged and
-   committed. Hooks run.
+   committed. Hooks run. When no model can write the message (generation is
+   off, the thread's agent is not one rein runs for text, or none is
+   installed), the daemon writes a plain one from the changed files
+   ("Update a.ts, b.ts and new.ts", with the files listed in the body) and the
+   toast says so. A model that was asked and failed (a timeout, a refused key)
+   stops the chain instead.
 2. **Push**: the branch is pushed with an upstream, exactly as **Push** in the
    panel does.
-3. **Pull request**: the title and body are generated against the default
-   branch, and the request is opened as described under *Pull request*. It is
-   linked to the thread, and the toast has a **View** action.
+3. **Pull request**: the forge is asked once more for an open request on the
+   branch (one opened in a browser since the button last looked is shown with
+   **View**, not opened twice). Then the title and body are generated against
+   the default branch, or, with no model, written from the commits (one
+   commit: its subject; several: the thread's title, with the commits and the
+   diff stat in the body), and the request is opened as described under *Pull
+   request*. It is linked to the thread, and the toast has a **View** action.
+
+**The chain is pinned.** It is decided from one status, and every write in it
+(`GitCommit`, `GitPush`, `ForgeOpenPr`) carries that status's branch and push
+remote as `expect`. The daemon refuses the write before it changes anything
+when the workspace no longer matches: another branch is checked out (an agent
+or a terminal switched it while the message was being written), or a push
+would now go to a different remote. `ForgeOpenPr` also refuses a repository
+that is not on the pinned push remote, so one click can never publish the
+branch to two repositories or move its upstream. The refusal names what moved
+("the workspace is now on main, not feature, so nothing was committed"). The
+panel's own buttons send no `expect`: they act on whatever is checked out.
 
 The chain stops at the first step that fails. The toast names the step
 (*Commit failed*, *Push failed*, *Could not open the pull request*), quotes
@@ -48,24 +78,27 @@ git's or the forge's message, and says what had already finished ("Committed
 abc1234; it was not pushed."). Nothing finished is undone, and nothing after
 the failure runs. The status is read again after every chain.
 
-Three things hand over to a dialog instead of guessing:
+Off the happy path, three things hand over to a dialog instead of guessing:
 
-- **No message.** Generation is off, or the model wrote nothing (a thread
-  whose harness has no supported coding agent and no text generator). The
-  panel opens with the chain's own button (for example **Commit, push &
-  PR**), *Include unstaged changes* on, a line saying why, and **Open
-  settings**. Nothing has run yet.
-- **No pull request text or base.** The pull request generation wrote no
-  title, or the repository has no default branch. The commit and push stay;
-  the **Create pull request** dialog opens for the rest.
+- **No base.** The repository has no default branch, so the target is the
+  person's call. The commit and push stay; the **Create pull request** dialog
+  opens for the rest. (It also opens if a daemon older than the fallback
+  returns no pull request text.)
+- **No message from an older daemon.** A daemon that predates the fallback
+  answers empty when generation is off; the panel opens with the chain's own
+  button (for example **Commit, push & PR**), *Include unstaged changes* on, a
+  line saying why, and **Open settings**. Nothing has run yet.
 - **Pushing the default branch.** A chain that would push the default branch
   (only **Commit & push** or **Push** can) asks first, as T3 Code does.
 
 The status is re-read when the thread's activity changes (after a short
 settle), when the window regains focus, when the chevron menu opens and after
-every chain. The forge is asked again only when the branch changes or after a
-chain, because each answer is a round trip to it. On the phone there is no
-button; the thread menu opens the panel.
+every chain. The forge is asked again when the branch or push remote changes,
+when the window regains focus, when the menu opens and after a chain; never on
+a timer. An answer read for another branch is never shown: until the forge
+answers for the branch now checked out, the button waits rather than offering
+a shorter chain that would silently skip the pull request. On the phone there
+is no button; the thread menu opens the panel.
 
 ## What the panel shows
 
@@ -202,8 +235,10 @@ trusted text and are appended to the instruction, not to the repository data.
 A provider or CLI failure is shown in the panel and leaves the field as it was.
 
 Nothing is committed, pushed or opened by generation itself. The git button
-uses the same two requests for its commit and pull request steps; it commits
-or opens only because the person clicked it. The mode is **Off** until someone
-picks one, so out of the box the button's first commit opens the panel for a
-message (see *The git button*); with a mode picked, one click runs the whole
-chain.
+uses the same two requests for its commit and pull request steps, with
+`fallback: true`; it commits or opens only because the person clicked it. The
+default mode is **Coding agent** following the thread's own agent (the title
+default too), so out of the box one click runs the whole chain; with the mode
+Off, or a thread whose agent rein does not run for text, the button's words are
+the plain ones described under *The git button*, and the panel's **Generate**
+still leaves the field empty.

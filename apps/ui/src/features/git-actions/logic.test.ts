@@ -32,6 +32,7 @@ function status(overrides: Partial<GitThreadStatus> = {}): GitThreadStatus {
     default_branch: "main",
     ahead_of_default: 0,
     push_remote: "origin",
+    remote_count: 1,
     ...overrides,
   };
 }
@@ -66,6 +67,12 @@ describe("resolveQuickAction", () => {
       status({ operation: "rebase", unstaged: ONE }),
       READY,
       { hint: "operation" },
+    ],
+    [
+      "a rebase detaches HEAD, and the rebase is the reason given",
+      status({ branch: null, operation: "rebase" }),
+      READY,
+      { kind: "hint", hint: "operation" },
     ],
     [
       "dirty feature branch with a forge",
@@ -150,10 +157,34 @@ describe("resolveQuickAction", () => {
     ["behind", status({ behind: 1 }), READY, { hint: "behind" }],
     ["clean with no remote", status({ push_remote: null }), READY, { hint: "noRemote" }],
     [
-      "forge still loading never offers a PR",
+      "several remotes, none chosen, is not 'no remote'",
+      status({ push_remote: null, remote_count: 2 }),
+      READY,
+      { hint: "ambiguousRemote" },
+    ],
+    [
+      "a dirty branch waits for the forge rather than skipping the PR",
       status({ unstaged: ONE }),
       { kind: "loading" },
+      { kind: "hint", label: "commitPushPr", hint: "forgeLoading" },
+    ],
+    [
+      "a branch that was never pushed waits for the forge too",
+      status({ upstream: null, ahead_of_default: 2 }),
+      { kind: "loading" },
+      { kind: "hint", hint: "forgeLoading" },
+    ],
+    [
+      "the default branch does not wait for the forge",
+      status({ branch: "main", upstream: "origin/main", ahead_of_default: null, staged: ONE }),
+      { kind: "loading" },
       { kind: "run", action: "commit_push" },
+    ],
+    [
+      "ahead of upstream with nothing the base lacks is only a push",
+      status({ ahead: 1, ahead_of_default: 0 }),
+      READY,
+      { kind: "run", action: "push", label: "push" },
     ],
   ];
 
@@ -194,10 +225,23 @@ describe("buildMenuItems", () => {
     expect(items[0]).toEqual({ id: "commit", disabledReason: null });
   });
 
+  it("names a rebase rather than the detached HEAD it leaves", () => {
+    const items = buildMenuItems(status({ branch: null, operation: "rebase" }), READY, false);
+    for (const item of items) expect(item.disabledReason).toBe("operation");
+  });
+
+  it("tells several remotes without origin apart from no remote", () => {
+    const push = (given: GitThreadStatus) =>
+      buildMenuItems(given, READY, false).find((item) => item.id === "push")?.disabledReason;
+    expect(push(status({ ahead: 1, push_remote: null, remote_count: 2 }))).toBe("ambiguousRemote");
+    expect(push(status({ ahead: 1, push_remote: null, remote_count: 0 }))).toBe("noRemote");
+  });
+
   it("names why a PR is off", () => {
     const reason = (forge: ForgeContext, given = status({ ahead_of_default: 1 })) =>
       buildMenuItems(given, forge, false).find((item) => item.id === "pr")?.disabledReason;
     expect(reason(NONE)).toBe("noForge");
+    expect(reason({ kind: "none", pushRemote: "z-work" })).toBe("forgeElsewhere");
     expect(reason({ kind: "no_account", repo: REPO })).toBe("noAccount");
     expect(reason({ kind: "error", repo: REPO, message: "boom" })).toBe("forgeError");
     expect(reason({ kind: "loading" })).toBe("forgeLoading");

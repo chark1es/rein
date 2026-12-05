@@ -33,6 +33,7 @@ const DIRTY: GitThreadStatus = {
   default_branch: "main",
   ahead_of_default: 0,
   push_remote: "origin",
+  remote_count: 1,
 };
 
 const COMMITTED_STATUS: GitThreadStatus = {
@@ -70,15 +71,25 @@ type Body = { type: string; [key: string]: unknown };
 /** A fake daemon: a git workspace and a GitHub account, scripted per test. */
 function daemon({
   status = DIRTY,
-  prs = [] as unknown[],
+  prs = [] as unknown[] | (() => unknown[]),
   message = "Add the widget",
-  prText = { title: "Add the widget", body: "It helps." },
+  messageFallback = false,
+  prText = { title: "Add the widget", body: "It helps." } as {
+    title: string;
+    body: string;
+    fallback?: boolean;
+  },
+  remotes = [
+    { remote: "origin", repo: REPO, url: "https://github.com/acme/widget.git" },
+  ] as unknown[],
   fail = {} as Partial<Record<string, string>>,
 }: {
   status?: GitThreadStatus;
-  prs?: unknown[];
+  prs?: unknown[] | (() => unknown[]);
   message?: string;
-  prText?: { title: string; body: string };
+  messageFallback?: boolean;
+  prText?: { title: string; body: string; fallback?: boolean };
+  remotes?: unknown[];
   fail?: Partial<Record<string, string>>;
 } = {}) {
   let current = status;
@@ -89,10 +100,7 @@ function daemon({
       case "git_status":
         return { type: "git_status", status: current };
       case "forge_detect_repo":
-        return {
-          type: "forge_repos",
-          repos: [{ remote: "origin", repo: REPO, url: "https://github.com/acme/widget.git" }],
-        };
+        return { type: "forge_repos", repos: remotes };
       case "forge_list_accounts":
         return {
           type: "forge_accounts",
@@ -100,9 +108,15 @@ function daemon({
           capabilities: [],
         };
       case "forge_list_prs":
-        return { type: "forge_prs", prs, page: 1, has_more: false };
+        return {
+          type: "forge_prs",
+          prs: typeof prs === "function" ? prs() : prs,
+          page: 1,
+          has_more: false,
+        };
       case "generate_git_commit_message":
-        return { type: "generated_commit_message", message };
+        // A daemon asked for a fallback answers with plain words, never empty.
+        return { type: "generated_commit_message", message, fallback: messageFallback };
       case "git_commit":
         current = COMMITTED_STATUS;
         return {
@@ -181,10 +195,21 @@ describe("GitActions button", () => {
       "generate_pull_request_text",
       "forge_open_pr",
     ]);
+    // Every write is pinned to the branch and push remote the chain was
+    // decided from; the daemon refuses it once the workspace moves.
+    const pinned = { branch: "feature/widget", push_remote: "origin" };
+    const generate = request.mock.calls.find(
+      ([body]) => body.type === "generate_git_commit_message",
+    )?.[0];
+    expect(generate).toMatchObject({ include_unstaged: true, fallback: true });
     const commit = request.mock.calls.find(([body]) => body.type === "git_commit")?.[0];
-    expect(commit).toMatchObject({ message: "Add the widget", include_unstaged: true });
+    expect(commit).toMatchObject({
+      message: "Add the widget",
+      include_unstaged: true,
+      expect: pinned,
+    });
     const push = request.mock.calls.find(([body]) => body.type === "git_push")?.[0];
-    expect(push).toMatchObject({ set_upstream: true });
+    expect(push).toMatchObject({ set_upstream: true, expect: pinned });
     const open = request.mock.calls.find(([body]) => body.type === "forge_open_pr")?.[0];
     expect(open).toMatchObject({
       title: "Add the widget",
@@ -192,6 +217,7 @@ describe("GitActions button", () => {
       base: "main",
       repo: REPO,
       draft: false,
+      expect: pinned,
     });
 
     const toast = pushToast.mock.calls.at(-1)?.[0];
@@ -232,7 +258,123 @@ describe("GitActions button", () => {
     );
   });
 
-  it("asks for a message in the panel when generation writes nothing", async () => {
+  it("commits in one click with plain words when no model can write them, and says so", async () => {
+    daemon({
+      message: "Update widget.ts and new.ts",
+      messageFallback: true,
+      prText: { title: "Update widget.ts and new.ts", body: "", fallback: true },
+    });
+    renderButton();
+    fireEvent.click(await screen.findByRole("button", { name: "Commit, push & PR" }));
+    await waitFor(() =>
+      expect(pushToast).toHaveBeenCalledWith(
+        expect.objectContaining({ title: "Opened acme/widget#12.", variant: "success" }),
+      ),
+    );
+    expect(writes()).toEqual([
+      "generate_git_commit_message",
+      "git_commit",
+      "git_push",
+      "generate_pull_request_text",
+      "forge_open_pr",
+    ]);
+    const toast = pushToast.mock.calls.at(-1)?.[0];
+    expect(toast.description).toContain("written from the changed files");
+  });
+
+  it("opens no second PR when one was opened since the button last asked", async () => {
+    let lookups = 0;
+    daemon({
+      status: COMMITTED_STATUS,
+      // The first answer predates a PR opened in the browser; the check made
+      // right before creating one finds it.
+      prs: () => (++lookups === 1 ? [] : [OPEN_PR]),
+    });
+    renderButton();
+    fireEvent.click(await screen.findByRole("button", { name: "Push & create PR" }));
+    await waitFor(() =>
+      expect(pushToast).toHaveBeenCalledWith(
+        expect.objectContaining({ title: "acme/widget#12 is already open.", variant: "info" }),
+      ),
+    );
+    expect(writes()).toEqual(["git_push"]);
+  });
+
+  it("asks the forge again when the window regains focus", async () => {
+    let open: unknown[] = [];
+    daemon({ status: PUSHED_STATUS, prs: () => open });
+    renderButton();
+    await screen.findByRole("button", { name: "Create PR" });
+    open = [OPEN_PR];
+    fireEvent.focus(window);
+    expect(await screen.findByRole("button", { name: "View PR" })).toBeTruthy();
+    expect(writes()).toEqual([]);
+  });
+
+  it("opens the PR on the repository the branch pushes to, not the first remote", async () => {
+    const MIRROR = { ...REPO, repo: "mirror" };
+    daemon({
+      status: { ...DIRTY, push_remote: "z-work", remote_count: 2 },
+      remotes: [
+        { remote: "a-mirror", repo: MIRROR, url: "https://github.com/acme/mirror.git" },
+        { remote: "z-work", repo: REPO, url: "https://github.com/acme/widget.git" },
+      ],
+    });
+    renderButton();
+    fireEvent.click(await screen.findByRole("button", { name: "Commit, push & PR" }));
+    await waitFor(() => expect(writes()).toContain("forge_open_pr"));
+    const open = request.mock.calls.find(([body]) => body.type === "forge_open_pr")?.[0];
+    expect(open).toMatchObject({
+      repo: REPO,
+      expect: { branch: "feature/widget", push_remote: "z-work" },
+    });
+  });
+
+  it("names the daemon's refusal when the branch moved mid-chain", async () => {
+    daemon({
+      fail: {
+        git_commit:
+          "the workspace is now on main, not feature/widget, so nothing was committed; run the action again if main is where it should go",
+      },
+    });
+    renderButton();
+    fireEvent.click(await screen.findByRole("button", { name: "Commit, push & PR" }));
+    await waitFor(() =>
+      expect(pushToast).toHaveBeenCalledWith(
+        expect.objectContaining({ title: "Commit failed", variant: "error" }),
+      ),
+    );
+    expect(pushToast.mock.calls.at(-1)?.[0].description).toContain("now on main");
+    expect(writes()).toEqual(["generate_git_commit_message", "git_commit"]);
+  });
+
+  it("waits for the forge before offering a chain that could open a PR", async () => {
+    let answer: (value: unknown) => void = () => {};
+    daemon();
+    const base = request.getMockImplementation();
+    request.mockImplementation(async (body: Body) => {
+      if (body.type === "forge_detect_repo") {
+        return new Promise((resolve) => {
+          answer = resolve;
+        });
+      }
+      return base?.(body);
+    });
+    renderButton();
+    const pending = await screen.findByRole("button", { name: "Commit, push & PR" });
+    expect(pending.getAttribute("aria-disabled")).toBe("true");
+    answer({
+      type: "forge_repos",
+      repos: [{ remote: "origin", repo: REPO, url: "https://github.com/acme/widget.git" }],
+    });
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Commit, push & PR" }).getAttribute("aria-disabled"),
+      ).toBeNull(),
+    );
+  });
+
+  it("asks for a message in the panel when an older daemon writes nothing", async () => {
     daemon({ message: "" });
     const { onPanelOpenChange } = renderButton();
     fireEvent.click(await screen.findByRole("button", { name: "Commit, push & PR" }));

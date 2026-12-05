@@ -23,8 +23,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rein_protocol::{
-    GitChangeSet, GitCommitResult, GitOperation, GitPushResult, GitThreadStatus, ProtoError,
-    ProtoErrorCode, ThreadId,
+    GitChangeSet, GitCommitResult, GitOperation, GitPushResult, GitTarget, GitThreadStatus,
+    ProtoError, ProtoErrorCode, ThreadId,
 };
 
 use crate::threads::ThreadManager;
@@ -181,6 +181,16 @@ pub struct PullRequestInput {
     pub diff_stat: String,
     /// The branch the range was taken against.
     pub base: String,
+    /// Commit subjects on the branch, newest first, for a plain fallback.
+    pub subjects: Vec<String>,
+}
+
+impl PullRequestInput {
+    /// A plain title and body from the commits, for when no model can write
+    /// them (see [`fallback`]).
+    pub fn fallback_text(&self, thread_title: &str) -> (String, String) {
+        fallback::pull_request(&self.subjects, &self.diff_stat, thread_title)
+    }
 }
 
 /// The workspace of a thread, refusing a path git could not use.
@@ -212,26 +222,85 @@ pub async fn status(
 }
 
 /// Stages what was asked and commits the index.
+///
+/// With `expect`, nothing is staged or committed unless the workspace still
+/// matches it (see [`check_target`]).
 pub async fn commit(
     manager: &Arc<ThreadManager>,
     thread_id: &ThreadId,
     message: String,
     include_unstaged: bool,
     paths: Option<Vec<String>>,
+    expect: Option<GitTarget>,
 ) -> Result<GitCommitResult, GitActionError> {
     let workspace = workspace(manager, thread_id).await?;
-    blocking(move || commit_blocking(&workspace, &message, include_unstaged, paths.as_deref()))
-        .await
+    blocking(move || {
+        if let Some(expect) = &expect {
+            check_target(&workspace, expect, "committed")?;
+        }
+        commit_blocking(&workspace, &message, include_unstaged, paths.as_deref())
+    })
+    .await
 }
 
 /// Pushes the current branch, optionally creating its upstream on `origin`.
+///
+/// With `expect`, nothing is pushed unless the workspace still matches it.
 pub async fn push(
     manager: &Arc<ThreadManager>,
     thread_id: &ThreadId,
     set_upstream: bool,
+    expect: Option<GitTarget>,
 ) -> Result<GitPushResult, GitActionError> {
     let workspace = workspace(manager, thread_id).await?;
-    blocking(move || push_blocking(&workspace, set_upstream)).await
+    blocking(move || {
+        if let Some(expect) = &expect {
+            check_target(&workspace, expect, "pushed")?;
+        }
+        push_blocking(&workspace, set_upstream)
+    })
+    .await
+}
+
+/// Refuses a write when the workspace no longer matches the branch and push
+/// remote a chain was decided from.
+///
+/// One check for every write in a chain (commit, push, the push before a pull
+/// request): a branch switched while a message was being written, or an
+/// upstream that now points at another remote, stops the chain before it
+/// changes anything, with a message that names what moved. `done` is the past
+/// participle of the write ("committed", "pushed") for that message.
+pub(crate) fn check_target(
+    workspace: &Path,
+    expect: &GitTarget,
+    done: &str,
+) -> Result<(), GitActionError> {
+    let current = git_opt(
+        workspace,
+        &["symbolic-ref", "--quiet", "--short", "HEAD"],
+        STATUS_TIMEOUT,
+    )
+    .map(|value| value.trim().to_owned())
+    .filter(|value| !value.is_empty());
+    if current.as_deref() != Some(expect.branch.as_str()) {
+        return Err(GitActionError::Conflict(format!(
+            "the workspace is now on {}, not {}, so nothing was {done}; run the action again if {} is where it should go",
+            current.as_deref().unwrap_or("a detached HEAD"),
+            expect.branch,
+            current.as_deref().unwrap_or("that"),
+        )));
+    }
+    if let Some(remote) = &expect.push_remote {
+        let now = push_remote(workspace, &expect.branch).ok();
+        if now.as_deref() != Some(remote.as_str()) {
+            return Err(GitActionError::Conflict(format!(
+                "a push from {} would now go to {}, not {remote}, so nothing was {done}; run the action again to use the new remote",
+                expect.branch,
+                now.as_deref().unwrap_or("no remote"),
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Builds the model input for a commit message.
@@ -243,6 +312,82 @@ pub async fn commit_input(
 ) -> Result<CommitInput, GitActionError> {
     let workspace = workspace(manager, thread_id).await?;
     blocking(move || commit_input_blocking(&workspace, include_unstaged, paths.as_deref())).await
+}
+
+/// A plain commit message naming what the commit would record, for when no
+/// model can write one. `None` when there is nothing to commit.
+pub async fn fallback_commit_message(
+    manager: &Arc<ThreadManager>,
+    thread_id: &ThreadId,
+    include_unstaged: bool,
+    paths: Option<Vec<String>>,
+) -> Result<Option<String>, GitActionError> {
+    let workspace = workspace(manager, thread_id).await?;
+    blocking(move || {
+        let changes = commit_changes_blocking(&workspace, include_unstaged, paths.as_deref())?;
+        Ok(fallback::commit_message(&changes))
+    })
+    .await
+}
+
+/// What a commit with these options would record, path by path: the same
+/// diff the model input describes (index, or `HEAD` against the working tree
+/// with unstaged changes or named paths), plus untracked files when they
+/// would be staged.
+fn commit_changes_blocking(
+    workspace: &Path,
+    include_unstaged: bool,
+    paths: Option<&[String]>,
+) -> Result<Vec<(fallback::Change, String)>, GitActionError> {
+    let paths = paths
+        .map(|paths| validate_paths(workspace, paths))
+        .transpose()?;
+    let base;
+    let mut args = vec!["--literal-pathspecs", "diff"];
+    if include_unstaged || paths.is_some() {
+        base = diff_base(workspace)?;
+        args.push(&base);
+    } else {
+        args.push("--cached");
+    }
+    args.extend(["--name-status", "-z", "--no-renames", "--relative"]);
+    if let Some(paths) = &paths {
+        args.push("--");
+        args.extend(paths.iter().map(String::as_str));
+    }
+    let output = git_bytes(workspace, &args, INPUT_TIMEOUT)?;
+    let mut changes = Vec::new();
+    let mut records = output
+        .split(|byte| *byte == 0)
+        .filter(|record| !record.is_empty());
+    while let Some(status) = records.next() {
+        if let Some(path) = records.next().and_then(utf8_path) {
+            changes.push((
+                fallback::Change::from_status(status.first().copied().unwrap_or(b'M')),
+                path,
+            ));
+        }
+    }
+    if include_unstaged {
+        let mut untracked = nul_paths(git_bytes(
+            workspace,
+            &["ls-files", "--others", "--exclude-standard", "-z"],
+            INPUT_TIMEOUT,
+        )?);
+        if let Some(paths) = &paths {
+            untracked.retain(|path| {
+                paths
+                    .iter()
+                    .any(|wanted| path == wanted || path.starts_with(&format!("{wanted}/")))
+            });
+        }
+        changes.extend(
+            untracked
+                .into_iter()
+                .map(|path| (fallback::Change::Added, path)),
+        );
+    }
+    Ok(changes)
 }
 
 /// Builds the model input for a pull request's title and body.
@@ -457,6 +602,10 @@ pub(crate) fn status_blocking(workspace: &Path) -> Result<GitThreadStatus, GitAc
     let push_remote = branch
         .as_deref()
         .and_then(|branch| push_remote(workspace, branch).ok());
+    let remote_count = git_opt(workspace, &["remote"], STATUS_TIMEOUT).map(|value| {
+        u32::try_from(value.lines().filter(|line| !line.trim().is_empty()).count())
+            .unwrap_or(u32::MAX)
+    });
 
     Ok(GitThreadStatus {
         branch,
@@ -468,6 +617,7 @@ pub(crate) fn status_blocking(workspace: &Path) -> Result<GitThreadStatus, GitAc
         untracked: GitChangeSet::new(untracked),
         operation,
         push_remote,
+        remote_count,
         default_branch,
         ahead_of_default,
     })
@@ -1481,10 +1631,21 @@ fn pull_request_input_blocking(
         ],
         INPUT_TIMEOUT,
     )?;
+    let subjects = git_text(workspace, &["log", "--format=%s", &range], INPUT_TIMEOUT)?
+        .lines()
+        .map(|line| {
+            line.trim()
+                .chars()
+                .take(SUBJECT_MAX_CHARS)
+                .collect::<String>()
+        })
+        .filter(|line| !line.is_empty())
+        .collect();
     Ok(PullRequestInput {
         commits: cap(commits, COMMITS_MAX_CHARS),
         diff_stat: cap(stat.trim(), DIFF_STAT_MAX_CHARS),
         base,
+        subjects,
     })
 }
 
@@ -1508,6 +1669,8 @@ fn tail(value: &str) -> String {
     let tail: String = value.chars().skip(count - ERROR_TAIL_CHARS).collect();
     format!("…{tail}")
 }
+
+mod fallback;
 
 #[cfg(test)]
 mod tests;

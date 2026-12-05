@@ -61,4 +61,10 @@ ahead_of_default?: number | null,
  * none of them is `origin`, or no branch is checked out. A daemon older than the field sends nothing,
  * which a client reads as "unknown", not as "no remote".
  */
-push_remote?: string | null, };
+push_remote?: string | null, 
+/**
+ * How many git remotes the workspace has, so a client can tell "no
+ * remote" from "several and none chosen" when `push_remote` is `None`.
+ * A daemon older than the field sends nothing.
+ */
+remote_count?: number | null, };

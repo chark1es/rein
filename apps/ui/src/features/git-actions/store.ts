@@ -2,6 +2,7 @@ import type {
   ClientRequest,
   GitCommitResult,
   GitPushResult,
+  GitTarget,
   GitThreadStatus,
   ResponseBody,
 } from "@/gen";
@@ -23,6 +24,15 @@ export type GitActionsRequest = (
 export type PullRequestText = {
   title: string;
   body: string;
+  /** Written from the branch's commits because no model could write it. */
+  fallback?: boolean;
+};
+
+/** A generated commit message. */
+export type CommitText = {
+  message: string;
+  /** Written from the changed files because no model could write it. */
+  fallback: boolean;
 };
 
 /** A commit message can take a model's whole timeout. */
@@ -62,6 +72,7 @@ export class GitActionsApi {
     message: string,
     includeUnstaged: boolean,
     paths: string[] | null = null,
+    expect: GitTarget | null = null,
   ): Promise<GitCommitResult> {
     const response = await this.call(
       {
@@ -70,6 +81,7 @@ export class GitActionsApi {
         message,
         include_unstaged: includeUnstaged,
         paths,
+        ...(expect ? { expect } : {}),
       },
       "git_committed",
       { timeoutMs: ACTION_TIMEOUT_MS },
@@ -77,9 +89,18 @@ export class GitActionsApi {
     return response.result;
   }
 
-  async push(threadId: string, setUpstream: boolean): Promise<GitPushResult> {
+  async push(
+    threadId: string,
+    setUpstream: boolean,
+    expect: GitTarget | null = null,
+  ): Promise<GitPushResult> {
     const response = await this.call(
-      { type: "git_push", thread_id: threadId, set_upstream: setUpstream },
+      {
+        type: "git_push",
+        thread_id: threadId,
+        set_upstream: setUpstream,
+        ...(expect ? { expect } : {}),
+      },
       "git_pushed",
       { timeoutMs: ACTION_TIMEOUT_MS },
     );
@@ -91,26 +112,44 @@ export class GitActionsApi {
     includeUnstaged: boolean,
     paths: string[] | null = null,
   ): Promise<string> {
+    return (await this.writeCommitMessage(threadId, includeUnstaged, paths, false)).message;
+  }
+
+  /**
+   * A commit message; with `fallback`, a plain one from the changed files
+   * when no model can write it (the one-click chain asks for this).
+   */
+  async writeCommitMessage(
+    threadId: string,
+    includeUnstaged: boolean,
+    paths: string[] | null,
+    fallback: boolean,
+  ): Promise<CommitText> {
     const response = await this.call(
       {
         type: "generate_git_commit_message",
         thread_id: threadId,
         include_unstaged: includeUnstaged,
         paths,
+        fallback,
       },
       "generated_commit_message",
       { timeoutMs: GENERATE_TIMEOUT_MS },
     );
-    return response.message;
+    return { message: response.message, fallback: response.fallback === true };
   }
 
-  async generatePullRequest(threadId: string, base: string | null): Promise<PullRequestText> {
+  async generatePullRequest(
+    threadId: string,
+    base: string | null,
+    fallback = false,
+  ): Promise<PullRequestText> {
     const response = await this.call(
-      { type: "generate_pull_request_text", thread_id: threadId, base },
+      { type: "generate_pull_request_text", thread_id: threadId, base, fallback },
       "generated_pull_request_text",
       { timeoutMs: GENERATE_TIMEOUT_MS },
     );
-    return { title: response.title, body: response.body };
+    return { title: response.title, body: response.body, fallback: response.fallback === true };
   }
 }
 

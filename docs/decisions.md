@@ -4272,9 +4272,10 @@ step shown in the button, and keeps each step in a menu beside it. rein now does
   status from the daemon, plus the forge's answer for the branch. Two status fields were added
   for it, both optional on the wire so an older daemon still works: `ahead_of_default` (commits
   `HEAD` has that `origin/<default>` lacks, so a branch that was never pushed still says whether a
-  pull request could carry anything) and `push_remote` (the remote a push would use, chosen exactly
-  as the push chooses it, so a repository without one is offered a commit only). A missing field
-  reads as "unknown", never as "no".
+  pull request could carry anything), `push_remote` (the remote a push would use, chosen exactly
+  as the push chooses it, so a repository without one is offered a commit only) and
+  `remote_count` (so "several remotes, none chosen" is not reported as "no remote"). A missing
+  field reads as "unknown", never as "no".
 - **The client orders the steps; the daemon owns each one.** The chain is the existing requests in
   sequence: `GenerateGitCommitMessage`, `GitCommit` (tracked and new files), `GitPush` (with an
   upstream), `GeneratePullRequestText`, `ForgeOpenPr`. Each already validates, runs hooks, redacts
@@ -4286,17 +4287,34 @@ step shown in the button, and keeps each step in a menu beside it. rein now does
   git's or the forge's message, and adds what had already happened ("Committed abc1234; it was not
   pushed."). Nothing finished is undone: reverting a commit or deleting a pushed branch to tidy up
   after a failed later step would be the surprising, destructive choice.
-- **A dialog appears only off the happy path**: when there is no commit message (generation off
-  or empty), when the pull request has no generated title or the repository no default branch
-  (no base is guessed), and before pushing straight to the default branch, which T3 Code also
+- **The chain is pinned to the branch and push remote it was decided from.** Each write
+  (`GitCommit`, `GitPush`, `ForgeOpenPr`) carries `expect: GitTarget { branch, push_remote }`, and
+  the daemon refuses it, before changing anything, once the workspace no longer matches. One rule
+  covers every way the workspace can move under a running chain (an agent or a terminal switching
+  branches while the message is written, an upstream repointed to another remote) instead of a
+  guard per path. The pull request's repository is the forge repository on that same push remote
+  (the client picks it by remote name, and `ForgeOpenPr` refuses any other), so one click never
+  publishes to two repositories or moves the upstream. The check runs immediately before each
+  write; a switch in the milliseconds between check and write is not covered, and the next status
+  read shows it.
+- **One click works out of the box.** Commit & PR messages now default to **Coding agent**,
+  following the thread's own agent, the same default titles have; a saved **Off** stays Off. The
+  button asks for its text with `fallback: true`: when no model can write it (Off, an agent rein
+  does not run for text, none installed, an empty answer), the daemon writes plain words from the
+  change itself (the changed files for a commit; the commits and diff stat for a pull request)
+  and the reply says so, which the toast repeats quietly. A model that was asked and failed (a
+  timeout, a refused key) stops the chain rather than being papered over. The panel's
+  **Generate** never asks for the fallback, so it still leaves the field empty with the mode Off.
+- **The forge is asked again before a pull request is created**, and on focus and menu open, so
+  a request opened in a browser is viewed rather than duplicated. An answer read for another
+  branch is never shown; while the forge has not answered for the current branch, a chain that
+  could end in a pull request waits instead of offering a shorter one.
+- **A dialog appears only off the happy path**: when the repository has no default branch (no
+  base is guessed), and before pushing straight to the default branch, which T3 Code also
   confirms.
 
-Not changed, and left to the owner: **Commit & PR messages stays Off by default.** Existing tests
-pin that nothing generates from a repository until the person picks a mode. With it Off, the
-button's first commit opens the panel for a message and links to the setting; with a mode picked
-it is one click end to end.
-
-Rejected: a daemon-side chain request with progress events (more protocol for the same steps); a
-default commit message when generation is off (a placeholder history is worse than asking); a
-pull step for a branch behind its upstream (rein has no pull action yet, so the button says to
-pull or rebase instead).
+Rejected: a daemon-side chain request with progress events (more protocol for the same steps);
+refusing to commit when no model can write the message (the person asked for one click, and the
+plain message says only what git says); a per-path guard for each race (each new way the
+workspace can move would need its own); a pull step for a branch behind its upstream (rein has no
+pull action yet, so the button says to pull or rebase instead).

@@ -14,7 +14,7 @@ title: TitleModelSetting,
  * Which model writes commit messages and pull request text.
  *
  * Older daemons wrote only `title`; a file without this field reads as
- * [`SourceControlModelSetting::off`], so nothing starts generating until
- * the person picks a mode.
+ * the default, the thread's own coding agent, the same default titles
+ * use. A person who saved Off keeps Off: it is written in the file.
  */
 source_control: SourceControlModelSetting, };

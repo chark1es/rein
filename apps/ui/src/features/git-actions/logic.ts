@@ -35,8 +35,11 @@ export const CHAIN_STEPS: Record<GitChainAction, readonly GitStep[]> = {
 export type ForgeContext =
   /** Still asking the daemon. */
   | { kind: "loading" }
-  /** No supported forge remote in the workspace. */
-  | { kind: "none" }
+  /**
+   * No supported forge remote where the branch pushes. `pushRemote` names the
+   * push remote when the workspace has forge remotes, just not that one.
+   */
+  | { kind: "none"; pushRemote?: string }
   /** A forge remote, but no signed-in account can open a pull request on it. */
   | { kind: "no_account"; repo: ForgeRepoRef }
   /** The lookup failed; its message is shown where a PR action would be. */
@@ -63,6 +66,8 @@ export type QuickHint =
   | "diverged"
   | "behind"
   | "noRemote"
+  | "ambiguousRemote"
+  | "forgeLoading"
   | "noCommits"
   | "upToDate";
 
@@ -116,6 +121,15 @@ function hasPushRemote(status: GitThreadStatus): boolean {
   return status.push_remote !== null;
 }
 
+/**
+ * Why there is nowhere to push: no remote at all, or several and none of them
+ * chosen (no `origin`, no `branch.<name>.remote`), which a person fixes by
+ * setting the branch's upstream rather than by adding a remote.
+ */
+function noRemoteReason(status: GitThreadStatus): "noRemote" | "ambiguousRemote" {
+  return (status.remote_count ?? 0) > 1 ? "ambiguousRemote" : "noRemote";
+}
+
 /** The open pull request for this branch, when the forge reported one. */
 export function openPullRequest(forge: ForgeContext): ForgePrSummary | null {
   return forge.kind === "ready" ? forge.openPr : null;
@@ -147,17 +161,23 @@ export function resolveQuickAction(
   if (!status) {
     return hint("commit", statusError ? "unavailable" : "loading");
   }
-  if (status.branch === null) return hint("commit", "detached");
+  // A rebase or cherry-pick also detaches HEAD; the operation is the reason.
   if (status.operation !== null) return hint("commit", "operation");
+  if (status.branch === null) return hint("commit", "detached");
 
   const pushable = hasPushRemote(status);
   const prPossible = pushable && canOpenPullRequest(status, forge);
   const openPr = openPullRequest(forge);
+  // A chain that could end in a pull request waits for the forge's answer
+  // rather than offering a shorter chain that silently skips the request.
+  const forgePending =
+    pushable && forge.kind === "loading" && !onDefaultBranch(status) && status.behind === 0;
 
   if (hasChanges(status)) {
     // A branch behind its upstream would have its push rejected; commit only
     // and let the menu say why push is off.
     if (status.behind > 0 || !pushable) return run("commit");
+    if (forgePending) return hint("commitPushPr", "forgeLoading");
     return run(prPossible ? "commit_push_pr" : "commit_push");
   }
 
@@ -165,20 +185,29 @@ export function resolveQuickAction(
     return hint("push", "diverged");
   }
   if (status.behind > 0) return hint("push", "behind");
-  if (!pushable) return hint("push", "noRemote");
+  if (!pushable) return hint("push", noRemoteReason(status));
+
+  // A pull request needs commits the default branch lacks; a push of commits
+  // the base already has (a branch reset to main) is only a push.
+  const commits = commitsForPullRequest(status);
+  const prWorthIt = prPossible && (commits ?? 1) > 0;
 
   if (!status.upstream) {
-    const commits = commitsForPullRequest(status);
     if (commits === 0) {
       if (openPr) return viewPullRequest(openPr.web_url);
       return hint("push", "noCommits");
     }
-    return run(prPossible ? "push_pr" : "push");
+    if (forgePending) return hint("pushPr", "forgeLoading");
+    return run(prWorthIt ? "push_pr" : "push");
   }
 
-  if (status.ahead > 0) return run(prPossible ? "push_pr" : "push");
+  if (status.ahead > 0) {
+    if (forgePending && (commits ?? 1) > 0) return hint("pushPr", "forgeLoading");
+    return run(prWorthIt ? "push_pr" : "push");
+  }
   if (openPr) return viewPullRequest(openPr.web_url);
-  if (prPossible && (commitsForPullRequest(status) ?? 0) > 0) return run("pr");
+  if (forgePending && (commits ?? 0) > 0) return hint("createPr", "forgeLoading");
+  if (prPossible && (commits ?? 0) > 0) return run("pr");
   return hint("commit", "upToDate");
 }
 
@@ -198,8 +227,10 @@ export type MenuReason =
   | "clean"
   | "behind"
   | "noRemote"
+  | "ambiguousRemote"
   | "nothingToPush"
   | "noForge"
+  | "forgeElsewhere"
   | "noAccount"
   | "forgeError"
   | "forgeLoading"
@@ -215,8 +246,8 @@ export function buildMenuItems(
   const common = (): MenuReason | null => {
     if (busy) return "busy";
     if (!status) return "loading";
-    if (status.branch === null) return "detached";
     if (status.operation !== null) return "operation";
+    if (status.branch === null) return "detached";
     return null;
   };
 
@@ -225,7 +256,7 @@ export function buildMenuItems(
   const pushReason = (() => {
     const blocked = common();
     if (blocked || !status) return blocked ?? "loading";
-    if (!hasPushRemote(status)) return "noRemote";
+    if (!hasPushRemote(status)) return noRemoteReason(status);
     if (status.behind > 0) return "behind";
     if (status.upstream && status.ahead === 0) return "nothingToPush";
     if (!status.upstream && commitsForPullRequest(status) === 0) return "nothingToPush";
@@ -245,9 +276,9 @@ export function buildMenuItems(
   const prReason = (() => {
     const blocked = common();
     if (blocked || !status) return blocked ?? "loading";
-    if (!hasPushRemote(status)) return "noRemote";
+    if (!hasPushRemote(status)) return noRemoteReason(status);
     if (forge.kind === "loading") return "forgeLoading";
-    if (forge.kind === "none") return "noForge";
+    if (forge.kind === "none") return forge.pushRemote ? "forgeElsewhere" : "noForge";
     if (forge.kind === "no_account") return "noAccount";
     if (forge.kind === "error") return "forgeError";
     if (onDefaultBranch(status)) return "onDefault";

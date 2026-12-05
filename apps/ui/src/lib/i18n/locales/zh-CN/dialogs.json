@@ -202,7 +202,8 @@
       "committing": "正在提交…",
       "pushing": "正在推送…",
       "generating_pr": "正在撰写拉取请求…",
-      "opening_pr": "正在创建拉取请求…"
+      "opening_pr": "正在创建拉取请求…",
+      "checking_pr": "正在检查是否已有拉取请求…"
     },
     "hint": {
       "loading": "正在读取 git 状态…",
@@ -214,7 +215,9 @@
       "behind": "分支落后于上游。请先拉取或变基。",
       "noRemote": "此工作区没有可推送的远程仓库。",
       "noCommits": "还没有可推送的提交。",
-      "upToDate": "已是最新：没有要提交或推送的内容。"
+      "upToDate": "已是最新：没有要提交或推送的内容。",
+      "ambiguousRemote": "有多个远程仓库且没有 origin。请先设置此分支的上游，推送会使用它。",
+      "forgeLoading": "正在检查代码托管平台…"
     },
     "menu": {
       "commit": "提交…",
@@ -237,7 +240,9 @@
       "forgeLoading": "正在检查代码托管平台…",
       "onDefault": "当前位于默认分支。",
       "noCommits": "还没有可用于拉取请求的提交。",
-      "noCommitsAhead": "还没有领先于 {{base}} 的提交。"
+      "noCommitsAhead": "还没有领先于 {{base}} 的提交。",
+      "ambiguousRemote": "有多个远程仓库且没有 origin；请先设置此分支的上游。",
+      "forgeElsewhere": "此分支推送到 {{remote}}，它不是受支持的代码托管远程仓库。"
     },
     "failed": {
       "commit": "提交失败",
@@ -247,13 +252,16 @@
     "after": {
       "committedNotPushed": "已提交 {{commit}}，但未推送。",
       "pushedNoPr": "已推送 {{branch}}，但未创建拉取请求。",
-      "committedNoPr": "已提交 {{commit}}，但未创建拉取请求。"
+      "committedNoPr": "已提交 {{commit}}，但未创建拉取请求。",
+      "plainMessage": "提交信息根据更改的文件生成，未使用模型。",
+      "plainPr": "拉取请求的内容根据提交生成，未使用模型。"
     },
     "confirm": {
       "title": "推送到 {{branch}}？",
       "body": "{{branch}} 是仓库的默认分支。此操作会直接推送到该分支，不经过拉取请求。",
       "continue": "推送到 {{branch}}"
-    }
+    },
+    "alreadyOpen": "{{ref}} 已经打开。"
   },
   "guest": {
     "title": "与访客共享",

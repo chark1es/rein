@@ -1051,10 +1051,21 @@ impl ForgeService {
         body: &str,
         base: &str,
         draft: bool,
+        expect: Option<&rein_protocol::GitTarget>,
     ) -> Result<ForgePullRequest, ForgeServiceError> {
         let snapshot = manager.get_thread(thread_id, 0).await?;
         let workspace = PathBuf::from(&snapshot.summary.workspace_path);
         let remotes = detect_repos(&workspace, &self.hosts)?;
+        if let Some(expect) = expect {
+            pinned_remote(&remotes, repo.as_ref(), expect)?;
+            let workspace = workspace.clone();
+            let expect = expect.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::git_actions::check_target(&workspace, &expect, "pushed or opened")
+            })
+            .await
+            .map_err(|error| ForgeServiceError::Local(format!("git check failed: {error}")))??;
+        }
         let repo = match repo {
             Some(repo) => repo,
             None => remotes
@@ -1538,6 +1549,34 @@ fn checks_signature(checks: &ForgeChecks) -> String {
         signature.push_str(&format!("{:?}", check.status));
     }
     signature
+}
+
+/// With a pinned chain, the repository a pull request opens on must be the
+/// forge repository of the remote the chain pushes to. Otherwise one click
+/// would publish the branch to two repositories (and move its upstream), so
+/// the open is refused before anything is pushed.
+fn pinned_remote(
+    remotes: &[ForgeRemote],
+    repo: Option<&ForgeRepoRef>,
+    expect: &rein_protocol::GitTarget,
+) -> Result<(), ForgeError> {
+    let Some(push_remote) = expect.push_remote.as_deref() else {
+        return Ok(());
+    };
+    let remote = match repo {
+        Some(repo) => remotes.iter().find(|remote| &remote.repo == repo),
+        None => remotes.first(),
+    };
+    match remote {
+        Some(remote) if remote.remote == push_remote => Ok(()),
+        Some(remote) => Err(ForgeError::Conflict(format!(
+            "{}/{} is on the remote {}, but {} pushes to {push_remote}; nothing was pushed or opened",
+            remote.repo.owner, remote.repo.repo, remote.remote, expect.branch
+        ))),
+        None => Err(ForgeError::Conflict(format!(
+            "no supported forge repository is on the remote {push_remote}; nothing was pushed or opened"
+        ))),
+    }
 }
 
 #[cfg(test)]

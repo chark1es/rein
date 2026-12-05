@@ -1452,6 +1452,12 @@ pub enum ClientRequest {
         /// Open as a draft.
         #[serde(default)]
         draft: bool,
+        /// The branch and remote the client decided from; the daemon refuses
+        /// the open (and its push) when the workspace no longer matches. `None` skips the
+        /// check (the panel's own buttons act on whatever is checked out).
+        #[serde(default)]
+        #[ts(optional)]
+        expect: Option<crate::git_actions::GitTarget>,
     },
     // ------------------------------------------------------------------
     // Issues. Same accounts and clients as pull requests; Linear keeps its
@@ -1626,6 +1632,12 @@ pub enum ClientRequest {
         /// Workspace-relative paths to stage; `None` stages everything.
         #[serde(default)]
         paths: Option<Vec<String>>,
+        /// The branch and remote the client decided from; the daemon refuses
+        /// the write when the workspace no longer matches. `None` skips the
+        /// check (the panel's own buttons act on whatever is checked out).
+        #[serde(default)]
+        #[ts(optional)]
+        expect: Option<crate::git_actions::GitTarget>,
     },
     /// Push the thread branch to its upstream, or set one on `origin`.
     ///
@@ -1636,6 +1648,12 @@ pub enum ClientRequest {
         /// Create an upstream on `origin` when the branch has none.
         #[serde(default)]
         set_upstream: bool,
+        /// The branch and remote the client decided from; the daemon refuses
+        /// the write when the workspace no longer matches. `None` skips the
+        /// check (the panel's own buttons act on whatever is checked out).
+        #[serde(default)]
+        #[ts(optional)]
+        expect: Option<crate::git_actions::GitTarget>,
     },
     /// Write a commit message from the staged diff and recent subjects.
     ///
@@ -1651,6 +1669,11 @@ pub enum ClientRequest {
         /// Workspace-relative paths the commit would include.
         #[serde(default)]
         paths: Option<Vec<String>>,
+        /// When no model can write the text (generation is off, the thread's
+        /// agent is not supported, or none is installed), write a plain one
+        /// from the change instead of answering empty. The reply says so.
+        #[serde(default)]
+        fallback: bool,
     },
     /// Write a pull request title and body from a thread's commits and diff.
     ///
@@ -1662,6 +1685,11 @@ pub enum ClientRequest {
         /// default branch.
         #[serde(default)]
         base: Option<String>,
+        /// When no model can write the text (generation is off, the thread's
+        /// agent is not supported, or none is installed), write a plain one
+        /// from the change instead of answering empty. The reply says so.
+        #[serde(default)]
+        fallback: bool,
     },
     /// Hand a pull request's unresolved threads and failing checks to an agent.
     ///
