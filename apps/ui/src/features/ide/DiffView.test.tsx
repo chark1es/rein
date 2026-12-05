@@ -591,4 +591,58 @@ describe("diff review", () => {
     expect(more).toBeTruthy();
     expect(more?.previousElementSibling?.classList.contains("hh")).toBe(false);
   });
+
+  it("names an Uncommitted rename from the diff, in the reader's language", () => {
+    render(
+      view({
+        path: "b.txt",
+        diff: { ...diff, path: "b.txt", before: "x\n", after: "x\n", old_path: "a.txt" },
+      }),
+    );
+    expect(screen.getByText(/· was a.txt/)).toBeTruthy();
+    expect(screen.getByText("Renamed from a.txt with no changes to its lines.")).toBeTruthy();
+  });
+
+  it("names a rename's line-ending conversion as well as the rename", () => {
+    render(
+      view({
+        source: "branch",
+        path: "b.txt",
+        files,
+        scopeLabel: "vs main",
+        diff: {
+          ...diff,
+          path: "b.txt",
+          against: { kind: "base", base: "main" },
+          label: "vs main",
+          before: "kept\n",
+          after: "kept\r\n",
+          old_path: "old-b.txt",
+        },
+      }),
+    );
+    expect(screen.getByText("Renamed from old-b.txt with no changes to its lines.")).toBeTruthy();
+    expect(screen.getByText(/Line endings changed from LF to CRLF/)).toBeTruthy();
+  });
+
+  it("does not call a turn's file added when its earlier version is unknown", () => {
+    render(
+      view({
+        source: "agent",
+        diff: {
+          ...diff,
+          against: { kind: "agent_turn", thread_id: thread, turn_id: "turn_1" as never },
+          label: "Turn 1",
+          before: null,
+          after: "",
+          baseline: "unavailable",
+          note: "No pre-turn snapshot for this file.",
+        },
+      }),
+    );
+    expect(
+      screen.getByText("There is no earlier version of this file to compare with."),
+    ).toBeTruthy();
+    expect(screen.queryByText("An empty file was added.")).toBeNull();
+  });
 });

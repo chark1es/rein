@@ -29,7 +29,7 @@ import { absoluteTime } from "@/lib/format";
 import { formatNumber, i18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { collapseDiff, computeDiff, type DiffLine, diffStats } from "./diff";
-import { emptyDiffText, lineEndingNote } from "./diffNotes";
+import { diffSummary } from "./diffNotes";
 import { renderTokens, useDiffTokens } from "./highlight";
 import {
   addReviewComment,
@@ -645,8 +645,12 @@ export function DiffView({
   // empty file added or deleted, a rename that kept its lines). The ending
   // note above the lines is for a diff that also has lines; it is never said
   // twice.
-  const emptyText = blocked ? null : emptyDiffText(diff, flat, activeFile?.old_path ?? null);
-  const endingNote = blocked || emptyText ? null : lineEndingNote(diff, flat);
+  // The diff names its own rename (every source, Uncommitted included); a
+  // matching file list is the fallback for a daemon that does not.
+  const renamedFrom = diff.old_path ?? activeFile?.old_path ?? null;
+  const summary = blocked ? null : diffSummary(diff, flat, renamedFrom);
+  const emptyFacts = summary?.empty ?? null;
+  const endingNote = summary?.endings ?? null;
   const countsNode = shownCounts ? (
     <span className="q-num">
       <span className="q-add">+{formatNumber(shownCounts.added)}</span>{" "}
@@ -833,7 +837,7 @@ export function DiffView({
       <div className="q-diff-bar">
         <span className="q-diff-scope">
           {diff.label}
-          {activeFile?.old_path ? ` · ${t("diff.was", { path: activeFile.old_path })}` : ""}
+          {renamedFrom ? ` · ${t("diff.was", { path: renamedFrom })}` : ""}
         </span>
         {source === "commit" && commits?.base ? (
           // Commit mode keeps the base picked for Branch (or the repository
@@ -891,11 +895,13 @@ export function DiffView({
       <div className="q-diff-body">
         {showFileList && !isPhone ? fileList : null}
         <div className="q-hunk q-diff-scroll">
-          {blocked || emptyText ? (
-            <div style={{ padding: 16 }}>
-              <p className="q-faint" style={{ margin: 0, fontSize: 12 }}>
-                {blocked ?? emptyText}
-              </p>
+          {blocked || emptyFacts ? (
+            <div style={{ padding: 16, display: "grid", gap: 4 }}>
+              {(blocked ? [blocked] : (emptyFacts ?? [])).map((fact) => (
+                <p key={fact} className="q-faint" style={{ margin: 0, fontSize: 12 }}>
+                  {fact}
+                </p>
+              ))}
             </div>
           ) : (
             <section className="q-diff-lines" aria-label={t("diff.lines")}>

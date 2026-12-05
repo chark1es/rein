@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+
 import { describe, expect, it } from "vitest";
 
 import { collapseDiff, computeDiff, diffStats, lineEndings } from "./diff";
@@ -178,6 +180,35 @@ describe("hunk headers", () => {
     const after = before.map((line) => (line === "  return a;" ? "  return a + 1;" : line));
     const [hunk] = collapseDiff(computeDiff(before.join("\n"), after.join("\n")), 1);
     expect(hunk).toMatchObject({ context: "function outer() {" });
+  });
+});
+
+describe("the counting rule shared with the daemon", () => {
+  // `crates/rein-daemon/src/fs/line_count.rs` reads the same file, so the list
+  // counts the daemon reports and the diff the pane draws cannot drift apart.
+  const fixture = JSON.parse(
+    readFileSync(
+      new URL("../../../../../crates/rein-daemon/tests/fixtures/line_counts.json", import.meta.url),
+      "utf8",
+    ),
+  ) as {
+    cases: Array<{
+      name: string;
+      before: string | null;
+      after: string | null;
+      added: number;
+      removed: number;
+    }>;
+  };
+
+  it.each(fixture.cases)("$name", ({ before, after, added, removed }) => {
+    expect(diffStats(computeDiff(before ?? "", after ?? ""))).toEqual({ added, removed });
+  });
+
+  it("falls back to every middle line past the edit budget, as the daemon does", () => {
+    const before = Array.from({ length: 3_000 }, (_, index) => `old ${index}\n`).join("");
+    const after = Array.from({ length: 3_000 }, (_, index) => `new ${index}\n`).join("");
+    expect(diffStats(computeDiff(before, after))).toEqual({ added: 3_000, removed: 3_000 });
   });
 });
 

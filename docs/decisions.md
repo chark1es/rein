@@ -4495,6 +4495,16 @@ is coloured on every line, and Rust's `'a` lifetimes, Python's `#` comments and 
 Markdown prose are no longer read as TypeScript. A file with no grammar, or a side over 512 KiB,
 is plain text; the plain diff shows first and the colour follows once the grammar has loaded.
 
+One rule for every source. The daemon resolves each file's identity once per comparison — the
+rename it follows (only inside the workspace), and whether the earlier side is present, absent or
+unavailable — and the diff carries it as `FsDiff.old_path` and `FsDiff.baseline`; the file list
+applies the same rename rule. Every count comes from one function, `fs::line_count::count_lines`,
+a port of the pane's diff that both sides check against a shared fixture; the lists keep git's
+numstat where it provably agrees and re-count the rest. `baseline` exists because `before: null`
+cannot tell "added" from "not known": a turn without a pre-turn snapshot must never read as an
+addition. Both fields are optional on the wire, so a 2.2 daemon still works (the client infers the
+baseline from `before`).
+
 Rejected: showing every line as changed when only the endings differ (git without autocrlf does,
 but the review question is what the agent changed, and the daemon's counts already ignore
 endings); normalising endings in the daemon (the editor and Revert need the real bytes); keeping

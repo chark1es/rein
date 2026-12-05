@@ -66,4 +66,12 @@ describe("the Changes panel's file diff", () => {
       "",
     ]);
   });
+
+  it("keeps the line-ending notice beside a text edit", () => {
+    show(diff("a\nb\n", "a\r\nB\r\n"));
+    expect(
+      screen.getByText("Line endings changed from LF to CRLF. Lines are compared without them."),
+    ).toBeTruthy();
+    expect(screen.getByText("B")).toBeTruthy();
+  });
 });

@@ -14,6 +14,7 @@ import type {
   ProtoError,
   ResponseBody,
 } from "@/gen";
+import { computeDiff, diffStats } from "./diff";
 
 /**
  * An in-browser filesystem for `?mock=1`.
@@ -313,24 +314,12 @@ const MOCK_COMMITS: FsDiffCommitList = {
   truncated: false,
 };
 
+/** The pane's own count, so the mock's lists agree with the diffs it serves. */
 function lineDelta(
   before: string | null,
   after: string | null,
 ): { added: number; removed: number } {
-  const left = before === null ? [] : before.split("\n");
-  const right = after === null ? [] : after.split("\n");
-  if (left.at(-1) === "") left.pop();
-  if (right.at(-1) === "") right.pop();
-  const counts = new Map<string, number>();
-  for (const line of left) counts.set(line, (counts.get(line) ?? 0) - 1);
-  for (const line of right) counts.set(line, (counts.get(line) ?? 0) + 1);
-  let added = 0;
-  let removed = 0;
-  for (const delta of counts.values()) {
-    if (delta > 0) added += delta;
-    else removed += -delta;
-  }
-  return { added, removed };
+  return diffStats(computeDiff(before ?? "", after ?? ""));
 }
 
 function etag(text: string): string {

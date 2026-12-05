@@ -130,6 +130,7 @@
     "noChanges": "変更はありません。両方の内容は同じです。",
     "emptyAdded": "空のファイルが追加されました。",
     "emptyDeleted": "空のファイルが削除されました。",
+    "noBaseline": "比較できるこのファイルの以前のバージョンがありません。",
     "renamedOnly": "{{path}} から名前が変更されました。行の変更はありません。",
     "lineEndings": "改行コードが {{before}} から {{after}} に変わりました。行は改行コードを除いて比較しています。",
     "lineEndingsLines_other": "{{count, number}} 行で改行コードが変わりました。行は改行コードを除いて比較しています。",

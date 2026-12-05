@@ -130,6 +130,7 @@
     "noChanges": "没有更改：两侧内容相同。",
     "emptyAdded": "添加了一个空文件。",
     "emptyDeleted": "删除了一个空文件。",
+    "noBaseline": "没有此文件的早期版本可供比较。",
     "renamedOnly": "从 {{path}} 重命名，行内容没有更改。",
     "lineEndings": "换行符从 {{before}} 变为 {{after}}。比较各行时忽略换行符。",
     "lineEndingsLines_other": "有 {{count, number}} 行的换行符发生了变化。比较各行时忽略换行符。",

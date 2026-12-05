@@ -134,6 +134,7 @@
     "noChanges": "Sin cambios: ambos lados son iguales.",
     "emptyAdded": "Se añadió un archivo vacío.",
     "emptyDeleted": "Se eliminó un archivo vacío.",
+    "noBaseline": "No hay una versión anterior de este archivo con la que comparar.",
     "renamedOnly": "Renombrado desde {{path}} sin cambios en sus líneas.",
     "lineEndings": "Los finales de línea cambiaron de {{before}} a {{after}}. Las líneas se comparan sin ellos.",
     "lineEndingsLines_one": "El final de línea cambió en {{count, number}} línea. Las líneas se comparan sin él.",

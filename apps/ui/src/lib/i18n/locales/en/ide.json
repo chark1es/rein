@@ -132,6 +132,7 @@
     "noChanges": "No changes: both sides read the same.",
     "emptyAdded": "An empty file was added.",
     "emptyDeleted": "An empty file was deleted.",
+    "noBaseline": "There is no earlier version of this file to compare with.",
     "renamedOnly": "Renamed from {{path}} with no changes to its lines.",
     "lineEndings": "Line endings changed from {{before}} to {{after}}. Lines are compared without them.",
     "lineEndingsLines_one": "The line ending changed on {{count, number}} line. Lines are compared without it.",

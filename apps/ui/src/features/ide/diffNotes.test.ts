@@ -3,9 +3,9 @@ import { describe, expect, it } from "vitest";
 import type { FsDiff } from "@/gen";
 
 import { computeDiff } from "./diff";
-import { emptyDiffText, lineEndingNote } from "./diffNotes";
+import { diffSummary } from "./diffNotes";
 
-function diff(before: string | null, after: string | null): FsDiff {
+function diff(before: string | null, after: string | null, extra: Partial<FsDiff> = {}): FsDiff {
   return {
     path: "a.txt",
     against: { kind: "head" },
@@ -15,42 +15,64 @@ function diff(before: string | null, after: string | null): FsDiff {
     binary: false,
     too_large: false,
     note: null,
+    ...extra,
   };
 }
 
-function notes(before: string | null, after: string | null, renamedFrom: string | null = null) {
-  const value = diff(before, after);
-  const lines = computeDiff(before ?? "", after ?? "");
-  return { ending: lineEndingNote(value, lines), empty: emptyDiffText(value, lines, renamedFrom) };
+function summary(value: FsDiff, renamedFrom: string | null = null) {
+  return diffSummary(value, computeDiff(value.before ?? "", value.after ?? ""), renamedFrom);
 }
 
-describe("diff notes", () => {
+const LF_TO_CRLF = "Line endings changed from LF to CRLF. Lines are compared without them.";
+
+describe("diff summary", () => {
   it("names a whole-file conversion by its two endings", () => {
-    expect(notes("a\nb\n", "a\r\nb\r\n").empty).toBe(
-      "Line endings changed from LF to CRLF. Lines are compared without them.",
-    );
+    expect(summary(diff("a\nb\n", "a\r\nb\r\n"))).toEqual({ empty: [LF_TO_CRLF], endings: null });
   });
 
   it("counts the lines of a mixed file whose endings moved", () => {
-    expect(notes("first\r\nsecond\n", "first\nsecond\r\n").empty).toBe(
+    expect(summary(diff("first\r\nsecond\n", "first\nsecond\r\n")).empty).toEqual([
       "Line endings changed on 2 lines. Lines are compared without them.",
-    );
+    ]);
+  });
+
+  it("names the endings beside the lines that did change", () => {
+    expect(summary(diff("a\nb\n", "a\r\nB\r\n"))).toEqual({ empty: null, endings: LF_TO_CRLF });
   });
 
   it("says nothing about endings that did not change", () => {
-    expect(notes("a\r\nb\n", "a\r\nB\n").ending).toBeNull();
-    expect(notes("same\n", "same\n").empty).toBe("No changes: both sides read the same.");
+    expect(summary(diff("a\r\nb\n", "a\r\nB\n")).endings).toBeNull();
+    expect(summary(diff("same\n", "same\n")).empty).toEqual([
+      "No changes: both sides read the same.",
+    ]);
   });
 
   it("never calls an empty file that came or went unchanged", () => {
-    expect(notes("", null).empty).toBe("An empty file was deleted.");
-    expect(notes(null, "").empty).toBe("An empty file was added.");
+    expect(summary(diff("", null)).empty).toEqual(["An empty file was deleted."]);
+    expect(summary(diff(null, "", { baseline: "absent" })).empty).toEqual([
+      "An empty file was added.",
+    ]);
   });
 
-  it("says a rename kept its lines, and stays quiet when lines changed", () => {
-    expect(notes("x\n", "x\n", "old.txt").empty).toBe(
+  it("does not call a file added when its earlier version is not known", () => {
+    // A turn with no pre-turn snapshot: the file was emptied, or always empty.
+    expect(summary(diff(null, "", { baseline: "unavailable" })).empty).toEqual([
+      "There is no earlier version of this file to compare with.",
+    ]);
+  });
+
+  it("reads a missing baseline from an older daemon as absent", () => {
+    expect(summary(diff(null, "")).empty).toEqual(["An empty file was added."]);
+  });
+
+  it("says a rename kept its lines and, separately, that its endings changed", () => {
+    expect(summary(diff("x\n", "x\n"), "old.txt").empty).toEqual([
       "Renamed from old.txt with no changes to its lines.",
-    );
-    expect(notes("x\n", "y\n").empty).toBeNull();
+    ]);
+    expect(summary(diff("x\n", "x\r\n"), "old.txt").empty).toEqual([
+      "Renamed from old.txt with no changes to its lines.",
+      LF_TO_CRLF,
+    ]);
+    expect(summary(diff("x\n", "y\n"), "old.txt").empty).toBeNull();
   });
 });

@@ -4,7 +4,7 @@ import { useTranslation } from "react-i18next";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
 import { collapseDiff, computeDiff, type DiffLine, type DiffRow } from "@/features/ide/diff";
-import { emptyDiffText } from "@/features/ide/diffNotes";
+import { diffSummary } from "@/features/ide/diffNotes";
 import { renderTokens, useDiffTokens } from "@/features/ide/highlight";
 import type { FsDiff } from "@/gen";
 import { cn } from "@/lib/utils";
@@ -46,9 +46,11 @@ export function FileDiff({
     () => (diff ? computeDiff(diff.before ?? "", diff.after ?? "") : []),
     [diff],
   );
-  // A text diff with nothing to draw says why, in the IDE pane's words: only
-  // the line endings changed, an empty file came or went, or nothing changed.
-  const emptyText = diff && !diff.binary && !diff.too_large ? emptyDiffText(diff, flat) : null;
+  // The IDE pane's words for what the lines do not show: why there are none
+  // (endings only, an empty file, nothing changed), and a line-ending change
+  // beside the hunks that are drawn.
+  const summary =
+    diff && !diff.binary && !diff.too_large ? diffSummary(diff, flat, diff.old_path ?? null) : null;
   const rows = useMemo(() => {
     if (!diff) return [];
     const all = collapseDiff(flat, 4);
@@ -102,6 +104,7 @@ export function FileDiff({
           className="q-hunk"
           style={{ font: "12px/18px var(--mono)", background: "var(--bg-sunk)" }}
         >
+          {summary?.endings ? <div className="hh">{summary.endings}</div> : null}
           {rows.map(({ key, row }) =>
             row.kind === "hunk" ? (
               <div key={key} className="hh">
@@ -129,7 +132,9 @@ export function FileDiff({
       ) : (
         <div className="q-hunk">
           <div className="hh">
-            {diff?.note ?? emptyText ?? t("changes.diff.collapsed", { count: added + removed })}
+            {diff?.note ??
+              summary?.empty?.join(" ") ??
+              t("changes.diff.collapsed", { count: added + removed })}
           </div>
         </div>
       )}
