@@ -2080,6 +2080,58 @@ fn the_default_branch_comes_from_the_push_remotes_head_even_when_it_is_not_origi
 }
 
 #[test]
+fn the_pull_request_text_compares_against_the_push_remotes_base() {
+    // A clone whose only remote is `work`, on a feature branch, with no local
+    // copy of the base: the range must come from work/trunk, not origin/trunk
+    // or a local trunk.
+    let source = tempfile::tempdir().expect("source");
+    let git_in = |dir: &Path, args: &[&str]| {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .expect("git");
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git_in(source.path(), &["init", "-b", "trunk"]);
+    git_in(source.path(), &["config", "user.name", "rein test"]);
+    git_in(
+        source.path(),
+        &["config", "user.email", "test@example.invalid"],
+    );
+    git_in(source.path(), &["config", "commit.gpgsign", "false"]);
+    std::fs::write(source.path().join("a.txt"), "one\n").expect("write");
+    git_in(source.path(), &["add", "a.txt"]);
+    git_in(source.path(), &["commit", "-m", "Initial commit"]);
+    let parent = tempfile::tempdir().expect("clone parent");
+    let clone = parent.path().join("clone");
+    let output = Command::new("git")
+        .args(["clone", "--origin", "work"])
+        .arg(source.path())
+        .arg(&clone)
+        .output()
+        .expect("clone");
+    assert!(output.status.success());
+    git_in(&clone, &["config", "user.name", "rein test"]);
+    git_in(&clone, &["config", "user.email", "test@example.invalid"]);
+    git_in(&clone, &["config", "commit.gpgsign", "false"]);
+    git_in(&clone, &["switch", "-c", "feature"]);
+    git_in(&clone, &["branch", "-D", "trunk"]);
+    std::fs::write(clone.join("a.txt"), "two\n").expect("write");
+    git_in(&clone, &["commit", "-qam", "Feature change"]);
+
+    let input = pull_request_input_blocking(&clone, Some("trunk")).expect("input");
+    assert_eq!(input.base, "trunk");
+    assert_eq!(input.subjects, vec!["Feature change".to_owned()]);
+}
+
+#[test]
 fn push_readiness_follows_the_same_name_remote_branch_not_the_tracking_upstream() {
     let (repo, bare) = repo_with_remote();
     repo.git(&["push", "-q", "origin", "main"]);

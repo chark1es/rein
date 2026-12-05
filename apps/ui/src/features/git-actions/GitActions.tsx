@@ -41,6 +41,7 @@ import {
   CHAIN_LABEL,
   type GitChainAction,
   type GitMenuItem,
+  isNotARepository,
   type MenuReason,
   pushesToDefaultBranch,
   type QuickAction,
@@ -337,8 +338,9 @@ export function GitActions({
     if (reason === "forgeElsewhere" && forge.kind === "none" && forge.pushRemote) {
       return t("gitButton.reason.forgeElsewhere", { remote: forge.pushRemote });
     }
-    if (reason === "noCommits" && status?.default_branch) {
-      return t("gitButton.reason.noCommitsAhead", { base: status.default_branch });
+    const base = status?.push_target?.default_branch ?? status?.default_branch;
+    if (reason === "noCommits" && base) {
+      return t("gitButton.reason.noCommitsAhead", { base });
     }
     return t(`gitButton.reason.${reason}`);
   };
@@ -442,6 +444,8 @@ export function GitActions({
   ) : null;
 
   const confirmBranch = confirming?.status.branch ?? "";
+
+  if (!status && isNotARepository(statusError)) return null;
 
   return (
     <>

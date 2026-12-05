@@ -5,6 +5,7 @@ import type { ForgePrSummary, ForgeRepoRef, GitPushTarget, GitThreadStatus } fro
 import {
   buildMenuItems,
   type ForgeContext,
+  isNotARepository,
   pushesToDefaultBranch,
   resolveQuickAction,
 } from "./logic";
@@ -300,5 +301,14 @@ describe("pushesToDefaultBranch", () => {
       { remote: "work", default_branch: "trunk", ahead_of_default: null },
     );
     expect(pushesToDefaultBranch(trunk, "push")).toBe(true);
+  });
+});
+
+describe("isNotARepository", () => {
+  it("recognises the daemon's not-a-repository error and nothing else", () => {
+    expect(isNotARepository("/w/notes is not inside a git working tree")).toBe(true);
+    expect(isNotARepository("fatal: not a git repository (or any parent)")).toBe(true);
+    expect(isNotARepository("git status timed out")).toBe(false);
+    expect(isNotARepository(null)).toBe(false);
   });
 });

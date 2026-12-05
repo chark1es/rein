@@ -309,3 +309,12 @@ export function pushesToDefaultBranch(
 ): boolean {
   return status !== null && onDefaultBranch(status) && CHAIN_STEPS[action].includes("push");
 }
+
+/**
+ * A status read that failed because the workspace is not a git repository at
+ * all. There is nothing to commit or push there, so the header shows no git
+ * button instead of a greyed one.
+ */
+export function isNotARepository(error: string | null): boolean {
+  return error !== null && /not inside a git working tree|not a git repository/i.test(error);
+}

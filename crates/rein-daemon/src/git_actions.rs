@@ -797,12 +797,22 @@ fn remote_default_branch(workspace: &Path, remote: &str) -> Option<String> {
 /// (`refs/remotes/origin/<base>`) when the workspace has one, then the local
 /// branch, then whatever git resolves the name to. `None` when nothing does or
 /// the name could be read as an option.
-fn base_reference(workspace: &Path, base: &str) -> Option<String> {
+fn base_reference(workspace: &Path, base: &str, remote: Option<&str>) -> Option<String> {
     if base.starts_with('-') || base.chars().any(char::is_control) {
         return None;
     }
-    ["refs/remotes/origin/", "refs/heads/", ""]
-        .iter()
+    // The branch's push remote first: its copy of the base is what the pull
+    // request merges into, while a local branch of that name may be stale.
+    let remote = remote
+        .filter(|remote| !remote.starts_with('-') && !remote.chars().any(char::is_control))
+        .map(|remote| format!("refs/remotes/{remote}/"));
+    remote
+        .into_iter()
+        .chain([
+            "refs/remotes/origin/".to_owned(),
+            "refs/heads/".to_owned(),
+            String::new(),
+        ])
         .map(|prefix| format!("{prefix}{base}"))
         .find(|candidate| {
             git_opt(
@@ -1772,7 +1782,16 @@ fn pull_request_input_blocking(
             "{base:?} is not a branch name"
         )));
     }
-    let reference = base_reference(workspace, &base).ok_or_else(|| {
+    let remote = git_opt(
+        workspace,
+        &["symbolic-ref", "--quiet", "--short", "HEAD"],
+        STATUS_TIMEOUT,
+    )
+    .map(|value| value.trim().to_owned())
+    .filter(|value| !value.is_empty())
+    .and_then(|branch| push_target_blocking(workspace, &branch))
+    .map(|target| target.remote);
+    let reference = base_reference(workspace, &base, remote.as_deref()).ok_or_else(|| {
         GitActionError::InvalidRequest(format!(
             "the workspace has no branch {base} to compare against"
         ))
