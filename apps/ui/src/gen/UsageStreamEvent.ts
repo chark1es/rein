@@ -26,11 +26,25 @@ usage: Usage,
 /**
  * Time to first token, when one has arrived.
  */
-ttft_ms: number, 
+ttft_ms: number | null, 
 /**
  * Live output tokens per generation second, excluding tool time.
  */
 tps: number | null, 
+/**
+ * Whether `usage` includes tokens counted from the streamed text
+ * because the harness has not reported them yet. Its exact counters
+ * replace the estimate when it does, at the latest when the turn ends.
+ */
+estimated: boolean, 
+/**
+ * Tokens the conversation holds now, as last reported.
+ */
+context_tokens: number | null, 
+/**
+ * The model's context window, when known.
+ */
+context_window: number | null, 
 /**
  * Time since the turn started.
  */

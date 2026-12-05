@@ -299,7 +299,12 @@
     "rate": "{{rate}} tok/s",
     "ttft": "TTFT {{time}}",
     "active": "活跃 {{duration}}",
-    "context": "上下文 {{percent}}"
+    "context": "上下文",
+    "tokensEstimated": "约 {{tokens}} token",
+    "estimatedHint": "在智能体报告确切数值前，按已流式输出的回复估算",
+    "contextOf": "{{used}} / {{window}}",
+    "contextHint": "上下文已用 {{percent}} · {{window}} 个 token 中的 {{used}} 个",
+    "contextTokensHint": "上下文：已用 {{used}} 个 token"
   },
   "resume": {
     "limitReached": "已达到用量上限",

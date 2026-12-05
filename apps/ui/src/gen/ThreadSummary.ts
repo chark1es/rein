@@ -206,12 +206,18 @@ usage: Usage,
  */
 ttft_ms: number | null, 
 /**
- * Context window of the active model, when the proxy catalog reports it.
+ * Context window of the active model, as the harness reports it, else as
+ * the proxy catalogue does.
  */
 context_window: number | null, 
 /**
- * Share of the context window the thread has filled, 0-100, when the
- * window is known. Derived here so clients only format it.
+ * Tokens the conversation holds now: the latest model request's prompt
+ * and reply, as the harness last reported them. `None` until it does.
+ */
+context_tokens?: number, 
+/**
+ * Share of the context window `context_tokens` fills, 0-100, when both
+ * are known. Derived here so clients only format it.
  */
 context_fill_percent: number | null, 
 /**

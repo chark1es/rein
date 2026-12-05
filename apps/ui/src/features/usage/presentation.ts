@@ -61,6 +61,30 @@ export function formatPercent(value: number): string {
   return formatNumber(value / 100, { style: "percent" });
 }
 
+/**
+ * How full a thread's context is: the tokens it holds, the window when known,
+ * and the share of it used (0–100, rounded down, so 100 % means full).
+ */
+export type ContextFill = { used: number; window: number | null; percent: number | null };
+
+export function contextFill(
+  used: number | null | undefined,
+  window: number | null | undefined,
+): ContextFill | null {
+  if (used === null || used === undefined || !Number.isFinite(used) || used <= 0) return null;
+  const max = window !== null && window !== undefined && window > 0 ? window : null;
+  const percent = max === null ? null : Math.min(100, Math.floor((used / max) * 100));
+  return { used, window: max, percent };
+}
+
+/** Amber from 80 % of the window, red from 90 %, as T3 Code marks it. */
+export function contextTone(percent: number | null): "" | "warn" | "danger" {
+  if (percent === null) return "";
+  if (percent >= 90) return "danger";
+  if (percent >= 80) return "warn";
+  return "";
+}
+
 /** A rate in tokens per second, or "—" when none was measured. */
 export function formatRate(tps: number | null | undefined): string {
   if (tps === null || tps === undefined || !Number.isFinite(tps) || tps <= 0) return "—";

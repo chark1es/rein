@@ -308,7 +308,12 @@
     "rate": "{{rate}} tok/s",
     "ttft": "TTFT {{time}}",
     "active": "{{duration}} active",
-    "context": "{{percent}} context"
+    "context": "Context",
+    "tokensEstimated": "~{{tokens}} tokens",
+    "estimatedHint": "Estimated from the streamed reply until the agent reports exact counts",
+    "contextOf": "{{used}} / {{window}}",
+    "contextHint": "Context {{percent}} used · {{used}} of {{window}} tokens",
+    "contextTokensHint": "Context: {{used}} tokens used"
   },
   "resume": {
     "limitReached": "Usage limit reached",

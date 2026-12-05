@@ -32,13 +32,17 @@ function usage(overrides: Partial<Usage> = {}): Usage {
   };
 }
 
-function tick(runId: string, overrides: Partial<Usage> = {}) {
+function tick(runId: string, overrides: Partial<Usage> = {}, extra: Record<string, unknown> = {}) {
   return {
     thread_id: "thread_1",
     run_id: runId,
     usage: usage(overrides),
     ttft_ms: 5_700,
     tps: null,
+    estimated: false,
+    context_tokens: null,
+    context_window: null,
+    ...extra,
     elapsed_ms: 249_000,
     tool_ms: 0,
     at: "2026-01-01T00:04:09Z",
@@ -83,5 +87,94 @@ describe("the usage footer", () => {
     expect(screen.getByText("12.4K tokens")).toBeTruthy();
     expect(screen.getByText("5m 09s active")).toBeTruthy();
     expect(screen.getByText("TTFT 5.7s")).toBeTruthy();
+  });
+
+  it("marks tokens counted from the streamed reply as an estimate", () => {
+    mock.threads.thread_1 = {
+      usage: usage(),
+      ttft_ms: null,
+      context_fill_percent: null,
+      active_turn_id: "turn_now",
+    };
+    mock.live.thread_1 = tick(
+      "turn_now",
+      { input_tokens: 2_000, output_tokens: 400, cost_micros: 120_000 },
+      { estimated: true, tps: 31 },
+    );
+
+    render(<UsageFooter threadId="thread_1" />);
+    expect(screen.getByText("~2.4K tokens")).toBeTruthy();
+    expect(screen.getByText("$0.12 est.")).toBeTruthy();
+    expect(screen.getByText("31 tok/s")).toBeTruthy();
+  });
+
+  it("leaves out what nothing has measured yet instead of showing dashes", () => {
+    // A turn that has not produced its first token: no earlier turn's TTFT,
+    // no cost and no rate.
+    mock.threads.thread_1 = {
+      usage: usage(),
+      ttft_ms: 23_400,
+      context_fill_percent: null,
+      active_turn_id: "turn_now",
+    };
+    mock.live.thread_1 = tick("turn_now", {}, { ttft_ms: null });
+
+    const { container } = render(<UsageFooter threadId="thread_1" />);
+    const text = container.textContent ?? "";
+    expect(text).toContain("0 tokens");
+    expect(text).not.toContain("—");
+    expect(text).not.toContain("TTFT");
+    expect(text).not.toContain("est.");
+  });
+
+  it("shows how full the context is against the model's window", () => {
+    mock.threads.thread_1 = {
+      usage: usage({ input_tokens: 90_000, output_tokens: 2_000 }),
+      ttft_ms: 640,
+      context_window: 200_000,
+      context_tokens: 45_000,
+      context_fill_percent: 22,
+    };
+
+    const { container } = render(<UsageFooter threadId="thread_1" />);
+    expect(screen.getByText("45K / 200K")).toBeTruthy();
+    const meter = container.querySelector(".q-ctxmeter");
+    // The tokens the conversation holds, not the 92K billed so far.
+    expect(meter?.getAttribute("data-percent")).toBe("22");
+  });
+
+  it("moves the context meter with the running turn", () => {
+    mock.threads.thread_1 = {
+      usage: usage({ input_tokens: 9_000, output_tokens: 1_000 }),
+      ttft_ms: 640,
+      context_window: 200_000,
+      context_tokens: 10_000,
+      context_fill_percent: 5,
+      active_turn_id: "turn_now",
+    };
+    mock.live.thread_1 = tick(
+      "turn_now",
+      { input_tokens: 170_000, output_tokens: 400 },
+      { context_tokens: 182_000, context_window: 200_000 },
+    );
+
+    const { container } = render(<UsageFooter threadId="thread_1" />);
+    expect(screen.getByText("182K / 200K")).toBeTruthy();
+    expect(container.querySelector(".q-ctxmeter")?.getAttribute("data-percent")).toBe("91");
+    expect(container.querySelector(".q-ctxmeter")?.getAttribute("data-tone")).toBe("danger");
+  });
+
+  it("shows the context tokens alone when the window is unknown", () => {
+    mock.threads.thread_1 = {
+      usage: usage({ input_tokens: 9_000, output_tokens: 1_000 }),
+      ttft_ms: 640,
+      context_window: null,
+      context_tokens: 12_300,
+      context_fill_percent: null,
+    };
+
+    const { container } = render(<UsageFooter threadId="thread_1" />);
+    expect(screen.getByText("12.3K")).toBeTruthy();
+    expect(container.querySelector(".q-ctxbar")).toBeNull();
   });
 });
