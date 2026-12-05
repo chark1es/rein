@@ -1148,7 +1148,7 @@ mod tests {
             at("2026-12-05T10:01:00Z")
         );
         assert_eq!(
-            wakeup_time(&json!({"at": "2026-12-05T12:00:00+02:00"}), now).expect("offset"),
+            wakeup_time(&json!({"at": "2026-12-05T12:00:40+02:00"}), now).expect("offset"),
             at("2026-12-05T10:01:00Z")
         );
         assert!(wakeup_time(&json!({"at": "2026-12-05T09:00:00Z"}), now).is_err());
