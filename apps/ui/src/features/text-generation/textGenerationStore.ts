@@ -286,11 +286,8 @@ export function installedTitleAgents<T extends { harness: string; installed: str
 }
 
 /** The one-line description under the picker. */
-export function titleModelSummary(
-  settings: { title: TextGenerationSettings["title"] } | null,
-): string {
+export function titleModelSummary(settings: { title: TextGenerationSettings["title"] }): string {
   const t = i18n.getFixedT(null, "settings", "textGeneration.summary");
-  if (!settings) return t("reading");
   const title = settings.title;
   if (title.mode === "off") return t("off");
   if (title.mode === "coding_agent") {

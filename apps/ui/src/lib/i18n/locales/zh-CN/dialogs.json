@@ -314,7 +314,6 @@
     }
   },
   "import": {
-    "looking": "正在查找对话…",
     "shown_other": "{{shown, number}} / {{count, number}} 个项目",
     "noScan": "尚未扫描",
     "recommendedOnly": "只看推荐",

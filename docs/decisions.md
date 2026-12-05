@@ -3969,3 +3969,35 @@ request onto a new proxy hop and change whose `X-Forwarded-For` the relay trusts
 site into the relay image (the site would then change only on a release, and self-hosters
 would ship a page about someone else's service); a separate domain (the owner asked for one
 port).
+
+## ADR-072: Loading is a layout-shaped skeleton, never a sentence
+
+**Status:** Accepted
+
+Many surfaces said what they were doing while they waited ("Reading trackers…", "Loading
+commits…", "Checking providers…"). The owner asked for skeletons and a cleaner look instead.
+
+- **One wrapper, `LoadingState`** (`components/ui/skeleton.tsx`). The placeholder area is
+  `aria-busy` and its bars are `aria-hidden`. Beside it, never inside it, a visually hidden
+  `role="status"` element mounts empty and receives the name of what is loading after the
+  same 180 ms the bars wait: a live region announces changes rather than its initial text,
+  `aria-busy` would hold back an announcement inside it, and a fast load announces nothing.
+  The old sentence keys survive only as those hidden labels. `inline` renders spans so a
+  placeholder can sit inside a `<p>` or a dialog description.
+- **Placeholders take the shape of what replaces them.** They reuse the real row classes
+  (`q-issue-row`, `q-row`, `q-field`, `q-cmt`, `q-chk`, `q-commit`, `q-fb-row`, ...) with bars
+  in place of text, so nothing moves when data arrives. `SkeletonFields`, `SkeletonText` and
+  `SwitchSkeleton` cover the shapes several pages share; one-off shapes stay next to the page.
+- **A 180 ms delay before any bar shows** (`q-skel-wait`, a CSS `visibility` step with
+  `animation-delay`). It is CSS rather than a timer, so it needs no state, works in every
+  region including table rows, and survives reduced motion (tokens.css shortens durations,
+  not delays). Bars then pulse on opacity (1.6 s) and sit at 70% under reduced motion.
+- **What stays text.** Empty and error states. Progress of an action the person started
+  (Saving…, Pushing…, Refreshing…, the update download percentage, "Checking…" on a Connect
+  button), because there is no content to stand in for; those buttons keep their label and
+  add `aria-busy` or a spinning icon where they did not have one. "Load more" keeps its label
+  and placeholder rows appear below the list while the next page loads.
+
+Rejected: a JS `useDelayedFlag` hook per region (state and timers in every page for what CSS
+does alone); a shimmer gradient (DESIGN.md allows only the opacity pulse); one generic block
+per region (it jumps when the real rows arrive).

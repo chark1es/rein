@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { ShortcutCaps } from "@/components/ui/kbd";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
+import { LoadingState, Skeleton, SwitchSkeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { AccessSettings } from "@/features/access/AccessSettings";
 import { ForgeSettings } from "@/features/forge/ForgeSettings";
@@ -309,7 +310,7 @@ export function StartupSettings() {
           </div>
           <div className="ctl">
             {autostart.status === "loading" ? (
-              <span className="q-faint">{t("common:checking")}</span>
+              <SwitchSkeleton label={t("common:checking")} />
             ) : autostart.status === "ready" ? (
               <Toggle
                 checked={autostart.enabled}
@@ -664,7 +665,7 @@ function NotificationsForm() {
               </div>
               <div className="ctl">
                 {permission === null ? (
-                  <span className="q-faint">{t("common:checking")}</span>
+                  <SwitchSkeleton label={t("common:checking")} />
                 ) : permission === "denied" ? (
                   <span className="q-muted">{t("notifications.blocked")}</span>
                 ) : (
@@ -738,7 +739,13 @@ function NotificationsForm() {
             <div className="q-field">
               <div className="lab">
                 <div className="t">{t("notifications.deviceNotifications")}</div>
-                <div className="s">{deviceStatusLine(device, signedIn)}</div>
+                <div className="s">
+                  {deviceStatusLine(device, signedIn) ?? (
+                    <LoadingState label={t("common:checking")}>
+                      <Skeleton width={200} height={9} style={{ marginBlock: 3 }} />
+                    </LoadingState>
+                  )}
+                </div>
               </div>
               <div className="ctl">
                 <Toggle

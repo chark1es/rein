@@ -1110,7 +1110,6 @@
     "addUnderProviders": "请先在“提供方”中添加生成器。",
     "titleModelDefault": "默认使用生成器的模型",
     "summary": {
-      "reading": "正在读取标题模型…",
       "off": "标题为第一条提示词的第一行。",
       "claudeCode": "标题由 Claude Code 撰写一次。",
       "codex": "Codex 不用于撰写标题；Codex 对话保留首行或使用文本生成器。",

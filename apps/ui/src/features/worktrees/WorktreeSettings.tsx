@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
-
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { RefreshButton } from "@/components/common/RefreshButton";
+import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
 import { ManagedFolderSettings } from "@/features/projects/ManagedFolderSettings";
 import type { TrackedWorktree } from "@/gen";
 import { tildePath } from "@/lib/format";
@@ -310,7 +310,9 @@ export function WorktreeSettings() {
 
         {page.kind === "loading" ? (
           online ? (
-            <div className="q-skel h-30" />
+            <LoadingState label={t("common:loading")}>
+              <SkeletonFields rows={3} />
+            </LoadingState>
           ) : (
             <p className="q-muted">{t("worktrees.offline")}</p>
           )

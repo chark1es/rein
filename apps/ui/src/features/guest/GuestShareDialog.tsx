@@ -11,6 +11,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { useNow } from "@/hooks/use-now";
 import { formatDateTime, formatDuration, i18n } from "@/lib/i18n";
 import { pushToast, useApp } from "@/lib/store/appStore";
@@ -154,9 +155,13 @@ export function GuestShareDialog() {
               </div>
 
               {loading && !sharing ? (
-                <div className="q-faint text-xs" aria-live="polite">
-                  {t("guest.reading")}
-                </div>
+                <LoadingState label={t("guest.reading")} bodyClassName="grid gap-1.5">
+                  <Skeleton width={56} height={8} style={{ marginBlock: 3 }} />
+                  <div className="flex gap-2">
+                    <Skeleton shape="block" height={30} className="flex-1" />
+                    <Skeleton shape="block" width={30} height={30} />
+                  </div>
+                </LoadingState>
               ) : link ? (
                 <>
                   <div className="grid gap-1.5">

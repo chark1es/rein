@@ -11,6 +11,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { leftAloneList } from "@/features/rewind/left-alone";
 import type { QueuedMessage, RewindPlan, ThreadSummary } from "@/gen";
 import { harnessLabel } from "@/lib/entities";
@@ -172,17 +173,21 @@ export function RewindDialog({
             </p>
           ) : null}
 
-          <p className="q-rewind-note">
-            {plan?.method === "handoff"
-              ? t("rewind.method.handoff")
-              : plan?.method === "native"
-                ? t("rewind.method.native", { harness: harnessLabel(thread.harness) })
-                : plan?.method === "unsupported"
-                  ? t("rewind.method.unsupported", { harness: harnessLabel(thread.harness) })
-                  : checking
-                    ? t("rewind.checking")
+          {plan?.method === undefined && checking ? (
+            <LoadingState label={t("rewind.checking")} className="q-rewind-note">
+              <Skeleton width="78%" height={9} style={{ marginBlock: 4 }} />
+            </LoadingState>
+          ) : (
+            <p className="q-rewind-note">
+              {plan?.method === "handoff"
+                ? t("rewind.method.handoff")
+                : plan?.method === "native"
+                  ? t("rewind.method.native", { harness: harnessLabel(thread.harness) })
+                  : plan?.method === "unsupported"
+                    ? t("rewind.method.unsupported", { harness: harnessLabel(thread.harness) })
                     : null}
-          </p>
+            </p>
+          )}
 
           {planError ? (
             <p className="q-rewind-note q-warn" role="status">

@@ -55,12 +55,18 @@ export type DeviceAlertsState = {
 let started = false;
 let lastRegistered = false;
 
-/** One sentence about the phone's real notification state. */
-export function deviceStatusLine(device: DeviceAlertsState | null, signedIn: boolean): string {
+/**
+ * One sentence about the phone's real notification state, or `null` while the
+ * phone is still being read (the settings row shows a placeholder line).
+ */
+export function deviceStatusLine(
+  device: DeviceAlertsState | null,
+  signedIn: boolean,
+): string | null {
   // The demo account (ADR-069) has no relay to register this phone with.
   if (isDemoMode()) return i18n.t("shell:demo.unavailable");
   if (!signedIn) return i18n.t("settings:notifications.device.signIn");
-  if (device === null) return i18n.t("common:checking");
+  if (device === null) return null;
   if (device.available === false) return i18n.t("settings:notifications.device.unavailable");
   if (device.available === null) return i18n.t("settings:notifications.device.checkFailed");
   if (device.permission === "denied") return i18n.t("settings:notifications.device.blocked");

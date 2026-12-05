@@ -12,6 +12,7 @@ import { ChipSelect } from "@/components/common/ChipSelect";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { RefreshButton } from "@/components/common/RefreshButton";
 import { SuggestInput } from "@/components/ui/autocomplete";
+import { LoadingState, Skeleton, SkeletonFields } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import {
   loadAcpAgents,
@@ -304,13 +305,17 @@ function WebhookPanel({ task }: { task: ScheduleTask | null }) {
         <div className="ctl">
           <span className="q-mono q-muted" title={path ?? undefined} style={{ maxWidth: 360 }}>
             {path ??
-              (hasPath && loading
-                ? t("common:loading")
-                : revealError
-                  ? t("schedules.webhook.unavailable")
-                  : hasPath
-                    ? t("schedules.webhook.hidden")
-                    : "—")}
+              (hasPath && loading ? (
+                <LoadingState inline label={t("common:loading")}>
+                  <Skeleton width={220} height={10} />
+                </LoadingState>
+              ) : revealError ? (
+                t("schedules.webhook.unavailable")
+              ) : hasPath ? (
+                t("schedules.webhook.hidden")
+              ) : (
+                "—"
+              ))}
           </span>
           <button
             type="button"
@@ -913,7 +918,9 @@ export function SchedulesSettings() {
           <h2>{t("schedules.tasks")}</h2>
         </div>
         {!loaded && online ? (
-          <div className="q-skel" style={{ height: 120 }} />
+          <LoadingState label={t("common:loading")}>
+            <SkeletonFields rows={3} />
+          </LoadingState>
         ) : !online ? (
           <p className="q-muted">{t("worktrees.offline")}</p>
         ) : tasks.length === 0 ? (
@@ -945,7 +952,9 @@ export function SchedulesSettings() {
             </p>
           ) : null}
           {runsLoading === historyTask.task_id ? (
-            <div className="q-skel" style={{ height: 80 }} />
+            <LoadingState label={t("common:loading")}>
+              <SkeletonFields rows={2} control="none" />
+            </LoadingState>
           ) : (runs[historyTask.task_id]?.length ?? 0) === 0 ? (
             <p className="q-muted">{t("schedules.noRuns")}</p>
           ) : (

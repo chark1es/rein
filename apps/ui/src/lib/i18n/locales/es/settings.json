@@ -1150,7 +1150,6 @@
     "addUnderProviders": "Primero añade un generador en Proveedores.",
     "titleModelDefault": "Usa el modelo del generador de forma predeterminada",
     "summary": {
-      "reading": "Leyendo el modelo de títulos…",
       "off": "Los títulos son la primera línea del primer prompt.",
       "claudeCode": "Claude Code escribe los títulos una vez.",
       "codex": "Codex no se usa para los títulos; los hilos de Codex conservan la primera línea o usan un generador de texto.",

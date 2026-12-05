@@ -6,9 +6,9 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo } from "react";
 import { useTranslation } from "react-i18next";
-
 import { ThreadRows, ThreadSections } from "@/components/inbox/ThreadSections";
 import { PhoneLargeTitle } from "@/components/shell/PhoneNav";
+import { LoadingState } from "@/components/ui/skeleton";
 import {
   loadProjects,
   newThreadTargetOf,
@@ -95,7 +95,7 @@ export function PhoneInbox() {
       />
       <div className="q-ph-body">
         {loading && Object.keys(state.threads).length === 0 ? (
-          <div className="q-ph-pg" role="status" aria-busy="true" aria-label={t("loadingThreads")}>
+          <LoadingState label={t("loadingThreads")} bodyClassName="q-ph-pg">
             {[68, 52, 76, 60].map((width) => (
               <div key={width} className="q-row">
                 <span className="q-row-st">
@@ -107,7 +107,7 @@ export function PhoneInbox() {
                 </span>
               </div>
             ))}
-          </div>
+          </LoadingState>
         ) : allEmpty ? (
           <div className="q-empty q-side-empty" style={{ paddingTop: 24 }}>
             <h3>{t("empty.noProjects")}</h3>

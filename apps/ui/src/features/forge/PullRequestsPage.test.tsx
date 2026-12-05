@@ -205,6 +205,41 @@ describe("PR list and links", () => {
     expect(row.querySelector(".q-pr-signals .q-pr-review")?.textContent).toBe("Review requested");
   });
 
+  it("refreshes from page one after Load more: no placeholder rows, no repeated page", async () => {
+    const pageOf = async (request: ClientRequest, page: number, has_more: boolean) => {
+      const body = (await mock.defaultRequest(request)) as Extract<
+        ResponseBody,
+        { type: "forge_prs" }
+      >;
+      return {
+        ...body,
+        page,
+        has_more,
+        prs: body.prs.map((pr) => ({ ...pr, number: page * 10, title: `PR on page ${page}` })),
+      };
+    };
+    let hold = false;
+    mock.client.request.mockImplementation(async (request: ClientRequest) => {
+      if (request.type !== "forge_list_prs") return mock.defaultRequest(request);
+      if (hold) return new Promise(() => undefined);
+      return request.page === 1 ? pageOf(request, 1, true) : pageOf(request, 2, false);
+    });
+    render(<PullRequestsPage />);
+    await screen.findByRole("button", { name: /PR on page 1/ });
+    fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+    await screen.findByRole("button", { name: /PR on page 2/ });
+
+    hold = true;
+    fireEvent.click(screen.getByRole("button", { name: "Refresh pull requests" }));
+    await act(async () => undefined);
+    const lists = mock.client.request.mock.calls
+      .map(([request]) => request as ClientRequest)
+      .filter((request) => request.type === "forge_list_prs");
+    expect(lists.at(-1)).toMatchObject({ page: 1 });
+    expect(document.querySelector(".q-skel-wait")).toBeNull();
+    expect(screen.getAllByRole("button", { name: /PR on page 2/ })).toHaveLength(1);
+  });
+
   it("makes View log in the Checks tab a real link the desktop shell can open", async () => {
     mock.client.request.mockImplementation(async (request: ClientRequest) => {
       if (request.type === "forge_list_checks") {

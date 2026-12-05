@@ -30,6 +30,7 @@ import {
   PopoverTitle,
   PopoverTrigger,
 } from "@/components/ui/popover";
+import { LoadingState, Skeleton, SkeletonFields } from "@/components/ui/skeleton";
 import type { AcpAgent, HarnessKind, HarnessVersionInfo } from "@/gen";
 import { HARNESS_LABELS } from "@/lib/entities";
 import { formatList, i18n } from "@/lib/i18n";
@@ -316,7 +317,13 @@ function AgentProbeLine({ id }: { id: string }) {
   const probe = useHarnesses((state) => state.probes[id]);
   const probing = useHarnesses((state) => state.probing[id] === true);
   const { t } = useTranslation(["settings", "common"]);
-  if (probing) return <p className="q-harness-manual">{t("harnesses.acp.probing")}</p>;
+  if (probing) {
+    return (
+      <LoadingState label={t("harnesses.acp.probing")} className="q-harness-manual">
+        <Skeleton width={220} height={9} style={{ marginBlock: 3 }} />
+      </LoadingState>
+    );
+  }
   if (!probe) return null;
   if (probe.error) {
     return (
@@ -368,14 +375,15 @@ function AgentRow({ agent, onEdit }: { agent: AcpAgent; onEdit: () => void }) {
             type="button"
             className="q-btn secondary"
             disabled={probing}
+            aria-busy={probing || undefined}
             onClick={() => void probeAcpAgent(agent.id).then(setError)}
           >
-            <RefreshCwIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-            {probing
-              ? t("common:checking")
-              : agent.installed
-                ? t("harnesses.acp.check")
-                : t("harnesses.checkAgain")}
+            <RefreshCwIcon
+              className={cn("q-icon s14", probing && "q-spin")}
+              strokeWidth={1.5}
+              aria-hidden
+            />
+            {agent.installed ? t("harnesses.acp.check") : t("harnesses.checkAgain")}
           </button>
           <button
             type="button"
@@ -486,7 +494,9 @@ function AgentForm({
             {error}
           </p>
         ) : (
-          <p className="q-muted">{t("harnesses.acp.reading")}</p>
+          <LoadingState label={t("harnesses.acp.reading")}>
+            <SkeletonFields rows={3} control="input" />
+          </LoadingState>
         )}
         <div className="flex justify-end mt-3">
           <button type="button" className="q-btn ghost" onClick={onDone}>
@@ -759,7 +769,9 @@ export function HarnessSettings() {
           </div>
         </div>
         {!loaded ? (
-          <div className="q-skel h-30" />
+          <LoadingState label={t("common:loading")}>
+            <SkeletonFields rows={4} />
+          </LoadingState>
         ) : error ? (
           <p className="q-muted">{error.message}</p>
         ) : (
@@ -784,7 +796,9 @@ export function HarnessSettings() {
         </div>
         <p className="desc">{t("harnesses.acp.hint")}</p>
         {!agentsLoaded ? (
-          <div className="q-skel h-20" />
+          <LoadingState label={t("common:loading")}>
+            <SkeletonFields rows={1} />
+          </LoadingState>
         ) : agentsError ? (
           <p className="q-muted">{agentsError.message}</p>
         ) : agents.length === 0 ? (

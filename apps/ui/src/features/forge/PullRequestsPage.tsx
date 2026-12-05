@@ -33,6 +33,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
+import { LoadingState, Skeleton, SkeletonText } from "@/components/ui/skeleton";
 import { Tabs, TabsCount, TabsList, TabsTab } from "@/components/ui/tabs";
 import { Tip } from "@/components/ui/tooltip";
 import {
@@ -171,12 +172,99 @@ function TabError({
   );
 }
 
-/** One tab's request still in flight, shown inside the tab. */
-function TabLoading({ label }: { label: string }) {
+const PR_SKEL_WIDTHS = ["58%", "44%", "66%", "52%", "38%", "61%"];
+
+/**
+ * One tab's request still in flight: placeholders shaped like that tab's
+ * rows (comments, commits, checks or changed files), so nothing jumps when
+ * the data arrives.
+ */
+function TabLoading({ label, kind }: { label: string; kind: TabSkeletonKind }) {
   return (
-    <p className="q-faint" role="status" style={{ margin: "12px 0", fontSize: 13 }}>
-      {label}
-    </p>
+    <LoadingState label={label}>
+      <TabSkeleton kind={kind} />
+    </LoadingState>
+  );
+}
+
+type TabSkeletonKind = "comments" | "commits" | "checks" | "files";
+
+/** The placeholder rows for one tab, without their own loading region. */
+function TabSkeleton({ kind }: { kind: TabSkeletonKind }) {
+  return (
+    <>
+      {kind === "comments"
+        ? PR_SKEL_WIDTHS.slice(0, 2).map((width) => (
+            <div className="q-cmt" key={width}>
+              <div className="q-cmt-h">
+                <Skeleton shape="circle" width={18} height={18} />
+                <Skeleton width={80} height={10} />
+                <Skeleton width={36} height={8} />
+              </div>
+              <SkeletonText lines={2} />
+            </div>
+          ))
+        : null}
+      {kind === "commits"
+        ? PR_SKEL_WIDTHS.slice(0, 4).map((width) => (
+            <div className="q-commit" key={width}>
+              <div className="grow q-skel-text" style={{ gap: 6 }}>
+                <Skeleton width={width} height={10} />
+                <Skeleton width={96} height={8} />
+              </div>
+              <Skeleton width={56} height={9} />
+            </div>
+          ))
+        : null}
+      {kind === "checks" ? (
+        <>
+          <Skeleton width={160} height={10} className="mb-2.5" />
+          {PR_SKEL_WIDTHS.slice(0, 4).map((width) => (
+            <div className="q-chk" key={width}>
+              <Skeleton shape="circle" width={14} height={14} />
+              <span className="grow">
+                <Skeleton width={width} height={10} />
+              </span>
+            </div>
+          ))}
+        </>
+      ) : null}
+      {kind === "files"
+        ? PR_SKEL_WIDTHS.slice(0, 2).map((width) => (
+            <div className="q-dfile" key={width}>
+              <div className="q-dfile-h">
+                <Skeleton width={width} height={10} />
+                <span className="grow" />
+                <Skeleton width={44} height={9} />
+              </div>
+              <Skeleton shape="block" height={120} style={{ borderRadius: 0 }} />
+            </div>
+          ))
+        : null}
+    </>
+  );
+}
+
+/** One `.q-row` pull request: state glyph, title, then repo and age. */
+function PrRowsSkeleton({ rows }: { rows: number }) {
+  return (
+    <>
+      {PR_SKEL_WIDTHS.slice(0, rows).map((width) => (
+        <div key={width} className="q-row">
+          <span className="q-row-st">
+            <Skeleton shape="circle" width={14} height={14} />
+          </span>
+          <span className="q-row-main">
+            <span className="q-row-l1" style={{ height: 18 }}>
+              <Skeleton width={width} height={10} />
+            </span>
+            <span className="q-row-l2" style={{ height: 16 }}>
+              <Skeleton width={120} height={8} />
+            </span>
+          </span>
+        </div>
+      ))}
+    </>
   );
 }
 
@@ -254,14 +342,14 @@ function CheckIcon({ status }: { status: string }) {
 function PrSkeleton() {
   const { t } = useTranslation("pullRequests");
   return (
-    <div className="q-page" role="status" aria-busy="true" aria-label={t("loading")}>
+    <LoadingState className="q-page" label={t("loading")}>
       <div style={{ maxWidth: 860, margin: "0 auto", padding: "24px 32px" }}>
-        <div className="q-skel w-55 h-5 mb-4" />
-        {[0, 1, 2, 3].map((row) => (
-          <div key={row} className="q-skel h-13 mb-2" />
-        ))}
+        <Skeleton width={220} height={18} className="mb-4" />
+        <div className="q-rows">
+          <PrRowsSkeleton rows={4} />
+        </div>
       </div>
-    </div>
+    </LoadingState>
   );
 }
 
@@ -436,6 +524,13 @@ export function PullRequestsPage() {
     };
   }, [repo, filter, page, reloadNonce, threadBranch]);
 
+  // A refresh reads the list again from page one. Re-reading the current page
+  // after "Load more" would append that page a second time.
+  const reloadList = () => {
+    setPage(1);
+    setReloadNonce((value) => value + 1);
+  };
+
   if (loadingAccounts) return <PrSkeleton />;
   if (accountsError) {
     return (
@@ -471,7 +566,7 @@ export function PullRequestsPage() {
         threads={threadList}
         onBack={() => {
           setSelected(null);
-          setReloadNonce((value) => value + 1);
+          reloadList();
         }}
         onOpenSettings={openSettings}
       />
@@ -498,10 +593,7 @@ export function PullRequestsPage() {
         <PhoneLargeTitle
           title={t("title")}
           actions={
-            <PhoneNavButton
-              label={t("refresh")}
-              onClick={() => setReloadNonce((value) => value + 1)}
-            >
+            <PhoneNavButton label={t("refresh")} onClick={reloadList}>
               <RotateCwIcon className="q-icon s22" strokeWidth={1.5} aria-hidden />
             </PhoneNavButton>
           }
@@ -562,12 +654,7 @@ export function PullRequestsPage() {
         />
         {isPhone ? null : (
           <Tip label={t("refresh")}>
-            <button
-              type="button"
-              className="q-ibtn"
-              aria-label={t("refresh")}
-              onClick={() => setReloadNonce((value) => value + 1)}
-            >
+            <button type="button" className="q-ibtn" aria-label={t("refresh")} onClick={reloadList}>
               <RotateCwIcon className="q-icon" strokeWidth={1.5} aria-hidden />
             </button>
           </Tip>
@@ -590,11 +677,9 @@ export function PullRequestsPage() {
             </div>
           </div>
         ) : listLoading && prs.length === 0 ? (
-          <div className="q-rows" aria-busy="true">
-            {[0, 1, 2, 3].map((row) => (
-              <div key={row} className="q-skel h-13 my-1 mx-2" />
-            ))}
-          </div>
+          <LoadingState className="q-rows" label={t("loading")}>
+            <PrRowsSkeleton rows={5} />
+          </LoadingState>
         ) : prs.length === 0 ? (
           <div className="q-center-empty">
             <div className="q-empty w-95">
@@ -664,7 +749,13 @@ export function PullRequestsPage() {
                 </button>
               );
             })}
-            {hasMore ? (
+            {/* Only a later page adds rows below the list; a refresh or a filter
+                change reloads page one in place, so it adds no placeholder rows. */}
+            {listLoading && page > 1 ? (
+              <LoadingState label={t("common:loading")}>
+                <PrRowsSkeleton rows={2} />
+              </LoadingState>
+            ) : hasMore ? (
               <div className="py-3 px-2">
                 <button
                   type="button"
@@ -672,7 +763,7 @@ export function PullRequestsPage() {
                   disabled={listLoading}
                   onClick={() => setPage((value) => value + 1)}
                 >
-                  {listLoading ? t("common:loading") : t("loadMore")}
+                  {t("loadMore")}
                 </button>
               </div>
             ) : null}
@@ -1274,15 +1365,19 @@ function PrDetail({
 
   if (loading) {
     return (
-      <main className="q-main" aria-label={t("detail.label")} aria-busy="true">
+      <main className="q-main" aria-label={t("detail.label")}>
         <header className="q-page-head q-pr-head">
-          <div className="flex-1">
-            <div className="q-skel w-80 h-5.5" />
+          <div className="q-skel-wait flex flex-1 flex-col gap-2" aria-hidden="true">
+            <Skeleton width={320} height={16} />
+            <Skeleton width={180} height={9} />
           </div>
         </header>
-        <div className="q-page">
-          <div className="q-skel h-65 my-6 mx-8" />
-        </div>
+        <LoadingState className="q-page" label={t("loading")}>
+          <div style={{ maxWidth: 860, margin: "0 auto", padding: "24px 32px" }}>
+            <SkeletonText lines={4} />
+            <TabSkeleton kind="comments" />
+          </div>
+        </LoadingState>
       </main>
     );
   }
@@ -1424,7 +1519,7 @@ function PrDetail({
                 </div>
 
                 {commentsLoading ? (
-                  <TabLoading label={t("conversation.loading")} />
+                  <TabLoading kind="comments" label={t("conversation.loading")} />
                 ) : commentsError ? (
                   <TabError
                     title={t("conversation.failed")}
@@ -1622,7 +1717,7 @@ function PrDetail({
             {tab === "commits" ? (
               <div>
                 {commitsLoading ? (
-                  <TabLoading label={t("commits.loading")} />
+                  <TabLoading kind="commits" label={t("commits.loading")} />
                 ) : commitsError ? (
                   <TabError
                     title={t("commits.failed")}
@@ -1676,7 +1771,7 @@ function PrDetail({
             {tab === "checks" ? (
               <div>
                 {checksLoading ? (
-                  <TabLoading label={t("checks.loading")} />
+                  <TabLoading kind="checks" label={t("checks.loading")} />
                 ) : checksError ? (
                   <TabError
                     title={t("checks.failed")}
@@ -1735,7 +1830,7 @@ function PrDetail({
             {tab === "files" ? (
               <div>
                 {diffInitialLoading ? (
-                  <TabLoading label={t("files.loading")} />
+                  <TabLoading kind="files" label={t("files.loading")} />
                 ) : (
                   <>
                     {diffError ? (
@@ -1816,7 +1911,9 @@ function PrDetail({
                           );
                         })
                       : null}
-                    {diffPage?.has_more && !diffError ? (
+                    {diffLoading && !diffInitialLoading ? (
+                      <TabLoading kind="files" label={t("files.loading")} />
+                    ) : diffPage?.has_more && !diffError ? (
                       <div className="py-3 px-0">
                         <button
                           type="button"
@@ -1824,7 +1921,7 @@ function PrDetail({
                           disabled={diffLoading}
                           onClick={() => void loadMoreDiff()}
                         >
-                          {diffLoading ? t("common:loading") : t("files.loadMore")}
+                          {t("files.loadMore")}
                         </button>
                       </div>
                     ) : null}
@@ -1861,7 +1958,7 @@ function PrDetail({
                 <span>{t("side.checks")}</span>
                 <span>
                   {checksLoading
-                    ? t("common:loading")
+                    ? null
                     : checks
                       ? t("side.passedOf", {
                           passed: formatNumber(passed),
@@ -1871,9 +1968,16 @@ function PrDetail({
                 </span>
               </h3>
               {checksLoading ? (
-                <p className="q-faint" style={{ fontSize: 12, margin: "4px 0" }}>
-                  {t("checks.loading")}
-                </p>
+                <LoadingState label={t("checks.loading")}>
+                  {PR_SKEL_WIDTHS.slice(0, 3).map((width) => (
+                    <div className="q-chk" key={width}>
+                      <Skeleton shape="circle" width={14} height={14} />
+                      <span className="grow">
+                        <Skeleton width={width} height={10} />
+                      </span>
+                    </div>
+                  ))}
+                </LoadingState>
               ) : checks && checks.checks.length > 0 ? (
                 checks.checks.slice(0, 8).map((check) => (
                   <div className="q-chk" key={check.name}>

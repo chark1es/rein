@@ -10,9 +10,9 @@ import {
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
-
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import type { ProviderInfo } from "@/gen";
 import { useNow } from "@/hooks/use-now";
 import { rememberNeighbours } from "@/lib/focus";
@@ -170,18 +170,22 @@ export function ConnectSignIn() {
             <div className="lab">
               <div className="t">{t("connect.signIn")}</div>
               <div className="s">
-                {busy
-                  ? busyText(busy)
-                  : probing
-                    ? t("connect.checkingProviders")
-                    : primary
-                      ? t("connect.providerAt", {
-                          provider: providerLabel(primary),
-                          host: new URL(primary.issuer).host,
-                        })
-                      : providersError
-                        ? t("connect.availableOnceReachable")
-                        : t("connect.noProvider")}
+                {busy ? (
+                  busyText(busy)
+                ) : probing ? (
+                  <LoadingState label={t("connect.checkingProviders")}>
+                    <Skeleton width={180} height={9} style={{ marginBlock: 4 }} />
+                  </LoadingState>
+                ) : primary ? (
+                  t("connect.providerAt", {
+                    provider: providerLabel(primary),
+                    host: new URL(primary.issuer).host,
+                  })
+                ) : providersError ? (
+                  t("connect.availableOnceReachable")
+                ) : (
+                  t("connect.noProvider")
+                )}
               </div>
             </div>
             <div className="ctl">

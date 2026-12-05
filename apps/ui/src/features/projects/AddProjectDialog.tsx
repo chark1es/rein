@@ -23,6 +23,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
 import { clearPendingAdd, markAdded } from "@/features/newThread/continueAfterAdd";
 import type { DirectoryListing, ProjectSource } from "@/gen";
@@ -132,11 +133,24 @@ function FolderBrowser({
           }}
         />
       </div>
-      <ul className="q-fb-list" aria-label={t("addProject.folders")} aria-busy={loading}>
+      <ul
+        className="q-fb-list"
+        aria-label={t("addProject.folders")}
+        aria-busy={(loading && Boolean(listing)) || undefined}
+      >
         {error ? (
           <li className="q-fb-msg err">{error}</li>
         ) : loading && !listing ? (
-          <li className="q-fb-msg">{t("addProject.readingFolders")}</li>
+          <li>
+            <LoadingState label={t("addProject.readingFolders")}>
+              {["38%", "52%", "30%", "46%", "34%"].map((width) => (
+                <div key={width} className="q-fb-row">
+                  <Skeleton shape="block" width={14} height={14} style={{ borderRadius: 3 }} />
+                  <Skeleton width={width} height={10} />
+                </div>
+              ))}
+            </LoadingState>
+          </li>
         ) : listing && listing.entries.length === 0 ? (
           <li className="q-fb-msg">{t("addProject.noFolders")}</li>
         ) : (

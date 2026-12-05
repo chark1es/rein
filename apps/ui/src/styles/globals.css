@@ -253,10 +253,6 @@ button {
   [data-slot="dropdown-menu-content"][data-state="open"] {
     animation: rein-pop-in var(--duration-popup) var(--ease-enter);
   }
-
-  [data-slot="skeleton"] {
-    animation: rein-skeleton 1.6s ease-in-out infinite;
-  }
 }
 
 /* Sonner's own stylesheet is unlayered, so its motion is retimed here with a
@@ -310,23 +306,8 @@ button {
   }
 }
 
-@keyframes rein-skeleton {
-  0%,
-  100% {
-    opacity: 0.55;
-  }
-  50% {
-    opacity: 0.85;
-  }
-}
-
 @media (prefers-reduced-motion: reduce) {
   [data-slot="dropdown-menu-content"] {
     animation: none !important;
-  }
-
-  [data-slot="skeleton"] {
-    animation: none !important;
-    opacity: 0.6;
   }
 }

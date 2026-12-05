@@ -14,6 +14,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
 import { useHarnesses, useHarnessVersions } from "@/features/harnesses/harnessStore";
 import { modelSuggestions } from "@/features/models/ModelField";
@@ -216,23 +217,27 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
               <label htmlFor="delegate-harness" className="text-xs text-[var(--fg-3)]">
                 {t("fields.harness")}
               </label>
-              <ChipSelect
-                id="delegate-harness"
-                label={t("fields.harness")}
-                value={harnessReady ? harness : ""}
-                placeholder={
-                  installed === null ? t("newThread.detectingHarnesses") : t("newThread.noHarness")
-                }
-                className="w-40"
-                options={harnessChoices.map((option) => ({
-                  value: option,
-                  label: HARNESS_LABELS[option],
-                }))}
-                // A model belongs to one harness; switching starts from the new
-                // harness's own default rather than sending its CLI an id it
-                // never issued.
-                onChange={setHarness}
-              />
+              {installed === null ? (
+                <LoadingState label={t("newThread.detectingHarnesses")}>
+                  <Skeleton shape="block" className="w-40" height={30} />
+                </LoadingState>
+              ) : (
+                <ChipSelect
+                  id="delegate-harness"
+                  label={t("fields.harness")}
+                  value={harnessReady ? harness : ""}
+                  placeholder={t("newThread.noHarness")}
+                  className="w-40"
+                  options={harnessChoices.map((option) => ({
+                    value: option,
+                    label: HARNESS_LABELS[option],
+                  }))}
+                  // A model belongs to one harness; switching starts from the new
+                  // harness's own default rather than sending its CLI an id it
+                  // never issued.
+                  onChange={setHarness}
+                />
+              )}
             </div>
             <div className="flex flex-col gap-1">
               <label htmlFor="delegate-model" className="text-xs text-[var(--fg-3)]">

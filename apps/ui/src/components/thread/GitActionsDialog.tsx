@@ -20,6 +20,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
 import { ForgeApi, forgeLabel } from "@/features/forge/store";
 import { gitActionsApi, type PullRequestText } from "@/features/git-actions/store";
@@ -248,9 +249,20 @@ export function GitActionsDialog({
           </DialogHeader>
           <DialogBody>
             {loading && status === null ? (
-              <p className="q-faint" role="status">
-                {t("git.reading")}
-              </p>
+              <LoadingState label={t("git.reading")} bodyClassName="q-git-status">
+                <div className="q-git-meta">
+                  <Skeleton width={52} height={9} style={{ marginBlock: 4 }} />
+                  <Skeleton width={52} height={9} />
+                </div>
+                <div className="q-git-changes">
+                  {["38%", "54%", "30%"].map((width) => (
+                    <div key={width} className="q-git-changes-row">
+                      <Skeleton width={72} height={10} style={{ marginBlock: 3 }} />
+                      <Skeleton width={width} height={9} />
+                    </div>
+                  ))}
+                </div>
+              </LoadingState>
             ) : null}
 
             {status ? (
@@ -539,7 +551,13 @@ export function CreatePullRequestDialog({
                   forge: forgeLabel(repo.forge),
                 })
               : ((repoError && shownError(repoError, t)) ??
-                (noRemote ? t("pullRequest.noRemote") : t("pullRequest.looking")))}
+                (noRemote ? (
+                  t("pullRequest.noRemote")
+                ) : (
+                  <LoadingState inline label={t("pullRequest.looking")} className="block">
+                    <Skeleton width={180} height={9} style={{ marginBlock: 4 }} />
+                  </LoadingState>
+                )))}
           </DialogDescription>
         </DialogHeader>
         <DialogBody>

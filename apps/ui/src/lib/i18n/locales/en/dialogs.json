@@ -320,7 +320,6 @@
     }
   },
   "import": {
-    "looking": "Looking for conversations…",
     "shown_one": "{{shown, number}} of {{count, number}} project",
     "shown_other": "{{shown, number}} of {{count, number}} projects",
     "noScan": "No scan yet",

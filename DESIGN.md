@@ -298,6 +298,7 @@ Every command is ⌘ (Ctrl on Windows and Linux) plus a key, with optional ⇧ o
 
 - One authored moment: **resolving an approval**. The card fades and drops 6 px over 180 ms, then collapses to a one-line receipt with Undo. Nothing else on the screen moves.
 - Live motion is limited to the orb (1.4 s orbit), the streaming caret (1 s blink), and the skeleton pulse (1.6 s, opacity only).
+- Skeletons appear only after 180 ms, so a fast load never flashes, and take the shape of the rows they stand in for. A loading region never shows a sentence such as "Loading…"; its name is a visually hidden label (ADR-072).
 - `prefers-reduced-motion: reduce` sets every duration to 1 ms and stops all animation. Orbs show a static frame with the particle at 50°, the caret stays solid, and skeletons sit at 70% opacity. Information never depends on motion.
 
 ## Components

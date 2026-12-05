@@ -1,11 +1,11 @@
 import { ServerIcon, SmartphoneIcon } from "lucide-react";
 import { useTranslation } from "react-i18next";
-
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { EmptyState } from "@/components/common/EmptyState";
 import { PresenceDot } from "@/components/common/PresenceDot";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { useNow } from "@/hooks/use-now";
 import { harnessLabel, hostPlatformLabel, machineSeed } from "@/lib/entities";
 import { hostEnabled } from "@/lib/host-switch";
@@ -38,19 +38,21 @@ export function HostsPane() {
       <div className="min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto w-full max-w-[760px] px-4 py-4">
           {loading && list.length === 0 ? (
-            <div
-              className="space-y-2"
-              role="status"
-              aria-busy="true"
-              aria-label={t("hostsPane.loading")}
+            <LoadingState
+              label={t("hostsPane.loading")}
+              bodyClassName="divide-y divide-line rounded-lg border border-line bg-bg-raised"
             >
-              {["a", "b", "c", "d"].map((key) => (
-                <div
-                  key={key}
-                  className="h-16 animate-pulse rounded-lg border border-line bg-bg-side"
-                />
+              {["38%", "52%", "30%"].map((width) => (
+                <div key={width} className="flex items-center gap-3 px-3 py-3">
+                  <Skeleton shape="circle" width={28} height={28} />
+                  <div className="flex min-w-0 flex-1 flex-col gap-1.5">
+                    <Skeleton width={width} height={11} />
+                    <Skeleton width="44%" height={9} />
+                  </div>
+                  <Skeleton width={56} height={9} />
+                </div>
               ))}
-            </div>
+            </LoadingState>
           ) : list.length === 0 ? (
             <EmptyState
               icon={ServerIcon}

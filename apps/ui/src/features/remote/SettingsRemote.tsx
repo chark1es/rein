@@ -17,6 +17,7 @@ import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { RefreshButton } from "@/components/common/RefreshButton";
+import { LoadingAnnouncement, Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import type {
   ConnectDevice,
@@ -480,7 +481,14 @@ export function LiveHostsForm({ pairing: pairFirst = false }: { pairing?: boolea
       <div className="q-group" style={{ marginBottom: 0 }}>
         <h2>{t("hosts.table.hosts")}</h2>
       </div>
-      <table className="q-tbl mb-9">
+      {/* Announced beside the busy table, not from a hidden row inside it. */}
+      {rows.length === 0 && phase === "loading" ? (
+        <LoadingAnnouncement label={t("hosts.loadingHosts")} />
+      ) : null}
+      <table
+        className="q-tbl mb-9"
+        aria-busy={(rows.length === 0 && phase === "loading") || undefined}
+      >
         <thead>
           <tr>
             <th>{t("hosts.table.host")}</th>
@@ -492,10 +500,36 @@ export function LiveHostsForm({ pairing: pairFirst = false }: { pairing?: boolea
           </tr>
         </thead>
         <tbody>
-          {rows.length === 0 ? (
+          {rows.length === 0 && phase === "loading" ? (
+            ["40%", "56%"].map((width) => (
+              <tr key={width} className="q-skel-wait">
+                <td>
+                  <span className="q-cell-id">
+                    <Skeleton shape="circle" width={18} height={18} />
+                    <Skeleton width={96} height={10} />
+                  </span>
+                </td>
+                <td>
+                  <Skeleton width={72} height={9} />
+                </td>
+                <td>
+                  <Skeleton width={56} height={9} />
+                </td>
+                <td>
+                  <Skeleton width={52} height={9} />
+                </td>
+                <td>
+                  <Skeleton width={width} height={9} />
+                </td>
+                <td className="r">
+                  <Skeleton width={32} height={9} style={{ marginLeft: "auto" }} />
+                </td>
+              </tr>
+            ))
+          ) : rows.length === 0 ? (
             <tr>
               <td colSpan={6} className="q-muted py-4 px-0">
-                {phase === "loading" ? t("hosts.loadingHosts") : t("hosts.noHostsYet")}
+                {t("hosts.noHostsYet")}
               </td>
             </tr>
           ) : null}

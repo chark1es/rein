@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { readFileSync } from "node:fs";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type {
@@ -109,6 +109,8 @@ const mock = vi.hoisted(() => {
     threads: {},
     connection: { status: "ready" },
     ui: { selectedThreadId: "th_1" },
+    // The project list has been read; the page waits for it before listing.
+    loaded: true,
     projects: [
       {
         id: "proj_1",
@@ -535,6 +537,67 @@ async function openIssue() {
 }
 
 describe("the Issues page", () => {
+  it("ends the skeleton on a cold offline launch that never lists projects", async () => {
+    mock.state.loaded = false;
+    mock.state.connection = { status: "offline" };
+    mock.state.projects = [];
+    mock.request.mockImplementation(async (request: ClientRequest) => {
+      throw new Error(`${request.type}: not connected`);
+    });
+    try {
+      render(<IssuesPage />);
+      expect((await screen.findByRole("alert")).textContent).toContain("not connected");
+      await waitFor(() => expect(screen.queryByRole("status")).toBeNull());
+    } finally {
+      mock.state.loaded = true;
+    }
+  });
+
+  it("never mounts the empty state on a cold load while the project list arrives", async () => {
+    const projects = mock.state.projects;
+    mock.state.loaded = false;
+    mock.state.projects = [];
+    const sawEmpty: string[] = [];
+    const observer = new MutationObserver((records) => {
+      for (const record of records) {
+        for (const node of record.addedNodes) {
+          if (node.textContent?.includes("No issues to show")) sawEmpty.push("empty");
+        }
+      }
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+    try {
+      const { rerender } = render(<IssuesPage />);
+      await act(async () => undefined);
+      mock.state.projects = projects;
+      mock.state.loaded = true;
+      rerender(<IssuesPage />);
+      expect(await screen.findByText("GitHub · alice")).toBeTruthy();
+      await act(async () => undefined);
+      expect(sawEmpty).toEqual([]);
+    } finally {
+      observer.disconnect();
+      mock.state.loaded = true;
+    }
+  });
+
+  it("shows the list skeleton, not the empty state, until the projects are read", async () => {
+    mock.state.loaded = false;
+    try {
+      render(<IssuesPage />);
+      const status = await screen.findByRole("status");
+      await waitFor(() => expect(status.textContent).toBe("Reading trackers…"));
+      // Nothing above the announcement holds it back or hides it.
+      expect(status.closest('[aria-busy="true"]')).toBeNull();
+      expect(status.closest(".q-skel-wait")).toBeNull();
+      expect(document.querySelector('.q-skel-wait[aria-busy="true"] .q-issue-row')).not.toBeNull();
+      expect(screen.queryByText("No issues to show")).toBeNull();
+      expect(requestsOfType("forge_list_issues")).toHaveLength(0);
+    } finally {
+      mock.state.loaded = true;
+    }
+  });
+
   it("groups by tracker account and reads the project's repository with that account", async () => {
     render(<IssuesPage />);
     expect(await screen.findByText("GitHub · alice")).toBeTruthy();
@@ -718,6 +781,77 @@ describe("the Issues page", () => {
     expect(screen.getByText("forge_list_accounts is briefly unavailable")).toBeTruthy();
     expect(screen.queryByText(/account matches this repository/)).toBeNull();
     expect(requestsOfType("forge_list_issues")).toHaveLength(0);
+  });
+
+  it("lists Linear issues while a slow git workspace is still being probed", async () => {
+    resetTracker({
+      linearCapabilities: linearCapabilities({}),
+      mappings: [
+        {
+          project_id: "proj_1",
+          account_id: "lin_1",
+          team_id: "team_1",
+          team_key: "ENG",
+          team_name: "Engineering",
+        },
+      ],
+      linearAccounts: [
+        { account_id: "lin_1", name: "Acme", email: null, created_at: "2026-01-01T00:00:00Z" },
+      ],
+    });
+    mock.request.mockImplementation(async (request: ClientRequest) =>
+      request.type === "forge_detect_repo"
+        ? new Promise<ResponseBody>(() => undefined)
+        : mock.defaultRequest(request),
+    );
+    render(<IssuesPage />);
+    expect(await screen.findByText("Linear · Acme")).toBeTruthy();
+    expect(await screen.findByRole("button", { name: /Rate limit the import/ })).toBeTruthy();
+    // Remote detection is still running, so the list is not called empty and
+    // no forge tracker has been asked yet.
+    expect(screen.queryByText("No issues to show")).toBeNull();
+    expect(requestsOfType("forge_list_issues")).toHaveLength(0);
+  });
+
+  it("keeps Linear's loaded pages and cursor when a slow GitHub remote is found", async () => {
+    resetTracker({
+      mappings: [
+        {
+          project_id: "proj_1",
+          account_id: "lin_1",
+          team_id: "team_1",
+          team_key: "ENG",
+          team_name: "Engineering",
+        },
+      ],
+      linearAccounts: [
+        { account_id: "lin_1", name: "Acme", email: null, created_at: "2026-01-01T00:00:00Z" },
+      ],
+    });
+    let releaseDetect: () => void = () => undefined;
+    const detected = new Promise<void>((resolve) => {
+      releaseDetect = resolve;
+    });
+    mock.request.mockImplementation(async (request: ClientRequest) => {
+      if (request.type === "forge_detect_repo") await detected;
+      return mock.defaultRequest(request);
+    });
+    render(<IssuesPage />);
+    expect(await screen.findByText("Linear · Acme")).toBeTruthy();
+    fireEvent.click(await screen.findByRole("button", { name: "Load more" }));
+    expect(await screen.findByText("Stale Linear page row")).toBeTruthy();
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Load more" })).toBeNull());
+
+    await act(async () => releaseDetect());
+    expect(await screen.findByText("GitHub · alice")).toBeTruthy();
+    // Linear's second page is still shown, its cursor is still spent (no Load
+    // more comes back), and Linear's first page was not read again.
+    expect(screen.getByText("Stale Linear page row")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Load more" })).toBeNull();
+    const firstPages = requestsOfType("linear_list_issues").filter(
+      (value) => value.type === "linear_list_issues" && value.cursor === null,
+    );
+    expect(firstPages).toHaveLength(1);
   });
 
   it("drives Linear's comment box and filters from the accounts response", async () => {

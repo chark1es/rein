@@ -9,6 +9,7 @@ import { ArrowDownToLineIcon, CheckIcon, FolderGit2Icon, FolderIcon } from "luci
 import { useEffect } from "react";
 import { useTranslation } from "react-i18next";
 
+import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { onImportFrame } from "@/lib/client/frames";
 import { cn } from "@/lib/utils";
 import {
@@ -64,11 +65,15 @@ export function ImportPanel() {
     <div className="q-imp">
       <div className="q-imp-bar">
         <span className="q-imp-count">
-          {loading && !scan
-            ? t("import.looking")
-            : scan
-              ? t("import.shown", { shown: projects.length, count: shownTotal })
-              : t("import.noScan")}
+          {loading && !scan ? (
+            <span className="q-skel-wait block" aria-hidden="true">
+              <Skeleton width={140} height={10} />
+            </span>
+          ) : scan ? (
+            t("import.shown", { shown: projects.length, count: shownTotal })
+          ) : (
+            t("import.noScan")
+          )}
         </span>
         <span className="grow" />
         <button
@@ -85,13 +90,30 @@ export function ImportPanel() {
         </button>
       </div>
 
-      <div className="q-imp-list" aria-busy={loading}>
+      {/* Busy only while existing rows refresh; a first read has its own
+          loading region, which must not sit inside an aria-busy ancestor. */}
+      <div className="q-imp-list" aria-busy={(loading && Boolean(scan)) || undefined}>
         {error ? (
           <div className="q-fb-msg err" role="alert">
             {importErrorText(error)}
           </div>
         ) : loading && !scan ? (
-          <div className="q-fb-msg">{t("import.readingSaved")}</div>
+          <LoadingState label={t("import.readingSaved")}>
+            <div className="q-imp-group-h">
+              <Skeleton width={88} height={9} style={{ marginBlock: 3 }} />
+            </div>
+            {["34%", "46%", "28%", "40%"].map((width) => (
+              <div key={width} className="q-imp-row">
+                <Skeleton shape="block" width={14} height={14} style={{ borderRadius: 3 }} />
+                <Skeleton shape="block" width={14} height={14} style={{ borderRadius: 3 }} />
+                <span className="q-imp-name q-skel-text" style={{ gap: 5 }}>
+                  <Skeleton width={width} height={10} />
+                  <Skeleton width="52%" height={8} />
+                </span>
+                <Skeleton width={72} height={9} />
+              </div>
+            ))}
+          </LoadingState>
         ) : projects.length === 0 ? (
           <div className="q-fb-msg">
             {!scan

@@ -2,7 +2,6 @@ import {
   CircleDotIcon,
   ExternalLinkIcon,
   LinkIcon,
-  LoaderCircleIcon,
   MessageSquareIcon,
   SearchIcon,
   UnlinkIcon,
@@ -22,6 +21,7 @@ import {
   MenuTrigger,
 } from "@/components/ui/menu";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
+import { LoadingState, Skeleton, SkeletonText } from "@/components/ui/skeleton";
 import { accountsForRepo, forgeLabel } from "@/features/forge/store";
 import { useProjects } from "@/features/projects/store";
 import type {
@@ -167,6 +167,7 @@ function filterSupported(groups: Group[], filter: ForgeIssueFilter): boolean {
 export function IssuesPage() {
   const { t } = useTranslation(["issues", "common"]);
   const projects = useProjects((state) => state.projects);
+  const projectsLoaded = useProjects((state) => state.loaded);
   const selectedThreadId = useApp((state) => state.ui.selectedThreadId);
   const connection = useApp((state) => state.connection.status);
 
@@ -183,6 +184,9 @@ export function IssuesPage() {
   const [linearAccounts, setLinearAccounts] = useState<LinearAccount[]>([]);
   const [mappings, setMappings] = useState<LinearProjectTeam[]>([]);
   const [repos, setRepos] = useState<Record<string, ForgeRepoRef>>({});
+  // Whether forge remotes were detected for the current project list. Until
+  // then the list shows its skeleton, not "No issues to show".
+  const [reposReady, setReposReady] = useState(false);
   const [hidden, setHidden] = useState<Set<string>>(() => readHidden());
   const [accountChoices, setAccountChoices] = useState<Record<string, string>>(() =>
     readProjectAccounts(),
@@ -212,6 +216,10 @@ export function IssuesPage() {
   // after a project was hidden or an account changed belongs to a listing that
   // no longer exists and is dropped.
   const sourceSignature = useRef<string | null>(null);
+  // The Linear-only listing read while git remotes were still being detected.
+  // When detection finishes, forge groups are added beside it: its rows,
+  // cursors and generation stay, so a Linear "Load more" is not undone.
+  const linearOnly = useRef<{ key: string; token: number; landed: boolean } | null>(null);
 
   // Choosing the filter or search already applied is not a new query: it
   // must leave the list alone instead of blanking it with no effect to rerun.
@@ -271,8 +279,16 @@ export function IssuesPage() {
   // Detect one forge remote per project; a project without one simply has no
   // forge group.
   useEffect(() => {
-    if (connection === "connecting" || projects.length === 0) return;
+    if (connection === "connecting") return;
+    // An empty list only means "no remotes to find" once it has been read (or
+    // can never be read, offline). An unread list must not count as settled,
+    // or the page commits "No issues to show" for a frame on a cold load.
+    if (projects.length === 0) {
+      setReposReady(projectsLoaded || connection === "offline");
+      return;
+    }
     let cancelled = false;
+    setReposReady(false);
     void (async () => {
       const found: Record<string, ForgeRepoRef> = {};
       for (const project of projects) {
@@ -283,12 +299,15 @@ export function IssuesPage() {
           // A workspace without a forge remote is not an error.
         }
       }
-      if (!cancelled) setRepos(found);
+      if (!cancelled) {
+        setRepos(found);
+        setReposReady(true);
+      }
     })();
     return () => {
       cancelled = true;
     };
-  }, [projects, connection]);
+  }, [projects, projectsLoaded, connection]);
 
   useEffect(() => {
     void refresh;
@@ -316,12 +335,24 @@ export function IssuesPage() {
   useEffect(() => {
     void refresh;
     if (connection === "connecting") return;
+    // Every tracker needs the projects and the accounts; only forge trackers
+    // also need each project's git remote. Linear starts as soon as its own
+    // inputs are read, and forge groups join when remote detection finishes.
+    // Until then the page stays loading, so "No issues to show" never shows
+    // early. An offline window may never get a project list (no host to ask),
+    // so offline stops waiting for it and the page shows what account
+    // discovery said instead.
+    const projectsSettled = projectsLoaded || connection === "offline";
+    if (!projectsSettled || !accountsReady) {
+      setLoading(true);
+      return;
+    }
     let cancelled = false;
     setLoading(true);
     setError(null);
     const visible = projects.filter((project) => !hidden.has(project.id));
     const forgeSources: Source[] = [];
-    for (const project of visible) {
+    for (const project of reposReady ? visible : []) {
       const repo = repos[project.id];
       if (!repo) continue;
       // Two accounts on one host are both valid; the person's choice for the
@@ -365,6 +396,25 @@ export function IssuesPage() {
       }
     }
     const sources = [...forgeSources, ...linearSources];
+    const listingKey = [
+      linearSources.map(sourceSignatureKey).join("|"),
+      filter,
+      search,
+      String(refresh),
+    ].join("\n");
+    // Remote detection finishing only adds forge trackers. If the Linear-only
+    // listing for the same query already landed, read just the forge sources
+    // and keep every other tracker's rows and cursor.
+    const prior = linearOnly.current;
+    const addForge =
+      reposReady &&
+      prior?.landed === true &&
+      prior.key === listingKey &&
+      prior.token === queryToken.current;
+    linearOnly.current = reposReady ? null : { key: listingKey, token: 0, landed: false };
+    if (addForge) {
+      sourceSignature.current = sources.map(sourceSignatureKey).join("|");
+    }
     // A different set of sources starts a new generation. Pages still in
     // flight for the old set are discarded when they land, so a hidden
     // project's delayed page cannot add its rows back to the list. The
@@ -378,13 +428,16 @@ export function IssuesPage() {
       setGeneration(queryToken.current);
     }
     const token = queryToken.current;
-    if (sources.length === 0) {
-      setGroups([]);
-      setLoading(false);
+    if (linearOnly.current) linearOnly.current.token = token;
+    const fetched = addForge ? forgeSources : sources;
+    if (fetched.length === 0) {
+      if (!addForge) setGroups([]);
+      if (linearOnly.current) linearOnly.current.landed = true;
+      setLoading(!reposReady);
       return;
     }
     void Promise.all(
-      sources.map(async (source) => {
+      fetched.map(async (source) => {
         try {
           if (source.kind === "forge") {
             const result = await api().listForgeIssues(
@@ -463,13 +516,21 @@ export function IssuesPage() {
         group.sources.push(result.source);
         byAccount.set(key, group);
       }
-      setGroups([...byAccount.values()]);
-      setLoading(false);
+      const built = [...byAccount.values()];
+      setGroups((current) =>
+        // Forge groups come first, as in a full read.
+        addForge ? [...built, ...current.filter((group) => group.kind !== "forge")] : built,
+      );
+      if (linearOnly.current) linearOnly.current.landed = true;
+      setLoading(!reposReady);
     });
     return () => {
       cancelled = true;
     };
   }, [
+    projectsLoaded,
+    reposReady,
+    accountsReady,
     accounts,
     forgeCapabilities,
     linearCapabilities,
@@ -727,12 +788,10 @@ export function IssuesPage() {
       </header>
 
       <div className="q-issues-body">
-        <div className="q-issues-list">
-          {loading ? (
-            <p className="q-faint q-issues-note" role="status">
-              {t("reading")}
-            </p>
-          ) : null}
+        {/* Busy only while shown rows refresh; the first load is its own
+            loading region, whose announcement an aria-busy ancestor would hold. */}
+        <div className="q-issues-list" aria-busy={(loading && groups.length > 0) || undefined}>
+          {loading && groups.length === 0 ? <IssueListSkeleton label={t("reading")} /> : null}
           {accountsError ? (
             <div className="q-issues-note q-danger" role="alert">
               {accountsError}
@@ -808,14 +867,18 @@ export function IssuesPage() {
                   <span className="q-issue-meta">{relativeIssueAge(row.updatedAt)}</span>
                 </button>
               ))}
-              {group.hasMore ? (
+              {group.loading ? (
+                <LoadingState label={t("common:loading")}>
+                  <IssueRowsSkeleton rows={3} />
+                </LoadingState>
+              ) : group.hasMore ? (
                 <button
                   type="button"
                   className="q-btn ghost q-issues-more"
                   disabled={group.loading || group.generation !== generation}
                   onClick={() => void loadMore(group)}
                 >
-                  {group.loading ? t("common:loading") : t("loadMore")}
+                  {t("loadMore")}
                 </button>
               ) : null}
             </section>
@@ -876,6 +939,72 @@ function stateTone(state: ForgeIssueState): string {
 
 type CloseReason = "completed" | "not_planned" | "duplicate";
 
+const ISSUE_TITLE_WIDTHS = ["64%", "48%", "72%", "56%", "40%", "60%"];
+
+/** Issue rows shaped like `.q-issue-row`: state dot, number, title, age. */
+function IssueRowsSkeleton({ rows }: { rows: number }) {
+  return (
+    <>
+      {ISSUE_TITLE_WIDTHS.slice(0, rows).map((width) => (
+        <div key={width} className="q-issue-row q-issue-row-skel">
+          <Skeleton shape="circle" width={14} height={14} />
+          <Skeleton width={26} height={9} />
+          <span className="q-issue-title">
+            <Skeleton width={width} height={10} />
+          </span>
+          <Skeleton width={32} height={9} />
+        </div>
+      ))}
+    </>
+  );
+}
+
+function IssueListSkeleton({ label }: { label: string }) {
+  return (
+    <LoadingState label={label}>
+      <div className="q-issues-group-head">
+        <Skeleton width={120} height={10} />
+      </div>
+      <IssueRowsSkeleton rows={6} />
+    </LoadingState>
+  );
+}
+
+/** One comment: author and age, then two lines. */
+function CommentSkeleton() {
+  return (
+    <div className="q-issue-comment">
+      <div className="q-issue-comment-skel-head">
+        <Skeleton width={84} height={10} />
+        <Skeleton width={40} height={8} />
+      </div>
+      <SkeletonText lines={2} />
+    </div>
+  );
+}
+
+/** The detail pane: state and number, title, meta, body, one comment. */
+function IssueDetailSkeleton({ label }: { label: string }) {
+  return (
+    <LoadingState label={label} className="q-issues-detail-inner">
+      <div className="q-issues-detail-head">
+        <Skeleton width={44} height={10} />
+        <Skeleton width={28} height={10} />
+        <Skeleton width={48} height={10} />
+        <span style={{ flex: 1 }} />
+        <Skeleton shape="block" width={72} height={26} />
+      </div>
+      <Skeleton className="q-issue-skel-title" width="62%" height={18} />
+      <div className="q-issues-detail-meta">
+        <Skeleton width={72} height={9} />
+        <Skeleton width={96} height={9} />
+      </div>
+      <SkeletonText lines={4} className="q-issue-skel-body" />
+      <CommentSkeleton />
+    </LoadingState>
+  );
+}
+
 function IssueDetail({
   row,
   capabilities,
@@ -901,6 +1030,7 @@ function IssueDetail({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [moreComments, setMoreComments] = useState(false);
   const [title, setTitle] = useState(row.title);
   const [body, setBody] = useState("");
   // i18n-ignore-next-line: the editable Labels field's value, split on commas when saved
@@ -1032,8 +1162,17 @@ function IssueDetail({
       onChanged();
     });
 
+  const readMoreComments = async (action: () => Promise<void>) => {
+    setMoreComments(true);
+    try {
+      await run(action);
+    } finally {
+      setMoreComments(false);
+    }
+  };
+
   const loadMoreComments = () =>
-    run(async () => {
+    readMoreComments(async () => {
       if (!repo || !commentsCursor) return;
       const page = await api().forgeIssueComments(row.accountId, repo, number, commentsCursor);
       setComments((current) => [...current, ...page.comments]);
@@ -1041,7 +1180,7 @@ function IssueDetail({
     });
 
   const loadMoreLinearComments = () =>
-    run(async () => {
+    readMoreComments(async () => {
       if (!linearCommentsCursor) return;
       const { issue } = await api().getLinearIssue(row.accountId, row.id, linearCommentsCursor);
       const seen = new Set((linear?.comments ?? []).map((item) => item.id));
@@ -1085,14 +1224,7 @@ function IssueDetail({
       onLinkChange();
     });
 
-  if (loading) {
-    return (
-      <div className="q-issues-note" role="status">
-        <LoaderCircleIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />{" "}
-        {t("detail.reading")}
-      </div>
-    );
-  }
+  if (loading) return <IssueDetailSkeleton label={t("detail.reading")} />;
   if (error) {
     return (
       <div className="q-issues-detail-inner">
@@ -1349,24 +1481,28 @@ function IssueDetail({
             </div>
           ),
         )}
-        {forge && commentsCursor ? (
+        {moreComments ? (
+          <LoadingState label={t("common:loading")}>
+            <CommentSkeleton />
+          </LoadingState>
+        ) : forge && commentsCursor ? (
           <button
             type="button"
             className="q-btn ghost"
             disabled={busy}
             onClick={() => void loadMoreComments()}
           >
-            {busy ? t("common:loading") : t("detail.loadMoreComments")}
+            {t("detail.loadMoreComments")}
           </button>
         ) : null}
-        {!forge && linearCommentsCursor ? (
+        {!moreComments && !forge && linearCommentsCursor ? (
           <button
             type="button"
             className="q-btn ghost"
             disabled={busy}
             onClick={() => void loadMoreLinearComments()}
           >
-            {busy ? t("common:loading") : t("detail.loadMoreComments")}
+            {t("detail.loadMoreComments")}
           </button>
         ) : null}
         {canComment ? (

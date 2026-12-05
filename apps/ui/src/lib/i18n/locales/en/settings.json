@@ -1130,7 +1130,6 @@
     "addUnderProviders": "Add a generator under Providers first.",
     "titleModelDefault": "Defaults to the generator's model",
     "summary": {
-      "reading": "Reading the title model…",
       "off": "Titles are the first line of the first prompt.",
       "claudeCode": "Titles are written once by Claude Code.",
       "codex": "Codex is not used for titles; Codex threads keep the first line or use a text generator.",

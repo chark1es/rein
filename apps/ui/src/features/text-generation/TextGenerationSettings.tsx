@@ -3,6 +3,7 @@ import { type ReactNode, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
+import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
 import { useHarnesses, useHarnessVersions } from "@/features/harnesses/harnessStore";
 import type {
   HarnessKind,
@@ -372,7 +373,9 @@ export function TextGeneratorsSettings() {
       <p className="desc">{t("textGeneration.lead", { host })}</p>
 
       {loading && generators.length === 0 ? (
-        <div className="q-skel h-15" />
+        <LoadingState label={t("common:loading")}>
+          <SkeletonFields rows={1} />
+        </LoadingState>
       ) : error && generators.length === 0 ? (
         <div className="q-empty">
           <p className="m-0">{error.message}</p>
@@ -665,7 +668,9 @@ export function ThreadSettings({ children }: { children?: ReactNode }) {
         <div className="q-group">
           <h2>{t("textGeneration.titleModel")}</h2>
           {loading ? (
-            <div className="q-skel h-30" />
+            <LoadingState label={t("common:loading")}>
+              <SkeletonFields rows={2} control="input" />
+            </LoadingState>
           ) : error ? (
             <div className="q-empty">
               <p className="m-0">{error.message}</p>

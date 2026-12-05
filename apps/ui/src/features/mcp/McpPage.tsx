@@ -23,6 +23,7 @@ import { PhoneLargeTitle, PhoneNavButton } from "@/components/shell/PhoneNav";
 import { Button } from "@/components/ui/button";
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from "@/components/ui/menu";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
+import { LoadingState } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import type { HarnessKind, HostId, McpServerView } from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";
@@ -507,12 +508,12 @@ function Activity({ server }: { server: McpServerView }) {
 
 function SkeletonDetail({ label }: { label: string }) {
   return (
-    <div className="q-form wide" role="status" aria-busy="true" aria-label={label}>
+    <LoadingState label={label} bodyClassName="q-form wide">
       <div className="q-skel w-45 h-5.5 mb-2" />
       <div className="q-skel w-105 h-3 mb-7" />
       <div className="q-skel w-full h-12 mb-2" />
       <div className="q-skel w-full h-42" />
-    </div>
+    </LoadingState>
   );
 }
 
@@ -594,7 +595,7 @@ function ServerList({
           />
 
           {loading && servers.length === 0 ? (
-            <div className="q-list" aria-busy="true">
+            <LoadingState label={t("mcp.loading")} bodyClassName="q-list">
               {[0, 1, 2].map((row) => (
                 <div className="q-li" key={row}>
                   <div className="q-skel" style={{ width: 20, height: 20, borderRadius: 6 }} />
@@ -607,7 +608,7 @@ function ServerList({
                   </div>
                 </div>
               ))}
-            </div>
+            </LoadingState>
           ) : servers.length === 0 ? (
             <EmptyState onAdd={onAdd} onImport={onImport} />
           ) : (

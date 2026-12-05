@@ -1,6 +1,7 @@
 import { Code2Icon, FileDigitIcon } from "lucide-react";
 import { useMemo } from "react";
 import { useTranslation } from "react-i18next";
+import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
 import { highlightCode } from "@/features/ide/DiffView";
 import { collapseDiff, computeDiff, type DiffRow } from "@/features/ide/diff";
@@ -75,9 +76,14 @@ export function FileDiff({
         </div>
       )}
       {loading && !diff ? (
-        <div className="q-hunk">
-          <div className="hh">{t("changes.diff.loading")}</div>
-        </div>
+        <LoadingState label={t("changes.diff.loading")} bodyClassName="q-hunk q-hunk-skel">
+          {["46%", "72%", "58%", "80%", "38%"].map((width) => (
+            <div key={width} className="q-hunk-skel-line">
+              <Skeleton width={18} height={8} />
+              <Skeleton width={width} height={8} />
+            </div>
+          ))}
+        </LoadingState>
       ) : diff && !diff.binary && rows.length > 0 ? (
         <div
           className="q-hunk"

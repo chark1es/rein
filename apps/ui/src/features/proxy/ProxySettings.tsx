@@ -19,6 +19,7 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from "@/components/ui/menu";
+import { LoadingState, Skeleton, SkeletonFields } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import type {
   AgentState,
@@ -278,8 +279,46 @@ function Diagnostics({ diagnostics }: { diagnostics: ProxyDiagnostic[] }) {
   );
 }
 
-function ModelTable({ models }: { models: ProxyModel[] }) {
+function ModelTableHead() {
   const { t } = useTranslation(["settings", "common"]);
+  return (
+    <thead>
+      <tr>
+        <th>{t("proxy.models.model")}</th>
+        <th>{t("proxy.models.mapsTo")}</th>
+        <th className="r">{t("proxy.models.context")}</th>
+      </tr>
+    </thead>
+  );
+}
+
+function ModelTable({ models, loading }: { models: ProxyModel[]; loading: boolean }) {
+  const { t } = useTranslation(["settings", "common"]);
+  if (loading && models.length === 0) {
+    return (
+      <LoadingState label={t("proxy.models.reading")}>
+        <table className="q-tbl">
+          {/* The real table's header, so the columns do not move when rows arrive. */}
+          <ModelTableHead />
+          <tbody>
+            {["52%", "38%", "60%"].map((width) => (
+              <tr key={width}>
+                <td>
+                  <Skeleton width={width} height={10} />
+                </td>
+                <td>
+                  <Skeleton width={64} height={9} />
+                </td>
+                <td className="r">
+                  <Skeleton width={36} height={9} style={{ marginLeft: "auto" }} />
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </LoadingState>
+    );
+  }
   if (models.length === 0) {
     return (
       <p className="q-faint" style={{ fontSize: 12, margin: 0 }}>
@@ -289,13 +328,7 @@ function ModelTable({ models }: { models: ProxyModel[] }) {
   }
   return (
     <table className="q-tbl">
-      <thead>
-        <tr>
-          <th>{t("proxy.models.model")}</th>
-          <th>{t("proxy.models.mapsTo")}</th>
-          <th className="r">{t("proxy.models.context")}</th>
-        </tr>
-      </thead>
+      <ModelTableHead />
       <tbody>
         {models.map((model) => (
           <tr key={`${model.id}:${model.source}`} className="hov">
@@ -1203,7 +1236,7 @@ function ProfileDetail({ profile }: { profile: ProxyProfile }) {
           <span className="grow" />
           <span className="q-faint" style={{ fontSize: 12, fontWeight: 400 }}>
             {catalogLoading
-              ? t("proxy.models.reading")
+              ? null
               : catalog?.aliases_merged
                 ? t("proxy.models.fromAliases", { count: models.length })
                 : t("proxy.models.fromResponses", { count: models.length })}
@@ -1222,11 +1255,15 @@ function ProfileDetail({ profile }: { profile: ProxyProfile }) {
             title={t("proxy.models.refreshTitle", { profile: profile.name })}
             aria-label={t("proxy.models.refreshAria")}
           >
-            <RefreshCwIcon className="size-3" strokeWidth={1.5} aria-hidden />
+            <RefreshCwIcon
+              className={cn("size-3", catalogLoading && "q-spin")}
+              strokeWidth={1.5}
+              aria-hidden
+            />
             {t("common:refresh")}
           </Button>
         </h2>
-        <ModelTable models={models} />
+        <ModelTable models={models} loading={catalogLoading} />
       </div>
 
       <div className="q-group">
@@ -1326,8 +1363,10 @@ export function ProxySettings() {
     return (
       <div className="q-form">
         <h1>CLIProxyAPI</h1>
-        <div className="q-skel h-3 w-65" />
-        <div className="q-skel h-30 mt-4" />
+        <LoadingState label={t("common:loading")}>
+          <Skeleton width={260} height={10} className="mb-6" />
+          <SkeletonFields rows={3} />
+        </LoadingState>
       </div>
     );
   }

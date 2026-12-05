@@ -326,7 +326,6 @@
     }
   },
   "import": {
-    "looking": "Buscando conversaciones…",
     "shown_one": "{{shown, number}} de {{count, number}} proyecto",
     "shown_many": "{{shown, number}} de {{count, number}} proyectos",
     "shown_other": "{{shown, number}} de {{count, number}} proyectos",
