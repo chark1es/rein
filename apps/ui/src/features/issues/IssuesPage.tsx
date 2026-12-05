@@ -751,7 +751,9 @@ export function IssuesPage() {
       </header>
 
       <div className="q-issues-body">
-        <div className="q-issues-list" aria-busy={loading || undefined}>
+        {/* Busy only while shown rows refresh; the first load is its own
+            loading region, whose announcement an aria-busy ancestor would hold. */}
+        <div className="q-issues-list" aria-busy={(loading && groups.length > 0) || undefined}>
           {loading && groups.length === 0 ? <IssueListSkeleton label={t("reading")} /> : null}
           {accountsError ? (
             <div className="q-issues-note q-danger" role="alert">

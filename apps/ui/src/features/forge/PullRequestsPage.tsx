@@ -1366,9 +1366,9 @@ function PrDetail({
 
   if (loading) {
     return (
-      <main className="q-main q-skel-wait" aria-label={t("detail.label")} aria-busy="true">
+      <main className="q-main" aria-label={t("detail.label")}>
         <header className="q-page-head q-pr-head">
-          <div className="flex flex-1 flex-col gap-2">
+          <div className="q-skel-wait flex flex-1 flex-col gap-2" aria-hidden="true">
             <Skeleton width={320} height={16} />
             <Skeleton width={180} height={9} />
           </div>

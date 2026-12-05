@@ -133,7 +133,11 @@ function FolderBrowser({
           }}
         />
       </div>
-      <ul className="q-fb-list" aria-label={t("addProject.folders")} aria-busy={loading}>
+      <ul
+        className="q-fb-list"
+        aria-label={t("addProject.folders")}
+        aria-busy={(loading && Boolean(listing)) || undefined}
+      >
         {error ? (
           <li className="q-fb-msg err">{error}</li>
         ) : loading && !listing ? (

@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
 import { act, cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -98,5 +99,24 @@ describe("skeleton CSS", () => {
     expect(css).toMatch(
       /@media \(prefers-reduced-motion: reduce\) \{\s*\.q-skel \{\s*opacity: 0\.7;/,
     );
+  });
+});
+
+describe("loading regions across the app", () => {
+  function sources(dir: string): string[] {
+    return readdirSync(dir).flatMap((name) => {
+      const path = join(dir, name);
+      if (statSync(path).isDirectory()) return sources(path);
+      return path.endsWith(".tsx") && !path.includes(".test.") ? [path] : [];
+    });
+  }
+
+  it("never puts the 180 ms delay on a status element, which would hide its name", () => {
+    const offenders = sources("src").filter((path) => {
+      const text = readFileSync(path, "utf8");
+      // An opening tag that carries both role="status" and q-skel-wait.
+      return /<[a-z]+(?=[^>]*role="status")(?=[^>]*q-skel-wait)[^>]*>/s.test(text);
+    });
+    expect(offenders).toEqual([]);
   });
 });

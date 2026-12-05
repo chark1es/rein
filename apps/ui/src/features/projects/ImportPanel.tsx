@@ -90,7 +90,9 @@ export function ImportPanel() {
         </button>
       </div>
 
-      <div className="q-imp-list" aria-busy={loading}>
+      {/* Busy only while existing rows refresh; a first read has its own
+          loading region, which must not sit inside an aria-busy ancestor. */}
+      <div className="q-imp-list" aria-busy={(loading && Boolean(scan)) || undefined}>
         {error ? (
           <div className="q-fb-msg err" role="alert">
             {importErrorText(error)}

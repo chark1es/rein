@@ -559,6 +559,9 @@ describe("the Issues page", () => {
       render(<IssuesPage />);
       const status = await screen.findByRole("status");
       await waitFor(() => expect(status.textContent).toBe("Reading trackers…"));
+      // Nothing above the announcement holds it back or hides it.
+      expect(status.closest('[aria-busy="true"]')).toBeNull();
+      expect(status.closest(".q-skel-wait")).toBeNull();
       expect(document.querySelector('.q-skel-wait[aria-busy="true"] .q-issue-row')).not.toBeNull();
       expect(screen.queryByText("No issues to show")).toBeNull();
       expect(requestsOfType("forge_list_issues")).toHaveLength(0);

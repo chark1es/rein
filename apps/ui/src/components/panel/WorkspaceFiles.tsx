@@ -12,6 +12,7 @@ import {
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ShortcutCaps } from "@/components/ui/kbd";
+import { LoadingState } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
 
 import { gitBadge } from "@/features/ide/useIdeSession";
@@ -269,18 +270,13 @@ export function WorkspaceFiles({
       </div>
       <div className="q-rp-body q-scroll" style={{ padding: "6px 0 8px" }}>
         {loading ? (
-          <div
-            className="q-tree q-skel-wait"
-            role="status"
-            aria-busy="true"
-            aria-label={t("workspace.loading")}
-          >
+          <LoadingState label={t("workspace.loading")} bodyClassName="q-tree">
             {[64, 48, 72, 56, 80].map((width, index) => (
               <div key={width} style={{ paddingLeft: index > 2 ? 16 : 0, marginBottom: 8 }}>
                 <div className="q-skel" style={{ height: 10, width: `${width}%` }} />
               </div>
             ))}
-          </div>
+          </LoadingState>
         ) : error ? (
           <div className="q-sub-empty">
             <p style={{ margin: 0, fontWeight: 500, color: "var(--fg)" }}>

@@ -10,6 +10,7 @@ import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { AgentGlyph } from "@/components/agent/AgentGlyph";
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
+import { LoadingState } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
 import type { SubagentState, SubagentView, ThreadSummary } from "@/gen";
 import { glyphForAgentState } from "@/lib/agent";
@@ -282,12 +283,7 @@ function Details({ view }: { view: SubagentView }) {
 function SubagentSkeleton() {
   const { t } = useTranslation("thread");
   return (
-    <div
-      className="q-tree q-skel-wait"
-      role="status"
-      aria-busy="true"
-      aria-label={t("subagents.loading")}
-    >
+    <LoadingState label={t("subagents.loading")} bodyClassName="q-tree">
       {[0, 1, 2].map((row) => (
         <div className="q-node" key={row} style={{ pointerEvents: "none" }}>
           <span className="gl">
@@ -299,7 +295,7 @@ function SubagentSkeleton() {
           </div>
         </div>
       ))}
-    </div>
+    </LoadingState>
   );
 }
 

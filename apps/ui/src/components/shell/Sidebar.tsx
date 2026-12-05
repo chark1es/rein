@@ -44,6 +44,7 @@ import {
   MenuSeparator,
   MenuTrigger,
 } from "@/components/ui/menu";
+import { LoadingState } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
 import {
   harnessUpdateCount,
@@ -121,12 +122,7 @@ function ThreadRowSkeleton({ index = 0 }: { index?: number }) {
 function FilterGroupSkeleton() {
   const { t } = useTranslation("sidebar");
   return (
-    <div
-      role="status"
-      aria-busy="true"
-      aria-label={t("loadingProjects")}
-      className="q-side-skel q-skel-wait"
-    >
+    <LoadingState label={t("loadingProjects")} bodyClassName="q-side-skel">
       {[64, 48, 72].map((width, group) => (
         <section className="q-pg" key={width}>
           <div className="q-pg-h" style={{ pointerEvents: "none" }}>
@@ -145,7 +141,7 @@ function FilterGroupSkeleton() {
           </div>
         </section>
       ))}
-    </div>
+    </LoadingState>
   );
 }
 

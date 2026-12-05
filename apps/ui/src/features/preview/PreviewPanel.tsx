@@ -9,6 +9,7 @@ import {
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 
+import { LoadingState } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
 import type { ThreadSummary } from "@/gen";
 import { formatNumber, i18n } from "@/lib/i18n";
@@ -464,16 +465,11 @@ export function PreviewPanel({
         ) : preview.failure ? (
           <PreviewFailure failure={preview.failure} onReload={preview.reload} />
         ) : !preview.document ? (
-          <div
-            className="q-pv-state q-skel-wait"
-            role="status"
-            aria-busy="true"
-            aria-label={t("loading")}
-          >
+          <LoadingState label={t("loading")} bodyClassName="q-pv-state">
             <div className="q-skel" style={{ height: 10, width: "44%" }} />
             <div className="q-skel" style={{ height: 10, width: "66%", marginTop: 8 }} />
             <div className="q-skel" style={{ height: 180, marginTop: 16, borderRadius: 8 }} />
-          </div>
+          </LoadingState>
         ) : (
           <>
             {missing > 0 ? <p className="q-pv-note">{t("missing", { count: missing })}</p> : null}
