@@ -218,19 +218,22 @@ impl HarnessModelService {
         };
         if let Some(path) = &path {
             for entry in load(path) {
+                // A list an older daemon wrote starts with a `default`
+                // placeholder that carried the harness's default; without it
+                // the list cannot say which model to start on. Drop the whole
+                // list so the startup detection refills it, rather than
+                // starting pickers on whatever happens to be first.
+                if entry
+                    .models
+                    .iter()
+                    .any(|model| rein_harness::models::is_default_placeholder(&model.id))
+                {
+                    continue;
+                }
                 state.native.insert(
                     entry.harness,
                     NativeEntry {
-                        // A list an older daemon wrote starts with a `default`
-                        // placeholder; it is no model, so it is not offered
-                        // while the startup detection runs.
-                        models: entry
-                            .models
-                            .into_iter()
-                            .filter(|model| {
-                                !rein_harness::models::is_default_placeholder(&model.id)
-                            })
-                            .collect(),
+                        models: entry.models,
                         fetched_at: Some(entry.fetched_at),
                         error: None,
                         installed: None,

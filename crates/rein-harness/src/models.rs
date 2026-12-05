@@ -462,12 +462,24 @@ pub(crate) async fn probe_claude(
     program: &Path,
     scrubbed: &[&str],
 ) -> Result<Vec<HarnessModel>, HarnessError> {
+    // Read once, before the CLI runs: what the person configured outranks the
+    // alias's own pick (see `parse_claude_initialize_with`).
+    probe_claude_with(program, scrubbed, claude_configured_model()).await
+}
+
+/// [`probe_claude`] with the configured model supplied, so tests never read
+/// this machine's environment or settings.
+async fn probe_claude_with(
+    program: &Path,
+    scrubbed: &[&str],
+    configured: Option<String>,
+) -> Result<Vec<HarnessModel>, HarnessError> {
     let harness = HarnessKind::ClaudeCode;
     with_deadline(harness, PROBE_TIMEOUT, async {
         let mut args: Vec<&str> = CLAUDE_PROBE_ARGS.to_vec();
         args.push(CLAUDE_SAFE_MODE);
         loop {
-            match claude_initialize(program, scrubbed, &args).await {
+            match claude_initialize(program, scrubbed, &args, configured.as_deref()).await {
                 Err(ProbeFailure::ExitedEarly { stderr }) => {
                     if !drop_rejected_flag(&mut args, &stderr) {
                         return Err(with_stderr(
@@ -529,6 +541,7 @@ async fn claude_initialize(
     program: &Path,
     scrubbed: &[&str],
     args: &[&str],
+    configured: Option<&str>,
 ) -> Result<Vec<HarnessModel>, ProbeFailure> {
     let harness = HarnessKind::ClaudeCode;
     let mut child = ProbeChild::spawn(
@@ -538,7 +551,7 @@ async fn claude_initialize(
         &[("CLAUDE_CODE_ENTRYPOINT", "rein")],
     )
     .map_err(|error| ProbeFailure::Failed(spawn_error(harness, program, error)))?;
-    match claude_exchange(&mut child).await {
+    match claude_exchange(&mut child, configured).await {
         Ok(models) => Ok(models),
         Err(None) => Err(ProbeFailure::ExitedEarly {
             stderr: child.stderr().await,
@@ -550,6 +563,7 @@ async fn claude_initialize(
 /// Sends `initialize` and reads its reply. `Err(None)` is an early exit.
 async fn claude_exchange(
     child: &mut ProbeChild,
+    configured: Option<&str>,
 ) -> Result<Vec<HarnessModel>, Option<HarnessError>> {
     let harness = HarnessKind::ClaudeCode;
     let mut lines = child
@@ -583,21 +597,36 @@ async fn claude_exchange(
         let Ok(value) = serde_json::from_str::<Value>(line.trim()) else {
             continue;
         };
-        if let Some(result) = parse_claude_initialize(&value, CLAUDE_REQUEST_ID) {
+        if let Some(result) = parse_claude_initialize_with(&value, CLAUDE_REQUEST_ID, configured) {
             return result.map_err(|message| Some(protocol(harness, message)));
         }
     }
 }
 
-/// Reads the model list from Claude Code's `initialize` control response.
-///
-/// Returns `None` for any other line. Claude Code's `default` entry is an
-/// alias, not a model, so it is dropped; the concrete entry it resolves to
-/// (by id or by its own `resolvedModel`) is marked `is_default` instead. When
-/// the alias names nothing listed, no entry is marked.
+/// Reads the model list from Claude Code's `initialize` control response,
+/// with nothing configured; see [`parse_claude_initialize_with`].
 pub fn parse_claude_initialize(
     value: &Value,
     request_id: &str,
+) -> Option<Result<Vec<HarnessModel>, String>> {
+    parse_claude_initialize_with(value, request_id, None)
+}
+
+/// Reads the model list from Claude Code's `initialize` control response.
+///
+/// Returns `None` for any other line. Claude Code's `default` entry is an
+/// alias, not a model, so it is dropped and one concrete entry is marked
+/// `is_default` instead: `configured` (the model the person set, see
+/// [`claude_configured_model`]) when there is one, else the entry the alias
+/// resolves to. The alias's `resolvedModel` is Claude Code's built-in pick:
+/// checked on 2.1.333, neither `ANTHROPIC_MODEL` nor a settings `model` moves
+/// it. A configured model the list does not name is added. A model set only
+/// in a project's settings cannot be seen from here; a draft the person did
+/// not touch sends no model, so Claude Code still applies it.
+pub fn parse_claude_initialize_with(
+    value: &Value,
+    request_id: &str,
+    configured: Option<&str>,
 ) -> Option<Result<Vec<HarnessModel>, String>> {
     if value.get("type").and_then(Value::as_str) != Some("control_response") {
         return None;
@@ -633,20 +662,60 @@ pub fn parse_claude_initialize(
             default_effort: None,
         })
     }));
-    let resolves_to = models
-        .iter()
-        .find(|entry| text(entry, "value").is_some_and(|id| is_default_placeholder(&id)))
-        .and_then(|alias| text(alias, "resolvedModel"))
-        .and_then(|resolved| {
-            // The concrete entry the alias runs: named by its id, or by the
-            // full model its own short alias resolves to.
-            models.iter().find_map(|entry| {
-                let id = text(entry, "value").filter(|id| !is_default_placeholder(id))?;
-                (id == resolved || text(entry, "resolvedModel").as_deref() == Some(&resolved))
-                    .then_some(id)
-            })
-        });
+    // The concrete entry a model name means: named by its id, or by the full
+    // model its own short alias resolves to.
+    let entry_for = |wanted: &str| {
+        models.iter().find_map(|entry| {
+            let id = text(entry, "value").filter(|id| !is_default_placeholder(id))?;
+            (id.eq_ignore_ascii_case(wanted)
+                || text(entry, "resolvedModel")
+                    .is_some_and(|full| full.eq_ignore_ascii_case(wanted)))
+            .then_some(id)
+        })
+    };
+    let resolves_to = match configured
+        .map(str::trim)
+        .filter(|model| !is_default_placeholder(model))
+    {
+        // Listed under its alias, or added as the person spelled it.
+        Some(model) => Some(entry_for(model).unwrap_or_else(|| model.to_owned())),
+        None => models
+            .iter()
+            .find(|entry| text(entry, "value").is_some_and(|id| is_default_placeholder(&id)))
+            .and_then(|alias| text(alias, "resolvedModel"))
+            .and_then(|resolved| entry_for(&resolved)),
+    };
     Some(Ok(mark_default(listed, resolves_to.as_deref())))
+}
+
+/// The model the person configured for Claude Code outside a session flag:
+/// `ANTHROPIC_MODEL`, else the `model` in their user settings
+/// (`<CLAUDE_CONFIG_DIR or ~/.claude>/settings.json`), as Claude Code ranks
+/// them (`--model` > `ANTHROPIC_MODEL` > settings).
+fn claude_configured_model() -> Option<String> {
+    let settings = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .and_then(|home| {
+            crate::homes::harness_home(HarnessKind::ClaudeCode, Path::new(&home))
+                .ok()
+                .flatten()
+        })
+        .and_then(|dir| std::fs::read(dir.join("settings.json")).ok())
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+    claude_model_setting(
+        std::env::var("ANTHROPIC_MODEL").ok().as_deref(),
+        settings.as_ref(),
+    )
+}
+
+/// [`claude_configured_model`] from its sources: the environment variable
+/// first, then the settings' `model`; a blank or `default` value is unset.
+pub fn claude_model_setting(env: Option<&str>, settings: Option<&Value>) -> Option<String> {
+    env.map(str::to_owned)
+        .filter(|model| !is_default_placeholder(model))
+        .or_else(|| settings.and_then(|settings| text(settings, "model")))
+        .map(|model| model.trim().to_owned())
+        .filter(|model| !is_default_placeholder(model))
 }
 
 /// The effort levels one Claude Code model entry reports.
@@ -747,21 +816,25 @@ async fn codex_exchange(child: &mut ProbeChild) -> Result<Vec<HarnessModel>, Har
         codex_result(harness, &mut lines, config_id).await
     })
     .await;
-    let resolves_to = match config {
-        Ok(Ok(result)) => codex_resolved_model(&models, &result),
+    let (resolves_to, configured_effort) = match config {
+        Ok(Ok(result)) => (
+            codex_resolved_model(&models, &result),
+            codex_config_effort(&result),
+        ),
         Ok(Err(error)) => {
             tracing::debug!(%error, "codex config/read failed; keeping model/list's default");
-            None
+            (None, None)
         }
         Err(_) => {
             tracing::debug!("codex config/read timed out; keeping model/list's default");
-            None
+            (None, None)
         }
     };
-    Ok(match resolves_to {
+    let models = match resolves_to {
         Some(model) => mark_default(models, Some(&model)),
         None => models,
-    })
+    };
+    Ok(with_configured_effort(models, configured_effort.as_deref()))
 }
 
 /// How long the best-effort Codex `config/read` may take.
@@ -845,6 +918,39 @@ pub fn codex_config_model(result: &Value) -> Option<String> {
         .get("config")
         .and_then(|config| text(config, "model"))
         .filter(|model| !is_default_placeholder(model))
+}
+
+/// The `model_reasoning_effort` the person configured for Codex, from
+/// `config/read`.
+pub fn codex_config_effort(result: &Value) -> Option<String> {
+    result
+        .get("config")
+        .and_then(|config| text(config, "model_reasoning_effort"))
+}
+
+/// Codex runs a configured `model_reasoning_effort` for any model that takes
+/// it when a turn names no level, so that is each such model's default level
+/// rather than the one `model/list` reports.
+pub fn with_configured_effort(
+    mut models: Vec<HarnessModel>,
+    configured: Option<&str>,
+) -> Vec<HarnessModel> {
+    let Some(effort) = configured
+        .map(str::trim)
+        .filter(|effort| !effort.is_empty())
+    else {
+        return models;
+    };
+    for model in &mut models {
+        if let Some(level) = model
+            .efforts
+            .iter()
+            .find(|level| level.eq_ignore_ascii_case(effort))
+        {
+            model.default_effort = Some(level.clone());
+        }
+    }
+    models
 }
 
 /// What Codex runs with no `--model`, given a successful `config/read`:
@@ -1200,6 +1306,72 @@ mod tests {
     }
 
     #[test]
+    fn a_configured_claude_model_outranks_the_alias_pick() {
+        // As Claude Code 2.1.333 answers whatever is configured: the alias
+        // always resolves to its built-in pick.
+        let reply = || {
+            claude_reply(json!([
+                {"value": "default", "resolvedModel": "claude-opus-5-5"},
+                {"value": "opus", "resolvedModel": "claude-opus-5-5"},
+                {"value": "haiku", "resolvedModel": "claude-haiku-5-5"}
+            ]))
+        };
+        let marked = |configured: Option<&str>| {
+            let models = parse_claude_initialize_with(&reply(), "r1", configured)
+                .expect("matched")
+                .expect("models");
+            (
+                models
+                    .iter()
+                    .map(|model| model.id.clone())
+                    .collect::<Vec<_>>(),
+                defaults(&models)
+                    .iter()
+                    .map(|id| (*id).to_owned())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        // Settings or ANTHROPIC_MODEL naming an alias, or a full model id.
+        assert_eq!(marked(Some("haiku")).1, ["haiku"]);
+        assert_eq!(marked(Some("claude-haiku-5-5")).1, ["haiku"]);
+        assert_eq!(marked(Some(" HAIKU ")).1, ["haiku"]);
+        // Nothing configured (or `default`): the alias's own pick.
+        assert_eq!(marked(None).1, ["opus"]);
+        assert_eq!(marked(Some("default")).1, ["opus"]);
+        // A configured model the list does not name is added, as spelled.
+        let (ids, marks) = marked(Some("opusplan"));
+        assert_eq!(ids, ["opusplan", "opus", "haiku"]);
+        assert_eq!(marks, ["opusplan"]);
+    }
+
+    #[test]
+    fn claude_ranks_the_environment_over_settings() {
+        let settings = json!({"model": "sonnet", "theme": "dark"});
+        assert_eq!(
+            claude_model_setting(Some("haiku"), Some(&settings)).as_deref(),
+            Some("haiku")
+        );
+        assert_eq!(
+            claude_model_setting(None, Some(&settings)).as_deref(),
+            Some("sonnet")
+        );
+        // A blank or `default` variable leaves the settings in charge.
+        assert_eq!(
+            claude_model_setting(Some(" "), Some(&settings)).as_deref(),
+            Some("sonnet")
+        );
+        assert_eq!(
+            claude_model_setting(Some("default"), Some(&settings)).as_deref(),
+            Some("sonnet")
+        );
+        assert_eq!(
+            claude_model_setting(None, Some(&json!({"model": "default"}))),
+            None
+        );
+        assert_eq!(claude_model_setting(None, None), None);
+    }
+
+    #[test]
     fn claude_without_a_resolvable_alias_marks_nothing() {
         for models in [
             json!([{"value": "opus"}, {"value": "sonnet"}]),
@@ -1299,6 +1471,28 @@ mod tests {
                 ("gpt-6.1-terra", None, false),
             ]
         );
+    }
+
+    #[test]
+    fn a_configured_codex_effort_is_each_models_default_level() {
+        let (listed, _) = parse_codex_models(&json!({"data": [
+            {"model": "m1", "isDefault": true, "defaultReasoningEffort": "low",
+             "supportedReasoningEfforts": ["low", "medium", "high"]},
+            {"model": "m2", "defaultReasoningEffort": "medium",
+             "supportedReasoningEfforts": ["low", "medium"]}
+        ]}));
+        let config = json!({"config": {"model": null, "model_reasoning_effort": "high"}});
+        assert_eq!(codex_config_effort(&config).as_deref(), Some("high"));
+        let models =
+            with_configured_effort(listed.clone(), codex_config_effort(&config).as_deref());
+        // config.toml beats model/list for a model that takes the level...
+        assert_eq!(models[0].default_effort.as_deref(), Some("high"));
+        // ...and a model that does not keeps its own.
+        assert_eq!(models[1].default_effort.as_deref(), Some("medium"));
+        // Unset: model/list's own defaults stand.
+        let unset = json!({"config": {"model_reasoning_effort": null}});
+        assert_eq!(codex_config_effort(&unset), None);
+        assert_eq!(with_configured_effort(listed.clone(), None), listed);
     }
 
     #[test]
@@ -1579,7 +1773,9 @@ mod tests {
             dir.path(),
             "echo 'Error: settings.json is invalid (token=abc123secretabc123secret)' >&2\nexit 1",
         );
-        let error = probe_claude(&program, &[]).await.expect_err("fails");
+        let error = probe_claude_with(&program, &[], None)
+            .await
+            .expect_err("fails");
         let message = error.to_string();
         assert!(message.contains("settings.json is invalid"), "{message}");
         assert!(!message.contains("abc123secret"), "{message}");
@@ -1598,7 +1794,9 @@ mod tests {
 read line
 echo '{"type":"control_response","response":{"subtype":"success","request_id":"rein-models","response":{"models":[{"value":"m1"}]}}}'"#,
         );
-        let models = probe_claude(&program, &[]).await.expect("models");
+        let models = probe_claude_with(&program, &[], None)
+            .await
+            .expect("models");
         assert_eq!(models[0].id, "m1");
         let runs = runs(dir.path());
         assert_eq!(runs.len(), 2, "{runs:?}");

@@ -51,7 +51,7 @@ async fn an_unread_harness_answers_detecting_then_the_event_carries_the_list() {
 }
 
 #[tokio::test]
-async fn a_cached_default_placeholder_from_an_older_daemon_is_dropped_on_load() {
+async fn a_cached_list_from_an_older_daemon_is_dropped_and_detected_again() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join(MODELS_FILE);
     std::fs::write(
@@ -70,16 +70,19 @@ async fn a_cached_default_placeholder_from_an_older_daemon_is_dropped_on_load() 
     )
     .expect("write cache");
     let harness = FakeHarness::new();
-    let models = harness.models();
+    let gate = harness.models().hold();
     let service = service_with(harness, Some(path));
-    let cached = service.list(false, None, None, true);
-    let ids: Vec<&str> = cached[0]
-        .models
-        .iter()
-        .map(|model| model.id.as_str())
-        .collect();
-    assert_eq!(ids, ["opus"]);
-    assert_eq!(models.probes(), 0, "a cached read never probes");
+    let mut events = service.subscribe();
+    // The old list (whose default lived on the placeholder) is not served:
+    // the harness is read again, as if never cached.
+    let first = service.list(false, None, None, true);
+    assert_eq!(first[0].status, HarnessModelStatus::Detecting);
+    assert!(first[0].models.is_empty());
+    gate.release();
+    let settled = next_settled(&mut events).await;
+    assert_eq!(settled.status, HarnessModelStatus::Ready);
+    assert_eq!(settled.models[0].id, "fake-model");
+    assert!(settled.models[0].is_default);
 }
 
 #[tokio::test]
