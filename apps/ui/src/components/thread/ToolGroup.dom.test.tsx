@@ -130,10 +130,11 @@ describe("tool calls in a turn", () => {
 
     fireEvent.click(fold);
     expect(fold.getAttribute("aria-expanded")).toBe("true");
-    // Each call is named by what it did, and says it opens a dialog.
+    // Each call is named by what it did, and opens in place.
     const reads = screen.getAllByRole("button", { name: /Read target/ });
     expect(reads).toHaveLength(2);
-    expect(reads[0]?.getAttribute("aria-haspopup")).toBe("dialog");
+    expect(reads[0]?.getAttribute("aria-expanded")).toBe("false");
+    expect(reads[0]?.hasAttribute("aria-haspopup")).toBe(false);
   });
 
   it("keeps each run between the messages it came between", () => {
@@ -154,14 +155,66 @@ describe("tool calls in a turn", () => {
     expect(screen.getByRole("button", { name: /^2 tool calls/ })).toBeTruthy();
   });
 
-  it("opens a call's input and output in a modal", () => {
+  it("opens a call's input and output in place, under its row", () => {
     show(turn([call("t1", "Grep")]));
 
-    fireEvent.click(screen.getByRole("button", { name: /Grep target/ }));
-    const dialog = screen.getByRole("dialog");
-    expect(within(dialog).getByText("Input")).toBeTruthy();
-    expect(dialog.textContent).toContain('"path": "/work/t1.ts"');
-    expect(dialog.textContent).toContain("output of t1");
+    const row = screen.getByRole("button", { name: /Grep target/ });
+    fireEvent.click(row);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(row.getAttribute("aria-expanded")).toBe("true");
+    const detail = screen.getByRole("region", { name: /Grep target/ });
+    expect(row.getAttribute("aria-controls")).toBe(detail.id);
+    // Each field is a name and its value, never the input's raw JSON.
+    expect(within(detail).getByText("path")).toBeTruthy();
+    expect(within(detail).getByText("/work/t1.ts")).toBeTruthy();
+    expect(detail.textContent).not.toContain("{");
+    expect(detail.textContent).toContain("output of t1");
+
+    fireEvent.click(row);
+    expect(row.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByRole("region")).toBeNull();
+  });
+
+  it("names a tool in words and never shows raw JSON on its row", () => {
+    show(
+      turn([
+        call("t1", "ScheduleWakeup", {
+          // A call recorded before the daemon summarised unknown tools.
+          summary: '{"delaySeconds":1200,"noop":true,"prompt":"Check CI for the PR"}',
+          input: { delaySeconds: 1200, noop: true, prompt: "Check CI for the PR" },
+        }),
+        say("m1", "Waiting."),
+        call("t2", "mcp__github__create_issue", {
+          summary: "Flaky auth test",
+          input: { title: "Flaky auth test" },
+        }),
+      ]),
+    );
+
+    const wakeup = screen.getByRole("button", { name: /Schedule wakeup/ });
+    expect(wakeup.querySelector(".verb")?.textContent).toBe("Schedule wakeup");
+    expect(wakeup.querySelector(".tgt")?.textContent).toBe("Check CI for the PR");
+    expect(wakeup.textContent).not.toContain("{");
+
+    const mcp = screen.getByRole("button", { name: /Create issue/ });
+    expect(mcp.querySelector(".verb")?.textContent).toBe("Create issue");
+    // The exact name, with its server, is in the details.
+    fireEvent.click(mcp);
+    expect(screen.getByRole("region").textContent).toContain("mcp__github__create_issue");
+  });
+
+  it("marks a running call without the agent's orb", () => {
+    const { container } = show(
+      turn([call("t1", "Bash", { status: "running", completed_at: null, output: null })]),
+    );
+    const row = screen.getByRole("button", { name: /Bash target/ });
+    expect(row.hasAttribute("data-running")).toBe(true);
+    // The orb belongs to the agent's live line; a tool row has a still icon.
+    expect(row.querySelector("canvas")).toBeNull();
+    expect(row.querySelector(".st svg")).toBeTruthy();
+    expect(row.textContent).toContain("running");
+    fireEvent.click(row);
+    expect(container.querySelector(".q-tool-io-none")?.textContent).toBe("No output yet.");
   });
 
   it("leaves only the agent's words when tool calls are hidden", () => {

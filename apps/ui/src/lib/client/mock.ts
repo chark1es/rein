@@ -369,6 +369,7 @@ function buildHistory(thread: ThreadSummary): Event[] {
           tool_call_id: "tool_a_read",
           name: "Read",
           summary: "src/auth/session.test.ts",
+          input: { file_path: "src/auth/session.test.ts" },
           output:
             '  1  import { describe, it, expect, beforeAll, vi } from "vitest";\n  2  import { createPool } from "../db/pool";\n  3  import { verifySession } from "./session";\n  …\n 41    it("expires at the boundary", async () => {\n 42      vi.advanceTimersByTime(30_000);\n (142 lines, showing 4)',
           started_at: iso(-7_900),
@@ -383,6 +384,7 @@ function buildHistory(thread: ThreadSummary): Event[] {
           tool_call_id: "tool_a_grep",
           name: "Search",
           summary: "useFakeTimers|Date.now  in src/ tests/",
+          input: { pattern: "useFakeTimers|Date.now", path: "src/ tests/", output_mode: "content" },
           output:
             "src/auth/session.test.ts:12   vi.useFakeTimers();\nsrc/db/pool.ts:28              const openedAt = Date.now();\ntests/setup.ts:9               beforeAll(() => vi.useFakeTimers());",
           started_at: iso(-7_500),
@@ -398,6 +400,7 @@ function buildHistory(thread: ThreadSummary): Event[] {
           tool_call_id: "tool_a_setup",
           name: "Read",
           summary: "tests/setup.ts",
+          input: { file_path: "tests/setup.ts" },
           output: "  9  beforeAll(() => vi.useFakeTimers());",
           started_at: iso(-7_200),
           completed_at: iso(-7_100),
@@ -417,6 +420,13 @@ function buildHistory(thread: ThreadSummary): Event[] {
           tool_call_id: "tool_a_edit_setup",
           name: "Edit",
           summary: "tests/setup.ts",
+          input: {
+            file_path: "tests/setup.ts",
+            old_string: "beforeAll(() => vi.useFakeTimers());",
+            new_string:
+              'vi.useFakeTimers({ now: new Date("2026-01-01T00:00:00Z") });\nbeforeAll(() => vi.setSystemTime(Date.now()));',
+          },
+          output: "The file tests/setup.ts has been updated.",
           started_at: iso(-7_000),
           completed_at: iso(-6_500),
           stats: { kind: "diff", added: 4, removed: 1 },
@@ -466,6 +476,7 @@ function buildHistory(thread: ThreadSummary): Event[] {
           tool_call_id: "tool_b_grep",
           name: "Grep",
           summary: '"reconnect|since_seq"',
+          input: { pattern: "reconnect|since_seq", path: "crates/" },
           stats: { kind: "matches", count: 11, unit: "matches" },
         }),
       },
@@ -477,6 +488,7 @@ function buildHistory(thread: ThreadSummary): Event[] {
           tool_call_id: "tool_b_read",
           name: "Read",
           summary: "crates/rein-transport/src/session.rs · 318 lines",
+          input: { file_path: "crates/rein-transport/src/session.rs" },
           status: "running",
           completed_at: null,
           started_at: iso(-2_000),

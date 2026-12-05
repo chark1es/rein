@@ -4001,3 +4001,37 @@ commits…", "Checking providers…"). The owner asked for skeletons and a clean
 Rejected: a JS `useDelayedFlag` hook per region (state and timers in every page for what CSS
 does alone); a shimmer gradient (DESIGN.md allows only the opacity pulse); one generic block
 per region (it jumps when the real rows arrive).
+
+## ADR-073: Tool calls read like T3 Code's work log, and their summaries are words
+
+A running tool call showed the same `thinking-orbs` "solving" orb as the agent's own live line,
+so the two could not be told apart, and a finished call kept a check mark that read as status
+noise. Opening a call put its input and output in a large modal with headings and a facts line.
+A tool rein had no summary rule for (an MCP tool, Claude Code's `ScheduleWakeup`) was summarised
+as its input's raw JSON, cut at 140 characters, and the UI cut the name at nine letters, so a row
+read `Schedule{"delaySeconds":1200,"noop":true,…`.
+
+Tool rows follow T3 Code's work log. Each row leads with a still icon for the kind of tool (run,
+read, edit, search, web, agent, plan, think, MCP, other, read from the name), then the name as
+words ("Schedule wakeup", "Create issue" for `mcp__github__create_issue`), the summary and the
+measured result. A finished call has no status glyph; a failed one turns its icon red and its
+meta says so. A running call's words carry a narrow highlight that crosses them in steps (T3's
+`live-tool-shine`); under reduced motion or forced colours it is still and the meta says
+"running". The orb stays the agent's alone.
+
+Opening a call shows its input and output in place, in one bounded mono well under the row:
+the input as field and value (never JSON), a hairline, the output, and the exact tool name when
+the row's words differ from it. The row keeps its place in the thread, the output follows new
+lines while the call runs, and an open row stays open when the virtualised stream remounts it.
+This replaces the modal from #152.
+
+Summaries are built in `rein-harness::tool_summary`: each harness keeps its own rules for the
+tools it knows, and anything else gives the input's most telling string field (`description`,
+`prompt`, `query`, `command`, a path, `url`, `pattern`, …, then any string), on one line and cut
+to 140 characters, or nothing. The UI applies the same rule to a summary that still looks like
+JSON, so calls recorded before this change read as words too.
+
+Rejected: keeping the modal and only tightening it (it hides the thread it explains, and DESIGN.md
+already described an in-place well); a spinner or pulsing dot for a running call (the user asked
+for no dot, and a second spinning thing next to the orb is the confusion being fixed); sending a
+display label from the daemon (the name is the harness's fact; how it reads is the UI's job).

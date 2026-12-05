@@ -1,0 +1,70 @@
+import { describe, expect, it } from "vitest";
+
+import type { ToolCall } from "@/gen";
+import { inputFields, toolKind, toolLabel, toolSummary } from "./toolPresentation";
+
+function call(extra: Partial<ToolCall>): ToolCall {
+  return {
+    tool_call_id: "t1",
+    name: "Tool",
+    status: "completed",
+    summary: "",
+    input: null,
+    output: null,
+    started_at: "2026-01-01T00:00:00Z",
+    completed_at: "2026-01-01T00:00:01Z",
+    ...extra,
+  };
+}
+
+describe("tool presentation", () => {
+  it("names a tool in words, whole", () => {
+    expect(toolLabel("ScheduleWakeup")).toBe("Schedule wakeup");
+    expect(toolLabel("read_file")).toBe("Read file");
+    expect(toolLabel("WebSearch")).toBe("Web search");
+    expect(toolLabel("TodoWrite")).toBe("Todo write");
+    expect(toolLabel("LS")).toBe("LS");
+    expect(toolLabel("HTTPRequest")).toBe("HTTP request");
+    expect(toolLabel("Bash")).toBe("Bash");
+    expect(toolLabel("mcp__github__create_issue")).toBe("Create issue");
+  });
+
+  it("reads the kind of work from the name", () => {
+    expect(toolKind("Bash")).toBe("run");
+    expect(toolKind("exec_command")).toBe("run");
+    expect(toolKind("Read")).toBe("read");
+    expect(toolKind("Edit")).toBe("edit");
+    expect(toolKind("apply_patch")).toBe("edit");
+    expect(toolKind("Grep")).toBe("search");
+    expect(toolKind("WebSearch")).toBe("web");
+    expect(toolKind("Task")).toBe("agent");
+    expect(toolKind("TodoWrite")).toBe("plan");
+    expect(toolKind("mcp__github__get_me")).toBe("mcp");
+    expect(toolKind("ScheduleWakeup")).toBe("other");
+  });
+
+  it("never shows raw JSON as a summary", () => {
+    expect(toolSummary(call({ summary: "src/a.ts" }))).toBe("src/a.ts");
+    expect(toolSummary(call({ summary: "  two\n lines " }))).toBe("two lines");
+    const legacy = call({
+      summary: '{"delaySeconds":1200,"noop":true,"prompt":"Check CI…',
+      input: { delaySeconds: 1200, noop: true, prompt: "Check CI for the PR" },
+    });
+    expect(toolSummary(legacy)).toBe("Check CI for the PR");
+    expect(toolSummary(call({ summary: '{"n":1}', input: { n: 1 } }))).toBe("");
+    expect(toolSummary(call({ summary: "[1,2]", input: null }))).toBe("");
+  });
+
+  it("lists an object input as fields and anything else as text", () => {
+    expect(inputFields({ path: "/a", depth: 2, skip: null, empty: "" })).toEqual({
+      kind: "fields",
+      fields: [
+        ["path", "/a"],
+        ["depth", "2"],
+      ],
+    });
+    expect(inputFields("ls -la")).toEqual({ kind: "text", text: "ls -la" });
+    expect(inputFields(null)).toBeNull();
+    expect(inputFields({})).toBeNull();
+  });
+});

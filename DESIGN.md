@@ -297,9 +297,9 @@ Every command is ⌘ (Ctrl on Windows and Linux) plus a key, with optional ⇧ o
 | ease-in | `cubic-bezier(0.4, 0, 1, 1)` | exits |
 
 - One authored moment: **resolving an approval**. The card fades and drops 6 px over 180 ms, then collapses to a one-line receipt with Undo. Nothing else on the screen moves.
-- Live motion is limited to the orb (1.4 s orbit), the streaming caret (1 s blink), and the skeleton pulse (1.6 s, opacity only).
+- Live motion is limited to the orb (1.4 s orbit), the streaming caret (1 s blink), the skeleton pulse (1.6 s, opacity only), and a running tool call's word sweep (a 4.5 rem highlight crossing the label in 30 steps over 2.2 s). The orb means the agent; a tool call never uses it.
 - Skeletons appear only after 180 ms, so a fast load never flashes, and take the shape of the rows they stand in for. A loading region never shows a sentence such as "Loading…"; its name is a visually hidden label (ADR-072).
-- `prefers-reduced-motion: reduce` sets every duration to 1 ms and stops all animation. Orbs show a static frame with the particle at 50°, the caret stays solid, and skeletons sit at 70% opacity. Information never depends on motion.
+- `prefers-reduced-motion: reduce` sets every duration to 1 ms and stops all animation. Orbs show a static frame with the particle at 50°, the caret stays solid, skeletons sit at 70% opacity, and a running tool call's words sit still while its meta says "running". Information never depends on motion.
 
 ## Components
 
@@ -311,7 +311,7 @@ Every command is ⌘ (Ctrl on Windows and Linux) plus a key, with optional ⇧ o
 
 **Thread header.** Title (15/600), one provenance line, the state (orb or glyph plus a word), then the view-specific actions (Stop while a turn runs, then the overflow menu with Pin, Settle or Un-settle, Snooze or Wake and Auto-settle behavior), a hairline divider, and the fixed view cluster: `Thread | IDE` segment, Terminal, and Right panel. The cluster is always at the right edge, so it doesn't move between views. When the sidebar is hidden, show-sidebar and new-thread buttons lead the header. Below 820 px of main width the model drops from the provenance line, and below 640 px the branch drops too.
 
-**Stream.** User messages are a right-aligned `fill` bubble with attachments and time beneath. Agent turns start with a small header (harness blobatar, "Claude Code on atlas · 12:03") and no bubble. Tool calls are 28 px rows (status glyph, verb, mono target, measured result) that expand into a bounded mono output well. A change set is the one bordered block in the stream: a header with totals and Review, file rows, and the first hunk inline. A delegated subagent appears as one bordered row that links into the tree. The live tail ends with a caret and a quiet "Writing · 61 tok/s" line.
+**Stream.** User messages are a right-aligned `fill` bubble with attachments and time beneath. Agent turns start with a small header (harness blobatar, "Claude Code on atlas · 12:03") and no bubble. Tool calls are 28 px rows in T3 Code's work-log style (a still icon for the kind of tool, its name as words, a one-line mono target, the measured result) that open in place into a bounded mono well: the input as field and value, a hairline, then the output. A finished call has no status glyph, a failed one turns its icon red and says "failed", and a running one sweeps its words (never the orb). A row never shows raw JSON. A change set is the one bordered block in the stream: a header with totals and Review, file rows, and the first hunk inline. A delegated subagent appears as one bordered row that links into the tree. The live tail ends with a caret and a quiet "Writing · 61 tok/s" line.
 
 **Approval card.** It sits above the composer and contains a shield icon, "Codex on orion wants to run a command", provenance (subagent, folder, worktree), the exact command in a mono well, "Always allow ▾" on the left, and Deny and Approve on the right with shortcuts. It is never a modal. Offline, it stays visible with disabled actions and the sentence "Reconnect to approve or deny. Nothing runs until you do."
 

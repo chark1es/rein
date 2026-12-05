@@ -4,7 +4,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import type { ThreadSummary, ToolCall } from "@/gen";
-import { glyphForThread, glyphForToolStatus } from "@/lib/agent";
+import { glyphForThread } from "@/lib/agent";
 import { formatCost, formatTokens, toolStatsLabel } from "@/lib/format";
 import { i18n, setLocalePreference } from "@/lib/i18n";
 import { getState, rewindRefusal, store } from "@/lib/store/appStore";
@@ -129,7 +129,6 @@ describe("the thread view in another language", () => {
         .label,
     ).toBe("已完成 · 未读");
     expect(glyphForThread(summary, false).label).toBe("主机无法连接");
-    expect(glyphForToolStatus("denied").label).toBe("已拒绝");
 
     await setLocalePreference("ja");
     expect(glyphForThread({ ...summary, agent_state: "running_tool" }, true, "Bash").label).toBe(
