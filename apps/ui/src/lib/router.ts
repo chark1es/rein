@@ -50,14 +50,31 @@ export function routePath(route: Route): string {
   }
 }
 
+/**
+ * The path the app is served under, without a trailing slash: "" for the
+ * apps, "/demo" when the website embeds the mock build under `/demo/`.
+ */
+const BASE = (import.meta.env.BASE_URL ?? "/").replace(/\/+$/, "");
+
+/** Strips the serving base so routes stay base-independent. */
+export function stripBase(pathname: string): string {
+  if (!BASE) return pathname;
+  if (pathname === BASE) return "/";
+  return pathname.startsWith(`${BASE}/`) ? pathname.slice(BASE.length) : pathname;
+}
+
+function withBase(path: string): string {
+  return BASE ? `${BASE}${path === "/" ? "/" : path}` : path;
+}
+
 export function readRoute(): Route {
   if (typeof window === "undefined") return { kind: "inbox" };
-  return parseRoute(window.location.pathname);
+  return parseRoute(stripBase(window.location.pathname));
 }
 
 export function pushRoute(route: Route): void {
   if (typeof window === "undefined") return;
-  const path = routePath(route);
+  const path = withBase(routePath(route));
   if (window.location.pathname === path) return;
   // Keep boot parameters such as `?token=` and `?daemon=` across navigation;
   // the desktop shell and the e2e harness both rely on them.
@@ -67,7 +84,7 @@ export function pushRoute(route: Route): void {
 /** Rewrite the current entry, e.g. when a temp thread id resolves to the real one. */
 export function replaceRoute(route: Route): void {
   if (typeof window === "undefined") return;
-  const path = routePath(route);
+  const path = withBase(routePath(route));
   if (window.location.pathname === path) return;
   window.history.replaceState({}, "", `${path}${window.location.search}`);
 }

@@ -4330,6 +4330,11 @@ class MockDaemon {
         this.ok(id, { type: "ack" });
         return;
       }
+      case "pending_approvals": {
+        // No shared calls wait on this machine in the demo.
+        this.ok(id, { type: "mcp_approvals", approvals: [] });
+        return;
+      }
       case "list_tools": {
         const tools = MOCK_MCP_TOOLS[request.name] ?? [];
         this.ok(id, { type: "mcp_tools", server: request.name, tools });

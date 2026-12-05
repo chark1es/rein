@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>rein — one inbox for every coding agent</title>
+    <meta name="description" content="Run Claude Code, Codex, OpenCode and Antigravity on machines you own, and supervise every thread from your desk or your phone." />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#fcfcfd" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#16171a" media="(prefers-color-scheme: dark)" />
+    <meta property="og:title" content="rein — one inbox for every coding agent" />
+    <meta property="og:description" content="Run Claude Code, Codex, OpenCode and Antigravity on machines you own, and supervise every thread from your desk or your phone." />
+    <meta property="og:type" content="website" />
+    <meta property="og:image" content="/shots/hero-dark.webp" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <script>
+      var t = null;
+      try {
+        t = localStorage.getItem("rein.site.theme");
+      } catch {}
+      if (t === "dark" || t === "light") document.documentElement.classList.add(t);
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/home/main.tsx"></script>
+  </body>
+</html>

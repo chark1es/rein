@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Terms of use · rein</title>
+    <meta name="description" content="The terms for using rein, the hosted relay at rein.spwnd.dev and this website." />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#fcfcfd" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#16171a" media="(prefers-color-scheme: dark)" />
+    <meta property="og:title" content="Terms of use · rein" />
+    <meta property="og:description" content="The terms for using rein, the hosted relay at rein.spwnd.dev and this website." />
+    <meta property="og:type" content="website" />
+    <meta property="og:image" content="/shots/hero-dark.webp" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <script>
+      var t = null;
+      try {
+        t = localStorage.getItem("rein.site.theme");
+      } catch {}
+      if (t === "dark" || t === "light") document.documentElement.classList.add(t);
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/legal/terms.tsx"></script>
+  </body>
+</html>
