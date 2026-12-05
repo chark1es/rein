@@ -58,9 +58,10 @@
     "acpAgents": "エージェント",
     "agentFixedNoChat": "専用のフォルダーで動作するため、チャットは開始できません",
     "agent": {
-      "readingModels": "エージェントのモデルを読み取っています…",
       "probeFailed": "{{error}} モデルを入力するか、`default` のままにしてください。",
-      "theAgent": "エージェント"
+      "theAgent": "エージェント",
+      "picksOwnModel": "{{name}} はモデルを公開せず、自分でモデルを選びます。",
+      "agentPicks": "エージェントがモデルを選びます"
     },
     "thinking": {
       "effort": "強度",

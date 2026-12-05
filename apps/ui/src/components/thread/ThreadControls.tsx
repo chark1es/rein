@@ -14,6 +14,7 @@ import { useThreadSettings } from "@/features/threads/settings";
 import type { HarnessKind, HarnessModel, ThreadSummary } from "@/gen";
 import { harnessLabel, threadHarnessLabel } from "@/lib/entities";
 import { formatList } from "@/lib/i18n";
+import { HARNESS_DEFAULT_MODEL, isModelPlaceholder } from "@/lib/models";
 import {
   pushToast,
   setThreadFast,
@@ -90,7 +91,7 @@ function providerGroups(
  * hides the row unless Fast is already on, so it can be turned off.
  */
 export function ThreadControls({ summary }: { summary: ThreadSummary }) {
-  const { t } = useTranslation(["composer", "common", "thread", "settings"]);
+  const { t } = useTranslation(["composer", "common", "thread", "settings", "dialogs"]);
   useProxyCatalog();
   useHarnessVersions();
   useAcpAgents();
@@ -258,7 +259,17 @@ export function ThreadControls({ summary }: { summary: ThreadSummary }) {
       ),
       ...(disabledHint ? { disabled: true, disabledHint } : {}),
       loading: entry.installed && detecting("acp", entry.id),
-      status: <ModelStatus harness="acp" agentId={entry.id} name={label} quietWhileDetecting />,
+      // An agent that names no models picks its own: it is chosen as it is.
+      ...(entry.installed &&
+      !detecting("acp", entry.id) &&
+      list.length === 0 &&
+      entry.models.length === 0
+        ? { picksOwnModel: t("dialogs:newThread.agent.picksOwnModel", { name: label }) }
+        : {
+            status: (
+              <ModelStatus harness="acp" agentId={entry.id} name={label} quietWhileDetecting />
+            ),
+          }),
     });
   }
   const mode = summary.runtime_mode ?? "approval_required";
@@ -288,16 +299,27 @@ export function ThreadControls({ summary }: { summary: ThreadSummary }) {
         label={t("controls.model")}
         providers={providers}
         provider={providerKey}
-        value={model}
+        // A thread still on the placeholder with nothing to show it as: an
+        // agent that names no models runs on its own pick; a harness whose
+        // list is still read shows a skeleton; else (a routed list, which
+        // marks no default) it asks for a model, as its next start will.
+        value={isModelPlaceholder(model) ? "" : model}
+        placeholder={
+          summary.harness === "acp"
+            ? t("dialogs:newThread.agent.agentPicks")
+            : t("common:models.choose")
+        }
+        loading={isModelPlaceholder(model) && own.loading === true}
         onPick={(key, picked) => {
           const next = picked.trim();
-          if (!next) return false;
           if (key === providerKey) {
-            if (next !== summary.model) void setThreadModel(summary.thread_id, next);
+            if (next && next !== summary.model) void setThreadModel(summary.thread_id, next);
             return;
           }
           const target = providers.find((entry) => entry.key === key);
           if (!target || target.disabled) return false;
+          // Only an agent that picks its own model is chosen without one.
+          if (!next && !target.picksOwnModel) return false;
           const option = target.groups
             .flatMap((group) => group.options)
             .find((candidate) => candidate.id === next);
@@ -305,8 +327,8 @@ export function ThreadControls({ summary }: { summary: ThreadSummary }) {
             harness: target.harness,
             agentId: key.startsWith("acp:") ? key.slice(4) : null,
             label: target.label,
-            model: next,
-            modelLabel: option?.label ?? next,
+            model: next || HARNESS_DEFAULT_MODEL,
+            modelLabel: next ? (option?.label ?? next) : t("thread:switchProvider.ownModel"),
           });
         }}
         efforts={efforts}

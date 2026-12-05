@@ -37,7 +37,7 @@ import { useEffortChoice } from "@/features/models/effortChoice";
 import { ModelStatus, useModelStatus } from "@/features/models/ModelField";
 import { modelOptions } from "@/features/models/ModelPicker";
 import { type ModelProvider, ModelSelector } from "@/features/models/ModelSelector";
-import { useModelChoice } from "@/features/models/modelChoice";
+import { modelToSend, useModelChoice } from "@/features/models/modelChoice";
 import {
   catalogKey,
   detectedModel,
@@ -54,7 +54,12 @@ import { DEFAULT_NEW_THREAD_WORKSPACE, drafts } from "@/lib/drafts";
 import { HARNESS_LABELS } from "@/lib/entities";
 import { projectName } from "@/lib/grouping";
 import { hostEnabled } from "@/lib/host-switch";
-import { detectedHarnesses, HARNESS_THINKING } from "@/lib/models";
+import {
+  detectedHarnesses,
+  HARNESS_DEFAULT_MODEL,
+  HARNESS_THINKING,
+  isModelPlaceholder,
+} from "@/lib/models";
 import { NewThreadDraftSession, type NewThreadDraftSnapshot } from "@/lib/newThreadDraft";
 import {
   clearPendingDraftStart,
@@ -201,11 +206,11 @@ export function NewThreadView() {
   // itself, and the picker offers no "Default" placeholder.
   const modelTarget = (nextHarness: HarnessKind, nextAgent: string | null) =>
     `${open ? "open" : "closed"}|${boundHost}|${nextHarness}|${nextAgent ?? ""}`;
-  const { model, pick: setModel } = useModelChoice(
-    harness,
-    harness === "acp" ? agentId : null,
-    modelTarget(harness, agentId),
-  );
+  const {
+    model,
+    picked: modelPicked,
+    pick: setModel,
+  } = useModelChoice(harness, harness === "acp" ? agentId : null, modelTarget(harness, agentId));
   const catalogs = useModels((value) => value.catalogs);
   const modelsLoaded = useModels((value) => value.loaded);
   const modelsError = useModels((value) => value.error);
@@ -448,7 +453,15 @@ export function NewThreadView() {
   const agentModels = acpModelChoices(probe, probeFailed, selectedAgent?.models);
   const modelIds = [
     ...new Set([...detected.map((entry) => entry.id), ...(harness === "acp" ? agentModels : [])]),
-  ];
+  ].filter((id) => !isModelPlaceholder(id));
+  // A configured agent that names no models picks its own: it can still be
+  // chosen and started, with no model sent (no row stands in for one).
+  const agentPicksModel =
+    harness === "acp" &&
+    selectedAgent?.installed === true &&
+    !probing &&
+    modelIds.length === 0 &&
+    !isDetecting("acp", agentId);
   const modelStatus = useModelStatus(
     harness,
     harness === "acp" ? agentId : null,
@@ -478,7 +491,7 @@ export function NewThreadView() {
       : undefined;
   const efforts = threadEffortChoices(harness, undefined, modelEfforts, agentEfforts);
   // The level starts on the one the chosen model reports as its default.
-  const [reasoningEffort, setReasoningEffort] = useEffortChoice(
+  const [reasoningEffort, setReasoningEffort, effortPicked] = useEffortChoice(
     efforts,
     detectedModel(detected, model.trim())?.default_effort ?? null,
   );
@@ -629,7 +642,7 @@ export function NewThreadView() {
               : t("newThread.installHarnessFirst")
             : !preset
               ? t("newThread.chooseFirst")
-              : !model.trim()
+              : !model.trim() && !agentPicksModel
                 ? t("common:models.chooseFirst")
                 : !prompt.trim() && attachments.attachments.length === 0
                   ? t("newThread.describeFirst")
@@ -731,7 +744,7 @@ export function NewThreadView() {
     const session = draftSession();
     const draft = session.submission(target() || CHAT_DRAFT_SLOT);
     if (!draft || !hostEligible(draft.host)) return;
-    if (!model.trim()) return;
+    if (!model.trim() && !agentPicksModel) return;
     if (!draft.text.trim() && attachments.attachments.length === 0) return;
     // The press's snapshot: the slot (`draft`, above) and the tray's chips,
     // confirmed with the daemon (awaited: a draft left idle past the recheck
@@ -756,11 +769,17 @@ export function NewThreadView() {
       // Files/Changes must name where the agent really runs. A chat's folder
       // is made by the daemon.
       workspacePath: chat ? "" : (fixedWorkspace ?? draft.workspace),
-      model: model.trim(),
+      // Only what the person picked is sent; an untouched form leaves the
+      // model and level to the harness's own configuration (see
+      // `modelToSend`), as does an agent that names no models.
+      model:
+        agentPicksModel && !model.trim()
+          ? HARNESS_DEFAULT_MODEL
+          : modelToSend(model, modelPicked, detected),
       prompt: draft.text.trim(),
       attachments: sent.attachments,
       runtimeMode,
-      reasoningEffort,
+      reasoningEffort: effortPicked ? reasoningEffort : null,
       fast,
       worktree: worktree ? (worktreeBranch.trim() === "" ? true : worktreeBranch.trim()) : null,
       startFromOrigin: worktree && origin,
@@ -879,18 +898,29 @@ export function NewThreadView() {
         : agentCannotChat(agent)
           ? t("newThread.agentFixedNoChat")
           : undefined;
+      const options = modelOptions(ids, list);
+      // Its handshake names its models: placeholder rows while it is read.
+      const loading =
+        agent.installed && (probingAgents[agent.id] === true || isDetecting("acp", agent.id));
       return {
         key,
         harness: "acp",
         label: agent.name,
-        groups: [{ key: "harness", label: "", options: modelOptions(ids, list) }],
+        groups: [{ key: "harness", label: "", options }],
         ...(disabledHint ? { disabled: true, disabledHint } : {}),
-        // Its handshake names its models: placeholder rows while it is read.
-        loading:
-          agent.installed && (probingAgents[agent.id] === true || isDetecting("acp", agent.id)),
-        status: (
-          <ModelStatus harness="acp" agentId={agent.id} name={agent.name} quietWhileDetecting />
-        ),
+        loading,
+        ...(agent.installed && !loading && options.length === 0
+          ? { picksOwnModel: t("newThread.agent.picksOwnModel", { name: agent.name }) }
+          : {
+              status: (
+                <ModelStatus
+                  harness="acp"
+                  agentId={agent.id}
+                  name={agent.name}
+                  quietWhileDetecting
+                />
+              ),
+            }),
       };
     }),
   ];
@@ -908,7 +938,13 @@ export function NewThreadView() {
     >
       <ModelSelector
         label={t("fields.model")}
-        placeholder={providers.length > 0 ? t("common:models.choose") : t("newThread.noHarness")}
+        placeholder={
+          agentPicksModel
+            ? t("newThread.agent.agentPicks")
+            : providers.length > 0
+              ? t("common:models.choose")
+              : t("newThread.noHarness")
+        }
         // While the harnesses are read, a skeleton stands in for the model.
         loading={installed === null}
         providers={providers}

@@ -193,6 +193,7 @@
     "starShort": "Add to favorites",
     "unstarShort": "Remove from favorites",
     "noFavoritesHere": "No favorites here yet.",
-    "loadingModels": "Reading {{provider}} models"
+    "loadingModels": "Reading {{provider}} models",
+    "useProvider": "Use {{provider}}"
   }
 }

@@ -1,7 +1,7 @@
 import { useState } from "react";
 
 import type { HarnessKind, HarnessModel } from "@/gen";
-import { isModelPlaceholder } from "@/lib/models";
+import { HARNESS_DEFAULT_MODEL, isModelPlaceholder } from "@/lib/models";
 
 import { useHarnessModels } from "./modelStore";
 
@@ -40,6 +40,28 @@ export function realModels(models: readonly HarnessModel[]): HarnessModel[] {
 export function preferredModel(models: readonly HarnessModel[]): string {
   const offered = realModels(models);
   return (offered.find((model) => model.is_default) ?? offered[0])?.id ?? "";
+}
+
+/**
+ * The model a form sends for `model`.
+ *
+ * A model the person picked is sent as it is. A form they did not touch shows
+ * the harness's reported default but sends the placeholder instead, so the
+ * harness resolves its own configuration when the session starts: what a
+ * probe cannot see (a model set only in a project's Claude Code settings) and
+ * what changed since the list was read still apply. A list that marks no
+ * default (a proxy catalogue, a harness that names none) sends the model shown,
+ * since that is what the form says will run.
+ */
+export function modelToSend(
+  model: string,
+  picked: boolean,
+  models: readonly HarnessModel[],
+): string {
+  const trimmed = model.trim();
+  if (picked || trimmed === "") return trimmed;
+  const marked = realModels(models).find((entry) => entry.is_default)?.id;
+  return marked === trimmed ? HARNESS_DEFAULT_MODEL : trimmed;
 }
 
 /**

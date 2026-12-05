@@ -42,9 +42,12 @@ describe("new-thread thinking level", () => {
       },
     );
     expect(result.current[0]).toBe("medium");
+    // Shown, not chosen: a form leaves it to the harness.
+    expect(result.current[2]).toBe(false);
 
     act(() => result.current[1]("high"));
     expect(result.current[0]).toBe("high");
+    expect(result.current[2]).toBe(true);
 
     // A model that drops the choice starts on its own default.
     rerender({ efforts: ["low", "xhigh"], preferred: "xhigh" });

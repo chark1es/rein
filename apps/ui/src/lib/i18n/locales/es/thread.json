@@ -229,7 +229,8 @@
     "body": "El siguiente turno inicia una nueva sesión de {{harness}} con {{model}} y continúa a partir de un traspaso de esta conversación. Los ajustes que {{harness}} no ofrece vuelven a sus valores predeterminados.",
     "confirm": "Cambiar",
     "notInstalled": "{{harness}} no está instalado en este equipo.",
-    "betweenTurns": "Cambia de proveedor cuando termine el turno y no haya nada en cola."
+    "betweenTurns": "Cambia de proveedor cuando termine el turno y no haya nada en cola.",
+    "ownModel": "el modelo que elija"
   },
   "panel": {
     "label": "Panel del hilo",

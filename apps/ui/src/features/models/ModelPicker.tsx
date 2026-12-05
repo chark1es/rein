@@ -101,8 +101,13 @@ export function ModelPickerList({
   const [query, setQuery] = useState("");
   const typed = query.trim();
   const exact = groups.some((group) => group.options.some((option) => option.id === typed));
+  // A placeholder (`default`) is no model id, so it is never offered as one.
   const customs =
-    allowCustom && typed && !exact ? (groups.length > 0 ? groups : [{ key: "", label: "" }]) : [];
+    allowCustom && typed && !exact && !isModelPlaceholder(typed)
+      ? groups.length > 0
+        ? groups
+        : [{ key: "", label: "" }]
+      : [];
   const total = groups.reduce((count, group) => count + group.options.length, 0);
 
   const pick = (item: string) => {

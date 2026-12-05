@@ -190,6 +190,7 @@
     "starShort": "お気に入りに追加",
     "unstarShort": "お気に入りから削除",
     "noFavoritesHere": "ここにはまだお気に入りがありません。",
-    "loadingModels": "{{provider}} のモデルを読み込み中"
+    "loadingModels": "{{provider}} のモデルを読み込み中",
+    "useProvider": "{{provider}} を使う"
   }
 }

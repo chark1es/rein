@@ -3,6 +3,7 @@ import { type KeyboardEvent, type ReactNode, useEffect, useRef, useState } from 
 import { useTranslation } from "react-i18next";
 
 import { HarnessIcon } from "@/components/thread/HarnessIcon";
+import { Button } from "@/components/ui/button";
 import { Kbd, shortcut } from "@/components/ui/kbd";
 import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from "@/components/ui/popover";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
@@ -40,6 +41,12 @@ export type ModelProvider = {
   disabledHint?: string;
   /** Its first list is still being read: placeholder rows stand in for it. */
   loading?: boolean;
+  /**
+   * It names no models and picks its own (a configured agent that lists
+   * none): this sentence stands where the list would, and the provider is
+   * chosen as it is, with no model (`onPick` gets `""`).
+   */
+  picksOwnModel?: string;
   /** Under the list while this provider is shown: detection status, Refresh. */
   status?: ReactNode;
 };
@@ -414,6 +421,22 @@ export function ModelSelector({
                     </div>
                   ) : null}
                 </ListSkeleton>
+              ) : shown?.picksOwnModel &&
+                shown.groups.every((group) => group.options.length === 0) ? (
+                <div className="m-auto flex max-w-64 flex-col items-center gap-2 px-4 text-center">
+                  <p className="m-0 text-xs text-muted-foreground">{shown.picksOwnModel}</p>
+                  {shown.key === provider ? null : (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      disabled={shown.disabled === true}
+                      onClick={() => void pick(shown.key, "", "harness")}
+                    >
+                      {t("composer:picker.useProvider", { provider: shown.label })}
+                    </Button>
+                  )}
+                </div>
               ) : shown ? (
                 <>
                   <ModelPickerList

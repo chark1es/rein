@@ -24,18 +24,22 @@ export function keptEffort(current: EffortLevel, offered: readonly string[]): Ef
 /**
  * The thinking level a new-thread form will start with.
  *
- * It starts on `preferred`, the level the chosen model reports as its default
+ * It shows `preferred`, the level the chosen model reports as its default
  * (when it is offered), and keeps the person's choice while the offered
  * levels still include it; a new model whose levels drop the choice starts
  * over on its own default. The level is derived while rendering, so a model
  * that does not offer the old choice never renders with it.
+ *
+ * `picked` says whether the level shown is the person's choice. A form sends
+ * only a picked level; the default it shows is left to the harness, which
+ * resolves its own configuration (Codex's `model_reasoning_effort`, say).
  */
 export function useEffortChoice(
   efforts: readonly string[],
   preferred?: string | null,
-): [level: EffortLevel, choose: (level: EffortLevel) => void] {
+): [level: EffortLevel, choose: (level: EffortLevel) => void, picked: boolean] {
   const [held, setHeld] = useState<EffortLevel>(null);
   const kept = keptEffort(held, efforts);
   if (kept !== held) setHeld(kept);
-  return [kept ?? keptEffort(preferred ?? null, efforts), setHeld];
+  return [kept ?? keptEffort(preferred ?? null, efforts), setHeld, kept !== null];
 }

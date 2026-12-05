@@ -6,6 +6,7 @@ import {
   choiceForCatalog,
   choiceForTarget,
   isModelPlaceholder,
+  modelToSend,
   NO_CHOICE,
   pickModel,
   preferredModel,
@@ -85,6 +86,19 @@ describe("new-thread model choice", () => {
     const first = choiceForCatalog(NO_CHOICE, [model("proxy-a")]);
     const moved = choiceForCatalog(first, [model("model-z", true), model("proxy-a")]);
     expect(moved).toEqual({ model: "model-z", picked: false });
+  });
+
+  it("sends only a model the person picked; untouched, the harness resolves its own", () => {
+    const native = [model("model-a"), model("model-b", true)];
+    // Untouched on the reported default: the placeholder, so the harness's
+    // configuration (which the probe may not see) decides at start.
+    expect(modelToSend("model-b", false, native)).toBe("default");
+    // Picked, even the same model: sent as it is.
+    expect(modelToSend("model-b", true, native)).toBe("model-b");
+    expect(modelToSend(" model-a ", true, native)).toBe("model-a");
+    // A list that marks no default (a proxy catalogue) sends what it shows.
+    expect(modelToSend("proxy-a", false, [model("proxy-a"), model("proxy-b")])).toBe("proxy-a");
+    expect(modelToSend("", false, native)).toBe("");
   });
 
   it("shows a thread left on the placeholder on the harness's default model", () => {

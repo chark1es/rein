@@ -58,9 +58,10 @@
     "acpAgents": "代理",
     "agentFixedNoChat": "它在自己的文件夹中运行，因此无法开始对话",
     "agent": {
-      "readingModels": "正在读取智能体的模型…",
       "probeFailed": "{{error}} 请输入模型，或保留 `default`。",
-      "theAgent": "该智能体"
+      "theAgent": "该智能体",
+      "picksOwnModel": "{{name}} 未列出模型，会自行选择模型。",
+      "agentPicks": "由智能体选择模型"
     },
     "thinking": {
       "effort": "强度",

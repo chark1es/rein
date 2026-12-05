@@ -484,4 +484,41 @@ describe("ThreadControls", () => {
       screen.getAllByText("Switch providers once the turn ends and nothing is queued.").length,
     ).toBeGreaterThan(0);
   });
+
+  it("moves the thread to an agent that names no models, on the model it picks", async () => {
+    resetModelStoreForTests({ loaded: true });
+    mock.loaded = true;
+    mock.rows = [{ harness: "claude_code", installed: "2.1.329" }];
+    mock.agents = [{ id: "solo", name: "Solo", installed: true, modes: [], models: [] }];
+    render(<ThreadControls summary={summary()} />);
+    openModelPanel();
+    fireEvent.click(
+      within(screen.getByRole("toolbar", { name: "Harnesses" })).getByRole("button", {
+        name: "ACP · Solo",
+      }),
+    );
+    expect(screen.queryAllByRole("option")).toHaveLength(0);
+    fireEvent.click(screen.getByRole("button", { name: "Use ACP · Solo" }));
+    const confirm = await screen.findByRole("alertdialog");
+    expect(confirm.textContent).toContain("the model it picks");
+    fireEvent.click(within(confirm).getByRole("button", { name: "Switch" }));
+    // No model is named: the agent runs on its own pick.
+    await waitFor(() =>
+      expect(mock.actions.switchThreadHarness).toHaveBeenCalledWith(
+        "th_1",
+        "acp",
+        "default",
+        "solo",
+      ),
+    );
+  });
+
+  it("shows a thread on such an agent as the agent's pick, not as default", () => {
+    mock.agents = [{ id: "solo", name: "Solo", installed: true, modes: [], models: [] }];
+    render(
+      <ThreadControls summary={summary({ harness: "acp", agent_id: "solo", model: "default" })} />,
+    );
+    expect(modelTrigger().textContent).toContain("Agent picks the model");
+    expect(modelTrigger().textContent).not.toContain("default");
+  });
 });

@@ -190,6 +190,7 @@
     "starShort": "加入收藏",
     "unstarShort": "移出收藏",
     "noFavoritesHere": "这里还没有收藏。",
-    "loadingModels": "正在读取 {{provider}} 模型"
+    "loadingModels": "正在读取 {{provider}} 模型",
+    "useProvider": "使用 {{provider}}"
   }
 }

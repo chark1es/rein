@@ -20,7 +20,8 @@ import {
   useHarnesses,
 } from "@/features/harnesses/harnessStore";
 import { ModelField } from "@/features/models/ModelField";
-import { useModelChoice } from "@/features/models/modelChoice";
+import { modelToSend, useModelChoice } from "@/features/models/modelChoice";
+import { useHarnessModels } from "@/features/models/modelStore";
 import { useProjects } from "@/features/projects/store";
 import type { HarnessKind, ScheduleDraft, ScheduleRun, ScheduleTask, ScheduleTaskId } from "@/gen";
 import { onScheduleFrame } from "@/lib/client/frames";
@@ -425,7 +426,12 @@ function ScheduleEditor({
   // A new task starts on the harness's (or agent's) own default as the daemon
   // detected it and follows that list until the person picks or types a
   // model; a stored task keeps its model while it keeps its harness.
-  const { model, pick: pickModel } = useModelChoice(
+  const listed = useHarnessModels(draft.harness, agentId);
+  const {
+    model,
+    picked: modelPicked,
+    pick: pickModel,
+  } = useModelChoice(
     draft.harness,
     agentId,
     `${task?.task_id ?? "new"}|${draft.harness}|${agentId ?? ""}`,
@@ -433,7 +439,10 @@ function ScheduleEditor({
   );
   const patch = (next: Partial<ScheduleDraft>) => setDraft({ ...draft, ...next });
   const save = async () => {
-    const current = { ...draft, model };
+    // An untouched field saves the harness's own default as the placeholder,
+    // so each run resolves the harness's configuration then (see
+    // `modelToSend`); a model the person picked is saved as it is.
+    const current = { ...draft, model: modelToSend(model, modelPicked, listed) };
     const found = validateDraft(current);
     // Choosing a harness that is not installed is refused; a stored task left
     // on its own harness may still be saved (its run reports the missing CLI).

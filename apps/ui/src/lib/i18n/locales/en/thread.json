@@ -225,7 +225,8 @@
     "body": "The next turn starts a new {{harness}} session on {{model}} and continues from a handoff of this conversation. Settings {{harness}} doesn’t offer go back to its defaults.",
     "confirm": "Switch",
     "notInstalled": "{{harness}} isn’t installed on this host.",
-    "betweenTurns": "Switch providers once the turn ends and nothing is queued."
+    "betweenTurns": "Switch providers once the turn ends and nothing is queued.",
+    "ownModel": "the model it picks"
   },
   "panel": {
     "label": "Thread panel",

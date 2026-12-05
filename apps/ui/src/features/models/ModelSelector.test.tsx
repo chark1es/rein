@@ -261,6 +261,23 @@ describe("ModelSelector", () => {
     expect(screen.getByText("No favorites here yet.")).toBeTruthy();
   });
 
+  it("drops a star left on the old Default placeholder", () => {
+    window.localStorage.setItem(
+      "rein.modelFavorites.v1",
+      JSON.stringify([
+        { provider: "claude_code", model: "default" },
+        { provider: "claude_code", model: " Default " },
+      ]),
+    );
+    resetFavoritesForTest();
+    renderSelector();
+    openPanel();
+    fireEvent.click(screen.getByRole("button", { name: "Favorites" }));
+    // Nothing is left to show or to answer Ctrl+1.
+    expect(screen.queryAllByRole("option")).toHaveLength(0);
+    expect(screen.getByText(/Star a model/)).toBeTruthy();
+  });
+
   it("tells apart two models with one name by their ids", () => {
     renderSelector({
       providers: [

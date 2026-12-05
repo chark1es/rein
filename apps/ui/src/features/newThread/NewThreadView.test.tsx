@@ -1548,6 +1548,124 @@ describe("NewThreadView drafts", () => {
     expect(options[1]).toBe("model-d");
   });
 
+  it("sends neither the shown default model nor its level until the person picks", async () => {
+    mock.createThread.mockResolvedValue(true);
+    mock.state.hosts = {
+      host_a: { ...host("host_a", "atlas"), harnesses: ["codex"] },
+    };
+    mock.state.localHostId = "host_a";
+    mock.harness.loaded = true;
+    mock.harness.rows = [{ harness: "codex", installed: "0.171.0" }];
+    resetModelStoreForTests({
+      catalogs: {
+        codex: native("codex", [
+          {
+            ...listed("model-c", "Model C", true),
+            efforts: ["low", "high"],
+            default_effort: "low",
+          },
+          { ...listed("model-d"), efforts: ["low", "high"] },
+        ]),
+      },
+      loaded: true,
+    });
+
+    render(<NewThreadView />);
+    // The draft shows what Codex reports as its defaults...
+    await waitFor(() => expect(modelValue()).toBe("model-c"));
+    expect(modelTrigger().textContent).toContain("Low");
+    fireEvent.change(textarea(), { target: { value: "build it" } });
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+    // ...but sends neither, so Codex resolves its own config.toml at start.
+    expect(mock.createThread.mock.calls[0]?.[0]).toMatchObject({
+      model: "default",
+      reasoningEffort: null,
+    });
+  });
+
+  it("sends the model and level the person picked, even the shown defaults", async () => {
+    mock.createThread.mockResolvedValue(true);
+    mock.state.hosts = {
+      host_a: { ...host("host_a", "atlas"), harnesses: ["codex"] },
+    };
+    mock.state.localHostId = "host_a";
+    mock.harness.loaded = true;
+    mock.harness.rows = [{ harness: "codex", installed: "0.171.0" }];
+    resetModelStoreForTests({
+      catalogs: {
+        codex: native("codex", [
+          {
+            ...listed("model-c", "Model C", true),
+            efforts: ["low", "high"],
+            default_effort: "low",
+          },
+        ]),
+      },
+      loaded: true,
+    });
+
+    render(<NewThreadView />);
+    await waitFor(() => expect(modelValue()).toBe("model-c"));
+    await pickRow("Model C");
+    await openModelPanel();
+    const low = levelButtons().find((level) => level.textContent === "Low");
+    if (!low) throw new Error("Low is offered");
+    fireEvent.click(low);
+    await closeModelPanel();
+    fireEvent.change(textarea(), { target: { value: "build it" } });
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+    expect(mock.createThread.mock.calls[0]?.[0]).toMatchObject({
+      model: "model-c",
+      reasoningEffort: "low",
+    });
+  });
+
+  it("starts an agent that names no models with the model it picks", async () => {
+    mock.createThread.mockResolvedValue(true);
+    mock.state.hosts = { host_a: host("host_a", "atlas") };
+    mock.state.localHostId = "host_a";
+    mock.harness.agents = [
+      {
+        id: "demo",
+        name: "Demo agent",
+        command: "demo-agent",
+        env: {},
+        working_dir: { kind: "thread_workspace" },
+        installed: true,
+        models: [],
+        modes: [],
+        version: null,
+        path: "/usr/bin/demo-agent",
+      },
+    ];
+    // Its probe already ran (as stored) and listed no models.
+    mock.harness.probeErrors = { demo: "admin scope required" };
+    applyCatalog(native("acp", [], "demo"));
+
+    render(<NewThreadView />);
+    await waitFor(() => expect(providerShown()).toBe("Claude Code"));
+    await browse("Demo agent");
+    // No row stands in for a model: the agent is chosen as it is.
+    expect(modelRows()).toHaveLength(0);
+    expect(screen.getByText("Demo agent names no models and picks its own.")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Use Demo agent" }));
+    await waitFor(() => expect(providerShown()).toBe("Demo agent"));
+    expect(modelTrigger().textContent).toContain("Agent picks the model");
+
+    fireEvent.change(textarea(), { target: { value: "build it" } });
+    const start = screen.getByRole("button", { name: "Start" }) as HTMLButtonElement;
+    await waitFor(() => expect(start.disabled).toBe(false));
+    fireEvent.click(start);
+    await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+    expect(mock.createThread.mock.calls[0]?.[0]).toMatchObject({
+      harness: "acp",
+      agentId: "demo",
+      model: "default",
+    });
+  });
+
   it("keeps Start disabled with an empty model until one is chosen", async () => {
     resetModelStoreForTests({ catalogs: {}, loaded: true });
     mock.createThread.mockResolvedValue(true);

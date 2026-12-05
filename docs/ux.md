@@ -709,7 +709,10 @@ name and its path; with projects on more than one host, the host too:
 
 **Draft** — the main view, like T3 Code's draft chat. The header names the
 project (a button back to the chooser); the composer carries the controls;
-the branch toolbar sits under it:
+the branch toolbar sits under it. The model control is one picker (harness
+logo, model, reasoning level) that starts on what the harness reports as its
+defaults; an untouched draft sends neither, so the harness's own configuration
+decides:
 
 ```
 +-- New thread / [api v] -------------------------------- [x] --+
@@ -719,7 +722,7 @@ the branch toolbar sits under it:
 |  +---------------------------------------------------------+  |
 |  | Describe the task. Use @ for files and hosts, …          |  |
 |  |                                                         |  |
-|  | [clip] [Claude Code v] [default v] [Default v] [Mode v] (^)| |
+|  | [clip] [(C) Opus 5.5 · High v] [Mode v]               (^)|  |
 |  +---------------------------------------------------------+  |
 |  [atlas v] [Local|New worktree] [branch (optional)] From origin [on]   ⌘⏎ start |
 +---------------------------------------------------------------+

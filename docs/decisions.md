@@ -4525,18 +4525,30 @@ session's `currentModelId`. A configured model the list does not name is added, 
 always points at a row. `HarnessModel.default_effort` carries the level a model runs at when
 none is named (Codex's `defaultReasoningEffort`, an ACP agent's opening thought level), and a
 configured agent's probe now stores the model and level its session opened on. Pickers start
-on the marked model (else the first) and on its default level, and send both explicitly. A
-model that reports no default level starts with no level checked and sends none until one is
-picked; rein still never names a model or a level itself.
+on the marked model (else the first) and on its default level; rein still never names a model
+or a level itself.
+
+What a probe reports is not always what a session runs. Claude Code's alias resolves to its
+built-in pick whatever is configured (checked on 2.1.333: neither `ANTHROPIC_MODEL` nor a
+settings `model` moves it), so the probe marks `ANTHROPIC_MODEL`, else the user settings'
+`model`, ahead of it; a model set only in a project's settings cannot be seen from a probe.
+Codex's `config/read` `model_reasoning_effort` likewise outranks `model/list`'s per-model
+default. So a form sends only what the person picked: an untouched form shows the reported
+default but sends the `default` placeholder and no level, and the harness resolves its own
+configuration at start, exactly as before. A list that marks no default (a proxy catalogue,
+a harness that names none) sends the model shown, since that is what the form says will run.
+A configured agent that names no models is chosen as it is ("Agent picks the model") and sends
+no model.
 
 The wire keeps working for what already exists: every adapter still treats a blank or
 `default` model as "pass none", the daemon still accepts it from an older client, a cached list
-an older daemon wrote loses its placeholder on load, and a thread left on `default` is shown on
+an older daemon wrote is dropped on load and detected again, and a thread left on `default` is shown on
 the model the harness reports as its default.
 
-Trade-off: a thread now names its model, so a later edit to the harness's own configuration no
-longer moves an existing thread. That is the behaviour the person asked for (the picker shows
-what will run) and matches T3 Code.
+Trade-off: a thread started on an untouched form follows the harness's configuration (a later
+edit moves it), while one whose model or level the person picked keeps that choice. The shown
+default is the best the probe can tell; when only a project's settings set a model, the label
+can differ from what runs, but what runs is still the person's own configuration.
 
 Rejected: hiding the alias only in the UI (the label was the only place its resolution lived);
 pre-selecting a level rein chose when the CLI names none (a guessed default is a hard-coded

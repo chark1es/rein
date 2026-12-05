@@ -60,9 +60,10 @@
     "acpAgents": "Agentes",
     "agentFixedNoChat": "Se ejecuta en su propia carpeta, así que no puede iniciar un chat",
     "agent": {
-      "readingModels": "Leyendo los modelos del agente…",
       "probeFailed": "{{error}} Escribe un modelo o deja `default`.",
-      "theAgent": "el agente"
+      "theAgent": "el agente",
+      "picksOwnModel": "{{name}} no indica modelos y elige el suyo.",
+      "agentPicks": "El agente elige el modelo"
     },
     "thinking": {
       "effort": "Esfuerzo",

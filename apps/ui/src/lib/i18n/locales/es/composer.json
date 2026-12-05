@@ -196,6 +196,7 @@
     "starShort": "Añadir a favoritos",
     "unstarShort": "Quitar de favoritos",
     "noFavoritesHere": "Todavía no hay favoritos aquí.",
-    "loadingModels": "Leyendo los modelos de {{provider}}"
+    "loadingModels": "Leyendo los modelos de {{provider}}",
+    "useProvider": "Usar {{provider}}"
   }
 }
