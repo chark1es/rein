@@ -705,12 +705,19 @@ impl FsService {
                 // A rename staged with `git mv` has no blob under its new
                 // name at `HEAD`; follow it, as the branch and commit reviews
                 // do, so the file reads as moved rather than newly added.
-                let before = match git::repository_root(&root) {
+                let (before, renamed_from) = match git::repository_root(&root) {
                     Some(repo) => {
                         let repo_rel = git_diff::repo_path(&root, &repo, &rel_path);
-                        blob_following_rename(&repo, "HEAD", &["HEAD"], &repo_rel, &mut too_large)?
+                        blob_following_rename(
+                            &root,
+                            &repo,
+                            "HEAD",
+                            &["HEAD"],
+                            &repo_rel,
+                            &mut too_large,
+                        )?
                     }
-                    None => None,
+                    None => (None, None),
                 };
                 let before_text = before.as_deref().and_then(text::decode);
                 let binary = working.binary
@@ -726,8 +733,12 @@ impl FsService {
                     after: working.after,
                     binary,
                     too_large,
+                    // Uncommitted has no file list to show a rename, so the
+                    // diff names it.
                     note: if too_large {
                         Some("This file is too large to diff.".into())
+                    } else if let Some(old) = renamed_from {
+                        Some(format!("Renamed from {old}."))
                     } else if before.is_none() {
                         Some("No HEAD version: the file is new or not tracked by git.".into())
                     } else {
@@ -788,7 +799,8 @@ impl FsService {
                 let repo_rel = git_diff::repo_path(&root, &repo, &rel_path);
                 let mut too_large = working.too_large;
                 let range = [&info.merge_base[..]];
-                let before = blob_following_rename(
+                let (before, _) = blob_following_rename(
+                    &root,
                     &repo,
                     &info.merge_base,
                     &range,
@@ -833,8 +845,14 @@ impl FsService {
                 // tree may be any size; it is not part of this answer.
                 let mut too_large = false;
                 let range = [&parent[..], &full[..]];
-                let before =
-                    blob_following_rename(&repo, &parent, &range, &repo_rel, &mut too_large)?;
+                let (before, _) = blob_following_rename(
+                    &root,
+                    &repo,
+                    &parent,
+                    &range,
+                    &repo_rel,
+                    &mut too_large,
+                )?;
                 let committed = match git_diff::blob_at(&repo, &full, &repo_rel)? {
                     git_diff::Blob::Bytes(bytes) => Some(bytes),
                     git_diff::Blob::TooLarge => {
@@ -1267,31 +1285,40 @@ fn working_side(path: Option<&Path>) -> WorkingSide {
 ///
 /// A renamed file has no blob under its new name at the base, so the review
 /// would otherwise look like the file was newly added. When git reports the
-/// rename in `range`, the old path supplies the real base content.
+/// rename in `range`, the old path supplies the real base content, and its
+/// workspace-relative name comes back beside the bytes.
+///
+/// The old path is held to the same boundary as every other read: a file moved
+/// into the workspace from elsewhere in the repository reads as added, never
+/// as the contents of a path outside the workspace.
 fn blob_following_rename(
+    workspace: &Path,
     repo: &Path,
     rev: &str,
     range: &[&str],
     repo_rel: &str,
     too_large: &mut bool,
-) -> Result<Option<Vec<u8>>, FsError> {
+) -> Result<(Option<Vec<u8>>, Option<String>), FsError> {
     match git_diff::blob_at(repo, rev, repo_rel)? {
-        git_diff::Blob::Bytes(bytes) => Ok(Some(bytes)),
+        git_diff::Blob::Bytes(bytes) => Ok((Some(bytes), None)),
         git_diff::Blob::TooLarge => {
             *too_large = true;
-            Ok(None)
+            Ok((None, None))
         }
         git_diff::Blob::Missing => {
             let Some(old) = git_diff::renamed_from_range(repo, range, repo_rel) else {
-                return Ok(None);
+                return Ok((None, None));
+            };
+            let Some(shown) = git_diff::workspace_path_of(workspace, repo, &old) else {
+                return Ok((None, None));
             };
             match git_diff::blob_at(repo, rev, &old)? {
-                git_diff::Blob::Bytes(bytes) => Ok(Some(bytes)),
+                git_diff::Blob::Bytes(bytes) => Ok((Some(bytes), Some(shown))),
                 git_diff::Blob::TooLarge => {
                     *too_large = true;
-                    Ok(None)
+                    Ok((None, Some(shown)))
                 }
-                git_diff::Blob::Missing => Ok(None),
+                git_diff::Blob::Missing => Ok((None, None)),
             }
         }
     }

@@ -228,11 +228,8 @@ fn an_uncommitted_diff_follows_a_staged_rename_and_keeps_crlf() {
         .expect("rename diff");
     assert_eq!(diff.before.as_deref(), Some("one\ntwo\nthree\n"));
     assert_eq!(diff.after.as_deref(), Some("one\ntwo\nthree\nfour\n"));
-    assert!(
-        diff.note.is_none(),
-        "a rename is not a new file: {:?}",
-        diff.note
-    );
+    // A rename is not a new file; the note names where it came from.
+    assert_eq!(diff.note.as_deref(), Some("Renamed from a.txt."));
 
     // Line endings reach the client as they are; it compares lines without them.
     repo.write("win.txt", "alpha\r\nbeta\r\ngamma\r\n");
@@ -252,6 +249,83 @@ fn an_uncommitted_diff_follows_a_staged_rename_and_keeps_crlf() {
         .expect("new file diff");
     assert!(diff.before.is_none());
     assert!(diff.note.is_some());
+}
+
+#[test]
+fn a_pure_staged_rename_says_where_it_came_from() {
+    let repo = Repo::new("main");
+    repo.write("a.txt", "same\n");
+    repo.commit("initial");
+    repo.git(&["mv", "a.txt", "b.txt"]);
+
+    let diff = repo
+        .service
+        .diff(repo.workspace(), "b.txt", &DiffAgainst::Head)
+        .expect("rename diff");
+    assert_eq!(diff.before.as_deref(), Some("same\n"));
+    assert_eq!(diff.after.as_deref(), Some("same\n"));
+    assert_eq!(diff.note.as_deref(), Some("Renamed from a.txt."));
+}
+
+#[test]
+fn a_rename_into_a_sub_workspace_never_reads_the_source_outside_it() {
+    let repo = Repo::new("main");
+    repo.write("secret/keys.txt", "outside the workspace\n");
+    repo.write("app/keep.txt", "keep\n");
+    repo.commit("initial");
+    repo.git(&["mv", "secret/keys.txt", "app/moved.txt"]);
+
+    let app = repo.workspace.join("app");
+    repo.service.allow_root(&app).expect("allow sub root");
+    let app = app.to_str().expect("utf-8");
+    for against in [DiffAgainst::Head, base(Some("main"))] {
+        let diff = repo
+            .service
+            .diff(app, "moved.txt", &against)
+            .expect("diff inside the sub workspace");
+        // The source lies outside the workspace: the file reads as added.
+        assert_eq!(diff.before, None, "{against:?} leaked {:?}", diff.before);
+        assert_eq!(diff.after.as_deref(), Some("outside the workspace\n"));
+    }
+
+    // Inside the workspace a rename is still followed.
+    repo.git(&["commit", "-q", "-m", "move"]);
+    repo.git(&["mv", "app/keep.txt", "app/kept.txt"]);
+    let diff = repo
+        .service
+        .diff(app, "kept.txt", &DiffAgainst::Head)
+        .expect("inside rename");
+    assert_eq!(diff.before.as_deref(), Some("keep\n"));
+    assert_eq!(diff.note.as_deref(), Some("Renamed from keep.txt."));
+}
+
+#[test]
+fn a_line_ending_conversion_lists_without_counted_lines() {
+    let repo = Repo::new("main");
+    repo.write("win.txt", "a\nb\nc\n");
+    repo.write("real.txt", "a\nb\n");
+    repo.commit("initial");
+    repo.git(&["checkout", "-q", "-b", "feature"]);
+    repo.write("win.txt", "a\r\nb\r\nc\r\n");
+    repo.write("real.txt", "a\r\nB\r\n");
+    repo.commit("convert");
+
+    let files = repo
+        .service
+        .diff_files(repo.workspace(), &base(Some("main")))
+        .expect("branch comparison");
+    let win = files
+        .files
+        .iter()
+        .find(|file| file.path == "win.txt")
+        .expect("listed");
+    assert_eq!((win.added, win.removed), (0, 0));
+    let real = files
+        .files
+        .iter()
+        .find(|file| file.path == "real.txt")
+        .expect("listed");
+    assert_eq!((real.added, real.removed), (1, 1));
 }
 
 #[test]

@@ -379,7 +379,16 @@ fn name_status(
 }
 
 fn num_stat(repo: &Path, range: &[&str]) -> Result<BTreeMap<String, (u32, u32, bool)>, FsError> {
-    let mut args = vec!["diff", "--numstat", "-z", "--find-renames"];
+    // Counted the way the review pane and a turn's counts are: a line whose
+    // only change is its CR before the newline is not a changed line, so a
+    // CRLF conversion lists as `+0 −0` rather than every line twice.
+    let mut args = vec![
+        "diff",
+        "--numstat",
+        "-z",
+        "--find-renames",
+        "--ignore-cr-at-eol",
+    ];
     args.extend_from_slice(range);
     args.push("--");
     let out = run_git(repo, &args)?;
@@ -736,6 +745,13 @@ pub fn repo_path(workspace: &Path, repo: &Path, rel: &str) -> String {
     } else {
         format!("{prefix}/{rel}")
     }
+}
+
+/// A repository path as the workspace names it, or `None` when it lies outside
+/// the workspace (a workspace can be a subdirectory of its repository).
+pub fn workspace_path_of(workspace: &Path, repo: &Path, repo_rel: &str) -> Option<String> {
+    let prefix = workspace_prefix(repo, workspace);
+    in_scope(repo_rel, &prefix).then(|| workspace_relative(repo_rel, &prefix))
 }
 
 /// The old path of a rename in `range`, as `git diff --name-status` sees it.
