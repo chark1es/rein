@@ -3,6 +3,7 @@ import type { AgentState, ThreadSummary } from "@/gen";
 import { i18n } from "@/lib/i18n";
 import type glyphCatalogue from "@/lib/i18n/locales/en/thread.json";
 import { isSettled, isUnread, isWorking } from "@/lib/inbox";
+import { isWaiting } from "@/lib/waits";
 
 /** A glyph label in the active language; it is also the glyph's hover title. */
 function label(key: keyof (typeof glyphCatalogue)["glyph"], values?: { tool: string }): string {
@@ -22,6 +23,7 @@ export type AgentGlyphSpec =
   | { kind: "strike"; label: string }
   | { kind: "limit"; label: string }
   | { kind: "pause"; label: string }
+  | { kind: "waiting"; label: string }
   | { kind: "you"; label: string }
   | { kind: "offline"; label: string };
 
@@ -128,6 +130,11 @@ export function glyphForThread(
     return summary.needs_attention
       ? { kind: isWorking(summary) ? "limit" : "pause", label: label("limitedNeedsYou") }
       : { kind: "limit", label: label("limited") };
+  }
+  // A turn that ended into a wait (a watched PR, a background task, a
+  // wake-up) is not done yet: a quiet glyph, never the check (ADR-072).
+  if (isWaiting(summary)) {
+    return { kind: "waiting", label: label("waiting") };
   }
   if (summary.agent_state === "done") {
     // A turn finished since the last visit is unread, and unread needs the

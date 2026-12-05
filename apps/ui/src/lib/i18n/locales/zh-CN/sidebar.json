@@ -158,7 +158,8 @@
       "thinking": "思考中",
       "searching": "搜索中",
       "reading": "读取中",
-      "editing": "编辑中"
+      "editing": "编辑中",
+      "waiting": "等待中 · {{what}}"
     },
     "pinned": "已置顶",
     "settleTitle": "了结 {{title}}",

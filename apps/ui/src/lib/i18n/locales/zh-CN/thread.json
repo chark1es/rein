@@ -18,7 +18,8 @@
     "idle": "空闲",
     "idlePinned": "空闲 · 已固定",
     "settled": "已了结",
-    "lastSeenRunning": "最后一次看到时在运行"
+    "lastSeenRunning": "最后一次看到时在运行",
+    "waiting": "等待中"
   },
   "header": {
     "view": "视图",
@@ -43,7 +44,8 @@
       "openInIde": "在 IDE 中打开",
       "toggleTheme": "切换主题",
       "started": "开始于 {{time}}"
-    }
+    },
+    "waitingOn": "等待中 · {{what}}"
   },
   "pane": {
     "loading": "正在加载对话",
@@ -390,5 +392,18 @@
     "failed": "终端出错了。",
     "failedHint": "请检查工作目录是否存在，以及守护进程是否仍在运行。",
     "streamFailed": "终端数据流出错了。"
+  },
+  "wait": {
+    "pullRequest": "#{{number}}",
+    "subagents_other": "{{count, number}} 个子代理",
+    "task": {
+      "command": "后台命令",
+      "monitor": "监视器",
+      "agent": "后台代理",
+      "other": "后台工作"
+    },
+    "wakeup": "{{time}} 唤醒",
+    "more": "{{what}} +{{count, number}}",
+    "title": "正在等待：{{what}}"
   }
 }

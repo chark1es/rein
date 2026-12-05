@@ -34,6 +34,7 @@ import {
 import type { DropVerb } from "@/lib/threadDrop";
 import { threadMenuModel } from "@/lib/threadMenu";
 import { cn } from "@/lib/utils";
+import { isWaiting, threadWaits, waitsDetail, waitsPhrase } from "@/lib/waits";
 
 /** A row's part in a drag or a range action (`useThreadDrag`). */
 export type RowDrag = {
@@ -85,13 +86,24 @@ type ThreadRowProps = {
 type StatusKey = keyof typeof enSidebar.row.status;
 
 /** The row's status as a catalogue key and tone; the row words it. */
-function statusFor(thread: ThreadSummary): { key: StatusKey; tone: string; rate?: string } {
+function statusFor(thread: ThreadSummary): {
+  key: StatusKey;
+  tone: string;
+  rate?: string;
+  what?: string;
+  detail?: string;
+} {
   const critical =
     thread.agent_state === "awaiting_approval" ||
     thread.agent_state === "error" ||
     thread.agent_state === "unreachable";
   if ((thread.pending_guest_requests ?? 0) > 0 && !critical) {
     return { key: "request", tone: "you" };
+  }
+  // A turn that ended into a wait says what it waits on, quietly (ADR-072).
+  if (!critical && isWaiting(thread)) {
+    const waits = threadWaits(thread);
+    return { key: "waiting", tone: "", what: waitsPhrase(waits), detail: waitsDetail(waits) };
   }
   switch (thread.agent_state) {
     case "awaiting_approval":
@@ -154,7 +166,7 @@ export function ThreadRow({
     ? snoozeWakeLabel(thread.snoozed_until, now)
     : resumeAt && limited
       ? t("row.resumes", { time: absoluteTime(resumeAt) })
-      : t(`row.status.${status.key}`, { rate: status.rate });
+      : t(`row.status.${status.key}`, { rate: status.rate, what: status.what });
   const model = threadMenuModel(thread, { now, lifecycle });
   const meta = [
     context,
@@ -266,7 +278,12 @@ export function ThreadRow({
                   </span>
                 ) : null
               ) : (
-                <span className={cn("q-row-status", !snoozed && status.tone)}>{statusText}</span>
+                <span
+                  className={cn("q-row-status", !snoozed && status.tone)}
+                  title={snoozed ? undefined : status.detail}
+                >
+                  {statusText}
+                </span>
               )}
             </span>
           </span>

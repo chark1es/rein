@@ -59,6 +59,7 @@ import {
 } from "@/lib/store/appStore";
 import type { StreamTurn } from "@/lib/store/projection";
 import { cn } from "@/lib/utils";
+import { isWaiting, threadWaits, waitsPhrase } from "@/lib/waits";
 import { HarnessSwitch } from "./HarnessSwitch";
 
 const NO_TURNS: StreamTurn[] = [];
@@ -177,8 +178,9 @@ export function ThreadHeader({
       : glyphForThread(summary, hostOnline);
   const isPhone = useIsPhone();
   const hostName = host?.name ?? summary.host;
-  const stateLabel =
-    !isSettled(summary) && summary.agent_state === "done"
+  const stateLabel = isWaiting(summary)
+    ? t("header.waitingOn", { what: waitsPhrase(threadWaits(summary)) })
+    : !isSettled(summary) && summary.agent_state === "done"
       ? t("header.doneAge", {
           when: formatRelativeTime(summary.last_activity, Date.now(), {
             numeric: "auto",

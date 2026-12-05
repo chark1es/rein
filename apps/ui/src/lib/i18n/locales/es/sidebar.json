@@ -168,7 +168,8 @@
       "thinking": "Pensando",
       "searching": "Buscando",
       "reading": "Leyendo",
-      "editing": "Editando"
+      "editing": "Editando",
+      "waiting": "Esperando · {{what}}"
     },
     "pinned": "Fijado",
     "settleTitle": "Resolver {{title}}",

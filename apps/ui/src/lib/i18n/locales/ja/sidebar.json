@@ -158,7 +158,8 @@
       "thinking": "思考中",
       "searching": "検索中",
       "reading": "読み取り中",
-      "editing": "編集中"
+      "editing": "編集中",
+      "waiting": "待機中 · {{what}}"
     },
     "pinned": "ピン留め",
     "settleTitle": "{{title}} を整理",
