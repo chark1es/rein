@@ -72,9 +72,10 @@ pub use codex::{
     detect_codex,
 };
 pub use fake::{
-    EventInjector, FakeAccountLimits, FakeHarness, FakeModels, FakeSession, Gate, InterruptCount,
-    McpInjection, RewindSpecs, SendCount, SentPrompts, SessionCount, SessionEfforts, SessionMcp,
-    SessionModels, SessionSettings, SessionStarts, SettingChange, StartSpec, SteerCount, test_spec,
+    EventInjector, FAKE_CONTEXT_WINDOW, FakeAccountLimits, FakeHarness, FakeModels, FakeSession,
+    Gate, InterruptCount, McpInjection, RewindSpecs, SendCount, SentPrompts, SessionCount,
+    SessionEfforts, SessionMcp, SessionModels, SessionSettings, SessionStarts, SettingChange,
+    StartSpec, SteerCount, test_spec,
 };
 pub use homes::{HomeError, harness_home, home_variable, resolve_home};
 pub use opencode::{

@@ -34,6 +34,31 @@ throttled to about one per second per running turn and carry the live counters,
 TTFT, TPS, elapsed and tool time. Ticks are ephemeral and carry no sequence
 number; the durable row is written when the turn completes.
 
+A tick's counters are the harness's own plus an estimate for text it streamed
+but has not counted yet (four UTF-8 bytes per token); such a tick has
+`estimated: true`, and the harness's count replaces the estimate as it arrives,
+at the latest with `TurnCompleted`. Its cost is a custom price when one is set,
+else the harness's running figure, else the built-in table (ADR-072).
+
+| Harness | Tokens while a turn runs | Context |
+| --- | --- | --- |
+| Claude Code | Each request, from `message_start`/`message_delta` | Latest request; window from the result's `modelUsage` |
+| Codex | Each request, from `thread/tokenUsage/updated` | `last.totalTokens` of `modelContextWindow` |
+| OpenCode | Each step, from `session.step.ended` | Latest step; window from the proxy catalogue only |
+| ACP agents | `usage_update` counters, when sent | `usage_update.used` of `size` |
+| Antigravity | Estimate only; the total arrives with the result | Not reported |
+
+## Context fill
+
+The summary's `context_tokens` is how much the conversation holds now: the
+latest request's prompt (cached input included) plus its reply, as the harness
+last reported it (`HarnessEvent::ContextUsage`). `context_window` is the window
+the harness reports, else the CLIProxyAPI catalogue's. `context_fill_percent`
+is the first over the second, rounded down. It is never the thread's billed
+total: every request re-reads the conversation, so that passes the window
+within a few turns. Ticks carry the same two numbers so the meter moves while a
+turn runs.
+
 ## Where the numbers come from
 
 1. **Harness stream (always).** `Usage` events within a turn are merged;

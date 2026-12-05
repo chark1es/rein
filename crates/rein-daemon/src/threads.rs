@@ -1340,6 +1340,7 @@ struct SwitchSnapshot {
     model_change_pending: bool,
     agent_facts: Option<AgentFacts>,
     context_window: Option<u64>,
+    context_tokens: Option<u64>,
     /// The limit the switch clears, so a refused switch keeps its countdown.
     ///
     /// The old provider's pause is dropped as part of the switch. A journal
@@ -1360,6 +1361,7 @@ impl SwitchSnapshot {
         record.model_change_pending = self.model_change_pending;
         record.agent_facts = self.agent_facts;
         record.context_window = self.context_window;
+        record.context_tokens = self.context_tokens;
         record.limit = self.limit;
     }
 }
@@ -1533,8 +1535,12 @@ struct ThreadRecord {
     switch_lock: Arc<Mutex<()>>,
     /// Time to first token of the most recent metered turn (ADR-024).
     ttft_ms: Option<u64>,
-    /// Context window of the model the session is running (ADR-015/024).
+    /// Context window of the model the session is running (ADR-015/024): the
+    /// harness's own report, else the proxy catalogue's.
     context_window: Option<u64>,
+    /// Tokens the conversation held after the latest model request, as the
+    /// harness last reported them. Kept in memory like `ttft_ms`.
+    context_tokens: Option<u64>,
     /// Git branch of the workspace, cached for the thread header.
     branch: Option<String>,
     /// Whether the workspace is a linked git worktree rather than the project's
@@ -3292,7 +3298,11 @@ impl ThreadRecord {
             usage: self.meta.usage.clone(),
             ttft_ms: self.ttft_ms,
             context_window: self.context_window,
-            context_fill_percent: self.meta.usage.context_fill_percent(self.context_window),
+            context_tokens: self.context_tokens,
+            context_fill_percent: rein_protocol::context_fill_percent(
+                self.context_tokens,
+                self.context_window,
+            ),
             needs_attention: needs_attention(&self.state, now, settings),
             pending_guest_requests: self.state.pending_guest_requests,
             unread: rein_core::is_unread(state),
@@ -3453,6 +3463,7 @@ impl ThreadRecord {
             model_change_pending: self.model_change_pending,
             agent_facts: self.agent_facts.clone(),
             context_window: self.context_window,
+            context_tokens: self.context_tokens,
             limit: self.limit.clone(),
         }
     }
@@ -5985,6 +5996,7 @@ impl ThreadManager {
             switch_lock: Arc::new(Mutex::new(())),
             ttft_ms: None,
             context_window: None,
+            context_tokens: None,
             branch: None,
             restored_parked: false,
             closed: false,
@@ -6247,6 +6259,7 @@ impl ThreadManager {
             settings_lock: Arc::new(Mutex::new(())),
             ttft_ms: None,
             context_window: None,
+            context_tokens: None,
             branch,
             restored_parked: false,
             closed: false,
@@ -6759,6 +6772,7 @@ impl ThreadManager {
             switch_lock: Arc::new(Mutex::new(())),
             ttft_ms: None,
             context_window: None,
+            context_tokens: None,
             branch: crate::fs::git::branch(std::path::Path::new(&meta.workspace_path)),
             restored_parked: false,
             closed: false,
@@ -10312,7 +10326,10 @@ impl ThreadManager {
             record.controls_refresh_queued = Arc::new(AtomicBool::new(false));
             record.model_change_pending = false;
             record.level_reconcile = None;
+            // The new harness starts its own conversation; its first request
+            // reports how full that is.
             record.context_window = None;
+            record.context_tokens = None;
             let domain = vec![ThreadEvent::HarnessSwitched {
                 from,
                 to: plan.harness,
@@ -12952,6 +12969,7 @@ impl Inner {
                 switch_lock: Arc::new(Mutex::new(())),
                 ttft_ms: None,
                 context_window: None,
+                context_tokens: None,
                 branch,
                 restored_parked: false,
                 closed: false,
@@ -16842,6 +16860,7 @@ impl Inner {
                 HarnessEvent::TextDelta { text } => {
                     if let Some(active) = record.active.as_mut() {
                         active.meter.first_token(now);
+                        active.meter.note_text(text.len());
                         if !text.is_empty() {
                             active.saw_work = true;
                         }
@@ -17035,6 +17054,19 @@ impl Inner {
                         active.meter.add_usage(&usage);
                     }
                 }
+                HarnessEvent::ContextUsage {
+                    used_tokens,
+                    window,
+                } => {
+                    // A snapshot: the live tick carries it while the turn runs
+                    // and the summary keeps it once the turn ends. The
+                    // harness's window is the model's own, so it wins over
+                    // the proxy catalogue's.
+                    record.context_tokens = Some(used_tokens);
+                    if let Some(window) = window.filter(|window| *window > 0) {
+                        record.context_window = Some(window);
+                    }
+                }
                 HarnessEvent::LimitHit {
                     reset_at,
                     auto_resume,
@@ -17159,7 +17191,7 @@ impl Inner {
                             // The summary footer shows TTFT after the turn ends, so
                             // read it from the live meter before the turn is taken.
                             if let Some(active) = record.active.as_ref()
-                                && let Some(ttft) = active.meter.live(now).ttft_ms
+                                && let Some(ttft) = active.meter.ttft_ms()
                             {
                                 record.ttft_ms = Some(ttft);
                             }
@@ -18359,23 +18391,14 @@ impl Inner {
                 continue;
             }
             active.last_tick = Some(now);
-            let mut live = active.meter.live(now);
-            // A custom price is what the person wants to see while the turn
-            // runs too, not the harness's running figure.
-            if prices.custom_price(&model).is_some() {
-                live.usage.cost_micros = prices
-                    .estimate(
-                        &model,
-                        live.usage.input_tokens,
-                        live.usage.output_tokens,
-                        live.usage.cached_input_tokens,
-                        live.usage.cache_write_tokens,
-                    )
-                    .cost_micros;
-            }
+            // Priced as the turn will be: a custom price first, then the
+            // harness's running figure, then the built-in table, so the cost
+            // moves while a harness that reports it only at the end runs.
+            let live = active.meter.live(now, &prices, &model);
             let run_id = Some(active.turn_id.as_str().to_owned());
+            let context = (record.context_tokens, record.context_window);
             drop(record);
-            meter.tick(&thread_id, run_id, live, now);
+            meter.tick(&thread_id, run_id, live, context, now);
         }
     }
 

@@ -1235,6 +1235,32 @@ async fn fork_thread_returns_the_new_thread_with_its_lineage() {
 }
 
 #[tokio::test]
+async fn a_finished_turn_leaves_its_tokens_and_context_in_the_summary() {
+    let daemon = boot().await;
+    let host = host_id_for(&daemon).await;
+    let mut client = Client::connect(&daemon).await;
+    client.hello().await;
+    let created = create_with_host(&mut client, host, "count me", HarnessKind::ClaudeCode).await;
+    client.wait_for_turn_completed().await;
+
+    let summary = thread_summary(&mut client, &created.thread_id).await;
+    // The fake reports one request: what it billed is what the context holds.
+    assert!(summary.usage.output_tokens > 0, "{summary:?}");
+    let used = summary.usage.input_tokens + summary.usage.output_tokens;
+    assert_eq!(summary.context_tokens, Some(used));
+    assert_eq!(
+        summary.context_window,
+        Some(rein_harness::FAKE_CONTEXT_WINDOW)
+    );
+    assert_eq!(
+        summary.context_fill_percent,
+        rein_protocol::context_fill_percent(Some(used), Some(rein_harness::FAKE_CONTEXT_WINDOW))
+    );
+
+    daemon.stop().await;
+}
+
+#[tokio::test]
 async fn auto_settle_settles_an_idle_thread_after_seven_days_backdated() {
     let clock = ManualClock::new();
     let options = clocked_options(

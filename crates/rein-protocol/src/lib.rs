@@ -77,7 +77,7 @@ pub use common::{
     SnoozePresetDay, SnoozePresetSetting, ThreadFilter, ThreadLifecycleSettings,
     ThreadLifecycleView, ThreadOrderKey, ThreadSection, ThreadSummary, ThreadTab, ThreadWait,
     ToolCall, ToolCallStatus, ToolStats, Topic, TurnStatus, Usage, WaitTaskKind, WorktreeRequest,
-    default_snooze_presets, queue_page,
+    context_fill_percent, default_snooze_presets, queue_page,
 };
 pub use connect::*;
 pub use forge::*;

@@ -22,7 +22,15 @@ pub struct LiveSnapshot {
     pub elapsed_ms: u64,
     /// Time spent inside tool calls so far.
     pub tool_ms: u64,
+    /// Whether `usage` counts tokens estimated from streamed text the harness
+    /// has not reported yet.
+    pub estimated: bool,
 }
+
+/// Bytes of streamed text per estimated output token. Four is the usual
+/// figure for English; UTF-8 spends three bytes on a CJK character, which
+/// is close to one token, so counting bytes keeps other languages near too.
+const BYTES_PER_TOKEN: u64 = 4;
 
 /// A finished turn as the ledger sees it.
 #[derive(Clone, Debug, PartialEq)]
@@ -89,6 +97,8 @@ pub struct TurnMeter {
     usage: Usage,
     cached_creation_tokens: u64,
     reported_cost_micros: Option<u64>,
+    /// Text streamed since the harness last reported output tokens.
+    unreported_text_bytes: u64,
 }
 
 impl TurnMeter {
@@ -103,12 +113,19 @@ impl TurnMeter {
             usage: Usage::default(),
             cached_creation_tokens: 0,
             reported_cost_micros: None,
+            unreported_text_bytes: 0,
         }
     }
 
     /// Turn start.
     pub fn started_at(&self) -> DateTime<Utc> {
         self.started_at
+    }
+
+    /// Time to first token, once text arrived.
+    pub fn ttft_ms(&self) -> Option<u64> {
+        self.first_token_at
+            .map(|first| millis_between(self.started_at, first))
     }
 
     /// Records the first streamed text token.
@@ -144,9 +161,22 @@ impl TurnMeter {
         }
     }
 
+    /// Notes streamed text, which stands in for output tokens until the
+    /// harness reports them (Claude Code counts a request only when it ends,
+    /// Antigravity only when the turn does).
+    pub fn note_text(&mut self, bytes: usize) {
+        self.unreported_text_bytes = self
+            .unreported_text_bytes
+            .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
+    }
+
     /// Merges counters reported by the harness.
     pub fn add_usage(&mut self, usage: &Usage) {
         self.usage.merge(usage);
+        // Reported output covers the text streamed before it.
+        if usage.output_tokens > 0 {
+            self.unreported_text_bytes = 0;
+        }
         if usage.cost_micros > 0 {
             self.reported_cost_micros = Some(
                 self.reported_cost_micros
@@ -175,27 +205,56 @@ impl TurnMeter {
     /// twice while still catching an adapter that reports only once.
     pub fn set_final_usage(&mut self, usage: &Usage) {
         self.usage = usage.clone();
+        self.unreported_text_bytes = 0;
         if usage.cost_micros > 0 {
             self.reported_cost_micros = Some(usage.cost_micros);
         }
     }
 
     /// A live snapshot for `UsageTick`.
-    pub fn live(&self, now: DateTime<Utc>) -> LiveSnapshot {
+    ///
+    /// The counters are the harness's own plus an estimate for text it has
+    /// streamed but not counted yet. The cost is the harness's running figure
+    /// when it reports one, else the counters priced at `prices` for `model`
+    /// (a custom price always wins, as it does when the turn is recorded).
+    pub fn live(&self, now: DateTime<Utc>, prices: &PriceTable, model: &str) -> LiveSnapshot {
         let elapsed_ms = millis_between(self.started_at, now);
         let tool_ms = self.tool_ms + self.open_tool_ms(now);
         let generation_ms = self
             .generation_ms(now)
             .min(elapsed_ms)
             .saturating_sub(tool_ms);
+        let mut usage = self.usage.clone();
+        let unreported = self.unreported_text_bytes.div_ceil(BYTES_PER_TOKEN);
+        usage.output_tokens = usage.output_tokens.saturating_add(unreported);
+        let estimated = unreported > 0;
+        let reported_cost = self.reported_cost_micros.filter(|cost| *cost > 0);
+        if prices.custom_price(model).is_some() || reported_cost.is_none() || unreported > 0 {
+            let priced = prices
+                .estimate(
+                    model,
+                    usage.input_tokens,
+                    usage.output_tokens,
+                    usage.cached_input_tokens,
+                    self.cached_creation_tokens.max(usage.cache_write_tokens),
+                )
+                .cost_micros;
+            // A harness figure that covers more than the table finds (a
+            // model the table does not know) is kept.
+            usage.cost_micros = match reported_cost {
+                Some(cost) if prices.custom_price(model).is_none() => cost.max(priced),
+                _ => priced,
+            };
+        }
         LiveSnapshot {
-            usage: self.usage.clone(),
             ttft_ms: self
                 .first_token_at
                 .map(|first| millis_between(self.started_at, first)),
-            tps: tps(self.usage.output_tokens, generation_ms),
+            tps: tps(usage.output_tokens, generation_ms),
+            usage,
             elapsed_ms,
             tool_ms,
+            estimated,
         }
     }
 
@@ -370,9 +429,75 @@ mod tests {
             ..Usage::default()
         });
         meter.tool_started(at(1_000));
-        let live = meter.live(at(2_000));
+        let live = meter.live(at(2_000), &PriceTable::builtin(), "x");
         assert_eq!(live.ttft_ms, Some(500));
         assert_eq!(live.elapsed_ms, 2_000);
         assert_eq!(live.tool_ms, 1_000);
+        assert!(!live.estimated);
+    }
+
+    #[test]
+    fn streamed_text_counts_until_the_harness_reports_it() {
+        let prices = PriceTable::builtin();
+        let mut meter = TurnMeter::new(at(0));
+        meter.first_token(at(1_000));
+        // 400 bytes of text before any counters: about 100 tokens.
+        meter.note_text(400);
+        let live = meter.live(at(3_000), &prices, "claude-sonnet-5-5");
+        assert_eq!(live.usage.output_tokens, 100);
+        assert!(live.estimated);
+        assert_eq!(live.tps, Some(50.0));
+
+        // The harness's count replaces the estimate for that text.
+        meter.add_usage(&Usage {
+            input_tokens: 1_000,
+            output_tokens: 90,
+            ..Usage::default()
+        });
+        let live = meter.live(at(3_000), &prices, "claude-sonnet-5-5");
+        assert_eq!(live.usage.output_tokens, 90);
+
+        // Text after the report is estimated on top of it.
+        meter.note_text(40);
+        let live = meter.live(at(3_000), &prices, "claude-sonnet-5-5");
+        assert_eq!(live.usage.output_tokens, 100);
+        assert!(live.estimated);
+
+        meter.set_final_usage(&Usage {
+            input_tokens: 1_000,
+            output_tokens: 101,
+            ..Usage::default()
+        });
+        let live = meter.live(at(3_000), &prices, "claude-sonnet-5-5");
+        assert_eq!(live.usage.output_tokens, 101);
+    }
+
+    #[test]
+    fn a_running_turn_is_priced_before_the_harness_reports_a_cost() {
+        let prices = PriceTable::builtin();
+        let mut meter = TurnMeter::new(at(0));
+        meter.add_usage(&Usage {
+            input_tokens: 1_000_000,
+            output_tokens: 1_000,
+            ..Usage::default()
+        });
+        let live = meter.live(at(1_000), &prices, "claude-sonnet-5-5");
+        let table = prices.estimate("claude-sonnet-5-5", 1_000_000, 1_000, 0, 0);
+        assert!(
+            table.cost_micros > 0,
+            "the built-in table prices this model"
+        );
+        assert_eq!(live.usage.cost_micros, table.cost_micros);
+
+        // A harness's own running figure is shown as it is.
+        let mut reported = TurnMeter::new(at(0));
+        reported.add_usage(&Usage {
+            input_tokens: 10,
+            output_tokens: 10,
+            cost_micros: 42_000,
+            ..Usage::default()
+        });
+        let live = reported.live(at(1_000), &prices, "unknown-model");
+        assert_eq!(live.usage.cost_micros, 42_000);
     }
 }
