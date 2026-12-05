@@ -86,6 +86,18 @@ function run(action: GitChainAction): QuickAction {
   return { kind: "run", action, label: CHAIN_LABEL[action] };
 }
 
+/** Nothing to run: the button names an action and says why it is off. */
+function hint(label: QuickLabel, reason: QuickHint): QuickAction {
+  return { kind: "hint", label, hint: reason };
+}
+
+/** The label key of the open pull request's action. */
+const VIEW_PR = "viewPr" as const;
+
+function viewPullRequest(url: string): QuickAction {
+  return { kind: "view_pr", url, label: VIEW_PR };
+}
+
 /** Whether the workspace has anything to commit. */
 export function hasChanges(status: GitThreadStatus): boolean {
   return status.staged.count > 0 || status.unstaged.count > 0 || status.untracked.count > 0;
@@ -133,10 +145,10 @@ export function resolveQuickAction(
   statusError: string | null = null,
 ): QuickAction {
   if (!status) {
-    return { kind: "hint", label: "commit", hint: statusError ? "unavailable" : "loading" };
+    return hint("commit", statusError ? "unavailable" : "loading");
   }
-  if (status.branch === null) return { kind: "hint", label: "commit", hint: "detached" };
-  if (status.operation !== null) return { kind: "hint", label: "commit", hint: "operation" };
+  if (status.branch === null) return hint("commit", "detached");
+  if (status.operation !== null) return hint("commit", "operation");
 
   const pushable = hasPushRemote(status);
   const prPossible = pushable && canOpenPullRequest(status, forge);
@@ -150,24 +162,24 @@ export function resolveQuickAction(
   }
 
   if (status.ahead > 0 && status.behind > 0) {
-    return { kind: "hint", label: "push", hint: "diverged" };
+    return hint("push", "diverged");
   }
-  if (status.behind > 0) return { kind: "hint", label: "push", hint: "behind" };
-  if (!pushable) return { kind: "hint", label: "push", hint: "noRemote" };
+  if (status.behind > 0) return hint("push", "behind");
+  if (!pushable) return hint("push", "noRemote");
 
   if (!status.upstream) {
     const commits = commitsForPullRequest(status);
     if (commits === 0) {
-      if (openPr) return { kind: "view_pr", url: openPr.web_url, label: "viewPr" };
-      return { kind: "hint", label: "push", hint: "noCommits" };
+      if (openPr) return viewPullRequest(openPr.web_url);
+      return hint("push", "noCommits");
     }
     return run(prPossible ? "push_pr" : "push");
   }
 
   if (status.ahead > 0) return run(prPossible ? "push_pr" : "push");
-  if (openPr) return { kind: "view_pr", url: openPr.web_url, label: "viewPr" };
+  if (openPr) return viewPullRequest(openPr.web_url);
   if (prPossible && (commitsForPullRequest(status) ?? 0) > 0) return run("pr");
-  return { kind: "hint", label: "commit", hint: "upToDate" };
+  return hint("commit", "upToDate");
 }
 
 /** One row of the button's menu. */

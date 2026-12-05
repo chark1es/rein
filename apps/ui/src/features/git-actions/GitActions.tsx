@@ -56,6 +56,12 @@ const FAILURE_TOAST_MS = 15_000;
 const liveForgeApi = () =>
   new ForgeApi((request, options) => getClient().request(request, options));
 
+/** Ends a message from git or the forge as a sentence, so a note can follow it. */
+function sentence(text: string): string {
+  const trimmed = text.trim();
+  return /[.!?。！？]$/u.test(trimmed) ? trimmed : `${trimmed}.`;
+}
+
 function quickIcon(label: QuickLabel): ReactNode {
   const className = "q-icon s14";
   switch (label) {
@@ -209,7 +215,8 @@ export function GitActions({
           const note = finishedNote(outcome.done, outcome.step === "commit" ? null : outcome.step);
           pushToast({
             title: t(`gitButton.failed.${outcome.step}`),
-            description: note ? `${shown(outcome.error)}\n${note}` : shown(outcome.error),
+            // One paragraph: git's reason, then what had already finished.
+            description: note ? `${sentence(shown(outcome.error))} ${note}` : shown(outcome.error),
             variant: "error",
             ttlMs: FAILURE_TOAST_MS,
           });
@@ -388,7 +395,11 @@ export function GitActions({
         summary={summary}
         open={panelOpen}
         onOpenChange={(open) => {
-          if (!open) setPanelChain(null);
+          if (!open) {
+            setPanelChain(null);
+            // A commit or push made in the panel changes what the button offers.
+            if (showButton) void refresh(true);
+          }
           onPanelOpenChange(open);
         }}
         {...(panelChain
