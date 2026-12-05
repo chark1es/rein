@@ -7835,6 +7835,94 @@ button.q-upd-notes:hover {
 .q-git-draft {
   font-size: 13px;
 }
+/* Why the panel opened in the middle of a one-click chain, and the way to
+   make the next click run without it. */
+.q-git-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+.q-git-notice-text {
+  flex: 1;
+  margin: 0;
+}
+.q-git-notice-go {
+  flex: none;
+}
+
+/* The header's git button: the one action the branch needs, and a chevron
+   for each step on its own. One raised surface with a hairline, like the PR
+   badge beside it; the two halves share it and split at a 1px rule. It is a
+   fieldset for its group semantics, so the browser's frame is reset. */
+.q-git-split {
+  display: inline-flex;
+  align-items: stretch;
+  min-width: 0;
+  height: 28px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: var(--bg-raised);
+  box-shadow: inset 0 0 0 1px var(--line-2);
+}
+.q-git-part {
+  height: 28px;
+  font-size: 12px;
+  background: transparent;
+  color: var(--fg);
+}
+.q-git-part.main {
+  max-width: 220px;
+  padding: 0 10px 0 8px;
+  border-radius: 6px 0 0 6px;
+}
+.q-git-part.main .q-clabel {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.q-git-part.menu {
+  width: 24px;
+  padding: 0;
+  justify-content: center;
+  border-radius: 0 6px 6px 0;
+  box-shadow: inset 1px 0 0 var(--line-2);
+  color: var(--fg-3);
+}
+.q-git-part:not(:disabled, [aria-disabled="true"]):hover {
+  background: var(--hover);
+}
+.q-git-part.menu:not(:disabled):hover {
+  color: var(--fg);
+}
+.q-git-part.off {
+  color: var(--fg-3);
+  cursor: default;
+}
+.q-git-split.busy > .q-git-part.main {
+  color: var(--fg-2);
+}
+.q-git-part:disabled {
+  cursor: default;
+}
+/* In a narrow header the label folds away like the PR badge's; the icon and
+   a tooltip still name the action. */
+@container q-head (max-width: 1019px) {
+  .q-th-actions .q-git-split .q-clabel {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+  .q-th-actions .q-git-part.main {
+    width: 28px;
+    padding: 0;
+    justify-content: center;
+  }
+}
 
 /* Issues: a quiet list beside a reading pane. */
 .q-issues-head {

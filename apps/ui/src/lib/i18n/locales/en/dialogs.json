@@ -187,6 +187,79 @@
     "open": "Open pull request",
     "opened": "Opened {{ref}}."
   },
+  "gitButton": {
+    "group": "Git actions",
+    "options": "Git action options",
+    "viewPr": "View",
+    "needsMessage": "Commit message generation is off or wrote nothing, so write the message here and the rest runs as before. Pick a model in Settings → Source control to commit in one click.",
+    "openSettings": "Open settings",
+    "action": {
+      "commit": "Commit",
+      "commitPush": "Commit & push",
+      "commitPushPr": "Commit, push & PR",
+      "push": "Push",
+      "pushPr": "Push & create PR",
+      "createPr": "Create PR",
+      "viewPr": "View PR"
+    },
+    "phase": {
+      "generating_message": "Writing commit message…",
+      "committing": "Committing…",
+      "pushing": "Pushing…",
+      "generating_pr": "Writing pull request…",
+      "opening_pr": "Opening pull request…"
+    },
+    "hint": {
+      "loading": "Reading git status…",
+      "unavailable": "Git status is unavailable.",
+      "unavailableBecause": "Git status is unavailable: {{error}}",
+      "detached": "Detached HEAD: check out a branch first.",
+      "operation": "A rebase, merge or cherry-pick is in progress. Finish or abort it first.",
+      "diverged": "The branch and its upstream have diverged. Rebase or merge first.",
+      "behind": "The branch is behind its upstream. Pull or rebase first.",
+      "noRemote": "This workspace has no remote to push to.",
+      "noCommits": "No commits to push yet.",
+      "upToDate": "Up to date: nothing to commit or push."
+    },
+    "menu": {
+      "commit": "Commit…",
+      "push": "Push",
+      "pr": "Create pull request",
+      "view_pr": "View pull request"
+    },
+    "reason": {
+      "busy": "A git action is running.",
+      "loading": "Reading git status…",
+      "detached": "Detached HEAD: check out a branch first.",
+      "operation": "A rebase, merge or cherry-pick is in progress.",
+      "clean": "No changes to commit.",
+      "behind": "The branch is behind its upstream; pull or rebase first.",
+      "noRemote": "No remote to push to.",
+      "nothingToPush": "Nothing to push.",
+      "noForge": "No supported forge remote in this workspace.",
+      "noAccount": "Sign in to {{forge}} in Settings → Forges.",
+      "forgeError": "The forge did not answer.",
+      "forgeLoading": "Checking the forge…",
+      "onDefault": "You are on the default branch.",
+      "noCommits": "No commits for a pull request yet.",
+      "noCommitsAhead": "No commits ahead of {{base}} yet."
+    },
+    "failed": {
+      "commit": "Commit failed",
+      "push": "Push failed",
+      "pr": "Could not open the pull request"
+    },
+    "after": {
+      "committedNotPushed": "Committed {{commit}}; it was not pushed.",
+      "pushedNoPr": "Pushed {{branch}}; no pull request was opened.",
+      "committedNoPr": "Committed {{commit}}; no pull request was opened."
+    },
+    "confirm": {
+      "title": "Push to {{branch}}?",
+      "body": "{{branch}} is the repository's default branch. This pushes to it directly, without a pull request.",
+      "continue": "Push to {{branch}}"
+    }
+  },
   "guest": {
     "title": "Share with guest",
     "description": "One thread, one browser, no account. The link expires after 24 hours, and every message the guest writes waits for you.",

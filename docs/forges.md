@@ -590,6 +590,14 @@ daemon:
   then opens the PR
 - `ForgeHandPrToAgent { repo, number, thread_id?, target? }`
 
+The thread header's git button (see [git-actions.md](git-actions.md)) uses
+these and nothing else: `ForgeDetectRepo` for the repository (the first
+detected remote, the same one `ForgeOpenPr` picks), `ForgeListAccounts` to know
+whether an account can write to it, `ForgeListPrs` with `by_branch` to find the
+request already open for the checked-out branch (then the button reads **View
+PR**), and `ForgeOpenPr` for its last step. It asks again when the branch
+changes or a chain finishes, never on a timer.
+
 `ForgeHandPrToAgent` builds compact markdown with the PR metadata, unresolved
 threads (path, line, side, author, a bounded body), failing checks and diff
 stats, then either appends it to an existing thread and starts a turn, or

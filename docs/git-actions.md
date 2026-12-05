@@ -1,8 +1,71 @@
 # Committing, pushing and opening a pull request
 
-The thread menu has **Commit, push and PR…**. It opens a small panel for the
-thread's workspace; every branch, count and path in it is `git`'s answer from
-the host that runs the thread. There is no cached guess and no sample row.
+A thread's header has a **git button**: one click runs whatever the branch
+needs, like T3 Code's git action. Its chevron lists each step on its own, and
+the thread menu's **Commit, push and PR…** opens a panel with the full status
+and a message field. Every branch, count and path is `git`'s answer from the
+host that runs the thread. There is no cached guess and no sample row.
+
+## The git button
+
+The button reads the workspace's status (and, for a pull request, the forge)
+and offers one action:
+
+| Workspace | Button |
+| --- | --- |
+| uncommitted changes, a forge account, no open PR, not the default branch | **Commit, push & PR** |
+| uncommitted changes, otherwise | **Commit & push** |
+| uncommitted changes, branch behind its upstream or no remote | **Commit** |
+| clean, commits the remote lacks, a PR is possible | **Push & create PR** |
+| clean, commits the remote lacks, a PR is open or not possible | **Push** |
+| clean, pushed, commits ahead of the default branch, no PR | **Create PR** |
+| clean, a PR is open for the branch | **View PR** |
+| detached `HEAD`, a rebase/merge/cherry-pick, diverged, behind, no remote, nothing to do | off, with the reason on hover |
+
+"Commits the remote lacks" is `ahead` of the upstream, or, for a branch that
+was never pushed, `ahead_of_default`: the commits `HEAD` has that
+`origin/<default>` (or the local default branch) lacks. A branch with none is
+not offered a push or a pull request. The open pull request comes from the
+forge (`by_branch` on the detected repository); a lookup that fails or has no
+signed-in account only removes the PR step, and the menu says why.
+
+One click runs the chain step by step, and the button shows the step it is on
+(*Writing commit message…*, *Committing…*, *Pushing…*, *Writing pull
+request…*, *Opening pull request…*):
+
+1. **Commit**: the message is generated from the diff (see *Generated
+   messages* below), then tracked changes and new files are staged and
+   committed. Hooks run.
+2. **Push**: the branch is pushed with an upstream, exactly as **Push** in the
+   panel does.
+3. **Pull request**: the title and body are generated against the default
+   branch, and the request is opened as described under *Pull request*. It is
+   linked to the thread, and the toast has a **View** action.
+
+The chain stops at the first step that fails. The toast names the step
+(*Commit failed*, *Push failed*, *Could not open the pull request*), quotes
+git's or the forge's message, and says what had already finished ("Committed
+abc1234; it was not pushed."). Nothing finished is undone, and nothing after
+the failure runs. The status is read again after every chain.
+
+Three things hand over to a dialog instead of guessing:
+
+- **No message.** Generation is off, or the model wrote nothing (a thread
+  whose harness has no supported coding agent and no text generator). The
+  panel opens with the chain's own button (for example **Commit, push &
+  PR**), *Include unstaged changes* on, a line saying why, and **Open
+  settings**. Nothing has run yet.
+- **No pull request text or base.** The pull request generation wrote no
+  title, or the repository has no default branch. The commit and push stay;
+  the **Create pull request** dialog opens for the rest.
+- **Pushing the default branch.** A chain that would push the default branch
+  (only **Commit & push** or **Push** can) asks first, as T3 Code does.
+
+The status is re-read when the thread's activity changes (after a short
+settle), when the window regains focus, when the chevron menu opens and after
+every chain. The forge is asked again only when the branch changes or after a
+chain, because each answer is a round trip to it. On the phone there is no
+button; the thread menu opens the panel.
 
 ## What the panel shows
 
@@ -138,4 +201,9 @@ prompt, with any spelling of the closing tag escaped. Custom instructions are
 trusted text and are appended to the instruction, not to the repository data.
 A provider or CLI failure is shown in the panel and leaves the field as it was.
 
-Nothing is committed, pushed or opened by generation itself.
+Nothing is committed, pushed or opened by generation itself. The git button
+uses the same two requests for its commit and pull request steps; it commits
+or opens only because the person clicked it. The mode is **Off** until someone
+picks one, so out of the box the button's first commit opens the panel for a
+message (see *The git button*); with a mode picked, one click runs the whole
+chain.

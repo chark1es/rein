@@ -182,6 +182,79 @@
     "open": "创建拉取请求",
     "opened": "已创建 {{ref}}。"
   },
+  "gitButton": {
+    "group": "Git 操作",
+    "options": "Git 操作选项",
+    "viewPr": "查看",
+    "needsMessage": "提交信息生成已关闭或没有生成内容，请在此填写提交信息，其余步骤照常执行。在“设置 → 源代码管理”中选择一个模型即可一键提交。",
+    "openSettings": "打开设置",
+    "action": {
+      "commit": "提交",
+      "commitPush": "提交并推送",
+      "commitPushPr": "提交、推送并创建 PR",
+      "push": "推送",
+      "pushPr": "推送并创建 PR",
+      "createPr": "创建 PR",
+      "viewPr": "查看 PR"
+    },
+    "phase": {
+      "generating_message": "正在撰写提交信息…",
+      "committing": "正在提交…",
+      "pushing": "正在推送…",
+      "generating_pr": "正在撰写拉取请求…",
+      "opening_pr": "正在创建拉取请求…"
+    },
+    "hint": {
+      "loading": "正在读取 git 状态…",
+      "unavailable": "无法读取 git 状态。",
+      "unavailableBecause": "无法读取 git 状态：{{error}}",
+      "detached": "HEAD 处于分离状态：请先检出一个分支。",
+      "operation": "正在进行变基、合并或拣选。请先完成或中止。",
+      "diverged": "分支与上游已分叉。请先变基或合并。",
+      "behind": "分支落后于上游。请先拉取或变基。",
+      "noRemote": "此工作区没有可推送的远程仓库。",
+      "noCommits": "还没有可推送的提交。",
+      "upToDate": "已是最新：没有要提交或推送的内容。"
+    },
+    "menu": {
+      "commit": "提交…",
+      "push": "推送",
+      "pr": "创建拉取请求",
+      "view_pr": "查看拉取请求"
+    },
+    "reason": {
+      "busy": "有 git 操作正在运行。",
+      "loading": "正在读取 git 状态…",
+      "detached": "HEAD 处于分离状态：请先检出一个分支。",
+      "operation": "正在进行变基、合并或拣选。",
+      "clean": "没有要提交的更改。",
+      "behind": "分支落后于上游；请先拉取或变基。",
+      "noRemote": "没有可推送的远程仓库。",
+      "nothingToPush": "没有要推送的内容。",
+      "noForge": "此工作区没有受支持的代码托管远程仓库。",
+      "noAccount": "请在“设置 → 代码托管平台”中登录 {{forge}}。",
+      "forgeError": "代码托管平台没有响应。",
+      "forgeLoading": "正在检查代码托管平台…",
+      "onDefault": "当前位于默认分支。",
+      "noCommits": "还没有可用于拉取请求的提交。",
+      "noCommitsAhead": "还没有领先于 {{base}} 的提交。"
+    },
+    "failed": {
+      "commit": "提交失败",
+      "push": "推送失败",
+      "pr": "无法创建拉取请求"
+    },
+    "after": {
+      "committedNotPushed": "已提交 {{commit}}，但未推送。",
+      "pushedNoPr": "已推送 {{branch}}，但未创建拉取请求。",
+      "committedNoPr": "已提交 {{commit}}，但未创建拉取请求。"
+    },
+    "confirm": {
+      "title": "推送到 {{branch}}？",
+      "body": "{{branch}} 是仓库的默认分支。此操作会直接推送到该分支，不经过拉取请求。",
+      "continue": "推送到 {{branch}}"
+    }
+  },
   "guest": {
     "title": "与访客共享",
     "description": "一个对话，一个浏览器，无需账号。链接在 24 小时后过期，访客写的每条消息都需要你确认。",

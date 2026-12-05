@@ -4257,3 +4257,46 @@ ignores `.git` and links, so it cannot prove what a delete removes); deleting an
 original (the bundle is not the whole folder); pointing harnesses at a rein folder through their
 config (not every harness has a setting); a filesystem watcher for the sweep (four roots, some
 missing, on three platforms, for a check that costs a directory listing).
+
+## ADR-077: The git button runs the chain the branch needs, ordered by the client
+
+**Status:** Accepted
+
+Committing, pushing and opening a pull request took a panel, a message, three buttons and a second
+dialog. T3 Code does it in one click: its header button reads the repository state, offers the one
+action that fits ("Commit, push & PR", "Push", "Create PR", "View PR"), runs every step with the
+step shown in the button, and keeps each step in a menu beside it. rein now does the same
+(`apps/ui/src/features/git-actions/`).
+
+- **The choice is a pure function of live state** (`resolveQuickAction`, `buildMenuItems`): git
+  status from the daemon, plus the forge's answer for the branch. Two status fields were added
+  for it, both optional on the wire so an older daemon still works: `ahead_of_default` (commits
+  `HEAD` has that `origin/<default>` lacks, so a branch that was never pushed still says whether a
+  pull request could carry anything) and `push_remote` (the remote a push would use, chosen exactly
+  as the push chooses it, so a repository without one is offered a commit only). A missing field
+  reads as "unknown", never as "no".
+- **The client orders the steps; the daemon owns each one.** The chain is the existing requests in
+  sequence: `GenerateGitCommitMessage`, `GitCommit` (tracked and new files), `GitPush` (with an
+  upstream), `GeneratePullRequestText`, `ForgeOpenPr`. Each already validates, runs hooks, redacts
+  credentials and has its own timeout, so a single daemon-side "run the chain" request would
+  duplicate them and still need a progress stream to show the step. Ordering on the client gives
+  the per-step progress for free and costs nothing in safety: a client that disconnects mid-chain
+  stops between steps, and the next status read shows exactly what happened.
+- **A failure stops the chain and says what finished.** The toast names the failing step, quotes
+  git's or the forge's message, and adds what had already happened ("Committed abc1234; it was not
+  pushed."). Nothing finished is undone: reverting a commit or deleting a pushed branch to tidy up
+  after a failed later step would be the surprising, destructive choice.
+- **A dialog appears only off the happy path**: when there is no commit message (generation off
+  or empty), when the pull request has no generated title or the repository no default branch
+  (no base is guessed), and before pushing straight to the default branch, which T3 Code also
+  confirms.
+
+Not changed, and left to the owner: **Commit & PR messages stays Off by default.** Existing tests
+pin that nothing generates from a repository until the person picks a mode. With it Off, the
+button's first commit opens the panel for a message and links to the setting; with a mode picked
+it is one click end to end.
+
+Rejected: a daemon-side chain request with progress events (more protocol for the same steps); a
+default commit message when generation is off (a placeholder history is worse than asking); a
+pull step for a branch behind its upstream (rein has no pull action yet, so the button says to
+pull or rebase instead).

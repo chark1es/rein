@@ -192,6 +192,79 @@
     "open": "Abrir pull request",
     "opened": "Se abrió {{ref}}."
   },
+  "gitButton": {
+    "group": "Acciones de git",
+    "options": "Opciones de git",
+    "viewPr": "Ver",
+    "needsMessage": "La generación de mensajes de commit está desactivada o no escribió nada: escribe el mensaje aquí y el resto se ejecuta igual. Elige un modelo en Ajustes → Control de versiones para hacer commit con un clic.",
+    "openSettings": "Abrir ajustes",
+    "action": {
+      "commit": "Commit",
+      "commitPush": "Commit y push",
+      "commitPushPr": "Commit, push y PR",
+      "push": "Push",
+      "pushPr": "Push y crear PR",
+      "createPr": "Crear PR",
+      "viewPr": "Ver PR"
+    },
+    "phase": {
+      "generating_message": "Escribiendo el mensaje de commit…",
+      "committing": "Haciendo commit…",
+      "pushing": "Haciendo push…",
+      "generating_pr": "Escribiendo la pull request…",
+      "opening_pr": "Abriendo la pull request…"
+    },
+    "hint": {
+      "loading": "Leyendo el estado de git…",
+      "unavailable": "El estado de git no está disponible.",
+      "unavailableBecause": "El estado de git no está disponible: {{error}}",
+      "detached": "HEAD separado: cambia a una rama primero.",
+      "operation": "Hay un rebase, merge o cherry-pick en curso. Termínalo o cancélalo primero.",
+      "diverged": "La rama y su upstream han divergido. Haz rebase o merge primero.",
+      "behind": "La rama va por detrás de su upstream. Haz pull o rebase primero.",
+      "noRemote": "Este espacio de trabajo no tiene un remoto al que hacer push.",
+      "noCommits": "Aún no hay commits para hacer push.",
+      "upToDate": "Al día: nada que confirmar ni enviar."
+    },
+    "menu": {
+      "commit": "Commit…",
+      "push": "Push",
+      "pr": "Crear pull request",
+      "view_pr": "Ver pull request"
+    },
+    "reason": {
+      "busy": "Hay una acción de git en curso.",
+      "loading": "Leyendo el estado de git…",
+      "detached": "HEAD separado: cambia a una rama primero.",
+      "operation": "Hay un rebase, merge o cherry-pick en curso.",
+      "clean": "No hay cambios para hacer commit.",
+      "behind": "La rama va por detrás de su upstream; haz pull o rebase primero.",
+      "noRemote": "No hay remoto al que hacer push.",
+      "nothingToPush": "Nada que enviar.",
+      "noForge": "No hay un remoto de forja compatible en este espacio de trabajo.",
+      "noAccount": "Inicia sesión en {{forge}} en Ajustes → Forjas.",
+      "forgeError": "La forja no respondió.",
+      "forgeLoading": "Consultando la forja…",
+      "onDefault": "Estás en la rama predeterminada.",
+      "noCommits": "Aún no hay commits para una pull request.",
+      "noCommitsAhead": "Aún no hay commits por delante de {{base}}."
+    },
+    "failed": {
+      "commit": "El commit falló",
+      "push": "El push falló",
+      "pr": "No se pudo abrir la pull request"
+    },
+    "after": {
+      "committedNotPushed": "Se hizo commit de {{commit}}; no se envió.",
+      "pushedNoPr": "Se envió {{branch}}; no se abrió ninguna pull request.",
+      "committedNoPr": "Se hizo commit de {{commit}}; no se abrió ninguna pull request."
+    },
+    "confirm": {
+      "title": "¿Hacer push a {{branch}}?",
+      "body": "{{branch}} es la rama predeterminada del repositorio. Esto envía los cambios directamente, sin pull request.",
+      "continue": "Push a {{branch}}"
+    }
+  },
   "guest": {
     "title": "Compartir con un invitado",
     "description": "Un hilo, un navegador, sin cuenta. El enlace caduca a las 24 horas, y cada mensaje que escribe el invitado espera tu aprobación.",

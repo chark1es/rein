@@ -47,7 +47,10 @@ Only the request's own data is sent:
 Both are wrapped once in `<untrusted_request>` tags with the closing tag escaped, exactly as a
 title prompt is. Custom instructions are trusted text appended to the instruction, never spliced
 into the repository data. A failure is shown in the panel and leaves the field as it was; nothing
-is committed, pushed or opened by generation. See [git-actions.md](git-actions.md).
+is committed, pushed or opened by generation. The header's git button runs the same generation for
+its commit and pull request steps; with the mode Off (or a message that comes back empty) it stops
+before committing and opens the panel for a written message, with a link to this setting. See
+[git-actions.md](git-actions.md).
 
 ## What a title request sends
 

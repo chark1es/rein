@@ -20,7 +20,6 @@ import { AgentGlyph } from "@/components/agent/AgentGlyph";
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { ThreadMenuItems } from "@/components/inbox/ThreadMenu";
 import { SidebarReveal } from "@/components/shell/Sidebar";
-import { GitActionsDialog } from "@/components/thread/GitActionsDialog";
 import { RenameThreadDialog } from "@/components/thread/RenameThreadDialog";
 import { useThreadProject } from "@/components/thread/ThreadContextBar";
 import { ThreadForkLine } from "@/components/thread/ThreadForkLine";
@@ -36,6 +35,7 @@ import {
 import { Tabs, TabsList, TabsTab } from "@/components/ui/tabs";
 import { CollapsedLabelTip, Tip, TruncatedText } from "@/components/ui/tooltip";
 import { ThreadPullRequestBadge } from "@/features/forge/ThreadPullRequestBadge";
+import { GitActions } from "@/features/git-actions/GitActions";
 import type { HostSummary, ThreadSummary } from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { useViewportWidth } from "@/hooks/use-viewport-width";
@@ -259,15 +259,23 @@ export function ThreadHeader({
     />
   );
 
-  const gitDialog = summary.chat ? null : (
-    <GitActionsDialog summary={summary} open={gitOpen} onOpenChange={setGitOpen} />
-  );
+  // On the phone the thread menu opens the panel; the one-click button lives
+  // in the desktop header, beside the linked pull request.
+  const gitActions = (showButton: boolean) =>
+    summary.chat ? null : (
+      <GitActions
+        summary={summary}
+        showButton={showButton}
+        panelOpen={gitOpen}
+        onPanelOpenChange={setGitOpen}
+      />
+    );
 
   if (isPhone) {
     return (
       <>
         {renameDialog}
-        {gitDialog}
+        {gitActions(false)}
         <div className="q-ph-nav">
           <button type="button" className="navbtn" aria-label={t("header.back")} onClick={onBack}>
             <ChevronLeftIcon className="q-icon s22 -ms-1" strokeWidth={1.5} aria-hidden />
@@ -335,7 +343,6 @@ export function ThreadHeader({
   return (
     <header className="q-th-head">
       {renameDialog}
-      {gitDialog}
       <SidebarReveal />
       <div className="q-th-titles">
         {/* Like T3 Code: the project, then the thread, on one line. The
@@ -364,6 +371,7 @@ export function ThreadHeader({
 
       <div className="q-th-actions">
         <ThreadPullRequestBadge threadId={summary.thread_id} />
+        {gitActions(true)}
         {working && !stale && !unreachable ? (
           <CollapsedLabelTip label={t("header.stop")}>
             <button
