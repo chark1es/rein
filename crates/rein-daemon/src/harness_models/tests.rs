@@ -51,6 +51,38 @@ async fn an_unread_harness_answers_detecting_then_the_event_carries_the_list() {
 }
 
 #[tokio::test]
+async fn a_cached_default_placeholder_from_an_older_daemon_is_dropped_on_load() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join(MODELS_FILE);
+    std::fs::write(
+        &path,
+        serde_json::json!({"harnesses": [{
+            "harness": "claude_code",
+            "fetched_at": "2026-11-28T00:00:00Z",
+            "models": [
+                {"id": "default", "display_name": "Default (Opus)", "description": null,
+                 "is_default": true, "efforts": []},
+                {"id": "opus", "display_name": "Opus", "description": null,
+                 "is_default": false, "efforts": []}
+            ]
+        }]})
+        .to_string(),
+    )
+    .expect("write cache");
+    let harness = FakeHarness::new();
+    let models = harness.models();
+    let service = service_with(harness, Some(path));
+    let cached = service.list(false, None, None, true);
+    let ids: Vec<&str> = cached[0]
+        .models
+        .iter()
+        .map(|model| model.id.as_str())
+        .collect();
+    assert_eq!(ids, ["opus"]);
+    assert_eq!(models.probes(), 0, "a cached read never probes");
+}
+
+#[tokio::test]
 async fn concurrent_refreshes_probe_once() {
     let harness = FakeHarness::new();
     let models = harness.models();
@@ -86,14 +118,14 @@ async fn the_cache_survives_a_restart_and_a_failed_probe_keeps_it() {
     let mut events = service.subscribe();
     let cached = service.list(false, None, None, true);
     assert_eq!(cached[0].status, HarnessModelStatus::Ready);
-    assert_eq!(cached[0].models.len(), 2);
+    assert_eq!(cached[0].models.len(), 1);
     assert_eq!(models.probes(), 0, "a cached read never probes");
 
     // A failed refresh records the error and keeps the old list.
     service.refresh(None, true);
     let failed = next_settled(&mut events).await;
     assert_eq!(failed.status, HarnessModelStatus::Error);
-    assert_eq!(failed.models.len(), 2);
+    assert_eq!(failed.models.len(), 1);
     assert!(
         failed
             .error
