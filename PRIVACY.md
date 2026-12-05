@@ -1,12 +1,12 @@
 # rein privacy policy
 
-Effective: 4 December 2026
+Effective: 5 December 2026
 
 rein is built and run by one independent developer (the owner of the
 `chark1es/rein` project on GitHub). This page explains what the rein apps and
 the hosted rein service handle, and why. It covers the phone app
-(`dev.spwnd.rein`), the desktop app, the `reind` daemon, and the hosted relay at
-https://rein.spwnd.dev with sign-in through https://orbit.spwnd.dev.
+(`dev.spwnd.rein`), the desktop app, the `reind` daemon, the rein website, and the
+hosted relay at https://rein.spwnd.dev with sign-in through https://orbit.spwnd.dev.
 
 ## What rein is
 
@@ -106,6 +106,19 @@ to rate-limit abuse.
 
 We don't sell your data, and we don't share it with anyone else, except where
 the law requires it.
+
+## This website
+
+The rein website has no analytics, advertising, tracking pixels or cookies. It
+remembers your light or dark choice in your browser's storage. To show the
+current version and download links, your browser asks GitHub's public API for
+the latest release, so GitHub sees that request, and downloads come from
+GitHub. The server that hosts the site may keep standard access logs (IP
+address, time and page) for security.
+
+The live demo on the website is the rein app running entirely in your browser
+on made-up data. It connects to nothing, and anything it saves stays in your
+browser's storage.
 
 ## Encryption
 

@@ -1,4 +1,4 @@
-import { ISSUES, mountLegal, type Section } from "./Legal";
+import { CONTACT, mountLegal, type Section, SectionList } from "./Legal";
 
 const sections: Section[] = [
   {
@@ -9,12 +9,14 @@ const sections: Section[] = [
         <p>
           These terms apply when you use the hosted relay, rein-connect, at{" "}
           <code>rein.spwnd.dev</code> (the “service”), this website, and the rein apps as published
-          by the rein maintainers (“we”). By signing in to the service or using the apps, you agree
-          to them. If you don't agree, don't use the service.
+          by the developer who runs rein (“we”), the owner of the chark1es/rein project. By signing
+          in to the service or using the apps, you agree to them. If you don't agree, don't use the
+          service.
         </p>
         <p>
-          You must be old enough to form a binding agreement where you live, and at least 16. If you
-          use rein for an organisation, you confirm you may accept these terms for it.
+          You must be old enough to form a binding agreement where you live, and at least 13 (or 16
+          where your local law sets a higher age). If you use rein for an organisation, you confirm
+          you may accept these terms for it.
         </p>
       </>
     ),
@@ -148,9 +150,10 @@ const sections: Section[] = [
     title: "Ending",
     body: (
       <p>
-        You can stop using the service at any time and ask us to delete your account as described in
-        the privacy policy. We may end your access as described above. The sections on the software
-        license, your content, no warranty and limitation of liability continue after that.
+        You can stop using the service at any time, and delete your account from Settings → Account
+        &amp; relay → Delete account, as the <a href="/privacy/">privacy policy</a> describes. We
+        may end your access as described above. The sections on the software license, your content,
+        no warranty and limitation of liability continue after that.
       </p>
     ),
   },
@@ -170,15 +173,15 @@ const sections: Section[] = [
     title: "Contact",
     body: (
       <p>
-        Questions about these terms go to <a href={ISSUES}>github.com/chark1es/rein/issues</a>. For
-        anything private, open an issue that says what it is about, without the details, and we will
-        reply with a private way to continue.
+        Questions about these terms go to <a href={`mailto:${CONTACT}`}>{CONTACT}</a>.
       </p>
     ),
   },
 ];
 
 mountLegal({
+  date: "Effective: 5 December 2026",
+  toc: sections,
   title: "Terms of use",
   summary: (
     <>
@@ -191,5 +194,5 @@ mountLegal({
       </ul>
     </>
   ),
-  sections,
+  children: <SectionList sections={sections} />,
 });

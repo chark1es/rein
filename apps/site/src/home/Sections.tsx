@@ -248,7 +248,7 @@ export function Routes() {
           <p className="s-fine">
             If you turn on phone alerts, a thread's title and project name travel through the relay
             to Apple or Google so the notification can say which thread needs you.{" "}
-            <a href="/privacy/#relay">What the hosted relay keeps</a>
+            <a href="/privacy/#what-we-collect-and-why">What the hosted relay keeps</a>
           </p>
         </div>
       </div>

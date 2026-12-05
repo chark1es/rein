@@ -6,20 +6,21 @@ import { createRoot } from "react-dom/client";
 import { Footer, Header } from "../shared/Chrome";
 import { useTheme } from "../shared/theme";
 
-export const UPDATED = "4 December 2026";
-export const ISSUES = "https://github.com/chark1es/rein/issues";
+/** The address PRIVACY.md gives for questions and requests. */
+export const CONTACT = "cnguyen@spwnd.dev";
 
-export type Section = { id: string; title: string; body: React.ReactNode };
+export type TocEntry = { id: string; title: string };
+export type Section = TocEntry & { body: React.ReactNode };
 
-function LegalPage({
-  title,
-  summary,
-  sections,
-}: {
+type LegalPageProps = {
   title: string;
-  summary: React.ReactNode;
-  sections: Section[];
-}) {
+  date: string;
+  toc: TocEntry[];
+  summary?: React.ReactNode;
+  children: React.ReactNode;
+};
+
+function LegalPage({ title, date, toc, summary, children }: LegalPageProps) {
   const { pref, cycle } = useTheme();
   return (
     <>
@@ -30,22 +31,17 @@ function LegalPage({
       <main id="main" className="s-wrap s-legal">
         <nav className="s-legal-toc" aria-label="On this page">
           <p>On this page</p>
-          {sections.map((section) => (
-            <a key={section.id} href={`#${section.id}`}>
-              {section.title}
+          {toc.map((entry) => (
+            <a key={entry.id} href={`#${entry.id}`}>
+              {entry.title}
             </a>
           ))}
         </nav>
         <article>
           <h1>{title}</h1>
-          <p className="s-legal-date">Last updated {UPDATED}</p>
-          <div className="s-legal-summary">{summary}</div>
-          {sections.map((section) => (
-            <section key={section.id} aria-labelledby={section.id}>
-              <h2 id={section.id}>{section.title}</h2>
-              {section.body}
-            </section>
-          ))}
+          <p className="s-legal-date">{date}</p>
+          {summary && <div className="s-legal-summary">{summary}</div>}
+          {children}
         </article>
       </main>
       <Footer />
@@ -53,7 +49,7 @@ function LegalPage({
   );
 }
 
-export function mountLegal(props: Parameters<typeof LegalPage>[0]) {
+export function mountLegal(props: LegalPageProps) {
   const root = document.getElementById("root");
   if (!root) return;
   createRoot(root).render(
@@ -61,4 +57,27 @@ export function mountLegal(props: Parameters<typeof LegalPage>[0]) {
       <LegalPage {...props} />
     </StrictMode>,
   );
+}
+
+/** Renders JSX sections under their headings, for pages written here. */
+export function SectionList({ sections }: { sections: Section[] }) {
+  return (
+    <>
+      {sections.map((section) => (
+        <section key={section.id} aria-labelledby={section.id}>
+          <h2 id={section.id}>{section.title}</h2>
+          {section.body}
+        </section>
+      ))}
+    </>
+  );
+}
+
+/** GitHub's heading anchors, so `/privacy/#contact` matches the repo's links. */
+export function slug(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s-]/gu, "")
+    .trim()
+    .replace(/\s+/g, "-");
 }

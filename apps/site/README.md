@@ -17,6 +17,5 @@ bun run --cwd apps/site preview    # serve dist/ on :1431
   them after a visible UI change: start `bun run --cwd apps/ui dev`, then run
   `bun run --cwd apps/site capture` (`REIN_SHOTS=hero,ide` for a subset).
 
-The privacy policy describes what the hosted relay at `rein.spwnd.dev` stores.
-Update `src/legal/privacy.tsx` whenever rein-connect's schema, push payloads,
-usage sync or logging change.
+`/privacy/` renders the repository's `PRIVACY.md`, the policy the app stores
+link to, so the two can't drift. Edit `PRIVACY.md`, not the page.
