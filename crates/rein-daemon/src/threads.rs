@@ -6402,6 +6402,10 @@ impl ThreadManager {
         // one an interruption lost — has no transcript to copy, and a turn that
         // started but never settled may still be running.
         let chosen = &turns[position];
+        // No later turn of the source started: the fork copies all of it.
+        let forks_latest = turns[position + 1..]
+            .iter()
+            .all(|turn| turn.started_at.is_none());
         if !chosen.forkable() {
             return Err(ManagerError::Conflict(
                 if chosen.started_at.is_none() && !chosen.copied {
@@ -6507,7 +6511,10 @@ impl ThreadManager {
             worktree: None,
             created_at,
             usage: Usage::default(),
-            context: meta.context.clone(),
+            // The source's reading measures the conversation through its
+            // latest turn; a fork of an earlier turn holds less, so it starts
+            // without one and its first request reports it.
+            context: forks_latest.then(|| meta.context.clone()).flatten(),
             // Only a native fork tries the source's session id; a handoff has
             // no native conversation to resume.
             resume_id: native_fork.then(|| meta.resume_id.clone()).flatten(),
@@ -7220,6 +7227,9 @@ impl ThreadManager {
         let old_resume = record.meta.resume_id.clone();
         let old_fingerprint = record.meta.agent_fingerprint.clone();
         let old_provider = record.meta.provider_turns.clone();
+        // The cut conversation is smaller than the last reading measured; the
+        // next request reports it, as after a harness switch.
+        let old_context = record.meta.context.take();
         // The lifecycle transition (`Rewound`) is staged with the cut: if the
         // append fails, the summary must describe the conversation that is
         // still in the journal, not an edit that never happened.
@@ -7249,6 +7259,7 @@ impl ThreadManager {
             record.meta.resume_id = old_resume;
             record.meta.agent_fingerprint = old_fingerprint;
             record.meta.provider_turns = old_provider;
+            record.meta.context = old_context;
             record.state = old_state;
             if let Some(prepared) = &prepared
                 && let Err(rollback) = crate::rewind::abort_restore(prepared)
@@ -44505,6 +44516,99 @@ mod tests {
                 .turn_id
                 .clone(),
         )
+    }
+
+    /// A fork of the latest turn holds the whole conversation, so it keeps the
+    /// source's context reading; a fork of an earlier turn holds less, so it
+    /// starts without one.
+    #[tokio::test]
+    async fn a_fork_keeps_the_context_reading_only_from_the_latest_turn() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let host = HostId::new("host_test");
+        let manager = open_test_manager(FakeHarness::new(), host.clone()).await;
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(host, workspace.path(), "first"))
+            .await
+            .expect("create");
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(10), next_turn_status(&mut events))
+                .await
+                .expect("the first turn completed"),
+            TurnStatus::Completed
+        );
+        let (first_turn, second_turn) =
+            two_completed_turns(&manager, &mut events, &created.thread_id).await;
+        let source = manager
+            .get_thread(&created.thread_id, 0)
+            .await
+            .expect("source")
+            .summary;
+        assert!(source.context_tokens.is_some(), "{source:?}");
+
+        let earlier = manager
+            .fork_thread(&created.thread_id, &first_turn)
+            .await
+            .expect("fork the first turn");
+        assert_eq!(earlier.summary.context_tokens, None);
+        let latest = manager
+            .fork_thread(&created.thread_id, &second_turn)
+            .await
+            .expect("fork the latest turn");
+        assert_eq!(latest.summary.context_tokens, source.context_tokens);
+        manager.shutdown().await;
+    }
+
+    /// A rewind cuts the conversation, so the reading that measured it before
+    /// the cut is cleared; the next request reports the new size.
+    #[tokio::test]
+    async fn a_rewind_clears_the_context_reading() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let host = HostId::new("host_test");
+        let manager = open_test_manager(FakeHarness::new(), host.clone()).await;
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(host, workspace.path(), "A"))
+            .await
+            .expect("create");
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(10), next_turn_status(&mut events))
+                .await
+                .expect("A completed"),
+            TurnStatus::Completed
+        );
+        let b = manager
+            .send_message(&created.thread_id, "B".into(), Vec::new())
+            .await
+            .expect("send B");
+        assert_eq!(
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                settled_turn(&mut events, &b.turn_id)
+            )
+            .await
+            .expect("B completed"),
+            TurnStatus::Completed
+        );
+        let before = manager
+            .get_thread(&created.thread_id, 0)
+            .await
+            .expect("thread")
+            .summary;
+        assert!(before.context_tokens.is_some(), "{before:?}");
+
+        manager
+            .rewind_thread(&created.thread_id, &user_item_id(&b.turn_id), false)
+            .await
+            .expect("edit B away");
+        let after = manager
+            .get_thread(&created.thread_id, 0)
+            .await
+            .expect("thread")
+            .summary;
+        assert_eq!(after.context_tokens, None);
+        assert_eq!(after.context_fill_percent, None);
+        manager.shutdown().await;
     }
 
     /// A fork at an earlier turn copies exactly that transcript, with its own

@@ -228,6 +228,9 @@ function usage(input: number, output: number, durationMs: number, costMicros: nu
 
 const TOTAL_USAGE: Usage = usage(3_000, 15_400, 252_000, 420_000);
 
+/** What a mock thread billed when its entry names nothing else. */
+const DEFAULT_THREAD_USAGE: Usage = usage(12_000, 3_400, 42_000, 31_000);
+
 /**
  * The ADR-056 section a mock summary sits in, worked out from its stored
  * fields the way the daemon's `section` does (Snoozed, Settled, Pinned,
@@ -569,6 +572,19 @@ function addUsage(left: Usage, right: Usage): Usage {
   };
 }
 
+/**
+ * The context a mock thread holds: its own figure, else a share of what it
+ * billed. Every request re-reads the conversation, so the billed total is
+ * always above the context; a demo that showed less would mislead.
+ */
+function mockContextTokens(input: { usage?: Usage; contextTokens?: number }): number {
+  if (input.contextTokens !== undefined) return input.contextTokens;
+  const billed = input.usage
+    ? input.usage.input_tokens + input.usage.output_tokens
+    : DEFAULT_THREAD_USAGE.input_tokens + DEFAULT_THREAD_USAGE.output_tokens;
+  return Math.min(12_400, Math.round(billed * 0.6));
+}
+
 /** The fill the daemon derives from the tokens held and the window (ADR-072). */
 function mockContextFill(tokens: number, window: number | null): number | null {
   if (window === null || window <= 0) return null;
@@ -621,7 +637,7 @@ function summary(input: {
     // when the store snapshots `now` a few milliseconds before the seed.
     last_activity: iso(-input.lastActivityMs - 5_000),
     agent_state: input.state,
-    usage: input.usage ?? usage(12_000, 3_400, 42_000, 31_000),
+    usage: input.usage ?? DEFAULT_THREAD_USAGE,
     needs_attention: input.needsAttention ?? false,
     pending_guest_requests: 0,
     unread: input.unread ?? false,
@@ -630,11 +646,8 @@ function summary(input: {
     file_rewind: false,
     ttft_ms: input.ttftMs ?? 640,
     context_window: input.contextWindow ?? 200_000,
-    context_tokens: input.contextTokens ?? 12_400,
-    context_fill_percent: mockContextFill(
-      input.contextTokens ?? 12_400,
-      input.contextWindow ?? 200_000,
-    ),
+    context_tokens: mockContextTokens(input),
+    context_fill_percent: mockContextFill(mockContextTokens(input), input.contextWindow ?? 200_000),
     limit:
       input.limitResetAtMs === undefined
         ? null
@@ -776,8 +789,9 @@ function buildThreads(scenario: string): Map<string, MockThread> {
       workspace: "/home/you/code/desktop",
       lastActivityMs: 3 * HOUR,
       unread: true,
-      usage: usage(64_200, 18_900, 126_000, 122_000),
       // A long conversation, so the meter shows how it reads near the top.
+      // Each request re-read it, so it billed far more than it holds.
+      usage: usage(486_000, 24_900, 1_260_000, 1_380_000),
       contextTokens: 158_000,
     }),
     summary({

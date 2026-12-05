@@ -214,6 +214,9 @@ pub struct ClaudeStreamParser {
     background: super::background::BackgroundTracker,
     /// The counters of the model request streaming now, as last reported.
     request_usage: Option<RequestUsage>,
+    /// The provider's id for that request's message, when it named one: an
+    /// assistant frame with another id is another request, counted from zero.
+    request_message_id: Option<String>,
     /// Whether this request's counters arrive as stream events (with
     /// `--include-partial-messages`), so its assistant frame adds nothing.
     request_streamed: bool,
@@ -316,6 +319,7 @@ impl ClaudeStreamParser {
             error_seen: false,
             background: super::background::BackgroundTracker::default(),
             request_usage: None,
+            request_message_id: None,
             request_streamed: false,
             turn_usage_streamed: false,
             context: None,
@@ -511,6 +515,13 @@ impl ClaudeStreamParser {
                 // A new request: its counters start from zero, and it
                 // measures the context as it is after any compaction.
                 self.request_usage = None;
+                self.request_message_id = frame
+                    .event
+                    .message
+                    .as_ref()
+                    .and_then(|message| message.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
                 self.request_streamed = true;
                 self.context_frozen = false;
                 if let Some(usage) = frame
@@ -597,6 +608,17 @@ impl ClaudeStreamParser {
         let synthetic = frame.message.model.as_deref() == Some("<synthetic>");
         if !synthetic && let Some(uuid) = frame.uuid.as_deref().filter(|uuid| !uuid.is_empty()) {
             self.last_assistant_uuid = Some(uuid.to_string());
+        }
+        // Counters are diffed only within one request's message: a frame for
+        // another message (the next request, when no stream events announced
+        // it) starts from zero, or its tokens would be undercounted against
+        // the previous request's.
+        if !synthetic
+            && let Some(id) = frame.message.id.as_deref()
+            && self.request_message_id.as_deref() != Some(id)
+        {
+            self.request_usage = None;
+            self.request_message_id = Some(id.to_owned());
         }
         let blocks = frame.message.content;
         let mut events = Vec::new();
@@ -943,6 +965,7 @@ impl ClaudeStreamParser {
         self.error_seen = false;
         self.partial_text = false;
         self.request_usage = None;
+        self.request_message_id = None;
         self.request_streamed = false;
         self.turn_usage_streamed = false;
         events
@@ -1169,6 +1192,9 @@ struct AssistantFrame {
 
 #[derive(Debug, Deserialize)]
 struct AssistantMessage {
+    /// The provider's message id; one per model request.
+    #[serde(default)]
+    id: Option<String>,
     #[serde(default)]
     model: Option<String>,
     #[serde(default)]
@@ -1449,6 +1475,37 @@ mod tests {
         assert_eq!(
             contexts(&next),
             vec![(451, None, crate::ContextSource::Request)]
+        );
+    }
+
+    /// Without stream events each request arrives as its own assistant
+    /// message: the second is counted from zero, not against the first, and
+    /// another frame of the same message adds only what changed.
+    #[test]
+    fn each_assistant_message_is_counted_as_its_own_request() {
+        let mut parser = ClaudeStreamParser::default();
+        let assistant = |id: &str, input: u64, output: u64| {
+            format!(
+                r#"{{"type":"assistant","message":{{"id":"{id}","model":"m","content":[],"usage":{{"input_tokens":{input},"output_tokens":{output}}}}}}}"#
+            )
+        };
+        let mut events = Vec::new();
+        events.extend(parser.push_line(&assistant("msg_1", 1_000, 50)));
+        events.extend(parser.push_line(&assistant("msg_2", 1_200, 30)));
+        // A second frame of msg_2 (another content block) with a later count.
+        events.extend(parser.push_line(&assistant("msg_2", 1_200, 40)));
+
+        let total = events.iter().fold(Usage::default(), |mut sum, event| {
+            if let HarnessEvent::Usage { usage } = event {
+                sum.merge(usage);
+            }
+            sum
+        });
+        assert_eq!(total.input_tokens, 1_000 + 1_200);
+        assert_eq!(total.output_tokens, 50 + 40);
+        assert_eq!(
+            contexts(&events).last(),
+            Some(&(1_240, None, crate::ContextSource::Request))
         );
     }
 
