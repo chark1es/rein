@@ -1833,6 +1833,12 @@
   color: var(--fg-3);
   flex: none;
 }
+/* A failed or denied call: its icon and its meta take the danger colour over
+   the quiet defaults above, and the meta always names the failure. */
+.q-tool .st.q-danger,
+.q-tool .m.q-danger {
+  color: var(--danger);
+}
 .q-tool .add {
   color: var(--add-tx);
 }

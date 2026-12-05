@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { ThreadSummary, ToolCall } from "@/gen";
 import { setShowToolCalls } from "@/lib/chatSettings";
 import type { StreamTurn, TurnItem } from "@/lib/store/projection";
+import { resetOpenRows } from "./ToolCard";
 import { TurnBlock } from "./TurnBlock";
 
 const summary: ThreadSummary = {
@@ -90,20 +91,25 @@ function turn(items: TurnItem[]): StreamTurn {
   };
 }
 
-function show(value: StreamTurn) {
-  return render(
+function block(value: StreamTurn, threadId = "thread_1") {
+  return (
     <TurnBlock
       turn={value}
       turns={[value]}
-      threadId="thread_1"
+      threadId={threadId}
       summary={summary}
       onReply={() => {}}
-    />,
+    />
   );
+}
+
+function show(value: StreamTurn, threadId = "thread_1") {
+  return render(block(value, threadId));
 }
 
 afterEach(() => {
   cleanup();
+  resetOpenRows();
   setShowToolCalls(true);
 });
 
@@ -225,5 +231,88 @@ describe("tool calls in a turn", () => {
     expect(container.querySelector(".q-tools")).toBeNull();
     expect(container.textContent).toContain("First.");
     expect(container.textContent).toContain("Second.");
+  });
+
+  it("says a call failed even when it took a while or changed lines", () => {
+    show(
+      turn([
+        call("t1", "Bash", {
+          status: "failed",
+          started_at: "2026-01-01T00:00:00Z",
+          completed_at: "2026-01-01T00:00:02Z",
+        }),
+        say("m1", "Next."),
+        call("t2", "Edit", { status: "failed", stats: { kind: "diff", added: 1, removed: 4 } }),
+        say("m2", "And."),
+        call("t3", "Write", { status: "denied" }),
+      ]),
+    );
+    const slow = screen.getByRole("button", { name: /Bash target/ });
+    expect(slow.querySelector(".m")?.textContent).toBe("failed · 2 sec");
+    const edited = screen.getByRole("button", { name: /Edit target/ });
+    expect(edited.querySelector(".m")?.textContent).toBe("failed · +1 −4");
+    const denied = screen.getByRole("button", { name: /Write target/ });
+    expect(denied.querySelector(".m")?.textContent).toBe("denied");
+    for (const row of [slow, edited, denied]) {
+      expect(row.querySelector(".st")?.classList.contains("q-danger")).toBe(true);
+      expect(row.querySelector(".m")?.classList.contains("q-danger")).toBe(true);
+    }
+    // A finished call that went well shows only what it measured.
+    cleanup();
+    show(turn([call("t4", "Edit", { stats: { kind: "diff", added: 2, removed: 0 } })]));
+    expect(
+      screen.getByRole("button", { name: /Edit target/ }).querySelector(".m")?.textContent,
+    ).toBe("+2 −0");
+  });
+
+  it("keeps a call's details open when the next call folds it", () => {
+    const first = turn([call("t1", "Read")]);
+    const { rerender } = show(first);
+    fireEvent.click(screen.getByRole("button", { name: /Read target/ }));
+    expect(screen.getByRole("region").textContent).toContain("output of t1");
+
+    rerender(
+      block(
+        turn([call("t1", "Read"), call("t2", "Bash", { status: "running", completed_at: null })]),
+      ),
+    );
+    const fold = screen.getByRole("button", { name: /^2 tool calls/ });
+    expect(fold.getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByRole("region").textContent).toContain("output of t1");
+
+    // Closing the fold is remembered over the open call inside it.
+    fireEvent.click(fold);
+    expect(fold.getAttribute("aria-expanded")).toBe("false");
+    rerender(
+      block(
+        turn([
+          call("t1", "Read"),
+          call("t2", "Bash"),
+          call("t3", "Grep", { status: "running", completed_at: null }),
+        ]),
+      ),
+    );
+    expect(
+      screen.getByRole("button", { name: /^3 tool calls/ }).getAttribute("aria-expanded"),
+    ).toBe("false");
+  });
+
+  it("opens a call in one thread only, even when another reuses its id", () => {
+    show(turn([call("call_1", "Read")]), "thread_1");
+    fireEvent.click(screen.getByRole("button", { name: /Read target/ }));
+    expect(screen.getByRole("region")).toBeTruthy();
+    cleanup();
+
+    show(turn([call("call_1", "Read")]), "thread_2");
+    const row = screen.getByRole("button", { name: /Read target/ });
+    expect(row.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByRole("region")).toBeNull();
+    cleanup();
+
+    // Its own thread still remembers it.
+    show(turn([call("call_1", "Read")]), "thread_1");
+    expect(screen.getByRole("button", { name: /Read target/ }).getAttribute("aria-expanded")).toBe(
+      "true",
+    );
   });
 });

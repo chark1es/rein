@@ -12,7 +12,15 @@ import {
   TerminalIcon,
   WrenchIcon,
 } from "lucide-react";
-import { type UIEvent, useId, useLayoutEffect, useRef, useState } from "react";
+import {
+  Fragment,
+  type ReactNode,
+  type UIEvent,
+  useId,
+  useLayoutEffect,
+  useReducer,
+  useRef,
+} from "react";
 import { useTranslation } from "react-i18next";
 
 import type { ToolCall } from "@/gen";
@@ -35,18 +43,26 @@ const KIND_ICON: Record<ToolKind, LucideIcon> = {
 };
 
 /**
- * Rows the person opened, so a row the stream unmounts while it scrolls out
- * of view comes back the way it was left.
+ * Rows the person opened or closed, so a row the stream unmounts while it
+ * scrolls out of view comes back the way it was left. Keys carry the thread
+ * and turn, since harnesses reuse call ids like `call_1` across threads.
  */
-const openRows = new Set<string>();
+const openRows = new Map<string, boolean>();
 
-function useOpenRow(key: string) {
-  const [open, setOpen] = useState(() => openRows.has(key));
+/** Forget every remembered row. For tests. */
+export function resetOpenRows() {
+  openRows.clear();
+}
+
+const callKey = (scope: string, call: ToolCall) => `${scope}|call|${call.tool_call_id}`;
+
+/** A row's open state: what the person last chose, else `fallback`. */
+function useOpenRow(key: string, fallback: () => boolean = () => false) {
+  const [, rerender] = useReducer((count: number) => count + 1, 0);
+  const open = openRows.get(key) ?? fallback();
   const toggle = () => {
-    const next = !open;
-    if (next) openRows.add(key);
-    else openRows.delete(key);
-    setOpen(next);
+    openRows.set(key, !open);
+    rerender();
   };
   return [open, toggle] as const;
 }
@@ -67,30 +83,40 @@ function KindIcon({ name }: { name: string }) {
   return <Icon className="q-icon s14" strokeWidth={1.5} aria-hidden />;
 }
 
-/** The right-hand meta: diff or result stats, a slow call's time, or a status word. */
+/**
+ * The right-hand meta: the status word when the call failed, was denied or is
+ * still running, then its diff or result stats, then a slow call's time. A
+ * failure always says so, even when it also has stats or took a while.
+ */
 function ToolMeta({ toolCall }: { toolCall: ToolCall }) {
   const { t } = useTranslation("thread");
   const elapsed = elapsedOf(toolCall);
   const failed = isFailed(toolCall);
   const stats = toolStatsLabel(toolCall.stats);
-  const slow = elapsed !== null && elapsed >= 1000;
+  const parts: ReactNode[] = [];
+  if (failed || toolCall.status === "running") {
+    parts.push(t(`tool.status.${toolCall.status}`));
+  }
+  if (stats?.kind === "diff") {
+    parts.push(
+      <span className="pm" key="pm">
+        <span className="add">+{stats.added}</span> <span className="del">−{stats.removed}</span>
+      </span>,
+    );
+  } else if (stats) {
+    parts.push(stats.text);
+  }
+  // Under a second reads "0 sec", so a quick call shows no time.
+  if (elapsed !== null && elapsed >= 1000) parts.push(formatDuration(elapsed));
   return (
     <span className={cn("m q-num", failed && "q-danger")}>
-      {stats?.kind === "diff" ? (
-        <span className="pm">
-          <span className="add">+{stats.added}</span> <span className="del">−{stats.removed}</span>
-        </span>
-      ) : stats ? (
-        stats.text
-      ) : null}
-      {stats && slow ? " · " : null}
-      {slow
-        ? formatDuration(elapsed)
-        : !stats && elapsed !== null && !failed
-          ? ""
-          : !stats
-            ? t(`tool.status.${toolCall.status}`)
-            : null}
+      {parts.map((part, index) => (
+        // biome-ignore lint/suspicious/noArrayIndexKey: the parts are a fixed, ordered list
+        <Fragment key={index}>
+          {index > 0 ? " · " : null}
+          {part}
+        </Fragment>
+      ))}
     </span>
   );
 }
@@ -177,8 +203,15 @@ function ToolDetail({
  * underneath, in place. A running call's words carry a slow sweep; the
  * agent's orb belongs to the agent alone.
  */
-export function ToolCard({ toolCall }: { toolCall: ToolCall }) {
-  const [open, toggle] = useOpenRow(`call:${toolCall.tool_call_id}`);
+export function ToolCard({
+  toolCall,
+  scope = "",
+}: {
+  toolCall: ToolCall;
+  /** The thread and turn the call belongs to, so its open state is its own. */
+  scope?: string;
+}) {
+  const [open, toggle] = useOpenRow(callKey(scope, toolCall));
   const rowId = useId();
   const detailId = useId();
   const failed = isFailed(toolCall);
@@ -243,16 +276,27 @@ function mostUsed(calls: ToolCall[]): string {
  * reads as its messages rather than as a wall of calls. Opening the fold
  * lists the calls; opening a call shows its input and output under it.
  */
-export function ToolGroup({ calls }: { calls: ToolCall[] }) {
+export function ToolGroup({
+  calls,
+  scope = "",
+}: {
+  calls: ToolCall[];
+  /** The thread and turn the calls belong to, so their open state is their own. */
+  scope?: string;
+}) {
   const { t } = useTranslation("thread");
-  const [expanded, toggle] = useOpenRow(`group:${calls[0]?.tool_call_id ?? ""}`);
+  // A lone call the person opened stays open when the next call arrives and
+  // folds it: the fold starts open until the person closes it.
+  const [expanded, toggle] = useOpenRow(`${scope}|group|${calls[0]?.tool_call_id ?? ""}`, () =>
+    calls.some((call) => openRows.get(callKey(scope, call)) === true),
+  );
   const listId = useId();
 
   const only = calls.length === 1 ? calls[0] : undefined;
   if (only) {
     return (
       <div className="q-tools">
-        <ToolCard toolCall={only} />
+        <ToolCard toolCall={only} scope={scope} />
       </div>
     );
   }
@@ -288,7 +332,7 @@ export function ToolGroup({ calls }: { calls: ToolCall[] }) {
       {expanded ? (
         <div className="q-tool-list" id={listId}>
           {calls.map((call) => (
-            <ToolCard key={call.tool_call_id} toolCall={call} />
+            <ToolCard key={call.tool_call_id} toolCall={call} scope={scope} />
           ))}
         </div>
       ) : null}

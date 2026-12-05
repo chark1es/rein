@@ -52,7 +52,29 @@ describe("tool presentation", () => {
     });
     expect(toolSummary(legacy)).toBe("Check CI for the PR");
     expect(toolSummary(call({ summary: '{"n":1}', input: { n: 1 } }))).toBe("");
-    expect(toolSummary(call({ summary: "[1,2]", input: null }))).toBe("");
+  });
+
+  it("keeps a real summary that only looks like JSON", () => {
+    // A Codex patch on a Next.js route: the fallback could not read the path
+    // out of `changes`, so the summary itself must survive.
+    const patch = call({
+      name: "apply_patch",
+      summary: "[id].tsx",
+      input: { changes: [{ path: "[id].tsx", kind: "update" }] },
+    });
+    expect(toolSummary(patch)).toBe("[id].tsx");
+    expect(
+      toolSummary(
+        call({ name: "Grep", summary: "[a-z]+Error", input: { pattern: "[a-z]+Error" } }),
+      ),
+    ).toBe("[a-z]+Error");
+    expect(toolSummary(call({ summary: "{ braces }", input: null }))).toBe("{ braces }");
+    // Only the input's own serialisation, whole or cut, counts as raw JSON.
+    const input = { delaySeconds: 1200, prompt: "Check CI" };
+    expect(toolSummary(call({ summary: `${JSON.stringify(input).slice(0, 20)}…`, input }))).toBe(
+      "Check CI",
+    );
+    expect(toolSummary(call({ summary: '{"other":1}', input }))).toBe('{"other":1}');
   });
 
   it("lists an object input as fields and anything else as text", () => {

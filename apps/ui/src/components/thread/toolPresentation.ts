@@ -86,6 +86,19 @@ function inputSummary(input: ToolCall["input"]): string {
 }
 
 /**
+ * Whether `summary` is the input's raw JSON, as daemons up to 2.2 wrote for
+ * tools they had no rule for: the compact serialisation, or its first
+ * characters cut with an ellipsis. A summary that only looks like JSON (a
+ * `[id].tsx` path, a `[a-z]+` pattern) is not.
+ */
+function isRawInput(summary: string, input: ToolCall["input"]): boolean {
+  if (input === null || input === undefined || typeof input === "string") return false;
+  const json = JSON.stringify(input);
+  if (summary === json) return true;
+  return summary.endsWith("…") && summary.length > 1 && json.startsWith(summary.slice(0, -1));
+}
+
+/**
  * The words a row shows after the tool's name.
  *
  * The daemon sends a readable summary. Calls recorded before it did may carry
@@ -93,9 +106,8 @@ function inputSummary(input: ToolCall["input"]): string {
  * fall back to the input's most telling field.
  */
 export function toolSummary(call: ToolCall): string {
-  const summary = oneLine(call.summary);
-  if (!/^[[{]/.test(summary)) return summary;
-  return inputSummary(call.input);
+  const summary = call.summary.trim();
+  return isRawInput(summary, call.input) ? inputSummary(call.input) : oneLine(summary);
 }
 
 /** The input as rows of field and value, or one block when it is not an object. */

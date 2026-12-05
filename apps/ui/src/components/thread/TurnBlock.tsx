@@ -241,13 +241,15 @@ function HarnessSwitchLine({ item }: { item: HarnessSwitchItem }) {
   );
 }
 
-function Item({ item, threadId }: { item: TurnItem; threadId: string }) {
-  void threadId;
+/** Where a turn's rows remember being opened: harnesses reuse call ids across threads. */
+const toolScope = (threadId: string, turnId: string) => `${threadId}/${turnId}`;
+
+function Item({ item, threadId, turnId }: { item: TurnItem; threadId: string; turnId: string }) {
   switch (item.kind) {
     case "message":
       return <AssistantMessage item={item} streaming={item.streaming} />;
     case "tool":
-      return <ToolCard toolCall={item.toolCall} />;
+      return <ToolCard toolCall={item.toolCall} scope={toolScope(threadId, turnId)} />;
     case "approval":
       return null;
     case "limit":
@@ -312,7 +314,12 @@ export function TurnBlock({
     return (
       <div className="q-turn q-turn-divider">
         {turn.items.map((item) => (
-          <Item key={`${turn.id}:${item.itemId}`} item={item} threadId={threadId} />
+          <Item
+            key={`${turn.id}:${item.itemId}`}
+            item={item}
+            threadId={threadId}
+            turnId={turn.id}
+          />
         ))}
       </div>
     );
@@ -363,6 +370,7 @@ export function TurnBlock({
       <ToolGroup
         key={`tools:${group[0]?.itemId ?? content.length}`}
         calls={group.map((item) => item.toolCall)}
+        scope={toolScope(threadId, turn.id)}
       />,
     );
   };
@@ -389,7 +397,7 @@ export function TurnBlock({
           editDisabledReason={editDisabledReason}
         />
       ) : (
-        <Item key={`${turn.id}:${item.itemId}`} item={item} threadId={threadId} />
+        <Item key={`${turn.id}:${item.itemId}`} item={item} threadId={threadId} turnId={turn.id} />
       ),
     );
   }
