@@ -93,11 +93,19 @@ function inputSummary(input: ToolCall["input"]): string {
  * characters cut with an ellipsis. A summary that only looks like JSON (a
  * `[id].tsx` path, a `[a-z]+` pattern) is not.
  */
+/** `1200.0` → `1200`, the way JavaScript writes a whole number. */
+const wholeNumbers = (text: string) => text.replace(/(\d)\.0+(?![\d.eE])/g, "$1");
+
 function isRawInput(summary: string, input: ToolCall["input"]): boolean {
   if (input === null || input === undefined || typeof input === "string") return false;
   const json = JSON.stringify(input);
   if (summary === json) return true;
-  if (summary.endsWith("…")) return summary.length > 1 && json.startsWith(summary.slice(0, -1));
+  if (summary.endsWith("…")) {
+    // Compared with serde's whole floats (`1200.0`) written the JavaScript
+    // way (`1200`), including one the cut left as `1200.`.
+    const prefix = wholeNumbers(summary.slice(0, -1)).replace(/(\d)\.$/, "$1");
+    return prefix.length > 0 && wholeNumbers(json).startsWith(prefix);
+  }
   // serde writes a whole float as `1200.0` where JavaScript writes `1200`, so
   // a whole summary is also compared by value.
   if (!/^[[{]/.test(summary)) return false;

@@ -85,6 +85,20 @@ describe("tool presentation", () => {
       toolSummary(call({ summary: '{"delaySeconds":1200.0,"prompt":"Check CI"}', input: float })),
     ).toBe("Check CI");
     expect(toolSummary(call({ summary: "[not json", input: float }))).toBe("[not json");
+    // A cut summary with serde's whole floats is still the input's own JSON.
+    expect(
+      toolSummary(call({ summary: '{"delaySeconds":1200.0,"prompt":"Che…', input: float })),
+    ).toBe("Check CI");
+    expect(toolSummary(call({ summary: '{"delaySeconds":1200.…', input: float }))).toBe("Check CI");
+    // A real float stays a float: 1.5 is not 1.
+    const half = { name: "x", ratio: 1 };
+    expect(toolSummary(call({ name: "T", summary: '{"name":"x","ratio":1.5…', input: half }))).toBe(
+      '{"name":"x","ratio":1.5…',
+    );
+    // Cut summaries that only look like JSON keep their words.
+    expect(
+      toolSummary(call({ name: "Grep", summary: "[a-z]+Err…", input: { pattern: "[a-z]+Error" } })),
+    ).toBe("[a-z]+Err…");
   });
 
   it("lists an object input as fields and anything else as text", () => {

@@ -174,9 +174,10 @@ function ToolDetail({
     >
       {exactName ? <div className="q-tool-io-name">{toolCall.name}</div> : null}
       {/* With no input to show, the summary is the only full account of what
-          the call worked on; the row may have cut it short. */}
+          the call worked on; the row may have cut it short. The row's own
+          name already reads it out, so screen readers skip it here. */}
       {!input && summary ? (
-        <div className="q-tool-io-sec">
+        <div className="q-tool-io-sec" aria-hidden="true">
           <p className="q-tool-io-in">{summary}</p>
         </div>
       ) : null}

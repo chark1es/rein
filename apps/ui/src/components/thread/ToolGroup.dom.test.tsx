@@ -343,6 +343,9 @@ describe("tool calls in a turn", () => {
     const detail = screen.getByRole("region");
     expect(detail.textContent).toContain(title);
     expect(detail.textContent).toContain("fn main() {}");
+    // The row's own name already reads the summary out; the well does not repeat it aloud.
+    const repeat = [...detail.querySelectorAll("p")].find((node) => node.textContent === title);
+    expect(repeat?.closest("[aria-hidden='true']")).toBeTruthy();
 
     // With an input, its fields carry the target and the summary is not repeated.
     cleanup();
