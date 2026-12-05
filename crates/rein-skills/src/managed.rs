@@ -403,7 +403,7 @@ mod tests {
         skill(&folder, "lint");
         assert!(matches!(
             stash.restore(&record),
-            Err(SkillError::Conflict(_))
+            Err(SkillError::Blocked { .. })
         ));
         // The stashed copy is still there.
         assert_eq!(stash.list().len(), 1);
