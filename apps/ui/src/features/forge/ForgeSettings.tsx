@@ -4,7 +4,7 @@ import { Trans, useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { RefreshButton } from "@/components/common/RefreshButton";
-import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
+import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { type ForgeAccounts, ForgeApi, forgeLabel } from "@/features/forge/store";
 import type {
   ForgeAccount,
@@ -54,6 +54,56 @@ function broadScopes(scopes: string[]): string[] {
   );
 }
 
+function AccountsTableHead() {
+  const { t } = useTranslation(["settings", "common"]);
+  return (
+    <thead>
+      <tr>
+        <th>{t("forges.table.account")}</th>
+        <th>{t("forges.table.host")}</th>
+        <th>{t("forges.table.scopes")}</th>
+        <th>{t("forges.table.added")}</th>
+        <th />
+      </tr>
+    </thead>
+  );
+}
+
+/** The accounts table while it loads: the real header, rows of bars per column. */
+function AccountsTableSkeleton({ label }: { label: string }) {
+  return (
+    <LoadingState label={label}>
+      <table className="q-tbl">
+        <AccountsTableHead />
+        <tbody>
+          {["44%", "58%"].map((width) => (
+            <tr key={width}>
+              <td>
+                <span className="q-cell-id">
+                  <Skeleton shape="block" width={14} height={14} style={{ borderRadius: 3 }} />
+                  <Skeleton width={140} height={10} />
+                </span>
+              </td>
+              <td>
+                <Skeleton width={150} height={9} />
+              </td>
+              <td>
+                <Skeleton width={width} height={9} />
+              </td>
+              <td>
+                <Skeleton width={48} height={9} />
+              </td>
+              <td className="r pr-0">
+                <Skeleton shape="block" width={64} height={28} style={{ marginLeft: "auto" }} />
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </LoadingState>
+  );
+}
+
 function AccountsTable({
   accounts,
   onRemove,
@@ -67,15 +117,7 @@ function AccountsTable({
   }
   return (
     <table className="q-tbl">
-      <thead>
-        <tr>
-          <th>{t("forges.table.account")}</th>
-          <th>{t("forges.table.host")}</th>
-          <th>{t("forges.table.scopes")}</th>
-          <th>{t("forges.table.added")}</th>
-          <th />
-        </tr>
-      </thead>
+      <AccountsTableHead />
       <tbody>
         {accounts.map((account) => {
           const broad = broadScopes(account.scopes);
@@ -641,9 +683,7 @@ export function ForgeSettings() {
       <div className="q-group">
         <h2>{t("forges.accounts")}</h2>
         {loading ? (
-          <LoadingState label={t("common:loading")}>
-            <SkeletonFields rows={2} />
-          </LoadingState>
+          <AccountsTableSkeleton label={t("common:loading")} />
         ) : (
           <AccountsTable accounts={data.accounts} onRemove={setRemoving} />
         )}

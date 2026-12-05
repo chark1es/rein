@@ -42,19 +42,6 @@ function Skeleton({
 const LOADING_DELAY_MS = 180;
 
 /**
- * The accessible wrapper for every loading placeholder.
- *
- * - The placeholder area is `aria-busy` and its bars are hidden from assistive
- *   tech.
- * - The name of what is loading goes to a visually hidden `role="status"`
- *   element that sits beside the busy area, not inside it, so `aria-busy`
- *   never holds the announcement back. It mounts empty and gets its text after
- *   the same 180 ms the bars wait: a live region announces changes, not the
- *   text it was created with, and a fast load announces nothing at all.
- * - The bars only appear after that delay (`q-skel-wait`), so a fast load
- *   never flashes.
- */
-/**
  * The visually hidden `role="status"` that names a load. It mounts empty and
  * gets its text after 180 ms: a live region announces changes, not the text it
  * was created with, and a load that ends sooner announces nothing. Place it
@@ -73,6 +60,19 @@ function LoadingAnnouncement({ label }: { label: string }) {
   );
 }
 
+/**
+ * The accessible wrapper for every loading placeholder.
+ *
+ * - The placeholder area is `aria-busy` and its bars are hidden from assistive
+ *   tech.
+ * - The name of what is loading goes to a visually hidden `role="status"`
+ *   element that sits beside the busy area, not inside it, so `aria-busy`
+ *   never holds the announcement back. It mounts empty and gets its text after
+ *   the same 180 ms the bars wait: a live region announces changes, not the
+ *   text it was created with, and a fast load announces nothing at all.
+ * - The bars only appear after that delay (`q-skel-wait`), so a fast load
+ *   never flashes.
+ */
 function LoadingState({
   label,
   className,
