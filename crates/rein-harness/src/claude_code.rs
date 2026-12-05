@@ -67,6 +67,7 @@ use crate::{
     SessionSpec, UserInput,
 };
 
+mod background;
 mod limit;
 pub(crate) mod process;
 mod protocol;
@@ -421,6 +422,9 @@ struct SharedState {
     /// arrives after the CLI is gone fails at once instead of waiting out its
     /// timeout.
     control_closed: bool,
+    /// How many prompts rein has written, so the stdout task can tell its
+    /// parser a turn of rein's is open before that turn's output arrives.
+    prompts_sent: u64,
 }
 
 impl SharedState {
@@ -436,6 +440,7 @@ impl SharedState {
             last_assistant_uuid: None,
             last_chain_uuid: None,
             control_closed: false,
+            prompts_sent: 0,
         }
     }
 }
@@ -616,6 +621,10 @@ impl ClaudeCodeSession {
             if let Some(prompt_id) = prompt_id.filter(|id| !id.trim().is_empty()) {
                 state.last_chain_uuid = Some(prompt_id.to_string());
             }
+            // Counted before the write: the reply can be on stdout before
+            // the write returns, and it must not read as a turn Claude
+            // started by itself.
+            state.prompts_sent = state.prompts_sent.wrapping_add(1);
         }
         self.write_frame(frame).await?;
         self.interrupt_requested.store(false, Ordering::SeqCst);
@@ -819,6 +828,7 @@ fn spawn_stdout_reader(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut parser = ClaudeStreamParser::new();
+        let mut prompts_seen = 0u64;
         let mut lines = BufReader::new(stdout).lines();
         'read: loop {
             let line = match lines.next_line().await {
@@ -835,6 +845,11 @@ fn spawn_stdout_reader(
                 }
             };
 
+            let prompts_sent = lock(&shared).prompts_sent;
+            if prompts_sent != prompts_seen {
+                prompts_seen = prompts_sent;
+                parser.note_prompt_sent();
+            }
             let mut events = parser.push_line(&line);
             // A control reply is not a turn event; it answers the request that
             // is waiting in `send_control_request`.

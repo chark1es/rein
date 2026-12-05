@@ -210,6 +210,8 @@ pub struct ClaudeStreamParser {
     last_assistant_uuid: Option<String>,
     limit_seen: bool,
     error_seen: bool,
+    /// Background work and the open-turn gate (ADR-072).
+    background: super::background::BackgroundTracker,
 }
 
 #[derive(Clone, Debug)]
@@ -243,7 +245,14 @@ impl ClaudeStreamParser {
             last_assistant_uuid: None,
             limit_seen: false,
             error_seen: false,
+            background: super::background::BackgroundTracker::default(),
         }
+    }
+
+    /// Records that rein wrote a prompt: the output that follows belongs to
+    /// that prompt's turn, not to a turn the provider started by itself.
+    pub fn note_prompt_sent(&mut self) {
+        self.background.note_prompt_sent();
     }
 
     /// Feeds one stdout line and returns the events it produced.
@@ -270,7 +279,21 @@ impl ClaudeStreamParser {
             }
         };
 
-        match frame {
+        // Root output with no turn open is a turn Claude started by itself
+        // (a finished background task, a Monitor line, a due wake-up). It is
+        // announced before its first event so the daemon can open a turn.
+        let root_output = match &frame {
+            Frame::StreamEvent(frame) => frame.parent_tool_use_id.is_none(),
+            Frame::Assistant(frame) => frame.parent_tool_use_id.is_none(),
+            _ => false,
+        };
+        let ends_turn = matches!(frame, Frame::Result(_));
+        let mut events = if root_output {
+            self.background.root_output(Utc::now())
+        } else {
+            Vec::new()
+        };
+        events.extend(match frame {
             Frame::System(frame) => self.on_system(frame),
             Frame::StreamEvent(frame) => self.on_stream_event(frame),
             Frame::Assistant(frame) => self.on_assistant(frame),
@@ -278,7 +301,12 @@ impl ClaudeStreamParser {
             Frame::Result(frame) => self.on_result(frame),
             Frame::RateLimit(frame) => self.on_rate_limit(frame),
             Frame::ControlResponse | Frame::Other => Vec::new(),
+        });
+        if ends_turn {
+            self.background.turn_ended();
         }
+        events.extend(self.background.observe_line(line));
+        events
     }
 
     /// The harness-native session id, once the init frame arrived.
