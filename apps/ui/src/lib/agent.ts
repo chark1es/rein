@@ -132,8 +132,10 @@ export function glyphForThread(
       : { kind: "limit", label: label("limited") };
   }
   // A turn that ended into a wait (a watched PR, a background task, a
-  // wake-up) is not done yet: a quiet glyph, never the check (ADR-072).
+  // wake-up) is not done yet: a quiet glyph, never the check (ADR-072). A
+  // host that went away is said first: nothing confirms the wait any more.
   if (isWaiting(summary)) {
+    if (!hostOnline) return { kind: "offline", label: label("unreachable") };
     return { kind: "waiting", label: label("waiting") };
   }
   if (summary.agent_state === "done") {

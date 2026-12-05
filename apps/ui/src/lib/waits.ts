@@ -36,6 +36,25 @@ export function isWaiting(summary: WaitFields): boolean {
   );
 }
 
+/**
+ * Whether Stop can end any of the thread's waits. The daemon's Stop with no
+ * turn running ends the agent's marks, the harness's own work and wake-up
+ * holds, and pull request watches; a scheduled wake-up stays until it is
+ * deleted and subagents until they are stopped, so a thread waiting only on
+ * those offers no Stop that would do nothing.
+ */
+export function canStopWaiting(summary: WaitFields): boolean {
+  return (
+    isWaiting(summary) &&
+    threadWaits(summary).some(
+      (wait) =>
+        wait.kind === "pull_request" ||
+        wait.kind === "task" ||
+        (wait.kind === "wakeup" && !wait.scheduled_task_id),
+    )
+  );
+}
+
 function sameDay(iso: string, now: number): boolean {
   const date = new Date(iso);
   const today = new Date(now);
@@ -46,6 +65,19 @@ function sameDay(iso: string, now: number): boolean {
   );
 }
 
+/** The longest task label a row shows before it is cut. */
+export const WAIT_LABEL_MAX = 40;
+
+/** A label cut to `max` characters, ending in an ellipsis when it was cut. */
+export function clipLabel(text: string, max: number = WAIT_LABEL_MAX): string {
+  const chars = Array.from(text.trim());
+  if (chars.length <= max) return chars.join("");
+  return `${chars
+    .slice(0, max - 1)
+    .join("")
+    .trimEnd()}\u2026`;
+}
+
 /** One wait in a few words: "#42", "2 subagents", "npm test", "wakes 14:05". */
 export function waitLabel(wait: ThreadWait, now: number = Date.now()): string {
   switch (wait.kind) {
@@ -54,7 +86,7 @@ export function waitLabel(wait: ThreadWait, now: number = Date.now()): string {
     case "subagents":
       return i18n.t("thread:wait.subagents", { count: wait.count });
     case "task":
-      return wait.label?.trim() ? wait.label.trim() : i18n.t(`thread:wait.task.${wait.task}`);
+      return wait.label?.trim() ? clipLabel(wait.label) : i18n.t(`thread:wait.task.${wait.task}`);
     case "wakeup":
       return i18n.t("thread:wait.wakeup", {
         time: sameDay(wait.at, now) ? absoluteTime(wait.at) : absoluteDateTime(wait.at),

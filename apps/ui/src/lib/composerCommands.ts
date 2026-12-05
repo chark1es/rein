@@ -24,6 +24,7 @@ import {
   toggleTerminal,
   toggleView,
 } from "@/lib/store/appStore";
+import { canStopWaiting, isWaiting } from "@/lib/waits";
 
 export type ComposerCommandIcon =
   | "changes"
@@ -61,7 +62,11 @@ export function composerCommands(
     else setPanelTab(tab);
   };
 
-  if (isWorking(summary) || isTurnRunning(summary)) {
+  // A waiting thread offers Stop only when Stop can end one of its waits.
+  if (
+    isTurnRunning(summary) ||
+    (isWorking(summary) && (!isWaiting(summary) || canStopWaiting(summary)))
+  ) {
     commands.push({
       id: "thread.stop",
       label: i18n.t("composer:commands.stop.label"),

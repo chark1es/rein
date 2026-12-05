@@ -59,7 +59,7 @@ import {
 } from "@/lib/store/appStore";
 import type { StreamTurn } from "@/lib/store/projection";
 import { cn } from "@/lib/utils";
-import { isWaiting, threadWaits, waitsPhrase } from "@/lib/waits";
+import { canStopWaiting, isWaiting, threadWaits, waitsPhrase } from "@/lib/waits";
 import { HarnessSwitch } from "./HarnessSwitch";
 
 const NO_TURNS: StreamTurn[] = [];
@@ -178,16 +178,17 @@ export function ThreadHeader({
       : glyphForThread(summary, hostOnline);
   const isPhone = useIsPhone();
   const hostName = host?.name ?? summary.host;
-  const stateLabel = isWaiting(summary)
-    ? t("header.waitingOn", { what: waitsPhrase(threadWaits(summary)) })
-    : !isSettled(summary) && summary.agent_state === "done"
-      ? t("header.doneAge", {
-          when: formatRelativeTime(summary.last_activity, Date.now(), {
-            numeric: "auto",
-            style: "narrow",
-          }),
-        })
-      : glyph.label;
+  const stateLabel =
+    isWaiting(summary) && hostOnline
+      ? t("header.waitingOn", { what: waitsPhrase(threadWaits(summary)) })
+      : !isSettled(summary) && summary.agent_state === "done"
+        ? t("header.doneAge", {
+            when: formatRelativeTime(summary.last_activity, Date.now(), {
+              numeric: "auto",
+              style: "narrow",
+            }),
+          })
+        : glyph.label;
 
   const threadMenu = (
     <Menu>
@@ -374,7 +375,7 @@ export function ThreadHeader({
       <div className="q-th-actions">
         <ThreadPullRequestBadge threadId={summary.thread_id} />
         {gitActions(true)}
-        {working && !stale && !unreachable ? (
+        {working && !stale && !unreachable && (!isWaiting(summary) || canStopWaiting(summary)) ? (
           <CollapsedLabelTip label={t("header.stop")}>
             <button
               type="button"

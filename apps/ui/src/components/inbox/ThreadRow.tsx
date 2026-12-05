@@ -103,7 +103,7 @@ function statusFor(thread: ThreadSummary): {
   // A turn that ended into a wait says what it waits on, quietly (ADR-072).
   if (!critical && isWaiting(thread)) {
     const waits = threadWaits(thread);
-    return { key: "waiting", tone: "", what: waitsPhrase(waits), detail: waitsDetail(waits) };
+    return { key: "waiting", tone: "wait", what: waitsPhrase(waits), detail: waitsDetail(waits) };
   }
   switch (thread.agent_state) {
     case "awaiting_approval":

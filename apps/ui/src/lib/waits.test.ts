@@ -2,7 +2,15 @@ import { describe, expect, it } from "vitest";
 
 import type { ThreadSummary, ThreadWait } from "@/gen";
 import { glyphForThread } from "./agent";
-import { isWaiting, threadWaits, waitsDetail, waitsPhrase } from "./waits";
+import {
+  canStopWaiting,
+  clipLabel,
+  isWaiting,
+  threadWaits,
+  WAIT_LABEL_MAX,
+  waitsDetail,
+  waitsPhrase,
+} from "./waits";
 
 function summary(overrides: Partial<ThreadSummary>): ThreadSummary {
   return {
@@ -105,5 +113,50 @@ describe("glyphForThread while waiting", () => {
   it("is done again once nothing is pending", () => {
     const glyph = glyphForThread(summary({ waits: [], working: false, unread: false }), true);
     expect(glyph.kind).toBe("check");
+  });
+});
+
+describe("long wait labels", () => {
+  it("are cut with an ellipsis so the row keeps its shape", () => {
+    const long = "npm run test:e2e -- --project=chromium --shard=3/8 --reporter=line";
+    const phrase = waitsPhrase([
+      { kind: "task", task_id: "b1", task: "command", label: long, until: null },
+    ]);
+    expect(Array.from(phrase).length).toBeLessThanOrEqual(WAIT_LABEL_MAX);
+    expect(phrase.endsWith("\u2026")).toBe(true);
+    expect(clipLabel("short")).toBe("short");
+  });
+});
+
+describe("canStopWaiting", () => {
+  it("is a wait Stop can end: a watch, a task, the harness's own wake-up", () => {
+    expect(canStopWaiting(summary({ waits: [pr] }))).toBe(true);
+    expect(
+      canStopWaiting(
+        summary({
+          waits: [{ kind: "wakeup", at: "2026-12-05T14:05:00Z", scheduled_task_id: null }],
+        }),
+      ),
+    ).toBe(true);
+  });
+
+  it("is not a scheduled wake-up or subagents, which Stop leaves alone", () => {
+    expect(
+      canStopWaiting(
+        summary({
+          waits: [
+            { kind: "wakeup", at: "2026-12-05T14:05:00Z", scheduled_task_id: "task_1" },
+            { kind: "subagents", count: 1 },
+          ],
+        }),
+      ),
+    ).toBe(false);
+    expect(canStopWaiting(summary({ waits: [pr], active_turn_id: "turn_1" }))).toBe(false);
+  });
+});
+
+describe("a waiting thread on a host that went away", () => {
+  it("shows the host is unreachable, not Waiting", () => {
+    expect(glyphForThread(summary({ waits: [pr] }), false).kind).toBe("offline");
   });
 });
