@@ -1,0 +1,12 @@
+# Build context for deploy/site.Dockerfile. BuildKit reads this file instead of
+# the root .dockerignore, which leaves out apps/ for the relay image.
+*
+!package.json
+!bun.lock
+!PRIVACY.md
+!apps/*/package.json
+!apps/site
+!apps/ui
+!deploy/site.nginx.conf
+**/node_modules
+**/dist

@@ -87,6 +87,21 @@ services:
       retries: 5
       start_period: 10s
 
+  # The rein website (apps/site): the landing page, privacy policy, terms and
+  # the app's mock demo at /demo/, built from this checkout and served on
+  # REIN_SITE_PORT. It describes the hosted service at rein.spwnd.dev, so a
+  # self-hosted relay doesn't need it and it runs only with its profile:
+  #   docker compose --profile site up -d --build site
+  site:
+    profiles: ["site"]
+    build:
+      context: ..
+      dockerfile: deploy/site.Dockerfile
+    image: ${REIN_SITE_IMAGE:-rein/site:local}
+    restart: unless-stopped
+    ports:
+      - "${REIN_SITE_PORT:-8080}:8080"
+
   # Optional local IdP for development:
   #   docker build -t orbitid:local /path/to/orbitid
   #   docker compose --profile orbitid up -d --wait

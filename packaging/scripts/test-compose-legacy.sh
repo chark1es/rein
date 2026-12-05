@@ -171,4 +171,15 @@ expect "docker-compose volume" "$(value "$json" volumes postgres-data name)" h4r
 json=$(render deploy/coolify.compose.yml "${OLD[@]}")
 [[ -n "$(value "$json" volumes postgres-data name)" ]] || fail "coolify: postgres-data volume key missing"
 
+# The website builds from the repository root in both files. Coolify passes
+# the repository root as --project-directory, which relative build contexts
+# resolve against, so its file says `.` where docker-compose.yml says `..`.
+json=$(env -i PATH="$PATH" HOME="${HOME:-/tmp}" "${NEW[@]}" docker compose \
+  --project-directory "$ROOT" -f "$ROOT/deploy/coolify.compose.yml" config --format json)
+expect "coolify: site context" "$(value "$json" services site build context)" "$ROOT"
+json=$(render deploy/docker-compose.yml --profile site "${NEW[@]}")
+expect "docker-compose: site context" "$(value "$json" services site build context)" "$ROOT"
+json=$(render deploy/docker-compose.yml "${NEW[@]}")
+[[ -z "$(value "$json" services site)" ]] || fail "docker-compose: site must run only with its profile"
+
 echo "test-compose-legacy: ok"

@@ -99,6 +99,9 @@ jobs:
               - *js
               - 'apps/ui/**'
               - 'apps/site/**'
+              # The website's image and the policy its /privacy/ page renders.
+              - 'deploy/site.*'
+              - 'PRIVACY.md'
             # The desktop and mobile shells are their own Cargo workspaces with
             # no path dependency on crates/*; tauri-desktop tests both.
             desktop:
@@ -278,7 +281,7 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.ui != 'false' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
@@ -292,6 +295,8 @@ jobs:
       # The website embeds the UI's mock build as its live demo.
       - run: bun run --cwd apps/site lint
       - run: bun run --cwd apps/site build
+      # The image the compose files run the website from.
+      - run: docker build -f deploy/site.Dockerfile -t rein/site:ci .
 
   connect-postgres:
     name: Connect Postgres integration tests

@@ -3,6 +3,7 @@
 # Runs the published relay image; the release workflow pushes it. The proxy
 # domains (rein.spwnd.dev and rein-connect.spwnd.dev, both routed to the
 # `connect` service on 8787) and the secrets are set in Coolify, not here.
+# The `site` service is the website, built from the repository.
 # Required variables: REIN_PG_PASSWORD, REIN_CONNECT_KEK,
 # REIN_CONNECT_SIGNING_KEY, REIN_CONNECT_PUBLIC_BASE_URL (or their H4RN_* names).
 #
@@ -87,6 +88,19 @@ services:
       timeout: 3s
       retries: 5
       start_period: 10s
+
+  # The rein website (apps/site), built from the deployed commit, so a merge
+  # to main updates it with the relay. Give this service its own domain in
+  # Coolify (port 8080). Coolify builds with the repository root as the
+  # project directory, so the context is `.` here and `..` in
+  # docker-compose.yml.
+  site:
+    build:
+      context: .
+      dockerfile: deploy/site.Dockerfile
+    restart: unless-stopped
+    expose:
+      - "8080"
 
 volumes:
   postgres-data:
