@@ -105,7 +105,8 @@ describe("ModelSelector", () => {
     const props = renderSelector();
     openPanel();
     const levels = screen.getByRole("group", { name: "Reasoning effort" });
-    expect(levels.textContent).toBe("DefaultLowHigh");
+    // Only the levels the model names: no "Default" placeholder level.
+    expect(levels.textContent).toBe("LowHigh");
     fireEvent.click(screen.getByRole("button", { name: "High" }));
     expect(props.onEffort).toHaveBeenCalledWith("high");
     expect(panelOpen()).toBe(true);

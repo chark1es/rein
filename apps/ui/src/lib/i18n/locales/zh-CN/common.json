@@ -64,7 +64,6 @@
     "typeHint": "你仍然可以输入模型 ID。",
     "routed": "通过 {{profile}} 路由。",
     "count_other": "来自 {{harness}} 的 {{count, number}} 个模型。",
-    "defaultFollows": "默认遵循你的 {{harness}} 配置。",
     "typeId": "输入模型 ID…",
     "typeIdLabel": "模型 ID",
     "search": "搜索模型",

@@ -281,7 +281,7 @@ describe("thread controls", () => {
       [],
       [],
       ["model-a", "model-b"],
-      ["default", "model-c"],
+      ["model-c"],
     );
     expect(models).toEqual(["model-a", "model-b"]);
 
@@ -295,7 +295,9 @@ describe("thread controls", () => {
       [],
       ["default", "model-c"],
     );
-    expect(detected).toEqual(["default", "model-c", "proxy/model"]);
+    // A placeholder (an older daemon's alias, an older thread's model) is
+    // never offered.
+    expect(detected).toEqual(["model-c", "proxy/model"]);
     expect(threadModelChoices("codex", "", [], [])).toEqual([]);
   });
 });

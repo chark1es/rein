@@ -65,7 +65,6 @@
     "routed": "Routed through {{profile}}.",
     "count_one": "{{count, number}} model from {{harness}}.",
     "count_other": "{{count, number}} models from {{harness}}.",
-    "defaultFollows": "Default follows your {{harness}} configuration.",
     "typeId": "Type a model id…",
     "typeIdLabel": "Model id",
     "search": "Search models",

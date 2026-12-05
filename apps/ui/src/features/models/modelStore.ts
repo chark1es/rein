@@ -99,6 +99,21 @@ export function useHarnessModels(harness: HarnessKind, agentId?: string | null):
   return useModels((value) => value.catalogs[catalogKey(harness, agentId)]?.models ?? NO_MODELS);
 }
 
+/**
+ * Whether a list's first read is still running, so a picker shows placeholder
+ * rows for it: the daemon has not answered yet (and the request has not
+ * failed), or the list is still detecting with nothing in it. A list the
+ * daemon's answer left out is not coming.
+ */
+export function listDetecting(
+  catalog: HarnessModelCatalog | undefined,
+  value: Pick<ModelState, "loaded" | "error">,
+): boolean {
+  return catalog
+    ? catalog.status === "detecting" && catalog.models.length === 0
+    : !value.loaded && value.error === null;
+}
+
 /** The model a detected list says about `id`, if it lists it. */
 export function detectedModel(
   models: readonly HarnessModel[],

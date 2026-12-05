@@ -79,7 +79,6 @@
     "permissionMode": "权限模式",
     "agentManagesMode": "{{mode}} · 由智能体自行管理模式。",
     "effort": "推理强度",
-    "harnessDefaultHint": "使用 harness 自己的设置",
     "speed": "速度",
     "fastHint": "优先服务层级，用量更高",
     "noFastTier": "此模型没有快速层级",
@@ -190,6 +189,7 @@
     "unstar": "将 {{model}} 移出收藏",
     "starShort": "加入收藏",
     "unstarShort": "移出收藏",
-    "noFavoritesHere": "这里还没有收藏。"
+    "noFavoritesHere": "这里还没有收藏。",
+    "loadingModels": "正在读取 {{provider}} 模型"
   }
 }

@@ -64,7 +64,6 @@
     "typeHint": "モデル ID を直接入力することもできます。",
     "routed": "{{profile}} 経由でルーティングされます。",
     "count_other": "{{harness}} のモデル {{count, number}} 件。",
-    "defaultFollows": "デフォルトは {{harness}} の設定に従います。",
     "typeId": "モデル ID を入力…",
     "typeIdLabel": "モデル ID",
     "search": "モデルを検索",

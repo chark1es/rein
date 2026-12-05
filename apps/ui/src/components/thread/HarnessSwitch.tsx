@@ -27,7 +27,7 @@ type SwitchTarget = {
 };
 
 /** A dropped value in the words the thread control already uses. */
-function droppedLabel(dropped: DroppedSetting): string {
+export function droppedLabel(dropped: DroppedSetting): string {
   switch (dropped.setting) {
     case "runtime_mode":
       // The same labels the permission picker shows, so "plan" reads as the
@@ -41,7 +41,7 @@ function droppedLabel(dropped: DroppedSetting): string {
 }
 
 /** Models the host's threads on `harness` already reported to this daemon. */
-function reportedModels(
+export function reportedModels(
   harness: HarnessKind,
   host: string,
   threads: readonly ThreadSummary[],
@@ -106,9 +106,9 @@ function SwitchPanel({ summary, onClose }: { summary: ThreadSummary; onClose: ()
 
   const targets = useMemo(() => targetsFor(summary, rows, agents), [rows, agents, summary]);
 
-  // Each target lists what its harness (or configured agent) detected, its
-  // `default` alias first, then what this host's threads on it reported, then
-  // proxy models. rein never adds a model of its own.
+  // Each target lists what its harness (or configured agent) detected, then
+  // what this host's threads on it reported, then proxy models. rein never
+  // adds a model of its own, and offers no "Default" placeholder.
   const groups: ModelPickerGroup[] = targets.map((target) => {
     const detected = catalogs[catalogKey(target.harness, target.agentId)]?.models ?? [];
     const agent = target.agentId

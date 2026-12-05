@@ -172,7 +172,7 @@ describe("scheduled tasks settings", () => {
         id,
         display_name: null,
         description: null,
-        is_default: id === "default",
+        is_default: id === "m-main",
         efforts: [],
       })),
       source: { kind: "harness" },
@@ -197,9 +197,9 @@ describe("scheduled tasks settings", () => {
     expect(field().value).toBe("");
     // The list arrives after the editor opened: the untouched field follows it.
     act(() => {
-      resetModelStoreForTests({ catalogs: { claude_code: claude(["default", "m"], 1) } });
+      resetModelStoreForTests({ catalogs: { claude_code: claude(["m", "m-main"], 1) } });
     });
-    expect(field().value).toBe("default");
+    expect(field().value).toBe("m-main");
   });
 
   it("defaults a new task to the daemon's time zone, not this device's", async () => {

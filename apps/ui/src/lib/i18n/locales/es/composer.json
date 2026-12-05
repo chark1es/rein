@@ -83,7 +83,6 @@
     "permissionMode": "Modo de permisos",
     "agentManagesMode": "{{mode}} · el agente gestiona su propio modo.",
     "effort": "Esfuerzo de razonamiento",
-    "harnessDefaultHint": "Usa el ajuste propio del harness",
     "speed": "Velocidad",
     "fastHint": "Nivel de servicio prioritario, más uso",
     "noFastTier": "Este modelo no tiene nivel rápido",
@@ -196,6 +195,7 @@
     "unstar": "Quitar {{model}} de favoritos",
     "starShort": "Añadir a favoritos",
     "unstarShort": "Quitar de favoritos",
-    "noFavoritesHere": "Todavía no hay favoritos aquí."
+    "noFavoritesHere": "Todavía no hay favoritos aquí.",
+    "loadingModels": "Leyendo los modelos de {{provider}}"
   }
 }

@@ -9,7 +9,7 @@
 
 import type { HarnessKind, HarnessModel, HostId, RuntimeMode, ThreadSummary } from "@/gen";
 import { i18n } from "@/lib/i18n";
-import { HARNESS_THINKING } from "@/lib/models";
+import { HARNESS_THINKING, isModelPlaceholder } from "@/lib/models";
 
 type ModeEntry = {
   /** rein's permission mode; its label is `common:permissionModes.<value>`. */
@@ -154,8 +154,9 @@ export function modelEffortsOf(
 }
 
 /**
- * Whether `model` is the harness's own default: blank, the `default` alias, or
- * the detected entry marked as the default.
+ * Whether `model` is the harness's own default: the detected entry marked as
+ * the default, or a placeholder (blank, or the `default` alias a thread made
+ * by an older client carries).
  */
 export function isDefaultModelChoice(model: string, detected: readonly HarnessModel[]): boolean {
   const id = model.trim().toLowerCase();
@@ -269,5 +270,7 @@ export function threadModelChoices(
       : harness === "acp"
         ? [...detectedModels, ...agentModels]
         : [...detectedModels, ...proxyModels];
-  return [...new Set([current, ...known])].filter((model) => model.length > 0);
+  // No placeholder is offered: an older daemon's `default` alias, or the
+  // one a thread made by an older client still carries.
+  return [...new Set([current, ...known])].filter((model) => !isModelPlaceholder(model));
 }

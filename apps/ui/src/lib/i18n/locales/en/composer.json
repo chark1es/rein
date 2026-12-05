@@ -81,7 +81,6 @@
     "permissionMode": "Permission mode",
     "agentManagesMode": "{{mode}} · the agent manages its own mode.",
     "effort": "Reasoning effort",
-    "harnessDefaultHint": "Use the harness’s own setting",
     "speed": "Speed",
     "fastHint": "Priority service tier, higher usage",
     "noFastTier": "This model has no fast tier",
@@ -193,6 +192,7 @@
     "unstar": "Remove {{model}} from favorites",
     "starShort": "Add to favorites",
     "unstarShort": "Remove from favorites",
-    "noFavoritesHere": "No favorites here yet."
+    "noFavoritesHere": "No favorites here yet.",
+    "loadingModels": "Reading {{provider}} models"
   }
 }

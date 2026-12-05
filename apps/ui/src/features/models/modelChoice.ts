@@ -1,19 +1,21 @@
 import { useState } from "react";
 
 import type { HarnessKind, HarnessModel } from "@/gen";
+import { isModelPlaceholder } from "@/lib/models";
 
 import { useHarnessModels } from "./modelStore";
 
 /**
  * The model a new-thread form will start with.
  *
- * The form starts on the harness's own default (the `default` alias a native
- * list starts with: no model is passed, so the harness's own configuration
- * decides), else the first detected model (a proxy catalogue has no alias),
- * and follows the detected list until the person picks or types a model. From
- * then on their choice stands until the host or harness changes. With nothing
- * detected the field stays empty and the form cannot start. rein never
- * hard-codes a model.
+ * The form starts on the model the harness itself reports as its default
+ * (`is_default`: Codex's configured model, the model Claude Code's own alias
+ * resolves to, an ACP session's current model), else the first detected
+ * model (a proxy catalogue marks none), and follows the detected list until
+ * the person picks or types a model. From then on their choice stands until
+ * the host or harness changes. With nothing detected the field stays empty
+ * and the form cannot start. rein never hard-codes a model, and no picker
+ * offers a "Default" placeholder.
  */
 export type ModelChoice = {
   /** The model id the form would start the thread with; "" when none. */
@@ -22,11 +24,32 @@ export type ModelChoice = {
   picked: boolean;
 };
 
+export { isModelPlaceholder };
+
 export const NO_CHOICE: ModelChoice = { model: "", picked: false };
 
-/** The harness's own default, else the first listed model, else nothing. */
+/** A detected list without placeholders: the models a picker offers. */
+export function realModels(models: readonly HarnessModel[]): HarnessModel[] {
+  return models.filter((model) => !isModelPlaceholder(model.id));
+}
+
+/**
+ * The harness's own default model, else the first listed model, else
+ * nothing. A placeholder is never preferred.
+ */
 export function preferredModel(models: readonly HarnessModel[]): string {
-  return (models.find((model) => model.is_default) ?? models[0])?.id ?? "";
+  const offered = realModels(models);
+  return (offered.find((model) => model.is_default) ?? offered[0])?.id ?? "";
+}
+
+/**
+ * The model a thread is shown on: its own, or for a thread an older client
+ * left on the `default` placeholder, the model the harness reports as its
+ * default (what that thread runs), else the placeholder as it is.
+ */
+export function shownModel(model: string, models: readonly HarnessModel[]): string {
+  if (!isModelPlaceholder(model)) return model;
+  return preferredModel(models) || model;
 }
 
 /**
@@ -38,7 +61,9 @@ export function choiceForTarget(
   models: readonly HarnessModel[],
   inherited?: string | null,
 ): ModelChoice {
-  if (inherited) return pickModel(inherited);
+  // A parent left on the old `default` placeholder starts on the harness's
+  // default like any new form.
+  if (inherited && !isModelPlaceholder(inherited)) return pickModel(inherited);
   return { model: preferredModel(models), picked: false };
 }
 
