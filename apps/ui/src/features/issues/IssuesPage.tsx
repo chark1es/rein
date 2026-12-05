@@ -280,8 +280,11 @@ export function IssuesPage() {
   // forge group.
   useEffect(() => {
     if (connection === "connecting") return;
+    // An empty list only means "no remotes to find" once it has been read (or
+    // can never be read, offline). An unread list must not count as settled,
+    // or the page commits "No issues to show" for a frame on a cold load.
     if (projects.length === 0) {
-      setReposReady(true);
+      setReposReady(projectsLoaded || connection === "offline");
       return;
     }
     let cancelled = false;
@@ -304,7 +307,7 @@ export function IssuesPage() {
     return () => {
       cancelled = true;
     };
-  }, [projects, connection]);
+  }, [projects, projectsLoaded, connection]);
 
   useEffect(() => {
     void refresh;
@@ -515,7 +518,8 @@ export function IssuesPage() {
       }
       const built = [...byAccount.values()];
       setGroups((current) =>
-        addForge ? [...current.filter((group) => group.kind !== "forge"), ...built] : built,
+        // Forge groups come first, as in a full read.
+        addForge ? [...built, ...current.filter((group) => group.kind !== "forge")] : built,
       );
       if (linearOnly.current) linearOnly.current.landed = true;
       setLoading(!reposReady);

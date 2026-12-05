@@ -553,6 +553,34 @@ describe("the Issues page", () => {
     }
   });
 
+  it("never mounts the empty state on a cold load while the project list arrives", async () => {
+    const projects = mock.state.projects;
+    mock.state.loaded = false;
+    mock.state.projects = [];
+    const sawEmpty: string[] = [];
+    const observer = new MutationObserver((records) => {
+      for (const record of records) {
+        for (const node of record.addedNodes) {
+          if (node.textContent?.includes("No issues to show")) sawEmpty.push("empty");
+        }
+      }
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+    try {
+      const { rerender } = render(<IssuesPage />);
+      await act(async () => undefined);
+      mock.state.projects = projects;
+      mock.state.loaded = true;
+      rerender(<IssuesPage />);
+      expect(await screen.findByText("GitHub · alice")).toBeTruthy();
+      await act(async () => undefined);
+      expect(sawEmpty).toEqual([]);
+    } finally {
+      observer.disconnect();
+      mock.state.loaded = true;
+    }
+  });
+
   it("shows the list skeleton, not the empty state, until the projects are read", async () => {
     mock.state.loaded = false;
     try {
