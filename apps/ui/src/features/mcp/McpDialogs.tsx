@@ -381,7 +381,10 @@ export function McpImportDialog({
   const [resolutions, setResolutions] = useState<Record<string, string>>({});
   const { t } = useTranslation(["dialogs", "common"]);
   const [renames, setRenames] = useState<Record<string, string>>({});
-  const [busy, setBusy] = useState(false);
+  // Reading the harness config and importing it are separate steps: a second
+  // read must not say "Importing…", and an import must not show read placeholders.
+  const [phase, setPhase] = useState<"idle" | "reading" | "importing">("idle");
+  const busy = phase !== "idle";
   const [problem, setProblem] = useState<"unreadable" | "partial" | null>(null);
 
   useEffect(() => {
@@ -393,15 +396,18 @@ export function McpImportDialog({
     setResolutions({});
     setRenames({});
     setProblem(null);
-    setBusy(false);
+    setPhase("idle");
   }, [open, initialHarness]);
 
   const host = localHostId ? hosts[localHostId] : Object.values(hosts)[0];
   const read = async () => {
-    setBusy(true);
+    setPhase("reading");
     setProblem(null);
+    // Each read replaces the last preview, so the old one is not shown as if
+    // it were the new harness's or workspace's answer while this one runs.
+    setPreview(null);
     const result = await previewMcpImport(harness, workspace.trim() || null);
-    setBusy(false);
+    setPhase("idle");
     if (!result) {
       setProblem("unreadable");
       return;
@@ -421,7 +427,7 @@ export function McpImportDialog({
 
   const apply = async () => {
     if (!preview) return;
-    setBusy(true);
+    setPhase("importing");
     const ok = await applyMcpImport(harness, workspace.trim() || null);
     let conflictOk = true;
     for (const conflict of preview.conflicts) {
@@ -440,7 +446,7 @@ export function McpImportDialog({
       );
       conflictOk = conflictOk && settled;
     }
-    setBusy(false);
+    setPhase("idle");
     if (ok && conflictOk) onClose();
     else setProblem("partial");
   };
@@ -487,7 +493,7 @@ export function McpImportDialog({
               variant="secondary"
               onClick={() => void read()}
               disabled={busy}
-              aria-busy={busy || undefined}
+              aria-busy={phase === "reading" || undefined}
             >
               {t("mcp.import.read")}
             </Button>
@@ -498,7 +504,7 @@ export function McpImportDialog({
             ) : null}
           </div>
 
-          {busy && !preview ? (
+          {phase === "reading" ? (
             <LoadingState label={t("mcp.import.reading")}>
               <div className="q-sec-h" style={{ marginTop: 4 }}>
                 <Skeleton width={96} height={12} />
@@ -623,7 +629,9 @@ export function McpImportDialog({
             {t("common:cancel")}
           </Button>
           <Button onClick={() => void apply()} disabled={busy || !preview}>
-            {busy ? t("mcp.import.importing") : t("mcp.import.submit", { count: chosen })}
+            {phase === "importing"
+              ? t("mcp.import.importing")
+              : t("mcp.import.submit", { count: chosen })}
           </Button>
         </DialogFooter>
         {host ? (
