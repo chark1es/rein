@@ -1372,6 +1372,21 @@ impl PrLinkService {
             .any(|watched| watched.watchers.contains_key(thread_id.as_str()))
     }
 
+    /// The pull requests watched for `thread_id`, as `owner/name` and number,
+    /// in a stable order (ADR-072).
+    pub fn watched_pull_requests(&self, thread_id: &ThreadId) -> Vec<(String, u32)> {
+        let mut watched: Vec<(String, u32)> = self
+            .lock_watches()
+            .prs
+            .iter()
+            .filter(|(_, watched)| watched.watchers.contains_key(thread_id.as_str()))
+            .map(|(key, _)| (key.repo.full_name(), key.number))
+            .collect();
+        watched.sort();
+        watched.dedup();
+        watched
+    }
+
     /// Stops watching one PR.
     pub async fn unwatch(&self, thread_id: &ThreadId, repo: &ForgeRepoRef, number: u32) {
         self.unwatch_unpersisted(thread_id, repo, number);
@@ -2421,6 +2436,10 @@ impl crate::threads::LinkFactsSource for PrLinkService {
 
     fn is_watched(&self, thread_id: &ThreadId) -> bool {
         PrLinkService::is_watched(self, thread_id)
+    }
+
+    fn watched_pull_requests(&self, thread_id: &ThreadId) -> Vec<(String, u32)> {
+        PrLinkService::watched_pull_requests(self, thread_id)
     }
 
     fn end_watches(&self, thread_id: &ThreadId) {

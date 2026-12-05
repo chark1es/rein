@@ -3953,6 +3953,7 @@ mod tests {
             steer: false,
             chat: false,
             start_id: None,
+            waits: Vec::new(),
         }
     }
 

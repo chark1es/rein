@@ -805,6 +805,64 @@ impl ScheduleService {
         }
     }
 
+    /// Creates a task whose runs continue `thread_id` from the first run on
+    /// (ADR-072).
+    ///
+    /// This is how an agent schedules work into its own thread: a one-shot
+    /// wake-up, or a recurring task that reports back to the conversation that
+    /// asked for it. The destination must keep one thread.
+    pub async fn create_for_thread(
+        &self,
+        draft: ScheduleDraft,
+        thread_id: rein_protocol::ThreadId,
+    ) -> Result<ScheduleTask, ScheduleServiceError> {
+        if draft.destination == ScheduleDestination::NewThread {
+            return Err(ScheduleServiceError::Invalid(
+                "A task bound to a thread must continue that thread.".into(),
+            ));
+        }
+        let now = self.inner.clock.now();
+        let task_id = ScheduleTaskId::new_uuid_v7();
+        let mut task = self.prepare(task_id, draft, now, None)?;
+        task.thread_id = Some(thread_id);
+        self.inner.journal.upsert_schedule(&task).await?;
+        self.inner
+            .tasks
+            .lock()
+            .await
+            .insert(task.task_id.clone(), task.clone());
+        let _ = self.inner.events.send(ScheduleEvent::Upserted {
+            task: Box::new(task.clone()),
+        });
+        self.wake();
+        Ok(task)
+    }
+
+    /// Enabled once tasks that will continue a thread, by that thread: the
+    /// thread's pending wake-ups (ADR-072).
+    pub async fn pending_wakeups(
+        &self,
+    ) -> HashMap<rein_protocol::ThreadId, Vec<(DateTime<Utc>, ScheduleTaskId)>> {
+        let mut wakeups: HashMap<rein_protocol::ThreadId, Vec<(DateTime<Utc>, ScheduleTaskId)>> =
+            HashMap::new();
+        for task in self.inner.tasks.lock().await.values() {
+            if !is_wakeup(task) {
+                continue;
+            }
+            let (Some(thread_id), Some(at)) = (task.thread_id.clone(), task.next_run_at) else {
+                continue;
+            };
+            wakeups
+                .entry(thread_id)
+                .or_default()
+                .push((at, task.task_id.clone()));
+        }
+        for list in wakeups.values_mut() {
+            list.sort();
+        }
+        wakeups
+    }
+
     /// Threads an enabled task continues, so worktree cleanup can keep them.
     pub async fn kept_threads(&self) -> HashSet<rein_protocol::ThreadId> {
         self.inner
@@ -918,8 +976,10 @@ impl ScheduleService {
         }
         // A previous run's thread may still be working even though this task
         // has no run in flight. Check it under the same admission so a webhook
-        // answer can say "skipped" instead of "accepted".
-        if let Some(thread_id) = self.busy_thread(&task).await
+        // answer can say "skipped" instead of "accepted". A wake-up queues
+        // behind the running turn instead: skipping would lose its one slot.
+        if !is_wakeup(&task)
+            && let Some(thread_id) = self.busy_thread(&task).await
             && self.inner.manager.thread_is_busy(&thread_id).await
         {
             lock(&self.inner.in_flight).remove(task_id);
@@ -1012,7 +1072,8 @@ impl ScheduleService {
             Trigger::Scheduled => task.next_run_at,
             Trigger::Manual | Trigger::Webhook => None,
         };
-        if let Some(thread_id) = self.busy_thread(&task).await
+        if !is_wakeup(&task)
+            && let Some(thread_id) = self.busy_thread(&task).await
             && self.inner.manager.thread_is_busy(&thread_id).await
         {
             let run = ScheduleRun {
@@ -1918,6 +1979,28 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Whether a task is a wake-up: an enabled once task that continues a thread
+/// it already has (ADR-072).
+///
+/// Its prompt queues behind a turn that is running when it comes due instead
+/// of skipping the slot, because a once task has no later slot to run in, and
+/// it holds its thread in Waiting until it runs.
+fn is_wakeup(task: &ScheduleTask) -> bool {
+    task.enabled
+        && matches!(task.schedule, ScheduleSpec::Once { .. })
+        && task.destination == ScheduleDestination::ContinueThread
+        && task.thread_id.is_some()
+}
+
+#[async_trait::async_trait]
+impl crate::threads::WakeupSource for ScheduleService {
+    async fn wakeups(
+        &self,
+    ) -> HashMap<rein_protocol::ThreadId, Vec<(DateTime<Utc>, ScheduleTaskId)>> {
+        self.pending_wakeups().await
+    }
 }
 
 #[cfg(test)]

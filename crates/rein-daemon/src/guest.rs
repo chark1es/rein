@@ -3512,6 +3512,7 @@ mod tests {
             steer: true,
             chat: false,
             start_id: None,
+            waits: Vec::new(),
         };
         assert!(guest_event(Event::ThreadUpserted(summary)).is_none());
         assert!(
