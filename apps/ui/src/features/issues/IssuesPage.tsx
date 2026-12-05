@@ -328,12 +328,15 @@ export function IssuesPage() {
   useEffect(() => {
     void refresh;
     if (connection === "connecting") return;
-    // The groups depend on the projects, their remotes and the accounts; until
-    // all three are read the list keeps its skeleton. An offline window may
-    // never get a project list (no host to ask), so offline stops waiting for
-    // it and the page shows what account discovery said instead.
+    // Every tracker needs the projects and the accounts; only forge trackers
+    // also need each project's git remote. Linear starts as soon as its own
+    // inputs are read, and forge groups join when remote detection finishes.
+    // Until then the page stays loading, so "No issues to show" never shows
+    // early. An offline window may never get a project list (no host to ask),
+    // so offline stops waiting for it and the page shows what account
+    // discovery said instead.
     const projectsSettled = projectsLoaded || connection === "offline";
-    if (!projectsSettled || !reposReady || !accountsReady) {
+    if (!projectsSettled || !accountsReady) {
       setLoading(true);
       return;
     }
@@ -342,7 +345,7 @@ export function IssuesPage() {
     setError(null);
     const visible = projects.filter((project) => !hidden.has(project.id));
     const forgeSources: Source[] = [];
-    for (const project of visible) {
+    for (const project of reposReady ? visible : []) {
       const repo = repos[project.id];
       if (!repo) continue;
       // Two accounts on one host are both valid; the person's choice for the
@@ -401,7 +404,7 @@ export function IssuesPage() {
     const token = queryToken.current;
     if (sources.length === 0) {
       setGroups([]);
-      setLoading(false);
+      setLoading(!reposReady);
       return;
     }
     void Promise.all(
@@ -485,7 +488,7 @@ export function IssuesPage() {
         byAccount.set(key, group);
       }
       setGroups([...byAccount.values()]);
-      setLoading(false);
+      setLoading(!reposReady);
     });
     return () => {
       cancelled = true;

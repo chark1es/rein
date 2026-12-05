@@ -755,6 +755,36 @@ describe("the Issues page", () => {
     expect(requestsOfType("forge_list_issues")).toHaveLength(0);
   });
 
+  it("lists Linear issues while a slow git workspace is still being probed", async () => {
+    resetTracker({
+      linearCapabilities: linearCapabilities({}),
+      mappings: [
+        {
+          project_id: "proj_1",
+          account_id: "lin_1",
+          team_id: "team_1",
+          team_key: "ENG",
+          team_name: "Engineering",
+        },
+      ],
+      linearAccounts: [
+        { account_id: "lin_1", name: "Acme", email: null, created_at: "2026-01-01T00:00:00Z" },
+      ],
+    });
+    mock.request.mockImplementation(async (request: ClientRequest) =>
+      request.type === "forge_detect_repo"
+        ? new Promise<ResponseBody>(() => undefined)
+        : mock.defaultRequest(request),
+    );
+    render(<IssuesPage />);
+    expect(await screen.findByText("Linear · Acme")).toBeTruthy();
+    expect(await screen.findByRole("button", { name: /Rate limit the import/ })).toBeTruthy();
+    // Remote detection is still running, so the list is not called empty and
+    // no forge tracker has been asked yet.
+    expect(screen.queryByText("No issues to show")).toBeNull();
+    expect(requestsOfType("forge_list_issues")).toHaveLength(0);
+  });
+
   it("drives Linear's comment box and filters from the accounts response", async () => {
     resetTracker({
       linearCapabilities: linearCapabilities({ mentioning_filter: true }),
