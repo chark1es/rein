@@ -44,8 +44,9 @@ async fn an_unread_harness_answers_detecting_then_the_event_carries_the_list() {
     gate.release();
     let settled = next_settled(&mut events).await;
     assert_eq!(settled.status, HarnessModelStatus::Ready);
-    assert_eq!(settled.models[0].id, "default");
-    assert_eq!(settled.models[1].id, "fake-model");
+    assert_eq!(settled.models.len(), 1, "no placeholder entry");
+    assert_eq!(settled.models[0].id, "fake-model");
+    assert!(settled.models[0].is_default);
     assert_eq!(settled.source, HarnessModelSource::Harness);
 }
 
@@ -108,6 +109,7 @@ async fn the_cache_survives_a_restart_and_a_failed_probe_keeps_it() {
         is_default: false,
         efforts: Vec::new(),
         effort_unsupported: false,
+        default_effort: None,
     }]);
     service.refresh(Some(HarnessKind::ClaudeCode), true);
     let ready = next_settled(&mut events).await;
@@ -740,6 +742,8 @@ fn agent(id: &str, installed: bool, models: &[&str]) -> AgentSnapshot {
             })
             .collect(),
         efforts: Vec::new(),
+        current_model: None,
+        current_effort: None,
         resumes: None,
         fingerprint: format!("{id}-v1"),
     }
@@ -767,9 +771,11 @@ async fn next_agent(
 }
 
 #[tokio::test]
-async fn each_configured_agent_lists_its_stored_models_after_the_default_alias() {
+async fn each_configured_agent_lists_its_stored_models_with_its_current_one_marked() {
     let mut one = agent("one", true, &["m1", "m2"]);
     one.efforts = vec!["low".into(), "high".into()];
+    one.current_model = Some("m2".into());
+    one.current_effort = Some("high".into());
     let agents = FakeAgents::with(vec![one, agent("gone", false, &["old"])]);
     let service = agent_service(&agents);
 
@@ -782,12 +788,16 @@ async fn each_configured_agent_lists_its_stored_models_after_the_default_alias()
     assert_eq!(one.agent_id.as_deref(), Some("one"));
     assert_eq!(one.status, HarnessModelStatus::Ready);
     let ids: Vec<&str> = one.models.iter().map(|model| model.id.as_str()).collect();
-    assert_eq!(ids, ["default", "m1", "m2"]);
-    assert!(one.models[0].is_default);
-    // The probe's thinking levels describe the session's default model only.
-    assert_eq!(one.models[0].efforts, ["low", "high"]);
-    assert!(one.models[1].efforts.is_empty());
-    // The thread manager reads the same answer for a thread on this agent.
+    assert_eq!(ids, ["m1", "m2"]);
+    assert!(!one.models[0].is_default);
+    assert!(one.models[1].is_default);
+    // The probe's thinking levels describe the model its session opened on.
+    assert!(one.models[0].efforts.is_empty());
+    assert_eq!(one.models[1].efforts, ["low", "high"]);
+    assert_eq!(one.models[1].default_effort.as_deref(), Some("high"));
+    // The thread manager reads the same answer for a thread on this agent,
+    // named or (from an older client) on the `default` placeholder.
+    assert_eq!(service.agent_reported_efforts("one", "m2"), ["low", "high"]);
     assert_eq!(
         service.agent_reported_efforts("one", "default"),
         ["low", "high"]
@@ -832,7 +842,7 @@ async fn a_refresh_probes_agents_only_for_a_caller_that_may_run_them() {
     let settled = next_agent(&mut events, "one").await;
     assert_eq!(agents.probes(), 1);
     assert_eq!(settled.status, HarnessModelStatus::Ready);
-    assert_eq!(settled.models[1].id, "fresh");
+    assert_eq!(settled.models[0].id, "fresh");
 }
 
 #[tokio::test]
@@ -860,7 +870,7 @@ async fn startup_probes_only_agents_with_no_stored_models() {
     let stored = service.list(false, Some(HarnessKind::Acp), Some("stored"), false);
     assert_eq!(stored.len(), 1);
     assert_eq!(stored[0].status, HarnessModelStatus::Ready);
-    assert_eq!(stored[0].models[1].id, "kept");
+    assert_eq!(stored[0].models[0].id, "kept");
 }
 
 #[tokio::test]
@@ -872,7 +882,7 @@ async fn a_failed_agent_refresh_keeps_the_last_list() {
     service.list(true, Some(HarnessKind::Acp), Some("one"), true);
     let failed = next_agent(&mut events, "one").await;
     assert_eq!(failed.status, HarnessModelStatus::Error);
-    assert_eq!(failed.models[1].id, "kept");
+    assert_eq!(failed.models[0].id, "kept");
 }
 
 #[tokio::test]
@@ -929,7 +939,7 @@ async fn refreshing_one_agent_probes_only_that_agent() {
     assert_eq!(reply.len(), 1, "only the asked agent's list: {reply:?}");
     assert_eq!(reply[0].agent_id.as_deref(), Some("one"));
     let ready = next_agent(&mut events, "one").await;
-    assert_eq!(ready.models[1].id, "a2");
+    assert_eq!(ready.models[0].id, "a2");
     assert_eq!(agents.probes(), 1, "the other agent was not started");
 }
 
@@ -979,7 +989,7 @@ async fn an_edited_agent_is_read_again_unasked() {
             break catalog;
         }
     };
-    assert_eq!(ready.models[1].id, "new");
+    assert_eq!(ready.models[0].id, "new");
     assert_eq!(ready.error, None, "the old configuration's error is gone");
     assert_eq!(agents.probes(), probes + 1);
 }
@@ -992,14 +1002,15 @@ fn model(id: &str, is_default: bool, efforts: &[&str]) -> HarnessModel {
         is_default,
         efforts: efforts.iter().map(|effort| (*effort).into()).collect(),
         effort_unsupported: false,
+        default_effort: None,
     }
 }
 
 #[tokio::test]
-async fn reported_efforts_read_the_named_model_or_the_default_alias() {
+async fn reported_efforts_read_the_named_model_or_the_marked_default() {
     let harness = FakeHarness::new();
     harness.models().set(vec![
-        model("default", true, &["low", "turbo"]),
+        model("main", true, &["low", "turbo"]),
         model("big", false, &["low", "ultra"]),
         model("plain", false, &[]),
     ]);

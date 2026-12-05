@@ -23,9 +23,9 @@ agent_id?: string,
  */
 status: HarnessModelStatus, 
 /**
- * Models in the order the source listed them, after the `default`
- * alias a native list starts with. At most one is marked `is_default`
- * (that alias); proxy catalogues mark none.
+ * Models in the order the source listed them. At most one is marked
+ * `is_default` (the one the harness runs when none is named); proxy
+ * catalogues mark none. No list carries a `default` placeholder entry.
  */
 models: Array<HarnessModel>, 
 /**

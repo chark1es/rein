@@ -148,6 +148,15 @@ pub struct AcpAgentProbe {
     /// resolves this before it commits and drops an unsupported value.
     #[serde(default)]
     pub efforts: Vec<String>,
+    /// The model the probe's session opened on (its `currentModelId`), which
+    /// the picker starts on.
+    #[serde(default)]
+    #[ts(optional)]
+    pub current_model: Option<String>,
+    /// The reasoning level the probe's session opened on.
+    #[serde(default)]
+    #[ts(optional)]
+    pub current_effort: Option<String>,
     /// Why the probe did not complete, when it did not.
     #[serde(default)]
     #[ts(optional)]

@@ -998,24 +998,15 @@ pub struct FakeModels {
 impl Default for FakeModels {
     fn default() -> Self {
         Self {
-            answer: Arc::new(Mutex::new(Ok(vec![
-                rein_protocol::HarnessModel {
-                    id: "default".into(),
-                    display_name: Some("Default (Fake model)".into()),
-                    description: None,
-                    is_default: true,
-                    efforts: vec!["low".into(), "high".into()],
-                    effort_unsupported: false,
-                },
-                rein_protocol::HarnessModel {
-                    id: "fake-model".into(),
-                    display_name: Some("Fake model".into()),
-                    description: Some("Echoes every message".into()),
-                    is_default: false,
-                    efforts: vec!["low".into(), "high".into()],
-                    effort_unsupported: false,
-                },
-            ]))),
+            answer: Arc::new(Mutex::new(Ok(vec![rein_protocol::HarnessModel {
+                id: "fake-model".into(),
+                display_name: Some("Fake model".into()),
+                description: Some("Echoes every message".into()),
+                is_default: true,
+                efforts: vec!["low".into(), "high".into()],
+                effort_unsupported: false,
+                default_effort: None,
+            }]))),
             probes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             gate: Arc::new(Mutex::new(None)),
         }

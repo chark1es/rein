@@ -13,16 +13,17 @@
 //! or is dropped. Its stderr is kept (bounded) so a failure can say why, with
 //! anything that looks like a credential redacted.
 //!
-//! rein never hard-codes a model, and starting the picker must never override
-//! the person's own harness configuration. So every native list starts with a
-//! `default` alias entry, the only one marked `is_default`: a thread on it
-//! passes no model flag, variable or ACP `session/set_model`, and the harness
-//! runs on whatever its configuration says at that moment, even if it was
-//! edited after the list was read. The alias is labelled with what it
-//! resolves to when the CLI says (Claude Code's own alias name, Codex's
-//! configured `model` or `isDefault`, OpenCode's configured `model`,
-//! Antigravity's `currentModelId`); every concrete entry stays selectable and
-//! unmarked.
+//! rein never hard-codes a model, and no list carries a "Default" placeholder
+//! entry. Instead the one concrete model the harness itself would run is
+//! marked `is_default`, so the picker can start on it: the model Claude Code's
+//! `default` alias resolves to, Codex's configured `model` (else its
+//! `isDefault`), OpenCode's configured `model`, an ACP session's
+//! `currentModelId`. A configured model the list does not name is added, so
+//! the mark always points at a listed entry. When the CLI says nothing, no
+//! entry is marked and the picker starts on the first one.
+//!
+//! The adapters still accept a blank or `default` model id (a thread created
+//! before this, or by an older client) and pass no model for it.
 //!
 //! Where the CLI says which reasoning efforts a model takes (Claude Code's
 //! `supportedEffortLevels`, Codex's `supportedReasoningEfforts`), the model
@@ -590,15 +591,10 @@ async fn claude_exchange(
 
 /// Reads the model list from Claude Code's `initialize` control response.
 ///
-/// Returns `None` for any other line. The `default` entry is Claude Code's
-/// alias for "whatever this user's settings choose". It is kept first (id
-/// `default`, its own display name) and marked `is_default`: a thread on it
-/// runs without `--model`, so the person's configured model stays in charge.
-/// Its `resolvedModel` only reflects the CLI's built-in pick, not the
-/// person's settings, so marking the concrete model it names instead would
-/// pass `--model` and override their configuration. A reply without the
-/// alias still gets one (plain "Default"). Every concrete entry stays
-/// selectable and unmarked.
+/// Returns `None` for any other line. Claude Code's `default` entry is an
+/// alias, not a model, so it is dropped; the concrete entry it resolves to
+/// (by id or by its own `resolvedModel`) is marked `is_default` instead. When
+/// the alias names nothing listed, no entry is marked.
 pub fn parse_claude_initialize(
     value: &Value,
     request_id: &str,
@@ -634,23 +630,23 @@ pub fn parse_claude_initialize(
             is_default: false,
             efforts: claude_efforts(entry),
             effort_unsupported: claude_effort_unsupported(entry),
+            default_effort: None,
         })
     }));
-    let alias = models
+    let resolves_to = models
         .iter()
-        .find(|entry| text(entry, "value").is_some_and(|id| is_default_placeholder(&id)));
-    let mut models = with_default_alias(listed, None);
-    if let Some(entry) = alias {
-        // Claude Code names its own alias (for example "Default
-        // (recommended)"); keep its label.
-        if let Some(name) = text(entry, "displayName") {
-            models[0].display_name = Some(name);
-        }
-        models[0].description = text(entry, "description");
-        models[0].efforts = claude_efforts(entry);
-        models[0].effort_unsupported = claude_effort_unsupported(entry);
-    }
-    Some(Ok(models))
+        .find(|entry| text(entry, "value").is_some_and(|id| is_default_placeholder(&id)))
+        .and_then(|alias| text(alias, "resolvedModel"))
+        .and_then(|resolved| {
+            // The concrete entry the alias runs: named by its id, or by the
+            // full model its own short alias resolves to.
+            models.iter().find_map(|entry| {
+                let id = text(entry, "value").filter(|id| !is_default_placeholder(id))?;
+                (id == resolved || text(entry, "resolvedModel").as_deref() == Some(&resolved))
+                    .then_some(id)
+            })
+        });
+    Some(Ok(mark_default(listed, resolves_to.as_deref())))
 }
 
 /// The effort levels one Claude Code model entry reports.
@@ -678,9 +674,9 @@ fn claude_effort_unsupported(entry: &Value) -> bool {
 /// `model/list` marks Codex's built-in default with `isDefault` even when the
 /// person's `config.toml` sets another `model` (checked on codex-cli 0.172),
 /// so the probe also asks the app-server's `config/read` for the configured
-/// model to label the `default` alias with. The config read is best effort
-/// and short ([`CODEX_CONFIG_TIMEOUT`]): if it fails or is slow, the list
-/// keeps a plain "Default" entry.
+/// model and marks that one instead. The config read is best effort and
+/// short ([`CODEX_CONFIG_TIMEOUT`]): if it fails or is slow, the list keeps
+/// `model/list`'s own `isDefault` mark.
 pub(crate) async fn probe_codex(
     program: &Path,
     scrubbed: &[&str],
@@ -754,15 +750,18 @@ async fn codex_exchange(child: &mut ProbeChild) -> Result<Vec<HarnessModel>, Har
     let resolves_to = match config {
         Ok(Ok(result)) => codex_resolved_model(&models, &result),
         Ok(Err(error)) => {
-            tracing::debug!(%error, "codex config/read failed; the default stays unlabelled");
+            tracing::debug!(%error, "codex config/read failed; keeping model/list's default");
             None
         }
         Err(_) => {
-            tracing::debug!("codex config/read timed out; the default stays unlabelled");
+            tracing::debug!("codex config/read timed out; keeping model/list's default");
             None
         }
     };
-    Ok(with_default_alias(models, resolves_to.as_deref()))
+    Ok(match resolves_to {
+        Some(model) => mark_default(models, Some(&model)),
+        None => models,
+    })
 }
 
 /// How long the best-effort Codex `config/read` may take.
@@ -807,6 +806,7 @@ pub fn parse_codex_models(result: &Value) -> (Vec<HarnessModel>, Option<String>)
                         display_name: text(entry, "displayName"),
                         description: text(entry, "description"),
                         is_default: entry.get("isDefault").and_then(Value::as_bool) == Some(true),
+                        default_effort: text(entry, "defaultReasoningEffort"),
                         efforts: codex_efforts(entry),
                         effort_unsupported: false,
                     })
@@ -865,9 +865,8 @@ pub fn codex_resolved_model(models: &[HarnessModel], config: &Value) -> Option<S
 /// Lists OpenCode's models with `opencode models`.
 ///
 /// `opencode models` has no default marker, so `opencode debug config` runs
-/// alongside it and labels the `default` alias with the configured `model`.
-/// The config read is best effort: if it fails, is slow or sets no model,
-/// the alias is a plain "Default" (OpenCode then picks its own).
+/// alongside it and the configured `model` is marked. The config read is best
+/// effort: if it fails, is slow or sets no model, nothing is marked.
 pub(crate) async fn probe_opencode(
     program: &Path,
     scrubbed: &[&str],
@@ -893,7 +892,7 @@ pub(crate) async fn probe_opencode(
             Ok(Ok((output, status, _))) if status.success() => opencode_config_model(&output),
             _ => None,
         };
-        Ok(with_default_alias(models, configured.as_deref()))
+        Ok(mark_default(models, configured.as_deref()))
     })
     .await
 }
@@ -973,6 +972,7 @@ pub fn parse_opencode_models(output: &str) -> Vec<HarnessModel> {
             is_default: false,
             efforts: Vec::new(),
             effort_unsupported: false,
+            default_effort: None,
         })
     });
     clean(models)
@@ -1004,9 +1004,8 @@ fn strip_ansi(line: &str) -> String {
 
 /// Turns an ACP session's model list into harness models.
 ///
-/// The `default` alias comes first, labelled with the session's
-/// `currentModelId` (the model a new session starts on). A thread on it
-/// never calls `session/set_model`.
+/// The session's `currentModelId` (the model a new session starts on) is
+/// marked `is_default`.
 pub fn acp_models(models: &[crate::acp::AcpModel], current: Option<&str>) -> Vec<HarnessModel> {
     let listed = clean(models.iter().map(|model| HarnessModel {
         id: model.model_id.clone(),
@@ -1015,22 +1014,24 @@ pub fn acp_models(models: &[crate::acp::AcpModel], current: Option<&str>) -> Vec
         is_default: false,
         efforts: Vec::new(),
         effort_unsupported: false,
+        default_effort: None,
     }));
-    with_default_alias(listed, current.filter(|id| !is_default_placeholder(id)))
+    mark_default(listed, current)
 }
 
 /// A configured ACP agent's list, from the models its last probe advertised.
 ///
-/// It starts on the same `default` alias (the generic ACP adapter never calls
-/// `session/set_model` for it), so a thread follows the agent's own
-/// configuration unless the person picks a concrete model.
-///
-/// `efforts` are the thinking levels the probe's session offered. They
-/// describe the session's default model, so they go on the alias only; the
-/// agent said nothing about the other models' levels.
+/// The model the probe's session opened on (`current_model`) is marked
+/// `is_default`. `efforts` are the thinking levels that session offered and
+/// `current_effort` the one it opened on. They describe that model only, so
+/// they go on it alone; the agent said nothing about the other models'
+/// levels. An agent whose probe named no current model (or one probed by an
+/// older daemon) has no entry marked, so its levels wait for a session.
 pub fn agent_models(
     models: &[rein_protocol::AcpAgentModel],
     efforts: &[String],
+    current_model: Option<&str>,
+    current_effort: Option<&str>,
 ) -> Vec<HarnessModel> {
     let listed = clean(models.iter().map(|model| HarnessModel {
         id: model.id.clone(),
@@ -1039,14 +1040,21 @@ pub fn agent_models(
         is_default: false,
         efforts: Vec::new(),
         effort_unsupported: false,
+        default_effort: None,
     }));
-    let mut models = with_default_alias(listed, None);
-    models[0].efforts = efforts
-        .iter()
-        .map(|effort| effort.trim())
-        .filter(|effort| !effort.is_empty())
-        .map(str::to_owned)
-        .collect();
+    let mut models = mark_default(listed, current_model);
+    if let Some(current) = models.iter_mut().find(|model| model.is_default) {
+        current.efforts = efforts
+            .iter()
+            .map(|effort| effort.trim())
+            .filter(|effort| !effort.is_empty())
+            .map(str::to_owned)
+            .collect();
+        current.default_effort = current_effort
+            .map(str::trim)
+            .filter(|effort| current.efforts.iter().any(|level| level == effort))
+            .map(str::to_owned);
+    }
     models
 }
 
@@ -1054,54 +1062,43 @@ pub fn agent_models(
 // Shared helpers
 // ---------------------------------------------------------------------------
 
-/// The model id that means "run the harness on its own configuration": every
-/// adapter passes no model flag, variable or ACP `session/set_model` for it.
-pub const DEFAULT_MODEL_ALIAS: &str = "default";
-
-/// Puts the `default` alias first, as the only entry marked `is_default`.
+/// Marks `resolves_to`, the model the harness runs when none is named, as the
+/// list's only `is_default` entry.
 ///
-/// It is labelled "Default (<model>)" when `resolves_to` names what the
-/// harness would run now (by its listed display name when there is one),
-/// else plain "Default".
-pub fn with_default_alias(
-    mut models: Vec<HarnessModel>,
-    resolves_to: Option<&str>,
-) -> Vec<HarnessModel> {
-    let resolved = resolves_to.map(str::trim).filter(|id| !id.is_empty());
-    let target = resolved.and_then(|id| models.iter().find(|model| model.id == id));
-    let label = match resolved {
-        Some(id) => {
-            let name = target
-                .and_then(|model| model.display_name.as_deref())
-                .unwrap_or(id);
-            format!("Default ({name})")
-        }
-        None => "Default".to_owned(),
-    };
-    // The alias runs the model it resolves to, so it takes that model's
-    // effort levels (or its lack of an effort control) when the CLI names it.
-    let efforts = target
-        .map(|model| model.efforts.clone())
-        .unwrap_or_default();
-    let effort_unsupported = target.is_some_and(|model| model.effort_unsupported);
+/// A model the list does not name (a configured model the CLI does not
+/// advertise) is added first, so the picker can start on it. With nothing
+/// named, no entry is marked and the picker starts on the first one.
+pub fn mark_default(mut models: Vec<HarnessModel>, resolves_to: Option<&str>) -> Vec<HarnessModel> {
     for model in &mut models {
         model.is_default = false;
     }
-    models.insert(
-        0,
-        HarnessModel {
-            id: DEFAULT_MODEL_ALIAS.into(),
-            display_name: Some(label),
-            description: None,
-            is_default: true,
-            efforts,
-            effort_unsupported,
-        },
-    );
+    let Some(id) = resolves_to
+        .map(str::trim)
+        .filter(|id| !is_default_placeholder(id))
+    else {
+        return models;
+    };
+    match models.iter_mut().find(|model| model.id == id) {
+        Some(model) => model.is_default = true,
+        None => models.insert(
+            0,
+            HarnessModel {
+                id: id.to_owned(),
+                display_name: None,
+                description: None,
+                is_default: true,
+                efforts: Vec::new(),
+                effort_unsupported: false,
+                default_effort: None,
+            },
+        ),
+    }
     models
 }
 
-/// Whether a model id is a placeholder for "the CLI's own default".
+/// Whether a model id is a placeholder for "the CLI's own default": blank, or
+/// the `default` alias a thread made by an older client may carry. Every
+/// adapter passes no model for one.
 pub fn is_default_placeholder(id: &str) -> bool {
     let id = id.trim();
     id.is_empty() || id.eq_ignore_ascii_case("default")
@@ -1170,7 +1167,7 @@ mod tests {
     }
 
     #[test]
-    fn claude_keeps_its_default_alias_first_and_marks_only_it() {
+    fn claude_drops_its_default_alias_and_marks_the_model_it_resolves_to() {
         let value = claude_reply(json!([
             {"value": "default", "resolvedModel": "claude-sonnet-5-5",
              "displayName": "Default (recommended)", "description": "Use your settings"},
@@ -1182,29 +1179,39 @@ mod tests {
         let models = parse_claude_initialize(&value, "r1")
             .expect("matched")
             .expect("models");
-        let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
-        assert_eq!(ids, ["default", "opus", "sonnet"]);
         assert_eq!(
-            models[0].display_name.as_deref(),
-            Some("Default (recommended)")
+            labels(&models),
+            [
+                ("opus", Some("Opus"), false),
+                ("sonnet", Some("Sonnet"), true)
+            ]
         );
-        assert_eq!(models[1].display_name.as_deref(), Some("Opus"));
-        assert_eq!(models[1].description.as_deref(), Some("Opus 5.5"));
-        // The model the alias resolves to today stays unmarked: picking it
-        // would pass `--model` and override the person's own settings.
-        assert_eq!(defaults(&models), ["default"]);
-    }
+        assert_eq!(models[0].description.as_deref(), Some("Opus 5.5"));
 
-    #[test]
-    fn claude_without_an_alias_still_gets_a_plain_default() {
-        let value = claude_reply(json!([{"value": "opus"}, {"value": "sonnet"}]));
+        // The alias may name the concrete id itself.
+        let value = claude_reply(json!([
+            {"value": "default", "resolvedModel": "opus"},
+            {"value": "opus"}, {"value": "sonnet"}
+        ]));
         let models = parse_claude_initialize(&value, "r1")
             .expect("matched")
             .expect("models");
-        let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
-        assert_eq!(ids, ["default", "opus", "sonnet"]);
-        assert_eq!(models[0].display_name.as_deref(), Some("Default"));
-        assert_eq!(defaults(&models), ["default"]);
+        assert_eq!(defaults(&models), ["opus"]);
+    }
+
+    #[test]
+    fn claude_without_a_resolvable_alias_marks_nothing() {
+        for models in [
+            json!([{"value": "opus"}, {"value": "sonnet"}]),
+            json!([{"value": "default"}, {"value": "opus"}]),
+            json!([{"value": "default", "resolvedModel": "unlisted"}, {"value": "opus"}]),
+        ] {
+            let models = parse_claude_initialize(&claude_reply(models), "r1")
+                .expect("matched")
+                .expect("models");
+            assert!(defaults(&models).is_empty());
+            assert!(models.iter().all(|model| model.id != "default"));
+        }
     }
 
     #[test]
@@ -1255,42 +1262,43 @@ mod tests {
     }
 
     #[test]
-    fn codex_labels_its_default_alias_with_the_configured_model() {
+    fn codex_marks_the_configured_model_as_its_default() {
         let (listed, _) = parse_codex_models(&json!({"data": [
-            {"model": "gpt-6.2-sol", "displayName": "GPT-6.2-Sol", "isDefault": true},
+            {"model": "gpt-6.2-sol", "displayName": "GPT-6.2-Sol", "isDefault": true,
+             "defaultReasoningEffort": "medium"},
             {"model": "gpt-6.1-terra", "isDefault": false}
         ]}));
-        let alias = |config: Value| {
+        assert_eq!(listed[0].default_effort.as_deref(), Some("medium"));
+        assert_eq!(listed[1].default_effort, None);
+        let marked = |config: Value| {
             let resolves_to = codex_resolved_model(&listed, &config);
-            with_default_alias(listed.clone(), resolves_to.as_deref())
+            mark_default(listed.clone(), resolves_to.as_deref())
         };
 
-        // Configured: the alias names it, and no concrete entry is marked.
-        let models = alias(json!({"config": {"model": "gpt-6.1-terra"}, "origins": {}}));
+        // Configured: that model is the default, not model/list's pick.
+        let models = marked(json!({"config": {"model": "gpt-6.1-terra"}, "origins": {}}));
         assert_eq!(
             labels(&models),
             [
-                ("default", Some("Default (gpt-6.1-terra)"), true),
                 ("gpt-6.2-sol", Some("GPT-6.2-Sol"), false),
-                ("gpt-6.1-terra", None, false),
+                ("gpt-6.1-terra", None, true),
             ]
         );
 
         // Unset: Codex runs its own `isDefault` pick.
-        let models = alias(json!({"config": {"model": null}}));
-        assert_eq!(
-            models[0].display_name.as_deref(),
-            Some("Default (GPT-6.2-Sol)")
-        );
-        assert_eq!(defaults(&models), ["default"]);
+        let models = marked(json!({"config": {"model": null}}));
+        assert_eq!(defaults(&models), ["gpt-6.2-sol"]);
 
-        // Configured but not listed: named on the alias, not added.
-        let models = alias(json!({"config": {"model": "my-local-model"}}));
+        // Configured but not listed: added first, so it can be chosen.
+        let models = marked(json!({"config": {"model": "my-local-model"}}));
         assert_eq!(
-            models[0].display_name.as_deref(),
-            Some("Default (my-local-model)")
+            labels(&models),
+            [
+                ("my-local-model", None, true),
+                ("gpt-6.2-sol", Some("GPT-6.2-Sol"), false),
+                ("gpt-6.1-terra", None, false),
+            ]
         );
-        assert_eq!(models.len(), 3);
     }
 
     #[test]
@@ -1317,7 +1325,6 @@ mod tests {
         assert_eq!(
             efforts,
             [
-                ("default", vec!["low", "high"]),
                 ("big", vec!["low", "max"]),
                 ("plain", vec![]),
                 ("unsaid", vec![]),
@@ -1332,34 +1339,12 @@ mod tests {
             .collect();
         assert_eq!(unsupported, ["plain"]);
 
-        // The alias carries its model's answer too.
-        let value = claude_reply(json!([
-            {"value": "default", "displayName": "Default", "supportsEffort": false}
-        ]));
-        let models = parse_claude_initialize(&value, "r1")
-            .expect("matched")
-            .expect("models");
-        assert!(models[0].effort_unsupported);
-        let resolved = with_default_alias(
-            vec![HarnessModel {
-                id: "plain".into(),
-                display_name: None,
-                description: None,
-                is_default: false,
-                efforts: Vec::new(),
-                effort_unsupported: true,
-            }],
-            Some("plain"),
-        );
-        assert!(resolved[0].effort_unsupported);
         // A false answer is not written, so older readers see the old shape.
-        let encoded = serde_json::to_value(&resolved[1]).expect("encode");
+        let encoded = serde_json::to_value(&models[1]).expect("encode");
         assert_eq!(encoded["effort_unsupported"], true);
         let encoded = serde_json::to_value(&models[0]).expect("encode");
-        assert_eq!(encoded["effort_unsupported"], true);
-        let plain = with_default_alias(Vec::new(), None);
-        let encoded = serde_json::to_value(&plain[0]).expect("encode");
         assert!(encoded.get("effort_unsupported").is_none());
+        assert!(encoded.get("default_effort").is_none());
 
         let (listed, _) = parse_codex_models(&json!({"data": [
             {"model": "m1", "isDefault": true, "supportedReasoningEfforts": [
@@ -1372,61 +1357,57 @@ mod tests {
         assert_eq!(listed[0].efforts, ["low", "ultra"]);
         assert_eq!(listed[1].efforts, ["medium"]);
         assert!(listed[2].efforts.is_empty());
-
-        // The alias runs the model it resolves to, so it offers its efforts;
-        // an unknown resolution offers none.
-        let models = with_default_alias(listed.clone(), Some("m1"));
-        assert_eq!(models[0].efforts, ["low", "ultra"]);
-        assert!(with_default_alias(listed, None)[0].efforts.is_empty());
     }
 
     #[test]
-    fn a_configured_agent_starts_on_the_default_alias() {
-        let models = agent_models(
-            [
-                rein_protocol::AcpAgentModel {
-                    id: "one".into(),
-                    name: "One".into(),
-                },
-                rein_protocol::AcpAgentModel {
-                    id: "default".into(),
-                    name: "Default".into(),
-                },
-                rein_protocol::AcpAgentModel {
-                    id: "two".into(),
-                    name: " ".into(),
-                },
-            ]
-            .as_slice(),
-            &["low".to_owned(), " ".to_owned(), "high".to_owned()],
-        );
+    fn a_configured_agent_marks_the_model_its_session_opened_on() {
+        let advertised = [
+            rein_protocol::AcpAgentModel {
+                id: "one".into(),
+                name: "One".into(),
+            },
+            rein_protocol::AcpAgentModel {
+                id: "default".into(),
+                name: "Default".into(),
+            },
+            rein_protocol::AcpAgentModel {
+                id: "two".into(),
+                name: " ".into(),
+            },
+        ];
+        let efforts = ["low".to_owned(), " ".to_owned(), "high".to_owned()];
+        let models = agent_models(&advertised, &efforts, Some("two"), Some("high"));
         assert_eq!(
             labels(&models),
-            [
-                ("default", Some("Default"), true),
-                ("one", Some("One"), false),
-                ("two", None, false),
-            ]
+            [("one", Some("One"), false), ("two", None, true)]
         );
-        // The probe's levels describe the session's default model only.
-        assert_eq!(models[0].efforts, ["low", "high"]);
-        assert!(models[1].efforts.is_empty());
-        assert!(models[2].efforts.is_empty());
+        // The probe's levels describe the model its session opened on only.
+        assert!(models[0].efforts.is_empty());
+        assert_eq!(models[1].efforts, ["low", "high"]);
+        assert_eq!(models[1].default_effort.as_deref(), Some("high"));
+
+        // A level the session did not offer is no default.
+        let models = agent_models(&advertised, &efforts, Some("two"), Some("max"));
+        assert_eq!(models[1].default_effort, None);
+
+        // A probe that named no model marks none, and its levels wait for a
+        // session.
+        let models = agent_models(&advertised, &efforts, None, None);
+        assert!(defaults(&models).is_empty());
+        assert!(models.iter().all(|model| model.efforts.is_empty()));
     }
 
     #[test]
-    fn a_default_alias_with_nothing_known_is_plain() {
-        let models = with_default_alias(parse_opencode_models("a/one\nb/two\n"), None);
+    fn marking_a_default_with_nothing_known_marks_nothing() {
+        let models = mark_default(parse_opencode_models("a/one\nb/two\n"), None);
         assert_eq!(
             labels(&models),
-            [
-                ("default", Some("Default"), true),
-                ("a/one", None, false),
-                ("b/two", None, false),
-            ]
+            [("a/one", None, false), ("b/two", None, false)]
         );
-        let models = with_default_alias(parse_opencode_models("a/one\n"), Some("a/one"));
-        assert_eq!(models[0].display_name.as_deref(), Some("Default (a/one)"));
+        let models = mark_default(parse_opencode_models("a/one\nb/two\n"), Some("b/two"));
+        assert_eq!(defaults(&models), ["b/two"]);
+        let models = mark_default(parse_opencode_models("a/one\n"), Some("default"));
+        assert!(defaults(&models).is_empty());
     }
 
     #[test]
@@ -1451,7 +1432,7 @@ mod tests {
     }
 
     #[test]
-    fn acp_models_keep_names_drop_placeholders_and_label_the_default_alias() {
+    fn acp_models_keep_names_drop_placeholders_and_mark_the_current_model() {
         let listed = [
             crate::acp::AcpModel {
                 model_id: "gemini-3-pro".into(),
@@ -1473,14 +1454,12 @@ mod tests {
         assert_eq!(
             labels(&models),
             [
-                ("default", Some("Default (Gemini 3 Flash)"), true),
                 ("gemini-3-pro", Some("Gemini 3 Pro"), false),
-                ("gemini-3-flash", Some("Gemini 3 Flash"), false),
+                ("gemini-3-flash", Some("Gemini 3 Flash"), true),
             ]
         );
         let unknown = acp_models(&listed, None);
-        assert_eq!(unknown[0].display_name.as_deref(), Some("Default"));
-        assert_eq!(defaults(&unknown), ["default"]);
+        assert!(defaults(&unknown).is_empty());
     }
 
     #[test]
@@ -1510,6 +1489,7 @@ mod tests {
             is_default: true,
             efforts: Vec::new(),
             effort_unsupported: false,
+            default_effort: None,
         };
         let models = clean([model("a"), model("b")]);
         assert_eq!(defaults(&models), ["a"]);
@@ -1619,7 +1599,7 @@ read line
 echo '{"type":"control_response","response":{"subtype":"success","request_id":"rein-models","response":{"models":[{"value":"m1"}]}}}'"#,
         );
         let models = probe_claude(&program, &[]).await.expect("models");
-        assert_eq!(models[1].id, "m1");
+        assert_eq!(models[0].id, "m1");
         let runs = runs(dir.path());
         assert_eq!(runs.len(), 2, "{runs:?}");
         assert!(!runs[1].contains("--safe-mode"));
@@ -1650,15 +1630,13 @@ read config
     #[cfg(unix)]
     #[tokio::test]
     async fn a_slow_or_failed_codex_config_read_keeps_the_list() {
-        for (reply, label) in [
-            ("sleep 30", "Default"),
-            (
-                r#"echo '{"id":ID,"error":{"message":"no config"}}'"#,
-                "Default",
-            ),
+        // A failed or slow config read keeps model/list's own default.
+        for (reply, default) in [
+            ("sleep 30", "m1"),
+            (r#"echo '{"id":ID,"error":{"message":"no config"}}'"#, "m1"),
             (
                 r#"echo '{"id":ID,"result":{"config":{"model":"m2"}}}'"#,
-                "Default (m2)",
+                "m2",
             ),
         ] {
             let dir = tempfile::tempdir().expect("tempdir");
@@ -1670,15 +1648,9 @@ read config
                 "{reply}: took {:?}",
                 started.elapsed()
             );
-            assert_eq!(
-                labels(&models),
-                [
-                    ("default", Some(label), true),
-                    ("m1", None, false),
-                    ("m2", None, false),
-                ],
-                "{reply}"
-            );
+            let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
+            assert_eq!(ids, ["m1", "m2"], "{reply}");
+            assert_eq!(defaults(&models), [default], "{reply}");
         }
     }
 

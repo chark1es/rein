@@ -65,6 +65,11 @@ pub struct AgentSnapshot {
     pub models: Vec<AcpAgentModel>,
     /// Thinking levels its last successful probe's session offered.
     pub efforts: Vec<String>,
+    /// The model its last successful probe's session opened on, if it named
+    /// one; the list marks it as the default.
+    pub current_model: Option<String>,
+    /// The thinking level that session opened on.
+    pub current_effort: Option<String>,
     /// Whether its last successful probe found it can load or resume a
     /// session; `None` when it was never probed (or by an older daemon).
     pub resumes: Option<bool>,
@@ -216,7 +221,16 @@ impl HarnessModelService {
                 state.native.insert(
                     entry.harness,
                     NativeEntry {
-                        models: entry.models,
+                        // A list an older daemon wrote starts with a `default`
+                        // placeholder; it is no model, so it is not offered
+                        // while the startup detection runs.
+                        models: entry
+                            .models
+                            .into_iter()
+                            .filter(|model| {
+                                !rein_harness::models::is_default_placeholder(&model.id)
+                            })
+                            .collect(),
                         fetched_at: Some(entry.fetched_at),
                         error: None,
                         installed: None,
@@ -382,9 +396,9 @@ impl HarnessModelService {
     }
 
     /// The reasoning-effort levels the cached list reports for `model` on
-    /// `kind` (a placeholder for the harness default reads the `default`
-    /// alias, which carries the levels of the model it resolves to). Empty
-    /// when the list does not name the model or reports no levels.
+    /// `kind` (a placeholder for the harness default, from a thread made by
+    /// an older client, reads the entry marked as the default). Empty when the
+    /// list does not name the model or reports no levels.
     pub fn reported_efforts(&self, kind: HarnessKind, model: &str) -> Vec<String> {
         let state = self.lock();
         let view = self.harness_view(&state, kind);
@@ -403,17 +417,20 @@ impl HarnessModelService {
     }
 
     /// The levels a configured agent's catalogue names for `model`, as its
-    /// list shows them: the probe's levels on the `default` alias (they
-    /// describe the session's default model), none for a concrete model.
+    /// list shows them: the probe's levels for the model its session opened
+    /// on (or a placeholder for the agent's default), none for another model.
     pub fn agent_reported_efforts(&self, agent_id: &str, model: &str) -> Vec<String> {
-        if !rein_harness::models::is_default_placeholder(model) {
-            return Vec::new();
-        }
-        self.agents
+        let Some(agent) = self
+            .agents
             .as_ref()
             .and_then(|agents| agents.agent(agent_id))
-            .map(|agent| agent.efforts)
-            .unwrap_or_default()
+        else {
+            return Vec::new();
+        };
+        let model = model.trim();
+        let current = rein_harness::models::is_default_placeholder(model)
+            || agent.current_model.as_deref() == Some(model);
+        if current { agent.efforts } else { Vec::new() }
     }
 
     fn kinds(&self, only: Option<HarnessKind>) -> Vec<HarnessKind> {
@@ -927,7 +944,7 @@ fn agent_result<'a>(state: &'a State, agent: &AgentSnapshot) -> Option<&'a Agent
 }
 
 /// One configured agent's list: the models its last good probe advertised,
-/// after the `default` alias.
+/// with the one its session opened on marked as the default.
 fn agent_view(state: &State, agent: &AgentSnapshot) -> HarnessModelCatalog {
     let refreshing = state.inflight.contains_key(&Key::Agent(agent.id.clone()));
     let result = agent_result(state, agent);
@@ -951,7 +968,12 @@ fn agent_view(state: &State, agent: &AgentSnapshot) -> HarnessModelCatalog {
         agent_id: Some(agent.id.clone()),
         status,
         models: if listed {
-            rein_harness::models::agent_models(&agent.models, &agent.efforts)
+            rein_harness::models::agent_models(
+                &agent.models,
+                &agent.efforts,
+                agent.current_model.as_deref(),
+                agent.current_effort.as_deref(),
+            )
         } else {
             Vec::new()
         },
@@ -982,6 +1004,7 @@ fn proxy_model(model: &rein_protocol::ProxyModel) -> HarnessModel {
         is_default: false,
         efforts: Vec::new(),
         effort_unsupported: false,
+        default_effort: None,
     }
 }
 

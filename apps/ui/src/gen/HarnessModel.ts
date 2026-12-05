@@ -17,10 +17,11 @@ display_name: string | null,
  */
 description: string | null, 
 /**
- * The `default` alias, first in every native list: a thread on it
- * passes no model, so the harness runs on its own configuration. The
- * picker starts on it (else on the first model); rein never hard-codes
- * one.
+ * The model the harness itself runs when none is named, as it reports
+ * it (Codex's configured model or `isDefault`, the model Claude Code's
+ * `default` alias resolves to, OpenCode's configured model, an ACP
+ * session's `currentModelId`). The picker starts on it (else on the
+ * first model); rein never hard-codes one. At most one per list.
  */
 is_default: boolean, 
 /**
@@ -28,4 +29,4 @@ is_default: boolean,
  * `supportedEffortLevels`, Codex's `supportedReasoningEfforts`), in the
  * CLI's order. Empty when the CLI reports none.
  */
-efforts: Array<string>, effort_unsupported?: boolean, };
+efforts: Array<string>, effort_unsupported?: boolean, default_effort?: string, };

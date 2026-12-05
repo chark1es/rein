@@ -37155,6 +37155,8 @@ mod tests {
                     name: "M1".into(),
                 }],
                 efforts: vec!["low".into(), "high".into()],
+                current_model: None,
+                current_effort: None,
                 resumes: self.0,
                 fingerprint: "demo-v1".into(),
             }]
