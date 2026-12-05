@@ -75,17 +75,37 @@ services:
       REIN_CONNECT_SIGNING_KEY: ${REIN_CONNECT_SIGNING_KEY:-${H4RN_CONNECT_SIGNING_KEY:?set REIN_CONNECT_SIGNING_KEY (a 32-byte base64/hex seed)}}
       REIN_CONNECT_MODE: ${REIN_CONNECT_MODE:-${H4RN_CONNECT_MODE:-self_hosted}}
       REIN_CONNECT_CORS_ORIGINS: ${REIN_CONNECT_CORS_ORIGINS:-${H4RN_CONNECT_CORS_ORIGINS:-}}
-      REIN_CONNECT_WEB_DIR: ${REIN_CONNECT_WEB_DIR:-${H4RN_CONNECT_WEB_DIR:-}}
+      # The `site` volume, which the website profile fills.
+      REIN_CONNECT_WEB_DIR: ${REIN_CONNECT_WEB_DIR:-${H4RN_CONNECT_WEB_DIR:-/srv/site}}
       REIN_CONNECT_ALLOW_INSECURE: ${REIN_CONNECT_ALLOW_INSECURE:-${H4RN_CONNECT_ALLOW_INSECURE:-false}}
       REIN_CONNECT_TRUST_FORWARDED_FOR: ${REIN_CONNECT_TRUST_FORWARDED_FOR:-${H4RN_CONNECT_TRUST_FORWARDED_FOR:-false}}
       REIN_CONNECT_OIDC_PROVIDERS: ${REIN_CONNECT_OIDC_PROVIDERS:-${H4RN_CONNECT_OIDC_PROVIDERS:-[]}}
       RUST_LOG: ${RUST_LOG:-rein_connect=info,tower_http=info}
+    volumes:
+      - site:/srv/site:ro
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8787/healthz"]
       interval: 15s
       timeout: 3s
       retries: 5
       start_period: 10s
+
+  # The rein website (apps/site): the landing page, privacy policy, terms and
+  # the app's mock demo at /demo/, built from this checkout. It runs once,
+  # copies the build into the `site` volume and exits; the relay serves that
+  # volume at `/` on its own port. It describes the hosted service at
+  # rein.spwnd.dev, so a self-hosted relay doesn't need it and it runs only
+  # with its profile (without it the volume is empty and `/` answers 404):
+  #   docker compose --profile site up -d --build
+  site:
+    profiles: ["site"]
+    build:
+      context: ..
+      dockerfile: deploy/site.Dockerfile
+    image: ${REIN_SITE_IMAGE:-rein/site:local}
+    restart: "no"
+    volumes:
+      - site:/srv/site
 
   # Optional local IdP for development:
   #   docker build -t orbitid:local /path/to/orbitid
@@ -141,3 +161,4 @@ services:
 
 volumes:
   postgres-data:
+  site:

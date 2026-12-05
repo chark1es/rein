@@ -157,7 +157,7 @@ both, using the snake_case names shown below.
 | `REIN_CONNECT_SIGNING_KEY` | generated per boot in self-hosted mode | 32-byte Ed25519 seed for rein access tokens. Required in hosted mode so sessions survive a restart. |
 | `REIN_CONNECT_MODE` | `self_hosted` | `self_hosted` or `hosted`. Hosted requires HTTPS and a stable signing key. |
 | `REIN_CONNECT_CORS_ORIGINS` | empty | Comma-separated browser origins. Empty disables CORS. Native clients do not need it. |
-| `REIN_CONNECT_WEB_DIR` | empty | Directory with the built web UI; served at `/`. Empty disables static serving. |
+| `REIN_CONNECT_WEB_DIR` | empty (`/srv/site` in `deploy/docker-compose.yml`) | Directory served at `/`, such as the built web UI or the website (ADR-071). Empty disables static serving. |
 | `REIN_CONNECT_OIDC_PROVIDERS` | `[]` | JSON array of provider objects (below). |
 | `REIN_CONNECT_TRUST_FORWARDED_FOR` | `false` | Use `X-Forwarded-For` for rate limiting. Only behind a proxy that overwrites it. |
 | `REIN_CONNECT_ALLOW_INSECURE` | `false` | Allow HTTP public URLs/issuers. Local development only. |
@@ -279,8 +279,19 @@ bun install && bun run --filter @rein/web build   # or your publish step
 REIN_CONNECT_WEB_DIR=/srv/rein/web
 ```
 
-The relay answers unknown non-API paths with `index.html` for client-side routing; API paths
-still return the JSON error envelope.
+A path with no file gets the `index.html` of its nearest directory below the root that has
+one, so an app built for a sub-path can route by path. Other paths get the root `index.html`
+with a 404. Paths under `/v1` and requests other than GET or HEAD keep the relay's plain 404.
+
+The rein website (`apps/site`) is served the same way. `deploy/docker-compose.yml` builds it
+under the `site` profile, copies it into the `site` volume the relay mounts at `/srv/site`,
+and the relay serves it on its own port:
+
+```bash
+docker compose -f deploy/docker-compose.yml --profile site up -d --build
+```
+
+It describes the hosted service at rein.spwnd.dev, so most self-hosted relays leave it out.
 
 ## 4. Operations
 

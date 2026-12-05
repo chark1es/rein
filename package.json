@@ -21,6 +21,7 @@
     "desktop:build": "bun run --cwd apps/desktop build",
     "mobile": "bun run --cwd apps/mobile dev",
     "android": "bun run --cwd apps/mobile android",
-    "ios": "bun run --cwd apps/mobile ios"
+    "ios": "bun run --cwd apps/mobile ios",
+    "site": "bun run --cwd apps/site build"
   }
 }
