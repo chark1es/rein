@@ -228,7 +228,11 @@ fn an_uncommitted_diff_follows_a_staged_rename_and_keeps_crlf() {
         .expect("rename diff");
     assert_eq!(diff.before.as_deref(), Some("one\ntwo\nthree\n"));
     assert_eq!(diff.after.as_deref(), Some("one\ntwo\nthree\nfour\n"));
-    assert!(diff.note.is_none(), "a rename is not a new file: {:?}", diff.note);
+    assert!(
+        diff.note.is_none(),
+        "a rename is not a new file: {:?}",
+        diff.note
+    );
 
     // Line endings reach the client as they are; it compares lines without them.
     repo.write("win.txt", "alpha\r\nbeta\r\ngamma\r\n");

@@ -708,13 +708,7 @@ impl FsService {
                 let before = match git::repository_root(&root) {
                     Some(repo) => {
                         let repo_rel = git_diff::repo_path(&root, &repo, &rel_path);
-                        blob_following_rename(
-                            &repo,
-                            "HEAD",
-                            &["HEAD"],
-                            &repo_rel,
-                            &mut too_large,
-                        )?
+                        blob_following_rename(&repo, "HEAD", &["HEAD"], &repo_rel, &mut too_large)?
                     }
                     None => None,
                 };
