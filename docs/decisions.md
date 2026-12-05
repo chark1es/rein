@@ -4324,3 +4324,62 @@ refusing to commit when no model can write the message (the person asked for one
 plain message says only what git says); a per-path guard for each race (each new way the
 workspace can move would need its own); a pull step for a branch behind its upstream (rein has no
 pull action yet, so the button says to pull or rebase instead).
+
+## ADR-078: A turn that ends into a wait leaves the thread Waiting, not Done
+
+**Status:** Accepted
+
+An agent often ends its turn while something it started is still going: a pull request whose
+checks run, a background build, a subagent, a wake-up it scheduled. rein showed such a thread as
+Done, sent "finished" notifications, and (for Claude Code) dropped the turn the CLI started by
+itself when that work finished, so the thread sat on "Thinking" with nothing on screen. T3 Code
+keeps such a thread working and wakes it; rein now does the same.
+
+- **The daemon names the waits.** `ThreadSummary.waits` lists what holds the thread:
+  `pull_request` (a watched PR), `subagents` (children still working), `task` (a background task
+  the harness runs, or one the agent named), and `wakeup` (a scheduled wake-up, rein's or the
+  harness's). It extends ADR-056's background work: any wait holds the thread in Working, keeps
+  auto-settle away, and `waits` says why. A settled thread holds nothing.
+- **Clients say Waiting.** A summary with no active turn, still Working, not settled and with a
+  wait is Waiting: an hourglass glyph in muted ink and "Waiting · #42" in the row and header,
+  never the done check or the unread dot. Older daemons send no `waits`, so their threads never
+  read as Waiting.
+- **Notifications wait too.** The desktop "finished" notification already follows Working, so it
+  fires only once the thread is released. The phone alert holds a turn's `completed` while the
+  thread waits and sends it if the wait ends without waking the thread (the watch was removed or
+  the mark expired); a turn the wait wakes announces its own end. A failed turn still alerts at
+  once. The Android Live Update stays on "Working" while the thread waits; no new alert state
+  was added, because phones in the field map a fixed set.
+- **Every wait ends by itself.** A PR watch ends on merge or close (and after the existing
+  failure and comment-only limits); a marked task when the harness reports it gone, at its
+  deadline (default one hour, at most a day) or when the agent clears it; a harness wake-up two
+  minutes after it was due; a scheduled wake-up when it runs or is deleted; the harness's own
+  work when its session ends. A thread therefore cannot be stuck in Waiting.
+- **Harness work is read from Claude Code's stream.** `task_started`, `task_notification` and
+  `background_tasks_changed` give the background tasks; the launching `Monitor` call tells a
+  monitor from a plain background command; a `ScheduleWakeup` result gives `scheduledFor`. A
+  background agent holds the thread. A background command or Monitor holds it only after the
+  agent marks it with `background_wait`, because the same tools also run dev servers and
+  watchers that never finish (T3's `awaited`).
+- **A turn the provider starts is adopted.** Root output after a `result` with no prompt from
+  rein in between is a turn Claude started by itself. The adapter reports
+  `ProviderTurnStarted`, and the daemon opens a turn for it with nothing to write, so its output
+  shows and its completion settles normally; a Send meanwhile queues behind it. The signal is
+  Claude-specific and positive: late output from any other harness is still dropped rather than
+  opening a turn that would never complete.
+- **New agent tools.** `background_wait` (mark or clear tasks), `schedule_wakeup` (a one-shot
+  wake-up into this thread), `schedule_task`, `list_scheduled_tasks`, `delete_scheduled_task` and
+  `run_scheduled_task_now`, backed by the existing scheduler. A task an agent schedules is bound
+  to its own thread (`ScheduleService::create_for_thread`) with that thread's harness, model and
+  permissions, and an agent can only see and change its own thread's tasks. A turn an outside
+  agent started cannot schedule anything, because the run would not be bounded by that grant. A
+  wake-up is an enabled once task that continues its thread: it holds the thread while pending,
+  and it queues behind a running turn instead of skipping, since a once task has no later slot.
+  `thread_status` reports the waits.
+
+Rejected: a new `AgentState::Waiting` (agent state is journaled harness activity, and an older
+client would read an unknown state as idle; the wait is a projection of other facts); holding a
+thread for every background command (a dev server would keep it Waiting forever); a separate
+wake-up timer beside the scheduler (two systems that would disagree after a restart); waking the
+thread for a finished background task with a rein message (Claude already starts its own turn,
+so the thread would run twice).

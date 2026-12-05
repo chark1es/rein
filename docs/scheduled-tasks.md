@@ -73,6 +73,18 @@ A thread with an enabled one-thread task keeps its worktree through a clear.
 Settings → Worktrees reports it as skipped with **has an enabled scheduled
 task**; pausing, deleting or disarming the task releases it.
 
+## Tasks an agent schedules
+
+An agent can schedule work into its own thread with the `schedule_wakeup` and `schedule_task`
+tools ([mcp.md](mcp.md#waiting-tools)). Such a task is bound to that thread from the start
+(destination **One thread, continuing**) and copies the thread's workspace, harness, model and
+permission mode. It is listed here like any other task and can be edited, paused or deleted.
+
+A **wake-up** is an enabled **Once** task that continues a thread it already has. Until it runs,
+its thread shows Waiting rather than Done; deleting or pausing it ends the wait. When it comes
+due while the thread is still running a turn, its prompt queues behind that turn instead of
+skipping the slot, because a once task has no later slot to run in.
+
 ## Missed runs and overlap
 
 If the daemon was down at a due time, the task runs once when it starts, not
