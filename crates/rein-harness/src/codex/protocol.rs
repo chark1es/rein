@@ -292,6 +292,7 @@ impl CodexParser {
             events.push(HarnessEvent::ContextUsage {
                 used_tokens: last.total_tokens(),
                 window,
+                source: crate::ContextSource::Request,
             });
         }
         events
@@ -1335,6 +1336,7 @@ mod tests {
                 HarnessEvent::ContextUsage {
                     used_tokens,
                     window,
+                    ..
                 } => Some((*used_tokens, *window)),
                 _ => None,
             })

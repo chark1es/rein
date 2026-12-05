@@ -220,8 +220,13 @@ pub struct ClaudeStreamParser {
     /// Whether this turn's tokens were already reported request by request,
     /// so the result's turn total is not reported a second time.
     turn_usage_streamed: bool,
-    /// Tokens the conversation held after the latest request.
-    context_tokens: Option<u64>,
+    /// The latest usable context reading: a request that reported its prompt
+    /// count, or what a compaction left. A request without a prompt count
+    /// (a delta that names only output) never replaces it.
+    context: Option<(u64, crate::ContextSource)>,
+    /// Set by a compaction until the next request starts: a late frame of
+    /// the request before it describes the context that was just discarded.
+    context_frozen: bool,
 }
 
 /// One model request's counters, as Anthropic reports them.
@@ -247,12 +252,16 @@ impl RequestUsage {
         }
     }
 
-    /// Tokens the request's prompt and reply occupy in the context.
-    fn context(self) -> u64 {
+    /// The request's prompt, cached input included.
+    fn prompt(self) -> u64 {
         self.input
             .saturating_add(self.cache_read)
             .saturating_add(self.cache_write)
-            .saturating_add(self.output)
+    }
+
+    /// Tokens the request's prompt and reply occupy in the context.
+    fn context(self) -> u64 {
+        self.prompt().saturating_add(self.output)
     }
 
     /// What `self` adds over `before`, in rein's counters.
@@ -309,7 +318,8 @@ impl ClaudeStreamParser {
             request_usage: None,
             request_streamed: false,
             turn_usage_streamed: false,
-            context_tokens: None,
+            context: None,
+            context_frozen: false,
         }
     }
 
@@ -467,6 +477,9 @@ impl ClaudeStreamParser {
             "thinking_tokens" => {
                 self.state = AgentState::Thinking;
             }
+            "compact_boundary" => {
+                events.extend(self.on_compaction(frame.compact_metadata.as_ref()));
+            }
             "permission_denied" => {
                 let tool_name = frame.tool_name.unwrap_or_else(|| "tool".into());
                 if let Some(tool_use_id) = frame.tool_use_id {
@@ -495,9 +508,11 @@ impl ClaudeStreamParser {
             "message_start" => {
                 self.partial_text = false;
                 self.state = AgentState::Thinking;
-                // A new request: its counters start from zero.
+                // A new request: its counters start from zero, and it
+                // measures the context as it is after any compaction.
                 self.request_usage = None;
                 self.request_streamed = true;
+                self.context_frozen = false;
                 if let Some(usage) = frame
                     .event
                     .message
@@ -586,8 +601,10 @@ impl ClaudeStreamParser {
         let blocks = frame.message.content;
         let mut events = Vec::new();
         // Without partial messages the assistant frame is the only place a
-        // request's counters appear before the result.
-        if !self.request_streamed
+        // request's counters appear before the result. With them it still
+        // fills a prompt count the stream left out.
+        let missing_prompt = self.request_usage.is_none_or(|usage| usage.prompt() == 0);
+        if (!self.request_streamed || missing_prompt)
             && let Some(usage) = frame.message.usage.as_ref()
         {
             events.extend(self.on_request_usage(usage));
@@ -710,15 +727,40 @@ impl ClaudeStreamParser {
             self.turn_usage_streamed = true;
             events.push(HarnessEvent::Usage { usage: added });
         }
+        // Only a request that names its prompt measures the context: one that
+        // reports output alone would read as a nearly empty conversation.
         let used = now.context();
-        if used > 0 && self.context_tokens != Some(used) {
-            self.context_tokens = Some(used);
+        if now.prompt() > 0
+            && !self.context_frozen
+            && self.context != Some((used, crate::ContextSource::Request))
+        {
+            self.context = Some((used, crate::ContextSource::Request));
             events.push(HarnessEvent::ContextUsage {
                 used_tokens: used,
                 window: None,
+                source: crate::ContextSource::Request,
             });
         }
         events
+    }
+
+    /// A compaction replaced the conversation with a summary of
+    /// `post_tokens`; that is how full the context is now.
+    fn on_compaction(&mut self, metadata: Option<&Value>) -> Vec<HarnessEvent> {
+        let Some(post) = metadata
+            .and_then(|metadata| metadata.get("post_tokens"))
+            .and_then(Value::as_u64)
+            .filter(|post| *post > 0)
+        else {
+            return Vec::new();
+        };
+        self.context = Some((post, crate::ContextSource::Compaction));
+        self.context_frozen = true;
+        vec![HarnessEvent::ContextUsage {
+            used_tokens: post,
+            window: None,
+            source: crate::ContextSource::Compaction,
+        }]
     }
 
     /// The context window of the model that did the turn's work, from the
@@ -878,12 +920,13 @@ impl ClaudeStreamParser {
             .model_usage
             .as_ref()
             .and_then(|models| self.result_window(models));
-        if let Some(used) = self.context_tokens
+        if let Some((used, source)) = self.context
             && window.is_some()
         {
             events.push(HarnessEvent::ContextUsage {
                 used_tokens: used,
                 window,
+                source,
             });
         }
         events.push(HarnessEvent::TurnCompleted {
@@ -1078,6 +1121,9 @@ struct SystemFrame {
     tool_use_id: Option<String>,
     #[serde(default)]
     message: Option<String>,
+    /// On `compact_boundary`: `pre_tokens` and, from newer CLIs, `post_tokens`.
+    #[serde(default)]
+    compact_metadata: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1268,6 +1314,7 @@ mod tests {
                 HarnessEvent::ContextUsage {
                     used_tokens,
                     window,
+                    ..
                 } => Some((*used_tokens, *window)),
                 _ => None,
             })
@@ -1286,6 +1333,123 @@ mod tests {
             }
             other => panic!("expected a completed turn, got {other:?}"),
         }
+    }
+
+    fn stream_line(event: &str) -> String {
+        format!(
+            r#"{{"type":"stream_event","event":{event},"session_id":"s","parent_tool_use_id":null}}"#
+        )
+    }
+
+    fn contexts(events: &[HarnessEvent]) -> Vec<(u64, Option<u64>, crate::ContextSource)> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                HarnessEvent::ContextUsage {
+                    used_tokens,
+                    window,
+                    source,
+                } => Some((*used_tokens, *window, *source)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    const RESULT_WITH_WINDOW: &str = r#"{"type":"result","subtype":"success","is_error":false,"duration_ms":10,"num_turns":2,"usage":{"input_tokens":4,"output_tokens":30},"modelUsage":{"m":{"outputTokens":30,"contextWindow":200000}}}"#;
+
+    /// A request that reports only its output (no prompt count) must not read
+    /// as a nearly empty context, and the result's window goes to the last
+    /// usable reading.
+    #[test]
+    fn a_request_without_a_prompt_count_keeps_the_last_reading() {
+        let mut parser = ClaudeStreamParser::default();
+        let mut events = Vec::new();
+        events.extend(parser.push_line(&stream_line(
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":3,"cache_read_input_tokens":38000,"cache_creation_input_tokens":100,"output_tokens":1}}}"#,
+        )));
+        events.extend(parser.push_line(&stream_line(
+            r#"{"type":"message_delta","usage":{"output_tokens":20}}"#,
+        )));
+        // The next request starts without counters and reports output alone.
+        events.extend(parser.push_line(&stream_line(r#"{"type":"message_start","message":{}}"#)));
+        events.extend(parser.push_line(&stream_line(
+            r#"{"type":"message_delta","usage":{"input_tokens":null,"output_tokens":12}}"#,
+        )));
+        events.extend(parser.push_line(RESULT_WITH_WINDOW));
+
+        let readings = contexts(&events);
+        assert!(
+            readings.iter().all(|(used, ..)| *used >= 38_104),
+            "a reading without a prompt count replaced the context: {readings:?}"
+        );
+        assert_eq!(
+            readings.last(),
+            Some(&(38_123, Some(200_000), crate::ContextSource::Request))
+        );
+        // Its output still counts toward the turn.
+        let output: u64 = events
+            .iter()
+            .filter_map(|event| match event {
+                HarnessEvent::Usage { usage } => Some(usage.output_tokens),
+                _ => None,
+            })
+            .sum();
+        assert_eq!(output, 20 + 12);
+    }
+
+    #[test]
+    fn the_assistant_frame_fills_a_prompt_count_the_stream_left_out() {
+        let mut parser = ClaudeStreamParser::default();
+        let mut events = Vec::new();
+        events.extend(parser.push_line(&stream_line(r#"{"type":"message_start","message":{}}"#)));
+        events.extend(parser.push_line(&stream_line(
+            r#"{"type":"message_delta","usage":{"output_tokens":12}}"#,
+        )));
+        events.extend(parser.push_line(
+            r#"{"type":"assistant","message":{"model":"m","content":[],"usage":{"input_tokens":2,"cache_read_input_tokens":40000,"output_tokens":12}}}"#,
+        ));
+        assert_eq!(
+            contexts(&events),
+            vec![(40_014, None, crate::ContextSource::Request)]
+        );
+    }
+
+    /// A compaction is the new reading, and a late frame of the request
+    /// before it (which still names the old prompt) does not undo it.
+    #[test]
+    fn a_compaction_replaces_the_reading_and_late_frames_do_not_undo_it() {
+        let mut parser = ClaudeStreamParser::default();
+        let mut events = Vec::new();
+        events.extend(parser.push_line(&stream_line(
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":3,"cache_read_input_tokens":38000,"cache_creation_input_tokens":100,"output_tokens":1}}}"#,
+        )));
+        events.extend(parser.push_line(
+            r#"{"type":"system","subtype":"compact_boundary","session_id":"s","compact_metadata":{"trigger":"auto","pre_tokens":38123,"post_tokens":400}}"#,
+        ));
+        events.extend(parser.push_line(&stream_line(
+            r#"{"type":"message_delta","usage":{"input_tokens":3,"cache_read_input_tokens":38000,"cache_creation_input_tokens":100,"output_tokens":20}}"#,
+        )));
+        events.extend(parser.push_line(RESULT_WITH_WINDOW));
+
+        let readings = contexts(&events);
+        assert_eq!(
+            readings.last(),
+            Some(&(400, Some(200_000), crate::ContextSource::Compaction)),
+            "{readings:?}"
+        );
+        assert!(
+            !readings[1..].iter().any(|(used, ..)| *used > 400),
+            "{readings:?}"
+        );
+
+        // The next request measures the compacted conversation.
+        let next = parser.push_line(&stream_line(
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":450,"output_tokens":1}}}"#,
+        ));
+        assert_eq!(
+            contexts(&next),
+            vec![(451, None, crate::ContextSource::Request)]
+        );
     }
 
     #[test]

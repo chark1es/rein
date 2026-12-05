@@ -1662,6 +1662,7 @@ fn map_update(update: &AcpUpdate, shared: &Arc<Mutex<AcpShared>>) -> Vec<Harness
                 events.push(HarnessEvent::ContextUsage {
                     used_tokens: context.used,
                     window: context.size,
+                    source: crate::ContextSource::Request,
                 });
             }
             events

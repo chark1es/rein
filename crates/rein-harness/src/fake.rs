@@ -2794,6 +2794,7 @@ impl HarnessSession for FakeSession {
         self.emit(HarnessEvent::ContextUsage {
             used_tokens: usage.total_tokens(),
             window: Some(FAKE_CONTEXT_WINDOW),
+            source: crate::ContextSource::Request,
         });
         // Tests opt into a limit with a prompt marker; the reset delay comes
         // from the environment so a test can keep the countdown on screen.

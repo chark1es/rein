@@ -215,6 +215,17 @@ pub struct ProviderTurn {
     pub last_message_id: Option<String>,
 }
 
+/// What produced a [`HarnessEvent::ContextUsage`] reading.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextSource {
+    /// A model request that reported its prompt count.
+    #[default]
+    Request,
+    /// The harness compacted the conversation to this size.
+    Compaction,
+}
+
 /// Normalized harness output.
 ///
 /// Adapters translate their vendor stream into these values; the daemon
@@ -281,10 +292,12 @@ pub enum HarnessEvent {
     /// meter moves while a turn runs.
     ContextUsage {
         /// Tokens the conversation occupies: the latest request's prompt
-        /// (cached input included) plus its reply.
+        /// (cached input included) plus its reply, or what a compaction left.
         used_tokens: u64,
         /// The model's context window, when the harness reports it.
         window: Option<u64>,
+        /// What measured it.
+        source: ContextSource,
     },
     /// The provider reported a limit and a reset time.
     LimitHit {
