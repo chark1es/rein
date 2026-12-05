@@ -11,6 +11,7 @@ import {
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import type { ComposerCommandIcon } from "@/lib/composerCommands";
 import {
   type PhoneSheetGeometry,
@@ -48,13 +49,11 @@ function emptyText(
   t: TFunction<["composer", "common"]>,
   kind: "file" | "command",
   query: string,
-  loading: boolean,
   error: string | null,
   workspaceName: string,
 ): string {
   // The daemon's own reason for an unreadable workspace is shown as sent.
   if (kind === "file" && error) return error;
-  if (kind === "file" && loading) return t("menu.searching");
   const needle = query.trim();
   if (needle.length > 0) {
     return kind === "file"
@@ -157,7 +156,21 @@ export function ComposerMenu({
 }) {
   const { t } = useTranslation(["composer", "common"]);
   const label = kind === "file" ? t("menu.files") : t("menu.commands");
-  const empty = emptyText(t, kind, query, loading, error, workspaceName);
+  const empty = emptyText(t, kind, query, error, workspaceName);
+  // Files still being searched show rows shaped like file results, not a sentence.
+  const emptyView =
+    kind === "file" && loading && !error ? (
+      <LoadingState label={t("menu.searching")}>
+        {["46%", "62%", "38%"].map((width) => (
+          <div key={width} className="q-comp-menu-item">
+            <Skeleton shape="block" width={14} height={14} style={{ borderRadius: 3 }} />
+            <Skeleton width={width} height={10} />
+          </div>
+        ))}
+      </LoadingState>
+    ) : (
+      <p className="q-comp-menu-empty">{empty}</p>
+    );
   const note = kind === "file" ? cappedNote(t, indexedCount, truncated) : null;
   const menuRef = useRef<HTMLDivElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
@@ -287,7 +300,7 @@ export function ComposerMenu({
           id={listId}
           ref={listRef}
         >
-          {rows.length > 0 ? rowsView : <p className="q-comp-menu-empty">{empty}</p>}
+          {rows.length > 0 ? rowsView : emptyView}
         </div>
         {note ? <p className="q-comp-menu-note">{note}</p> : null}
       </div>
@@ -305,7 +318,7 @@ export function ComposerMenu({
   return (
     <div ref={menuRef} className="q-comp-menu" style={style}>
       <div className="q-comp-menu-list" role="listbox" aria-label={label} id={listId} ref={listRef}>
-        {rows.length > 0 ? rowsView : <p className="q-comp-menu-empty">{empty}</p>}
+        {rows.length > 0 ? rowsView : emptyView}
       </div>
       {note ? <p className="q-comp-menu-note">{note}</p> : null}
       <div className="q-comp-menu-foot" aria-hidden>

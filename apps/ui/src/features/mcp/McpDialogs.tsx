@@ -14,6 +14,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
+import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
 import type {
   HarnessKind,
@@ -482,8 +483,13 @@ export function McpImportDialog({
           </div>
 
           <div className="flex items-center gap-2">
-            <Button variant="secondary" onClick={() => void read()} disabled={busy}>
-              {busy ? t("mcp.import.reading") : t("mcp.import.read")}
+            <Button
+              variant="secondary"
+              onClick={() => void read()}
+              disabled={busy}
+              aria-busy={busy || undefined}
+            >
+              {t("mcp.import.read")}
             </Button>
             {preview ? (
               <span className="q-faint" style={{ fontSize: 12 }}>
@@ -492,6 +498,24 @@ export function McpImportDialog({
             ) : null}
           </div>
 
+          {busy && !preview ? (
+            <LoadingState label={t("mcp.import.reading")}>
+              <div className="q-sec-h" style={{ marginTop: 4 }}>
+                <Skeleton width={96} height={12} />
+              </div>
+              <div className="q-list">
+                {["44%", "58%"].map((width) => (
+                  <div key={width} className="q-li">
+                    <Skeleton shape="block" width={14} height={14} />
+                    <div className="grow q-skel-text" style={{ gap: 6 }}>
+                      <Skeleton width={width} height={10} />
+                      <Skeleton width="70%" height={8} />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </LoadingState>
+          ) : null}
           {preview ? (
             <>
               <div className="q-sec-h" style={{ marginTop: 4 }}>

@@ -2,7 +2,6 @@ import {
   CircleDotIcon,
   ExternalLinkIcon,
   LinkIcon,
-  LoaderCircleIcon,
   MessageSquareIcon,
   SearchIcon,
   UnlinkIcon,
@@ -22,6 +21,7 @@ import {
   MenuTrigger,
 } from "@/components/ui/menu";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
+import { LoadingState, Skeleton, SkeletonText } from "@/components/ui/skeleton";
 import { accountsForRepo, forgeLabel } from "@/features/forge/store";
 import { useProjects } from "@/features/projects/store";
 import type {
@@ -727,12 +727,8 @@ export function IssuesPage() {
       </header>
 
       <div className="q-issues-body">
-        <div className="q-issues-list">
-          {loading ? (
-            <p className="q-faint q-issues-note" role="status">
-              {t("reading")}
-            </p>
-          ) : null}
+        <div className="q-issues-list" aria-busy={loading || undefined}>
+          {loading && groups.length === 0 ? <IssueListSkeleton label={t("reading")} /> : null}
           {accountsError ? (
             <div className="q-issues-note q-danger" role="alert">
               {accountsError}
@@ -808,14 +804,18 @@ export function IssuesPage() {
                   <span className="q-issue-meta">{relativeIssueAge(row.updatedAt)}</span>
                 </button>
               ))}
-              {group.hasMore ? (
+              {group.loading ? (
+                <LoadingState label={t("common:loading")}>
+                  <IssueRowsSkeleton rows={3} />
+                </LoadingState>
+              ) : group.hasMore ? (
                 <button
                   type="button"
                   className="q-btn ghost q-issues-more"
                   disabled={group.loading || group.generation !== generation}
                   onClick={() => void loadMore(group)}
                 >
-                  {group.loading ? t("common:loading") : t("loadMore")}
+                  {t("loadMore")}
                 </button>
               ) : null}
             </section>
@@ -876,6 +876,72 @@ function stateTone(state: ForgeIssueState): string {
 
 type CloseReason = "completed" | "not_planned" | "duplicate";
 
+const ISSUE_TITLE_WIDTHS = ["64%", "48%", "72%", "56%", "40%", "60%"];
+
+/** Issue rows shaped like `.q-issue-row`: state dot, number, title, age. */
+function IssueRowsSkeleton({ rows }: { rows: number }) {
+  return (
+    <>
+      {ISSUE_TITLE_WIDTHS.slice(0, rows).map((width) => (
+        <div key={width} className="q-issue-row q-issue-row-skel">
+          <Skeleton shape="circle" width={14} height={14} />
+          <Skeleton width={26} height={9} />
+          <span className="q-issue-title">
+            <Skeleton width={width} height={10} />
+          </span>
+          <Skeleton width={32} height={9} />
+        </div>
+      ))}
+    </>
+  );
+}
+
+function IssueListSkeleton({ label }: { label: string }) {
+  return (
+    <LoadingState label={label}>
+      <div className="q-issues-group-head">
+        <Skeleton width={120} height={10} />
+      </div>
+      <IssueRowsSkeleton rows={6} />
+    </LoadingState>
+  );
+}
+
+/** One comment: author and age, then two lines. */
+function CommentSkeleton() {
+  return (
+    <div className="q-issue-comment">
+      <div className="q-issue-comment-skel-head">
+        <Skeleton width={84} height={10} />
+        <Skeleton width={40} height={8} />
+      </div>
+      <SkeletonText lines={2} />
+    </div>
+  );
+}
+
+/** The detail pane: state and number, title, meta, body, one comment. */
+function IssueDetailSkeleton({ label }: { label: string }) {
+  return (
+    <LoadingState label={label} className="q-issues-detail-inner">
+      <div className="q-issues-detail-head">
+        <Skeleton width={44} height={10} />
+        <Skeleton width={28} height={10} />
+        <Skeleton width={48} height={10} />
+        <span style={{ flex: 1 }} />
+        <Skeleton shape="block" width={72} height={26} />
+      </div>
+      <Skeleton className="q-issue-skel-title" width="62%" height={18} />
+      <div className="q-issues-detail-meta">
+        <Skeleton width={72} height={9} />
+        <Skeleton width={96} height={9} />
+      </div>
+      <SkeletonText lines={4} className="q-issue-skel-body" />
+      <CommentSkeleton />
+    </LoadingState>
+  );
+}
+
 function IssueDetail({
   row,
   capabilities,
@@ -901,6 +967,7 @@ function IssueDetail({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [moreComments, setMoreComments] = useState(false);
   const [title, setTitle] = useState(row.title);
   const [body, setBody] = useState("");
   // i18n-ignore-next-line: the editable Labels field's value, split on commas when saved
@@ -1032,8 +1099,17 @@ function IssueDetail({
       onChanged();
     });
 
+  const readMoreComments = async (action: () => Promise<void>) => {
+    setMoreComments(true);
+    try {
+      await run(action);
+    } finally {
+      setMoreComments(false);
+    }
+  };
+
   const loadMoreComments = () =>
-    run(async () => {
+    readMoreComments(async () => {
       if (!repo || !commentsCursor) return;
       const page = await api().forgeIssueComments(row.accountId, repo, number, commentsCursor);
       setComments((current) => [...current, ...page.comments]);
@@ -1041,7 +1117,7 @@ function IssueDetail({
     });
 
   const loadMoreLinearComments = () =>
-    run(async () => {
+    readMoreComments(async () => {
       if (!linearCommentsCursor) return;
       const { issue } = await api().getLinearIssue(row.accountId, row.id, linearCommentsCursor);
       const seen = new Set((linear?.comments ?? []).map((item) => item.id));
@@ -1085,14 +1161,7 @@ function IssueDetail({
       onLinkChange();
     });
 
-  if (loading) {
-    return (
-      <div className="q-issues-note" role="status">
-        <LoaderCircleIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />{" "}
-        {t("detail.reading")}
-      </div>
-    );
-  }
+  if (loading) return <IssueDetailSkeleton label={t("detail.reading")} />;
   if (error) {
     return (
       <div className="q-issues-detail-inner">
@@ -1349,24 +1418,28 @@ function IssueDetail({
             </div>
           ),
         )}
-        {forge && commentsCursor ? (
+        {moreComments ? (
+          <LoadingState label={t("common:loading")}>
+            <CommentSkeleton />
+          </LoadingState>
+        ) : forge && commentsCursor ? (
           <button
             type="button"
             className="q-btn ghost"
             disabled={busy}
             onClick={() => void loadMoreComments()}
           >
-            {busy ? t("common:loading") : t("detail.loadMoreComments")}
+            {t("detail.loadMoreComments")}
           </button>
         ) : null}
-        {!forge && linearCommentsCursor ? (
+        {!moreComments && !forge && linearCommentsCursor ? (
           <button
             type="button"
             className="q-btn ghost"
             disabled={busy}
             onClick={() => void loadMoreLinearComments()}
           >
-            {busy ? t("common:loading") : t("detail.loadMoreComments")}
+            {t("detail.loadMoreComments")}
           </button>
         ) : null}
         {canComment ? (

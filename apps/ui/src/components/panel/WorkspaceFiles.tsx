@@ -270,7 +270,7 @@ export function WorkspaceFiles({
       <div className="q-rp-body q-scroll" style={{ padding: "6px 0 8px" }}>
         {loading ? (
           <div
-            className="q-tree"
+            className="q-tree q-skel-wait"
             role="status"
             aria-busy="true"
             aria-label={t("workspace.loading")}

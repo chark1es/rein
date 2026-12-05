@@ -95,7 +95,12 @@ export function PhoneInbox() {
       />
       <div className="q-ph-body">
         {loading && Object.keys(state.threads).length === 0 ? (
-          <div className="q-ph-pg" role="status" aria-busy="true" aria-label={t("loadingThreads")}>
+          <div
+            className="q-ph-pg q-skel-wait"
+            role="status"
+            aria-busy="true"
+            aria-label={t("loadingThreads")}
+          >
             {[68, 52, 76, 60].map((width) => (
               <div key={width} className="q-row">
                 <span className="q-row-st">

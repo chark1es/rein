@@ -443,6 +443,69 @@
     opacity: 0.55;
   }
 }
+/* Shared skeleton shapes (components/ui/skeleton.tsx). */
+.q-skel-bar {
+  display: block;
+  max-width: 100%;
+}
+.q-skel-circle {
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.q-skel-block {
+  border-radius: 6px;
+  flex-shrink: 0;
+}
+/* Same footprint as the Switch control (h-4.5 w-8, fully rounded). */
+.q-skel-switch {
+  width: 32px;
+  height: 18px;
+  border-radius: 9px;
+}
+/* A diff that is still loading: gutter and code bars at the hunk's line height. */
+.q-hunk-skel {
+  padding: 6px 0;
+  background: var(--bg-sunk);
+}
+.q-hunk-skel-line {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  height: 18px;
+  padding: 0 10px;
+}
+/* Bars appear only after 180 ms, so a fast load never flashes. The delay is
+   not motion, so it stays under reduced motion (tokens.css keeps delays). */
+.q-skel-wait {
+  animation: q-skel-reveal 1ms linear 180ms both;
+  pointer-events: none;
+}
+@keyframes q-skel-reveal {
+  from {
+    visibility: hidden;
+  }
+  to {
+    visibility: visible;
+  }
+}
+.q-skel-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 0;
+}
+.q-skel-row-text {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+  gap: 6px;
+}
+.q-skel-text {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
 
 /* Desktop shell: one sidebar, one main column, one right panel */
 .q-side {
@@ -7804,6 +7867,21 @@ button.q-upd-notes:hover {
   gap: 8px;
   margin-bottom: 4px;
   font-size: 13px;
+}
+.q-issue-row-skel {
+  min-height: 34px;
+}
+.q-issue-skel-title {
+  margin: 8px 0 12px;
+}
+.q-issue-skel-body {
+  margin-bottom: 20px;
+}
+.q-issue-comment-skel-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
 }
 .q-issues-comment-form {
   display: grid;

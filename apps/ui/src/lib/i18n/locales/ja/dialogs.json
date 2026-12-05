@@ -314,7 +314,6 @@
     }
   },
   "import": {
-    "looking": "会話を探しています…",
     "shown_other": "{{count, number}} 件中 {{shown, number}} 件のプロジェクト",
     "noScan": "まだスキャンしていません",
     "recommendedOnly": "おすすめのみ",

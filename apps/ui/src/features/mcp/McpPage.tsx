@@ -507,7 +507,7 @@ function Activity({ server }: { server: McpServerView }) {
 
 function SkeletonDetail({ label }: { label: string }) {
   return (
-    <div className="q-form wide" role="status" aria-busy="true" aria-label={label}>
+    <div className="q-form wide q-skel-wait" role="status" aria-busy="true" aria-label={label}>
       <div className="q-skel w-45 h-5.5 mb-2" />
       <div className="q-skel w-105 h-3 mb-7" />
       <div className="q-skel w-full h-12 mb-2" />
@@ -594,7 +594,12 @@ function ServerList({
           />
 
           {loading && servers.length === 0 ? (
-            <div className="q-list" aria-busy="true">
+            <div
+              className="q-list q-skel-wait"
+              role="status"
+              aria-busy="true"
+              aria-label={t("mcp.loading")}
+            >
               {[0, 1, 2].map((row) => (
                 <div className="q-li" key={row}>
                   <div className="q-skel" style={{ width: 20, height: 20, borderRadius: 6 }} />

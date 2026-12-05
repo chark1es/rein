@@ -2,15 +2,131 @@ import type * as React from "react";
 
 import { cn } from "@/lib/utils";
 
-function Skeleton({ className, ...props }: React.ComponentProps<"div">) {
+/**
+ * One placeholder bar. It is the `q-skel` fill with the 1.6 s opacity pulse
+ * (static at 70% under reduced motion, see quiet.css). `shape` picks the
+ * corner treatment: `line` for text, `block` for cards and inputs, `circle`
+ * for avatars, orbs and status dots. It renders a `span` (block-level via
+ * CSS) so it is valid inside text containers such as `<p>` and buttons.
+ */
+function Skeleton({
+  className,
+  shape = "line",
+  width,
+  height,
+  style,
+  ...props
+}: React.ComponentProps<"span"> & {
+  shape?: "line" | "block" | "circle";
+  width?: number | string | undefined;
+  height?: number | string | undefined;
+}) {
   return (
-    <div
+    <span
       data-slot="skeleton"
       aria-hidden="true"
-      className={cn("rounded-md bg-muted", className)}
+      className={cn(
+        "q-skel q-skel-bar",
+        shape === "circle" && "q-skel-circle",
+        shape === "block" && "q-skel-block",
+        className,
+      )}
+      style={{ width, height, ...style }}
       {...props}
     />
   );
 }
 
-export { Skeleton };
+/**
+ * The accessible wrapper for every loading placeholder. The region is
+ * `role="status"` + `aria-busy`, a visually hidden label names what is loading,
+ * and the bars themselves are hidden from assistive tech. The bars only appear
+ * after a short delay (`q-skel-wait`, 180 ms) so a fast load never flashes.
+ */
+function LoadingState({
+  label,
+  className,
+  bodyClassName,
+  inline = false,
+  children,
+  ...props
+}: Omit<React.ComponentProps<"div">, "children"> & {
+  label: string;
+  bodyClassName?: string;
+  /** Render spans, for a placeholder inside a `<p>` or other text container. */
+  inline?: boolean;
+  children: React.ReactNode;
+}) {
+  const Outer = inline ? "span" : "div";
+  const Body = inline ? "span" : "div";
+  return (
+    <Outer role="status" aria-busy="true" className={className} {...props}>
+      <span className="sr-only">{label}</span>
+      <Body aria-hidden="true" className={cn("q-skel-wait", inline && "block", bodyClassName)}>
+        {children}
+      </Body>
+    </Outer>
+  );
+}
+
+/** A few lines of body text. */
+function SkeletonText({ lines = 2, className }: { lines?: number; className?: string }) {
+  return (
+    <div className={cn("q-skel-text", className)}>
+      {Array.from({ length: lines }, (_, index) => (
+        <Skeleton
+          // biome-ignore lint/suspicious/noArrayIndexKey: static placeholder lines
+          key={index}
+          width={index === lines - 1 && lines > 1 ? "58%" : "92%"}
+          height={10}
+        />
+      ))}
+    </div>
+  );
+}
+
+const FIELD_WIDTHS = ["44%", "58%", "36%", "52%"];
+
+/**
+ * Settings rows shaped like `.q-field`: a label with its hint on the left and
+ * a control on the right (`control` picks a button, a switch, a text input or
+ * nothing).
+ */
+function SkeletonFields({
+  rows = 2,
+  control = "button",
+}: {
+  rows?: number;
+  control?: "button" | "switch" | "input" | "none";
+}) {
+  return (
+    <>
+      {FIELD_WIDTHS.slice(0, rows).map((width) => (
+        <div key={width} className="q-field">
+          <div className="lab q-skel-text" style={{ flex: 1, gap: 7 }}>
+            <Skeleton width={width} height={10} />
+            <Skeleton width="72%" height={8} />
+          </div>
+          {control === "button" ? <Skeleton shape="block" width={72} height={28} /> : null}
+          {control === "input" ? (
+            <div className="ctl">
+              <Skeleton shape="block" width="100%" height={30} />
+            </div>
+          ) : null}
+          {control === "switch" ? <Skeleton shape="block" className="q-skel-switch" /> : null}
+        </div>
+      ))}
+    </>
+  );
+}
+
+/** A switch that is still reading its value: the toggle's own footprint. */
+function SwitchSkeleton({ label }: { label: string }) {
+  return (
+    <LoadingState label={label}>
+      <Skeleton shape="block" className="q-skel-switch" />
+    </LoadingState>
+  );
+}
+
+export { LoadingState, Skeleton, SkeletonFields, SkeletonText, SwitchSkeleton };

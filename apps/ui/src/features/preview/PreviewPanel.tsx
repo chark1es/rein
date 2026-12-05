@@ -464,7 +464,12 @@ export function PreviewPanel({
         ) : preview.failure ? (
           <PreviewFailure failure={preview.failure} onReload={preview.reload} />
         ) : !preview.document ? (
-          <div className="q-pv-state" role="status" aria-busy="true" aria-label={t("loading")}>
+          <div
+            className="q-pv-state q-skel-wait"
+            role="status"
+            aria-busy="true"
+            aria-label={t("loading")}
+          >
             <div className="q-skel" style={{ height: 10, width: "44%" }} />
             <div className="q-skel" style={{ height: 10, width: "66%", marginTop: 8 }} />
             <div className="q-skel" style={{ height: 180, marginTop: 16, borderRadius: 8 }} />

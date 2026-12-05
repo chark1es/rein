@@ -1,10 +1,10 @@
 import { CheckIcon, ChevronDownIcon, CircleXIcon, FileIcon, PlusIcon } from "lucide-react";
 import { type ReactNode, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-
 import { AgentGlyph } from "@/components/agent/AgentGlyph";
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { Sheet, SheetClose, SheetContent, SheetTitle } from "@/components/ui/sheet";
+import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsCount, TabsList, TabsTab } from "@/components/ui/tabs";
 import { PreviewPanel } from "@/features/preview/PreviewPanel";
 import { DelegateDialog } from "@/features/subagents/DelegateDialog";
@@ -344,10 +344,20 @@ export function PhonePanelSheet({
               </div>
               {changes.error ? (
                 <p className="q-ph-note">{changes.error}</p>
+              ) : files.length === 0 && changes.loading ? (
+                <LoadingState label={t("changes.phone.loading")} bodyClassName="q-ph-group">
+                  {["58%", "44%", "66%"].map((width) => (
+                    <div key={width} className="q-ph-li">
+                      <Skeleton shape="block" width={18} height={18} style={{ borderRadius: 4 }} />
+                      <span className="grow">
+                        <Skeleton width={width} height={11} />
+                      </span>
+                      <Skeleton width={44} height={10} />
+                    </div>
+                  ))}
+                </LoadingState>
               ) : files.length === 0 ? (
-                <p className="q-ph-note">
-                  {changes.loading ? t("changes.phone.loading") : t("changes.phone.empty")}
-                </p>
+                <p className="q-ph-note">{t("changes.phone.empty")}</p>
               ) : (
                 <>
                   <div className="q-ph-group">

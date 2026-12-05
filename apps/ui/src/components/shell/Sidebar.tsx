@@ -121,7 +121,12 @@ function ThreadRowSkeleton({ index = 0 }: { index?: number }) {
 function FilterGroupSkeleton() {
   const { t } = useTranslation("sidebar");
   return (
-    <div role="status" aria-busy="true" aria-label={t("loadingProjects")} className="q-side-skel">
+    <div
+      role="status"
+      aria-busy="true"
+      aria-label={t("loadingProjects")}
+      className="q-side-skel q-skel-wait"
+    >
       {[64, 48, 72].map((width, group) => (
         <section className="q-pg" key={width}>
           <div className="q-pg-h" style={{ pointerEvents: "none" }}>

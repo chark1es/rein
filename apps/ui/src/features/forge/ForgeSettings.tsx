@@ -1,10 +1,10 @@
 import { KeyRoundIcon, PlusIcon, RefreshCwIcon } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
-
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { RefreshButton } from "@/components/common/RefreshButton";
+import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
 import { type ForgeAccounts, ForgeApi, forgeLabel } from "@/features/forge/store";
 import type {
   ForgeAccount,
@@ -641,11 +641,9 @@ export function ForgeSettings() {
       <div className="q-group">
         <h2>{t("forges.accounts")}</h2>
         {loading ? (
-          <div aria-busy="true">
-            {[0, 1].map((row) => (
-              <div key={row} className="q-skel h-10 mb-2" />
-            ))}
-          </div>
+          <LoadingState label={t("common:loading")}>
+            <SkeletonFields rows={2} />
+          </LoadingState>
         ) : (
           <AccountsTable accounts={data.accounts} onRemove={setRemoving} />
         )}

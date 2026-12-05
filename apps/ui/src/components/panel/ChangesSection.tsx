@@ -13,6 +13,7 @@ import {
   MenuTrigger,
 } from "@/components/ui/menu";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
+import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
 import type { ThreadSummary } from "@/gen";
 import { harnessLabel, harnessSeed } from "@/lib/entities";
@@ -104,17 +105,19 @@ export function ChangesSection({
             </button>
           </div>
         ) : loading && !turnChanges ? (
-          <div
-            role="status"
-            aria-busy="true"
-            aria-label={t("changes.loading")}
-            style={{ padding: "10px 12px" }}
-          >
-            <div className="q-skel" style={{ height: 14, width: "52%", marginBottom: 12 }} />
-            {[0, 1, 2, 3].map((row) => (
-              <div key={row} className="q-skel" style={{ height: 28, marginBottom: 6 }} />
+          <LoadingState label={t("changes.loading")} style={{ padding: "10px 12px" }}>
+            <Skeleton width="52%" height={14} style={{ marginBottom: 12 }} />
+            {["62%", "48%", "70%", "54%"].map((width) => (
+              <div
+                key={width}
+                className="q-skel-row"
+                style={{ height: 28, padding: 0, marginBottom: 6 }}
+              >
+                <Skeleton shape="block" width={14} height={14} style={{ borderRadius: 3 }} />
+                <Skeleton width={width} height={10} />
+              </div>
             ))}
-          </div>
+          </LoadingState>
         ) : files.length === 0 ? (
           <div className="q-empty q-rp-empty">
             <h3>{t("changes.emptyTitle")}</h3>

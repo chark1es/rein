@@ -12,6 +12,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import type { ForgePrSummary, ForgeRemote, ThreadSummary } from "@/gen";
 import { getClient, pushToast } from "@/lib/store/appStore";
 
@@ -150,9 +151,15 @@ export function LinkPullRequestDialog({
           ) : null}
 
           {loading ? (
-            <p className="q-faint" style={{ fontSize: 12 }}>
-              {t("linkDialog.reading")}
-            </p>
+            <LoadingState label={t("linkDialog.reading")} bodyClassName="q-pr-picks">
+              {["62%", "48%", "70%"].map((width) => (
+                <div key={width} className="q-pr-pick">
+                  <Skeleton shape="circle" width={14} height={14} />
+                  <Skeleton width={28} height={9} />
+                  <Skeleton width={width} height={10} />
+                </div>
+              ))}
+            </LoadingState>
           ) : candidates.length > 0 ? (
             <ul className="q-pr-picks" aria-label={t("linkDialog.openList")}>
               {candidates.map((pr) => (

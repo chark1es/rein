@@ -174,7 +174,7 @@ export function ThreadPane({ threadId }: { threadId: string }) {
 
   if (!summary && !log && !threadError) {
     return (
-      <main className="q-main" aria-busy="true" aria-label={t("pane.loading")}>
+      <main className="q-main q-skel-wait" aria-busy="true" aria-label={t("pane.loading")}>
         <HeaderSkeleton hostName={Object.values(hosts)[0]?.name} />
         <ThreadStreamSkeleton />
         <div className="q-dock">

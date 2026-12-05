@@ -1110,7 +1110,6 @@
     "addUnderProviders": "先に「プロバイダー」で生成器を追加してください。",
     "titleModelDefault": "デフォルトは生成器のモデルです",
     "summary": {
-      "reading": "タイトルモデルを読み込み中…",
       "off": "タイトルは最初のプロンプトの 1 行目です。",
       "claudeCode": "タイトルは Claude Code が 1 回書きます。",
       "codex": "Codex はタイトルには使われません。Codex のスレッドは 1 行目のままか、テキスト生成を使います。",

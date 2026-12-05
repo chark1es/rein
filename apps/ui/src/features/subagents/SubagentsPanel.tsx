@@ -282,7 +282,12 @@ function Details({ view }: { view: SubagentView }) {
 function SubagentSkeleton() {
   const { t } = useTranslation("thread");
   return (
-    <div className="q-tree" role="status" aria-busy="true" aria-label={t("subagents.loading")}>
+    <div
+      className="q-tree q-skel-wait"
+      role="status"
+      aria-busy="true"
+      aria-label={t("subagents.loading")}
+    >
       {[0, 1, 2].map((row) => (
         <div className="q-node" key={row} style={{ pointerEvents: "none" }}>
           <span className="gl">

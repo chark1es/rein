@@ -8,8 +8,8 @@
 import { CheckIcon, CopyIcon, KeyRoundIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
-
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
+import { LoadingState, Skeleton, SkeletonFields } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { readActiveRemote } from "@/features/remote/active";
 import type { HarnessKind, OutsideAgentLevel, OutsideAgentSignIn, OutsideAgentView } from "@/gen";
@@ -252,7 +252,9 @@ export function AccessSettings() {
           ) : null}
 
           {loading ? (
-            <p className="q-faint mt-3">{t("access.readingAgents")}</p>
+            <LoadingState label={t("access.readingAgents")}>
+              <SkeletonFields rows={2} />
+            </LoadingState>
           ) : error ? (
             <p className="q-faint mt-3">
               {error.message}
@@ -280,7 +282,10 @@ export function AccessSettings() {
       ) : outsideEnabled === false ? (
         <p className="q-faint">{t("access.inLabs")}</p>
       ) : (
-        <p className="q-faint">{t("access.readingSetting")}</p>
+        <LoadingState label={t("access.readingSetting")} className="q-group">
+          <Skeleton width={140} height={12} className="mb-3" />
+          <SkeletonFields rows={2} />
+        </LoadingState>
       )}
 
       <div className="q-group">
