@@ -138,9 +138,11 @@ until you press Send. The comments then leave the pane.
   ending: only a CR right before a newline is one, so a LF-to-CRLF conversion changes no line,
   while a bare CR (at the end of a file, say) is text and is drawn as `␍`. Removing or adding the
   final newline changes the last line, which is marked `No newline at end of file`. The lists
-  use git's numstat where it already agrees with that rule (git counts a CR change; with
-  `--ignore-cr-at-eol` it also hides a final-newline change; where the two runs agree neither
-  applies) and re-count the file from its two sides where they differ.
+  use git's numstat only where it provably is the pane's count: the run that counts a CR change
+  and the run that ignores it (which also hides a final-newline change) agree, and the total is
+  within the pane's edit budget for the file's size (past it the pane draws every middle line
+  removed and added). Every other text file is re-counted from its two sides, read with one
+  batched `git cat-file` per listing.
 - The pane says what the lines do not show, once each, and the Changes panel uses the same words:
   a line-ending change (`Line endings changed from LF to CRLF`, or how many lines for a mixed file
   whose CRLF and LF lines swapped) in the body when nothing else changed and above the lines
@@ -167,6 +169,11 @@ until you press Send. The comments then leave the pane.
   In Uncommitted, a rename staged with `git mv` is followed from the working tree, or from the
   index when the file was rewritten past git's similarity threshold after the move; the bar says
   `was a.txt` in the reader's language, since Uncommitted has no list to show it.
+- Known limits. A Branch list compares the working tree only, so a staged rename rewritten past
+  git's similarity threshold lists as a deletion and an addition there, while the Uncommitted diff
+  of that file still follows it from the index. A listing re-counts at most 200 files from their
+  contents; past that a file keeps git's count with a CR before the newline ignored, which can
+  differ from the diff for a final-newline change or an edit past the pane's budget.
 - Binary files and files over the 2 MiB read limit say so instead of showing mojibake, in the diff
   body only: the file list, source bar and comment actions stay usable, so another file or source
   is one click away. Both sides of `HEAD` and commit diffs are size-checked before they are read.

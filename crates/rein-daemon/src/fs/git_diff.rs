@@ -24,7 +24,7 @@ use chrono::{DateTime, Utc};
 use rein_protocol::{FsDiffCommit, FsDiffCommitList, FsDiffFile, GitFileStatus};
 
 use super::git::repository_root;
-use super::line_count::count_lines;
+use super::line_count::{self, count_lines};
 use super::paths::{FsError, MAX_READ_BYTES};
 use super::text;
 
@@ -424,82 +424,302 @@ fn num_stat(
     Ok(parsed)
 }
 
-/// The tracked files a range changed, each counted by the review pane's rule
-/// (`line_count::count_lines`).
+/// Most files one listing re-counts from their contents. Past it a file keeps
+/// git's count (`--ignore-cr-at-eol`), which can differ from the pane's for a
+/// final-newline change or an edit past the pane's budget.
+pub const MAX_RECOUNTS: usize = 200;
+
+/// One tracked change before it is counted.
+struct Pending {
+    path: String,
+    status: GitFileStatus,
+    /// Workspace-relative old path, for a rename inside the workspace.
+    old_path: Option<String>,
+    /// The repository path of the earlier side; `None` for a file moved in
+    /// from outside the workspace, which counts as new.
+    earlier: Option<String>,
+}
+
+/// A side's size: absent (the side does not exist), known, or unknown (a path
+/// `cat-file --batch` cannot name, a symlink, an unreadable file).
+#[derive(Clone, Copy, PartialEq)]
+enum Size {
+    Absent,
+    Bytes(u64),
+    Unknown,
+}
+
+/// The tracked files a range changed, each counted as the review pane will
+/// count it (`line_count::count_lines`).
 ///
-/// git's own count differs from that rule only for a CR before a newline (git
-/// counts it, the pane does not) and for a change to the final newline (git
-/// counts it; `--ignore-cr-at-eol` hides it). Where the two numstats agree,
-/// neither applies and git's count is the pane's. Where they differ, the file
-/// is re-counted from its two sides, so a CRLF conversion lists as `+0 −0` and
-/// a dropped final newline as `+1 −1`, exactly as the diff will show.
+/// git's numstat is the pane's count only when it provably is: the run that
+/// counts a CR change and the run that ignores it agree (so neither a CR nor a
+/// final-newline change is involved), and the total stays within the pane's
+/// edit budget for the file's size (`line_count::within_budget`), past which
+/// the pane counts every middle line. Any other text file is re-counted from
+/// its two sides, read with one `git cat-file --batch` per listing, for at
+/// most `MAX_RECOUNTS` files; past that cap a file keeps git's count.
 fn tracked_changes(repo: &Path, range: &[&str], prefix: &str) -> Result<Vec<RawChange>, FsError> {
     let statuses = name_status(repo, range)?;
     let exact = num_stat(repo, range, false)?;
     let loose = num_stat(repo, range, true)?;
-    let mut changes = Vec::new();
+    let base = range.first().copied().unwrap_or("HEAD");
+    let commit = range.get(1).copied();
+
+    let mut pending = Vec::new();
     for (path, mut status, old_path) in statuses {
         if !in_scope(&path, prefix) {
             continue;
         }
         // The shared rename rule: a file moved in from outside the workspace
         // is listed as added, with no old path, and counted as a new file.
-        let (old_repo_path, old_path, moved_in) = match old_path {
+        let (earlier, old_path) = match old_path {
             Some(old) => match bounded_old_path(&old, prefix) {
-                Some(shown) => (Some(old), Some(shown), false),
-                None => (None, None, true),
+                Some(shown) => (Some(old), Some(shown)),
+                None => {
+                    if status == GitFileStatus::Renamed {
+                        status = GitFileStatus::Added;
+                    }
+                    (None, None)
+                }
             },
-            None => (None, None, false),
+            None => (Some(path.clone()), None),
         };
-        if moved_in && status == GitFileStatus::Renamed {
-            status = GitFileStatus::Added;
-        }
-        let git_counts = match (exact.get(&path), loose.get(&path)) {
-            (Some(exact), Some(loose)) if exact == loose => Some(*exact),
-            (Some(exact), _) if exact.2 => Some(*exact),
-            _ => None,
-        };
-        let earlier = if moved_in {
-            None
-        } else {
-            Some(old_repo_path.as_deref().unwrap_or(&path))
-        };
-        let counts = if moved_in {
-            recount(repo, range, None, &path)
-        } else {
-            git_counts.or_else(|| recount(repo, range, earlier, &path))
-        }
-        .or_else(|| loose.get(&path).or_else(|| exact.get(&path)).copied())
-        .unwrap_or((0, 0, false));
-        let (added, removed, binary) = counts;
-        changes.push(RawChange {
-            path: workspace_relative(&path, prefix),
-            old_path,
+        pending.push(Pending {
+            path,
             status,
-            added,
-            removed,
-            binary,
-            counts_omitted: false,
+            old_path,
+            earlier,
         });
     }
-    Ok(changes)
+
+    // One size check for every blob side in the listing.
+    let spec = |rev: &str, path: &str| (!path.contains('\n')).then(|| format!("{rev}:{path}"));
+    let before_specs: Vec<Option<String>> = pending
+        .iter()
+        .map(|item| item.earlier.as_deref().and_then(|old| spec(base, old)))
+        .collect();
+    let after_specs: Vec<Option<String>> = pending
+        .iter()
+        .map(|item| commit.and_then(|commit| spec(commit, &item.path)))
+        .collect();
+    let before_sizes = blob_sizes(repo, &before_specs);
+    let after_sizes = match commit {
+        Some(_) => blob_sizes(repo, &after_specs),
+        None => pending
+            .iter()
+            .map(|item| working_size(repo, &item.path))
+            .collect(),
+    };
+    let before_sizes: Vec<Size> = pending
+        .iter()
+        .zip(before_sizes)
+        .map(|(item, size)| {
+            if item.earlier.is_none() {
+                Size::Absent
+            } else {
+                size
+            }
+        })
+        .collect();
+
+    // Decide which counts git already has right, and which to re-count.
+    let mut counts: Vec<Option<(u32, u32, bool)>> = Vec::with_capacity(pending.len());
+    let mut recounts: Vec<usize> = Vec::new();
+    for (index, item) in pending.iter().enumerate() {
+        let sizes = (before_sizes[index], after_sizes[index]);
+        let git = match (exact.get(&item.path), loose.get(&item.path)) {
+            (Some(exact), _) if exact.2 => Some(*exact),
+            (Some(exact), Some(loose)) if exact == loose && item.earlier.is_some() => match sizes {
+                (Size::Absent | Size::Bytes(_), Size::Absent | Size::Bytes(_)) => {
+                    let bytes = |size: Size| match size {
+                        Size::Bytes(bytes) => bytes,
+                        _ => 0,
+                    };
+                    let edits = u64::from(exact.0) + u64::from(exact.1);
+                    // A new or deleted file is one-sided: the pane counts its
+                    // lines without aligning, so no budget applies.
+                    let one_sided = sizes.0 == Size::Absent || sizes.1 == Size::Absent;
+                    (one_sided || line_count::within_budget(edits, bytes(sizes.0), bytes(sizes.1)))
+                        .then_some(*exact)
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let readable = |size: Size| match size {
+            Size::Absent => true,
+            Size::Bytes(bytes) => bytes <= MAX_READ_BYTES,
+            Size::Unknown => false,
+        };
+        if git.is_none() && readable(sizes.0) && readable(sizes.1) && recounts.len() < MAX_RECOUNTS
+        {
+            recounts.push(index);
+        }
+        counts.push(git);
+    }
+
+    // One batched read for every blob a re-count needs.
+    let mut wanted: Vec<String> = Vec::new();
+    for &index in &recounts {
+        if before_sizes[index] != Size::Absent {
+            wanted.extend(before_specs[index].clone());
+        }
+        if commit.is_some() && after_sizes[index] != Size::Absent {
+            wanted.extend(after_specs[index].clone());
+        }
+    }
+    let mut blobs = read_blobs(repo, &wanted);
+    for &index in &recounts {
+        let item = &pending[index];
+        let mut take = |size: Size, spec: &Option<String>| -> Result<Option<String>, ()> {
+            if size == Size::Absent {
+                return Ok(None);
+            }
+            let bytes = spec
+                .as_ref()
+                .and_then(|spec| blobs.remove(spec))
+                .ok_or(())?;
+            text::decode(&bytes)
+                .map(|decoded| Some(decoded.text))
+                .ok_or(())
+        };
+        let before = take(before_sizes[index], &before_specs[index]);
+        let after = match commit {
+            Some(_) => take(after_sizes[index], &after_specs[index]),
+            None => working_text(repo, &item.path),
+        };
+        if let (Ok(before), Ok(after)) = (before, after) {
+            let (added, removed) = count_lines(before.as_deref(), after.as_deref());
+            counts[index] = Some((added, removed, false));
+        }
+    }
+
+    Ok(pending
+        .into_iter()
+        .zip(counts)
+        .map(|(item, counted)| {
+            // Past the cap (or for a side that cannot be read here) the count
+            // is git's with a CR before the newline ignored. A file that run
+            // leaves out has no changed lines by that measure.
+            let binary_only = exact.get(&item.path).filter(|stat| stat.2).copied();
+            let (added, removed, binary) = counted
+                .or_else(|| loose.get(&item.path).copied())
+                .or(binary_only)
+                .unwrap_or((0, 0, false));
+            RawChange {
+                path: workspace_relative(&item.path, prefix),
+                old_path: item.old_path,
+                status: item.status,
+                added,
+                removed,
+                binary,
+                counts_omitted: false,
+            }
+        })
+        .collect())
 }
 
-/// One side's text for a re-count: `Ok(None)` when the side does not exist,
-/// `Err(())` when it cannot be counted here (binary, oversized, unreadable).
-type SideText = Result<Option<String>, ()>;
+/// Runs one `git cat-file` batch over `specs`, one per line.
+fn cat_file_batch(repo: &Path, mode: &str, specs: &[&str]) -> Option<Vec<u8>> {
+    use std::io::Write;
+    if specs.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["cat-file", mode])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let input: String = specs.iter().map(|spec| format!("{spec}\n")).collect();
+    let mut stdin = child.stdin.take()?;
+    // Written from another thread: git answers while it reads, and a full
+    // stdout pipe would otherwise stall both sides.
+    let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
+    let output = child.wait_with_output().ok()?;
+    let _ = writer.join();
+    output.status.success().then_some(output.stdout)
+}
 
-fn blob_text(repo: &Path, rev: &str, path: &str) -> SideText {
-    match blob_at(repo, rev, path) {
-        Ok(Blob::Bytes(bytes)) => text::decode(&bytes)
-            .map(|decoded| Some(decoded.text))
-            .ok_or(()),
-        Ok(Blob::Missing) => Ok(None),
-        Ok(Blob::TooLarge) | Err(_) => Err(()),
+/// Blob sizes for `rev:path` specs, in order, from one `--batch-check`.
+fn blob_sizes(repo: &Path, specs: &[Option<String>]) -> Vec<Size> {
+    let asked: Vec<&str> = specs.iter().flatten().map(String::as_str).collect();
+    let answers = cat_file_batch(repo, "--batch-check=%(objecttype) %(objectsize)", &asked);
+    let mut lines = answers
+        .as_deref()
+        .map(|out| out.split(|byte| *byte == b'\n').collect::<Vec<_>>())
+        .unwrap_or_default()
+        .into_iter();
+    specs
+        .iter()
+        .map(|spec| {
+            if spec.is_none() {
+                return Size::Unknown;
+            }
+            let Some(line) = lines.next() else {
+                return Size::Unknown;
+            };
+            let line = String::from_utf8_lossy(line);
+            if line.ends_with(" missing") {
+                return Size::Absent;
+            }
+            match line.split_once(' ') {
+                Some(("blob", size)) => size.parse().map(Size::Bytes).unwrap_or(Size::Unknown),
+                _ => Size::Unknown,
+            }
+        })
+        .collect()
+}
+
+/// Blob contents for `rev:path` specs, from one `--batch`.
+fn read_blobs(repo: &Path, specs: &[String]) -> BTreeMap<String, Vec<u8>> {
+    let asked: Vec<&str> = specs.iter().map(String::as_str).collect();
+    let mut found = BTreeMap::new();
+    let Some(out) = cat_file_batch(repo, "--batch", &asked) else {
+        return found;
+    };
+    let mut at = 0;
+    for spec in specs {
+        let Some(end) = out[at..].iter().position(|byte| *byte == b'\n') else {
+            break;
+        };
+        let header = String::from_utf8_lossy(&out[at..at + end]).into_owned();
+        at += end + 1;
+        if header.ends_with(" missing") || header.ends_with(" ambiguous") {
+            continue;
+        }
+        let Some(size) = header
+            .rsplit(' ')
+            .next()
+            .and_then(|size| size.parse::<usize>().ok())
+        else {
+            break;
+        };
+        if at + size > out.len() {
+            break;
+        }
+        found.insert(spec.clone(), out[at..at + size].to_vec());
+        // The content is followed by one newline.
+        at += size + 1;
+    }
+    found
+}
+
+fn working_size(repo: &Path, path: &str) -> Size {
+    match std::fs::symlink_metadata(repo.join(path)) {
+        Err(_) => Size::Absent,
+        Ok(meta) if meta.is_file() => Size::Bytes(meta.len()),
+        Ok(_) => Size::Unknown,
     }
 }
 
-fn working_text(repo: &Path, path: &str) -> SideText {
+/// The working tree's text of one path: `Ok(None)` when it does not exist,
+/// `Err(())` when it cannot be counted here (binary, oversized, a symlink).
+fn working_text(repo: &Path, path: &str) -> Result<Option<String>, ()> {
     let absolute = repo.join(path);
     let Ok(meta) = std::fs::symlink_metadata(&absolute) else {
         return Ok(None);
@@ -512,27 +732,6 @@ fn working_text(repo: &Path, path: &str) -> SideText {
     text::decode(&bytes)
         .map(|decoded| Some(decoded.text))
         .ok_or(())
-}
-
-/// Counts one file from its two sides by the review pane's rule. `range` is
-/// `[base]` (against the working tree) or `[parent, commit]`.
-fn recount(
-    repo: &Path,
-    range: &[&str],
-    earlier: Option<&str>,
-    path: &str,
-) -> Option<(u32, u32, bool)> {
-    let base = range.first()?;
-    let before = match earlier {
-        Some(old) => blob_text(repo, base, old).ok()?,
-        None => None,
-    };
-    let after = match range.get(1) {
-        Some(commit) => blob_text(repo, commit, path).ok()?,
-        None => working_text(repo, path).ok()?,
-    };
-    let (added, removed) = count_lines(before.as_deref(), after.as_deref());
-    Some((added, removed, false))
 }
 
 /// Reads NUL-separated untracked paths, stopping as soon as one more than the

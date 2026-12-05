@@ -19,6 +19,19 @@ const MAX_EDITS: usize = 2_000;
 /// Line comparisons the aligner may spend, about (old + new lines) × edits.
 const MAX_WORK: usize = 50_000_000;
 
+/// Whether `edits` (added plus removed lines, from git) is certain to be within
+/// the pane's edit budget for sides of at most `before_bytes` and `after_bytes`.
+///
+/// Past its budget the pane stops aligning and counts every middle line as
+/// removed and added, so a count from git is only the pane's count while it
+/// stays inside the budget. A side has at most one line more than it has
+/// bytes, which bounds the line count without reading the file.
+pub fn within_budget(edits: u64, before_bytes: u64, after_bytes: u64) -> bool {
+    let lines = before_bytes.saturating_add(after_bytes).saturating_add(2);
+    let budget = (MAX_EDITS as u64).min((MAX_WORK as u64 / lines).max(1));
+    edits <= budget
+}
+
 /// The lines of one side as the pane compares them.
 fn keys(source: Option<&str>) -> Vec<String> {
     let Some(source) = source.filter(|text| !text.is_empty()) else {

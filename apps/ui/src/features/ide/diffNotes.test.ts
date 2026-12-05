@@ -75,4 +75,9 @@ describe("diff summary", () => {
     ]);
     expect(summary(diff("x\n", "y\n"), "old.txt").empty).toBeNull();
   });
+
+  it("adds nothing under a daemon note that already explains an empty diff", () => {
+    const value = diff(null, null, { note: "This commit does not change this path." });
+    expect(summary(value).empty).toEqual([]);
+  });
 });

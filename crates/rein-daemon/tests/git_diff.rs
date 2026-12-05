@@ -8,6 +8,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
+use rein_daemon::fs::git_diff::MAX_RECOUNTS;
+use rein_daemon::fs::line_count::count_lines;
 use rein_daemon::fs::{FsError, FsService, MAX_READ_BYTES};
 use rein_protocol::{DiffAgainst, DiffBaseline, GitFileStatus, ThreadId, TurnId};
 
@@ -435,6 +437,78 @@ fn a_turn_without_a_snapshot_has_an_unavailable_baseline() {
     assert_eq!(diff.before, None);
     assert_eq!(diff.baseline, Some(DiffBaseline::Unavailable));
     assert!(diff.note.is_some());
+}
+
+#[test]
+fn a_list_count_past_the_panes_edit_budget_is_the_panes_count() {
+    let repo = Repo::new("main");
+    let before: String = (0..6_000).map(|index| format!("line {index}\n")).collect();
+    let after: String = (0..6_000)
+        .map(|index| {
+            if index % 4 == 3 {
+                format!("changed {index}\n")
+            } else {
+                format!("line {index}\n")
+            }
+        })
+        .collect();
+    repo.write("big.txt", &before);
+    repo.commit("initial");
+    repo.git(&["checkout", "-q", "-b", "feature"]);
+    repo.write("big.txt", &after);
+    let sha = repo.commit("scatter");
+
+    // git's shortest diff is 1,500 lines each way; the pane is past its budget
+    // and draws every middle line removed and added. The list says the same.
+    let pane = count_lines(Some(&before), Some(&after));
+    assert_eq!(pane, (5_997, 5_997));
+    for against in [base(Some("main")), commit_against(&sha)] {
+        let files = repo
+            .service
+            .diff_files(repo.workspace(), &against)
+            .expect("list");
+        let big = files
+            .files
+            .iter()
+            .find(|file| file.path == "big.txt")
+            .expect("listed");
+        assert_eq!((big.added, big.removed), pane, "{against:?}");
+    }
+}
+
+#[test]
+fn recounts_stop_at_the_cap_and_keep_gits_count_past_it() {
+    let repo = Repo::new("main");
+    let total = MAX_RECOUNTS + 5;
+    for index in 0..total {
+        repo.write(&format!("f{index:04}.txt"), "a\nb\n");
+    }
+    repo.commit("initial");
+    repo.git(&["checkout", "-q", "-b", "feature"]);
+    // Each file only drops its final newline: git's two counts disagree, so
+    // every file needs a re-count, and only the first MAX_RECOUNTS get one.
+    for index in 0..total {
+        repo.write(&format!("f{index:04}.txt"), "a\nb");
+    }
+    repo.commit("tails");
+
+    let files = repo
+        .service
+        .diff_files(repo.workspace(), &base(Some("main")))
+        .expect("list");
+    assert_eq!(files.files.len(), total);
+    let recounted = files
+        .files
+        .iter()
+        .filter(|file| (file.added, file.removed) == (1, 1))
+        .count();
+    let kept = files
+        .files
+        .iter()
+        .filter(|file| (file.added, file.removed) == (0, 0))
+        .count();
+    assert_eq!(recounted, MAX_RECOUNTS);
+    assert_eq!(kept, total - MAX_RECOUNTS);
 }
 
 #[test]

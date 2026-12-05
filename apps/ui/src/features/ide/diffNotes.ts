@@ -75,6 +75,8 @@ export function diffSummary(
   else if (diff.after === null && diff.before !== null) facts.push(i18n.t("ide:diff.emptyDeleted"));
   else if (renamedFrom) facts.push(i18n.t("ide:diff.renamedOnly", { path: renamedFrom }));
   if (endings) facts.push(endings);
-  if (facts.length === 0) facts.push(i18n.t("ide:diff.noChanges"));
+  // The daemon's note already says why there is nothing to show (a commit that
+  // does not touch this path, say); "No changes" under it would repeat it.
+  if (facts.length === 0 && !diff.note) facts.push(i18n.t("ide:diff.noChanges"));
   return { empty: facts, endings: null };
 }
