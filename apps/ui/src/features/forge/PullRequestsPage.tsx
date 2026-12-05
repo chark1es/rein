@@ -750,7 +750,9 @@ export function PullRequestsPage() {
                 </button>
               );
             })}
-            {listLoading ? (
+            {/* Only a later page adds rows below the list; a refresh or a filter
+                change reloads page one in place, so it adds no placeholder rows. */}
+            {listLoading && page > 1 ? (
               <LoadingState label={t("common:loading")}>
                 <PrRowsSkeleton rows={2} />
               </LoadingState>

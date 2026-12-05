@@ -205,6 +205,20 @@ describe("PR list and links", () => {
     expect(row.querySelector(".q-pr-signals .q-pr-review")?.textContent).toBe("Review requested");
   });
 
+  it("adds no placeholder rows under a complete list while it refreshes", async () => {
+    render(<PullRequestsPage />);
+    await screen.findByRole("button", { name: /Fix the widget/ });
+    mock.client.request.mockImplementation(async (request: ClientRequest) =>
+      request.type === "forge_list_prs"
+        ? new Promise(() => undefined)
+        : mock.defaultRequest(request),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Refresh pull requests" }));
+    await act(async () => undefined);
+    expect(screen.getByRole("button", { name: /Fix the widget/ })).toBeTruthy();
+    expect(document.querySelector(".q-skel-wait")).toBeNull();
+  });
+
   it("makes View log in the Checks tab a real link the desktop shell can open", async () => {
     mock.client.request.mockImplementation(async (request: ClientRequest) => {
       if (request.type === "forge_list_checks") {
