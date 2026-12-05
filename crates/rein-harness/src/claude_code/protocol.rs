@@ -212,6 +212,66 @@ pub struct ClaudeStreamParser {
     error_seen: bool,
     /// Background work and the open-turn gate (ADR-078).
     background: super::background::BackgroundTracker,
+    /// The counters of the model request streaming now, as last reported.
+    request_usage: Option<RequestUsage>,
+    /// Whether this request's counters arrive as stream events (with
+    /// `--include-partial-messages`), so its assistant frame adds nothing.
+    request_streamed: bool,
+    /// Whether this turn's tokens were already reported request by request,
+    /// so the result's turn total is not reported a second time.
+    turn_usage_streamed: bool,
+    /// Tokens the conversation held after the latest request.
+    context_tokens: Option<u64>,
+}
+
+/// One model request's counters, as Anthropic reports them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RequestUsage {
+    input: u64,
+    cache_read: u64,
+    cache_write: u64,
+    output: u64,
+}
+
+impl RequestUsage {
+    /// Reads a stream usage object. A field that is missing or null keeps
+    /// `base`'s value: `message_delta` repeats only what changed.
+    fn read(value: &Value, base: RequestUsage) -> Self {
+        let field =
+            |key: &str, fallback: u64| value.get(key).and_then(Value::as_u64).unwrap_or(fallback);
+        Self {
+            input: field("input_tokens", base.input),
+            cache_read: field("cache_read_input_tokens", base.cache_read),
+            cache_write: field("cache_creation_input_tokens", base.cache_write),
+            output: field("output_tokens", base.output),
+        }
+    }
+
+    /// Tokens the request's prompt and reply occupy in the context.
+    fn context(self) -> u64 {
+        self.input
+            .saturating_add(self.cache_read)
+            .saturating_add(self.cache_write)
+            .saturating_add(self.output)
+    }
+
+    /// What `self` adds over `before`, in rein's counters.
+    fn added_since(self, before: RequestUsage) -> Usage {
+        let cache_read = self.cache_read.saturating_sub(before.cache_read);
+        let cache_write = self.cache_write.saturating_sub(before.cache_write);
+        Usage {
+            // rein's input counts cached input; Anthropic reports it apart.
+            input_tokens: self
+                .input
+                .saturating_sub(before.input)
+                .saturating_add(cache_read)
+                .saturating_add(cache_write),
+            output_tokens: self.output.saturating_sub(before.output),
+            cached_input_tokens: cache_read,
+            cache_write_tokens: cache_write,
+            ..Usage::default()
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -246,6 +306,10 @@ impl ClaudeStreamParser {
             limit_seen: false,
             error_seen: false,
             background: super::background::BackgroundTracker::default(),
+            request_usage: None,
+            request_streamed: false,
+            turn_usage_streamed: false,
+            context_tokens: None,
         }
     }
 
@@ -431,6 +495,22 @@ impl ClaudeStreamParser {
             "message_start" => {
                 self.partial_text = false;
                 self.state = AgentState::Thinking;
+                // A new request: its counters start from zero.
+                self.request_usage = None;
+                self.request_streamed = true;
+                if let Some(usage) = frame
+                    .event
+                    .message
+                    .as_ref()
+                    .and_then(|message| message.get("usage"))
+                {
+                    events.extend(self.on_request_usage(usage));
+                }
+            }
+            "message_delta" => {
+                if let Some(usage) = frame.event.usage.as_ref() {
+                    events.extend(self.on_request_usage(usage));
+                }
             }
             "content_block_start" => {
                 if let Some(block) = frame.event.content_block
@@ -505,6 +585,13 @@ impl ClaudeStreamParser {
         }
         let blocks = frame.message.content;
         let mut events = Vec::new();
+        // Without partial messages the assistant frame is the only place a
+        // request's counters appear before the result.
+        if !self.request_streamed
+            && let Some(usage) = frame.message.usage.as_ref()
+        {
+            events.extend(self.on_request_usage(usage));
+        }
 
         if synthetic {
             // A synthetic message is the CLI reporting a transport or quota
@@ -606,7 +693,55 @@ impl ClaudeStreamParser {
         }
 
         self.partial_text = false;
+        self.request_streamed = false;
         events
+    }
+
+    /// Reports what one request's counters add to the turn and how full the
+    /// context is now. Each request is reported as it streams, so the turn's
+    /// tokens move before the result arrives.
+    fn on_request_usage(&mut self, usage: &Value) -> Vec<HarnessEvent> {
+        let before = self.request_usage.unwrap_or_default();
+        let now = RequestUsage::read(usage, before);
+        self.request_usage = Some(now);
+        let mut events = Vec::new();
+        let added = now.added_since(before);
+        if added.total_tokens() > 0 {
+            self.turn_usage_streamed = true;
+            events.push(HarnessEvent::Usage { usage: added });
+        }
+        let used = now.context();
+        if used > 0 && self.context_tokens != Some(used) {
+            self.context_tokens = Some(used);
+            events.push(HarnessEvent::ContextUsage {
+                used_tokens: used,
+                window: None,
+            });
+        }
+        events
+    }
+
+    /// The context window of the model that did the turn's work, from the
+    /// result's per-model report: the session's model when it is named there,
+    /// else the model that wrote the most.
+    fn result_window(&self, models: &serde_json::Map<String, Value>) -> Option<u64> {
+        let window = |entry: &Value| entry.get("contextWindow").and_then(Value::as_u64);
+        self.model
+            .as_deref()
+            .and_then(|model| models.get(model))
+            .and_then(window)
+            .or_else(|| {
+                models
+                    .values()
+                    .max_by_key(|entry| {
+                        entry
+                            .get("outputTokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0)
+                    })
+                    .and_then(window)
+            })
+            .filter(|window| *window > 0)
     }
 
     fn on_user(&mut self, frame: UserFrame) -> Vec<HarnessEvent> {
@@ -732,9 +867,23 @@ impl ClaudeStreamParser {
             AgentState::Done
         };
 
-        if usage.total_tokens() > 0 || usage.cost_micros > 0 {
+        // Tokens already reported request by request are not reported again;
+        // the completion still carries the exact total, which replaces them.
+        if !self.turn_usage_streamed && (usage.total_tokens() > 0 || usage.cost_micros > 0) {
             events.push(HarnessEvent::Usage {
                 usage: usage.clone(),
+            });
+        }
+        let window = frame
+            .model_usage
+            .as_ref()
+            .and_then(|models| self.result_window(models));
+        if let Some(used) = self.context_tokens
+            && window.is_some()
+        {
+            events.push(HarnessEvent::ContextUsage {
+                used_tokens: used,
+                window,
             });
         }
         events.push(HarnessEvent::TurnCompleted {
@@ -750,6 +899,9 @@ impl ClaudeStreamParser {
         self.limit_seen = false;
         self.error_seen = false;
         self.partial_text = false;
+        self.request_usage = None;
+        self.request_streamed = false;
+        self.turn_usage_streamed = false;
         events
     }
 
@@ -943,6 +1095,12 @@ struct StreamEvent {
     delta: Option<StreamDelta>,
     #[serde(default)]
     content_block: Option<Value>,
+    /// The request's message on `message_start`, with its first counters.
+    #[serde(default)]
+    message: Option<Value>,
+    /// The request's counters so far, on `message_delta`.
+    #[serde(default)]
+    usage: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -969,6 +1127,8 @@ struct AssistantMessage {
     model: Option<String>,
     #[serde(default)]
     content: Vec<Value>,
+    #[serde(default)]
+    usage: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1026,6 +1186,9 @@ struct ResultFrame {
     usage: Option<UsageRaw>,
     #[serde(default)]
     stop_reason: Option<String>,
+    /// Per-model totals; each names the model's `contextWindow`.
+    #[serde(default, rename = "modelUsage")]
+    model_usage: Option<serde_json::Map<String, Value>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1056,6 +1219,85 @@ struct RateLimitInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two model requests (a tool call, then the answer), with the counters
+    /// Claude Code 2.x streams for each and the result's turn total.
+    #[test]
+    fn each_request_reports_its_tokens_and_the_context_as_it_streams() {
+        let mut parser = ClaudeStreamParser::default();
+        let stream = |event: &str| {
+            format!(
+                r#"{{"type":"stream_event","event":{event},"session_id":"s","parent_tool_use_id":null}}"#
+            )
+        };
+        let start = |input: u64, write: u64, read: u64, output: u64| {
+            stream(&format!(
+                r#"{{"type":"message_start","message":{{"model":"m","usage":{{"input_tokens":{input},"cache_creation_input_tokens":{write},"cache_read_input_tokens":{read},"output_tokens":{output}}}}}}}"#
+            ))
+        };
+        let delta = |output: u64| {
+            stream(&format!(
+                r#"{{"type":"message_delta","delta":{{"stop_reason":"end_turn"}},"usage":{{"input_tokens":null,"output_tokens":{output}}}}}"#
+            ))
+        };
+        let mut events = Vec::new();
+        events.extend(parser.push_line(&start(2, 9_839, 19_935, 33)));
+        events.extend(parser.push_line(&delta(90)));
+        events.extend(parser.push_line(&start(2, 97, 29_774, 3)));
+        events.extend(parser.push_line(&delta(3)));
+        events.extend(parser.push_line(
+            r#"{"type":"result","subtype":"success","is_error":false,"duration_ms":4000,"num_turns":2,"total_cost_usd":0.02,"usage":{"input_tokens":4,"cache_creation_input_tokens":9936,"cache_read_input_tokens":49709,"output_tokens":93},"modelUsage":{"m":{"outputTokens":93,"contextWindow":1000000},"side":{"outputTokens":17,"contextWindow":200000}}}"#,
+        ));
+
+        let streamed = events.iter().fold(Usage::default(), |mut sum, event| {
+            if let HarnessEvent::Usage { usage } = event {
+                sum.merge(usage);
+            }
+            sum
+        });
+        // The requests add up to the result's total, so the result's own
+        // report is not added a second time.
+        assert_eq!(streamed.input_tokens, 4 + 9_936 + 49_709);
+        assert_eq!(streamed.output_tokens, 93);
+        assert_eq!(streamed.cached_input_tokens, 49_709);
+        assert_eq!(streamed.cache_write_tokens, 9_936);
+
+        let context: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                HarnessEvent::ContextUsage {
+                    used_tokens,
+                    window,
+                } => Some((*used_tokens, *window)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(context.first(), Some(&(2 + 9_839 + 19_935 + 33, None)));
+        // The last request's prompt and reply, in the session model's window.
+        assert_eq!(
+            context.last(),
+            Some(&(2 + 97 + 29_774 + 3, Some(1_000_000)))
+        );
+
+        match events.last() {
+            Some(HarnessEvent::TurnCompleted { usage, .. }) => {
+                assert_eq!(usage.output_tokens, 93);
+                assert_eq!(usage.cost_micros, 20_000);
+            }
+            other => panic!("expected a completed turn, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_result_without_streamed_counters_still_reports_its_usage() {
+        let mut parser = ClaudeStreamParser::default();
+        let events = parser.push_line(
+            r#"{"type":"result","subtype":"success","is_error":false,"duration_ms":10,"num_turns":1,"usage":{"input_tokens":5,"output_tokens":7}}"#,
+        );
+        assert!(events.iter().any(
+            |event| matches!(event, HarnessEvent::Usage { usage } if usage.output_tokens == 7)
+        ));
+    }
 
     #[test]
     fn a_streamed_tool_block_is_announced_before_the_text_after_it() {

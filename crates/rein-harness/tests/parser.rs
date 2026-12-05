@@ -66,16 +66,18 @@ fn basic_turn_emits_session_text_and_usage() {
             _ => None,
         })
         .expect("usage event");
+    // The request's counters arrive before the result, so the turn's tokens
+    // move while it runs; the cost and duration come with the result.
     assert!(usage.input_tokens > 0);
     assert!(usage.output_tokens > 0);
     assert!(usage.cached_input_tokens > 0);
-    assert!(usage.cost_micros > 0);
-    assert!(usage.duration_ms > 0);
 
     match events.last() {
         Some(HarnessEvent::TurnCompleted { status, usage }) => {
             assert_eq!(*status, TurnStatus::Completed);
             assert_eq!(usage.output_tokens, 4);
+            assert!(usage.cost_micros > 0);
+            assert!(usage.duration_ms > 0);
         }
         other => panic!("expected a completed turn, got {other:?}"),
     }

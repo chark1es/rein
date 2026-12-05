@@ -50,6 +50,9 @@ pub struct CodexParser {
     last_turn: Option<TurnReport>,
     usage: Usage,
     usage_emitted: bool,
+    /// The session's running total at the last token report, so each report
+    /// adds only what is new (Codex repeats a report when rate limits change).
+    last_total: Option<Usage>,
     limit_seen: bool,
     error_seen: bool,
 }
@@ -83,6 +86,7 @@ impl CodexParser {
             last_turn: None,
             usage: Usage::default(),
             usage_emitted: false,
+            last_total: None,
             limit_seen: false,
             error_seen: false,
         }
@@ -248,23 +252,49 @@ impl CodexParser {
     }
 
     fn on_usage(&mut self, params: &Value) -> Vec<HarnessEvent> {
-        let last = &params["tokenUsage"]["last"];
-        let usage = Usage {
-            input_tokens: u64_field(last, "inputTokens"),
-            output_tokens: u64_field(last, "outputTokens"),
-            cached_input_tokens: u64_field(last, "cachedInputTokens"),
-            cost_micros: 0,
-            duration_ms: self.usage.duration_ms,
-            ..Usage::default()
+        let report = &params["tokenUsage"];
+        let last = token_usage(&report["last"]);
+        let total = token_usage(&report["total"]);
+        // `last` is one model request and `total` the whole session. What this
+        // report adds is the growth of the total since the previous report:
+        // a turn with several requests adds each of them, and a repeated
+        // report adds nothing. The first report of a session (or a total that
+        // went backwards) has nothing to compare with, so it adds `last`.
+        let added = match &self.last_total {
+            Some(previous) if total.total_tokens() >= previous.total_tokens() => Usage {
+                input_tokens: total.input_tokens.saturating_sub(previous.input_tokens),
+                output_tokens: total.output_tokens.saturating_sub(previous.output_tokens),
+                cached_input_tokens: total
+                    .cached_input_tokens
+                    .saturating_sub(previous.cached_input_tokens),
+                ..Usage::default()
+            },
+            _ => last.clone(),
         };
-        self.usage = usage.clone();
+        if total.total_tokens() > 0 {
+            self.last_total = Some(total);
+        }
+        let duration_ms = self.usage.duration_ms;
+        self.usage.merge(&added);
+        self.usage.duration_ms = duration_ms;
         self.usage_emitted = true;
         self.state = AgentState::Thinking;
-        if usage.total_tokens() == 0 {
-            Vec::new()
-        } else {
-            vec![HarnessEvent::Usage { usage }]
+        let mut events = Vec::new();
+        if added.total_tokens() > 0 {
+            events.push(HarnessEvent::Usage { usage: added });
         }
+        // The latest request's prompt and reply are what the conversation
+        // now holds; the window is the model's.
+        let window = report["modelContextWindow"]
+            .as_u64()
+            .filter(|window| *window > 0);
+        if last.total_tokens() > 0 {
+            events.push(HarnessEvent::ContextUsage {
+                used_tokens: last.total_tokens(),
+                window,
+            });
+        }
+        events
     }
 
     fn on_rate_limits(&mut self, params: &Value) -> Vec<HarnessEvent> {
@@ -991,6 +1021,17 @@ fn duration_from_timestamps(turn: &Value) -> Option<u64> {
         .map(|seconds| seconds.saturating_mul(1_000))
 }
 
+/// One of Codex's token breakdowns (`last` or `total`). Codex counts cached
+/// input inside `inputTokens`, as rein does.
+fn token_usage(value: &Value) -> Usage {
+    Usage {
+        input_tokens: u64_field(value, "inputTokens"),
+        output_tokens: u64_field(value, "outputTokens"),
+        cached_input_tokens: u64_field(value, "cachedInputTokens"),
+        ..Usage::default()
+    }
+}
+
 fn u64_field(value: &Value, key: &str) -> u64 {
     value[key]
         .as_u64()
@@ -1237,6 +1278,78 @@ mod tests {
             response["result"]["decision"]["denied"]["rejection"],
             "denied by user"
         );
+    }
+
+    fn token_report(last: (u64, u64, u64), total: (u64, u64, u64)) -> Value {
+        let breakdown = |(input, cached, output): (u64, u64, u64)| {
+            json!({
+                "totalTokens": input + output,
+                "inputTokens": input,
+                "cachedInputTokens": cached,
+                "outputTokens": output,
+                "reasoningOutputTokens": 0
+            })
+        };
+        json!({
+            "method": "thread/tokenUsage/updated",
+            "params": {
+                "threadId": "thread-1",
+                "turnId": "turn-1",
+                "tokenUsage": {
+                    "last": breakdown(last),
+                    "total": breakdown(total),
+                    "modelContextWindow": 272_000
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn a_turn_with_several_requests_counts_each_and_reports_the_context() {
+        let mut parser = CodexParser::new();
+        parser.push_value(&json!({
+            "method": "turn/started",
+            "params": { "threadId": "thread-1", "turn": { "id": "turn-1" } }
+        }));
+        let mut events = parser.push_value(&token_report((1_000, 800, 50), (1_000, 800, 50)));
+        events.extend(parser.push_value(&token_report((1_200, 1_000, 30), (2_200, 1_800, 80))));
+        // A repeated report (Codex sends one when rate limits change) adds nothing.
+        events.extend(parser.push_value(&token_report((1_200, 1_000, 30), (2_200, 1_800, 80))));
+        events.extend(parser.push_value(&json!({
+            "method": "turn/completed",
+            "params": { "threadId": "thread-1", "turn": { "id": "turn-1", "status": "completed" } }
+        })));
+
+        let added: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                HarnessEvent::Usage { usage } => Some((usage.input_tokens, usage.output_tokens)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(added, vec![(1_000, 50), (1_200, 30)]);
+
+        let context: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                HarnessEvent::ContextUsage {
+                    used_tokens,
+                    window,
+                } => Some((*used_tokens, *window)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(context.last(), Some(&(1_230, Some(272_000))));
+
+        match events.last() {
+            Some(HarnessEvent::TurnCompleted { usage, .. }) => {
+                // The whole turn, not only its last request.
+                assert_eq!(usage.input_tokens, 2_200);
+                assert_eq!(usage.output_tokens, 80);
+                assert_eq!(usage.cached_input_tokens, 1_800);
+            }
+            other => panic!("expected a completed turn, got {other:?}"),
+        }
     }
 
     #[test]

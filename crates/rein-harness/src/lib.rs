@@ -273,6 +273,18 @@ pub enum HarnessEvent {
         /// Token and cost accounting.
         usage: Usage,
     },
+    /// How much of the model's context the conversation fills now.
+    ///
+    /// A snapshot, not an increment: each report replaces the last. Sent after
+    /// every model request whose counters the harness reports, so the context
+    /// meter moves while a turn runs.
+    ContextUsage {
+        /// Tokens the conversation occupies: the latest request's prompt
+        /// (cached input included) plus its reply.
+        used_tokens: u64,
+        /// The model's context window, when the harness reports it.
+        window: Option<u64>,
+    },
     /// The provider reported a limit and a reset time.
     LimitHit {
         /// When the limit resets, if known.

@@ -499,11 +499,24 @@ impl OpenCodeParser {
             self.turn_finish = Some(finish.to_string());
         }
         self.state = AgentState::Thinking;
-        if usage.total_tokens() == 0 && usage.cost_micros == 0 {
-            Vec::new()
-        } else {
-            vec![HarnessEvent::Usage { usage }]
+        let mut events = Vec::new();
+        // A step is one model request: its prompt and reply are what the
+        // conversation holds now. Reasoning is left out, as T3 Code does: the
+        // provider drops it from the next request's prompt.
+        let tokens = &data["tokens"];
+        let context = usage
+            .input_tokens
+            .saturating_add(u64_field(tokens, "output"));
+        if usage.total_tokens() > 0 || usage.cost_micros > 0 {
+            events.push(HarnessEvent::Usage { usage });
         }
+        if context > 0 {
+            events.push(HarnessEvent::ContextUsage {
+                used_tokens: context,
+                window: None,
+            });
+        }
+        events
     }
 
     fn note_usage(&mut self, data: &Value) {
@@ -864,7 +877,8 @@ fn step_usage(data: &Value, duration_ms: u64) -> Usage {
         input_tokens: u64_field(tokens, "input")
             .saturating_add(cache_read)
             .saturating_add(cache_write),
-        output_tokens: u64_field(tokens, "output"),
+        // Reasoning is reported apart from the reply but billed as output.
+        output_tokens: u64_field(tokens, "output").saturating_add(u64_field(tokens, "reasoning")),
         cached_input_tokens: cache_read,
         cache_write_tokens: cache_write,
         cost_micros: cost_micros(&data["cost"]),
@@ -883,7 +897,7 @@ fn session_usage(data: &Value, duration_ms: u64) -> Usage {
         input_tokens: u64_field(tokens, "input")
             .saturating_add(cache_read)
             .saturating_add(cache_write),
-        output_tokens: u64_field(tokens, "output"),
+        output_tokens: u64_field(tokens, "output").saturating_add(u64_field(tokens, "reasoning")),
         cached_input_tokens: cache_read,
         cache_write_tokens: cache_write,
         cost_micros: cost_micros(&data["cost"]),

@@ -129,12 +129,24 @@ fn shell_tool_calls_report_state_summary_and_output() {
             // The turn sums both model steps, not the cumulative session
             // snapshot in `session.usage.updated`.
             assert_eq!(usage.input_tokens, 8_398 + 8_704);
-            assert_eq!(usage.output_tokens, 52);
+            // Reasoning is billed as output, so it counts with the reply.
+            assert_eq!(usage.output_tokens, 44 + 22 + 8);
             assert_eq!(usage.cached_input_tokens, 8_704);
             assert_eq!(usage.duration_ms, 2_761);
         }
         other => panic!("expected a completed turn, got {other:?}"),
     }
+
+    // Each step reports how full the context is: its prompt (cache included)
+    // and reply, without reasoning.
+    let context: Vec<u64> = events
+        .iter()
+        .filter_map(|event| match event {
+            HarnessEvent::ContextUsage { used_tokens, .. } => Some(*used_tokens),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(context, vec![8_253 + 256 + 44, 145 + 8_448 + 8]);
 
     let turn = parser.last_turn().expect("turn report");
     assert_eq!(turn.num_turns, 2);
