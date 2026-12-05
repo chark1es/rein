@@ -448,9 +448,38 @@ describe("diff review", () => {
     expect(within(lines).getByRole("button", { name: "Line 1: a" })).toBeTruthy();
   });
 
-  it("says when only the line endings changed", () => {
+  it("says once, in the body, when only the line endings changed", () => {
     render(view({ diff: { ...diff, before: "a\nb\n", after: "a\r\nb\r\n" } }));
-    expect(screen.getByText("Only the line endings changed.")).toBeTruthy();
+    // The body explains the empty diff; the note above the lines is not repeated.
+    expect(screen.getAllByText(/Line endings changed from LF to CRLF/)).toHaveLength(1);
+    expect(screen.queryByRole("region", { name: "Diff lines" })).toBeNull();
+  });
+
+  it("does not hide a swap of line endings in a mixed file", () => {
+    render(view({ diff: { ...diff, before: "first\r\nsecond\n", after: "first\nsecond\r\n" } }));
+    expect(screen.getByText(/Line endings changed on 2 lines/)).toBeTruthy();
+    expect(screen.queryByText("No changes: both sides read the same.")).toBeNull();
+  });
+
+  it("calls a deleted empty file deleted, not unchanged", () => {
+    render(view({ diff: { ...diff, before: "", after: null } }));
+    expect(screen.getByText("An empty file was deleted.")).toBeTruthy();
+  });
+
+  it("does not lend a Branch list's rename to an Uncommitted diff", () => {
+    // The Branch list stays in state after switching sources; it describes
+    // another comparison, so its rename must not label this one.
+    render(
+      view({
+        source: "head",
+        path: "b.txt",
+        files,
+        diff: { ...diff, path: "b.txt", before: "kept\n", after: "kept\n" },
+      }),
+    );
+    expect(screen.getByText("No changes: both sides read the same.")).toBeTruthy();
+    expect(screen.queryByText(/Renamed from old-b.txt/)).toBeNull();
+    expect(screen.queryByText(/was old-b.txt/)).toBeNull();
   });
 
   it("marks the line that lost its final newline", () => {
@@ -521,5 +550,45 @@ describe("diff review", () => {
     render(view({ diff: { ...diff, before: null, after } }));
     const lines = screen.getByRole("region", { name: "Diff lines" });
     expect(within(lines).getByText("Far down the file.")).toBeTruthy();
+  });
+
+  it("mounts a late comment's neighbourhood, not every row above it", () => {
+    const total = 10_000;
+    const after = `${Array.from({ length: total }, (_, index) => `row ${index}`).join("\n")}\n`;
+    addReviewComment({
+      threadId: thread,
+      path: "a.txt",
+      side: "new",
+      startLine: total - 1,
+      endLine: total - 1,
+      lines: [],
+      text: "Near the end.",
+      scope: "head",
+      source: "head",
+      sourceLabel: "HEAD",
+    });
+    render(view({ diff: { ...diff, before: null, after } }));
+    const lines = screen.getByRole("region", { name: "Diff lines" });
+    expect(within(lines).getByText("Near the end.")).toBeTruthy();
+    const mounted = within(lines).getAllByRole("button", { name: /^Line / }).length;
+    expect(mounted).toBeLessThan(LINE_PAGE + 100);
+    // The stretch between the first page and the comment is one row.
+    expect(
+      within(lines).getByRole("button", {
+        name: `Show more · ${(total - 1 - 21 - LINE_PAGE).toLocaleString("en")} lines not shown`,
+      }),
+    ).toBeTruthy();
+  });
+
+  it("never ends a page on a hunk header without its lines", () => {
+    // Every change makes an 8-line hunk (3 context, removed, added, 3 context),
+    // so the first page ends exactly where a new hunk starts.
+    const before = Array.from({ length: 300 * 20 }, (_, index) => `line ${index}`);
+    const after = before.map((line, index) => (index % 20 === 10 ? `${line} changed` : line));
+    render(view({ diff: { ...diff, before: before.join("\n"), after: after.join("\n") } }));
+    const lines = screen.getByRole("region", { name: "Diff lines" });
+    const more = lines.querySelector(".q-diff-more");
+    expect(more).toBeTruthy();
+    expect(more?.previousElementSibling?.classList.contains("hh")).toBe(false);
   });
 });

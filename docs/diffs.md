@@ -131,20 +131,31 @@ until you press Send. The comments then leave the pane.
   only the first, an added line only the second, so the numbers never jump back across a change.
   The hunk header's trailing label is the nearest line above the hunk that starts a declaration
   (it begins with a letter, `_` or `$`), as git's default is.
-- Lines are compared without their line endings, the way the daemon counts a turn's changes. A
-  file that only changed from LF to CRLF (or back) says `Only the line endings changed`; a
-  line-ending change next to real edits is named in a note above the diff and only the edited
-  lines are marked. Removing or adding the final newline changes the last line, which is marked
-  `No newline at end of file`. A file whose sides read the same says `No changes`, and a branch
-  rename that kept every line says it was renamed.
+- Lines are compared without their line endings, the way the daemon counts a turn's changes, and
+  the Branch and Commits lists count lines the same way (`git diff --numstat --ignore-cr-at-eol`),
+  so a converted file lists as `+0 −0`. Only a CR right before a newline is an ending; a bare CR
+  (at the end of a file, say) is text and is drawn as `␍`. When an unchanged line's ending changed,
+  the pane says so once: in the body when nothing else changed (`Line endings changed from LF to
+  CRLF`), otherwise in a note above the lines. A mixed file whose CRLF and LF lines swapped says
+  how many lines' endings changed. Removing or adding the final newline changes the last line,
+  which is marked `No newline at end of file`. A file whose sides read the same says `No changes`;
+  an empty file that appeared or went away says it was added or deleted; a rename that kept every
+  line says it was renamed. The Changes panel uses the same words.
 - The counts in the diff bar are the lines of the diff on screen. A list's counts (a turn's, read
-  when the turn was listed) stand in only for a file with no text diff to count.
+  when the turn was listed) stand in only for a file with no text diff to count. A Branch or
+  Commits list kept after switching to Uncommitted or Turn lends nothing to that diff: its rename
+  and counts are used only while the diff on screen is the comparison the list describes.
 - Syntax colour comes from the grammar the editor uses for the file's extension. A file with no
   grammar, or a side over 512 KiB, is shown plain.
-- A long diff mounts 2,000 lines at a time; **Show more** adds the next page. A line with a
-  review comment, or one reached with the keyboard, is always on screen.
+- A long diff mounts its first 2,000 lines, plus 20 lines either side of every commented line and
+  of the line the keyboard is on. Each stretch left out is one **Show more** row that mounts the
+  next 2,000 lines from there, so a comment near the end of a huge file never mounts everything
+  above it. A hunk header is mounted only with its first line.
 - In Uncommitted, a rename staged with `git mv` is compared with the old path's `HEAD` blob, as
-  Branch and Commits already do, so it reads as a move with a real diff rather than a new file.
+  Branch and Commits already do, so it reads as a move with a real diff rather than a new file,
+  and the note above the diff names the old path (Uncommitted has no file list to show it). In
+  every mode the old path must lie inside the workspace: a file moved in from elsewhere in the
+  repository reads as added, so a review never reads a path outside the workspace.
 - Binary files and files over the 2 MiB read limit say so instead of showing mojibake, in the diff
   body only: the file list, source bar and comment actions stay usable, so another file or source
   is one click away. Both sides of `HEAD` and commit diffs are size-checked before they are read.

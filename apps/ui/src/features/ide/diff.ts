@@ -11,10 +11,12 @@
  *
  * Lines are compared without their line ending, the way the daemon counts a
  * turn's changes: a file whose only change is LF to CRLF (a Windows checkout,
- * an editor's setting) is not a wall of removed and added lines. The pane
- * names a line-ending change separately (`lineEndings`). A missing newline at
- * the end of a side is part of the last line, as in git, so adding or removing
- * it is a change and the line says so.
+ * an editor's setting) is not a wall of removed and added lines. An unchanged
+ * line whose ending did change is flagged (`endingChanged`) so the pane can
+ * say so. Only a CR right before a newline is an ending; any other CR (a bare
+ * one at the end of the file, say) is text. A missing newline at the end of a
+ * side is part of the last line, as in git, so adding or removing it is a
+ * change and the line says so.
  */
 export type DiffLineKind = "context" | "added" | "removed";
 
@@ -28,6 +30,8 @@ export type DiffLine = {
   newLine: number | null;
   /** The line ends its side's text without a newline. */
   noNewline?: boolean;
+  /** An unchanged line whose ending changed (LF on one side, CRLF on the other). */
+  endingChanged?: boolean;
 };
 
 export type DiffStats = {
@@ -53,6 +57,8 @@ type Side = {
   text: string[];
   /** What the aligner compares: the text, plus a marker on an unterminated last line. */
   keys: string[];
+  /** Each line ended with CRLF. */
+  crlf: boolean[];
   /** The last line has no newline after it. */
   open: boolean;
 };
@@ -61,18 +67,25 @@ type Side = {
 const OPEN = "\n";
 
 function splitSide(source: string): Side {
-  if (source.length === 0) return { text: [], keys: [], open: false };
+  if (source.length === 0) return { text: [], keys: [], open: false, crlf: [] };
   const text = source.split("\n");
   // A trailing newline produces a final empty element; it is not a real line.
   const open = text.at(-1) !== "";
   if (!open) text.pop();
-  for (let index = 0; index < text.length; index += 1) {
+  const crlf = text.map(() => false);
+  // Every line but an unterminated last one was followed by "\n", so its
+  // trailing CR is the CRLF ending, not text.
+  const terminated = open ? text.length - 1 : text.length;
+  for (let index = 0; index < terminated; index += 1) {
     const line = text[index] ?? "";
-    if (line.endsWith("\r")) text[index] = line.slice(0, -1);
+    if (line.endsWith("\r")) {
+      text[index] = line.slice(0, -1);
+      crlf[index] = true;
+    }
   }
   const keys = text.slice();
   if (open && keys.length > 0) keys[keys.length - 1] = `${keys.at(-1)}${OPEN}`;
-  return { text, keys, open };
+  return { text, keys, open, crlf };
 }
 
 /** The line ending a side uses; a file with both kinds is `mixed`. */
@@ -120,6 +133,7 @@ export function computeDiff(before: string, after: string): DiffLine[] {
         newLine: j + 1,
       };
       if (leftOpen(i) && rightOpen(j)) line.noNewline = true;
+      if (leftSide.crlf[i] !== rightSide.crlf[j]) line.endingChanged = true;
       lines.push(line);
       i += 1;
       j += 1;

@@ -108,6 +108,21 @@ describe("line endings and the last line", () => {
     ]);
   });
 
+  it("flags a swap of CRLF and LF lines in a mixed file instead of hiding it", () => {
+    const lines = computeDiff("first\r\nsecond\n", "first\nsecond\r\n");
+    expect(diffStats(lines)).toEqual({ added: 0, removed: 0 });
+    expect(lines.map((line) => line.endingChanged ?? false)).toEqual([true, true]);
+    expect(computeDiff("a\r\n", "a\r\n")[0]?.endingChanged).toBeUndefined();
+  });
+
+  it("keeps a bare CR at the end of a file as text, so removing it is a change", () => {
+    const lines = computeDiff("value\r", "value");
+    expect(lines.map((line) => [line.kind, line.text])).toEqual([
+      ["removed", "value\r"],
+      ["added", "value"],
+    ]);
+  });
+
   it("names the line ending each side uses", () => {
     expect(lineEndings("a\nb\n")).toBe("lf");
     expect(lineEndings("a\r\nb\r\n")).toBe("crlf");

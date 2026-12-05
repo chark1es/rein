@@ -115,8 +115,15 @@ export function useDiffTokens(
   return current ? tokens : { before: null, after: null };
 }
 
-/** A line's text with its tokens as coloured spans. */
-export function renderTokens(text: string, tokens: Token[] | undefined): ReactNode[] | string {
+/**
+ * A line's text with its tokens as coloured spans.
+ *
+ * A CR that is not part of a CRLF ending (a bare one at the end of a file) is
+ * text, and it is drawn as `␍` so a line that differs only by it does not read
+ * as two identical lines. The symbol is one code unit, so token offsets hold.
+ */
+export function renderTokens(raw: string, tokens: Token[] | undefined): ReactNode[] | string {
+  const text = raw.includes("\r") ? raw.replaceAll("\r", "\u240d") : raw;
   if (!tokens || tokens.length === 0) return text;
   const nodes: ReactNode[] = [];
   let last = 0;

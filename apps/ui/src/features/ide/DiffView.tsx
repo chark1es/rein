@@ -28,14 +28,8 @@ import { harnessLabel, harnessSeed } from "@/lib/entities";
 import { absoluteTime } from "@/lib/format";
 import { formatNumber, i18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
-import {
-  collapseDiff,
-  computeDiff,
-  type DiffLine,
-  diffStats,
-  type LineEnding,
-  lineEndings,
-} from "./diff";
+import { collapseDiff, computeDiff, type DiffLine, diffStats } from "./diff";
+import { emptyDiffText, lineEndingNote } from "./diffNotes";
 import { renderTokens, useDiffTokens } from "./highlight";
 import {
   addReviewComment,
@@ -99,11 +93,6 @@ function lineNumber(value: number): string {
   return formatNumber(value, { useGrouping: false });
 }
 
-/** "LF", "CRLF" or the word for a file that mixes both. */
-function endingLabel(ending: LineEnding): string {
-  return ending === "crlf" ? "CRLF" : ending === "lf" ? "LF" : i18n.t("ide:diff.mixedEndings");
-}
-
 function splitPath(path: string): { dir: string; name: string } {
   const slash = path.lastIndexOf("/");
   return slash < 0
@@ -129,6 +118,8 @@ type LineSelection = { anchor: number; focus: number };
 
 /** Diff lines mounted per page; "Show more" adds another page. */
 export const LINE_PAGE = 2_000;
+/** Lines kept mounted either side of a commented or focused line past the pages. */
+const MOUNT_WINDOW = 20;
 
 /** The new comment's heading: "New lines 3–5 · branch vs main". */
 function draftLabel(
@@ -341,8 +332,11 @@ export function DiffView({
   const rows = useMemo(() => {
     let index = 0;
     return collapseDiff(flat, context).map((row, offset) => {
+      // `at` is the line a row belongs to: its own, or for a hunk header the
+      // first line under it, so a header is mounted only with its lines.
+      const at = index;
       const visibleIndex = row.kind === "hunk" ? null : index++;
-      return { key: `${row.kind}-${offset}`, row, visibleIndex };
+      return { key: `${row.kind}-${offset}`, row, visibleIndex, at };
     });
   }, [flat, context]);
   const visible = useMemo(
@@ -377,7 +371,14 @@ export function DiffView({
   const scopeRows = files?.files ?? [];
   const fileChange =
     source === "agent" ? (changes?.files ?? []).find((file) => file.path === path) : undefined;
-  const activeFile = scopeRows.find((file) => file.path === path);
+  // The file list describes one comparison. A Branch list kept in state after
+  // switching to Uncommitted or Turn must not lend its rename or counts to a
+  // diff of another source, so its metadata is used only when the two match.
+  const listMatches =
+    files !== null &&
+    diff !== null &&
+    diffScopeKey(resolvedAgainst(files.against, files.base)) === scopeKey;
+  const activeFile = listMatches ? scopeRows.find((file) => file.path === path) : undefined;
   // The counts beside a diff describe the lines under them. A list's counts
   // were read earlier (a turn's when the turn was listed) and may be stale by
   // the time the file is opened, so they stand in only when there is no text
@@ -450,21 +451,50 @@ export function DiffView({
     setDraft(null);
   };
 
-  // A line with a comment, or one the keyboard reached, is always mounted.
-  let lastAnchor = -1;
-  for (const anchor of lineComments.byLine.keys()) lastAnchor = Math.max(lastAnchor, anchor);
-  const lineLimit = Math.max(
-    shownLines,
-    lastAnchor + 1,
-    (selection?.focus ?? -1) + 1,
-    (draft?.focus ?? -1) + 1,
-  );
-  const rowLimit = (() => {
-    if (lineLimit >= visible.length) return rows.length;
-    const first = rows.findIndex(({ visibleIndex }) => (visibleIndex ?? -1) >= lineLimit);
-    return first < 0 ? rows.length : first;
+  // Which lines are in the DOM: the first pages, plus a window around every
+  // commented line and the keyboard's line. A comment near the end of a huge
+  // file mounts its neighbourhood, not everything above it; each stretch left
+  // out is one "Show more" row.
+  const mountedRanges = (() => {
+    const ranges: Array<[number, number]> = [[0, shownLines]];
+    const pinned = [...lineComments.byLine.keys(), selection?.focus, draft?.focus];
+    for (const line of pinned) {
+      if (line === undefined || line < shownLines) continue;
+      ranges.push([Math.max(0, line - MOUNT_WINDOW), line + MOUNT_WINDOW + 1]);
+    }
+    ranges.sort((a, b) => a[0] - b[0]);
+    const merged: Array<[number, number]> = [];
+    for (const [start, end] of ranges) {
+      const last = merged.at(-1);
+      if (last && start <= last[1]) last[1] = Math.max(last[1], end);
+      else merged.push([start, Math.min(end, visible.length)]);
+    }
+    return merged;
   })();
-  const remainingLines = Math.max(0, visible.length - lineLimit);
+  type PlanItem =
+    | { type: "row"; entry: (typeof rows)[number] }
+    | { type: "gap"; start: number; end: number };
+  const plan: PlanItem[] = [];
+  {
+    let range = 0;
+    let gapStart: number | null = null;
+    for (const entry of rows) {
+      while (range < mountedRanges.length && entry.at >= (mountedRanges[range]?.[1] ?? 0)) {
+        range += 1;
+      }
+      const mounted = range < mountedRanges.length && entry.at >= (mountedRanges[range]?.[0] ?? 0);
+      if (!mounted) {
+        gapStart ??= entry.at;
+        continue;
+      }
+      if (gapStart !== null) {
+        plan.push({ type: "gap", start: gapStart, end: entry.at });
+        gapStart = null;
+      }
+      plan.push({ type: "row", entry });
+    }
+    if (gapStart !== null) plan.push({ type: "gap", start: gapStart, end: visible.length });
+  }
 
   const moveSelection = (from: number, delta: number, extend: boolean) => {
     const next = Math.max(0, Math.min(from + delta, visible.length - 1));
@@ -611,16 +641,12 @@ export function DiffView({
   // source bar and the comment bar stay: another file or source is one click
   // away, and comments already written for this file remain reachable.
   const blocked = diff.too_large ? t("diff.tooLarge") : diff.binary ? t("diff.binary") : null;
-  const endings = { before: lineEndings(diff.before), after: lineEndings(diff.after) };
-  const endingsChanged =
-    endings.before !== null && endings.after !== null && endings.before !== endings.after;
-  // Both sides read and nothing differs: say so, rather than an empty pane.
-  const unchanged = !blocked && stats.added === 0 && stats.removed === 0;
-  const unchangedText = activeFile?.old_path
-    ? t("diff.renamedOnly", { path: activeFile.old_path })
-    : endingsChanged
-      ? t("diff.onlyLineEndings")
-      : t("diff.noChanges");
+  // Nothing to draw: the body says why (no changes, only the line endings, an
+  // empty file added or deleted, a rename that kept its lines). The ending
+  // note above the lines is for a diff that also has lines; it is never said
+  // twice.
+  const emptyText = blocked ? null : emptyDiffText(diff, flat, activeFile?.old_path ?? null);
+  const endingNote = blocked || emptyText ? null : lineEndingNote(diff, flat);
   const countsNode = shownCounts ? (
     <span className="q-num">
       <span className="q-add">+{formatNumber(shownCounts.added)}</span>{" "}
@@ -759,14 +785,7 @@ export function DiffView({
           {diff.note}
         </p>
       ) : null}
-      {endingsChanged && !blocked ? (
-        <p className="q-diff-note">
-          {t("diff.lineEndings", {
-            before: endingLabel(endings.before),
-            after: endingLabel(endings.after),
-          })}
-        </p>
-      ) : null}
+      {endingNote ? <p className="q-diff-note">{endingNote}</p> : null}
       {source === "agent" && harness && host ? (
         <div className="q-change-banner">
           <EntityAvatar
@@ -872,15 +891,29 @@ export function DiffView({
       <div className="q-diff-body">
         {showFileList && !isPhone ? fileList : null}
         <div className="q-hunk q-diff-scroll">
-          {blocked || unchanged ? (
+          {blocked || emptyText ? (
             <div style={{ padding: 16 }}>
               <p className="q-faint" style={{ margin: 0, fontSize: 12 }}>
-                {blocked ?? unchangedText}
+                {blocked ?? emptyText}
               </p>
             </div>
           ) : (
             <section className="q-diff-lines" aria-label={t("diff.lines")}>
-              {rows.slice(0, rowLimit).map(({ key, row, visibleIndex }) => {
+              {plan.map((item) => {
+                if (item.type === "gap") {
+                  return (
+                    <div key={`gap-${item.start}`} className="q-diff-more">
+                      <button
+                        type="button"
+                        className="q-btn ghost"
+                        onClick={() => setShownLines(item.start + LINE_PAGE)}
+                      >
+                        {t("diff.showMore", { count: item.end - item.start })}
+                      </button>
+                    </div>
+                  );
+                }
+                const { key, row, visibleIndex } = item.entry;
                 if (row.kind === "hunk") {
                   return (
                     <div key={key} className="hh">
@@ -1002,17 +1035,6 @@ export function DiffView({
                   </Fragment>
                 );
               })}
-              {remainingLines > 0 ? (
-                <div className="q-diff-more">
-                  <button
-                    type="button"
-                    className="q-btn ghost"
-                    onClick={() => setShownLines(lineLimit + LINE_PAGE)}
-                  >
-                    {t("diff.showMore", { count: remainingLines })}
-                  </button>
-                </div>
-              ) : null}
             </section>
           )}
           {lineComments.hidden.length + lineComments.elsewhere.length > 0 ? (

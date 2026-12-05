@@ -4482,8 +4482,10 @@ the daemon's turn counts, which split with Rust's `lines()`, said nothing change
 only the final newline showed an empty pane with `+0 −0`, and so did an unchanged file.
 
 Lines are now compared and shown without their `\r\n` or `\n`, the same rule the daemon's counts
-use. The pane names a line-ending change in a note above the diff (`Line endings changed from LF
-to CRLF`), and says `Only the line endings changed` when that is all. A missing final newline is
+use, and the Branch and Commits lists count with `--ignore-cr-at-eol` so they agree. Only a CR
+before a newline is an ending; a bare CR is text. Each unchanged line whose ending changed is
+flagged, and the pane says so once (`Line endings changed from LF to CRLF`, or how many lines for
+a mixed file), in the body when nothing else changed. A missing final newline is
 part of the last line, as in git: adding or removing it is a change, and the line is marked
 `No newline at end of file`. A file with no differences says so instead of drawing nothing.
 

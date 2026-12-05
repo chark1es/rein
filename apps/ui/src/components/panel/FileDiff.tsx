@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
 import { collapseDiff, computeDiff, type DiffLine, type DiffRow } from "@/features/ide/diff";
+import { emptyDiffText } from "@/features/ide/diffNotes";
 import { renderTokens, useDiffTokens } from "@/features/ide/highlight";
 import type { FsDiff } from "@/gen";
 import { cn } from "@/lib/utils";
@@ -41,16 +42,23 @@ export function FileDiff({
     row.kind === "removed"
       ? tokens.before?.[(row.oldLine ?? 0) - 1]
       : tokens.after?.[(row.newLine ?? 0) - 1];
+  const flat = useMemo(
+    () => (diff ? computeDiff(diff.before ?? "", diff.after ?? "") : []),
+    [diff],
+  );
+  // A text diff with nothing to draw says why, in the IDE pane's words: only
+  // the line endings changed, an empty file came or went, or nothing changed.
+  const emptyText = diff && !diff.binary && !diff.too_large ? emptyDiffText(diff, flat) : null;
   const rows = useMemo(() => {
     if (!diff) return [];
-    const all = collapseDiff(computeDiff(diff.before ?? "", diff.after ?? ""), 4);
+    const all = collapseDiff(flat, 4);
     // The sheet previews the first hunk, cut to a few lines so the sheet's
     // footer note stays above the fold.
     return (compact ? firstHunk(all).slice(0, 5) : all).map((row, index) => ({
       key: `${row.kind}-${index}`,
       row,
     }));
-  }, [diff, compact]);
+  }, [diff, flat, compact]);
   const split = path.lastIndexOf("/");
   const directory = split >= 0 ? path.slice(0, split + 1) : "";
   const name = split >= 0 ? path.slice(split + 1) : path;
@@ -121,7 +129,7 @@ export function FileDiff({
       ) : (
         <div className="q-hunk">
           <div className="hh">
-            {diff?.note ?? t("changes.diff.collapsed", { count: added + removed })}
+            {diff?.note ?? emptyText ?? t("changes.diff.collapsed", { count: added + removed })}
           </div>
         </div>
       )}
