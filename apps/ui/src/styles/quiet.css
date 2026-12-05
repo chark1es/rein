@@ -1875,13 +1875,16 @@
   font-family: inherit;
   font-size: 12px;
   color: var(--fg-3);
+  /* What kinds ran is the fold's only explanation: a long running tool name
+     gives way before it does. */
+  min-width: 4.5rem;
 }
-/* "running <tool>" can name a long MCP tool: it takes at most half the line
+/* "running <tool>" can name a long MCP tool: it takes at most two fifths of the line
    and ends in an ellipsis, so the count and the chevron always fit. */
 .q-tool-group .m {
   flex: 0 1 auto;
   min-width: 0;
-  max-width: 50%;
+  max-width: 40%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

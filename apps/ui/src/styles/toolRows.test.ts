@@ -19,11 +19,15 @@ describe("tool rows", () => {
 
   it("caps a fold's running-tool meta so the count and chevron fit", () => {
     const meta = rule(".q-tool-group .m {");
-    expect(meta).toMatch(/max-width: 50%/);
+    expect(meta).toMatch(/max-width: 40%/);
     expect(meta).toMatch(/min-width: 0/);
     expect(meta).toMatch(/flex: 0 1 auto/);
     expect(meta).toMatch(/text-overflow: ellipsis/);
     expect(meta).toMatch(/white-space: nowrap/);
+  });
+
+  it("keeps room for what kinds ran beside a long running tool", () => {
+    expect(rule(".q-tool-group .tgt.kinds {")).toMatch(/min-width: 4\.5rem/);
   });
 
   it("keeps the count and chevron from shrinking", () => {
