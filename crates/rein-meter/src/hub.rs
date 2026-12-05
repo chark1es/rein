@@ -277,7 +277,7 @@ impl MeterHub {
             usage: live.usage,
             ttft_ms: live.ttft_ms,
             tps: live.tps,
-            estimated: live.estimated,
+            estimated_tokens: live.estimated_tokens,
             context_tokens: context.0,
             context_window: context.1,
             elapsed_ms: live.elapsed_ms,

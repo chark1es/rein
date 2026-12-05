@@ -22,9 +22,9 @@ pub struct LiveSnapshot {
     pub elapsed_ms: u64,
     /// Time spent inside tool calls so far.
     pub tool_ms: u64,
-    /// Whether `usage` counts tokens estimated from streamed text the harness
-    /// has not reported yet.
-    pub estimated: bool,
+    /// Output tokens in `usage` estimated from streamed text the harness has
+    /// not reported yet.
+    pub estimated_tokens: u64,
 }
 
 /// Bytes of streamed text per estimated output token. Four is the usual
@@ -227,7 +227,6 @@ impl TurnMeter {
         let mut usage = self.usage.clone();
         let unreported = self.unreported_text_bytes.div_ceil(BYTES_PER_TOKEN);
         usage.output_tokens = usage.output_tokens.saturating_add(unreported);
-        let estimated = unreported > 0;
         let reported_cost = self.reported_cost_micros.filter(|cost| *cost > 0);
         if prices.custom_price(model).is_some() || reported_cost.is_none() || unreported > 0 {
             let priced = prices
@@ -254,7 +253,7 @@ impl TurnMeter {
             usage,
             elapsed_ms,
             tool_ms,
-            estimated,
+            estimated_tokens: unreported,
         }
     }
 
@@ -433,7 +432,7 @@ mod tests {
         assert_eq!(live.ttft_ms, Some(500));
         assert_eq!(live.elapsed_ms, 2_000);
         assert_eq!(live.tool_ms, 1_000);
-        assert!(!live.estimated);
+        assert_eq!(live.estimated_tokens, 0);
     }
 
     #[test]
@@ -445,7 +444,7 @@ mod tests {
         meter.note_text(400);
         let live = meter.live(at(3_000), &prices, "claude-sonnet-5-5");
         assert_eq!(live.usage.output_tokens, 100);
-        assert!(live.estimated);
+        assert_eq!(live.estimated_tokens, 100);
         assert_eq!(live.tps, Some(50.0));
 
         // The harness's count replaces the estimate for that text.
@@ -461,7 +460,7 @@ mod tests {
         meter.note_text(40);
         let live = meter.live(at(3_000), &prices, "claude-sonnet-5-5");
         assert_eq!(live.usage.output_tokens, 100);
-        assert!(live.estimated);
+        assert_eq!(live.estimated_tokens, 10);
 
         meter.set_final_usage(&Usage {
             input_tokens: 1_000,

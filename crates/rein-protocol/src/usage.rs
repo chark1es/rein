@@ -1017,11 +1017,13 @@ pub enum UsageStreamEvent {
         ttft_ms: Option<u64>,
         /// Live output tokens per generation second, excluding tool time.
         tps: Option<f64>,
-        /// Whether `usage` includes tokens counted from the streamed text
-        /// because the harness has not reported them yet. Its exact counters
-        /// replace the estimate when it does, at the latest when the turn ends.
+        /// Output tokens in `usage` counted from the streamed text because the
+        /// harness has not reported them yet; 0 when every count is the
+        /// harness's own. Its exact counters replace the estimate when it
+        /// reports them, at the latest when the turn ends.
         #[serde(default)]
-        estimated: bool,
+        #[ts(type = "number")]
+        estimated_tokens: u64,
         /// Tokens the conversation holds now, as last reported.
         #[serde(default)]
         #[ts(type = "number | null")]

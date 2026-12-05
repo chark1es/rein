@@ -2636,6 +2636,7 @@ fn idle_thread_meta(
         worktree: None,
         created_at: Utc::now(),
         usage: Default::default(),
+        context: None,
         resume_id: None,
         agent_fingerprint: None,
         parked: None,

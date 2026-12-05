@@ -853,6 +853,10 @@ struct Inner {
     /// Effort levels the detected model lists report, installed once by the
     /// daemon assembly.
     reported_efforts: Arc<std::sync::OnceLock<Arc<dyn ReportedEfforts>>>,
+    /// Context windows harnesses reported, by harness and model (ADR-072):
+    /// a thread on a model another thread already ran has a window before
+    /// its own first report. Seeded from the persisted readings at restore.
+    learned_windows: std::sync::Mutex<HashMap<(HarnessKind, String), u64>>,
     /// Told when a thread settles (guest links, pull-request watches).
     settle_hooks: std::sync::RwLock<Vec<Arc<dyn SettleHook>>>,
     /// The machine's auto-settle settings (ADR-056).
@@ -1340,7 +1344,6 @@ struct SwitchSnapshot {
     model_change_pending: bool,
     agent_facts: Option<AgentFacts>,
     context_window: Option<u64>,
-    context_tokens: Option<u64>,
     /// The limit the switch clears, so a refused switch keeps its countdown.
     ///
     /// The old provider's pause is dropped as part of the switch. A journal
@@ -1361,7 +1364,6 @@ impl SwitchSnapshot {
         record.model_change_pending = self.model_change_pending;
         record.agent_facts = self.agent_facts;
         record.context_window = self.context_window;
-        record.context_tokens = self.context_tokens;
         record.limit = self.limit;
     }
 }
@@ -1535,12 +1537,11 @@ struct ThreadRecord {
     switch_lock: Arc<Mutex<()>>,
     /// Time to first token of the most recent metered turn (ADR-024).
     ttft_ms: Option<u64>,
-    /// Context window of the model the session is running (ADR-015/024): the
-    /// harness's own report, else the proxy catalogue's.
+    /// A catalogue's context window for the thread's model (ADR-015/072): one
+    /// this harness reported for the model on another thread, else the proxy
+    /// catalogue's. The harness's own report on this thread is
+    /// `meta.context.window` and wins over it.
     context_window: Option<u64>,
-    /// Tokens the conversation held after the latest model request, as the
-    /// harness last reported them. Kept in memory like `ttft_ms`.
-    context_tokens: Option<u64>,
     /// Git branch of the workspace, cached for the thread header.
     branch: Option<String>,
     /// Whether the workspace is a linked git worktree rather than the project's
@@ -3214,6 +3215,17 @@ impl Inner {
 }
 
 impl ThreadRecord {
+    /// The window the context meter fills (ADR-072): the one the harness
+    /// reported for this thread's model, else a catalogue's.
+    fn resolved_context_window(&self) -> Option<u64> {
+        self.meta
+            .context
+            .as_ref()
+            .filter(|reading| reading.model == self.meta.model)
+            .and_then(|reading| reading.window)
+            .or(self.context_window)
+    }
+
     fn summary(&self, settings: &LifecycleSettings, now: DateTime<Utc>) -> ThreadSummary {
         let tab = tab_for(&self.state, now, settings);
         let state = &self.state;
@@ -3297,11 +3309,11 @@ impl ThreadRecord {
             agent_state: self.state.agent_state,
             usage: self.meta.usage.clone(),
             ttft_ms: self.ttft_ms,
-            context_window: self.context_window,
-            context_tokens: self.context_tokens,
+            context_window: self.resolved_context_window(),
+            context_tokens: self.meta.context.as_ref().map(|reading| reading.tokens),
             context_fill_percent: rein_protocol::context_fill_percent(
-                self.context_tokens,
-                self.context_window,
+                self.meta.context.as_ref().map(|reading| reading.tokens),
+                self.resolved_context_window(),
             ),
             needs_attention: needs_attention(&self.state, now, settings),
             pending_guest_requests: self.state.pending_guest_requests,
@@ -3463,7 +3475,6 @@ impl ThreadRecord {
             model_change_pending: self.model_change_pending,
             agent_facts: self.agent_facts.clone(),
             context_window: self.context_window,
-            context_tokens: self.context_tokens,
             limit: self.limit.clone(),
         }
     }
@@ -4735,6 +4746,7 @@ impl ThreadManager {
             worktrees: std::sync::OnceLock::new(),
             managed_root: std::sync::OnceLock::new(),
             reported_efforts: Arc::new(std::sync::OnceLock::new()),
+            learned_windows: std::sync::Mutex::new(HashMap::new()),
             settle_hooks: std::sync::RwLock::new(Vec::new()),
             lifecycle_settings: std::sync::RwLock::new(Arc::new(
                 crate::thread_lifecycle::ThreadLifecycleSettingsStore::in_memory(
@@ -5937,6 +5949,7 @@ impl ThreadManager {
             worktree: request.worktree,
             created_at: now,
             usage: Usage::default(),
+            context: None,
             resume_id: None,
             agent_fingerprint: None,
             parked: None,
@@ -5996,7 +6009,6 @@ impl ThreadManager {
             switch_lock: Arc::new(Mutex::new(())),
             ttft_ms: None,
             context_window: None,
-            context_tokens: None,
             branch: None,
             restored_parked: false,
             closed: false,
@@ -6153,6 +6165,7 @@ impl ThreadManager {
             worktree: None,
             created_at,
             usage: Usage::default(),
+            context: None,
             resume_id: request.resume_id.clone(),
             agent_fingerprint: None,
             parked: None,
@@ -6259,7 +6272,6 @@ impl ThreadManager {
             settings_lock: Arc::new(Mutex::new(())),
             ttft_ms: None,
             context_window: None,
-            context_tokens: None,
             branch,
             restored_parked: false,
             closed: false,
@@ -6495,6 +6507,7 @@ impl ThreadManager {
             worktree: None,
             created_at,
             usage: Usage::default(),
+            context: meta.context.clone(),
             // Only a native fork tries the source's session id; a handoff has
             // no native conversation to resume.
             resume_id: native_fork.then(|| meta.resume_id.clone()).flatten(),
@@ -6772,7 +6785,6 @@ impl ThreadManager {
             switch_lock: Arc::new(Mutex::new(())),
             ttft_ms: None,
             context_window: None,
-            context_tokens: None,
             branch: crate::fs::git::branch(std::path::Path::new(&meta.workspace_path)),
             restored_parked: false,
             closed: false,
@@ -10329,7 +10341,7 @@ impl ThreadManager {
             // The new harness starts its own conversation; its first request
             // reports how full that is.
             record.context_window = None;
-            record.context_tokens = None;
+            record.meta.context = None;
             let domain = vec![ThreadEvent::HarnessSwitched {
                 from,
                 to: plan.harness,
@@ -10676,12 +10688,14 @@ impl ThreadManager {
                     // A new pick supersedes a level left to reconcile.
                     record.level_reconcile = None;
                     record.meta.model = settings.model.clone();
-                    // A different model can have a different context window;
-                    // the proxy catalog fills the window again on the next
-                    // session start. Its fast answer is the map's, so the
-                    // summary answers for the model chosen here even when no
-                    // session is live to describe it.
-                    record.context_window = None;
+                    // A different model can have a different context window:
+                    // the one learned for it now, and the proxy catalogue's on
+                    // the next session start. Its fast answer is the map's, so
+                    // the summary answers for the model chosen here even when
+                    // no session is live to describe it.
+                    record.context_window = self
+                        .inner
+                        .learned_context_window(record.meta.harness, &record.meta.model);
                 }
                 ThreadSettingsChange::Effort(_) => {
                     record.level_reconcile = None;
@@ -12849,6 +12863,23 @@ impl Inner {
         open
     }
 
+    /// Remembers the window `harness` reported for `model`.
+    fn learn_context_window(&self, harness: HarnessKind, model: &str, window: u64) {
+        self.learned_windows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert((harness, model.to_owned()), window);
+    }
+
+    /// The window `harness` last reported for `model` on any thread.
+    fn learned_context_window(&self, harness: HarnessKind, model: &str) -> Option<u64> {
+        self.learned_windows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(harness, model.to_owned()))
+            .copied()
+    }
+
     async fn restore(self: &Arc<Self>) -> Result<(), ManagerError> {
         let metas = self
             .journal
@@ -12878,6 +12909,11 @@ impl Inner {
         let mut migration_failed = false;
 
         for mut meta in metas {
+            if let Some(reading) = &meta.context
+                && let Some(window) = reading.window
+            {
+                self.learn_context_window(meta.harness, &reading.model, window);
+            }
             if let Some(start_id) = meta.start_id.clone() {
                 self.start_index
                     .lock()
@@ -12969,7 +13005,6 @@ impl Inner {
                 switch_lock: Arc::new(Mutex::new(())),
                 ttft_ms: None,
                 context_window: None,
-                context_tokens: None,
                 branch,
                 restored_parked: false,
                 closed: false,
@@ -14279,8 +14314,11 @@ impl Inner {
             // This session was started for the captured turn: the pump can
             // tell its death from the end of a previous turn's agent.
             turn.note_started_generation(generation);
-            if context_window.is_some() {
-                record.context_window = context_window;
+            // A window this harness reported for the model on another thread
+            // is its own catalogue's; the proxy's comes after it (ADR-072).
+            let learned = self.learned_context_window(record.meta.harness, &record.meta.model);
+            if let Some(window) = learned.or(context_window) {
+                record.context_window = Some(window);
             }
             let inner = Arc::clone(self);
             let pump_handle = handle.clone();
@@ -17057,14 +17095,38 @@ impl Inner {
                 HarnessEvent::ContextUsage {
                     used_tokens,
                     window,
+                    source,
                 } => {
-                    // A snapshot: the live tick carries it while the turn runs
-                    // and the summary keeps it once the turn ends. The
-                    // harness's window is the model's own, so it wins over
-                    // the proxy catalogue's.
-                    record.context_tokens = Some(used_tokens);
-                    if let Some(window) = window.filter(|window| *window > 0) {
-                        record.context_window = Some(window);
+                    // The thread's one context reading (ADR-072): replaced by
+                    // every usable report, persisted with the row. A window
+                    // the harness names is learned for its model, so other
+                    // threads on it have one before their first report.
+                    if used_tokens > 0 || source == rein_harness::ContextSource::Compaction {
+                        let model = record.active.as_ref().map_or_else(
+                            || record.meta.model.clone(),
+                            |active| active.model.clone(),
+                        );
+                        let window = window.filter(|window| *window > 0);
+                        if let Some(window) = window {
+                            self.learn_context_window(record.meta.harness, &model, window);
+                        }
+                        // A report without a window keeps the one this model
+                        // already reported.
+                        let window = window.or_else(|| {
+                            record
+                                .meta
+                                .context
+                                .as_ref()
+                                .filter(|reading| reading.model == model)
+                                .and_then(|reading| reading.window)
+                        });
+                        record.meta.context = Some(crate::journal::ContextReading {
+                            tokens: used_tokens,
+                            window,
+                            source,
+                            model,
+                            at: now,
+                        });
                     }
                 }
                 HarnessEvent::LimitHit {
@@ -18396,7 +18458,10 @@ impl Inner {
             // moves while a harness that reports it only at the end runs.
             let live = active.meter.live(now, &prices, &model);
             let run_id = Some(active.turn_id.as_str().to_owned());
-            let context = (record.context_tokens, record.context_window);
+            let context = (
+                record.meta.context.as_ref().map(|reading| reading.tokens),
+                record.resolved_context_window(),
+            );
             drop(record);
             meter.tick(&thread_id, run_id, live, context, now);
         }

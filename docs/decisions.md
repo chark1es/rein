@@ -4436,23 +4436,40 @@ Now:
   result no longer adds its total a second time; `TurnCompleted` still carries it and replaces
   the streamed counters), Codex by the growth of `total` (a repeated report adds nothing),
   OpenCode per step (reasoning counted as output, as it is billed).
-- A new `HarnessEvent::ContextUsage { used_tokens, window }` is a snapshot of how full the
-  context is: the latest request's prompt (cached input included) plus its reply, as T3 Code
-  measures it. Claude reports the window in the result's `modelUsage`, Codex as
-  `modelContextWindow`, ACP agents as `usage_update.used`/`size`. A harness's window wins over the
-  proxy catalogue's. The daemon keeps the latest in memory (like TTFT) and puts it in the summary
-  (`context_tokens`, `context_fill_percent` from it) and in every tick.
+- A new `HarnessEvent::ContextUsage { used_tokens, window, source }` is a snapshot of how full
+  the context is: the latest request's prompt (cached input included) plus its reply, as T3 Code
+  measures it, or what a compaction left (`source: compaction`, Claude's
+  `compact_boundary.post_tokens`). A request that names no prompt count is never a reading: a
+  Claude delta that reports output alone would read as a nearly empty conversation, so the parser
+  keeps the last usable one (and fills a missing prompt count from the assistant frame). After a
+  compaction, late frames of the request before it cannot undo the new reading.
+- The daemon keeps **one context reading per thread** (`ThreadMeta.context`: tokens, the window
+  the harness named, source, model, time). Every usable report replaces it; it is written with the
+  thread row (`context_json`), so a finished thread keeps its meter across a restart, and a
+  harness switch clears it. The summary (`context_tokens`, `context_fill_percent`) and every tick
+  read it.
+- The window resolves in order: the one the harness reported for this thread's model (Claude's
+  result `modelUsage`, Codex's `modelContextWindow`, OpenCode's model catalogue at
+  `GET /api/model`, ACP's `usage_update.size`); else one the same harness reported for the same
+  model on another thread (learned while running and seeded from the stored readings at
+  restore); else the CLIProxyAPI catalogue's. A reading's window does not carry over to another
+  model.
 - `TurnMeter::live` counts streamed text the harness has not reported yet (four UTF-8 bytes per
-  token) and marks the tick `estimated`; the harness's count replaces it as it arrives. The live
-  cost is priced like the recorded turn: a custom price, else the harness's running figure, else
-  the built-in table.
-- The footer shows "~" on an estimated total, leaves out a stat nothing has measured yet instead of
-  a dash, never shows the previous turn's TTFT for a running one, and draws the context meter as
-  T3 Code does: "Context", a hairline that fills, "45K / 200K", amber from 80 % and red from 90 %.
+  token) and the tick says how many tokens that is (`estimated_tokens`); the harness's count
+  replaces them as it arrives. The live cost is priced like the recorded turn: a custom price,
+  else the harness's running figure, else the built-in table.
+- The footer marks the total "~" only while the estimate is at least a twentieth of it (a few
+  estimated tokens on a long thread are not worth flagging), with a tooltip naming the estimated
+  count; it leaves out a stat nothing has measured yet instead of a dash, never shows the previous
+  turn's TTFT for a running one, and draws the context meter as T3 Code does: "Context", a
+  hairline that fills, "45K / 200K". Amber from 80 % marks only the hairline; red from 90 %
+  takes the numbers too.
 
 Antigravity reports usage only at the end of a turn and no context, so it gets the streamed-text
-estimate while it runs and no meter. The context reading is not persisted: after a daemon
-restart the meter returns with the next request.
+estimate while it runs and no meter. Claude Code names its window only in the result (its
+`initialize` model list has none), so a thread on a model no thread has run yet, outside the
+proxy, shows the tokens alone until its first turn ends; every later turn and thread on that
+model has the window.
 
 Rejected: estimating context from the transcript's text (a guess the harness can answer exactly);
-persisting the reading (a journal column for a value the next request replaces).
+a fixed table of context windows per model (it would go stale, and rein hard-codes no models).

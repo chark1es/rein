@@ -91,6 +91,29 @@ pub struct ProviderTurnRecord {
     pub provider_session: Option<String>,
 }
 
+/// How full a thread's context was at its latest usable reading.
+///
+/// It only moves forward: a request that reported its prompt count replaces
+/// it, and so does a compaction (which may leave it far smaller). A request
+/// that reports no prompt count never reaches it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextReading {
+    /// Tokens the conversation held.
+    pub tokens: u64,
+    /// The window the harness reported for `model`, when it did.
+    #[serde(default)]
+    pub window: Option<u64>,
+    /// What measured it.
+    #[serde(default)]
+    pub source: rein_harness::ContextSource,
+    /// The model the reading was taken on; its window does not carry over to
+    /// another model.
+    #[serde(default)]
+    pub model: String,
+    /// When it was taken.
+    pub at: DateTime<Utc>,
+}
+
 /// Everything the daemon needs to rebuild a thread row without replaying it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ThreadMeta {
@@ -158,6 +181,10 @@ pub struct ThreadMeta {
     pub created_at: DateTime<Utc>,
     /// Cumulative usage.
     pub usage: Usage,
+    /// How full the conversation's context was at the latest usable reading
+    /// (ADR-072). Written with the row, so a finished thread keeps its meter
+    /// across a restart.
+    pub context: Option<ContextReading>,
     /// Harness-native session id for resume.
     pub resume_id: Option<String>,
     /// Fingerprint of the configured ACP command line `resume_id` belongs to.
@@ -254,6 +281,7 @@ impl ThreadMeta {
             worktree: None,
             created_at,
             usage: Usage::default(),
+            context: None,
             resume_id: None,
             agent_fingerprint: None,
             parked: None,
@@ -1268,6 +1296,7 @@ impl SqliteJournal {
                 switch_generation INTEGER NOT NULL DEFAULT 0,
                 chat           INTEGER NOT NULL DEFAULT 0,
                 start_id       TEXT,
+                context_json   TEXT,
                 queued_json    TEXT NOT NULL DEFAULT '[]',
                 claimed_json   TEXT NOT NULL DEFAULT '[]'
             )",
@@ -1297,6 +1326,7 @@ impl SqliteJournal {
                 ("switch_generation", "INTEGER NOT NULL DEFAULT 0"),
                 ("chat", "INTEGER NOT NULL DEFAULT 0"),
                 ("start_id", "TEXT"),
+                ("context_json", "TEXT"),
                 ("reasoning_effort", "TEXT"),
                 ("fast", "INTEGER NOT NULL DEFAULT 0"),
                 ("model_fast_json", "TEXT NOT NULL DEFAULT '{}'"),
@@ -1852,10 +1882,15 @@ async fn upsert_thread_on(
     let forked_json = serde_json::to_string(&meta.forked_from)?;
     let advertised_models_json = serde_json::to_string(&meta.advertised_models)?;
     let model_fast_json = serde_json::to_string(&meta.model_fast)?;
+    let context_json = meta
+        .context
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
     sqlx::query(
         "INSERT INTO daemon_threads
-            (thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, provider_turns_json, forked_json, handoff_pending, switch_generation, chat, start_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, provider_turns_json, forked_json, handoff_pending, switch_generation, chat, start_id, context_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(thread_id) DO UPDATE SET
             host = excluded.host,
             harness = excluded.harness,
@@ -1886,7 +1921,8 @@ async fn upsert_thread_on(
             handoff_pending = excluded.handoff_pending,
             switch_generation = excluded.switch_generation,
             chat = excluded.chat,
-            start_id = excluded.start_id",
+            start_id = excluded.start_id,
+            context_json = excluded.context_json",
     )
     .bind(meta.thread_id.as_str())
     .bind(meta.host.as_str())
@@ -1920,6 +1956,7 @@ async fn upsert_thread_on(
     .bind(meta.switch_generation as i64)
     .bind(meta.chat as i64)
     .bind(meta.start_id.as_deref())
+    .bind(context_json)
     .execute(&mut *conn)
     .await?;
     Ok(())
@@ -2090,7 +2127,7 @@ impl Journal for SqliteJournal {
 
     async fn list_threads(&self) -> Result<Vec<ThreadMeta>, JournalError> {
         let rows = sqlx::query(
-            "SELECT thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, provider_turns_json, forked_json, handoff_pending, switch_generation, chat, start_id
+            "SELECT thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, provider_turns_json, forked_json, handoff_pending, switch_generation, chat, start_id, context_json
              FROM daemon_threads ORDER BY created_at ASC",
         )
         .fetch_all(&self.pool)
@@ -2144,6 +2181,11 @@ impl Journal for SqliteJournal {
                     .flatten(),
                 created_at,
                 usage: serde_json::from_str(&usage_json).unwrap_or_default(),
+                context: row
+                    .try_get::<Option<String>, _>("context_json")
+                    .ok()
+                    .flatten()
+                    .and_then(|json| serde_json::from_str(&json).ok()),
                 resume_id: row.try_get("resume_id")?,
                 agent_fingerprint: row.try_get("agent_fingerprint")?,
                 parked: row
@@ -3890,6 +3932,7 @@ mod tests {
             worktree: None,
             created_at: Utc::now(),
             usage: Usage::default(),
+            context: None,
             resume_id: None,
             agent_fingerprint: None,
             parked: None,
