@@ -4361,21 +4361,42 @@ keeps such a thread working and wakes it; rein now does the same.
   background agent holds the thread. A background command or Monitor holds it only after the
   agent marks it with `background_wait`, because the same tools also run dev servers and
   watchers that never finish (T3's `awaited`).
-- **A turn the provider starts is adopted.** Root output after a `result` with no prompt from
-  rein in between is a turn Claude started by itself. The adapter reports
-  `ProviderTurnStarted`, and the daemon opens a turn for it with nothing to write, so its output
-  shows and its completion settles normally; a Send meanwhile queues behind it. The signal is
-  Claude-specific and positive: late output from any other harness is still dropped rather than
-  opening a turn that would never complete.
+- **One wait state, worked out at every commit.** `compose_waits` reads every source under the
+  thread's record lock: the PR watch registry, the scheduler's wake-up snapshot (kept in memory
+  from every task change it announces), the marks and harness work on the record, and the
+  working children the tick counted. Every commit calls it before it builds the summary it
+  appends, and the tick calls it too, so the summary, its signature (which includes `waits`)
+  and the alert that reads it agree. A turn that ends right after scheduling a wake-up or
+  watching a PR is published as waiting.
+- **A turn the provider starts is adopted, and owns its own result.** rein runs Claude with
+  `--replay-user-messages`. Probed against the CLI: every turn opens with `system init`, a prompt
+  of rein's is echoed only when Claude takes it up (after the previous turn's `result`), and a
+  turn Claude starts by itself has no echo. Root output with no echoed prompt is a provider turn
+  (`ProviderTurnStarted`), and its `result` is `ProviderTurnCompleted`. With no turn running the
+  daemon opens a turn for it. When a Send's turn is already open (its prompt is queued in the CLI
+  behind the wake), the wake's output is shown inside that turn, and its result never settles it:
+  the Send's turn ends with its own prompt's result. A CLI that does not echo prompts falls back
+  to "the first output after a prompt is that prompt's turn". Late output from any other harness
+  is still dropped rather than opening a turn that would never complete.
 - **New agent tools.** `background_wait` (mark or clear tasks), `schedule_wakeup` (a one-shot
   wake-up into this thread), `schedule_task`, `list_scheduled_tasks`, `delete_scheduled_task` and
-  `run_scheduled_task_now`, backed by the existing scheduler. A task an agent schedules is bound
+  `run_scheduled_task_now`, backed by the existing scheduler. `background_wait` marks a task the
+  harness reports, or, with a `label`, work rein cannot see; on Claude Code an unknown id without a
+  label is refused, so a mistyped id cannot hold the thread. A task an agent schedules is bound
   to its own thread (`ScheduleService::create_for_thread`) with that thread's harness, model and
   permissions, and an agent can only see and change its own thread's tasks. A turn an outside
   agent started cannot schedule anything, because the run would not be bounded by that grant. A
   wake-up is an enabled once task that continues its thread: it holds the thread while pending,
   and it queues behind a running turn instead of skipping, since a once task has no later slot.
-  `thread_status` reports the waits.
+  Running a wake-up by hand spends that slot. A manual run of a continuing task queues behind the
+  thread's running turn, so an agent can run its own thread's task. `thread_status` reports the
+  waits.
+- **A scheduled run never raises permissions.** A run into an existing thread keeps the thread's
+  mode and is capped at the task's saved mode (the stricter of the two), so a wake-up scheduled
+  in Full Access cannot undo a later downgrade.
+- **Stop ends a wait.** Stop with no turn running ends the agent's marks, the hold of the
+  harness's own work and wake-up, and the PR watches. A scheduled wake-up stays until deleted and
+  subagents until stopped; a thread waiting only on those shows no Stop.
 
 Rejected: a new `AgentState::Waiting` (agent state is journaled harness activity, and an older
 client would read an unknown state as idle; the wait is a projection of other facts); holding a

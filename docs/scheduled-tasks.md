@@ -65,9 +65,11 @@ Changing a one-thread task's workspace or harness starts a new thread on its
 next run, because the old conversation belongs to a different checkout or
 agent. Switching to **New thread each run** drops the task's link to its old
 thread; the thread itself is not deleted. Before each run into an existing
-thread, the daemon reconciles the thread's permission mode and model with the
-task, so a run uses the settings the task was saved with rather than whatever
-that thread last switched to.
+thread, the daemon switches the thread to the task's model. The permission mode
+is never raised: the thread keeps the mode the person last gave it, and the run
+is capped at the task's saved mode, so it runs with the stricter of the two. A
+task saved with Full Access cannot undo a later downgrade to Approval Required,
+and narrowing the task narrows its next run.
 
 A thread with an enabled one-thread task keeps its worktree through a clear.
 Settings → Worktrees reports it as skipped with **has an enabled scheduled
@@ -96,7 +98,11 @@ started, skips its slot and records the skip in the history. Admission is
 atomic: it rechecks that the task is still enabled, still due and not already
 in flight before any harness is asked to start, so a pause or an edit that
 lands first wins. A manual **Run now** on a busy task is refused with a reason
-instead of queuing a second prompt. **Run now** also works while a task is
+instead of queuing a second prompt, except for a **One thread, continuing** task
+whose thread exists: its prompt queues behind the running turn (so an agent can
+run its own thread's task from inside a turn), and the schedule is unchanged.
+**Run now** on a wake-up spends its one slot, so its clock run does not wake the
+thread a second time. **Run now** also works while a task is
 paused: the person asked for that run, and it leaves the schedule and the
 enabled state alone. Enabling a paused task computes its next run from now; it
 does not catch up on slots from while it was paused.
