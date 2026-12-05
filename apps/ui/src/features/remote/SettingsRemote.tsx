@@ -501,33 +501,31 @@ export function LiveHostsForm({ pairing: pairFirst = false }: { pairing?: boolea
         </thead>
         <tbody>
           {rows.length === 0 && phase === "loading" ? (
-            <>
-              {["40%", "56%"].map((width) => (
-                <tr key={width} className="q-skel-wait">
-                  <td>
-                    <span className="q-cell-id">
-                      <Skeleton shape="circle" width={18} height={18} />
-                      <Skeleton width={96} height={10} />
-                    </span>
-                  </td>
-                  <td>
-                    <Skeleton width={72} height={9} />
-                  </td>
-                  <td>
-                    <Skeleton width={56} height={9} />
-                  </td>
-                  <td>
-                    <Skeleton width={52} height={9} />
-                  </td>
-                  <td>
-                    <Skeleton width={width} height={9} />
-                  </td>
-                  <td className="r">
-                    <Skeleton width={32} height={9} style={{ marginLeft: "auto" }} />
-                  </td>
-                </tr>
-              ))}
-            </>
+            ["40%", "56%"].map((width) => (
+              <tr key={width} className="q-skel-wait">
+                <td>
+                  <span className="q-cell-id">
+                    <Skeleton shape="circle" width={18} height={18} />
+                    <Skeleton width={96} height={10} />
+                  </span>
+                </td>
+                <td>
+                  <Skeleton width={72} height={9} />
+                </td>
+                <td>
+                  <Skeleton width={56} height={9} />
+                </td>
+                <td>
+                  <Skeleton width={52} height={9} />
+                </td>
+                <td>
+                  <Skeleton width={width} height={9} />
+                </td>
+                <td className="r">
+                  <Skeleton width={32} height={9} style={{ marginLeft: "auto" }} />
+                </td>
+              </tr>
+            ))
           ) : rows.length === 0 ? (
             <tr>
               <td colSpan={6} className="q-muted py-4 px-0">
