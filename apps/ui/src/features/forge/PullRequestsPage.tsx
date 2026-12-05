@@ -524,6 +524,13 @@ export function PullRequestsPage() {
     };
   }, [repo, filter, page, reloadNonce, threadBranch]);
 
+  // A refresh reads the list again from page one. Re-reading the current page
+  // after "Load more" would append that page a second time.
+  const reloadList = () => {
+    setPage(1);
+    setReloadNonce((value) => value + 1);
+  };
+
   if (loadingAccounts) return <PrSkeleton />;
   if (accountsError) {
     return (
@@ -559,7 +566,7 @@ export function PullRequestsPage() {
         threads={threadList}
         onBack={() => {
           setSelected(null);
-          setReloadNonce((value) => value + 1);
+          reloadList();
         }}
         onOpenSettings={openSettings}
       />
@@ -586,10 +593,7 @@ export function PullRequestsPage() {
         <PhoneLargeTitle
           title={t("title")}
           actions={
-            <PhoneNavButton
-              label={t("refresh")}
-              onClick={() => setReloadNonce((value) => value + 1)}
-            >
+            <PhoneNavButton label={t("refresh")} onClick={reloadList}>
               <RotateCwIcon className="q-icon s22" strokeWidth={1.5} aria-hidden />
             </PhoneNavButton>
           }
@@ -650,12 +654,7 @@ export function PullRequestsPage() {
         />
         {isPhone ? null : (
           <Tip label={t("refresh")}>
-            <button
-              type="button"
-              className="q-ibtn"
-              aria-label={t("refresh")}
-              onClick={() => setReloadNonce((value) => value + 1)}
-            >
+            <button type="button" className="q-ibtn" aria-label={t("refresh")} onClick={reloadList}>
               <RotateCwIcon className="q-icon" strokeWidth={1.5} aria-hidden />
             </button>
           </Tip>
