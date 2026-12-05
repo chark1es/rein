@@ -4035,3 +4035,30 @@ Rejected: keeping the modal and only tightening it (it hides the thread it expla
 already described an in-place well); a spinner or pulsing dot for a running call (the user asked
 for no dot, and a second spinning thing next to the orb is the confusion being fixed); sending a
 display label from the daemon (the name is the harness's fact; how it reads is the UI's job).
+
+## ADR-074: Hiding a model on the Usage page is a view, kept on the machine
+
+**Status:** Accepted
+
+People wanted to drop models they don't care about (a local scratch model, a free tier) from
+the Usage page's model lists, and to reach a model's custom price from its row.
+
+- **Hiding declutters; it never changes a total.** A hidden model leaves the "By model" table
+  and the per-model chart series, and a note under the table says "N hidden models · still
+  counted in totals". The stat strip, the harness view and the thread usage line keep counting
+  it. A cost figure that silently shrank when a row was hidden would make the page disagree
+  with the provider's bill and with the harness view of the same turns; filtering the ledger
+  query instead would also need every report to carry the list.
+- **Stored beside custom prices.** `meter_hidden_models` sits in the meter ledger next to
+  `meter_price_overrides`, travels in the same `UsagePrices` answer, and is changed with
+  `SetHiddenUsageModels` (admin scope). Every device on that daemon sees the same list, as it
+  does the prices. `hello.usage_hidden_models` gates the request the way `usage_prices` gates
+  the price requests.
+- **One price editor.** A row's menu opens the existing Model prices dialog on that model;
+  there is no second place prices are kept.
+
+Rejected: a per-device setting in local storage (the phone would still show what the desktop
+hid); excluding hidden models from totals or offering it as a toggle (two meanings of "cost" on
+one page); hiding account-limit windows named after a model (those are account facts, not
+ledger rows).
+

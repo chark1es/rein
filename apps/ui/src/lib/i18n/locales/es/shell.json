@@ -167,6 +167,10 @@
       "message": "Este daemon no puede guardar precios personalizados.",
       "hint": "Actualiza rein en esa máquina para definir tus propios precios por modelo."
     },
+    "usageHiddenModelsUnsupported": {
+      "message": "Este daemon no puede ocultar modelos.",
+      "hint": "Actualiza rein en esa máquina para ocultar modelos en Uso."
+    },
     "requestTimeout": {
       "message": "El daemon no respondió a `{{request}}` en {{seconds, number}} s.",
       "hint": "Puede que el daemon esté ocupado. Vuelve a intentarlo o revisa la conexión en la barra de estado."

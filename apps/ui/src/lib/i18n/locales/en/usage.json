@@ -99,6 +99,28 @@
     "active": "Active",
     "customPrice": "custom price"
   },
+  "rowMenu": {
+    "label": "Actions for {{model}}",
+    "column": "Actions",
+    "setPrice": "Set custom price…",
+    "editPrice": "Edit custom price…",
+    "hide": "Hide from usage"
+  },
+  "hidden": {
+    "count_one": "{{count, number}} hidden model",
+    "count_other": "{{count, number}} hidden models",
+    "counted": "still counted in totals",
+    "toastBody": "Its turns still count in totals.",
+    "menuTitle": "Hidden from usage",
+    "showOne": "Show {{model}} in usage",
+    "showAll": "Show all",
+    "hidden": "{{model}} hidden",
+    "hiddenMany_one": "{{count, number}} model hidden",
+    "hiddenMany_other": "{{count, number}} models hidden",
+    "undo": "Undo",
+    "hideFailed": "Couldn't hide the model",
+    "showFailed": "Couldn't show the model"
+  },
   "prices": {
     "open": "Prices",
     "title": "Model prices",

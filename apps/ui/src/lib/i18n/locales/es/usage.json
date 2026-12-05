@@ -101,6 +101,30 @@
     "active": "Activo",
     "customPrice": "precio propio"
   },
+  "rowMenu": {
+    "label": "Acciones para {{model}}",
+    "column": "Acciones",
+    "setPrice": "Definir precio propio…",
+    "editPrice": "Editar precio propio…",
+    "hide": "Ocultar en uso"
+  },
+  "hidden": {
+    "count_one": "{{count, number}} modelo oculto",
+    "count_many": "{{count, number}} modelos ocultos",
+    "count_other": "{{count, number}} modelos ocultos",
+    "counted": "siguen contando en los totales",
+    "toastBody": "Sus turnos siguen contando en los totales.",
+    "menuTitle": "Ocultos en uso",
+    "showOne": "Mostrar {{model}} en uso",
+    "showAll": "Mostrar todos",
+    "hidden": "{{model}} oculto",
+    "hiddenMany_one": "{{count, number}} modelo oculto",
+    "hiddenMany_many": "{{count, number}} modelos ocultos",
+    "hiddenMany_other": "{{count, number}} modelos ocultos",
+    "undo": "Deshacer",
+    "hideFailed": "No se pudo ocultar el modelo",
+    "showFailed": "No se pudo mostrar el modelo"
+  },
   "prices": {
     "open": "Precios",
     "title": "Precios por modelo",

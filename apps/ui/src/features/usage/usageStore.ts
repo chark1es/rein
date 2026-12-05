@@ -521,6 +521,63 @@ export async function savePrices(
   }
 }
 
+/** Models hidden from the Usage page's model lists; empty from an older daemon. */
+export function hiddenModels(prices: UsagePrices | null): ReadonlySet<string> {
+  return new Set(prices?.hidden ?? []);
+}
+
+/**
+ * Whether this daemon can hide models: it reports `hidden` with its prices.
+ * An older daemon omits it, and the page does not offer hiding.
+ */
+export function canHideModels(prices: UsagePrices | null): boolean {
+  return prices !== null && prices.hidden !== undefined && prices.editable;
+}
+
+/**
+ * Hides models from the Usage page's model lists (`true`) or shows them again
+ * (`false`). The lists change at once; a refused save puts them back. Hiding
+ * is only a view: every total still counts a hidden model. Returns whether
+ * the save went through, with the daemon's error when it did not.
+ */
+export async function setModelsHidden(
+  changes: Record<string, boolean>,
+): Promise<{ ok: true } | { ok: false; error: ProtoError | null }> {
+  const generation = clientGeneration;
+  // A read still in flight began before this save; its answer is older.
+  const request = ++pricesRequest;
+  const before = state.prices;
+  if (before) {
+    const next = new Set(before.hidden ?? []);
+    for (const [model, hidden] of Object.entries(changes)) {
+      if (hidden) next.add(model);
+      else next.delete(model);
+    }
+    patch({ prices: { ...before, hidden: [...next].sort() } });
+  }
+  try {
+    const response = await getClient().request({ type: "set_hidden_usage_models", changes });
+    if (generation !== clientGeneration || response.type !== "usage_prices") {
+      return { ok: false, error: null };
+    }
+    if (request === pricesRequest) patch({ prices: response.prices });
+    return { ok: true };
+  } catch (error) {
+    if (generation !== clientGeneration) return { ok: false, error: null };
+    // Only this change goes back: a later save may have answered since.
+    if (request === pricesRequest && state.prices && before) {
+      const back = new Set(state.prices.hidden ?? []);
+      const was = new Set(before.hidden ?? []);
+      for (const model of Object.keys(changes)) {
+        if (was.has(model)) back.add(model);
+        else back.delete(model);
+      }
+      patch({ prices: { ...state.prices, hidden: [...back].sort() } });
+    }
+    return { ok: false, error: toProtoError(error) };
+  }
+}
+
 export async function loadResets(): Promise<void> {
   patch({ resetsLoading: true, resetsError: null });
   try {

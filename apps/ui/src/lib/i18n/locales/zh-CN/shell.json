@@ -165,6 +165,10 @@
       "message": "此守护进程无法保存自定义价格。",
       "hint": "更新该机器上的 rein 后即可设置自己的模型价格。"
     },
+    "usageHiddenModelsUnsupported": {
+      "message": "此守护进程无法隐藏模型。",
+      "hint": "更新该机器上的 rein 后即可在用量中隐藏模型。"
+    },
     "requestTimeout": {
       "message": "守护进程未在 {{seconds, number}} 秒内答复 `{{request}}`。",
       "hint": "守护进程可能正忙。请重试，或在状态栏中检查连接。"

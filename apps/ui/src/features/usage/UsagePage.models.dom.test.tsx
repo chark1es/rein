@@ -1,0 +1,226 @@
+// @vitest-environment jsdom
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { UsagePrices, UsageReport, UsageTotals } from "@/gen";
+import { installPopupStubs } from "@/test/popups";
+
+const mock = vi.hoisted(() => ({
+  app: {
+    connection: { status: "online" as string },
+    ui: { selectedThreadId: null as string | null },
+    threads: {} as Record<string, unknown>,
+  },
+  responses: {} as Record<string, unknown>,
+  /** Requests whose answer is held back, by type. */
+  held: new Set<string>(),
+  requests: [] as Array<{ type: string; [key: string]: unknown }>,
+}));
+
+vi.mock("@/lib/store/appStore", () => ({
+  useApp: (selector: (state: unknown) => unknown) => selector(mock.app),
+  getState: () => mock.app,
+  getClient: () => ({
+    request: async (body: { type: string; [key: string]: unknown }) => {
+      mock.requests.push(body);
+      if (mock.held.has(body.type)) return new Promise(() => {});
+      return mock.responses[body.type];
+    },
+  }),
+  navigate: vi.fn(),
+  applyResumeSchedule: vi.fn(),
+  applyLimitObservation: vi.fn(),
+}));
+
+vi.mock("@/lib/client/frames", () => ({ onUsageFrame: () => () => undefined }));
+
+const toasts = vi.hoisted(() => ({ pushed: [] as Array<{ title: string }> }));
+vi.mock("@/lib/toast", () => ({
+  pushToast: (input: { title: string }) => {
+    toasts.pushed.push(input);
+    return "t";
+  },
+}));
+
+const { UsagePage } = await import("./UsagePage");
+const { resetUsageStoreForTests, setGroupBy } = await import("./usageStore");
+
+function totals(overrides: Partial<UsageTotals> = {}): UsageTotals {
+  return {
+    input_tokens: 9_000,
+    output_tokens: 3_400,
+    cached_input_tokens: 0,
+    cached_creation_tokens: 0,
+    cost_micros: 1_250_000,
+    ttft_ms: 640,
+    tps: 42,
+    wall_ms: 200_000,
+    generation_ms: 100_000,
+    active_ms: 125_000,
+    idle_ms: 125_000,
+    runtime_ms: 250_000,
+    turns: 3,
+    ...overrides,
+  };
+}
+
+const point = { start: "2026-03-09T00:00:00Z", end: "2026-03-10T00:00:00Z", totals: totals() };
+
+const report = {
+  scope: "global",
+  scope_id: null,
+  range: { since: null, until: null },
+  group_by: "model",
+  bucket: "day",
+  series_group_by: "model",
+  totals: totals(),
+  buckets: [point],
+  series: [
+    { key: "team/model-a", points: [point] },
+    { key: "local/scratch", points: [point] },
+  ],
+  groups: [
+    { key: "team/model-a", totals: totals() },
+    { key: "team/model-b", totals: totals({ cost_micros: 10 }) },
+    { key: "local/scratch", totals: totals({ cost_micros: 5 }) },
+  ],
+} as UsageReport;
+
+const prices: UsagePrices = {
+  overrides: {
+    "team/model-b": {
+      input_per_million: 1_000_000,
+      output_per_million: 2_000_000,
+      cache_read_per_million: null,
+      cache_write_per_million: null,
+    },
+  },
+  models: [
+    { model: "local/scratch", builtin: null },
+    { model: "team/model-a", builtin: null },
+    { model: "team/model-b", builtin: null },
+  ],
+  editable: true,
+  hidden: ["local/scratch"],
+};
+
+beforeAll(installPopupStubs);
+
+beforeEach(() => {
+  mock.app.connection.status = "online";
+  mock.held.clear();
+  mock.requests = [];
+  toasts.pushed = [];
+  mock.responses = {
+    get_usage: { type: "usage_report", report },
+    get_usage_prices: { type: "usage_prices", prices },
+    set_hidden_usage_models: {
+      type: "usage_prices",
+      prices: { ...prices, hidden: ["local/scratch", "team/model-a"] },
+    },
+  };
+  resetUsageStoreForTests();
+  setGroupBy("model");
+});
+
+afterEach(cleanup);
+
+function openMenu(trigger: HTMLElement) {
+  fireEvent.pointerDown(trigger, { button: 0, ctrlKey: false, pointerType: "mouse" });
+  fireEvent.click(trigger);
+}
+
+const rowNames = () =>
+  [...document.querySelectorAll(".q-usage-tbl tbody .q-usage-key")].map((node) => node.textContent);
+
+describe("models on the Usage page", () => {
+  it("leaves hidden models out of the list and says they still count", async () => {
+    render(<UsagePage />);
+    await screen.findAllByText("team/model-a");
+    expect(rowNames()).toEqual(["team/model-a", "team/model-b"]);
+    expect(screen.getByText("1 hidden model")).toBeTruthy();
+    expect(screen.getByText("still counted in totals")).toBeTruthy();
+    // A custom price keeps its quiet marker.
+    expect(screen.getAllByText("custom price")).toHaveLength(1);
+    // The chart's legend leaves the hidden model out too.
+    const legend = document.querySelector(".q-legend");
+    expect(legend?.textContent).toContain("team/model-a");
+    expect(legend?.textContent).not.toContain("local/scratch");
+  });
+
+  it("opens the price editor for a row's model from its menu", async () => {
+    render(<UsagePage />);
+    await screen.findAllByText("team/model-a");
+    openMenu(screen.getByRole("button", { name: "Actions for team/model-a" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Set custom price…" }));
+    expect(await screen.findByRole("dialog", { name: "Model prices" })).toBeTruthy();
+    expect(screen.getByDisplayValue("team/model-a")).toBeTruthy();
+  });
+
+  it("names editing for a model that already has a custom price", async () => {
+    render(<UsagePage />);
+    await screen.findAllByText("team/model-b");
+    openMenu(screen.getByRole("button", { name: "Actions for team/model-b" }));
+    expect(await screen.findByRole("menuitem", { name: "Edit custom price…" })).toBeTruthy();
+  });
+
+  it("hides a model from its row and offers to undo", async () => {
+    render(<UsagePage />);
+    await screen.findAllByText("team/model-a");
+    openMenu(screen.getByRole("button", { name: "Actions for team/model-a" }));
+    await act(async () => {
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Hide from usage" }));
+    });
+    expect(mock.requests).toContainEqual({
+      type: "set_hidden_usage_models",
+      changes: { "team/model-a": true },
+    });
+    expect(rowNames()).toEqual(["team/model-b"]);
+    expect(screen.getByText("2 hidden models")).toBeTruthy();
+    expect(toasts.pushed.map((toast) => toast.title)).toContain("team/model-a hidden");
+  });
+
+  it("shows a hidden model again from the note under the table", async () => {
+    mock.responses.set_hidden_usage_models = {
+      type: "usage_prices",
+      prices: { ...prices, hidden: [] },
+    };
+    render(<UsagePage />);
+    await screen.findAllByText("team/model-a");
+    openMenu(screen.getByRole("button", { name: "1 hidden model" }));
+    await act(async () => {
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Show local/scratch in usage" }));
+    });
+    expect(mock.requests).toContainEqual({
+      type: "set_hidden_usage_models",
+      changes: { "local/scratch": false },
+    });
+    expect(rowNames()).toEqual(["local/scratch", "team/model-a", "team/model-b"]);
+    expect(screen.queryByText(/hidden model/)).toBeNull();
+  });
+
+  it("offers no hiding on a daemon that keeps no hidden models", async () => {
+    const { hidden: _hidden, ...older } = prices;
+    mock.responses.get_usage_prices = { type: "usage_prices", prices: older };
+    render(<UsagePage />);
+    await screen.findAllByText("local/scratch");
+    openMenu(screen.getByRole("button", { name: "Actions for team/model-a" }));
+    expect(await screen.findByRole("menuitem", { name: "Set custom price…" })).toBeTruthy();
+    expect(screen.queryByRole("menuitem", { name: "Hide from usage" })).toBeNull();
+  });
+});
+
+describe("the Usage page while it loads", () => {
+  it("draws the layout as placeholders, with no words", async () => {
+    mock.held.add("get_usage");
+    // The report read in setup answered; start from nothing again.
+    resetUsageStoreForTests();
+    render(<UsagePage />);
+    await act(async () => {});
+    expect(document.querySelectorAll('[data-slot="skeleton"]').length).toBeGreaterThan(10);
+    // The table's placeholder, not "Nothing metered", while the report is on the way.
+    expect(screen.queryByText("Nothing metered in this range.")).toBeNull();
+    expect(document.querySelector(".q-usage-tbl")).not.toBeNull();
+    expect(document.body.textContent).not.toMatch(/Loading|Reading/);
+  });
+});

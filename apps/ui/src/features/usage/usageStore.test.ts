@@ -98,6 +98,9 @@ const {
   resetUsageStoreForTests,
   runningTotals,
   savePrices,
+  setModelsHidden,
+  canHideModels,
+  hiddenModels,
   resumeNow,
   setAutoResumePolicy,
   setView,
@@ -1026,6 +1029,61 @@ describe("custom prices", () => {
     await loadPrices();
     expect(getUsageState().pricesUnsupported).toBe(true);
     expect(getUsageState().prices).toBeNull();
+  });
+});
+
+describe("hidden models", () => {
+  beforeEach(() => {
+    request.mockReset();
+    resetUsageStoreForTests();
+  });
+
+  const prices = (hidden?: string[]) => ({
+    overrides: {},
+    models: [],
+    editable: true,
+    ...(hidden ? { hidden } : {}),
+  });
+
+  it("hides a model at once and keeps what the daemon saved", async () => {
+    request.mockResolvedValueOnce({ type: "usage_prices", prices: prices([]) });
+    await loadPrices();
+    let answer: (value: unknown) => void = () => {};
+    request.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+    );
+    const saving = setModelsHidden({ "team/model-x": true });
+    // The list changes before the daemon answers.
+    expect(getUsageState().prices?.hidden).toEqual(["team/model-x"]);
+    expect(request).toHaveBeenLastCalledWith({
+      type: "set_hidden_usage_models",
+      changes: { "team/model-x": true },
+    });
+    answer({ type: "usage_prices", prices: prices(["team/model-x"]) });
+    expect(await saving).toEqual({ ok: true });
+    expect([...hiddenModels(getUsageState().prices)]).toEqual(["team/model-x"]);
+  });
+
+  it("puts a model back when the daemon refuses to hide it", async () => {
+    request.mockResolvedValueOnce({ type: "usage_prices", prices: prices(["a"]) });
+    await loadPrices();
+    request.mockRejectedValueOnce(
+      new ReinRequestError(clientProto("unsupported", "usageHiddenModelsUnsupported")),
+    );
+    const result = await setModelsHidden({ b: true, a: false });
+    expect(result.ok).toBe(false);
+    expect(getUsageState().prices?.hidden).toEqual(["a"]);
+  });
+
+  it("offers hiding only on a daemon that keeps hidden models, to a device that may change them", () => {
+    expect(canHideModels(null)).toBe(false);
+    // An older daemon sends no `hidden` with its prices.
+    expect(canHideModels(prices())).toBe(false);
+    expect(canHideModels(prices([]))).toBe(true);
+    expect(canHideModels({ ...prices([]), editable: false })).toBe(false);
   });
 });
 

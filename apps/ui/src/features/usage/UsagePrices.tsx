@@ -13,6 +13,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { Skeleton } from "@/components/ui/skeleton";
 import type { ModelPriceOverride, UsagePrices } from "@/gen";
 import { errorWords } from "@/lib/client/errors";
 import { cn } from "@/lib/utils";
@@ -143,6 +144,42 @@ export function checkRow(
     return { kind: "unchanged" };
   }
   return { kind: "change", model, price };
+}
+
+/** The price grid's header and two rows while the prices are read. */
+function PricesSkeleton() {
+  return (
+    <table className="q-price-grid" aria-hidden>
+      <tbody>
+        <tr className="q-price-row q-price-head">
+          <td>
+            <Skeleton className="h-2.5 w-12 rounded-sm" />
+          </td>
+          {PRICE_FIELDS.map((field) => (
+            <td key={field} className="q-price-rate">
+              <Skeleton className="ms-auto h-2.5 w-10 rounded-sm" />
+            </td>
+          ))}
+          <td />
+        </tr>
+        {["a", "b"].map((key) => (
+          <tr key={key} className="q-price-row">
+            <td className="q-price-model">
+              <Skeleton className="h-3 w-36 rounded-sm" />
+            </td>
+            {PRICE_FIELDS.map((field) => (
+              <td key={field} className="q-price-cell">
+                <Skeleton className="h-8 rounded-md" />
+              </td>
+            ))}
+            <td className="q-price-act">
+              <Skeleton className="size-7 rounded-md" />
+            </td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
 }
 
 /**
@@ -290,7 +327,7 @@ export function UsagePricesDialog({
                 {errorWords(error).message}
               </p>
             ) : (
-              <div className="q-skel h-24" aria-busy={loading || undefined} />
+              <PricesSkeleton />
             )
           ) : (
             <>

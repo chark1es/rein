@@ -97,6 +97,26 @@
     "active": "アクティブ",
     "customPrice": "カスタム価格"
   },
+  "rowMenu": {
+    "label": "{{model}} の操作",
+    "column": "操作",
+    "setPrice": "カスタム価格を設定…",
+    "editPrice": "カスタム価格を編集…",
+    "hide": "使用状況で非表示"
+  },
+  "hidden": {
+    "count_other": "非表示のモデル {{count, number}} 件",
+    "counted": "合計には含まれます",
+    "toastBody": "そのターンは合計に含まれたままです。",
+    "menuTitle": "使用状況で非表示",
+    "showOne": "{{model}} を使用状況に表示",
+    "showAll": "すべて表示",
+    "hidden": "{{model}} を非表示にしました",
+    "hiddenMany_other": "{{count, number}} 件のモデルを非表示にしました",
+    "undo": "元に戻す",
+    "hideFailed": "モデルを非表示にできませんでした",
+    "showFailed": "モデルを表示できませんでした"
+  },
   "prices": {
     "open": "価格",
     "title": "モデルの価格",

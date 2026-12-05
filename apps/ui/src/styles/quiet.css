@@ -3480,6 +3480,65 @@ dl.q-tool-io-in {
   outline: 2px solid var(--ring);
   outline-offset: 1px;
 }
+/* A model row's menu: a narrow trailing column whose button shows on row
+   hover or focus, and stays while its menu is open. Touch always shows it. */
+.q-usage-tbl th.q-usage-act,
+.q-usage-tbl td.q-usage-act {
+  width: 1%;
+  padding-left: 8px;
+  padding-right: 0;
+  text-align: right;
+}
+.q-usage-menu {
+  width: 24px;
+  height: 24px;
+  color: var(--fg-3);
+}
+.q-usage-menu:hover,
+.q-usage-menu[aria-expanded="true"] {
+  background: var(--hover);
+  color: var(--fg);
+}
+@media (hover: hover) and (min-width: 721px) {
+  .q-usage-tbl .q-usage-menu {
+    opacity: 0;
+    transition: opacity var(--duration-micro);
+  }
+  .q-usage-tbl tr:hover .q-usage-menu,
+  .q-usage-tbl tr:focus-within .q-usage-menu,
+  .q-usage-menu[aria-expanded="true"] {
+    opacity: 1;
+  }
+}
+/* Under "By model": how many models are hidden, and that totals count them. */
+.q-usage-hidden {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 12px 0 0;
+  font-size: 12px;
+  line-height: 17px;
+}
+.q-usage-hidden-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  font: inherit;
+  color: var(--fg-2);
+  border-radius: 4px;
+  padding: 1px 4px;
+  margin: -1px -4px;
+}
+.q-usage-hidden-trigger:hover,
+.q-usage-hidden-trigger[aria-expanded="true"] {
+  background: var(--hover);
+  color: var(--fg);
+}
+.q-usage-hidden-trigger:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 1px;
+}
 /* On a phone each group is a card: the name and its share on top, then
    tokens, cost and runs, each under its column name. */
 @media (max-width: 720px) {
@@ -3488,6 +3547,23 @@ dl.q-tool-io-in {
   }
   .q-usage-tbl .q-usage-share {
     max-width: none;
+  }
+  /* The menu sits at the card's top right, beside the model's name. */
+  .q-usage-tbl.has-menu tr {
+    position: relative;
+  }
+  .q-usage-tbl.has-menu td:first-child {
+    padding-right: 48px;
+  }
+  .q-usage-tbl td.q-usage-act {
+    position: absolute;
+    top: 0;
+    right: 0;
+    padding: 0;
+  }
+  .q-usage-tbl .q-usage-menu {
+    width: 44px;
+    height: 44px;
   }
 }
 .q-usage-foot-note {
