@@ -176,11 +176,19 @@ release (or the app-specific `plugins.updater.endpoints` override).
 
 ### What the app does with it
 
-The desktop shell calls the endpoint 20 seconds after launch and then every 6
-hours (Settings → General → About has a toggle and a **Check for updates**
+The desktop shell calls the endpoint 15 seconds after launch and then every
+four hours (Settings → General → About has a toggle and a **Check for updates**
 button). When `latest.json` names a newer version the app shows "rein X.Y.Z is
 available" with **Restart to update** and **Later**; installing downloads the
 signed bundle, verifies it against `plugins.updater.pubkey`, and relaunches.
+
+On Windows the install itself is silent for the NSIS installer
+(`rein_<version>_x64-setup.exe`, the per-user default): the app passes `/S
+/UPDATE /R`, so no installer window appears and rein starts again by itself.
+An MSI install is per-machine and needs an administrator, so it keeps the
+`passive` mode (a progress bar and the UAC prompt). The shell picks the mode at
+startup from the bundle it was installed with; neither `tauri.conf.json` nor
+the release overlay sets `plugins.updater.windows.installMode` (ADR-085).
 
 - **No placeholder key in releases.** The committed `__REIN_UPDATER_PUBKEY__` is
   deliberately invalid: a development build fails its check quietly (it is

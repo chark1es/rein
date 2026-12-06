@@ -1563,6 +1563,16 @@ with no shell and its arguments as an array, streams output as transient `Harnes
 the result names what is on disk, not what the registry promised. The registry client and the
 process runner are injectable seams, so no test touches the network or a real global CLI.
 
+**Update (ADR-085):** on Windows the installer no longer shows its own window. An NSIS install
+(the per-user `-setup.exe`) runs its update with `/S /UPDATE /R`: silent, and rein relaunches when
+it is done, as T3 Code's desktop app does. An MSI install keeps `passive`, because it is
+per-machine and `msiexec /quiet` from the unelevated app cannot ask for elevation. The plugin
+reads the mode only from its config, so the shell writes it into the context's config at startup
+from the bundle the running build was installed with (`bundle_type()`); the committed and release
+configs no longer name one. The handoff above (stop the daemon, verify `reind.exe` is unlocked,
+the install record) is unchanged. Other machines can now ask this shell to update, through the
+daemon it started (ADR-085).
+
 
 ## ADR-044: A guest link is a narrow HTTP surface bound to one thread and one browser
 
