@@ -164,7 +164,8 @@ pub(crate) struct WritePause {
 }
 
 impl MemoryStore {
-    /// Holds an agent write before its transaction when a test asked for it:
+    /// Holds an agent write (or a review) before its transaction when a test
+    /// asked for it:
     /// whatever the test does there is what the old "check, then write" code
     /// let slip between the two.
     async fn pause_for_tests(&self) {
@@ -182,7 +183,7 @@ impl MemoryStore {
         }
     }
 
-    /// Holds the next agent write until the test resumes it.
+    /// Holds the next agent write or review until the test resumes it.
     #[cfg(test)]
     pub(crate) fn pause_next_agent_write(&self) -> std::sync::Arc<WritePause> {
         let pause = std::sync::Arc::new(WritePause::default());
