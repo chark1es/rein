@@ -483,6 +483,7 @@ mod tests {
 
     fn acp_spec(workspace: &Path) -> SessionSpec {
         SessionSpec {
+            effort_named: false,
             workspace: workspace.to_path_buf(),
             model: "default".into(),
             runtime_mode: RuntimeMode::ApprovalRequired,

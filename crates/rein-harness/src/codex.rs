@@ -296,13 +296,15 @@ impl Harness for CodexHarness {
             },
             catalog: None,
             configured_effort: None,
-            // A thread opened with a level carries it; a resumed one may
-            // carry an earlier session's (older rein sent one every turn).
+            // A thread opened with a level carries it; a resumed conversation
+            // carries one only if rein named one on it before, which the
+            // daemon keeps with the thread across restarts.
             effort_overridden: spec
                 .reasoning_effort
                 .as_deref()
                 .is_some_and(|effort| !effort.trim().is_empty())
-                || spec.resume_id.as_deref().is_some_and(|id| !id.is_empty()),
+                || (spec.effort_named
+                    && spec.resume_id.as_deref().is_some_and(|id| !id.is_empty())),
         };
 
         session.handshake(&spec).await?;
@@ -871,9 +873,7 @@ impl HarnessSession for CodexSession {
         let restore = untouched_effort(
             self.effort_overridden,
             self.configured_effort.as_deref(),
-            self.catalog
-                .as_ref()
-                .and_then(|catalog| catalog.default_effort.as_deref()),
+            self.catalog.as_ref(),
         );
         let params = turn_params(&self.settings, restore.as_deref(), thread_id, turn_input);
         let names_effort = params.get("effort").is_some();
@@ -1470,17 +1470,31 @@ const CONFIG_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 /// Codex keeps a level named on a turn for later turns, so leaving the field
 /// out is only right while the thread carries none rein named: then Codex
 /// applies its own config, as the person left it. Once one was named, a turn
-/// with no level restores what an untouched thread runs, the configured
-/// `model_reasoning_effort`, else the model's own default.
+/// with no level restores what an untouched thread runs: the configured
+/// `model_reasoning_effort` when the current model takes it (Codex falls back
+/// for a model that does not), else the model's own default.
 fn untouched_effort(
     overridden: bool,
     configured: Option<&str>,
-    model_default: Option<&str>,
+    catalog: Option<&CodexCatalog>,
 ) -> Option<String> {
     if !overridden {
         return None;
     }
-    configured.or(model_default).map(str::to_owned)
+    let offered = |level: &str| {
+        catalog.is_none_or(|catalog| {
+            catalog.efforts.is_empty()
+                || catalog
+                    .efforts
+                    .iter()
+                    .any(|value| value.eq_ignore_ascii_case(level))
+        })
+    };
+    configured
+        .map(str::trim)
+        .filter(|level| !level.is_empty() && offered(level))
+        .map(str::to_owned)
+        .or_else(|| catalog.and_then(|catalog| catalog.default_effort.clone()))
 }
 
 /// The `turn/start` parameters for one prompt.
@@ -2124,20 +2138,54 @@ done
         assert_eq!(params["effort"], "medium");
     }
 
+    fn catalog_with(efforts: &[&str], default_effort: Option<&str>) -> CodexCatalog {
+        CodexCatalog {
+            models: vec!["test".into()],
+            listed: true,
+            efforts: efforts.iter().map(|level| (*level).into()).collect(),
+            default_effort: default_effort.map(str::to_owned),
+            fast: false,
+            fast_by_model: BTreeMap::new(),
+        }
+    }
+
     #[test]
     fn an_untouched_level_is_left_to_codex_until_one_was_named() {
+        let catalog = catalog_with(&["low", "high"], Some("low"));
         // Never overridden: nothing is named, so config.toml applies.
-        assert_eq!(untouched_effort(false, Some("high"), Some("low")), None);
+        assert_eq!(untouched_effort(false, Some("high"), Some(&catalog)), None);
         // After an override: back to the configured level, else the model's.
         assert_eq!(
-            untouched_effort(true, Some("high"), Some("low")).as_deref(),
+            untouched_effort(true, Some("high"), Some(&catalog)).as_deref(),
             Some("high")
         );
         assert_eq!(
-            untouched_effort(true, None, Some("low")).as_deref(),
+            untouched_effort(true, None, Some(&catalog)).as_deref(),
             Some("low")
         );
         assert_eq!(untouched_effort(true, None, None), None);
+    }
+
+    #[test]
+    fn a_restored_level_is_one_the_current_model_takes() {
+        // config.toml says `xhigh`, which this model does not offer: Codex
+        // falls back to the model's own default, so that is restored.
+        let catalog = catalog_with(&["low", "medium"], Some("medium"));
+        assert_eq!(
+            untouched_effort(true, Some("xhigh"), Some(&catalog)).as_deref(),
+            Some("medium")
+        );
+        // Matched case-insensitively, in the model's spelling or not.
+        assert_eq!(
+            untouched_effort(true, Some("LOW"), Some(&catalog)).as_deref(),
+            Some("LOW")
+        );
+        // A model whose levels are unknown keeps the configured one.
+        let unknown = catalog_with(&[], None);
+        assert_eq!(
+            untouched_effort(true, Some("xhigh"), Some(&unknown)).as_deref(),
+            Some("xhigh")
+        );
     }
 
     /// A live session whose writes go to a scripted app-server that answers

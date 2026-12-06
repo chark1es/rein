@@ -774,6 +774,7 @@ mod tests {
             project_path: None,
             branch: None,
             model: "test-model".into(),
+            reported_model: None,
             runtime_mode: RuntimeMode::ApprovalRequired,
             reasoning_effort: None,
             reasoning_efforts: Vec::new(),

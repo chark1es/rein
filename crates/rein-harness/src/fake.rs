@@ -721,6 +721,8 @@ pub struct StartSpec {
     pub native_fork: bool,
     /// The provider turn it asked the fork to stop at, when it named one.
     pub native_fork_turn: Option<String>,
+    /// Whether the daemon said rein named a level on the resumed conversation.
+    pub effort_named: bool,
 }
 
 /// The session startups one fake harness saw, in order.
@@ -1977,6 +1979,7 @@ impl Harness for FakeHarness {
                     resume_id: spec.resume_id.clone(),
                     native_fork: spec.native_fork,
                     native_fork_turn: spec.native_fork_turn.clone(),
+                    effort_named: spec.effort_named,
                 });
         }
         if let Some(settings) = &self.session_settings {
@@ -3051,6 +3054,7 @@ fn uuid_like(path: &std::path::Path) -> String {
 /// A minimal spec for tests.
 pub fn test_spec() -> SessionSpec {
     SessionSpec {
+        effort_named: false,
         workspace: PathBuf::from("/tmp/rein-workspace"),
         model: "test-model".into(),
         runtime_mode: rein_protocol::RuntimeMode::ApprovalRequired,

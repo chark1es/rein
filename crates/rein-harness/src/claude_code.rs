@@ -1536,6 +1536,7 @@ mod tests {
 
     fn spec(workspace: &Path) -> SessionSpec {
         SessionSpec {
+            effort_named: false,
             workspace: workspace.to_path_buf(),
             model: "claude-sonnet-5-5".into(),
             runtime_mode: RuntimeMode::Plan,

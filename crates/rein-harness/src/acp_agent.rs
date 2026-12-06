@@ -717,6 +717,7 @@ mod tests {
         // the stored resume id can never reach the new command.
         source.set(spec("demo", &new_script.display().to_string()));
         let session = SessionSpec {
+            effort_named: false,
             workspace: workspace.path().to_path_buf(),
             model: "default".into(),
             runtime_mode: rein_protocol::RuntimeMode::ApprovalRequired,
@@ -821,6 +822,7 @@ mod tests {
             path: temp.path().display().to_string(),
         };
         let session = SessionSpec {
+            effort_named: false,
             workspace: thread.path().to_path_buf(),
             model: "default".into(),
             runtime_mode: rein_protocol::RuntimeMode::ApprovalRequired,
@@ -849,6 +851,7 @@ mod tests {
             path: thread.path().join("missing").display().to_string(),
         };
         let session = SessionSpec {
+            effort_named: false,
             workspace: thread.path().to_path_buf(),
             model: "default".into(),
             runtime_mode: rein_protocol::RuntimeMode::ApprovalRequired,

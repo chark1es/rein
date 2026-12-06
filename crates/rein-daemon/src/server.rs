@@ -3356,6 +3356,7 @@ mod tests {
             forked_from: None,
             branch: None,
             model: "test-model".into(),
+            reported_model: None,
             runtime_mode: rein_protocol::RuntimeMode::ApprovalRequired,
             reasoning_effort: None,
             reasoning_efforts: Vec::new(),

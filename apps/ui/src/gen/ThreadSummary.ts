@@ -95,9 +95,18 @@ forked_from?: ForkRef,
  */
 branch?: string, 
 /**
- * Model slug reported by the harness.
+ * The model the person selected: a model id, or the `default`
+ * placeholder while they never touched it (the harness resolves its own
+ * configuration). This is what a client passes on as the thread's model.
  */
 model: string, 
+/**
+ * What the thread's last session said it runs when that is not `model`
+ * (an ACP agent's current model on a thread left on its default, or a
+ * resumed agent that kept its own). Display only; never sent back as a
+ * selection.
+ */
+reported_model?: string, 
 /**
  * Permission autonomy for the thread.
  *

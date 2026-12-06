@@ -109,6 +109,7 @@ async fn live_cliproxyapi_detects_lists_and_runs_claude_code() {
     );
 
     let spec = SessionSpec {
+        effort_named: false,
         workspace: PathBuf::from("/tmp"),
         model: applied.model.clone(),
         runtime_mode: RuntimeMode::ApprovalRequired,

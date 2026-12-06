@@ -138,8 +138,23 @@ pub struct ThreadMeta {
     pub title_source: TitleSource,
     /// Absolute workspace path.
     pub workspace_path: String,
-    /// Model slug.
+    /// The model the person selected: a model id, or the `default`
+    /// placeholder for a thread whose model they never touched (the harness
+    /// resolves its own configuration at each start). Only this is ever sent
+    /// to a harness; what a session reports goes in `reported_model`.
     pub model: String,
+    /// The model the thread's last session said it runs when that was not
+    /// the selection: an ACP agent's current model on a thread left on its
+    /// default, or a resumed agent that kept its own model because its reply
+    /// named no catalogue to select from. Cleared when the selection changes.
+    /// For display and pricing only: it is never sent back to the harness, so
+    /// an untouched thread stays untouched across restarts and resumes.
+    pub reported_model: Option<String>,
+    /// Whether rein named a reasoning level on the provider conversation
+    /// `resume_id` continues. `None` for a row an older daemon wrote, which
+    /// named one on every turn. A resumed session restores the harness's
+    /// configured level for an untouched thread only when this holds.
+    pub effort_named: Option<bool>,
     /// Permission autonomy chosen at creation.
     pub runtime_mode: RuntimeMode,
     /// Reasoning effort in the harness's own vocabulary, when one was chosen.
@@ -273,6 +288,8 @@ impl ThreadMeta {
             title_source: TitleSource::Prompt,
             workspace_path: "/tmp/work".into(),
             model: "test-model".into(),
+            reported_model: None,
+            effort_named: Some(false),
             runtime_mode: RuntimeMode::ApprovalRequired,
             reasoning_effort: None,
             fast: false,
@@ -305,7 +322,13 @@ impl ThreadMeta {
     /// so the client hides the row instead of borrowing the harness's answer
     /// for a model it never ran.
     pub fn fast_available(&self) -> Option<bool> {
-        self.model_fast.get(&self.model).copied()
+        self.model_fast.get(self.running_model()).copied()
+    }
+
+    /// The model the thread runs, as far as the daemon knows: what its last
+    /// session reported running instead of the selection, else the selection.
+    pub fn running_model(&self) -> &str {
+        self.reported_model.as_deref().unwrap_or(&self.model)
     }
 
     /// Records the fast answers one session's catalogue reported.
@@ -1297,6 +1320,8 @@ impl SqliteJournal {
                 chat           INTEGER NOT NULL DEFAULT 0,
                 start_id       TEXT,
                 context_json   TEXT,
+                reported_model TEXT,
+                effort_named   INTEGER,
                 queued_json    TEXT NOT NULL DEFAULT '[]',
                 claimed_json   TEXT NOT NULL DEFAULT '[]'
             )",
@@ -1334,6 +1359,8 @@ impl SqliteJournal {
                 ("title_source", "TEXT NOT NULL DEFAULT 'prompt'"),
                 ("queued_json", "TEXT NOT NULL DEFAULT '[]'"),
                 ("claimed_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("reported_model", "TEXT"),
+                ("effort_named", "INTEGER"),
             ],
         )
         .await?;
@@ -1889,8 +1916,8 @@ async fn upsert_thread_on(
         .transpose()?;
     sqlx::query(
         "INSERT INTO daemon_threads
-            (thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, provider_turns_json, forked_json, handoff_pending, switch_generation, chat, start_id, context_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, provider_turns_json, forked_json, handoff_pending, switch_generation, chat, start_id, context_json, reported_model, effort_named)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(thread_id) DO UPDATE SET
             host = excluded.host,
             harness = excluded.harness,
@@ -1922,7 +1949,9 @@ async fn upsert_thread_on(
             switch_generation = excluded.switch_generation,
             chat = excluded.chat,
             start_id = excluded.start_id,
-            context_json = excluded.context_json",
+            context_json = excluded.context_json,
+            reported_model = excluded.reported_model,
+            effort_named = excluded.effort_named",
     )
     .bind(meta.thread_id.as_str())
     .bind(meta.host.as_str())
@@ -1957,6 +1986,8 @@ async fn upsert_thread_on(
     .bind(meta.chat as i64)
     .bind(meta.start_id.as_deref())
     .bind(context_json)
+    .bind(meta.reported_model.as_deref())
+    .bind(meta.effort_named.map(i64::from))
     .execute(&mut *conn)
     .await?;
     Ok(())
@@ -2127,7 +2158,7 @@ impl Journal for SqliteJournal {
 
     async fn list_threads(&self) -> Result<Vec<ThreadMeta>, JournalError> {
         let rows = sqlx::query(
-            "SELECT thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, provider_turns_json, forked_json, handoff_pending, switch_generation, chat, start_id, context_json
+            "SELECT thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, provider_turns_json, forked_json, handoff_pending, switch_generation, chat, start_id, context_json, reported_model, effort_named
              FROM daemon_threads ORDER BY created_at ASC",
         )
         .fetch_all(&self.pool)
@@ -2164,6 +2195,13 @@ impl Journal for SqliteJournal {
                 ),
                 workspace_path: row.try_get("workspace_path")?,
                 model: row.try_get("model")?,
+                reported_model: row
+                    .try_get::<Option<String>, _>("reported_model")
+                    .unwrap_or(None),
+                effort_named: row
+                    .try_get::<Option<i64>, _>("effort_named")
+                    .unwrap_or(None)
+                    .map(|named| named != 0),
                 runtime_mode: serde_json::from_str(&format!("\"{runtime_mode}\""))
                     .unwrap_or_default(),
                 reasoning_effort: row.try_get("reasoning_effort")?,
@@ -3924,6 +3962,8 @@ mod tests {
             title_source: TitleSource::Prompt,
             workspace_path: "/tmp/work".into(),
             model: "test-model".into(),
+            reported_model: None,
+            effort_named: Some(false),
             runtime_mode: RuntimeMode::ApprovalRequired,
             reasoning_effort: None,
             fast: false,
@@ -3965,6 +4005,7 @@ mod tests {
             forked_from: None,
             branch: Some("rein/first-prompt".into()),
             model: "test-model".into(),
+            reported_model: None,
             runtime_mode: RuntimeMode::ApprovalRequired,
             reasoning_effort: None,
             reasoning_efforts: Vec::new(),

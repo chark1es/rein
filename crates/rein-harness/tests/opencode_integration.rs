@@ -49,6 +49,7 @@ fn spec(workspace: &std::path::Path, resume_id: Option<String>) -> SessionSpec {
     }
 
     SessionSpec {
+        effort_named: false,
         workspace: workspace.to_path_buf(),
         model: model(),
         runtime_mode: RuntimeMode::FullAccess,

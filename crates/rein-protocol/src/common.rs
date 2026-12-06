@@ -749,8 +749,17 @@ pub struct ThreadSummary {
     #[serde(default)]
     #[ts(optional)]
     pub branch: Option<String>,
-    /// Model slug reported by the harness.
+    /// The model the person selected: a model id, or the `default`
+    /// placeholder while they never touched it (the harness resolves its own
+    /// configuration). This is what a client passes on as the thread's model.
     pub model: String,
+    /// What the thread's last session said it runs when that is not `model`
+    /// (an ACP agent's current model on a thread left on its default, or a
+    /// resumed agent that kept its own). Display only; never sent back as a
+    /// selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub reported_model: Option<String>,
     /// Permission autonomy for the thread.
     ///
     /// Older daemons did not report the live setting; their threads
@@ -1403,6 +1412,7 @@ mod tests {
             forked_from: None,
             branch: Some("rein/usage-limit".into()),
             model: "claude-sonnet-5".into(),
+            reported_model: None,
             runtime_mode: RuntimeMode::ApprovalRequired,
             reasoning_effort: None,
             reasoning_efforts: Vec::new(),
