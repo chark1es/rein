@@ -58,6 +58,10 @@ async function bootPhone(links: string[] = [], writes = new Map<string, string>(
       writes.set(String(args?.key), String(args?.value));
       return null;
     }
+    if (command === "secret_delete") {
+      writes.delete(String(args?.key));
+      return null;
+    }
     return null;
   });
   vi.stubGlobal("__TAURI_INTERNALS__", { invoke });
@@ -71,6 +75,16 @@ async function bootPhone(links: string[] = [], writes = new Map<string, string>(
 function reload(): void {
   vi.resetModules();
   window.history.replaceState({}, "", "/");
+}
+
+/**
+ * Android kills the process, and the app is reopened from Recents: the page
+ * and its session storage start afresh, the app's storage stays, and the
+ * activity is recreated from the intent that first opened it.
+ */
+function restoreFromRecents(): void {
+  reload();
+  window.sessionStorage.clear();
 }
 
 /** Nothing outside React: no overlay, no form, no field. */
@@ -245,7 +259,7 @@ describe("cold-start links on the phone", () => {
   });
 });
 
-describe("a reload never acts on a link twice", () => {
+describe("a launch link is acted on once, across reloads and restarts", () => {
   it("keeps the pairing chosen after a cold-start direct link", async () => {
     // Opened by link A; then the person pairs with B from Add a computer.
     const first = await bootPhone([DIRECT_LINK]);
@@ -291,18 +305,115 @@ describe("a reload never acts on a link twice", () => {
     expect(reopened).not.toHaveBeenCalled();
   });
 
-  it("still acts on a link the next time the app is started afresh", async () => {
-    await bootPhone([DIRECT_LINK]);
-    // A new activity: the webview's session storage starts empty.
-    reload();
-    window.sessionStorage.clear();
-    await bootPhone([DIRECT_LINK]);
+  it("does not replay a pairing link when Android restores the app from Recents", async () => {
+    // Opened by a direct link; then the person picks a rein-connect machine.
+    const first = await bootPhone([DIRECT_LINK]);
+    first.writes.delete("rein.secure.pairing-uri");
+    window.localStorage.setItem("rein.remote.active", ACTIVE_REMOTE);
+
+    restoreFromRecents();
+    const second = await bootPhone([DIRECT_LINK], first.writes);
     const { peekSecret } = await import("./secrets");
-    expect(peekSecret("rein.secure.pairing-uri")).toBe(DIRECT_LINK);
+    expect(peekSecret("rein.secure.pairing-uri")).toBeNull();
+    expect(second.writes.has("rein.secure.pairing-uri")).toBe(false);
+    expect(window.localStorage.getItem("rein.remote.active")).toBe(ACTIVE_REMOTE);
+  });
+
+  it("keeps fingerprints of links, never the links", async () => {
+    await bootPhone([DIRECT_LINK]);
+    const kept = window.localStorage.getItem("rein.deep-links.delivered") ?? "";
+    expect(kept).not.toBe("");
+    expect(kept).not.toContain("one-time");
+    expect(kept).not.toContain("rein://");
+  });
+
+  it("opens the thread of a new alert tapped after the app was closed", async () => {
+    // An alert for t-42 opened the app; later the app is closed, and another
+    // alert for the same thread opens it again with the same link.
+    await bootPhone(["rein://thread/t-42"]);
+    restoreFromRecents();
+    vi.useFakeTimers();
+    try {
+      await bootPhone(["rein://thread/t-42"]);
+      const store = await import("@/lib/store/appStore");
+      const opened = vi.spyOn(store, "openThread");
+      vi.runAllTimers();
+      expect(opened).toHaveBeenCalledWith("t-42");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("the emulator script's daemon link, in a debug build", () => {
+  it("replaces a stored direct pairing, which boot would otherwise prefer", async () => {
+    const writes = new Map([
+      ["rein.secure.pin", JSON.stringify({ endpoint: "192.168.1.24:47800", daemonPublic: "ab" })],
+    ]);
+    await bootPhone(
+      ["rein://connect?daemon=ws%3A%2F%2F127.0.0.1%3A47800%2Fws&token=tok-emu&launch=1"],
+      writes,
+    );
+    const { readBootConfig } = await import("@/lib/client/config");
+    expect(readBootConfig().secure).toBe(false);
+    expect(readBootConfig().token).toBe("tok-emu");
+    expect(writes.has("rein.secure.pin")).toBe(false);
+  });
+
+  it("puts the daemon in place of the rein-connect machine in use", async () => {
+    window.localStorage.setItem("rein.remote.active", ACTIVE_REMOTE);
+    await bootPhone(["rein://connect?daemon=ws%3A%2F%2F127.0.0.1%3A47800%2Fws&token=tok-emu"]);
+    const { readBootConfig } = await import("@/lib/client/config");
+    expect(readBootConfig().remote).toBe(false);
+    expect(readBootConfig().token).toBe("tok-emu");
+  });
+});
+
+describe("a daemon link in a release build", () => {
+  beforeEach(() => {
+    vi.doMock("./phoneStart", async (importOriginal) => ({
+      ...(await importOriginal<typeof import("./phoneStart")>()),
+      DEV_CONNECT: false,
+    }));
+  });
+
+  afterEach(() => {
+    vi.doUnmock("./phoneStart");
+  });
+
+  it("leaves the computer in use in place: another app's link cannot move the phone", async () => {
+    const pin = JSON.stringify({ endpoint: "192.168.1.24:47800", daemonPublic: "ab" });
+    const writes = new Map([["rein.secure.pin", pin]]);
+    window.localStorage.setItem("rein.remote.active", ACTIVE_REMOTE);
+    await bootPhone(
+      ["rein://connect?daemon=ws%3A%2F%2F127.0.0.1%3A47800%2Fws&token=tok-other"],
+      writes,
+    );
+    expect(writes.get("rein.secure.pin")).toBe(pin);
+    expect(window.localStorage.getItem("rein.remote.active")).toBe(ACTIVE_REMOTE);
+    // Stored, for when that computer is gone.
+    expect(writes.get("rein.token")).toBe("tok-other");
   });
 });
 
 describe("warm links on the phone", () => {
+  it("acts on a pairing link opened again while the app runs", async () => {
+    const link = "rein://connect?daemon=ws%3A%2F%2F10.0.2.2%3A47800%2Fws&token=again";
+    const first = await bootPhone([link]);
+    first.writes.set("rein.token", "tok-newer");
+    first.writes.set(
+      "rein.pairing",
+      JSON.stringify({ daemon: "ws://10.0.2.2:47800/ws", token: "tok-newer" }),
+    );
+    restoreFromRecents();
+    const second = await bootPhone([link], first.writes);
+    expect(second.writes.get("rein.token")).toBe("tok-newer");
+
+    // The person opens the same link on purpose: a fresh delivery.
+    window.dispatchEvent(new CustomEvent("rein-deep-link", { detail: [link] }));
+    await vi.waitFor(() => expect(second.writes.get("rein.token")).toBe("again"));
+  });
+
   it("commits a daemon link and says so when a link is broken", async () => {
     const { writes } = await bootPhone();
     window.dispatchEvent(

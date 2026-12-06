@@ -1,32 +1,52 @@
 /**
- * Native deep links, consumed once per delivery.
+ * Native launch links, consumed once.
  *
  * The Tauri deep-link plugin keeps the link that opened the app: on Android
  * `getCurrent` answers with the launching intent's URL, and with each newer
  * intent's URL, for as long as the activity lives. A page reload does not end
  * the activity, so every reload (leaving demo mode, a commit that changes the
  * daemon address, the system restarting the renderer) would read the same
- * link again and act on it again: a direct pairing whose one-time secret the
- * daemon already burned, or a computer the person has since replaced.
+ * link again. Nor does process death end it: Android recreates the activity
+ * from its original intent when the app is reopened from Recents, so a fresh
+ * process reads the same link too. Acting on it again would store a direct
+ * pairing whose one-time secret the daemon already burned, or replace a
+ * computer the person has picked since.
  *
- * So each link is acted on once. Boot asks the shell for its links through
- * {@link takeUndelivered}, which drops any this activity already delivered,
- * and a warm link (pushed as a `rein-deep-link` event) is recorded with
- * {@link markDelivered} so its later `getCurrent` answer is not news either.
+ * So a link read from the shell's launch state is acted on once. Boot passes
+ * those links through {@link takeUndelivered}, which drops any already
+ * delivered. A warm link (a `rein-deep-link` event while the app runs) is a
+ * fresh delivery the person just made: it is always acted on, and recorded
+ * with {@link markDelivered} so the launch state that now names it is not
+ * news on the next start.
  *
- * The record lives in `sessionStorage`, which has the webview's lifetime: it
- * survives reloads and is gone when the app is started afresh, exactly when
- * the plugin forgets its link too. Links carry secrets (a one-time PSK, an
- * access token), and `sessionStorage` never sees a secret (ADR-038), so only
- * a short fingerprint of each link is kept.
+ * Two records keep this:
+ *
+ * - links that change stored state (pairings, sign-in callbacks) are kept in
+ *   `localStorage`, which outlives the process, so a restore from Recents
+ *   does not replay them;
+ * - links that only open a thread are kept in `sessionStorage`, for the
+ *   process's life: a reload does not reopen the thread, but the next alert
+ *   for the same thread, tapped after the app was closed, still opens it.
+ *
+ * Links carry secrets (a one-time PSK, an access token, an authorization
+ * code), and neither store ever sees a secret (ADR-038): only a short
+ * fingerprint of each link is kept, the newest {@link LEDGER_LIMIT}.
  */
 
 const LEDGER_KEY = "rein.deep-links.delivered";
-/** Enough for any session; the oldest fingerprints go first. */
-const LEDGER_LIMIT = 32;
+/** Enough to cover every link a person still has in Recents. */
+const LEDGER_LIMIT = 20;
 
-/** A page-local fallback when `sessionStorage` is unavailable. */
-let fallback: string[] = [];
+type Store = "local" | "session";
+
+/** Page-local fallbacks when a store is unavailable. */
+const fallback: Record<Store, string[]> = { local: [], session: [] };
+
+/**
+ * Which record a link belongs in: `durable` is true for a link whose action
+ * changes stored state, so it must not be replayed by a new process either.
+ */
+export type Durable = (link: string) => boolean;
 
 /**
  * A 53-bit FNV-style fingerprint (cyrb53). Equality is all it is used for,
@@ -45,45 +65,53 @@ export function fingerprint(link: string): string {
   return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36);
 }
 
-function readLedger(): string[] {
+function storage(store: Store): Storage {
+  return store === "local" ? window.localStorage : window.sessionStorage;
+}
+
+function readLedger(store: Store): string[] {
   try {
-    const raw = window.sessionStorage.getItem(LEDGER_KEY);
-    if (raw === null) return fallback;
+    const raw = storage(store).getItem(LEDGER_KEY);
+    if (raw === null) return fallback[store];
     const parsed: unknown = JSON.parse(raw);
     return Array.isArray(parsed) ? parsed.filter((entry) => typeof entry === "string") : [];
   } catch {
-    return fallback;
+    return fallback[store];
   }
 }
 
-function writeLedger(entries: string[]): void {
+function writeLedger(store: Store, entries: string[]): void {
   const kept = entries.slice(-LEDGER_LIMIT);
-  fallback = kept;
+  fallback[store] = kept;
   try {
-    window.sessionStorage.setItem(LEDGER_KEY, JSON.stringify(kept));
+    storage(store).setItem(LEDGER_KEY, JSON.stringify(kept));
   } catch {
     // A locked-down webview keeps the page-local record only.
   }
 }
 
-/** Records links as delivered, so no later read hands them out again. */
-export function markDelivered(links: readonly string[]): void {
-  const ledger = readLedger();
-  const next = [...ledger];
-  for (const link of links) {
-    const print = fingerprint(link);
-    if (!next.includes(print)) next.push(print);
+/** Records links as delivered, so no later launch read hands them out again. */
+export function markDelivered(links: readonly string[], durable: Durable): void {
+  for (const store of ["local", "session"] as const) {
+    const prints = links
+      .filter((link) => durable(link) === (store === "local"))
+      .map((link) => fingerprint(link));
+    if (prints.length === 0) continue;
+    // A link delivered again moves to the newest end, so the limit drops the
+    // links seen longest ago.
+    const kept = readLedger(store).filter((entry) => !prints.includes(entry));
+    writeLedger(store, [...kept, ...new Set(prints)]);
   }
-  if (next.length !== ledger.length) writeLedger(next);
 }
 
 /**
- * The links this activity has not delivered yet, recorded as delivered now.
- * Whatever happens to them next, a reload does not bring them back.
+ * The launch links not delivered yet, recorded as delivered now. Whatever
+ * happens to them next, a reload or a restored process does not bring them
+ * back.
  */
-export function takeUndelivered(links: readonly string[]): string[] {
-  const ledger = readLedger();
-  const fresh = links.filter((link) => !ledger.includes(fingerprint(link)));
-  markDelivered(fresh);
+export function takeUndelivered(links: readonly string[], durable: Durable): string[] {
+  const seen = new Set([...readLedger("local"), ...readLedger("session")]);
+  const fresh = links.filter((link) => !seen.has(fingerprint(link)));
+  markDelivered(fresh, durable);
   return fresh;
 }

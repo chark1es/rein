@@ -10,8 +10,9 @@
  *
  * - read a pairing from a cold-start deep link (`rein://connect?daemon=&token=`,
  *   a direct `rein://pair?e=&d=&p=` or a rein-connect `rein://pair?c=&m=`), a
- *   warm deep link, or the Android Keystore, acting on each native link once
- *   however often the page reloads (`deliveredLinks.ts`);
+ *   warm deep link, or the Android Keystore, acting on each launch link once
+ *   however often the page reloads or the process restarts
+ *   (`deliveredLinks.ts`); a warm link is always acted on;
  * - persist it through the platform secret store (Android Keystore / iOS
  *   Keychain behind `secret_*`), never `localStorage` (ADR-016, ADR-038);
  * - put only the non-secret `?daemon=` on the URL; the token stays in the
@@ -21,8 +22,13 @@
  */
 
 import { isDemoMode } from "@/features/demo/demoMode";
-import { clearActiveRemote } from "@/features/remote/active";
-import { type DirectPairing, decodeDirectPairing } from "@/lib/client/secure";
+import { clearActiveRemote, readActiveRemote } from "@/features/remote/active";
+import {
+  type DirectPairing,
+  decodeDirectPairing,
+  forgetDirectPairing,
+  hasStoredSecurity,
+} from "@/lib/client/secure";
 import { i18n } from "@/lib/i18n";
 import { isAppProtocol } from "@/lib/legacy";
 import { ADD_COMPUTER_ROUTE } from "@/lib/router";
@@ -30,6 +36,7 @@ import { navigate, openThread, pushToast } from "@/lib/store/appStore";
 import { markDelivered, takeUndelivered } from "./deliveredLinks";
 import { parsePairingUrl as classifyPairingUrl, LinkError, linkErrorText } from "./pairingUrl";
 import { rememberConnectPair, rememberOidcCallback } from "./pending";
+import { DEV_CONNECT } from "./phoneStart";
 import { nativeTakePendingPushLink } from "./push";
 import { getSecret, peekSecret, prepareSecrets, rememberSecret, setSecret } from "./secrets";
 
@@ -164,13 +171,17 @@ async function readStoredPairing(): Promise<Pairing | null> {
 
 /**
  * Persists a pairing everywhere the app needs it, reloading only when the URL
- * or the token actually changed.
+ * or the token actually changed, or when `reload` says another computer gave
+ * way to it.
  *
  * The daemon URL is a non-secret address and stays in the query string so a
  * reload boots against the right host. The token is written to the platform
  * secret store and never to `localStorage` or the URL.
  */
-export async function commitPairing(pairing: Pairing): Promise<void> {
+export async function commitPairing(
+  pairing: Pairing,
+  { reload = false }: { reload?: boolean } = {},
+): Promise<void> {
   const tokenChanged = peekSecret(TOKEN_KEY) !== pairing.token;
   const url = new URL(window.location.href);
   const daemonChanged = url.searchParams.get("daemon") !== pairing.daemon;
@@ -187,7 +198,7 @@ export async function commitPairing(pairing: Pairing): Promise<void> {
     // A locked-down webview has nothing to clean.
   }
 
-  if (!tokenChanged && !daemonChanged) return;
+  if (!tokenChanged && !daemonChanged && !reload) return;
 
   url.searchParams.set("daemon", pairing.daemon);
   url.searchParams.delete("token");
@@ -195,17 +206,53 @@ export async function commitPairing(pairing: Pairing): Promise<void> {
 }
 
 /**
+ * Whether acting on a link changes stored state, so a new process must not
+ * replay it either. Opening a thread changes nothing: the next alert for the
+ * same thread, tapped after the app was closed, has to open it again.
+ */
+function isDurableLink(raw: string): boolean {
+  return parseThreadUrl(raw) === null;
+}
+
+/**
+ * Stores the daemon a `rein://connect?daemon=&token=` link names.
+ *
+ * In a debug build (the emulator script's launch, `DEV_CONNECT`) it is the
+ * computer in use from now on, like the debug URL form: every other computer
+ * gives way, a stored direct pairing (which boot would otherwise still prefer,
+ * a pinned daemon selecting the encrypted transport) and a rein-connect
+ * machine. A release build keeps ADR-083's rule: a computer in use keeps
+ * precedence, so a link another app opens cannot quietly move a connected
+ * phone; the daemon is stored and takes over once that computer is gone.
+ */
+async function adoptDaemonLink(pairing: Pairing): Promise<void> {
+  if (!DEV_CONNECT) {
+    await commitPairing(pairing);
+    return;
+  }
+  const gaveWay =
+    readActiveRemote() !== null || hasStoredSecurity() || peekSecret(DIRECT_PAIRING_KEY) !== null;
+  await forgetDirectPairing();
+  clearActiveRemote();
+  await commitPairing(pairing, { reload: gaveWay });
+}
+
+/**
  * The `rein://` links that opened this activity and were not acted on yet,
  * read once per page load. The plugin keeps answering with the launching link
- * for the activity's whole life, so a reload (leaving the demo, a new daemon
- * address) would otherwise act on it again: see `deliveredLinks.ts`.
+ * for the activity's whole life, and Android hands a process restored from
+ * Recents the same intent, so a reload or a restart would otherwise act on it
+ * again: see `deliveredLinks.ts`.
  */
 async function launchLinks(): Promise<string[]> {
   if (!internals) return [];
   try {
     const urls = await internals.invoke<unknown>("deep_link_current");
     if (!Array.isArray(urls)) return [];
-    return takeUndelivered(urls.filter((url): url is string => typeof url === "string"));
+    return takeUndelivered(
+      urls.filter((url): url is string => typeof url === "string"),
+      isDurableLink,
+    );
   } catch {
     // Older shells may not expose the command; taps and Add a computer still work.
     return [];
@@ -367,7 +414,8 @@ function safeAreaStyle(): void {
 
 async function boot(): Promise<void> {
   safeAreaStyle();
-  // The links that opened the app, each acted on once (`deliveredLinks.ts`).
+  // The links that opened the app, each acted on once, across reloads and
+  // restored processes (`deliveredLinks.ts`).
   const links = await launchLinks();
   // A tapped alert that cold-started the app names a thread; `watchDeepLinks`
   // ran first, so the link this reads is handled like any other tap.
@@ -382,7 +430,7 @@ async function boot(): Promise<void> {
   //    just chose to pair with a specific daemon.
   const linked = (await coldStartPairing(links)) ?? currentQueryPairing();
   if (linked) {
-    await commitPairing(linked);
+    await adoptDaemonLink(linked);
     return;
   }
 
@@ -426,9 +474,13 @@ function watchDeepLinks(): void {
   window.addEventListener("rein-deep-link", (event) => {
     const detail = (event as CustomEvent<unknown>).detail;
     if (!Array.isArray(detail)) return;
-    // The plugin now answers `getCurrent` with these too; delivered here, a
-    // reload must not act on them again.
-    markDelivered(detail.filter((raw): raw is string => typeof raw === "string"));
+    // A warm link is a delivery the person just made, so it is always acted
+    // on, even one seen before. The plugin now answers `getCurrent` with it
+    // too; recorded here, the next start does not act on it again.
+    markDelivered(
+      detail.filter((raw): raw is string => typeof raw === "string"),
+      isDurableLink,
+    );
     for (const raw of detail) {
       if (typeof raw !== "string") continue;
       try {
@@ -449,7 +501,7 @@ function watchDeepLinks(): void {
           return;
         }
         if (action?.kind === "daemon") {
-          void commitPairing(action.pairing).catch(linkFailed);
+          void adoptDaemonLink(action.pairing).catch(linkFailed);
           return;
         }
       } catch (error) {

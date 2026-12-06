@@ -407,7 +407,9 @@ wire_reverse() {
 
 launch_with_pairing() {
   local daemon_url="ws://127.0.0.1:${PORT}/ws"
-  local deep_link="rein://connect?daemon=$(urlencode "${daemon_url}")&token=${TOKEN}"
+  # The app acts on each launch link once, even after a restart (ADR-083), so
+  # every run's link is made new with a `launch` value the app ignores.
+  local deep_link="rein://connect?daemon=$(urlencode "${daemon_url}")&token=${TOKEN}&launch=$(date +%s)"
   log "Launching through ${daemon_url}"
   "${ADB}" shell "am force-stop ${PACKAGE}" >/dev/null 2>&1 || true
   if ! "${ADB}" shell "am start -W -a android.intent.action.VIEW -c android.intent.category.BROWSABLE -d '${deep_link}' ${PACKAGE}" 2>&1 | tee /tmp/rein-am-start.log | grep -q "Status: ok"; then
