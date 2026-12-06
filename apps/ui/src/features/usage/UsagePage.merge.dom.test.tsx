@@ -286,8 +286,9 @@ describe("a merged row", () => {
   });
 
   it("hides every member it shows, and Undo shows only what the daemon says it hid", async () => {
-    // This page last read the proxy id as hidden; another device has since
-    // shown it again. The row must still leave, so the hide names it too.
+    // This page last read the proxy id as hidden, a list that may be stale
+    // (another device may have shown it), so the hide names it too. Here the
+    // daemon says it was still hidden, so Undo leaves it hidden.
     mock.responses.get_usage_prices = {
       type: "usage_prices",
       prices: { ...prices, hidden: [PROXY] },
