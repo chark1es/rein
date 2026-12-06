@@ -355,6 +355,8 @@ pub async fn probe_acp_agent(agent: &AcpAgentSpec) -> AcpAgentProbe {
         models: Vec::new(),
         modes: Vec::new(),
         efforts: Vec::new(),
+        current_model: None,
+        current_effort: None,
         error: None,
         resumes: false,
     };
@@ -452,6 +454,13 @@ async fn read_probe(
         })
         .collect();
     probe.efforts = session.efforts.clone();
+    // What the session opened on: the picker starts there, as a new session
+    // would.
+    probe.current_model = session
+        .current_model_id
+        .clone()
+        .filter(|id| !crate::models::is_default_placeholder(id));
+    probe.current_effort = session.current_effort.clone();
     Ok(())
 }
 
@@ -525,6 +534,8 @@ mod tests {
             models: Vec::new(),
             modes: Vec::new(),
             efforts: Vec::new(),
+            current_model: None,
+            current_effort: None,
             error: None,
             resumes: false,
         };
@@ -533,6 +544,7 @@ mod tests {
             .expect("the probe exchange");
         agent.await.expect("agent");
         assert_eq!(probe.efforts, vec!["low", "max"]);
+        assert_eq!(probe.current_effort.as_deref(), Some("low"));
         assert!(probe.resumes, "an agent that loads sessions resumes them");
         client.kill();
     }
@@ -705,6 +717,7 @@ mod tests {
         // the stored resume id can never reach the new command.
         source.set(spec("demo", &new_script.display().to_string()));
         let session = SessionSpec {
+            effort_named: false,
             workspace: workspace.path().to_path_buf(),
             model: "default".into(),
             runtime_mode: rein_protocol::RuntimeMode::ApprovalRequired,
@@ -809,6 +822,7 @@ mod tests {
             path: temp.path().display().to_string(),
         };
         let session = SessionSpec {
+            effort_named: false,
             workspace: thread.path().to_path_buf(),
             model: "default".into(),
             runtime_mode: rein_protocol::RuntimeMode::ApprovalRequired,
@@ -837,6 +851,7 @@ mod tests {
             path: thread.path().join("missing").display().to_string(),
         };
         let session = SessionSpec {
+            effort_named: false,
             workspace: thread.path().to_path_buf(),
             model: "default".into(),
             runtime_mode: rein_protocol::RuntimeMode::ApprovalRequired,

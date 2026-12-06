@@ -45,6 +45,12 @@ struct StoredAgent {
     /// Reasoning-effort values from the last successful probe.
     #[serde(default)]
     efforts: Vec<String>,
+    /// The model the last successful probe's session opened on.
+    #[serde(default)]
+    current_model: Option<String>,
+    /// The reasoning level that session opened on.
+    #[serde(default)]
+    current_effort: Option<String>,
     /// Whether the last successful probe found the agent can load or resume
     /// a session. `None` when no probe of this daemon answered it, including
     /// a record written before the daemon asked.
@@ -165,6 +171,8 @@ impl AcpAgentService {
             models: Vec::new(),
             modes: Vec::new(),
             efforts: Vec::new(),
+            current_model: None,
+            current_effort: None,
             resumes: None,
             revision: next_revision(),
         });
@@ -198,6 +206,8 @@ impl AcpAgentService {
         next[index].models.clear();
         next[index].modes.clear();
         next[index].efforts.clear();
+        next[index].current_model = None;
+        next[index].current_effort = None;
         next[index].resumes = None;
         next[index].spec = spec;
         next[index].revision = next_revision();
@@ -263,6 +273,8 @@ impl AcpAgentService {
         agent.models = probe.models.clone();
         agent.modes = probe.modes.clone();
         agent.efforts = probe.efforts.clone();
+        agent.current_model = probe.current_model.clone();
+        agent.current_effort = probe.current_effort.clone();
         agent.resumes = Some(probe.resumes);
         if let Err(error) = save(&self.path, &next) {
             tracing::warn!(error = %error.message, "could not persist an ACP agent's probe result");
@@ -603,6 +615,8 @@ fn model_snapshot(agent: &StoredAgent) -> crate::harness_models::AgentSnapshot {
         installed: resolve_acp_command(&agent.spec.command).is_some(),
         models: agent.models.clone(),
         efforts: agent.efforts.clone(),
+        current_model: agent.current_model.clone(),
+        current_effort: agent.current_effort.clone(),
         resumes: agent.resumes,
         fingerprint: spec_fingerprint(&agent.spec),
     }

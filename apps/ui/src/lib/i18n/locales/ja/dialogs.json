@@ -58,9 +58,10 @@
     "acpAgents": "エージェント",
     "agentFixedNoChat": "専用のフォルダーで動作するため、チャットは開始できません",
     "agent": {
-      "readingModels": "エージェントのモデルを読み取っています…",
       "probeFailed": "{{error}} モデルを入力するか、`default` のままにしてください。",
-      "theAgent": "エージェント"
+      "theAgent": "エージェント",
+      "picksOwnModel": "{{name}} はモデルを公開せず、自分でモデルを選びます。",
+      "agentPicks": "エージェントがモデルを選びます"
     },
     "thinking": {
       "effort": "強度",
@@ -101,7 +102,6 @@
       "where": "エージェントの作業場所",
       "local": "ローカル",
       "worktree": "新しい worktree",
-      "localHint": "{{path}} のチェックアウトで作業します。",
       "fromOrigin": "リモートから",
       "fromOriginLabel": "リモートのデフォルトブランチから worktree を作成",
       "fromOriginHint": "先にリモートを取得し、そのデフォルトブランチ（origin/main など）からブランチを作成するので、スレッドは今公開されている内容から始まります。オフのときはローカルのチェックアウトからブランチを作成します。",

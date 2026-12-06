@@ -2080,28 +2080,23 @@ function scaleTotals(totals: UsageTotals, ratio: number): UsageTotals {
 
 /**
  * Placeholder native model lists, as each harness CLI would report them: the
- * `default` alias first (the only one marked), then concrete models.
+ * model the harness runs by default marked (with its default level, where the
+ * CLI names one), and no "Default" placeholder entry.
  */
 const MOCK_HARNESS_MODELS: Record<Exclude<HarnessKind, "acp">, HarnessModel[]> = {
   claude_code: [
-    mockModel("default", "Default (recommended)", true, ["low", "medium", "high", "max"]),
-    mockModel("mock-claude-a", "Mock Claude A", false, ["low", "medium", "high", "max"]),
+    mockModel("mock-claude-a", "Mock Claude A", true, ["low", "medium", "high", "max"]),
     mockModel("mock-claude-b", "Mock Claude B", false, ["low", "medium", "high", "max"]),
   ],
   codex: [
-    mockModel("default", "Default (Mock Codex A)", true, ["low", "medium", "high"]),
-    mockModel("mock-codex-a", "Mock Codex A", false, ["low", "medium", "high"]),
-    mockModel("mock-codex-b", "Mock Codex B", false, ["low", "medium"]),
+    mockModel("mock-codex-a", "Mock Codex A", true, ["low", "medium", "high"], "medium"),
+    mockModel("mock-codex-b", "Mock Codex B", false, ["low", "medium"], "low"),
   ],
   opencode: [
-    mockModel("default", "Default", true, []),
     mockModel("mock/model-a", null, false, []),
     mockModel("mock/model-b", null, false, []),
   ],
-  antigravity: [
-    mockModel("default", "Default (Mock Gemini A)", true, []),
-    mockModel("mock-gemini-a", "Mock Gemini A", false, []),
-  ],
+  antigravity: [mockModel("mock-gemini-a", "Mock Gemini A", true, [])],
 };
 
 function mockModel(
@@ -2109,8 +2104,16 @@ function mockModel(
   displayName: string | null,
   isDefault: boolean,
   efforts: string[],
+  defaultEffort?: string,
 ): HarnessModel {
-  return { id, display_name: displayName, description: null, is_default: isDefault, efforts };
+  return {
+    id,
+    display_name: displayName,
+    description: null,
+    is_default: isDefault,
+    efforts,
+    ...(defaultEffort ? { default_effort: defaultEffort } : {}),
+  };
 }
 
 /** An in-browser daemon used by `?mock=1` for development and screenshots. */
@@ -6004,10 +6007,10 @@ class MockDaemon {
           agent_id: agent.id,
           status: agent.installed ? "ready" : "unavailable",
           models: agent.installed
-            ? [
-                mockModel("default", "Default", true, []),
-                ...agent.models.map((model) => mockModel(model.id, model.name, false, [])),
-              ]
+            ? agent.models.map((model, index) =>
+                // The first stands in for the model its session opens on.
+                mockModel(model.id, model.name, index === 0, []),
+              )
             : [],
           source: { kind: "harness" },
           fetched_at: agent.installed ? iso() : null,

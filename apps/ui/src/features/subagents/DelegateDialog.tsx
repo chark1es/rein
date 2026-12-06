@@ -18,12 +18,12 @@ import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
 import { useHarnesses, useHarnessVersions } from "@/features/harnesses/harnessStore";
 import { modelSuggestions } from "@/features/models/ModelField";
-import { useModelChoice } from "@/features/models/modelChoice";
-import { useHarnessModels } from "@/features/models/modelStore";
+import { isNativeList, modelToSend, useModelChoice } from "@/features/models/modelChoice";
+import { catalogKey, useHarnessModels, useModels } from "@/features/models/modelStore";
 import type { HarnessKind, HostId, SubagentIsolation, ThreadSummary } from "@/gen";
 import { HARNESS_LABELS, HARNESS_SLUGS } from "@/lib/entities";
 import { hostEnabled } from "@/lib/host-switch";
-import { detectedHarnesses } from "@/lib/models";
+import { detectedHarnesses, isModelPlaceholder } from "@/lib/models";
 import { useApp } from "@/lib/store/appStore";
 import { localOnlyHostOptions } from "@/lib/thread-hosts";
 
@@ -37,9 +37,14 @@ const HARNESSES: HarnessKind[] = ["claude_code", "codex", "opencode", "antigravi
  * A child inherits its parent's model only while it keeps the parent's
  * harness: an ACP thread's model (an id only that configured agent knows)
  * means nothing to Claude Code, so a child on another harness gets `null` and
- * starts on that harness's own default as it listed it (its `default` alias),
+ * starts on the model that harness reports as its default (else its first),
  * following the list until the person picks; never a model rein names.
  */
+/** The spawn request's model: none for a blank field or the placeholder. */
+function sentModel(model: string): string | null {
+  return isModelPlaceholder(model) ? null : model;
+}
+
 export function inheritedModel(
   parent: { harness: HarnessKind; model: string },
   harness: HarnessKind,
@@ -74,6 +79,7 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
   );
   const [host, setHost] = useState<HostId>(thread.host);
   const detected = useHarnessModels(harness);
+  const catalog = useModels((state) => state.catalogs[catalogKey(harness)]);
   const [isolation, setIsolation] = useState<SubagentIsolation>("worktree");
   const [maxTurns, setMaxTurns] = useState("");
   const [maxMinutes, setMaxMinutes] = useState("");
@@ -110,7 +116,11 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
   const seeded = useRef<string | null>(null);
   // A new open, parent or harness starts over: on the parent's model while
   // the child keeps its harness, else on the harness's detected default.
-  const { model, pick: setModel } = useModelChoice(
+  const {
+    model,
+    picked: modelPicked,
+    pick: setModel,
+  } = useModelChoice(
     harness,
     null,
     [open ? "open" : "closed", parentThreadId, parentModel, harness].join("\u0000"),
@@ -144,7 +154,9 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
       task,
       harness,
       host: host || null,
-      model: model.trim() || null,
+      // Untouched, the child gets no model and the daemon resolves it (the
+      // parent's on its harness, else the harness's own configuration).
+      model: sentModel(modelToSend(model, modelPicked, isNativeList(catalog))),
       isolation,
       maxTurns: parseCount(maxTurns),
       maxWallTimeSecs: minutes === null ? null : minutes * 60,

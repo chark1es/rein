@@ -4,15 +4,10 @@ import { useTranslation } from "react-i18next";
 import { SuggestInput, type Suggestion } from "@/components/ui/autocomplete";
 import { useProxy } from "@/features/proxy/proxyStore";
 import type { HarnessKind, HarnessModel } from "@/gen";
+import { isModelPlaceholder } from "@/lib/models";
 import { cn } from "@/lib/utils";
 
 import { catalogKey, refreshModels, useHarnessModels, useModels } from "./modelStore";
-
-/**
- * The alias every native list starts with: a thread on it passes no model,
- * so the harness runs on its own configuration.
- */
-export const DEFAULT_MODEL = "default";
 
 /** The label a model shows: its listed name, else its id. */
 export function modelLabel(id: string, models: readonly HarnessModel[]): string {
@@ -20,26 +15,29 @@ export function modelLabel(id: string, models: readonly HarnessModel[]): string 
 }
 
 /**
- * Suggestions for a model field: each id with the name the harness gave it,
- * so `default` reads "Default (Opus 5.5)" and a concrete model shows its name
- * beside its id.
+ * Suggestions for a model field: each id with the name the harness gave it
+ * beside it. A placeholder (an older daemon's `default` alias) is no model,
+ * so it is never suggested.
  */
 export function modelSuggestions(
   ids: readonly string[],
   models: readonly HarnessModel[],
 ): Suggestion[] {
-  return ids.map((id) => {
-    const model = models.find((candidate) => candidate.id === id);
-    const label = model?.display_name ?? undefined;
-    return label && label !== id ? { value: id, label } : id;
-  });
+  return ids
+    .filter((id) => !isModelPlaceholder(id))
+    .map((id) => {
+      const model = models.find((candidate) => candidate.id === id);
+      const label = model?.display_name ?? undefined;
+      return label && label !== id ? { value: id, label } : id;
+    });
 }
 
 /**
  * A model field fed by the daemon's detected list for one harness (or one
  * configured ACP agent). Any text is accepted: a custom alias or a model the
  * CLI does not advertise is legitimate. The form owns the value (see
- * `useModelChoice`, which starts on the harness's own default).
+ * `useModelChoice`, which starts on the model the harness reports as its
+ * default).
  */
 export function ModelField({
   id,
@@ -50,6 +48,7 @@ export function ModelField({
   onChange,
   extra = [],
   ariaLabel,
+  placeholder,
   className,
 }: {
   id?: string;
@@ -62,6 +61,8 @@ export function ModelField({
   /** More ids to offer after the detected ones (a live session's catalogue). */
   extra?: readonly string[];
   ariaLabel?: string;
+  /** The empty field's hint; "Choose a model" by default. */
+  placeholder?: string;
   className?: string;
 }) {
   const { t } = useTranslation("common");
@@ -76,10 +77,10 @@ export function ModelField({
         onValueChange={onChange}
         suggestions={modelSuggestions(ids, models)}
         showLabel={t("showSuggestions")}
-        placeholder={t("models.choose")}
+        placeholder={placeholder ?? t("models.choose")}
         mono
       />
-      <ModelStatus harness={harness} agentId={agentId} name={name} value={value} />
+      <ModelStatus harness={harness} agentId={agentId} name={name} />
     </div>
   );
 }
@@ -87,6 +88,8 @@ export function ModelField({
 /** What a model list's status line says, and whether a refresh is running. */
 export type ModelStatusLine = {
   line: { text: string; tone: "muted" | "error" } | null;
+  /** The first list is still being read: a picker shows a skeleton for it. */
+  detecting: boolean;
   /** "Routed through <profile>." for a proxy-routed harness. */
   routed: string | null;
   busy: boolean;
@@ -94,14 +97,12 @@ export type ModelStatusLine = {
 
 /**
  * The status of one detected list in words: detecting, not installed, failed
- * (with or without the last list kept), empty, what `default` means for
- * `value`, or how many models there are.
+ * (with or without the last list kept), empty, or how many models there are.
  */
 export function useModelStatus(
   harness: HarnessKind,
   agentId: string | null,
   name: string,
-  value?: string,
 ): ModelStatusLine {
   const { t } = useTranslation("common");
   const catalog = useModels((state) => state.catalogs[catalogKey(harness, agentId)]);
@@ -115,6 +116,7 @@ export function useModelStatus(
   const count = catalog?.models.length ?? 0;
 
   let line: ModelStatusLine["line"] = null;
+  const detecting = !listFailed && (!catalog || catalog.status === "detecting") && count === 0;
   if (listFailed) {
     line = { text: `${t("models.listFailed")} ${t("models.typeHint")}`, tone: "error" };
   } else if (!catalog || catalog.status === "detecting") {
@@ -135,13 +137,12 @@ export function useModelStatus(
       text: `${t("models.none", { harness: name })} ${t("models.typeHint")}`,
       tone: "muted",
     };
-  } else if (value?.trim() === DEFAULT_MODEL) {
-    line = { text: t("models.defaultFollows", { harness: name }), tone: "muted" };
   } else {
     line = { text: t("models.count", { count, harness: name }), tone: "muted" };
   }
   return {
     line,
+    detecting,
     routed: profileId ? t("models.routed", { profile: profileName ?? "CLIProxyAPI" }) : null,
     busy: catalog?.refreshing ?? false,
   };
@@ -149,25 +150,30 @@ export function useModelStatus(
 
 /**
  * One quiet line under a model field: what detection is doing or why it
- * failed, what `default` means, and a Refresh control. Refresh is never
- * disabled: the daemon runs one detection per harness however often it is
- * asked, and a click also re-reads a list whose event was missed.
+ * failed, and a Refresh control. Refresh is never disabled: the daemon runs
+ * one detection per harness however often it is asked, and a click also
+ * re-reads a list whose event was missed.
+ *
+ * `quietWhileDetecting` leaves the first read to the caller's skeleton (the
+ * model picker shows placeholder rows) instead of saying it in words.
  */
 export function ModelStatus({
   harness,
   agentId = null,
   name,
-  value,
+  quietWhileDetecting = false,
   className,
 }: {
   harness: HarnessKind;
   agentId?: string | null;
   name: string;
-  value?: string;
+  quietWhileDetecting?: boolean;
   className?: string;
 }) {
   const { t } = useTranslation("common");
-  const { line, routed, busy } = useModelStatus(harness, agentId, name, value);
+  const status = useModelStatus(harness, agentId, name);
+  const { routed, busy } = status;
+  const line = quietWhileDetecting && status.detecting ? null : status.line;
 
   return (
     <div

@@ -25,14 +25,8 @@ function catalog(overrides: Partial<HarnessModelCatalog> = {}): HarnessModelCata
     harness: "codex",
     status: "ready",
     models: [
-      {
-        id: "default",
-        display_name: "Default (Model C)",
-        description: null,
-        is_default: true,
-        efforts: [],
-      },
-      { id: "model-c", display_name: "Model C", description: null, is_default: false, efforts: [] },
+      { id: "model-b", display_name: "Model B", description: null, is_default: false, efforts: [] },
+      { id: "model-c", display_name: "Model C", description: null, is_default: true, efforts: [] },
     ],
     source: { kind: "harness" },
     fetched_at: "2026-11-28T00:00:00.000Z",
@@ -43,8 +37,10 @@ function catalog(overrides: Partial<HarnessModelCatalog> = {}): HarnessModelCata
   };
 }
 
-function status(value = "model-c") {
-  return render(<ModelStatus harness="codex" name="Codex" value={value} />);
+function status(quietWhileDetecting = false) {
+  return render(
+    <ModelStatus harness="codex" name="Codex" quietWhileDetecting={quietWhileDetecting} />,
+  );
 }
 
 describe("ModelStatus", () => {
@@ -61,14 +57,16 @@ describe("ModelStatus", () => {
     expect(screen.getByRole("status").textContent).toBe("Detecting Codex models…");
   });
 
-  it("explains what the default alias means once the list is in", () => {
+  it("leaves the first read to a skeleton when asked", () => {
+    status(true);
+    expect(screen.queryByRole("status")).toBeNull();
+    // Refresh stays.
+    expect(screen.getByRole("button", { name: "Refresh Codex models" })).toBeTruthy();
+  });
+
+  it("counts the models once the list is in", () => {
     act(() => applyCatalog(catalog()));
-    status("default");
-    expect(screen.getByRole("status").textContent).toBe(
-      "Default follows your Codex configuration.",
-    );
-    cleanup();
-    status("model-c");
+    status();
     expect(screen.getByRole("status").textContent).toBe("2 models from Codex.");
   });
 

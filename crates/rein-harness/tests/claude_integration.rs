@@ -24,6 +24,7 @@ async fn real_claude_code_round_trip() {
 
     let workspace = tempfile::tempdir().expect("tempdir");
     let spec = SessionSpec {
+        effort_named: false,
         workspace: workspace.path().to_path_buf(),
         model: "default".into(),
         runtime_mode: rein_protocol::RuntimeMode::ApprovalRequired,

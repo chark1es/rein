@@ -352,10 +352,10 @@ export async function probeAcpAgent(id: string): Promise<string | null> {
   }
 }
 
-export function resetHarnessStoreForTests(): void {
+export function resetHarnessStoreForTests(overrides: Partial<HarnessState> = {}): void {
   unsubscribeFrames?.();
   unsubscribeFrames = null;
   probeGenerations.clear();
-  state = initialState;
+  state = { ...initialState, ...overrides };
   for (const listener of listeners) listener();
 }

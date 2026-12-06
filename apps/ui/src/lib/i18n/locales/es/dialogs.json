@@ -60,9 +60,10 @@
     "acpAgents": "Agentes",
     "agentFixedNoChat": "Se ejecuta en su propia carpeta, así que no puede iniciar un chat",
     "agent": {
-      "readingModels": "Leyendo los modelos del agente…",
       "probeFailed": "{{error}} Escribe un modelo o deja `default`.",
-      "theAgent": "el agente"
+      "theAgent": "el agente",
+      "picksOwnModel": "{{name}} no indica modelos y elige el suyo.",
+      "agentPicks": "El agente elige el modelo"
     },
     "thinking": {
       "effort": "Esfuerzo",
@@ -105,7 +106,6 @@
       "where": "Dónde trabaja el agente",
       "local": "Local",
       "worktree": "Nuevo worktree",
-      "localHint": "Trabaja en tu copia de {{path}}.",
       "fromOrigin": "Desde origin",
       "fromOriginLabel": "Crear el worktree desde la rama por defecto del remoto",
       "fromOriginHint": "Primero obtiene el remoto y crea la rama desde su rama por defecto (como origin/main), para que el hilo empiece en lo que está publicado ahora. Desactivado: crea la rama desde tu copia local.",

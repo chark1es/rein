@@ -295,6 +295,16 @@ impl Harness for CodexHarness {
                 fast: spec.fast,
             },
             catalog: None,
+            configured_effort: None,
+            // A thread opened with a level carries it; a resumed conversation
+            // carries one only if rein named one on it before, which the
+            // daemon keeps with the thread across restarts.
+            effort_overridden: spec
+                .reasoning_effort
+                .as_deref()
+                .is_some_and(|effort| !effort.trim().is_empty())
+                || (spec.effort_named
+                    && spec.resume_id.as_deref().is_some_and(|id| !id.is_empty())),
         };
 
         session.handshake(&spec).await?;
@@ -329,6 +339,13 @@ pub struct CodexSession {
     settings: CodexSettings,
     /// What the current model's catalogue says it supports, once fetched.
     catalog: Option<CodexCatalog>,
+    /// The `model_reasoning_effort` Codex's config sets for this workspace,
+    /// read when the thread opens; what an untouched level means here.
+    configured_effort: Option<String>,
+    /// Whether this thread may be carrying a level rein named (sent on a
+    /// turn, given at open, or from an earlier session). Until it is, a turn
+    /// with no level names none and Codex applies its own config.
+    effort_overridden: bool,
 }
 
 /// The per-model options Codex's `model/list` advertised.
@@ -555,6 +572,11 @@ impl CodexSession {
             lock(&self.shared).turns.truncate(position);
         }
 
+        // What an untouched level means for this thread: Codex's configured
+        // effort for its workspace. Best effort; with none, the model's own
+        // default stands in when a level must be restored.
+        self.configured_effort = self.read_configured_effort(&spec.workspace).await;
+
         // The model catalogue says which efforts and speed tiers this thread
         // can actually use. A failed fetch leaves it unknown; the adapter then
         // does not guess, and the thread keeps its requested values.
@@ -588,6 +610,21 @@ impl CodexSession {
             });
         }
         Ok(())
+    }
+
+    /// The `model_reasoning_effort` Codex's config sets as seen from
+    /// `workspace` (project layers included), or `None` when it sets none or
+    /// the read fails or is slow.
+    async fn read_configured_effort(&mut self, workspace: &Path) -> Option<String> {
+        let read = tokio::time::timeout(
+            CONFIG_READ_TIMEOUT,
+            self.request("config/read", json!({ "cwd": workspace.to_string_lossy() })),
+        )
+        .await;
+        match read {
+            Ok(Ok(result)) => crate::models::codex_config_effort(&result),
+            _ => None,
+        }
     }
 
     /// Reads `model/list` and records what the current model supports.
@@ -791,9 +828,16 @@ impl HarnessSession for CodexSession {
         Some(crate::SessionControls {
             modes: base.modes,
             models: (!catalog.models.is_empty()).then(|| catalog.models.clone()),
-            // Codex applies the model per turn; the thread's own value is the
-            // one to show, so there is no separate restored model to report.
-            current_model: None,
+            // A thread that names no model runs whatever Codex's config
+            // resolved at startup (the `model` its `thread/start` reply
+            // names), which can differ from model/list's own pick: that is
+            // reported, so the daemon shows and prices it (never selects it).
+            // A named model is the thread's own value, so nothing is reported.
+            current_model: if model_argument(&self.settings.model).is_none() {
+                lock(&self.shared).model.clone()
+            } else {
+                None
+            },
             // `default` is Codex's own "let the CLI pick" alias; a turn omits
             // the model field for it.
             default_models: vec!["default".to_string()],
@@ -833,17 +877,17 @@ impl HarnessSession for CodexSession {
         // The turn carries the thread's current settings: a switch made
         // between turns is in effect from this prompt on, without restarting
         // the conversation.
-        let default_effort = self
-            .catalog
-            .as_ref()
-            .and_then(|catalog| catalog.default_effort.clone());
-        let params = turn_params(
-            &self.settings,
-            default_effort.as_deref(),
-            thread_id,
-            turn_input,
+        let restore = untouched_effort(
+            self.effort_overridden,
+            self.configured_effort.as_deref(),
+            self.catalog.as_ref(),
         );
+        let params = turn_params(&self.settings, restore.as_deref(), thread_id, turn_input);
+        let names_effort = params.get("effort").is_some();
         let result = self.request("turn/start", params).await?;
+        if names_effort {
+            self.effort_overridden = true;
+        }
 
         if let Some(turn_id) = result["turn"]["id"].as_str() {
             let mut shared = lock(&self.shared);
@@ -1425,14 +1469,50 @@ fn entry_offers_fast(entry: &Value) -> bool {
             .is_some_and(|tiers| tiers.iter().any(|tier| tier == "fast"))
 }
 
+/// How long the session's best-effort `config/read` may take.
+const CONFIG_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The level a turn with no level of its own must name, if any.
+///
+/// Codex keeps a level named on a turn for later turns, so leaving the field
+/// out is only right while the thread carries none rein named: then Codex
+/// applies its own config, as the person left it. Once one was named, a turn
+/// with no level restores what an untouched thread runs: the configured
+/// `model_reasoning_effort` when the current model takes it (Codex falls back
+/// for a model that does not), else the model's own default.
+fn untouched_effort(
+    overridden: bool,
+    configured: Option<&str>,
+    catalog: Option<&CodexCatalog>,
+) -> Option<String> {
+    if !overridden {
+        return None;
+    }
+    let offered = |level: &str| {
+        catalog.is_none_or(|catalog| {
+            catalog.efforts.is_empty()
+                || catalog
+                    .efforts
+                    .iter()
+                    .any(|value| value.eq_ignore_ascii_case(level))
+        })
+    };
+    configured
+        .map(str::trim)
+        .filter(|level| !level.is_empty() && offered(level))
+        .map(str::to_owned)
+        .or_else(|| catalog.and_then(|catalog| catalog.default_effort.clone()))
+}
+
 /// The `turn/start` parameters for one prompt.
 ///
 /// Codex applies model, approval policy, sandbox, effort and service tier per
 /// turn ("this turn and subsequent turns"), so a live thread switch is a field
-/// change here and nothing more.
+/// change here and nothing more. `restore_effort` is the level to name when the
+/// thread has none of its own (see [`untouched_effort`]).
 fn turn_params(
     settings: &CodexSettings,
-    default_effort: Option<&str>,
+    restore_effort: Option<&str>,
     thread_id: String,
     input: Vec<Value>,
 ) -> Value {
@@ -1450,12 +1530,12 @@ fn turn_params(
     if let Some(model) = model_argument(&settings.model) {
         params["model"] = Value::String(model.to_string());
     }
-    // An unset effort returns the model to its own default explicitly; simply
-    // omitting the field would keep the previous turn's override.
+    // An unset effort is named only to undo an earlier override; omitting the
+    // field would keep it.
     if let Some(effort) = settings
         .effort
         .as_deref()
-        .or(default_effort)
+        .or(restore_effort)
         .map(str::trim)
         .filter(|effort| !effort.is_empty())
     {
@@ -1761,6 +1841,8 @@ mod tests {
                 fast: false,
             },
             catalog: None,
+            configured_effort: None,
+            effort_overridden: false,
         }
     }
 
@@ -2057,10 +2139,127 @@ done
         assert_eq!(params["serviceTierForTurn"], "default");
         assert_eq!(params["sandboxPolicy"]["type"], "readOnly");
 
-        // With no thread override the model's own default is sent explicitly:
+        // A level to restore (after an earlier override) is named explicitly:
         // omitting the field would keep the previous turn's effort.
         let params = turn_params(&settings, Some("medium"), "thread-1".into(), vec![]);
         assert_eq!(params["effort"], "medium");
+    }
+
+    fn catalog_with(efforts: &[&str], default_effort: Option<&str>) -> CodexCatalog {
+        CodexCatalog {
+            models: vec!["test".into()],
+            listed: true,
+            efforts: efforts.iter().map(|level| (*level).into()).collect(),
+            default_effort: default_effort.map(str::to_owned),
+            fast: false,
+            fast_by_model: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn an_untouched_level_is_left_to_codex_until_one_was_named() {
+        let catalog = catalog_with(&["low", "high"], Some("low"));
+        // Never overridden: nothing is named, so config.toml applies.
+        assert_eq!(untouched_effort(false, Some("high"), Some(&catalog)), None);
+        // After an override: back to the configured level, else the model's.
+        assert_eq!(
+            untouched_effort(true, Some("high"), Some(&catalog)).as_deref(),
+            Some("high")
+        );
+        assert_eq!(
+            untouched_effort(true, None, Some(&catalog)).as_deref(),
+            Some("low")
+        );
+        assert_eq!(untouched_effort(true, None, None), None);
+    }
+
+    #[test]
+    fn a_restored_level_is_one_the_current_model_takes() {
+        // config.toml says `xhigh`, which this model does not offer: Codex
+        // falls back to the model's own default, so that is restored.
+        let catalog = catalog_with(&["low", "medium"], Some("medium"));
+        assert_eq!(
+            untouched_effort(true, Some("xhigh"), Some(&catalog)).as_deref(),
+            Some("medium")
+        );
+        // Matched case-insensitively, in the model's spelling or not.
+        assert_eq!(
+            untouched_effort(true, Some("LOW"), Some(&catalog)).as_deref(),
+            Some("LOW")
+        );
+        // A model whose levels are unknown keeps the configured one.
+        let unknown = catalog_with(&[], None);
+        assert_eq!(
+            untouched_effort(true, Some("xhigh"), Some(&unknown)).as_deref(),
+            Some("xhigh")
+        );
+    }
+
+    /// A live session whose writes go to a scripted app-server that answers
+    /// every request with `{}` and reports each `turn/start`'s params.
+    fn scripted_session() -> (CodexSession, mpsc::UnboundedReceiver<Value>) {
+        let (stdin_tx, mut stdin_rx) = mpsc::channel::<Vec<u8>>(16);
+        let (turns_tx, turns_rx) = mpsc::unbounded_channel();
+        let mut session = closed_session();
+        session.stdin_tx = Some(stdin_tx);
+        session.shared = Arc::new(Mutex::new({
+            let mut shared = SharedState::new();
+            shared.session_id = Some("thread_test".into());
+            shared
+        }));
+        let pending = session.pending.clone();
+        tokio::spawn(async move {
+            while let Some(bytes) = stdin_rx.recv().await {
+                let frame: Value = serde_json::from_slice(&bytes).expect("a JSON frame");
+                if frame["method"] == "turn/start" {
+                    let _ = turns_tx.send(frame["params"].clone());
+                }
+                if let Some(sender) = lock(&pending).remove(&id_key(&frame["id"])) {
+                    let _ = sender.send(Ok(json!({})));
+                }
+            }
+        });
+        (session, turns_rx)
+    }
+
+    #[tokio::test]
+    async fn an_untouched_thread_runs_codexs_configured_level_end_to_end() {
+        let (mut session, mut turns) = scripted_session();
+        // config.toml says `high`; model/list says this model defaults to `low`.
+        session.configured_effort = Some("high".into());
+        session.catalog = Some(CodexCatalog {
+            models: vec!["test".into()],
+            listed: true,
+            efforts: vec!["low".into(), "high".into()],
+            default_effort: Some("low".into()),
+            fast: false,
+            fast_by_model: BTreeMap::new(),
+        });
+        let input = |text: &str| UserInput {
+            text: text.into(),
+            attachments: Vec::new(),
+        };
+
+        // Untouched: no level is named, so Codex runs `high` from its config.
+        session.send(input("one")).await.expect("sent");
+        let first = turns.recv().await.expect("a turn");
+        assert!(first.get("effort").is_none(), "{first}");
+
+        // Picked: named.
+        session
+            .set_reasoning_effort(Some("low"))
+            .await
+            .expect("level set");
+        session.send(input("two")).await.expect("sent");
+        assert_eq!(turns.recv().await.expect("a turn")["effort"], "low");
+
+        // Cleared again: the configured level is restored, not model/list's.
+        session
+            .set_reasoning_effort(None)
+            .await
+            .expect("level cleared");
+        session.send(input("three")).await.expect("sent");
+        assert_eq!(turns.recv().await.expect("a turn")["effort"], "high");
     }
 
     #[test]

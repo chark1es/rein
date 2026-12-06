@@ -122,19 +122,13 @@ function summary(overrides: Partial<ThreadSummary> = {}): ThreadSummary {
   };
 }
 
-/** Codex as the daemon detected it: its `default` alias, then its models. */
+/** Codex as the daemon detected it: its models, its own default marked. */
 const CODEX: HarnessModelCatalog = {
   harness: "codex",
   status: "ready",
   models: [
-    {
-      id: "default",
-      display_name: "Default (Model C)",
-      description: null,
-      is_default: true,
-      efforts: [],
-    },
-    { id: "model-c", display_name: "Model C", description: null, is_default: false, efforts: [] },
+    { id: "model-c", display_name: "Model C", description: null, is_default: true, efforts: [] },
+    { id: "model-d", display_name: "Model D", description: null, is_default: false, efforts: [] },
   ],
   source: { kind: "harness" },
   fetched_at: "2026-11-28T00:00:00.000Z",
@@ -180,9 +174,8 @@ describe("HarnessSwitch", () => {
     openSwitch();
     // Only the other installed harness is offered.
     expect(screen.queryByRole("group", { name: "Claude Code" })).toBeNull();
-    fireEvent.click(screen.getByRole("option", { name: /Default \(Model C\)/ }));
-    // The `default` alias names no model: the target runs on its own default.
-    expect(mock.switchThreadHarness).toHaveBeenCalledWith("th_1", "codex", "default", null);
+    fireEvent.click(screen.getByRole("option", { name: /Model C/ }));
+    expect(mock.switchThreadHarness).toHaveBeenCalledWith("th_1", "codex", "model-c", null);
     await waitFor(() =>
       expect(mock.pushToast).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -205,12 +198,14 @@ describe("HarnessSwitch", () => {
     expect(dialog.textContent).not.toContain("summary");
   });
 
-  it("lists what the target detected, its default first", () => {
+  it("lists what the target detected, with no Default placeholder", () => {
     render(<HarnessSwitch summary={summary()} />);
     openSwitch();
     const models = modelsUnder("Codex");
-    expect(models[0]).toContain("Default (Model C)");
-    expect(models[1]).toContain("Model C");
+    expect(models).toHaveLength(2);
+    expect(models[0]).toContain("Model C");
+    expect(models[1]).toContain("Model D");
+    expect(models.join(" ")).not.toContain("Default");
   });
 
   it("follows the target's list when it arrives after the panel opened", () => {
@@ -222,7 +217,7 @@ describe("HarnessSwitch", () => {
     act(() => {
       resetModelStoreForTests({ catalogs: { codex: CODEX }, loaded: true });
     });
-    expect(modelsUnder("Codex")[0]).toContain("Default (Model C)");
+    expect(modelsUnder("Codex")[0]).toContain("Model C");
   });
 
   it("switches with a typed model id when nothing is detected for the target", () => {
@@ -234,6 +229,48 @@ describe("HarnessSwitch", () => {
     });
     fireEvent.click(screen.getByRole("option", { name: /Use “my-model”/ }));
     expect(mock.switchThreadHarness).toHaveBeenCalledWith("th_1", "codex", "my-model", null);
+  });
+
+  it("moves the thread to an agent that names no models, with no model", async () => {
+    mock.switchThreadHarness.mockResolvedValueOnce({ ok: true, dropped: [] });
+    mock.agents = [{ id: "solo", name: "Solo", installed: true, models: [] }];
+    // Its list was read successfully and is empty.
+    resetModelStoreForTests({
+      catalogs: {
+        codex: CODEX,
+        "acp:solo": { ...CODEX, harness: "acp", agent_id: "solo", models: [] },
+      },
+      loaded: true,
+    });
+    render(<HarnessSwitch summary={summary()} />);
+    const dialog = openSwitch();
+    expect(dialog.textContent).toContain("ACP · Solo names no models and picks its own.");
+    expect(dialog.textContent).not.toContain("ACP · Solo listed no models yet");
+    fireEvent.click(screen.getByRole("button", { name: "Use ACP · Solo" }));
+    await waitFor(() =>
+      expect(mock.switchThreadHarness).toHaveBeenCalledWith("th_1", "acp", "default", "solo"),
+    );
+  });
+
+  it("offers no such action for an agent whose list failed", () => {
+    mock.agents = [{ id: "solo", name: "Solo", installed: true, models: [] }];
+    resetModelStoreForTests({
+      catalogs: {
+        codex: CODEX,
+        "acp:solo": {
+          ...CODEX,
+          harness: "acp",
+          agent_id: "solo",
+          status: "error",
+          error: "handshake failed",
+          models: [],
+        },
+      },
+      loaded: true,
+    });
+    render(<HarnessSwitch summary={summary()} />);
+    openSwitch();
+    expect(screen.queryByRole("button", { name: "Use ACP · Solo" })).toBeNull();
   });
 
   it("lists an ACP target's own models, never a sibling agent's", () => {

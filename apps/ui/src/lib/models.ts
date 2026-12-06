@@ -1,5 +1,23 @@
 import type { HarnessKind } from "@/gen";
 
+/**
+ * The model id that tells the daemon to pass the harness no model, so the
+ * harness resolves its own configuration when the session starts. It is a
+ * wire value, never offered in a picker and never a model rein names.
+ */
+export const HARNESS_DEFAULT_MODEL = "default";
+
+/**
+ * Whether `id` is a placeholder rather than a model: blank, or the `default`
+ * alias an older daemon listed first (and an older thread may still carry).
+ * Pickers never offer one; the daemon still runs a thread on one on the
+ * harness's own configuration.
+ */
+export function isModelPlaceholder(id: string): boolean {
+  const trimmed = id.trim();
+  return trimmed === "" || trimmed.toLowerCase() === "default";
+}
+
 /** What a harness can reason with, as its own CLI names it. */
 export type ThinkingSupport = {
   /** Short label for the kind of control the harness offers. */

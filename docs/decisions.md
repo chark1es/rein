@@ -4510,3 +4510,74 @@ but the review question is what the agent changed, and the daemon's counts alrea
 endings); normalising endings in the daemon (the editor and Revert need the real bytes); keeping
 the regex tokenizer with more rules (every language would need its own); a second highlighter
 such as Shiki (another large dependency for grammars the bundle already has).
+
+## ADR-081: Pickers offer no "Default" placeholder; they start on the model the harness reports
+
+Every native model list used to start with a `default` alias row ("Default (Opus 5.5)"), and
+every reasoning column with a "Default" level. A thread on either passed no model or level, so
+the harness's own configuration decided. People read both as rein inventing an option, and
+T3 Code offers neither.
+
+Detection now drops the alias and marks `is_default` on the concrete model the harness itself
+would run: the model Claude Code's alias resolves to (by id or by its `resolvedModel`), Codex's
+configured `model` (else `model/list`'s `isDefault`), OpenCode's configured model, an ACP
+session's `currentModelId`. A configured model the list does not name is added, so the mark
+always points at a row. `HarnessModel.default_effort` carries the level a model runs at when
+none is named (Codex's `defaultReasoningEffort`, an ACP agent's opening thought level), and a
+configured agent's probe now stores the model and level its session opened on. Pickers start
+on the marked model (else the first) and on its default level; rein still never names a model
+or a level itself.
+
+What a probe reports is not always what a session runs. Claude Code's alias resolves to its
+built-in pick whatever is configured (checked on 2.1.333: neither `ANTHROPIC_MODEL` nor a
+settings `model` moves it), so the probe marks `ANTHROPIC_MODEL`, else the user settings'
+`model`, ahead of it; a model set only in a project's settings cannot be seen from a probe.
+Codex's `config/read` `model_reasoning_effort` likewise outranks `model/list`'s per-model
+default. So "untouched" is decided once, from what the person did, and holds end to end: a
+shown default is only a label. An untouched model is sent as the `default` placeholder and an
+untouched level not at all, and nothing downstream fills either in: the adapters pass no model
+for the placeholder, and the Codex adapter names no `effort` on a turn until the thread carries
+a level rein named (picked, given at start, or from an earlier session). Codex keeps a named
+level for later turns, so clearing one restores the workspace's configured
+`model_reasoning_effort` (read with `config/read` and the thread's `cwd`), else the model's own
+default. The harness's own list is decided by its catalogue source, not by whether it marks a
+default: an untouched OpenCode list that names none still sends the placeholder, so a workspace
+config applies. Only a proxy catalogue, which has no configuration behind it, sends the model
+it shows. Saved forms keep what they stored: a scheduled task's untouched model field saves its
+stored value, placeholder included. A configured agent that names no models is chosen as it is
+("Agent picks the model"), from a new thread, a thread's picker or a new scheduled task, and
+sends no model.
+
+The person's selection and what a harness reports are two fields, persisted apart. The thread
+row's `model` and `reasoning_effort` are only ever the selection (the `default` placeholder and
+no level while untouched); `reported_model` is what a session said it runs instead (an ACP
+agent's current model on a thread left on its default, or a resumed agent that kept its own
+model), cleared when the selection changes or the harness switches. Only the selection is sent:
+on start, on resume and when a session's settings are reconciled. A report feeds display (the
+summary's `reported_model`) and pricing only, so a later session that opens on another model is
+never switched back to an old report. The one rule for reading them: whatever describes what
+runs (the label, pricing, rate-limit records and their provider lookup, failover, the levels a
+model offers and a new level's check) reads the running model, the report else the selection;
+whatever is sent to a harness reads the selection. Codex reports the model its `thread/start`
+reply names for a thread that names none, since its config can choose another model than
+`model/list` prefers. `effort_named` records whether rein ever named a level on
+the provider conversation a thread resumes (a level set, even if cleared since; unknown for an
+older row, which named one every turn); the daemon hands it to the session, and the Codex
+adapter restores the configured level on a resumed conversation only when it holds, so
+"untouched" survives restarts and resumes. A restored level must be one the current model takes,
+else the model's own default.
+
+The wire keeps working for what already exists: every adapter still treats a blank or
+`default` model as "pass none", the daemon still accepts it from an older client, a cached list
+an older daemon wrote is dropped on load and detected again, and a thread left on `default` is shown on
+the model the harness reports as its default.
+
+Trade-off: a thread started on an untouched form follows the harness's configuration (a later
+edit moves it), while one whose model or level the person picked keeps that choice. The shown
+default is the best the probe can tell; when only a project's settings set a model, the label
+can differ from what runs, but what runs is still the person's own configuration.
+
+Rejected: hiding the alias only in the UI (the label was the only place its resolution lived);
+pre-selecting a level rein chose when the CLI names none (a guessed default is a hard-coded
+one).
+

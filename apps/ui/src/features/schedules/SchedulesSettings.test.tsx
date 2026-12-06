@@ -3,8 +3,16 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { resetHarnessStoreForTests } from "@/features/harnesses/harnessStore";
 import { resetModelStoreForTests } from "@/features/models/modelStore";
-import type { HarnessModelCatalog, ResponseBody, ScheduleRun, ScheduleTask } from "@/gen";
+import type {
+  AcpAgent,
+  HarnessModelCatalog,
+  ResponseBody,
+  ScheduleDraft,
+  ScheduleRun,
+  ScheduleTask,
+} from "@/gen";
 import { protoError, ReinRequestError } from "@/lib/client/errors";
 import { getState, store } from "@/lib/store/appStore";
 
@@ -172,7 +180,7 @@ describe("scheduled tasks settings", () => {
         id,
         display_name: null,
         description: null,
-        is_default: id === "default",
+        is_default: id === "m-main",
         efforts: [],
       })),
       source: { kind: "harness" },
@@ -197,9 +205,117 @@ describe("scheduled tasks settings", () => {
     expect(field().value).toBe("");
     // The list arrives after the editor opened: the untouched field follows it.
     act(() => {
-      resetModelStoreForTests({ catalogs: { claude_code: claude(["default", "m"], 1) } });
+      resetModelStoreForTests({ catalogs: { claude_code: claude(["m", "m-main"], 1) } });
     });
-    expect(field().value).toBe("default");
+    expect(field().value).toBe("m-main");
+  });
+
+  it("keeps a stored model on a prompt-only edit, for an agent that picks its own", async () => {
+    const solo: AcpAgent = {
+      id: "solo",
+      name: "Solo",
+      command: "solo",
+      env: {},
+      working_dir: { kind: "thread_workspace" },
+      installed: true,
+      path: "/usr/bin/solo",
+      models: [],
+      modes: [],
+      efforts: [],
+    };
+    resetHarnessStoreForTests({ agents: [solo], agentsLoaded: true, loaded: true });
+    // The agent's list is in, and names no models.
+    resetModelStoreForTests({
+      catalogs: {
+        "acp:solo": {
+          harness: "acp",
+          agent_id: "solo",
+          status: "ready",
+          models: [],
+          source: { kind: "harness" },
+          fetched_at: "2026-11-28T00:00:00.000Z",
+          error: null,
+          refreshing: false,
+          revision: 1,
+        },
+      },
+      loaded: true,
+    });
+    const saved: ScheduleDraft[] = [];
+    const stored = task({ harness: "acp", agent_id: "solo", model: "default" });
+    setSchedulesRequesterForTests((request) => {
+      if (request.type === "list_schedules") return ok({ type: "schedules", tasks: [stored] });
+      if (request.type === "update_schedule" || request.type === "create_schedule") {
+        saved.push(request.task);
+        return ok({ type: "schedule_task", task: { ...stored, ...request.task } });
+      }
+      return ok({ type: "ack" });
+    });
+    render(<SchedulesSettings />);
+
+    await screen.findByText("Nightly review");
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Edit Nightly review" }));
+    });
+    fireEvent.change(screen.getByLabelText("Prompt"), { target: { value: "Review again." } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Save task" }));
+    });
+    // Saved, with the model it had: no "Choose a model" error.
+    expect(screen.queryByText(/Choose a model/)).toBeNull();
+    expect(saved).toHaveLength(1);
+    expect(saved[0]).toMatchObject({ model: "default", prompt: "Review again." });
+    resetHarnessStoreForTests();
+  });
+
+  it("keeps a stored model on a prompt-only edit, whatever the list now shows", async () => {
+    // Claude Code is now routed through a proxy, whose catalogue would show
+    // its first model; the person did not touch the model field.
+    resetModelStoreForTests({
+      catalogs: {
+        claude_code: {
+          harness: "claude_code",
+          status: "ready",
+          models: [
+            {
+              id: "routed-a",
+              display_name: null,
+              description: null,
+              is_default: false,
+              efforts: [],
+            },
+          ],
+          source: { kind: "proxy", profile_id: "proxy_a" },
+          fetched_at: "2026-11-28T00:00:00.000Z",
+          error: null,
+          refreshing: false,
+          revision: 1,
+        },
+      },
+      loaded: true,
+    });
+    const saved: ScheduleDraft[] = [];
+    const stored = task({ model: "default" });
+    setSchedulesRequesterForTests((request) => {
+      if (request.type === "list_schedules") return ok({ type: "schedules", tasks: [stored] });
+      if (request.type === "update_schedule") {
+        saved.push(request.task);
+        return ok({ type: "schedule_task", task: { ...stored, ...request.task } });
+      }
+      return ok({ type: "ack" });
+    });
+    render(<SchedulesSettings />);
+
+    await screen.findByText("Nightly review");
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Edit Nightly review" }));
+    });
+    fireEvent.change(screen.getByLabelText("Prompt"), { target: { value: "Review again." } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Save task" }));
+    });
+    expect(saved).toHaveLength(1);
+    expect(saved[0]).toMatchObject({ model: "default", prompt: "Review again." });
   });
 
   it("defaults a new task to the daemon's time zone, not this device's", async () => {

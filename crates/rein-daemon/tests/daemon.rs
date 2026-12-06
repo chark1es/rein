@@ -3487,7 +3487,8 @@ async fn harness_models_are_served_from_cache_and_pushed_when_detected() {
     .await
     .expect("models detected");
     let ids: Vec<&str> = ready.models.iter().map(|model| model.id.as_str()).collect();
-    assert_eq!(ids, ["default", "fake-model"]);
+    // No `default` placeholder row: the harness's own default model is marked.
+    assert_eq!(ids, ["fake-model"]);
     assert!(ready.models[0].is_default);
     assert_eq!(ready.source, rein_protocol::HarnessModelSource::Harness);
 
@@ -3505,7 +3506,7 @@ async fn harness_models_are_served_from_cache_and_pushed_when_detected() {
         panic!("unexpected response: {again:?}");
     };
     assert_eq!(catalogs[0].status, rein_protocol::HarnessModelStatus::Ready);
-    assert_eq!(catalogs[0].models.len(), 2);
+    assert_eq!(catalogs[0].models.len(), 1);
     daemon.stop().await;
 }
 
@@ -3550,7 +3551,7 @@ async fn a_1_2_client_reads_one_harness_on_this_host_as_a_flat_list() {
         panic!("unexpected response: {response:?}");
     };
     assert_eq!(catalogs.len(), 1);
-    assert_eq!(models, ["default", "fake-model"]);
+    assert_eq!(models, ["fake-model"]);
 
     // A harness this build does not run has no list (it is not an error).
     let response = client

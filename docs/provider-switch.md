@@ -6,11 +6,18 @@ session there and continues from a bounded handoff of the conversation.
 
 ## Where it is offered
 
+- **The composer's model picker.** As in T3 Code, the rail lists every built-in
+  harness and configured ACP agent. Picking a model under another one asks
+  first (**Switch to Codex?**, saying the next turn starts a new session from a
+  handoff), then switches the thread with that model. A harness that is not
+  installed is shown dimmed with the reason; while a turn runs or messages are
+  queued every other provider is dimmed with "Switch providers once the turn
+  ends and nothing is queued." A refusal from the daemon is shown as a toast.
 - **The thread header.** The harness name beside the title is a control. It
   opens one compact list, like the composer's model control: each other harness
   installed on that host and each configured ACP agent is a group of its models,
-  under one search. Pick a model and the thread switches to it (a harness's
-  `Default` row passes no model, so it runs on its own configuration). To use a
+  under one search. Pick a model and the thread switches to it. There is no
+  `Default` row: the harness's own default model is listed like any other. To use a
   model a harness does not list, type its id into the search and pick
   **Use "…"** under that harness. A harness that has listed no models yet is
   named under the list. A refused switch keeps the list open with the reason.

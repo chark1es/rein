@@ -2628,6 +2628,8 @@ fn idle_thread_meta(
         title_source: crate::journal::TitleSource::Prompt,
         workspace_path: workspace.display().to_string(),
         model: "fake-model".into(),
+        reported_model: None,
+        effort_named: Some(false),
         runtime_mode: RuntimeMode::ApprovalRequired,
         reasoning_effort: None,
         fast: false,

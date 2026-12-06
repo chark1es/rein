@@ -3,9 +3,11 @@ import { type KeyboardEvent, type ReactNode, useEffect, useRef, useState } from 
 import { useTranslation } from "react-i18next";
 
 import { HarnessIcon } from "@/components/thread/HarnessIcon";
+import { Button } from "@/components/ui/button";
 import { Kbd, shortcut } from "@/components/ui/kbd";
 import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from "@/components/ui/popover";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
+import { Skeleton } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
 import type { HarnessKind } from "@/gen";
 import { effortLabel } from "@/lib/threadControls";
@@ -37,6 +39,14 @@ export type ModelProvider = {
   /** It cannot be chosen here; `disabledHint` says why. */
   disabled?: boolean;
   disabledHint?: string;
+  /** Its first list is still being read: placeholder rows stand in for it. */
+  loading?: boolean;
+  /**
+   * It names no models and picks its own (a configured agent that lists
+   * none): this sentence stands where the list would, and the provider is
+   * chosen as it is, with no model (`onPick` gets `""`).
+   */
+  picksOwnModel?: string;
   /** Under the list while this provider is shown: detection status, Refresh. */
   status?: ReactNode;
 };
@@ -55,9 +65,13 @@ const SHORTCUTS = 9;
  * the reasoning levels of the chosen model, and the speed tier.
  *
  * Browsing another harness's tab changes nothing; picking one of its models
- * chooses that harness and model together. A level or speed change applies
- * at once and leaves the panel open; a model pick closes it unless `onPick`
- * returns (or resolves to) `false`.
+ * chooses that harness and model together (on a new-thread draft), or moves
+ * the thread there (in a thread, after a confirmation). A level or speed
+ * change applies at once and leaves the panel open; a model pick closes it
+ * unless `onPick` returns (or resolves to) `false`.
+ *
+ * There is no "Default" row or level: the caller starts on the model and the
+ * level the harness itself reports as its defaults.
  */
 export function ModelSelector({
   providers,
@@ -69,10 +83,10 @@ export function ModelSelector({
   efforts,
   effort,
   onEffort,
-  defaultHint,
   fast,
   label,
   placeholder,
+  loading = false,
   allowCustom = true,
   disabled = false,
   side = "top",
@@ -90,16 +104,16 @@ export function ModelSelector({
   onBrowse?: (provider: string) => void;
   /** The levels the chosen model offers. */
   efforts: readonly string[];
-  /** The chosen level; `null` leaves it to the harness. */
+  /** The chosen level; `null` while none is (nothing is checked). */
   effort: EffortLevel;
-  onEffort: (level: EffortLevel) => void;
-  /** The Default level's tooltip. */
-  defaultHint?: string;
+  onEffort: (level: string) => void;
   fast?: FastControl;
   /** Accessible name of the trigger and the panel. */
   label: string;
   /** The trigger's text while no model is chosen. */
   placeholder?: string;
+  /** Nothing is chosen yet because the harnesses are still being read. */
+  loading?: boolean;
   allowCustom?: boolean;
   disabled?: boolean;
   side?: "top" | "bottom";
@@ -290,9 +304,13 @@ export function ModelSelector({
       >
         <span className="sr-only">{`${label}: `}</span>
         {current ? <HarnessIcon harness={current.harness} className="size-3.5" /> : null}
-        <span className={cn("min-w-0 truncate", !(value && current) && "text-muted-foreground")}>
-          {modelName}
-        </span>
+        {loading && !(value && current) ? (
+          <Skeleton className="h-3 w-24" data-model-selector-loading="" />
+        ) : (
+          <span className={cn("min-w-0 truncate", !(value && current) && "text-muted-foreground")}>
+            {modelName}
+          </span>
+        )}
         {effort !== null ? (
           <span className="shrink-0 font-normal text-fg-3">{effortLabel(effort)}</span>
         ) : null}
@@ -395,6 +413,30 @@ export function ModelSelector({
                       : t("composer:picker.noFavorites")}
                   </p>
                 )
+              ) : shown?.loading && shown.groups.every((group) => group.options.length === 0) ? (
+                <ListSkeleton label={t("composer:picker.loadingModels", { provider: shown.label })}>
+                  {shown.status ? (
+                    <div className="mt-auto shrink-0 border-t border-border px-2.5 py-1.5">
+                      {shown.status}
+                    </div>
+                  ) : null}
+                </ListSkeleton>
+              ) : shown?.picksOwnModel &&
+                shown.groups.every((group) => group.options.length === 0) ? (
+                <div className="m-auto flex max-w-64 flex-col items-center gap-2 px-4 text-center">
+                  <p className="m-0 text-xs text-muted-foreground">{shown.picksOwnModel}</p>
+                  {shown.key === provider ? null : (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      disabled={shown.disabled === true}
+                      onClick={() => void pick(shown.key, "", "harness")}
+                    >
+                      {t("composer:picker.useProvider", { provider: shown.label })}
+                    </Button>
+                  )}
+                </div>
               ) : shown ? (
                 <>
                   <ModelPickerList
@@ -437,7 +479,7 @@ export function ModelSelector({
             </div>
           </div>
 
-          {/* The chosen model's reasoning levels; Default leaves it to the harness. */}
+          {/* The chosen model's reasoning levels, as its harness names them. */}
           <div className="flex min-h-0 w-48 shrink-0 flex-col border-s border-border phone:w-auto phone:border-s-0 phone:border-t">
             <div className="flex h-9 shrink-0 items-center gap-2 border-b border-border px-3">
               <span className="text-xs font-medium text-muted-foreground">
@@ -450,13 +492,6 @@ export function ModelSelector({
                 aria-label={t("composer:controls.effort")}
                 className="m-0 flex min-h-0 min-w-0 flex-col gap-px overflow-y-auto border-0 p-1 phone:flex-row phone:flex-wrap"
               >
-                <LevelButton
-                  checked={effort === null}
-                  title={defaultHint}
-                  onClick={() => onEffort(null)}
-                >
-                  {t("common:default")}
-                </LevelButton>
                 {levels.map((level) => (
                   <LevelButton
                     key={level}
@@ -542,14 +577,34 @@ function RailButton({
   );
 }
 
+/**
+ * Placeholder rows while a provider's first list is read, in the list's own
+ * shape, so the panel does not jump when the models arrive.
+ */
+function ListSkeleton({ label, children }: { label: string; children?: ReactNode }) {
+  return (
+    <div className="flex min-h-0 flex-1 flex-col" role="status" aria-label={label} aria-busy>
+      <div className="flex h-9 shrink-0 items-center gap-2 border-b border-border px-3">
+        <Skeleton className="h-3 w-32" />
+      </div>
+      <div className="flex flex-col gap-px p-1">
+        {["w-36", "w-28", "w-40", "w-24"].map((width) => (
+          <div key={width} className="flex h-8 items-center px-2.5">
+            <Skeleton className={cn("h-3", width)} />
+          </div>
+        ))}
+      </div>
+      {children}
+    </div>
+  );
+}
+
 function LevelButton({
   checked,
-  title,
   onClick,
   children,
 }: {
   checked: boolean;
-  title?: string | undefined;
   onClick: () => void;
   children: ReactNode;
 }) {
@@ -557,7 +612,6 @@ function LevelButton({
     <button
       type="button"
       aria-pressed={checked}
-      title={title}
       onClick={onClick}
       className="flex h-8 items-center gap-2 rounded-md px-2.5 text-start text-sm text-fg hover:bg-hover focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-ring phone:h-9"
     >

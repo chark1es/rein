@@ -3263,6 +3263,7 @@ impl ThreadRecord {
             }),
             branch: self.branch.clone(),
             model: self.meta.model.clone(),
+            reported_model: self.meta.reported_model.clone(),
             runtime_mode: self.meta.runtime_mode,
             reasoning_effort: self.meta.reasoning_effort.clone(),
             reasoning_efforts: self.advertised_efforts.clone().unwrap_or_default(),
@@ -3548,7 +3549,7 @@ impl ThreadRecord {
             turn_id: turn_id.clone(),
             item_id: item_id.clone(),
             text: String::new(),
-            model: self.meta.model.clone(),
+            model: self.meta.running_model().to_owned(),
             messages_ended: 0,
             seen_tools: HashSet::new(),
             usage: Usage::default(),
@@ -4913,10 +4914,11 @@ impl ThreadManager {
         let _ = self.inner.reported_efforts.set(source);
     }
 
-    /// The levels the selected model is known to offer: an ACP thread reads
-    /// its configured agent's catalogue, any other harness its detected list.
+    /// The levels the model the thread runs is known to offer (what its
+    /// session reported running, else its selection): an ACP thread reads its
+    /// configured agent's catalogue, any other harness its detected list.
     fn model_efforts(&self, meta: &ThreadMeta) -> Vec<String> {
-        self.efforts_for(meta.harness, meta.agent_id.as_deref(), &meta.model)
+        self.efforts_for(meta.harness, meta.agent_id.as_deref(), meta.running_model())
     }
 
     /// [`Self::model_efforts`] for `model` on `harness` (and its agent).
@@ -5941,6 +5943,8 @@ impl ThreadManager {
             title_source: TitleSource::Prompt,
             workspace_path: request.workspace_path,
             model: request.model,
+            reported_model: None,
+            effort_named: Some(request.reasoning_effort.is_some()),
             runtime_mode: request.runtime_mode,
             reasoning_effort: request.reasoning_effort,
             fast: request.fast,
@@ -6157,6 +6161,9 @@ impl ThreadManager {
             title_source: TitleSource::Prompt,
             workspace_path,
             model: request.model,
+            reported_model: None,
+            // An imported conversation never had a level named by rein.
+            effort_named: Some(false),
             runtime_mode: RuntimeMode::ApprovalRequired,
             reasoning_effort: None,
             fast: false,
@@ -6499,6 +6506,14 @@ impl ThreadManager {
             title_source: TitleSource::Prompt,
             workspace_path: meta.workspace_path.clone(),
             model: meta.model.clone(),
+            reported_model: None,
+            // A native fork copies the source conversation, with any level
+            // rein named on it.
+            effort_named: if native_fork {
+                meta.effort_named
+            } else {
+                Some(false)
+            },
             runtime_mode: meta.runtime_mode,
             reasoning_effort: meta.reasoning_effort.clone(),
             fast: meta.fast,
@@ -10303,6 +10318,8 @@ impl ThreadManager {
             record.meta.harness = plan.harness;
             record.meta.agent_id = plan.agent_id.clone();
             record.meta.model = plan.model.clone();
+            // The old provider's report describes nothing on the new one.
+            record.meta.reported_model = None;
             record.meta.runtime_mode = plan.runtime_mode;
             record.meta.reasoning_effort = plan.reasoning_effort.clone();
             record.meta.fast = plan.fast;
@@ -10437,6 +10454,7 @@ impl ThreadManager {
         let (
             harness,
             mut settings,
+            running_model,
             mut session,
             fast_by_model,
             agent_id,
@@ -10447,6 +10465,7 @@ impl ThreadManager {
             (
                 record.meta.harness,
                 ThreadSettings::of(&record.meta),
+                record.meta.running_model().to_owned(),
                 record.session.live().cloned(),
                 record.meta.model_fast.clone(),
                 record.meta.agent_id.clone(),
@@ -10480,12 +10499,20 @@ impl ThreadManager {
             ThreadSettingsChange::Fast(fast) => settings.fast = *fast,
         }
 
+        // A level is checked against the model it will run on: a new pick, or
+        // else the model the thread runs (what its session reported running,
+        // else its selection).
+        let checked_model = if matches!(change, ThreadSettingsChange::Model(_)) {
+            settings.model.as_str()
+        } else {
+            running_model.as_str()
+        };
         check_thread_controls(
             harness,
             settings.runtime_mode,
             settings.reasoning_effort.as_deref(),
             settings.fast,
-            &self.reported_efforts(harness, &settings.model),
+            &self.reported_efforts(harness, checked_model),
         )?;
 
         // While an ACP model change waits for the next start, the live session
@@ -10699,6 +10726,9 @@ impl ThreadManager {
                     // A new pick supersedes a level left to reconcile.
                     record.level_reconcile = None;
                     record.meta.model = settings.model.clone();
+                    // What a session reported running is no longer what the
+                    // thread selects; the next report replaces it.
+                    record.meta.reported_model = None;
                     // A different model can have a different context window:
                     // the one learned for it now, and the proxy catalogue's on
                     // the next session start. Its fast answer is the map's, so
@@ -10711,6 +10741,11 @@ impl ThreadManager {
                 ThreadSettingsChange::Effort(_) => {
                     record.level_reconcile = None;
                     record.meta.reasoning_effort = settings.reasoning_effort.clone();
+                    // A level the person picked is named on the conversation
+                    // from its next turn; clearing it does not un-name it.
+                    if record.meta.reasoning_effort.is_some() {
+                        record.meta.effort_named = Some(true);
+                    }
                 }
                 ThreadSettingsChange::Fast(_) => record.meta.fast = settings.fast,
             }
@@ -11542,7 +11577,7 @@ impl ThreadManager {
         let handle = self.inner.handle(thread_id).await?;
         let (harness, model) = {
             let record = handle.lock().await;
-            (record.meta.harness, record.meta.model.clone())
+            (record.meta.harness, record.meta.running_model().to_owned())
         };
         let nothing = |reason: String| rein_protocol::FailoverOptions {
             thread_id: thread_id.clone(),
@@ -11857,7 +11892,9 @@ impl Inner {
                 &self
                     .reported_efforts
                     .get()
-                    .map(|source| source.reported_efforts(record.meta.harness, &record.meta.model))
+                    .map(|source| {
+                        source.reported_efforts(record.meta.harness, record.meta.running_model())
+                    })
                     .unwrap_or_default(),
             )
         {
@@ -13137,7 +13174,7 @@ impl Inner {
                     turn_id: parked.turn_id.clone(),
                     item_id: assistant_item_id(&parked.turn_id),
                     text: String::new(),
-                    model: record.meta.model.clone(),
+                    model: record.meta.running_model().to_owned(),
                     messages_ended: 0,
                     seen_tools: HashSet::new(),
                     usage: Usage::default(),
@@ -13892,7 +13929,7 @@ impl Inner {
         // an agent for nobody would leave a session no turn asked for, and a
         // failure would be blamed on whichever turn arrived next. The slot
         // returns to `None`, so a Send that arrives now starts its own session.
-        let (harness, snapshot, mut spec, generation, turn, mut started_settings, launch_revision) = {
+        let (harness, snapshot, mut spec, generation, turn, started_settings, launch_revision) = {
             let mut record = handle.lock().await;
             if record.closed || self.closed.load(Ordering::Relaxed) {
                 drop(record);
@@ -14043,7 +14080,20 @@ impl Inner {
                 .filter(|_| native_fork);
             let mut started_settings = ThreadSettings::of(&record.meta);
             started_settings.runtime_mode = runtime_mode;
+            // Whether the provider conversation carries a level rein named:
+            // a fresh one only when it opens with one; a resumed one keeps
+            // what earlier sessions recorded (an older row, which named one
+            // on every turn, counts as named). A level opened with is named
+            // from here on. Persisted with the row the start writes, so an
+            // untouched thread stays untouched across restarts.
+            if record.meta.reasoning_effort.is_some() {
+                record.meta.effort_named = Some(true);
+            } else if resume_id.is_none() {
+                record.meta.effort_named = Some(false);
+            }
+            let effort_named = record.meta.effort_named.unwrap_or(true);
             let spec = SessionSpec {
+                effort_named,
                 workspace,
                 model: record.meta.model.clone(),
                 runtime_mode,
@@ -14240,33 +14290,34 @@ impl Inner {
             record.controls_refresh_queued = Arc::new(AtomicBool::new(false));
             record.model_change_pending = false;
             record.level_reconcile = None;
-            // A resumed session keeps the model the agent restored, which may
-            // not be the id the thread asked for. Only reconcile when the model
-            // this session was STARTED with is the agent's own default alias,
-            // or when the daemon did not select a model at all (the reply
-            // carried no catalogue, so the start skipped `set_model`). The
-            // record must still name what the start read: a model picked during
-            // startup is the person's newer choice and stays as it is. Then the
-            // summary and the stored selection become the model the session
-            // really runs, so the summary never promises a value the agent
-            // already left.
-            if let Some(controls) = controls.as_ref()
-                && let Some(current) = controls.current_model.as_deref()
-                && record.meta.model == started_settings.model
-                && (is_default_model(controls, &started_settings.model)
-                    || controls.models.is_none())
-                && record.meta.model != current
-            {
-                let alias = std::mem::replace(&mut record.meta.model, current.to_string());
+            // What the session says it runs is a report, not a selection: it
+            // is recorded apart (for display and pricing) and never written
+            // into the saved model, so it is never sent back to the harness.
+            // A thread the person left on the agent's default stays there, and
+            // its next session (which may open on another model) is not
+            // switched to this one. The report is kept for a session started
+            // on the default alias, or one the daemon selected no model for
+            // (the reply carried no catalogue, so the start skipped
+            // `set_model`); a model picked during startup is the person's newer
+            // choice and is shown as it is.
+            let reported = controls.as_ref().and_then(|controls| {
+                let current = controls.current_model.as_deref()?;
+                (record.meta.model == started_settings.model
+                    && (is_default_model(controls, &started_settings.model)
+                        || controls.models.is_none()))
+                .then(|| current.to_string())
+            });
+            // A session that runs what it was told to reports nothing new.
+            record.meta.reported_model = reported.clone();
+            if let Some(current) = reported.as_deref() {
                 // A turn waiting on this start was sent to the same alias; it
-                // runs on the resolved model, so it is priced and recorded as
+                // runs on the reported model, so it is priced and recorded as
                 // that one.
                 if let Some(active) = record.active.as_mut()
-                    && active.model == alias
+                    && active.model == started_settings.model
                 {
                     active.model = current.to_string();
                 }
-                started_settings.model = current.to_string();
             }
             // The session was started from this snapshot of the thread's
             // settings; a later change it cannot switch in place is what
@@ -14735,8 +14786,8 @@ impl Inner {
             thread_id: Some(thread_id.clone()),
             harness: Some(record.meta.harness),
             account: None,
-            provider: provider_for_model(&record.meta.model),
-            model: Some(record.meta.model.clone()),
+            provider: provider_for_model(record.meta.running_model()),
+            model: Some(record.meta.running_model().to_owned()),
             reset_at,
             message: None,
             consumed: None,
@@ -15411,7 +15462,7 @@ impl Inner {
             let model = record
                 .session_model
                 .clone()
-                .unwrap_or_else(|| record.meta.model.clone());
+                .unwrap_or_else(|| record.meta.running_model().to_owned());
             if let Some(active) = record.active.as_mut()
                 && active.turn_id == dispatch.turn_id
             {
@@ -17321,7 +17372,7 @@ impl Inner {
                                 // The model the turn ran on, not one picked
                                 // while it ran.
                                 let model = record.active.as_ref().map_or_else(
-                                    || record.meta.model.clone(),
+                                    || record.meta.running_model().to_owned(),
                                     |active| active.model.clone(),
                                 );
                                 let context = TurnContext {
@@ -18544,7 +18595,7 @@ impl Inner {
             let record = handle.lock().await;
             (
                 record.meta.harness,
-                record.meta.model.clone(),
+                record.meta.running_model().to_owned(),
                 record.meta.thread_id.clone(),
                 record.closed,
                 record.active.is_some(),
@@ -18800,6 +18851,7 @@ impl Inner {
             && record.meta.model != failover.model
         {
             record.meta.model = failover.model.clone();
+            record.meta.reported_model = None;
             // A startup already booting the limited model is superseded too:
             // clearing its generation makes it discard the session it makes
             // (Invariant 1), and the resume below starts a new one on the new
@@ -33111,11 +33163,14 @@ mod tests {
         restarted.shutdown().await;
     }
 
-    /// A resumed agent keeps the model its conversation was using; the summary
-    /// shows that model instead of the `default` alias the thread asked for.
+    /// A resumed agent keeps the model its conversation was using. That is a
+    /// report: the thread's selection stays the `default` alias it asked for,
+    /// and the report is shown and priced beside it, persisted apart.
     #[tokio::test]
-    async fn a_resumed_session_shows_the_model_the_agent_restored() {
+    async fn a_resumed_session_reports_its_model_without_selecting_it() {
         let workspace = tempfile::tempdir().expect("tempdir");
+        let journal: Arc<dyn Journal> =
+            Arc::new(SqliteJournal::in_memory().await.expect("journal"));
         let (harness, _settings) = FakeHarness::new()
             .with_kind(HarnessKind::Acp)
             .with_instance("demo")
@@ -33125,7 +33180,7 @@ mod tests {
             .with_session_settings();
         let (harness, sessions) = harness.with_session_count();
         let host = HostId::new("host_test");
-        let manager = open_test_manager(harness, host.clone()).await;
+        let manager = open_test_manager_with_journal(harness, host.clone(), journal.clone()).await;
         let meter = Arc::new(rein_meter::MeterHub::in_memory().await.expect("meter"));
         manager.set_meter(Arc::clone(&meter));
         let mut request = new_thread(host, workspace.path(), "first");
@@ -33135,12 +33190,12 @@ mod tests {
         let created = manager.create_thread(request).await.expect("create");
         wait_for_idle(&manager, &created.thread_id).await;
         // The first turn waited on the start that resolved the alias: it ran
-        // on, and is recorded and priced as, the model the agent restored.
+        // on, and is recorded and priced as, the model the agent reported.
         let rows = meter.store().all_rows().await.expect("rows");
         assert!(!rows.is_empty());
         assert!(
             rows.iter().all(|row| row.model.as_deref() == Some("m-2")),
-            "every turn is recorded on the resolved model: {:?}",
+            "every turn is recorded on the reported model: {:?}",
             rows.iter().map(|row| row.model.clone()).collect::<Vec<_>>()
         );
 
@@ -33149,14 +33204,15 @@ mod tests {
             .await
             .expect("summary")
             .summary;
-        assert_eq!(
-            summary.model, "m-2",
-            "the summary names the model the session really runs"
-        );
+        assert_eq!(summary.model, "default", "the selection stays untouched");
+        assert_eq!(summary.reported_model.as_deref(), Some("m-2"));
         assert_eq!(summary.models, vec!["m-1", "m-2"]);
+        let stored = persisted_meta(&journal, &created.thread_id).await;
+        assert_eq!(stored.model, "default");
+        assert_eq!(stored.reported_model.as_deref(), Some("m-2"));
 
-        // The reconciled value is what the session was started on, so the next
-        // turn keeps this session rather than restarting for a stale setting.
+        // The session started on the selection, so the next turn keeps it
+        // rather than restarting for a stale setting.
         let mut events = manager.subscribe();
         manager
             .send_message(&created.thread_id, "second".into(), Vec::new())
@@ -33166,8 +33222,235 @@ mod tests {
         assert_eq!(
             sessions.get(),
             1,
-            "the next turn reused the session it was reconciled with"
+            "the next turn reused the session it was started with"
         );
+    }
+
+    /// Whether rein named a level on the provider conversation is kept with
+    /// the thread across restarts and handed to the resumed session: an
+    /// untouched thread is resumed as untouched (the harness keeps its own
+    /// configured level), one whose level was set (even if cleared since) as
+    /// possibly carrying it.
+    #[tokio::test]
+    async fn a_resumed_session_learns_whether_rein_ever_named_a_level() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let journal: Arc<dyn Journal> =
+            Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+        let host = HostId::new("host_test");
+        let codex = || {
+            FakeHarness::new()
+                .with_kind(HarnessKind::Codex)
+                .with_session_starts()
+        };
+        let (harness, _) = codex();
+        let manager = open_test_manager_with_journal(harness, host.clone(), journal.clone()).await;
+        let mut request = new_thread(host.clone(), workspace.path(), "first");
+        request.harness = HarnessKind::Codex;
+        request.model = "default".into();
+        let created = manager.create_thread(request).await.expect("create");
+        wait_for_idle(&manager, &created.thread_id).await;
+        assert_eq!(
+            persisted_meta(&journal, &created.thread_id)
+                .await
+                .effort_named,
+            Some(false)
+        );
+        manager.shutdown().await;
+        drop(manager);
+
+        // Restart: the untouched thread resumes as untouched.
+        let (harness, starts) = codex();
+        let restarted =
+            open_test_manager_with_journal(harness, host.clone(), journal.clone()).await;
+        let mut events = restarted.subscribe();
+        restarted
+            .send_message(&created.thread_id, "again".into(), Vec::new())
+            .await
+            .expect("send");
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        let first = starts.get();
+        assert!(first[0].resume_id.is_some(), "a resume: {first:?}");
+        assert!(!first[0].effort_named, "{first:?}");
+
+        // A level set and cleared again was named on the conversation.
+        restarted
+            .set_thread_reasoning_effort(&created.thread_id, Some("high".into()))
+            .await
+            .expect("level set");
+        restarted
+            .set_thread_reasoning_effort(&created.thread_id, None)
+            .await
+            .expect("level cleared");
+        restarted.shutdown().await;
+        drop(restarted);
+        assert_eq!(
+            persisted_meta(&journal, &created.thread_id)
+                .await
+                .effort_named,
+            Some(true)
+        );
+        let (harness, starts) = codex();
+        let again = open_test_manager_with_journal(harness, host, journal).await;
+        let mut events = again.subscribe();
+        again
+            .send_message(&created.thread_id, "once more".into(), Vec::new())
+            .await
+            .expect("send");
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        let resumed = starts.get();
+        assert!(resumed[0].resume_id.is_some(), "a resume: {resumed:?}");
+        assert!(resumed[0].effort_named, "{resumed:?}");
+        again.shutdown().await;
+    }
+
+    /// An untouched Codex thread runs what Codex's config resolved, which can
+    /// differ from the catalogue's pick: the session reports it, and the thread
+    /// is labelled and priced on it while its selection stays untouched.
+    #[tokio::test]
+    async fn an_untouched_codex_thread_reports_and_prices_the_model_codex_chose() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let harness = FakeHarness::new()
+            .with_kind(HarnessKind::Codex)
+            .with_advertised_models(["gpt-a".to_string(), "gpt-b".to_string()])
+            .with_default_model("default")
+            .with_restored_model("gpt-b");
+        let host = HostId::new("host_test");
+        let manager = open_test_manager(harness, host.clone()).await;
+        let meter = Arc::new(rein_meter::MeterHub::in_memory().await.expect("meter"));
+        manager.set_meter(Arc::clone(&meter));
+        let mut request = new_thread(host, workspace.path(), "first");
+        request.harness = HarnessKind::Codex;
+        request.model = "default".into();
+        let created = manager.create_thread(request).await.expect("create");
+        wait_for_idle(&manager, &created.thread_id).await;
+
+        let summary = manager
+            .get_thread(&created.thread_id, 0)
+            .await
+            .expect("summary")
+            .summary;
+        assert_eq!(summary.model, "default", "the selection stays untouched");
+        assert_eq!(summary.reported_model.as_deref(), Some("gpt-b"));
+        let rows = meter.store().all_rows().await.expect("rows");
+        assert!(!rows.is_empty());
+        assert!(
+            rows.iter().all(|row| row.model.as_deref() == Some("gpt-b")),
+            "priced on the model that ran, not `default`: {:?}",
+            rows.iter().map(|row| row.model.clone()).collect::<Vec<_>>()
+        );
+    }
+
+    /// A usage limit on an untouched thread is recorded against the model the
+    /// session runs, so the provider lookup and the limits report name it
+    /// rather than the `default` placeholder.
+    #[tokio::test]
+    async fn a_limit_on_an_untouched_thread_names_the_model_that_ran() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let reset_at = Utc::now() + chrono::Duration::hours(1);
+        let harness = FakeHarness::new()
+            .with_kind(HarnessKind::Acp)
+            .with_instance("demo")
+            .with_advertised_models(["claude-opus-5-5".to_string()])
+            .with_default_model("default")
+            .with_restored_model("claude-opus-5-5")
+            .with_limit_failure_after(1, "provider usage limit reached", Some(reset_at));
+        let host = HostId::new("host_test");
+        let manager = open_test_manager(harness, host.clone()).await;
+        let meter = Arc::new(rein_meter::MeterHub::in_memory().await.expect("meter"));
+        manager.set_meter(Arc::clone(&meter));
+        let mut events = manager.subscribe();
+        let mut request = new_thread(host, workspace.path(), "first");
+        request.harness = HarnessKind::Acp;
+        request.agent_id = Some("demo".into());
+        request.model = "default".into();
+        let created = manager.create_thread(request).await.expect("create");
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        manager
+            .send_message(&created.thread_id, "second".into(), Vec::new())
+            .await
+            .expect("send");
+        let limit = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let limits = meter.store().limits(10).await.expect("limits");
+                if let Some(limit) = limits.into_iter().next() {
+                    return limit;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("a recorded limit");
+        assert_eq!(limit.model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(
+            limit.provider,
+            provider_for_model("claude-opus-5-5"),
+            "the provider is looked up from the model that ran"
+        );
+    }
+
+    /// After a restart, a thread left on the agent's default opens its next
+    /// session on the default again: the model an earlier session reported is
+    /// never sent back as the selection, so a session that opens on another
+    /// model is not switched to the old one.
+    #[tokio::test]
+    async fn a_reported_model_is_never_sent_back_after_a_restart() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let journal: Arc<dyn Journal> =
+            Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+        let host = HostId::new("host_test");
+        let agent = || {
+            FakeHarness::new()
+                .with_kind(HarnessKind::Acp)
+                .with_instance("demo")
+                .with_advertised_models(["m-1".to_string(), "m-2".to_string()])
+                .with_default_model("default")
+        };
+        let manager = open_test_manager_with_journal(
+            agent().with_restored_model("m-1"),
+            host.clone(),
+            journal.clone(),
+        )
+        .await;
+        let mut request = new_thread(host.clone(), workspace.path(), "first");
+        request.harness = HarnessKind::Acp;
+        request.agent_id = Some("demo".into());
+        request.model = "default".into();
+        let created = manager.create_thread(request).await.expect("create");
+        wait_for_idle(&manager, &created.thread_id).await;
+        manager.shutdown().await;
+        drop(manager);
+
+        // The agent's own default is now m-2.
+        let (harness, settings) = agent().with_restored_model("m-2").with_session_settings();
+        let restarted = open_test_manager_with_journal(harness, host, journal.clone()).await;
+        let mut events = restarted.subscribe();
+        restarted
+            .send_message(&created.thread_id, "again".into(), Vec::new())
+            .await
+            .expect("send");
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        let changes = settings.get();
+        assert!(
+            matches!(
+                changes.first(),
+                Some(rein_harness::SettingChange::Started { model, .. }) if model == "default"
+            ),
+            "the session opens on the selection, not the old report: {changes:?}"
+        );
+        assert!(
+            !changes
+                .iter()
+                .any(|change| matches!(change, rein_harness::SettingChange::Model(model) if model == "m-1")),
+            "nothing switches the session back to m-1: {changes:?}"
+        );
+        let summary = restarted
+            .get_thread(&created.thread_id, 0)
+            .await
+            .expect("summary")
+            .summary;
+        assert_eq!(summary.model, "default");
+        assert_eq!(summary.reported_model.as_deref(), Some("m-2"));
+        restarted.shutdown().await;
     }
 
     /// A model the person picked while the first session is still starting is
@@ -33357,8 +33640,8 @@ mod tests {
     }
 
     /// A resumed agent with no catalogue in its reply leaves the daemon unable
-    /// to select the model the thread names. The summary then shows the model
-    /// the session really runs, even when the thread asked for a concrete id.
+    /// to select the model the thread names. The summary then reports the model
+    /// the session really runs, beside the selection it keeps.
     #[tokio::test]
     async fn a_resumed_session_without_a_catalogue_shows_its_restored_model() {
         let workspace = tempfile::tempdir().expect("tempdir");
@@ -33382,9 +33665,13 @@ mod tests {
             .await
             .expect("summary")
             .summary;
+        // The person's pick stays the selection (the next start asks for it
+        // again); what the session runs instead is the report shown beside it.
+        assert_eq!(summary.model, "m-1");
         assert_eq!(
-            summary.model, "m-2",
-            "with no catalogue the daemon did not select a model; the summary shows the restored one"
+            summary.reported_model.as_deref(),
+            Some("m-2"),
+            "with no catalogue the daemon did not select a model; the summary reports the restored one"
         );
     }
 
@@ -37155,6 +37442,8 @@ mod tests {
                     name: "M1".into(),
                 }],
                 efforts: vec!["low".into(), "high".into()],
+                current_model: None,
+                current_effort: None,
                 resumes: self.0,
                 fingerprint: "demo-v1".into(),
             }]
@@ -44938,6 +45227,7 @@ mod tests {
                 resume_id: None,
                 native_fork: false,
                 native_fork_turn: None,
+                effort_named: false,
             }
         );
         let prompts = prompts.get();
@@ -45002,6 +45292,8 @@ mod tests {
                 resume_id: Some(source_session),
                 native_fork: true,
                 native_fork_turn: None,
+                // The source never had a level named, and the fork copies that.
+                effort_named: false,
             }
         );
         // The fork now owns its own conversation: the one native attempt is

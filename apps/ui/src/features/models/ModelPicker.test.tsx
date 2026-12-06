@@ -68,6 +68,14 @@ describe("ModelPickerList", () => {
     // Two providers: one row each, so the id goes to the one meant.
     expect(screen.getAllByRole("option", { name: /Use “model-z”/ })).toHaveLength(2);
   });
+
+  it("never offers the old default placeholder as a model id", () => {
+    const search = renderList();
+    for (const typed of ["default", " Default "]) {
+      fireEvent.change(search, { target: { value: typed } });
+      expect(screen.queryByRole("option", { name: /Use “/ })).toBeNull();
+    }
+  });
 });
 
 describe("PermissionPicker", () => {

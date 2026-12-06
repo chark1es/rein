@@ -47,6 +47,7 @@ async fn enable_all(service: &ProxyService, id: &ProxyProfileId) {
 
 fn spec_for(applied: &AppliedOverride) -> SessionSpec {
     SessionSpec {
+        effort_named: false,
         workspace: PathBuf::from("/tmp"),
         model: applied.model.clone(),
         runtime_mode: RuntimeMode::ApprovalRequired,

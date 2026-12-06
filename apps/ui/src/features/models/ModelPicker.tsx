@@ -10,6 +10,7 @@ import { useTranslation } from "react-i18next";
 
 import { CommandEmpty, CommandItem, CommandList, CommandSeparator } from "@/components/ui/command";
 import type { HarnessModel } from "@/gen";
+import { isModelPlaceholder } from "@/lib/models";
 import { cn } from "@/lib/utils";
 
 /** One choice in a {@link ModelPickerList}: an id and the name its harness gave it. */
@@ -49,10 +50,13 @@ export function modelOptions(
   ids: readonly string[],
   models: readonly HarnessModel[],
 ): ModelPickerOption[] {
-  return ids.map((id) => ({
-    id,
-    label: models.find((candidate) => candidate.id === id)?.display_name ?? null,
-  }));
+  // A placeholder (an older daemon's `default` alias) is no model to offer.
+  return ids
+    .filter((id) => !isModelPlaceholder(id))
+    .map((id) => ({
+      id,
+      label: models.find((candidate) => candidate.id === id)?.display_name ?? null,
+    }));
 }
 
 /**
@@ -97,8 +101,13 @@ export function ModelPickerList({
   const [query, setQuery] = useState("");
   const typed = query.trim();
   const exact = groups.some((group) => group.options.some((option) => option.id === typed));
+  // A placeholder (`default`) is no model id, so it is never offered as one.
   const customs =
-    allowCustom && typed && !exact ? (groups.length > 0 ? groups : [{ key: "", label: "" }]) : [];
+    allowCustom && typed && !exact && !isModelPlaceholder(typed)
+      ? groups.length > 0
+        ? groups
+        : [{ key: "", label: "" }]
+      : [];
   const total = groups.reduce((count, group) => count + group.options.length, 0);
 
   const pick = (item: string) => {

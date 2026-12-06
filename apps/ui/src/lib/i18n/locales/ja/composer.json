@@ -79,7 +79,6 @@
     "permissionMode": "権限モード",
     "agentManagesMode": "{{mode}} · モードはエージェント自身が管理します。",
     "effort": "推論の強度",
-    "harnessDefaultHint": "harness 自身の設定を使用",
     "speed": "速度",
     "fastHint": "優先サービスティア、使用量が増えます",
     "noFastTier": "このモデルに高速ティアはありません",
@@ -190,6 +189,8 @@
     "unstar": "{{model}} をお気に入りから削除",
     "starShort": "お気に入りに追加",
     "unstarShort": "お気に入りから削除",
-    "noFavoritesHere": "ここにはまだお気に入りがありません。"
+    "noFavoritesHere": "ここにはまだお気に入りがありません。",
+    "loadingModels": "{{provider}} のモデルを読み込み中",
+    "useProvider": "{{provider}} を使う"
   }
 }

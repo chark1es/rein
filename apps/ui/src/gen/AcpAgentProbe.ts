@@ -44,6 +44,15 @@ modes: Array<AcpAgentMode>,
  */
 efforts: Array<string>, 
 /**
+ * The model the probe's session opened on (its `currentModelId`), which
+ * the picker starts on.
+ */
+current_model?: string, 
+/**
+ * The reasoning level the probe's session opened on.
+ */
+current_effort?: string, 
+/**
  * Why the probe did not complete, when it did not.
  */
 error?: string, resumes?: boolean, };

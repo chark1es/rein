@@ -125,10 +125,11 @@ pub struct HarnessModel {
     /// One-line description, when the source reports one.
     #[serde(default)]
     pub description: Option<String>,
-    /// The `default` alias, first in every native list: a thread on it
-    /// passes no model, so the harness runs on its own configuration. The
-    /// picker starts on it (else on the first model); rein never hard-codes
-    /// one.
+    /// The model the harness itself runs when none is named, as it reports
+    /// it (Codex's configured model or `isDefault`, the model Claude Code's
+    /// `default` alias resolves to, OpenCode's configured model, an ACP
+    /// session's `currentModelId`). The picker starts on it (else on the
+    /// first model); rein never hard-codes one. At most one per list.
     #[serde(default)]
     pub is_default: bool,
     /// Reasoning-effort levels the CLI reports for this model (Claude Code's
@@ -144,6 +145,15 @@ pub struct HarnessModel {
     #[allow(missing_docs)]
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub effort_unsupported: bool,
+    // The reasoning level the CLI says this model runs at when none is named
+    // (Codex's `defaultReasoningEffort`, an ACP session's current thought
+    // level); the picker starts on it. Absent when the CLI does not say. A
+    // plain comment, kept last: ts-rs writes a doc comment's field with a
+    // trailing space before it.
+    #[allow(missing_docs)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub default_effort: Option<String>,
 }
 
 /// Where a harness's model list came from.
@@ -193,9 +203,9 @@ pub struct HarnessModelCatalog {
     pub agent_id: Option<String>,
     /// Detection state.
     pub status: HarnessModelStatus,
-    /// Models in the order the source listed them, after the `default`
-    /// alias a native list starts with. At most one is marked `is_default`
-    /// (that alias); proxy catalogues mark none.
+    /// Models in the order the source listed them. At most one is marked
+    /// `is_default` (the one the harness runs when none is named); proxy
+    /// catalogues mark none. No list carries a `default` placeholder entry.
     pub models: Vec<HarnessModel>,
     /// Who listed the models.
     pub source: HarnessModelSource,

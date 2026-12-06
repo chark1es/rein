@@ -2,7 +2,8 @@
 
 rein never names a model. Every model a picker offers comes from the harness itself (or, for a
 harness routed through CLIProxyAPI, from that profile's catalogue), and a new thread starts on the
-harness's own default.
+model the harness reports as its default. No picker offers a "Default" placeholder row or level
+(ADR-081).
 
 ## Detection
 
@@ -10,13 +11,13 @@ The daemon asks each installed harness CLI for its models, all at once, every ti
 serving. A configured ACP agent is probed at startup only when it has no stored models yet (see
 below):
 
-| Harness | How it lists models | What the `default` entry is labelled with |
+| Harness | How it lists models | Which model is marked `is_default` |
 |---|---|---|
-| Claude Code | `claude -p --input-format stream-json …` and an SDK `initialize` control request | Claude Code's own alias name |
+| Claude Code | `claude -p --input-format stream-json …` and an SDK `initialize` control request | `ANTHROPIC_MODEL`, else the user settings' `model`, else the model its `default` alias resolves to (Claude Code's built-in pick) |
 | Codex | `codex app-server`, `model/list` (paged) | the `model` from `config/read`, else `isDefault` |
 | OpenCode | `opencode models` | the `model` from `opencode debug config` |
 | Antigravity | `agy acp`, `initialize` + `session/new` (the session is closed after) | `currentModelId` |
-| ACP agent | the configured command, `initialize` + `session/new` | nothing (plain "Default") |
+| ACP agent | the configured command, `initialize` + `session/new` | the probe session's `currentModelId` |
 
 Each probe is a short-lived child in its own process group with a hard deadline (20 s; 45 s for
 an ACP session). It is killed when it finishes, fails, times out or is dropped; on Windows it runs
@@ -27,30 +28,48 @@ Claude Code runs with `--safe-mode --no-session-persistence`, so no hook, plugin
 the person's runs and the throwaway session stays out of `claude --resume`. An older CLI that names
 one of those flags in an "unknown option" error is retried without that flag only; any other early
 exit is reported, never retried. Codex's `config/read` has its own 3 s limit; if it is slow or
-fails, the list keeps a plain "Default" entry.
+fails, `model/list`'s own `isDefault` mark stands. A configured model the list does not name is
+added to it, so the mark always points at a row; when the CLI names nothing, no row is marked and
+the picker starts on the first.
 
 Where the CLI says which reasoning efforts a model takes (Claude Code's `supportedEffortLevels`,
 Codex's `supportedReasoningEfforts`), the model carries them and the effort control follows the
 chosen model. A model the CLI says nothing about keeps the harness's own control. The daemon
-accepts a level when either the harness's own list or the cached model (for `default`, the model it
-resolves to) names it.
+accepts a level when either the harness's own list or the cached model (for a blank or `default`
+model from an older client, the marked one) names it. A model also carries `default_effort`, the
+level it runs at when none is named, when the CLI says (Codex's `defaultReasoningEffort`, a
+configured agent's opening thought level); the picker starts on it.
 
-## The `default` alias
-
-Every native list starts with a `default` entry, the only one marked `is_default`. A thread on it
-passes no model flag, variable or ACP `session/set_model`, so the harness runs on whatever its own
-configuration says at that moment, even if it was edited after the list was read. Concrete models
-stay selectable. A proxy catalogue has no alias (a proxy has no harness configuration), so a routed
-harness's picker starts on its first model. A thread left on `default` when its harness's toggle is
-turned on would reach the proxy with no model, so its next session refuses to start with "This
-harness now routes through <profile>; choose one of its models" (shown translated in the thread)
-until a model from the profile is picked.
+## Starting on the harness's default
 
 The new-thread draft (opened from the project chooser, a project's own New thread, or the inbox's
-start screen, `InboxStart`), a harness switch and a delegated subagent on another harness start on
-that entry and follow the list until the person picks or types a model. With
-nothing detected the field stays empty and Start is disabled. The daemon refuses a blank model;
-`default` is accepted.
+start screen, `InboxStart`), a harness switch, a scheduled task and a delegated subagent on another
+harness start on the marked model (else the first listed) and on that model's `default_effort`,
+and follow the list until the person picks or types a model. Until they do, the form sends the
+`default` placeholder (no model) and no level, so the harness resolves its own configuration at
+start, including what a probe cannot see (a model set only in a project's Claude Code settings,
+or a workspace OpenCode config). That holds for every harness list, marked or not; only a proxy
+catalogue sends the model shown. Nothing downstream fills an untouched value in: the Codex
+adapter names no turn `effort` until the thread carries a level rein named, and clearing one
+restores the workspace's configured `model_reasoning_effort`. An edited scheduled task keeps its
+stored model while the field is untouched.
+
+The thread row keeps the selection (`model`, `reasoning_effort`) apart from what a session
+reports running (`reported_model`, shown by the picker and used for pricing). Only the selection
+is ever sent to a harness, on start, resume and reconciliation; `effort_named` tells a resumed
+session whether rein ever named a level on that conversation (ADR-081). Codex's configured `model_reasoning_effort`
+is each model's `default_effort` when the model takes it. A configured agent that names no models
+is chosen as it is ("Agent picks the model") and sends no model. With nothing detected the field
+stays empty and Start is disabled. The daemon refuses a blank model.
+
+Threads made before this (or by an older client) may still carry `default`. Every adapter passes
+no model flag, variable or ACP `session/set_model` for it, so the harness runs on its own
+configuration; the thread's picker shows it on the marked model. A proxy catalogue marks no model
+(a proxy has no harness configuration), so a routed harness's picker starts on its first model. A
+thread left on `default` when its harness's toggle is turned on would reach the proxy with no
+model, so its next session refuses to start with "This harness now routes through <profile>;
+choose one of its models" (shown translated in the thread) until a model from the profile is
+picked. A cached list an older daemon wrote (one with a `default` entry) is dropped on load and detected again, since its default lived on that entry.
 
 ## Cache and refresh
 

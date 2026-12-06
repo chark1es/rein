@@ -66,7 +66,6 @@
     "count_one": "{{count, number}} modelo de {{harness}}.",
     "count_many": "{{count, number}} modelos de {{harness}}.",
     "count_other": "{{count, number}} modelos de {{harness}}.",
-    "defaultFollows": "Predeterminado sigue la configuración de {{harness}}.",
     "typeId": "Escribir el id de un modelo…",
     "typeIdLabel": "Id del modelo",
     "search": "Buscar modelos",

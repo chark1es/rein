@@ -58,9 +58,10 @@
     "acpAgents": "代理",
     "agentFixedNoChat": "它在自己的文件夹中运行，因此无法开始对话",
     "agent": {
-      "readingModels": "正在读取智能体的模型…",
       "probeFailed": "{{error}} 请输入模型，或保留 `default`。",
-      "theAgent": "该智能体"
+      "theAgent": "该智能体",
+      "picksOwnModel": "{{name}} 未列出模型，会自行选择模型。",
+      "agentPicks": "由智能体选择模型"
     },
     "thinking": {
       "effort": "强度",
@@ -101,7 +102,6 @@
       "where": "智能体的工作位置",
       "local": "本地",
       "worktree": "新 worktree",
-      "localHint": "在你位于 {{path}} 的检出中工作。",
       "fromOrigin": "从远程开始",
       "fromOriginLabel": "从远程仓库的默认分支创建 worktree",
       "fromOriginHint": "先获取远程仓库，再从它的默认分支（例如 origin/main）创建分支，让对话从当前已发布的内容开始。关闭时从你的本地检出创建分支。",

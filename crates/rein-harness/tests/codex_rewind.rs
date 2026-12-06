@@ -61,6 +61,7 @@ fn spec(
 ) -> SessionSpec {
     std::fs::create_dir_all(&workspace).expect("workspace");
     SessionSpec {
+        effort_named: false,
         workspace,
         model: "default".into(),
         runtime_mode: RuntimeMode::FullAccess,

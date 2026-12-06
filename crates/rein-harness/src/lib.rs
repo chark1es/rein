@@ -190,6 +190,14 @@ pub struct SessionSpec {
     /// An adapter whose harness cannot apply the named boundary refuses the
     /// start; the daemon only sets the one its adapter advertised.
     pub rewind: Option<SessionRewind>,
+    /// Whether rein ever named a reasoning level on the provider conversation
+    /// `resume_id` continues, so a resumed session may still carry it.
+    ///
+    /// A level the person never touched is left to the harness's own
+    /// configuration; an adapter whose harness keeps a named level across
+    /// turns (Codex) restores that configuration on a resumed conversation
+    /// only when this is set. A fresh session ignores it.
+    pub effort_named: bool,
 }
 
 /// One message from the user or daemon to the harness.

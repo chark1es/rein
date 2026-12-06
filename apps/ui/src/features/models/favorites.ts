@@ -1,5 +1,7 @@
 import { useSyncExternalStore } from "react";
 
+import { isModelPlaceholder } from "@/lib/models";
+
 /**
  * Starred models, on this device only: the model picker's Favorites tab, in
  * the order they were starred. The first nine get Ctrl/Cmd+1…9 while the
@@ -24,13 +26,16 @@ function read(): ModelFavorite[] {
   } catch {
     parsed = null;
   }
+  // A star on the old `default` placeholder row is no model, so it is
+  // dropped on read (and with the next write).
   cache = Array.isArray(parsed)
     ? parsed.filter(
         (entry): entry is ModelFavorite =>
           typeof entry === "object" &&
           entry !== null &&
           typeof (entry as ModelFavorite).provider === "string" &&
-          typeof (entry as ModelFavorite).model === "string",
+          typeof (entry as ModelFavorite).model === "string" &&
+          !isModelPlaceholder((entry as ModelFavorite).model),
       )
     : NONE;
   return cache;
@@ -50,9 +55,10 @@ export function isFavorite(list: readonly ModelFavorite[], provider: string, mod
   return list.some((entry) => entry.provider === provider && entry.model === model);
 }
 
-/** Stars the model, or removes the star it has. */
+/** Stars the model, or removes the star it has. A placeholder is never starred. */
 export function toggleFavorite(provider: string, model: string): void {
   const list = read();
+  if (isModelPlaceholder(model) && !isFavorite(list, provider, model)) return;
   write(
     isFavorite(list, provider, model)
       ? list.filter((entry) => !(entry.provider === provider && entry.model === model))

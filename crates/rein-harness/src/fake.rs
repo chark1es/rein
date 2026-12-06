@@ -721,6 +721,8 @@ pub struct StartSpec {
     pub native_fork: bool,
     /// The provider turn it asked the fork to stop at, when it named one.
     pub native_fork_turn: Option<String>,
+    /// Whether the daemon said rein named a level on the resumed conversation.
+    pub effort_named: bool,
 }
 
 /// The session startups one fake harness saw, in order.
@@ -998,24 +1000,15 @@ pub struct FakeModels {
 impl Default for FakeModels {
     fn default() -> Self {
         Self {
-            answer: Arc::new(Mutex::new(Ok(vec![
-                rein_protocol::HarnessModel {
-                    id: "default".into(),
-                    display_name: Some("Default (Fake model)".into()),
-                    description: None,
-                    is_default: true,
-                    efforts: vec!["low".into(), "high".into()],
-                    effort_unsupported: false,
-                },
-                rein_protocol::HarnessModel {
-                    id: "fake-model".into(),
-                    display_name: Some("Fake model".into()),
-                    description: Some("Echoes every message".into()),
-                    is_default: false,
-                    efforts: vec!["low".into(), "high".into()],
-                    effort_unsupported: false,
-                },
-            ]))),
+            answer: Arc::new(Mutex::new(Ok(vec![rein_protocol::HarnessModel {
+                id: "fake-model".into(),
+                display_name: Some("Fake model".into()),
+                description: Some("Echoes every message".into()),
+                is_default: true,
+                efforts: vec!["low".into(), "high".into()],
+                effort_unsupported: false,
+                default_effort: None,
+            }]))),
             probes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             gate: Arc::new(Mutex::new(None)),
         }
@@ -1986,6 +1979,7 @@ impl Harness for FakeHarness {
                     resume_id: spec.resume_id.clone(),
                     native_fork: spec.native_fork,
                     native_fork_turn: spec.native_fork_turn.clone(),
+                    effort_named: spec.effort_named,
                 });
         }
         if let Some(settings) = &self.session_settings {
@@ -3060,6 +3054,7 @@ fn uuid_like(path: &std::path::Path) -> String {
 /// A minimal spec for tests.
 pub fn test_spec() -> SessionSpec {
     SessionSpec {
+        effort_named: false,
         workspace: PathBuf::from("/tmp/rein-workspace"),
         model: "test-model".into(),
         runtime_mode: rein_protocol::RuntimeMode::ApprovalRequired,
