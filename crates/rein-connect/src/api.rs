@@ -3792,11 +3792,8 @@ mod tests {
         hub: &Arc<crate::relay::RelayHub>,
         daemon: Uuid,
         announces_hello: bool,
-    ) -> (
-        tokio::sync::mpsc::Receiver<RelayServerEvent>,
-        crate::relay::DaemonLink,
-    ) {
-        let (tx, rx) = tokio::sync::mpsc::channel(16);
+    ) -> (crate::relay::Outbox, crate::relay::DaemonLink) {
+        let (tx, rx) = crate::relay::outbox(64 << 20, 16);
         let connection = Uuid::now_v7();
         hub.register(crate::relay::Peer {
             device_id: daemon,
@@ -3806,7 +3803,6 @@ mod tests {
             machine_id: None,
             kind: "daemon".to_owned(),
             tx,
-            budget: crate::relay::SendBudget::new(1 << 20),
             connected_at: chrono::Utc::now(),
         })
         .await;
@@ -3823,18 +3819,13 @@ mod tests {
     async fn daemon_peer(
         hub: &Arc<crate::relay::RelayHub>,
         daemon: Uuid,
-    ) -> (
-        crate::relay::DaemonLink,
-        tokio::sync::mpsc::Receiver<RelayServerEvent>,
-    ) {
+    ) -> (crate::relay::DaemonLink, crate::relay::Outbox) {
         let (rx, link) = daemon_connection(hub, daemon, false).await;
         (link, rx)
     }
 
     /// The next frame the daemon would receive, if one arrives.
-    async fn next_daemon_frame(
-        rx: &mut tokio::sync::mpsc::Receiver<RelayServerEvent>,
-    ) -> Option<RelayFrame> {
+    async fn next_daemon_frame(rx: &mut crate::relay::Outbox) -> Option<RelayFrame> {
         match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
             Ok(Some(RelayServerEvent::Frame { frame })) => Some(frame),
             _ => None,
@@ -3844,10 +3835,7 @@ mod tests {
     /// A daemon connection that announced the negotiated admission protocol.
     async fn announcing_daemon(
         hub: &Arc<crate::relay::RelayHub>,
-    ) -> (
-        crate::relay::DaemonLink,
-        tokio::sync::mpsc::Receiver<RelayServerEvent>,
-    ) {
+    ) -> (crate::relay::DaemonLink, crate::relay::Outbox) {
         let daemon = Uuid::now_v7();
         let (rx, link) = daemon_connection(hub, daemon, true).await;
         hub.announce(

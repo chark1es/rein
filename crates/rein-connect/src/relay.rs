@@ -10,16 +10,17 @@
 //! Every socket is watched (ADR-089): the relay pings it every 15 s and drops
 //! one it has heard nothing from for 45 s, so a sleeping laptop does not stay
 //! "online" and its sessions end at the other side. A slow peer never ends a
-//! session either: data it cannot take within a short wait is dropped and the
-//! Noise session layer retransmits it. A restarting relay closes every socket
-//! with code 1012 so peers reconnect at once without counting a failure.
+//! session either: data it cannot take right now is dropped and the Noise
+//! session layer retransmits it. Nothing that routes a frame ever waits on a
+//! slow socket ([`outbox`]). A restarting relay closes every socket with code
+//! 1012 so peers reconnect at once without counting a failure.
 //!
 //! Logging is metadata-only: conn ids and machine ids are fine, payloads are
 //! never formatted.
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use axum::extract::Query;
@@ -33,27 +34,32 @@ use rein_protocol::{
     RelayServerEvent, RelayService,
 };
 use serde::Deserialize;
-use tokio::sync::{Notify, RwLock, mpsc, oneshot, watch};
+use tokio::sync::{Notify, RwLock, oneshot, watch};
 use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::api::{AppState, Authed, ClientIp};
 use crate::error::{AppError, Result};
 
-/// How long a routed frame may wait for room in a slow peer's queue before it
-/// is dropped (data) or refused (an open).
-pub const SEND_WAIT: Duration = Duration::from_secs(2);
+pub mod outbox;
+
+pub use outbox::{
+    CONTROL_QUEUE_DEPTH, Enqueued, MIN_QUEUE_BYTES, Outbox, PeerSender, SendBudget, frame_cost,
+    outbox,
+};
 
 /// How many sockets one person's device may hold at once (browser tabs). The
 /// oldest goes when another opens. A daemon always has exactly one.
 pub const MAX_CLIENT_SOCKETS_PER_DEVICE: usize = 8;
 
-/// The smallest per-socket byte budget the relay accepts, whatever the
-/// configuration says.
-pub const MIN_QUEUE_BYTES: usize = 64 * 1024;
-
 /// How long a stopping relay waits for its sockets to close (ADR-089).
 pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long one socket write may take before the socket counts as broken.
+pub const WRITE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How long a restarting relay tries to deliver its 1012 close.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// How the relay watches one socket it cannot otherwise see.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,10 +100,8 @@ pub struct Peer {
     pub machine_id: Option<Uuid>,
     /// `daemon|desktop|mobile|web`.
     pub kind: String,
-    /// Outbound queue.
-    pub tx: mpsc::Sender<RelayServerEvent>,
-    /// Routed data this socket has queued and not yet written.
-    pub budget: Arc<SendBudget>,
+    /// Outbound queues, read by the socket's one writer.
+    pub tx: PeerSender,
     /// When this socket registered.
     pub connected_at: DateTime<Utc>,
 }
@@ -106,124 +110,6 @@ impl Peer {
     /// Whether this socket belongs to a daemon, whose presence is per device.
     pub fn is_daemon(&self) -> bool {
         self.kind == "daemon"
-    }
-}
-
-/// The bytes of routed data one socket may have waiting to be written.
-///
-/// Only data frames are charged: they are what a busy session produces, and
-/// the only frames the relay may drop (the Noise session layer retransmits).
-/// The socket's writer releases each frame once it is on the wire.
-#[derive(Debug)]
-pub struct SendBudget {
-    capacity: usize,
-    queued: AtomicUsize,
-    /// Set when a frame had to be dropped. Further data for this socket is
-    /// dropped at once, without waiting, until its queue drains to half, so
-    /// one stalled reader cannot hold up the sender's other sessions for the
-    /// full wait on every frame.
-    congested: AtomicBool,
-    freed: Notify,
-}
-
-impl SendBudget {
-    /// A budget of `capacity` bytes (at least [`MIN_QUEUE_BYTES`]).
-    pub fn new(capacity: usize) -> Arc<Self> {
-        Arc::new(Self {
-            capacity: capacity.max(MIN_QUEUE_BYTES),
-            queued: AtomicUsize::new(0),
-            congested: AtomicBool::new(false),
-            freed: Notify::new(),
-        })
-    }
-
-    /// Bytes queued right now.
-    pub fn queued(&self) -> usize {
-        self.queued.load(Ordering::SeqCst)
-    }
-
-    /// Whether data for this socket is being dropped without a wait.
-    pub fn congested(&self) -> bool {
-        self.congested.load(Ordering::SeqCst)
-    }
-
-    fn try_charge(&self, cost: usize) -> bool {
-        let mut queued = self.queued.load(Ordering::SeqCst);
-        loop {
-            // An empty queue always takes one frame, however large, so a frame
-            // the size limit allows can always be sent.
-            if queued != 0 && queued.saturating_add(cost) > self.capacity {
-                return false;
-            }
-            match self.queued.compare_exchange_weak(
-                queued,
-                queued.saturating_add(cost),
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ) {
-                Ok(_) => return true,
-                Err(current) => queued = current,
-            }
-        }
-    }
-
-    /// Charges `cost` bytes, waiting up to `wait` for room.
-    async fn charge(&self, cost: usize, wait: Duration) -> bool {
-        let deadline = Instant::now() + wait;
-        loop {
-            // Registered before the check, so a release between the check and
-            // the wait still wakes this waiter.
-            let freed = self.freed.notified();
-            tokio::pin!(freed);
-            freed.as_mut().enable();
-            if self.try_charge(cost) {
-                return true;
-            }
-            if tokio::time::timeout_at(deadline, freed).await.is_err() {
-                return self.try_charge(cost);
-            }
-        }
-    }
-
-    fn mark_congested(&self) {
-        self.congested.store(true, Ordering::SeqCst);
-    }
-
-    /// Gives back `cost` bytes once a frame left the queue. Called with zero
-    /// for frames that were never charged, so a queue that filled with
-    /// control events also leaves the congested state when it drains.
-    pub fn release(&self, cost: usize) {
-        let mut queued = self.queued.load(Ordering::SeqCst);
-        let left = loop {
-            let left = queued.saturating_sub(cost);
-            match self.queued.compare_exchange_weak(
-                queued,
-                left,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ) {
-                Ok(_) => break left,
-                Err(current) => queued = current,
-            }
-        };
-        if left <= self.capacity / 2 {
-            self.congested.store(false, Ordering::SeqCst);
-        }
-        self.freed.notify_waiters();
-    }
-}
-
-/// What one routed data frame costs a socket's budget: roughly its size on
-/// the wire (base64 payload in JSON).
-pub fn data_cost(frame: &RelayFrame) -> usize {
-    frame.payload.len().div_ceil(3) * 4 + frame.conn_id.len() + 64
-}
-
-/// The budget a written event gives back, if it was charged.
-fn charged_cost(event: &RelayServerEvent) -> usize {
-    match event {
-        RelayServerEvent::Frame { frame } if frame.kind == RelayFrameKind::Data => data_cost(frame),
-        _ => 0,
     }
 }
 
@@ -273,18 +159,6 @@ pub struct Unregistered {
     /// Sessions opened on this socket. The caller tells each partner they are
     /// gone; the device's own presence is untouched when `live` is false.
     pub sessions: Vec<Session>,
-}
-
-/// What became of one routed data frame.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DataDelivery {
-    /// Queued for the other end.
-    Queued,
-    /// The other end is too slow; the frame was dropped and the session
-    /// stays open.
-    Dropped,
-    /// The other end's socket is gone.
-    Gone,
 }
 
 /// The connected sockets, by connection and by device.
@@ -397,10 +271,10 @@ pub struct RelayHub {
     features: RwLock<HashMap<Uuid, PeerHello>>,
     /// Wakes every guest exchange that is waiting for a peer's hello.
     greeted_now: Notify,
-    /// How long a routed frame waits for room in a slow peer's queue.
-    send_wait: Duration,
     /// Data frames dropped because their target was too slow.
     dropped: AtomicU64,
+    /// How many `last_seen_at` heartbeats connected daemons have written.
+    heartbeats: AtomicU64,
     /// Becomes true once the relay starts shutting down.
     shutdown: watch::Sender<bool>,
     /// How many socket tasks are still running, for the drain.
@@ -409,7 +283,19 @@ pub struct RelayHub {
 
 impl Default for RelayHub {
     fn default() -> Self {
-        Self::with_send_wait(SEND_WAIT)
+        Self {
+            peers: RwLock::default(),
+            sessions: RwLock::default(),
+            generations: RwLock::default(),
+            presence_locks: std::sync::Mutex::default(),
+            guests: RwLock::default(),
+            features: RwLock::default(),
+            greeted_now: Notify::new(),
+            dropped: AtomicU64::new(0),
+            heartbeats: AtomicU64::new(0),
+            shutdown: watch::Sender::new(false),
+            sockets: Arc::new(watch::Sender::new(0)),
+        }
     }
 }
 
@@ -503,24 +389,6 @@ impl RelayHub {
     /// Creates an empty hub.
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Creates an empty hub whose routed frames wait at most `send_wait` for
-    /// a slow peer.
-    pub fn with_send_wait(send_wait: Duration) -> Self {
-        Self {
-            peers: RwLock::default(),
-            sessions: RwLock::default(),
-            generations: RwLock::default(),
-            presence_locks: std::sync::Mutex::default(),
-            guests: RwLock::default(),
-            features: RwLock::default(),
-            greeted_now: Notify::new(),
-            send_wait,
-            dropped: AtomicU64::new(0),
-            shutdown: watch::Sender::new(false),
-            sockets: Arc::new(watch::Sender::new(0)),
-        }
     }
 
     /// Registers a peer.
@@ -899,12 +767,12 @@ impl RelayHub {
     }
 
     /// Registers a session and forwards its open frame to the daemon socket
-    /// the session names.
+    /// the session names, without waiting.
     ///
-    /// A daemon socket that is gone answers `daemon_offline`; one too slow to
-    /// take the open within the send wait answers `relay_backpressure`. Either
-    /// way the session is not kept, and the caller tells the client under the
-    /// open's `conn_id`.
+    /// A daemon socket that is gone answers `daemon_offline`; one whose
+    /// control lane is full answers `relay_backpressure` (and is dropped as
+    /// not reading). Either way the session is not kept, and the caller tells
+    /// the client under the open's `conn_id`.
     pub async fn open(&self, session: Session, frame: RelayFrame) -> Result<()> {
         let conn_id = session.conn_id.clone();
         {
@@ -918,11 +786,7 @@ impl RelayHub {
             sessions.insert(conn_id.clone(), session.clone());
         }
         if let Err(error) = self
-            .deliver(
-                session.daemon_connection,
-                RelayServerEvent::Frame { frame },
-                self.send_wait,
-            )
+            .send_to(session.daemon_connection, RelayServerEvent::Frame { frame })
             .await
         {
             self.sessions.write().await.remove(&conn_id);
@@ -938,13 +802,14 @@ impl RelayHub {
     }
 
     /// Routes a data or close frame from one socket to the other end of its
-    /// session.
+    /// session. Never waits.
     ///
     /// Only the two sockets that opened a session may use its `conn_id`. A
-    /// data frame the other end is too slow to take is dropped, not answered
-    /// with an error: the session stays open and the Noise layer retransmits.
-    /// The only error that ends a session here is `peer_offline`, when the
-    /// other end's socket is gone.
+    /// data frame the other end has no room for is dropped, not answered with
+    /// an error: the session stays open and the Noise layer retransmits. The
+    /// only error that ends a session here is `peer_offline`, when the other
+    /// end's socket is gone. A close is never dropped and arrives after the
+    /// data queued before it.
     pub async fn route(&self, from_connection: Uuid, frame: RelayFrame) -> Result<()> {
         let conn_id = frame.conn_id.clone();
         let session = self
@@ -966,13 +831,13 @@ impl RelayHub {
             self.sessions.write().await.remove(&conn_id);
             // The other end may already be gone; the close is done either way.
             let _ = self
-                .deliver(target, RelayServerEvent::Frame { frame }, self.send_wait)
+                .send_to(target, RelayServerEvent::Frame { frame })
                 .await;
             return Ok(());
         }
         match self.route_data(target, frame).await {
-            DataDelivery::Queued | DataDelivery::Dropped => Ok(()),
-            DataDelivery::Gone => {
+            Enqueued::Queued | Enqueued::Dropped => Ok(()),
+            Enqueued::Gone => {
                 let mut sessions = self.sessions.write().await;
                 if sessions
                     .get(&conn_id)
@@ -980,64 +845,31 @@ impl RelayHub {
                 {
                     sessions.remove(&conn_id);
                 }
-                Err(AppError::unavailable(
-                    "peer_offline",
-                    "the other device is not connected",
-                ))
+                Err(peer_offline())
             }
         }
     }
 
-    /// Queues one data frame for a socket within its byte budget and the send
-    /// wait, or drops it.
-    pub async fn route_data(&self, target: Uuid, frame: RelayFrame) -> DataDelivery {
-        let Some((tx, budget)) = self
-            .peers
-            .read()
-            .await
-            .get(target)
-            .map(|peer| (peer.tx.clone(), Arc::clone(&peer.budget)))
-        else {
-            return DataDelivery::Gone;
+    /// Queues one data frame for a socket if its data lane has room now, or
+    /// drops it. Never waits: the caller is usually a socket's read loop,
+    /// which other sessions share.
+    pub async fn route_data(&self, target: Uuid, frame: RelayFrame) -> Enqueued {
+        let Some(tx) = self.sender(target).await else {
+            return Enqueued::Gone;
         };
-        if tx.is_closed() {
-            return DataDelivery::Gone;
+        let conn_id = frame.conn_id.clone();
+        let cost = frame_cost(&frame);
+        let outcome = tx.try_send(RelayServerEvent::Frame { frame });
+        if outcome == Enqueued::Dropped {
+            let total = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+            tracing::debug!(
+                conn_id,
+                bytes = cost,
+                total,
+                "relay dropped a data frame for a slow peer"
+            );
         }
-        let cost = data_cost(&frame);
-        if budget.congested() {
-            return self.drop_data(&frame.conn_id, cost);
-        }
-        let deadline = Instant::now() + self.send_wait;
-        if !budget.charge(cost, self.send_wait).await {
-            budget.mark_congested();
-            return self.drop_data(&frame.conn_id, cost);
-        }
-        match tokio::time::timeout_at(deadline, tx.reserve()).await {
-            Ok(Ok(permit)) => {
-                permit.send(RelayServerEvent::Frame { frame });
-                DataDelivery::Queued
-            }
-            Ok(Err(_)) => {
-                budget.release(cost);
-                DataDelivery::Gone
-            }
-            Err(_) => {
-                budget.release(cost);
-                budget.mark_congested();
-                self.drop_data(&frame.conn_id, cost)
-            }
-        }
-    }
-
-    fn drop_data(&self, conn_id: &str, cost: usize) -> DataDelivery {
-        let total = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
-        tracing::debug!(
-            conn_id,
-            bytes = cost,
-            total,
-            "relay dropped a data frame for a slow peer"
-        );
-        DataDelivery::Dropped
+        outcome
     }
 
     /// How many data frames this hub dropped for slow peers.
@@ -1045,37 +877,23 @@ impl RelayHub {
         self.dropped.load(Ordering::Relaxed)
     }
 
-    /// Sends an event to one socket, waiting up to `wait` for room.
-    async fn deliver(
-        &self,
-        connection: Uuid,
-        event: RelayServerEvent,
-        wait: Duration,
-    ) -> Result<()> {
-        let tx = self.sender(connection).await?;
-        match tokio::time::timeout(wait, tx.send(event)).await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(_)) => Err(peer_offline()),
-            Err(_) => Err(AppError::unavailable(
-                "relay_backpressure",
-                "the other device is too slow",
-            )),
-        }
+    /// How many `last_seen_at` heartbeats connected daemons have written.
+    pub fn heartbeats(&self) -> u64 {
+        self.heartbeats.load(Ordering::Relaxed)
     }
 
-    async fn sender(&self, connection: Uuid) -> Result<mpsc::Sender<RelayServerEvent>> {
+    async fn sender(&self, connection: Uuid) -> Option<PeerSender> {
         self.peers
             .read()
             .await
             .get(connection)
             .map(|peer| peer.tx.clone())
-            .ok_or_else(peer_offline)
     }
 
     /// Sends an event to one socket now, or not at all.
     pub async fn send_to(&self, connection: Uuid, event: RelayServerEvent) -> Result<()> {
-        let tx = self.sender(connection).await?;
-        try_enqueue(&tx, event)
+        let tx = self.sender(connection).await.ok_or_else(peer_offline)?;
+        enqueued(tx.try_send(event))
     }
 
     /// Sends an event to every socket of one device now, without waiting.
@@ -1084,7 +902,7 @@ impl RelayHub {
     /// is full answers `relay_backpressure` instead of buffering without
     /// bound.
     pub async fn send(&self, device_id: Uuid, event: RelayServerEvent) -> Result<()> {
-        let targets: Vec<mpsc::Sender<RelayServerEvent>> = self
+        let targets: Vec<PeerSender> = self
             .peers
             .read()
             .await
@@ -1093,7 +911,7 @@ impl RelayHub {
             .collect();
         let mut outcome = Err(peer_offline());
         for tx in targets {
-            match try_enqueue(&tx, event.clone()) {
+            match enqueued(tx.try_send(event.clone())) {
                 Ok(()) => outcome = Ok(()),
                 Err(error) if outcome.is_err() && error.body().code == "relay_backpressure" => {
                     outcome = Err(error);
@@ -1104,14 +922,19 @@ impl RelayHub {
         outcome
     }
 
-    /// Sends an event to one pinned daemon connection.
+    /// Sends an event to one pinned daemon connection, waiting up to `wait`
+    /// for room in its data lane.
+    ///
+    /// Only a guest exchange's own HTTP task calls this, so its wait holds up
+    /// nobody else. Guest requests and chunks are charged like session data,
+    /// so a stalled daemon bounds what the relay holds for it.
     ///
     /// The write fails retryably once that socket is no longer the live peer,
     /// so an exchange whose connection was replaced never delivers a chunk (or
-    /// a cancel) to the socket that replaced it. The check is made again at the
-    /// moment the enqueue commits: a frame that waited for queue capacity may
-    /// have waited long enough for the connection to be replaced, and entering
-    /// the old queue then would deliver it to a socket the daemon has dropped.
+    /// a cancel) to the socket that replaced it. The check is made after the
+    /// wait, right before the commit: a frame that waited for room may have
+    /// waited long enough for the connection to be replaced, and entering the
+    /// old queue then would deliver it to a socket the daemon has dropped.
     pub async fn send_wait_to(
         &self,
         link: DaemonLink,
@@ -1119,28 +942,24 @@ impl RelayHub {
         wait: Duration,
     ) -> Result<()> {
         let tx = self.link_sender(link).await?;
-        let permit = match tokio::time::timeout(wait, tx.reserve()).await {
-            Ok(Ok(permit)) => permit,
-            Ok(Err(_)) => return Err(peer_offline()),
-            Err(_) => {
-                return Err(AppError::unavailable(
-                    "relay_backpressure",
-                    "the other device is too slow",
-                ));
-            }
+        let Some(room) = tx.reserve_until(&event, Instant::now() + wait).await else {
+            return Err(if tx.is_closed() {
+                peer_offline()
+            } else {
+                backpressure()
+            });
         };
-        // No await between this check and the send: the replacement either
+        // No await between this check and the commit: the replacement either
         // committed before the check (and this frame is refused) or after
         // (and it was already committed to the old queue, which holds it).
         if !self.is_live(link).await {
-            drop(permit);
+            drop(room);
             return Err(AppError::unavailable(
                 "guest_connection_replaced",
                 "the machine reconnected; try again",
             ));
         }
-        permit.send(event);
-        Ok(())
+        enqueued(room.send(event))
     }
 
     /// Whether `link` is still the device's live connection.
@@ -1152,8 +971,8 @@ impl RelayHub {
             .is_some_and(|peer| peer.connection_id == link.connection_id)
     }
 
-    /// The outbound queue of one exact connection, while it is still live.
-    async fn link_sender(&self, link: DaemonLink) -> Result<mpsc::Sender<RelayServerEvent>> {
+    /// The outbound queues of one exact connection, while it is still live.
+    async fn link_sender(&self, link: DaemonLink) -> Result<PeerSender> {
         let peers = self.peers.read().await;
         match peers.newest(link.device_id) {
             Some(peer) if peer.connection_id == link.connection_id => Ok(peer.tx.clone()),
@@ -1187,7 +1006,7 @@ impl RelayHub {
     /// Broadcasts an event to every socket of one user, without waiting on a
     /// slow one.
     pub async fn broadcast_user(&self, user_id: Uuid, event: RelayServerEvent) {
-        let targets: Vec<mpsc::Sender<RelayServerEvent>> = self
+        let targets: Vec<PeerSender> = self
             .peers
             .read()
             .await
@@ -1196,7 +1015,7 @@ impl RelayHub {
             .map(|peer| peer.tx.clone())
             .collect();
         for tx in targets {
-            let _ = try_enqueue(&tx, event.clone());
+            let _ = tx.try_send(event.clone());
         }
     }
 
@@ -1447,14 +1266,17 @@ fn peer_offline() -> AppError {
     AppError::unavailable("peer_offline", "the other device is not connected")
 }
 
-/// Queues an event now, or reports why it cannot.
-fn try_enqueue(tx: &mpsc::Sender<RelayServerEvent>, event: RelayServerEvent) -> Result<()> {
-    tx.try_send(event).map_err(|error| match error {
-        mpsc::error::TrySendError::Full(_) => {
-            AppError::unavailable("relay_backpressure", "the other device is too slow")
-        }
-        mpsc::error::TrySendError::Closed(_) => peer_offline(),
-    })
+fn backpressure() -> AppError {
+    AppError::unavailable("relay_backpressure", "the other device is too slow")
+}
+
+/// What an enqueue outcome means for a caller that needs an answer.
+fn enqueued(outcome: Enqueued) -> Result<()> {
+    match outcome {
+        Enqueued::Queued => Ok(()),
+        Enqueued::Dropped => Err(backpressure()),
+        Enqueued::Gone => Err(peer_offline()),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1635,7 +1457,8 @@ async fn upgrade_inner(
 /// Why a relay socket ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SocketEnd {
-    /// The peer closed it, or it broke.
+    /// The peer closed it, or it broke (including a write that took longer
+    /// than [`WRITE_TIMEOUT`]).
     Closed,
     /// Nothing arrived for the idle timeout: the peer is asleep or the path is
     /// half-open. The relay dropped it.
@@ -1643,6 +1466,9 @@ pub enum SocketEnd {
     /// The hub let it go: a newer socket of the same daemon replaced it, or
     /// the account was deleted.
     Released,
+    /// Its control lane overflowed: the peer stopped reading. The relay
+    /// dropped it.
+    Overloaded,
     /// The relay is restarting and closed it with code 1012.
     Restarting,
 }
@@ -1654,6 +1480,7 @@ impl SocketEnd {
             Self::Closed => "closed",
             Self::Idle => "idle",
             Self::Released => "released",
+            Self::Overloaded => "overloaded",
             Self::Restarting => "restarting",
         }
     }
@@ -1674,12 +1501,43 @@ async fn restarting(shutdown: &mut watch::Receiver<bool>) {
     }
 }
 
-/// Writes one socket's queue and its pings until the queue closes, the socket
-/// breaks or the relay restarts.
+/// How one socket write ended.
+enum Written {
+    Done,
+    Failed,
+    Restarting,
+}
+
+/// Writes one message, giving up when the relay starts shutting down or the
+/// write takes longer than [`WRITE_TIMEOUT`]. A socket whose peer stopped
+/// reading cannot hold the writer past either.
+async fn write_one<Si>(
+    sink: &mut Si,
+    message: Message,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Written
+where
+    Si: Sink<Message> + Unpin,
+{
+    tokio::select! {
+        biased;
+        () = restarting(shutdown) => Written::Restarting,
+        sent = tokio::time::timeout(WRITE_TIMEOUT, sink.send(message)) => match sent {
+            Ok(Ok(())) => Written::Done,
+            Ok(Err(_)) | Err(_) => Written::Failed,
+        },
+    }
+}
+
+/// The one task that writes to a socket: its queues and its pings, until the
+/// queues close, the socket breaks or the relay restarts.
+///
+/// Each turn takes, in order: a restart, a ping that is due, a control event,
+/// then data. A queue that never empties therefore cannot delay a ping past
+/// its tick, and a restart is seen even in the middle of a stalled write.
 async fn write_loop<Si>(
     mut sink: Si,
-    mut rx: mpsc::Receiver<RelayServerEvent>,
-    budget: Arc<SendBudget>,
+    mut outbox: Outbox,
     ping_every: Duration,
     mut shutdown: watch::Receiver<bool>,
 ) -> SocketEnd
@@ -1689,45 +1547,37 @@ where
     let mut ping = tokio::time::interval_at(Instant::now() + ping_every, ping_every);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        tokio::select! {
+        let message = tokio::select! {
             biased;
-            () = restarting(&mut shutdown) => {
-                let _ = tokio::time::timeout(Duration::from_secs(1), async {
-                    let _ = sink.send(restart_close()).await;
-                    let _ = sink.flush().await;
-                })
-                .await;
-                return SocketEnd::Restarting;
-            }
-            event = rx.recv() => {
+            () = restarting(&mut shutdown) => break,
+            _ = ping.tick() => Message::Ping(Default::default()),
+            event = outbox.recv() => {
                 let Some(event) = event else {
                     // The hub dropped this socket's sender: a reconnect
                     // replaced it, or the account was deleted. Nothing can
                     // reach it any more, so it closes.
-                    let _ = tokio::time::timeout(
-                        Duration::from_secs(1),
-                        sink.send(Message::Close(None)),
-                    )
-                    .await;
+                    let _ = tokio::time::timeout(CLOSE_TIMEOUT, sink.send(Message::Close(None)))
+                        .await;
                     return SocketEnd::Released;
                 };
-                let cost = charged_cost(&event);
-                let sent = match serde_json::to_string(&event) {
-                    Ok(text) => sink.send(Message::Text(text.into())).await.is_ok(),
-                    Err(_) => true,
-                };
-                budget.release(cost);
-                if !sent {
-                    return SocketEnd::Closed;
+                match serde_json::to_string(&event) {
+                    Ok(text) => Message::Text(text.into()),
+                    Err(_) => continue,
                 }
             }
-            _ = ping.tick() => {
-                if sink.send(Message::Ping(Default::default())).await.is_err() {
-                    return SocketEnd::Closed;
-                }
-            }
+        };
+        match write_one(&mut sink, message, &mut shutdown).await {
+            Written::Done => {}
+            Written::Failed => return SocketEnd::Closed,
+            Written::Restarting => break,
         }
     }
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT, async {
+        let _ = sink.send(restart_close()).await;
+        let _ = sink.flush().await;
+    })
+    .await;
+    SocketEnd::Restarting
 }
 
 /// What the read side of a socket produced.
@@ -1746,10 +1596,12 @@ enum Inbound {
 ///
 /// Any inbound frame (text, binary, ping, pong) proves the peer is there and
 /// pushes the deadline back. A socket whose deadline passes is dropped even
-/// though its TCP connection may still look open.
+/// though its TCP connection may still look open. The deadline starts when
+/// the reader is made, which is right before the read loop runs.
 struct PeerReader<St> {
     stream: St,
     writer: Option<tokio::task::JoinHandle<SocketEnd>>,
+    overloaded: Arc<Notify>,
     idle: std::pin::Pin<Box<tokio::time::Sleep>>,
     heartbeat: tokio::time::Interval,
     liveness: Liveness,
@@ -1760,6 +1612,7 @@ struct PeerReader<St> {
 enum Step {
     Message(Option<Message>),
     Writer(SocketEnd),
+    Overloaded,
     Idle,
     Heartbeat,
 }
@@ -1768,7 +1621,12 @@ impl<St, E> PeerReader<St>
 where
     St: Stream<Item = std::result::Result<Message, E>> + Unpin,
 {
-    fn new(stream: St, writer: tokio::task::JoinHandle<SocketEnd>, liveness: Liveness) -> Self {
+    fn new(
+        stream: St,
+        writer: tokio::task::JoinHandle<SocketEnd>,
+        overloaded: Arc<Notify>,
+        liveness: Liveness,
+    ) -> Self {
         let now = Instant::now();
         let mut heartbeat =
             tokio::time::interval_at(now + liveness.heartbeat_every, liveness.heartbeat_every);
@@ -1776,6 +1634,7 @@ where
         Self {
             stream,
             writer: Some(writer),
+            overloaded,
             idle: Box::pin(tokio::time::sleep_until(now + liveness.idle_timeout)),
             heartbeat,
             liveness,
@@ -1793,6 +1652,7 @@ where
                 // relay is restarting, or the socket broke; the read side
                 // stops with it instead of acting for a peer that is gone.
                 end = writer => Step::Writer(end.unwrap_or(SocketEnd::Closed)),
+                () = self.overloaded.notified() => Step::Overloaded,
                 () = &mut self.idle => Step::Idle,
                 _ = self.heartbeat.tick() => Step::Heartbeat,
                 message = self.stream.next() => Step::Message(match message {
@@ -1805,6 +1665,7 @@ where
                     self.writer = None;
                     return Inbound::End(end);
                 }
+                Step::Overloaded => return Inbound::End(SocketEnd::Overloaded),
                 Step::Idle => return Inbound::End(SocketEnd::Idle),
                 Step::Heartbeat => return Inbound::Heartbeat,
                 Step::Message(None) => return Inbound::End(SocketEnd::Closed),
@@ -1858,8 +1719,11 @@ where
     let is_daemon = kind == "daemon";
     let connection = Uuid::now_v7();
 
-    let (tx, rx) = mpsc::channel(state.config.relay_queue_depth.max(1));
-    let budget = SendBudget::new(state.config.relay_queue_bytes);
+    let (tx, queues) = outbox(
+        state.config.relay_queue_bytes,
+        state.config.relay_queue_depth,
+    );
+    let overloaded = tx.overloaded();
     let connected_at = Utc::now();
     let generation = state
         .relay
@@ -1871,18 +1735,15 @@ where
             machine_id,
             kind: kind.clone(),
             tx,
-            budget: Arc::clone(&budget),
             connected_at,
         })
         .await;
     let writer = tokio::spawn(write_loop(
         sink,
-        rx,
-        budget,
+        queues,
         liveness.ping_every,
         state.relay.shutdown_signal(),
     ));
-    let mut reader = PeerReader::new(stream, writer, liveness);
 
     let _ = state.store.touch_device(device.id).await;
     if is_daemon {
@@ -1938,6 +1799,9 @@ where
         }
     }
 
+    // The idle clock starts here, after the start-up writes above, so a slow
+    // database cannot eat into a peer's 45 s.
+    let mut reader = PeerReader::new(stream, writer, overloaded, liveness);
     let end = loop {
         match reader.next().await {
             Inbound::Text(text) => handle_text(&state, &authed, connection, text.as_str()).await,
@@ -1949,6 +1813,7 @@ where
             }
             Inbound::Heartbeat => {
                 if is_daemon && state.relay.owns_presence(device.id, generation).await {
+                    state.relay.heartbeats.fetch_add(1, Ordering::Relaxed);
                     let _ = state
                         .store
                         .touch_presence(device.id, reader.last_inbound_at())
@@ -1966,6 +1831,11 @@ where
             kind = %kind,
             silent_secs = liveness.idle_timeout.as_secs(),
             "relay dropped a silent socket"
+        ),
+        SocketEnd::Overloaded => tracing::info!(
+            device_id = %device.id,
+            kind = %kind,
+            "relay dropped a socket that stopped reading"
         ),
         SocketEnd::Restarting => {
             tracing::debug!(device_id = %device.id, "relay socket closed for restart")
@@ -2517,8 +2387,8 @@ mod tests {
         user_id: Uuid,
         machine_id: Option<Uuid>,
         depth: usize,
-    ) -> (Peer, mpsc::Receiver<RelayServerEvent>) {
-        let (tx, rx) = mpsc::channel(depth);
+    ) -> (Peer, Outbox) {
+        let (tx, rx) = outbox(1 << 20, depth);
         (
             Peer {
                 device_id,
@@ -2533,7 +2403,6 @@ mod tests {
                 }
                 .to_string(),
                 tx,
-                budget: SendBudget::new(1 << 20),
                 connected_at: Utc::now(),
             },
             rx,
@@ -2829,43 +2698,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_full_queue_is_backpressure_not_an_unbounded_buffer() {
+    async fn a_full_control_lane_is_backpressure_not_an_unbounded_buffer() {
         let hub = RelayHub::new();
         let device = Uuid::now_v7();
         let (slow_peer, _rx) = peer(device, Uuid::now_v7(), None, 1);
+        let overloaded = slow_peer.tx.overloaded();
         hub.register(slow_peer).await;
-        hub.send(
-            device,
-            RelayServerEvent::Presence {
-                presence: PresenceUpdate {
-                    machine_id: Uuid::now_v7().to_string(),
-                    online: true,
-                    last_seen: None,
-                    last_seen_at: None,
-                    online_since: None,
-                },
+        let presence = || RelayServerEvent::Presence {
+            presence: PresenceUpdate {
+                machine_id: Uuid::now_v7().to_string(),
+                online: true,
+                last_seen: None,
+                last_seen_at: None,
+                online_since: None,
             },
-        )
-        .await
-        .unwrap();
-        let error = hub
-            .send(
-                device,
-                RelayServerEvent::Presence {
-                    presence: PresenceUpdate {
-                        machine_id: Uuid::now_v7().to_string(),
-                        online: false,
-                        last_seen: None,
-                        last_seen_at: None,
-                        online_since: None,
-                    },
-                },
-            )
-            .await
-            .unwrap_err();
+        };
+        for _ in 0..CONTROL_QUEUE_DEPTH {
+            hub.send(device, presence()).await.unwrap();
+        }
+        let error = hub.send(device, presence()).await.unwrap_err();
         assert_eq!(error.body().code, "relay_backpressure");
+        assert!(
+            futures::FutureExt::now_or_never(overloaded.notified()).is_some(),
+            "a socket that stopped reading was not flagged for dropping"
+        );
     }
-
     #[tokio::test]
     async fn a_guest_exchange_is_bound_to_the_daemon_it_was_sent_to() {
         let hub = RelayHub::new();
@@ -2928,7 +2785,7 @@ mod tests {
     /// Registers one daemon connection and returns the socket's id.
     async fn register_daemon(hub: &RelayHub, device: Uuid, announces_hello: bool) -> Uuid {
         let connection = Uuid::now_v7();
-        let (tx, _rx) = mpsc::channel(1);
+        let (tx, _rx) = outbox(1 << 20, 1);
         hub.register(Peer {
             device_id: device,
             connection_id: connection,
@@ -2937,7 +2794,6 @@ mod tests {
             machine_id: Some(Uuid::now_v7()),
             kind: "daemon".to_owned(),
             tx,
-            budget: SendBudget::new(1 << 20),
             connected_at: chrono::Utc::now(),
         })
         .await;
@@ -2950,7 +2806,7 @@ mod tests {
         let (deleted, kept) = (Uuid::now_v7(), Uuid::now_v7());
         let mut queues = Vec::new();
         let mut peer = |user_id: Uuid, kind: &str| {
-            let (tx, rx) = mpsc::channel(4);
+            let (tx, rx) = outbox(1 << 20, 4);
             queues.push(rx);
             Peer {
                 device_id: Uuid::now_v7(),
@@ -2960,7 +2816,6 @@ mod tests {
                 machine_id: (kind == "daemon").then(Uuid::now_v7),
                 kind: kind.to_owned(),
                 tx,
-                budget: SendBudget::new(1 << 20),
                 connected_at: chrono::Utc::now(),
             }
         };
@@ -3613,7 +3468,7 @@ mod tests {
         }
     }
 
-    async fn next_presence(rx: &mut mpsc::Receiver<RelayServerEvent>) -> PresenceUpdate {
+    async fn next_presence(rx: &mut Outbox) -> PresenceUpdate {
         loop {
             if let RelayServerEvent::Presence { presence } =
                 rx.recv().await.expect("the watcher's queue is open")
@@ -3762,10 +3617,10 @@ mod tests {
     async fn a_slow_peer_loses_frames_never_its_session() {
         let hub = RelayHub::new();
         let user = Uuid::now_v7();
-        let (mut daemon_peer, mut daemon_rx) =
-            peer(Uuid::now_v7(), user, Some(Uuid::now_v7()), 1024);
-        daemon_peer.budget = SendBudget::new(MIN_QUEUE_BYTES);
-        let budget = Arc::clone(&daemon_peer.budget);
+        let (mut daemon_peer, _) = peer(Uuid::now_v7(), user, Some(Uuid::now_v7()), 1024);
+        // A 64 KiB budget, read by nobody.
+        let (small, mut daemon_rx) = outbox(MIN_QUEUE_BYTES, 1024);
+        daemon_peer.tx = small;
         let (client_peer, mut client_rx) = peer(Uuid::now_v7(), user, None, 8);
         let (client_connection, daemon_connection) =
             (client_peer.connection_id, daemon_peer.connection_id);
@@ -3785,8 +3640,7 @@ mod tests {
         .unwrap();
         daemon_rx.recv().await.expect("the open");
 
-        // The daemon reads nothing. Twenty 16 KiB frames overflow its 64 KiB
-        // budget many times over.
+        // Twenty 16 KiB frames overflow the 64 KiB budget many times over.
         let started = Instant::now();
         for _ in 0..20 {
             hub.route(
@@ -3796,17 +3650,17 @@ mod tests {
             .await
             .expect("a slow peer is never an error for the sender");
         }
-        let took = started.elapsed();
-        assert!(
-            took >= SEND_WAIT && took < SEND_WAIT * 2,
-            "the sender waited {took:?}: one wait per congestion, not one per frame"
+        assert_eq!(
+            started.elapsed(),
+            Duration::ZERO,
+            "routing waited on a slow peer"
         );
-        assert!(budget.congested());
         assert!(
             hub.dropped_frames() >= 17,
             "{} dropped",
             hub.dropped_frames()
         );
+        assert!(daemon_rx.budget().queued() <= MIN_QUEUE_BYTES);
         assert!(
             hub.sessions.read().await.contains_key("c1"),
             "backpressure ended the session"
@@ -3816,16 +3670,13 @@ mod tests {
             "the sender was told something about a dropped frame"
         );
 
-        // The daemon catches up, as its writer would.
+        // The daemon catches up; the very next frame is taken.
         let mut delivered = 0;
-        while let Ok(event) = daemon_rx.try_recv() {
-            budget.release(charged_cost(&event));
+        while daemon_rx.try_recv().is_ok() {
             delivered += 1;
         }
         assert!(delivered >= 1);
-        assert_eq!(budget.queued(), 0);
-        assert!(!budget.congested(), "a drained queue stayed congested");
-
+        assert_eq!(daemon_rx.budget().queued(), 0);
         hub.route(client_connection, RelayFrame::data("c1", b"after".to_vec()))
             .await
             .unwrap();
@@ -3836,8 +3687,55 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_full_event_queue_drops_data_without_ending_the_session() {
-        // A small count bound fills before the byte budget does.
+    async fn one_slow_tab_never_delays_the_daemons_frames_to_another() {
+        // A daemon serves two tabs. Tab A stopped reading; tab B is healthy.
+        // The daemon's read loop routes to both and must never wait on A, or
+        // B's probe replies would miss a 1 s path timeout.
+        let hub = RelayHub::new();
+        let user = Uuid::now_v7();
+        let device = Uuid::now_v7();
+        let (daemon_peer, _daemon_rx) = peer(Uuid::now_v7(), user, Some(Uuid::now_v7()), 64);
+        let (mut tab_a, _a_rx) = peer(device, user, None, 64);
+        let (slow, _slow_rx) = outbox(MIN_QUEUE_BYTES, 4);
+        tab_a.tx = slow;
+        let (tab_b, mut b_rx) = peer(device, user, None, 1024);
+        let d = daemon_peer.connection_id;
+        hub.register(daemon_peer.clone()).await;
+        hub.register(tab_a.clone()).await;
+        hub.register(tab_b.clone()).await;
+        hub.sessions.write().await.insert(
+            "ca".into(),
+            session("ca", &tab_a, &daemon_peer, tab_a.connection_id, d),
+        );
+        hub.sessions.write().await.insert(
+            "cb".into(),
+            session("cb", &tab_b, &daemon_peer, tab_b.connection_id, d),
+        );
+
+        let started = Instant::now();
+        for n in 0..200u32 {
+            hub.route(d, RelayFrame::data("ca", vec![1; 8 * 1024]))
+                .await
+                .unwrap();
+            hub.route(d, RelayFrame::data("cb", n.to_be_bytes().to_vec()))
+                .await
+                .unwrap();
+        }
+        assert_eq!(started.elapsed(), Duration::ZERO, "the shared loop waited");
+        for n in 0..200u32 {
+            match b_rx.try_recv().expect("every frame for the healthy tab") {
+                RelayServerEvent::Frame { frame } => {
+                    assert_eq!(frame.payload, n.to_be_bytes());
+                }
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        assert!(hub.dropped_frames() >= 196);
+        assert_eq!(hub.sessions.read().await.len(), 2);
+    }
+    #[tokio::test(start_paused = true)]
+    async fn a_full_event_cap_drops_data_without_ending_the_session() {
+        // A small event cap fills before the byte budget does.
         let hub = RelayHub::new();
         let user = Uuid::now_v7();
         let (daemon_peer, mut daemon_rx) = peer(Uuid::now_v7(), user, Some(Uuid::now_v7()), 1);
@@ -3863,15 +3761,81 @@ mod tests {
         }
         assert_eq!(hub.dropped_frames(), 2);
         assert!(hub.sessions.read().await.contains_key("c1"));
-        let event = daemon_rx.recv().await.unwrap();
-        daemon_peer.budget.release(charged_cost(&event));
+        daemon_rx.recv().await.unwrap();
         assert_eq!(
-            daemon_peer.budget.queued(),
+            daemon_rx.budget().queued_events(),
             0,
-            "a dropped frame kept its bytes"
+            "a dropped frame kept its room"
         );
     }
 
+    #[tokio::test]
+    async fn a_refused_open_and_a_partners_close_get_through_a_saturated_data_lane() {
+        let state = inert_state();
+        let client = authed("desktop");
+        let user = client.user.id;
+        let (mut client_peer, _) = peer(client.device.id, user, None, 1);
+        let (full, mut client_rx) = outbox(MIN_QUEUE_BYTES, 1);
+        client_peer.tx = full;
+        let connection = client_peer.connection_id;
+        state.relay.register(client_peer.clone()).await;
+        let (daemon_peer, _daemon_rx) = peer(Uuid::now_v7(), user, Some(Uuid::now_v7()), 8);
+        state.relay.register(daemon_peer.clone()).await;
+        // Saturate the client's data lane.
+        assert_eq!(
+            client_peer.tx.try_send(RelayServerEvent::Frame {
+                frame: RelayFrame::data("old", vec![0; 10]),
+            }),
+            Enqueued::Queued
+        );
+        assert_eq!(
+            client_peer.tx.try_send(RelayServerEvent::Frame {
+                frame: RelayFrame::data("old", vec![0; 10]),
+            }),
+            Enqueued::Dropped
+        );
+
+        // A refused open still reaches the client under its conn_id.
+        let open = RelayFrame {
+            conn_id: "c-open".into(),
+            kind: RelayFrameKind::Open,
+            payload: b"not json".to_vec(),
+        };
+        handle_text(
+            &state,
+            &client,
+            connection,
+            &serde_json::to_string(&open).unwrap(),
+        )
+        .await;
+        // And so does the close for a session whose other end went away.
+        let gone = session(
+            "c-gone",
+            &client_peer,
+            &daemon_peer,
+            connection,
+            daemon_peer.connection_id,
+        );
+        state
+            .relay
+            .close_partners(daemon_peer.connection_id, vec![gone])
+            .await;
+
+        let mut seen = Vec::new();
+        while let Ok(event) = client_rx.try_recv() {
+            seen.push(match event {
+                RelayServerEvent::Error { conn_id, error } => {
+                    format!("error:{}:{}", conn_id.unwrap_or_default(), error.code)
+                }
+                RelayServerEvent::Frame { frame } => format!("{:?}:{}", frame.kind, frame.conn_id),
+                other => format!("{other:?}"),
+            });
+        }
+        assert_eq!(
+            seen,
+            ["error:c-open:open_invalid", "Data:old", "Close:c-gone"]
+        );
+    }
     #[tokio::test]
     async fn only_a_gone_peer_ends_a_session() {
         let hub = RelayHub::new();
@@ -3900,29 +3864,6 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.body().code, "peer_offline");
         assert!(!hub.sessions.read().await.contains_key("c1"));
-    }
-
-    #[test]
-    fn a_budget_always_takes_one_frame_and_clears_congestion_at_half() {
-        let budget = SendBudget::new(0);
-        assert_eq!(budget.capacity, MIN_QUEUE_BYTES, "the floor applies");
-        // A frame larger than the whole budget still fits an empty queue.
-        assert!(budget.try_charge(MIN_QUEUE_BYTES * 3));
-        assert!(!budget.try_charge(1));
-        budget.mark_congested();
-        budget.release(MIN_QUEUE_BYTES * 3);
-        assert!(!budget.congested());
-        assert!(budget.try_charge(MIN_QUEUE_BYTES / 2 + 1));
-        assert!(budget.try_charge(MIN_QUEUE_BYTES / 2 - 1));
-        assert!(!budget.try_charge(1));
-        budget.mark_congested();
-        budget.release(1);
-        assert!(budget.congested(), "still more than half full");
-        budget.release(MIN_QUEUE_BYTES / 2);
-        assert!(!budget.congested());
-        // Releasing more than was charged never wraps.
-        budget.release(usize::MAX);
-        assert_eq!(budget.queued(), 0);
     }
 
     #[tokio::test]

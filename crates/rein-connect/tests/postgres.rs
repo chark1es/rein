@@ -1417,7 +1417,7 @@ async fn a_relay_guest_link_keeps_its_cookie_and_carries_a_large_upload() {
     let token = "guest_token_for_the_relay_test";
     let binding = "guest_binding_value";
 
-    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    let (tx, mut rx) = rein_connect::relay::outbox(64 << 20, 64);
     let connection = Uuid::now_v7();
     state
         .relay
@@ -1429,7 +1429,6 @@ async fn a_relay_guest_link_keeps_its_cookie_and_carries_a_large_upload() {
             machine_id: Some(machine_id),
             kind: "daemon".to_string(),
             tx,
-            budget: rein_connect::relay::SendBudget::new(1 << 20),
             connected_at: chrono::Utc::now(),
         })
         .await;
@@ -3427,7 +3426,7 @@ async fn a_failed_guest_proxy_leaves_no_waiter_and_no_body() {
         .find(|machine| machine.name == "guest-failure-a")
         .expect("the daemon's machine");
     let machine_id = Uuid::parse_str(&machine.id).expect("machine id");
-    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    let (tx, rx) = rein_connect::relay::outbox(64 << 20, 4);
     drop(rx);
     let connection = Uuid::now_v7();
     state
@@ -3440,7 +3439,6 @@ async fn a_failed_guest_proxy_leaves_no_waiter_and_no_body() {
             machine_id: Some(machine_id),
             kind: "daemon".to_string(),
             tx,
-            budget: rein_connect::relay::SendBudget::new(1 << 20),
             connected_at: chrono::Utc::now(),
         })
         .await;
@@ -3474,7 +3472,7 @@ async fn a_failed_guest_proxy_leaves_no_waiter_and_no_body() {
         .find(|machine| machine.name == "guest-failure-b")
         .expect("the daemon's machine");
     let machine_id = Uuid::parse_str(&machine.id).expect("machine id");
-    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let (tx, mut rx) = rein_connect::relay::outbox(64 << 20, 8);
     let connection = Uuid::now_v7();
     state
         .relay
@@ -3486,7 +3484,6 @@ async fn a_failed_guest_proxy_leaves_no_waiter_and_no_body() {
             machine_id: Some(machine_id),
             kind: "daemon".to_string(),
             tx,
-            budget: rein_connect::relay::SendBudget::new(1 << 20),
             connected_at: chrono::Utc::now(),
         })
         .await;
@@ -3575,7 +3572,7 @@ async fn a_router_upload_waits_for_the_announced_admission() {
     let state = test_state().await;
     let daemon = actor(&state, ConnectDeviceKind::Daemon, Some("guest-admission")).await;
     let machine_id = daemon.device.machine_id.expect("the daemon owns a machine");
-    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    let (tx, mut rx) = rein_connect::relay::outbox(64 << 20, 64);
     let connection = Uuid::now_v7();
     state
         .relay
@@ -3587,7 +3584,6 @@ async fn a_router_upload_waits_for_the_announced_admission() {
             machine_id: Some(machine_id),
             kind: "daemon".to_owned(),
             tx,
-            budget: rein_connect::relay::SendBudget::new(1 << 20),
             connected_at: chrono::Utc::now(),
         })
         .await;
@@ -3816,7 +3812,7 @@ async fn a_cancelled_page_fetch_leaves_no_waiter() {
         .find(|machine| machine.name == "guest-page-cancel")
         .expect("the daemon's machine");
     let machine_id = Uuid::parse_str(&machine.id).expect("machine id");
-    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let (tx, mut rx) = rein_connect::relay::outbox(64 << 20, 8);
     state
         .relay
         .register(rein_connect::relay::Peer {
@@ -3827,7 +3823,6 @@ async fn a_cancelled_page_fetch_leaves_no_waiter() {
             machine_id: Some(machine_id),
             kind: "daemon".to_owned(),
             tx,
-            budget: rein_connect::relay::SendBudget::new(1 << 20),
             connected_at: chrono::Utc::now(),
         })
         .await;
@@ -3876,7 +3871,7 @@ async fn a_cancelled_guest_request_leaves_no_waiter_or_body() {
     let state = test_state().await;
     let daemon = actor(&state, ConnectDeviceKind::Daemon, Some("guest-cancel")).await;
     let machine_id = daemon.device.machine_id.expect("the daemon owns a machine");
-    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let (tx, mut rx) = rein_connect::relay::outbox(64 << 20, 8);
     let connection = Uuid::now_v7();
     state
         .relay
@@ -3888,7 +3883,6 @@ async fn a_cancelled_guest_request_leaves_no_waiter_or_body() {
             machine_id: Some(machine_id),
             kind: "daemon".to_owned(),
             tx,
-            budget: rein_connect::relay::SendBudget::new(1 << 20),
             connected_at: chrono::Utc::now(),
         })
         .await;
