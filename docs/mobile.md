@@ -181,21 +181,26 @@ choice: a computer is reached over its LAN or tailnet address whenever it can be
    relay** (`rein://pair?c=&m=`, which needs rein-connect sign-in and ends on the code check), the
    QR `reind pair --direct` prints for a LAN or tailnet computer (`rein://pair?e=&d=&p=`, no account
    needed), and in debug builds a daemon-token link. The camera opens behind a frame with a
-   **Cancel** button; cancelling just closes it. If the camera permission was refused, the screen
-   says so and offers **Open Settings**.
+   **Cancel** button; cancelling just closes it. If the camera permission was refused (on Android,
+   the first **Don't allow** as well as a lasting one), the screen says so and offers **Open
+   Settings**.
 3. **Paste a link or type a code.** One field: a `rein://` link is handled like a scan, and the
    8-character code under a rein-connect QR (`ABCD-EFGH`) is claimed with your rein-connect
    session, so it asks you to sign in first when you have not.
 
 Every link and code is decoded in full before anything changes: a rein-connect QR whose daemon
-key is cut short, or a direct link the transport's own decoder (`parse_pairing`) refuses, is
-reported and leaves the computer in use, any pairing and any token as they were.
+key is cut short, or a direct link whose keys the transport's own decoder (`parse_pairing`)
+refuses or whose address it could never dial, is reported and leaves the computer in use, any
+pairing and any token as they were. A direct link has one gate, `readDirectLink` in
+`lib/platform/mobile.ts`, for cold and warm links, scans and pastes alike, and storing a direct
+pairing takes only the value it returns.
 
 A claim opens the code check (`/pairing`) once. Its **Back** only leaves: the code stays pending,
 nothing is revoked, and Add a computer shows **Finish pairing with {name}** with **Compare code**
 and **Not now** (nothing was saved yet, so setting it aside changes nothing). Once you confirm
 the code, the computer is saved and waits for the host's approval; Back still leaves, and the
-note reads **Waiting for {name}**.
+note reads **Waiting for {name}**. Only a completed handshake with that computer ends the wait: if
+you pick another computer meanwhile, it ends quietly, and nothing is reported as paired.
 
 Once a computer is set, the app goes back to home, where the line under the title shows it
 connecting. Picking a computer and a direct pairing rebuild the client in place, with no page
@@ -210,8 +215,10 @@ pasted or scanned there.
 The emulator workflow still launches with a deep link, which every build accepts:
 
 ```text
-rein://connect?daemon=ws%3A%2F%2F127.0.0.1%3A47800%2Fws&token=<token>
+rein://connect?daemon=ws%3A%2F%2F127.0.0.1%3A47800%2Fws&token=<token>&launch=<time>
 ```
+
+The script adds a `launch` value the app ignores, so each run's link is new (see below).
 
 - Cold start: `am start -a android.intent.action.VIEW -d 'rein://connect?…' dev.spwnd.rein` (what
   the script does).
@@ -220,16 +227,23 @@ rein://connect?daemon=ws%3A%2F%2F127.0.0.1%3A47800%2Fws&token=<token>
   (a cold-start failure waits until the app is up to show it).
 - Reused from the Android Keystore on later launches.
 
-Each native link is acted on once. The plugin keeps answering `getCurrent` with the launching
+Each launch link is acted on once. The plugin keeps answering `getCurrent` with the launching
 link (and on Android with each newer one) for as long as the activity lives, and a reload, such as
-leaving demo mode, does not end it. `lib/platform/deliveredLinks.ts` records a fingerprint of each
-link read at boot or delivered warm in `sessionStorage`, which lives exactly as long as the
-webview, and boot skips those. So a reload never retries a burned direct-pairing secret or puts
-back a computer the person has since replaced, while a fresh start of the app reads its link
-again.
+leaving demo mode, does not end it; nor does Android killing the process, since reopening the app
+from Recents recreates the activity from the intent that first opened it. So boot passes the links
+it reads from the shell through `lib/platform/deliveredLinks.ts`, which drops the ones already
+delivered. It keeps fingerprints, never links (they carry secrets, ADR-038), the newest 20: links
+that change stored state (pairings, sign-in callbacks) in `localStorage`, which outlives the
+process, and thread links in `sessionStorage`, so a reload does not reopen a thread but a later
+alert for the same thread, tapped after the app was closed, still does. A reload or a restored
+process therefore never retries a burned direct-pairing secret or puts back a computer the person
+has since replaced. A link delivered while the app runs (`rein-deep-link`) is a fresh choice: it is
+always acted on, even one seen before, and recorded so the next start does not act on it again.
 
-A rein-connect computer in use keeps precedence over a daemon link: the link is stored, and takes
-effect once that computer is disconnected.
+In a release build, a computer in use (a rein-connect machine or a direct pairing) keeps
+precedence over a daemon link: the link is stored, and takes effect once that computer is
+disconnected, so a link another app opens cannot move the phone. In a debug build the link is the
+emulator script's launch, so like **Connect by URL** it replaces both.
 
 The token is not kept in the URL: the adapter writes it to the platform secret store (Android
 Keystore / iOS Keychain behind `secret_*`) and rewrites the URL with only the non-secret

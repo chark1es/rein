@@ -4744,7 +4744,8 @@ the first screen can simply be home.
      see-through (`q-scanning` on `<html>`), and the screen draws an aiming frame and a **Cancel**
      button over it that calls the plugin's `cancel`. Full-screen mode put the camera above the
      page, with no way out on iOS. Cancelling is not an error. A refused camera says how to allow
-     it and offers Open Settings.
+     it and offers Open Settings; on Android that includes the first **Don't allow**
+     (`prompt-with-rationale`), not only a lasting `denied`.
   3. **Paste a link or type a code.** One field: a `rein://` link routes like a scan; an
      8-character code uses `pairByCode`, which needs rein-connect sign-in, and says so when signed
      out. The helper text says a LAN or tailnet computer works without an account through
@@ -4760,26 +4761,39 @@ the first screen can simply be home.
   sign-in, Add a computer offers **Continue** into the claim screen instead of asking for a new
   scan, and a sign-in that fails meanwhile still says why.
 - **Decoded before anything changes.** A pasted, scanned or opened link is decoded in full
-  before the computer in use, a pairing or a token is touched: a direct link with
-  `rein-transport-wasm`'s `parse_pairing` (`decodeDirectPairing`, the decoder the transport's
-  first handshake uses), a rein-connect link with `parseConnectPairing`, which now also requires
+  before the computer in use, a pairing or a token is touched. A direct link has one gate,
+  `readDirectLink`: its keys through `rein-transport-wasm`'s `parse_pairing` (the decoder the
+  transport's first handshake uses) and its endpoint through `directEndpointUrl`, normalised
+  exactly as the transport dials it and refused when it could never be dialed (the Rust decoder
+  only checks that it is not empty). Storing a direct pairing takes only the checked value the
+  gate returns, so cold and warm links, scans and pastes cannot skip it. A rein-connect link with `parseConnectPairing`, which now also requires
   a whole 32-byte daemon key (a truncated one could only produce a code that cannot match, and
   "They differ" revokes the device).
 - **The code check is entered once and left freely.** The claim opens it (`openCodeCheck`); no
   screen redirects there because a code is pending. Its **Back** only leaves, and Add a computer
   offers **Compare code**, plus **Not now** before the code is confirmed (nothing is pinned until
-  then, so setting it aside changes nothing and revokes nothing).
-- **Native links are consumed once per delivery.** The deep-link plugin answers `getCurrent`
-  with the launching link, and on Android with each newer intent's, for the activity's whole
-  life; a page reload (leaving demo mode, a new daemon address) would act on it again, retrying
-  a burned one-time secret or replacing the computer the person chose since. Boot reads the
-  shell's links once and `lib/platform/deliveredLinks.ts` drops those this activity already
-  delivered, cold or warm, keeping only fingerprints in `sessionStorage` (no secret there,
-  ADR-038), which lives as long as the webview. Considered instead: only restarting the client
-  in place, which removes this screen's reloads but not the demo's or the system's, and a
-  native take-once command in the shell, which would work as well but moves the rule out of the
-  boot path the UI tests cover into code only device builds run; the consumed-once record
-  closes the replay at its one reader.
+  then, so setting it aside changes nothing and revokes nothing). The wait for the host's
+  approval after "They match" belongs to that pairing: it ends only on a completed handshake
+  from a client built for that machine (its transport pins the machine's key, and a daemon that
+  names its machine must name this one). An online status is not enough, since it may belong to
+  a computer picked after Back; picking another computer ends the wait quietly.
+- **Launch links are consumed once, across reloads and restarts.** The deep-link plugin answers
+  `getCurrent` with the launching link, and on Android with each newer intent's, for the
+  activity's whole life; a page reload (leaving demo mode, a new daemon address) would act on it
+  again, and so would a process Android killed and recreated from Recents with its original
+  intent, retrying a burned one-time secret or replacing the computer the person chose since.
+  Boot reads the shell's links once and `lib/platform/deliveredLinks.ts` drops those already
+  delivered. It keeps fingerprints only (no secret, ADR-038), the newest 20: those of links that
+  change stored state (pairings, sign-in callbacks) in `localStorage`, which outlives the
+  process, and those of thread links in `sessionStorage`, because opening a thread changes
+  nothing and the next alert for the same thread, tapped after the app was closed, must open it.
+  The filter applies only to the shell's launch state: a link delivered while the app runs
+  (`rein-deep-link`) is a fresh, deliberate delivery, always acted on and then recorded. The
+  emulator script makes each run's link new with an ignored `launch` value. Considered instead:
+  only restarting the client in place, which removes this screen's reloads but not the demo's
+  or the system's; a `sessionStorage` record, which the first version used and which a process
+  restart loses; and a native take-once command in the shell, which would work as well but
+  moves the rule out of the boot path the UI tests cover into code only device builds run.
 - **Demo mode writes no pairing.** The demo puts its `localStorage` back when it ends (ADR-069),
   but pairings live in the Keychain or Keystore, so a direct pairing or daemon URL entered in the
   demo is refused ("Not available in demo mode") before anything is written.
@@ -4792,9 +4806,12 @@ the first screen can simply be home.
 - **The `rein://connect?daemon=&token=` deep link stays accepted in release builds.** It is how
   `scripts/mobile-android.sh run` launches the app, and refusing it would break that workflow and
   every link already printed for a phone. The link only carries a daemon address and a token the
-  person already has; nothing on the phone is sent anywhere by it, and a rein-connect machine in
-  use keeps precedence over it, so a link opened by another app cannot quietly move a connected
-  phone (it takes effect once that machine is disconnected). A malformed link is a toast, not a
+  person already has; nothing on the phone is sent anywhere by it, and in a release build a
+  computer in use (a rein-connect machine or a direct pairing) keeps precedence over it, so a
+  link opened by another app cannot quietly move a connected phone (it takes effect once that
+  computer is disconnected). In a debug build (`DEV_CONNECT`) the link is the emulator script's
+  launch and replaces both, like the URL form; otherwise the script would stay on a stored
+  direct pairing without a word. A malformed link is a toast, not a
   screen; one that opened the app is reported once the app is up, since a toast raised before
   the toaster mounts is lost. A direct link opened cold or warm is the person's choice, like one
   scanned on Add a computer: it is decoded first, then replaces a rein-connect machine in use.
