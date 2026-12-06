@@ -92,7 +92,7 @@
       "machineNotPairedHow": "Run {{command}} on it, then scan its QR code or type its code under Add a computer.",
       "machineLinkUnknown": "Couldn't check that this device is paired with {{name}}.",
       "compareCodeFirst": "Compare the code with {{name}} first",
-      "compareCodeFirstHow": "Its code can't be shown again on this device. Run {{command}} on {{name}}, then scan its QR code or type its code under Add a computer."
+      "compareCodeFirstHow": "This device never compared its code, or {{name}} has a new key since. Run {{command}} on {{name}}, then scan its QR code or type its code under Add a computer."
     },
     "errors": {
       "noNoiseKey": "{{name}} has not published its connection key yet. Run {{command}} on it again."

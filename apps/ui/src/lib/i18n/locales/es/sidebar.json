@@ -97,7 +97,7 @@
       "machineNotPairedHow": "Ejecuta {{command}} en él y escanea su código QR o escribe su código en Añadir un ordenador.",
       "machineLinkUnknown": "No se pudo comprobar que este dispositivo esté vinculado con {{name}}.",
       "compareCodeFirst": "Primero compara el código con {{name}}",
-      "compareCodeFirstHow": "Su código no se puede volver a mostrar en este dispositivo. Ejecuta {{command}} en {{name}} y escanea su código QR o escribe su código en Añadir un ordenador."
+      "compareCodeFirstHow": "Este dispositivo nunca comparó su código, o {{name}} tiene una clave nueva desde entonces. Ejecuta {{command}} en {{name}} y escanea su código QR o escribe su código en Añadir un ordenador."
     },
     "errors": {
       "noNoiseKey": "{{name}} aún no ha publicado su clave de conexión. Vuelve a ejecutar {{command}} en esa máquina."

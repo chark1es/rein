@@ -49,7 +49,6 @@ import { installPopupStubs } from "@/test/popups";
 import { AddComputerPage } from "./AddComputerPage";
 import { remoteErrorText } from "./remoteError";
 import { remoteStore } from "./remoteStore";
-import { clearUnverifiedClaims, recordUnverifiedClaim } from "./unverified";
 
 const initialRemote = remoteStore.getState();
 const initialApp = getState();
@@ -88,7 +87,6 @@ function signedOut(): void {
 beforeAll(installPopupStubs);
 afterEach(() => {
   cleanup();
-  clearUnverifiedClaims();
   remoteStore.setState(initialRemote);
   appStore.setState(initialApp);
   vi.clearAllMocks();
@@ -458,26 +456,21 @@ describe("a code check left with Back (ADR-083)", () => {
     expect(screen.queryByRole("heading", { name: "Finish pairing with orion" })).toBeNull();
   });
 
-  /** A claim recorded as never compared, as a reload finds it. */
-  function recordedClaim({ setAside = false, deviceId = "phone" } = {}) {
-    recordUnverifiedClaim({
-      active: PENDING.active,
-      method: "code",
-      sas: PENDING.sas,
-      deviceId,
-      claimId: "claim-1",
-      setAside,
-    });
+  /** A code check this page load showed and nobody finished. */
+  function keptCheck({ setAside = false, deviceId = "phone" } = {}) {
     remoteStore.setState({
       ...remoteStore.getState(),
+      codeChecks: {
+        "m-orion": { active: PENDING.active, method: "code", sas: PENDING.sas, deviceId, setAside },
+      },
       connectUrl: "https://relay.example",
       device: { id: "phone" } as never,
     });
   }
 
-  it("is read from the record after a reload: the note and the row say so, and the note reopens it", () => {
+  it("is offered again when kept: the note and the row say so, and the note reopens it", () => {
     signedIn([machine("m-orion", "orion")]);
-    recordedClaim();
+    keptCheck();
     render(<AddComputerPage />);
 
     expect(screen.getByRole("heading", { name: "Finish pairing with orion" })).toBeTruthy();
@@ -496,7 +489,7 @@ describe("a code check left with Back (ADR-083)", () => {
 
   it("keeps the row blocked after Not now: tapping it goes to the code check, not into use", async () => {
     signedIn([machine("m-orion", "orion")]);
-    recordedClaim();
+    keptCheck();
     appStore.setState({
       ...getState(),
       ui: { ...getState().ui, route: { kind: "placeholder", surface: "add", path: "/add" } },
@@ -507,7 +500,7 @@ describe("a code check left with Back (ADR-083)", () => {
     expect(screen.queryByRole("heading", { name: "Finish pairing with orion" })).toBeNull();
     const row = screen.getByRole("button", { name: /orion/ });
     expect(within(row).getByText("Code not compared yet")).toBeTruthy();
-    expect(remoteStore.getState().unverified["m-orion"]?.setAside).toBe(true);
+    expect(remoteStore.getState().codeChecks["m-orion"]?.setAside).toBe(true);
 
     store.pickMachine.mockResolvedValueOnce("codeCheck");
     await act(async () => {
@@ -517,26 +510,43 @@ describe("a code check left with Back (ADR-083)", () => {
     expect(getState().ui.route).toEqual({ kind: "placeholder", surface: "add", path: "/add" });
   });
 
-  it("offers to pair again when the claim's code cannot be shown on this phone", async () => {
+  it("offers to pair again for a linked computer this phone never compared a code with", async () => {
     signedIn([machine("m-orion", "orion")]);
-    recordedClaim({ deviceId: "phone-old" });
+    // A check kept for another device key cannot be shown, so it is not offered.
+    keptCheck({ deviceId: "phone-old" });
+    remoteStore.setState({
+      ...remoteStore.getState(),
+      verified: { deviceId: "phone", machines: {} },
+    });
     appStore.setState({
       ...getState(),
       ui: { ...getState().ui, route: { kind: "placeholder", surface: "add", path: "/add" } },
     });
     render(<AddComputerPage />);
 
-    expect(screen.getByRole("heading", { name: "Compare the code with orion first" })).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Compare code" })).toBeNull();
-    expect(screen.getAllByRole("button", { name: "Scan QR code" }).length).toBeGreaterThan(0);
+    expect(screen.queryByRole("heading", { name: "Finish pairing with orion" })).toBeNull();
+    const row = screen.getByRole("button", { name: /orion/ });
+    expect(within(row).getByText("Code not compared yet")).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: "Not now" }));
     store.pickMachine.mockResolvedValueOnce("pairAgain");
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /orion/ }));
+      fireEvent.click(row);
     });
     expect(screen.getByRole("heading", { name: "Compare the code with orion first" })).toBeTruthy();
+    expect(screen.getAllByRole("button", { name: "Scan QR code" }).length).toBeGreaterThan(0);
     expect(getState().ui.route).toEqual({ kind: "placeholder", surface: "add", path: "/add" });
+  });
+
+  it("calls a computer on the allowlist by its status, not Code not compared", () => {
+    signedIn([machine("m-orion", "orion")]);
+    remoteStore.setState({
+      ...remoteStore.getState(),
+      device: { id: "phone" } as never,
+      verified: { deviceId: "phone", machines: { "m-orion": "aa".repeat(32) } },
+    });
+    render(<AddComputerPage />);
+    const row = screen.getByRole("button", { name: /orion/ });
+    expect(within(row).queryByText("Code not compared yet")).toBeNull();
   });
 
   it("only offers the way back once the code is confirmed and the host is deciding", () => {

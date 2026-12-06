@@ -87,7 +87,7 @@
       "machineNotPairedHow": "在该设备上运行 {{command}}，然后在“添加电脑”中扫描它的二维码或输入它的代码。",
       "machineLinkUnknown": "无法确认此设备是否已与 {{name}} 配对。",
       "compareCodeFirst": "请先与 {{name}} 核对代码",
-      "compareCodeFirstHow": "此设备无法再次显示它的代码。在 {{name}} 上运行 {{command}}，然后在“添加电脑”中扫描它的二维码或输入它的代码。"
+      "compareCodeFirstHow": "此设备从未核对过它的代码，或者 {{name}} 之后换了新密钥。在 {{name}} 上运行 {{command}}，然后在“添加电脑”中扫描它的二维码或输入它的代码。"
     },
     "errors": {
       "noNoiseKey": "{{name}} 尚未发布其连接密钥。请在该机器上重新运行 {{command}}。"

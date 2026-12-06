@@ -100,18 +100,14 @@ import {
   resetSwitchGate,
 } from "./switchGate";
 import {
-  clearUnverifiedClaims,
-  clearVerifiedClaim,
-  newClaimId,
-  onUnverifiedChange,
-  recordUnverifiedClaim,
-  removeUnverifiedClaim,
-  setClaimAside,
-  type UnverifiedClaim,
-  type UnverifiedClaims,
-  unverifiedClaims,
-  updateUnverifiedClaim,
-} from "./unverified";
+  addVerified,
+  clearVerified,
+  isVerified,
+  onVerifiedChange,
+  seedVerified,
+  type VerifiedMachines,
+  verifiedMachines,
+} from "./verified";
 
 // A request that learns this device was revoked from elsewhere ends up here,
 // whichever call made it. Only the current client counts: a request still in
@@ -184,11 +180,17 @@ export type RemoteState = {
   /** A typed-code pairing awaiting the person's check of the code on the host. */
   sasConfirm: SasConfirm | null;
   /**
-   * Computers claimed with this device whose code was not compared, by id
-   * (`unverified.ts`). It outlives `sasConfirm`, the check on screen: picking
-   * one of them never saves it (`pendingCodeCheckFor`).
+   * The code checks this page load showed and nobody finished, by computer:
+   * what reopening one needs after Back or "Not now" (`returnToCodeCheck`).
+   * Only a resume aid: what blocks a computer is its absence from `verified`.
    */
-  unverified: UnverifiedClaims;
+  codeChecks: Readonly<Record<string, CodeCheckRecord>>;
+  /**
+   * The computers whose code this device compared (`verified.ts`), or null
+   * while that allowlist was never begun on this device. A pick saves or
+   * dials only a computer in it.
+   */
+  verified: VerifiedMachines | null;
   /**
    * A rein-connect pairing link opened while signed out. It is kept so the
    * claim can go on once the person signs in (Add a computer offers it).
@@ -224,6 +226,17 @@ export type SasConfirm = {
    * and the steps after the approval end without a word once it is.
    */
   attempt: number;
+};
+
+/** A code check that was shown, kept so it can be opened again. */
+export type CodeCheckRecord = {
+  active: ActiveRemote;
+  method: "qr" | "code";
+  sas: string;
+  /** The device that claimed; the code is only valid for its key. */
+  deviceId: string | null;
+  /** "Not now": Add a computer stops offering it. */
+  setAside: boolean;
 };
 
 /** The newest attempt; the check whose attempt this is may still act. */
@@ -304,7 +317,8 @@ function createInitialState(): RemoteState {
     login: null,
     pairing: null,
     sasConfirm: null,
-    unverified: unverifiedClaims(),
+    codeChecks: {},
+    verified: verifiedMachines(),
     resumePairing: null,
     busy: null,
     error: null,
@@ -348,12 +362,11 @@ onActiveRemoteChange((active) => {
   remoteStore.setState({ ...state, active, activeMachineId });
 });
 
-// The unverified claims have one record too (`unverified.ts`); every write
-// lands here at once, so a pick in flight sees a claim the moment it exists.
-onUnverifiedChange((unverified) => {
+// The allowlist has one record too (`verified.ts`); every write lands here.
+onVerifiedChange((verified) => {
   const state = remoteStore.getState();
-  if (state.unverified === unverified) return;
-  remoteStore.setState({ ...state, unverified });
+  if (state.verified === verified) return;
+  remoteStore.setState({ ...state, verified });
 });
 
 // Connect's switches reach the daemon's host list as soon as the machine list
@@ -794,9 +807,9 @@ function forgetRevokedDevice(): Promise<void> {
   forgetting ??= (async () => {
     // Read before sign-out forgets the active machine.
     const machineIds = knownMachineIds();
-    // Connect dropped every link this device held with its registration, so
-    // no claim of it is left to compare.
-    clearUnverifiedClaims();
+    // Connect dropped every link this device held with its registration; a
+    // new registration compares its codes again.
+    clearVerified();
     // Rotate before signing out: once the store says signed out the person
     // can start a sign-in, and that must already use the new key.
     await replaceDeviceKey(machineIds);
@@ -980,6 +993,8 @@ export async function refresh(): Promise<boolean> {
       error: null,
     });
     if (fresh) leaveSwitchedOffMachine();
+    // A device that never began its allowlist begins it now (`verified.ts`).
+    void ensureVerifiedBegun(client).catch(() => undefined);
     return true;
   } catch (error) {
     // Same as above: a session that already ended has no error to show.
@@ -1590,8 +1605,9 @@ function activeFor(
  * machine this device is linked to (`machine_forbidden`, "this device is not
  * paired with the machine"); the daemon's allowlist refuses an unknown key
  * over the LAN or Tailscale too. A link comes from a claimed pairing (QR or
- * code) that the host confirmed. `unknown` when the relay's linked list has
- * not been read, or the relay is too old to filter: the relay decides then.
+ * code), made the moment it is claimed, so it is no proof the code was
+ * compared: only the allowlist is (`machineVerified`). `unknown` when the
+ * relay's linked list has not been read, or the relay is too old to filter.
  */
 export function machineLink(
   state: Pick<RemoteState, "linkedMachines" | "linkedSupported">,
@@ -1605,15 +1621,15 @@ export function machineLink(
  * What picking a machine came to.
  *
  * - `connected`: it is the machine in use now, and the client is dialing it.
- * - `unpaired`: rein-connect says this device is not linked to it, so the
- *   relay would refuse the session; the way in is a pairing made on it.
- * - `unconfirmed`: the link could not be checked (the request failed twice,
- *   or a claim stayed on its way too long), so nothing was saved; the person
- *   can retry, or pair to be sure.
- * - `codeCheck`: a claim with it was never compared, so the pick went back to
- *   its code check (`returnToCodeCheck`) instead.
- * - `pairAgain`: a claim with it was never compared and its code cannot be
- *   shown again here, so nothing was saved; the way in is a new pairing.
+ * - `unpaired`: this device is not paired with it (rein-connect lists no link,
+ *   or does not say), so nothing was saved; the way in is a pairing made on it.
+ * - `unconfirmed`: this device's allowlist could not be begun (the relay did
+ *   not answer), so nothing was saved; the person can retry, or pair.
+ * - `codeCheck`: a code check with it is still open, so the pick went back
+ *   to that check (`returnToCodeCheck`) instead.
+ * - `pairAgain`: this device is linked to it but never compared its code
+ *   (or not for the key it publishes now), so nothing was saved; the way in
+ *   is a new pairing.
  * - `failed`: anything else (switched off, gone, a failed save); a toast says
  *   which.
  */
@@ -1626,50 +1642,41 @@ export type MachinePick =
   | "failed";
 
 /**
- * Why picking a machine goes to its code check instead of using it, or null.
+ * The code check a pick of `machineId` goes back to, or null.
  *
  * - `shown`: the code check on screen (or the one waiting for the host's
  *   approval) is this machine's.
- * - `resumable`: a claim with it was never compared (`unverified.ts`), and
- *   this device can open its code check again.
- * - `stale`: a claim with it was never compared, but its code cannot be shown
- *   again here (another device key or relay, or no code was derived): the
- *   code must be compared first, which takes a new pairing.
+ * - `resumable`: this page load showed a code check with it that nobody
+ *   finished (Back, "Not now"), for this device's key on this relay.
  *
- * Claiming already links this device on the relay, so the linked list is no
- * proof the code was compared: while this is not null, picking the machine
- * never makes it the one in use. The Add screen's rows and its "Finish
- * pairing with" note read the same answer.
+ * While this is not null, picking the machine reopens the check. When it is
+ * null, the allowlist (`verified.ts`) alone decides: a computer whose code
+ * was never compared is blocked whether or not anything was kept here.
  */
 export type PendingCodeCheck =
   | { kind: "shown"; check: SasConfirm }
-  | { kind: "resumable"; claim: UnverifiedClaim }
-  | { kind: "stale"; claim: UnverifiedClaim };
+  | { kind: "resumable"; record: CodeCheckRecord };
 
 export function pendingCodeCheckFor(
-  state: Pick<RemoteState, "sasConfirm" | "unverified" | "device" | "connectUrl">,
+  state: Pick<RemoteState, "sasConfirm" | "codeChecks" | "device" | "connectUrl">,
   machineId: string,
 ): PendingCodeCheck | null {
   const shown = state.sasConfirm;
   if (shown && shown.active.machineId === machineId) return { kind: "shown", check: shown };
-  const claim = state.unverified[machineId];
-  if (!claim) return null;
-  return claimResumable(state, claim) ? { kind: "resumable", claim } : { kind: "stale", claim };
+  const record = state.codeChecks[machineId];
+  if (!record || !recordResumable(state, record)) return null;
+  return { kind: "resumable", record };
 }
 
-/**
- * Whether a recorded claim's code check can be shown again: its code was
- * derived, for this device's key, on the relay this device is signed in to.
- */
-function claimResumable(
+/** Whether a kept check's code is still this device's, on this relay. */
+function recordResumable(
   state: Pick<RemoteState, "device" | "connectUrl">,
-  claim: UnverifiedClaim,
+  record: CodeCheckRecord,
 ): boolean {
   return (
-    claim.sas !== null &&
-    claim.deviceId !== null &&
-    state.device?.id === claim.deviceId &&
-    sameConnectUrl(claim.active.connectUrl, state.connectUrl)
+    record.deviceId !== null &&
+    state.device?.id === record.deviceId &&
+    sameConnectUrl(record.active.connectUrl, state.connectUrl)
   );
 }
 
@@ -1677,78 +1684,50 @@ function sameConnectUrl(a: string, b: string): boolean {
   return a.replace(/\/+$/, "") === b.replace(/\/+$/, "");
 }
 
-/** The code check a recorded claim had, under a new attempt. */
-function checkFromClaim(claim: UnverifiedClaim, attempt: number): SasConfirm {
-  return newCodeCheck(
-    {
-      sas: claim.sas ?? "",
-      machineName: claim.active.machineName,
-      active: claim.active,
-      method: claim.method,
-    },
-    attempt,
-  );
+/**
+ * Whether the allowlist lets this device use `machineId`, as far as the
+ * screens can tell: `unknown` while it was never begun (the pick begins it).
+ * The pick also checks the daemon key; this only reads the id.
+ */
+export function machineVerified(
+  state: Pick<RemoteState, "verified" | "device">,
+  machineId: string,
+): "yes" | "no" | "unknown" {
+  if (state.verified === null) return "unknown";
+  const device = state.device?.id;
+  if (!device || state.verified.deviceId !== device) return "no";
+  return machineId in state.verified.machines ? "yes" : "no";
 }
 
 /**
- * Sends a pick of `machineId` back to its code check when it has one that
- * was never compared: the one on screen, or the recorded claim's, reopened.
- * `pairAgain` when the claim's code cannot be shown again; null when there is
- * nothing to compare. Nothing here saves or dials the machine.
+ * Sends a pick of `machineId` back to its open code check, if it has one:
+ * the one on screen or one this page load kept. A check reopened is a new
+ * attempt, so a newer claim that began since (and maybe failed) no longer
+ * outranks it, and its "They match" counts. Nothing here saves or dials.
  */
-export function returnToCodeCheck(machineId: string): "codeCheck" | "pairAgain" | null {
-  const pending = pendingCodeCheckFor(remoteStore.getState(), machineId);
+export function returnToCodeCheck(machineId: string): "codeCheck" | null {
+  const state = remoteStore.getState();
+  const pending = pendingCodeCheckFor(state, machineId);
   if (!pending) return null;
-  if (pending.kind === "stale") return "pairAgain";
   if (pending.kind === "resumable") {
-    // A check reopened is a new attempt: an older one still waiting ends.
-    patch({ sasConfirm: checkFromClaim(pending.claim, beginAttempt()) });
-    setClaimAside(machineId, false);
+    const { record } = pending;
+    patch({
+      sasConfirm: newCodeCheck(
+        {
+          sas: record.sas,
+          machineName: record.active.machineName,
+          active: record.active,
+          method: record.method,
+        },
+        beginAttempt(),
+      ),
+      codeChecks: { ...state.codeChecks, [machineId]: { ...record, setAside: false } },
+    });
+  } else if (!pending.check.waiting) {
+    patch({ sasConfirm: { ...pending.check, attempt: beginAttempt() } });
   }
   openCodeCheck();
   return "codeCheck";
-}
-
-/**
- * Claims whose request is on its way. A claim links this device on the relay
- * before the response says which machine it was; a pick waits for them to
- * settle (and record what they claimed) before it decides.
- */
-const claimsInFlight = new Set<Promise<unknown>>();
-
-function trackClaim<T>(claim: Promise<T>): Promise<T> {
-  const settled = claim.then(
-    () => undefined,
-    () => undefined,
-  );
-  claimsInFlight.add(settled);
-  void settled.then(() => claimsInFlight.delete(settled));
-  return claim;
-}
-
-const CLAIM_WAIT_MS = 15_000;
-
-/**
- * Waits for every claim on its way to settle; false when one is still on its
- * way after `CLAIM_WAIT_MS`. A pick then saves nothing: the claim may be with
- * the very machine picked.
- */
-async function claimsSettled(): Promise<boolean> {
-  if (claimsInFlight.size === 0) return true;
-  const deadline = Date.now() + CLAIM_WAIT_MS;
-  while (claimsInFlight.size > 0) {
-    const left = deadline - Date.now();
-    if (left <= 0) return false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    await Promise.race([
-      Promise.all([...claimsInFlight]),
-      new Promise((resolve) => {
-        timer = setTimeout(resolve, left);
-      }),
-    ]);
-    clearTimeout(timer);
-  }
-  return true;
 }
 
 /** Says a machine's code has to be compared first, and how (a new pairing). */
@@ -1763,59 +1742,74 @@ function compareFirstToast(name: string): void {
   });
 }
 
-/** What a pick that went back to its code check comes to, with its toast. */
-function pickBackToCheck(
-  machineId: string,
-  quiet: boolean,
-): Extract<MachinePick, "codeCheck" | "pairAgain"> | null {
-  const back = returnToCodeCheck(machineId);
-  if (back === "pairAgain" && !quiet) {
-    const claim = remoteStore.getState().unverified[machineId];
-    compareFirstToast(claim?.active.machineName ?? machineId);
+/** The daemon key rein-connect publishes for a machine, or null. */
+function publishedKey(devices: ConnectDevice[], machineId: string): string | null {
+  const key = devices.find(
+    (device) => device.kind === "daemon" && device.machine_id === machineId,
+  )?.noise_static_public_key;
+  if (!key) return null;
+  try {
+    return base64UrlToHex(key);
+  } catch {
+    return null;
   }
-  return back;
 }
 
-/**
- * Whether this device is linked to a machine, asking rein-connect again when
- * the last answer is missing. A machine is never saved on a guess: until the
- * relay has said, the answer is `unknown`, and an old relay that cannot
- * filter (`supported: false`) leaves the decision to the relay.
- */
-async function confirmLink(
-  client: ConnectClient,
-  machineId: string,
-): Promise<"linked" | "unlinked" | "unknown" | "unsupported"> {
-  const known = machineLink(remoteStore.getState(), machineId);
-  if (known !== "unknown") return known;
-  const linked = await client.linkedMachines().catch(() => null as LinkedMachines | null);
-  if (linked === null) return "unknown";
-  if (currentConnectClient() === client) {
-    patch({
-      linkedMachines: withPendingSwitches(linked.machines),
-      linkedSupported: linked.supported,
-    });
-  }
-  if (!linked.supported) return "unsupported";
-  return linked.machines.some((machine) => machine.id === machineId) ? "linked" : "unlinked";
-}
+/** The one read that begins the allowlist, shared by everyone waiting on it. */
+let beginning: Promise<void> | null = null;
 
 /**
- * Picks a machine discovered through `/v1/machines`: checks this device may
- * open a session to it, saves it as the machine in use, and dials it.
+ * Begins this device's allowlist if it never was (`verified.ts`). Rejects,
+ * leaving it unbegun, when the relay does not answer or the session ends
+ * meanwhile; nothing may be claimed or picked then.
  *
- * `quiet` leaves the not-paired and not-confirmed outcomes to the caller,
- * which shows its own way into pairing (Add a computer); every other caller
- * gets a toast that names the way.
+ * On a device that ran an older version, the computers it is already linked
+ * to were paired under the old flows, so they are seeded. Every claim waits
+ * for this before it sends anything (`pairMachine`, `pairByCode`), so the
+ * linked list read here was asked for before any claim of this version
+ * existed and cannot carry one. A relay too old to filter its list seeds
+ * only the computer in use. The demo begins nothing.
+ */
+function ensureVerifiedBegun(client: ConnectClient): Promise<void> {
+  if (mockFixtures || verifiedMachines() !== null) return Promise.resolve();
+  beginning ??= (async () => {
+    const [linked, me] = await Promise.all([client.linkedMachines(), client.me()]);
+    if (verifiedMachines() !== null) return;
+    if (currentConnectClient() !== client) throw new RemoteFailure({ kind: "deviceRemoved" });
+    const machines: Record<string, string> = {};
+    if (linked.supported) {
+      for (const machine of linked.machines) {
+        const key = publishedKey(me.devices, machine.id);
+        if (key) machines[machine.id] = key;
+      }
+    }
+    const active = readActiveRemote();
+    if (active && sameConnectUrl(active.connectUrl, client.connectUrl)) {
+      machines[active.machineId] = active.daemonNoiseKey;
+    }
+    seedVerified(client.device.id, machines);
+  })().finally(() => {
+    beginning = null;
+  });
+  return beginning;
+}
+
+/**
+ * Picks a machine discovered through `/v1/machines` and, only when this
+ * device compared its code for the daemon key rein-connect publishes now
+ * (`verified.ts`), saves it as the machine in use and dials it.
+ *
+ * `quiet` leaves the not-paired, not-confirmed and pair-again outcomes to the
+ * caller, which shows its own way into pairing (Add a computer); every other
+ * caller gets a toast that names the way.
  */
 export async function pickMachine(
   machineId: string,
   { quiet = false }: { quiet?: boolean } = {},
 ): Promise<MachinePick> {
-  // Every way of picking a machine comes through here, so a code that was
-  // never compared with it always wins over an ordinary selection.
-  const back = pickBackToCheck(machineId, quiet);
-  if (back) return back;
+  // Every way of picking a machine comes through here, so an open code check
+  // with it always wins over an ordinary selection.
+  if (returnToCodeCheck(machineId)) return "codeCheck";
   const known = remoteStore.getState().machines.find((candidate) => candidate.id === machineId);
   if (known && !machineEnabled(known)) {
     // Connect refuses the session too; saying so here names the way back.
@@ -1826,15 +1820,13 @@ export async function pickMachine(
     return "failed";
   }
   if (mockFixtures) {
-    // The mock relay has no linked list to ask again: what it said stands.
+    // The mock relay has no allowlist to keep: its linked list stands.
     const link = known ? machineLink(remoteStore.getState(), machineId) : "linked";
     if (known && link === "unlinked") {
       if (!quiet) notPairedToast(known.name);
       return "unpaired";
     }
-    if (link === "unknown" || !(await claimsSettled())) return "unconfirmed";
-    const late = pickBackToCheck(machineId, quiet);
-    if (late) return late;
+    if (link === "unknown") return "unconfirmed";
     patch({ activeMachineId: machineId });
     return "connected";
   }
@@ -1844,47 +1836,46 @@ export async function pickMachine(
     pushToast({ variant: "error", title: i18n.t("sidebar:hosts.toasts.machineGone") });
     return "failed";
   }
+  if (machineLink(remoteStore.getState(), machineId) === "unlinked") {
+    // The relay would refuse the session; the way in is a pairing made on it.
+    if (!quiet) notPairedToast(machine.name);
+    return "unpaired";
+  }
   patch({ busy: { kind: "connecting", machineId, machineName: machine.name } });
-  const link = await confirmLink(client, machineId);
-  if (link === "unlinked" || link === "unknown") {
-    // Saving it would only end in the relay refusing the session, or in a
-    // guess; the way in is a pairing made on that machine.
+  const begun = await ensureVerifiedBegun(client).then(
+    () => true,
+    () => false,
+  );
+  if (!begun) {
     patch({ busy: null });
     if (!quiet) {
-      if (link === "unlinked") notPairedToast(machine.name);
-      else {
-        pushToast({
-          variant: "error",
-          title: i18n.t("sidebar:hosts.toasts.machineLinkUnknown", { name: machine.name }),
-          description: i18n.t("sidebar:hosts.toasts.machineNotPairedHow", {
-            command: "reind pair",
-          }),
-        });
-      }
+      pushToast({
+        variant: "error",
+        title: i18n.t("sidebar:hosts.toasts.machineLinkUnknown", { name: machine.name }),
+        description: i18n.t("sidebar:hosts.toasts.machineNotPairedHow", { command: "reind pair" }),
+      });
     }
-    return link === "unlinked" ? "unpaired" : "unconfirmed";
+    return "unconfirmed";
   }
   try {
     const me = await client.me();
-    // A claim on its way may be with this machine: it is recorded the moment
-    // its answer arrives, so wait for that, then ask again. Nothing awaits
-    // between this answer and the save below.
-    if (!(await claimsSettled())) {
-      patch({ busy: null });
-      if (!quiet) {
-        pushToast({
-          variant: "error",
-          title: i18n.t("sidebar:hosts.toasts.machineLinkUnknown", { name: machine.name }),
-        });
-      }
-      return "unconfirmed";
-    }
-    const late = pickBackToCheck(machineId, quiet);
-    if (late) {
-      patch({ busy: null });
-      return late;
-    }
     const active = activeFor(client.connectUrl, machine, me.devices);
+    // A check opened while this waited is the person's now.
+    if (returnToCodeCheck(machineId)) {
+      patch({ busy: null });
+      return "codeCheck";
+    }
+    if (!isVerified(verifiedMachines(), client.device.id, machineId, active.daemonNoiseKey)) {
+      // Linked or not (the relay may not have said), this device never
+      // compared its code: the way in is a new pairing either way.
+      patch({ busy: null });
+      const linked = machineLink(remoteStore.getState(), machineId) === "linked";
+      if (!quiet) {
+        if (linked) compareFirstToast(machine.name);
+        else notPairedToast(machine.name);
+      }
+      return linked ? "pairAgain" : "unpaired";
+    }
     writeActiveRemote(active);
     patch({ active, activeMachineId: machineId, busy: null, error: null });
     restartConnection();
@@ -1910,8 +1901,8 @@ function notPairedToast(name: string): void {
 
 /**
  * Connects to a machine discovered through `/v1/machines`; true once it is in
- * use. A machine with an unfinished code check opens that check instead and
- * resolves false.
+ * use. A machine with an open code check opens that check instead, and one
+ * whose code this device never compared is not used; both resolve false.
  */
 export async function activateMachine(machineId: string): Promise<boolean> {
   return (await pickMachine(machineId)) === "connected";
@@ -1947,22 +1938,25 @@ export function openCodeCheck(): void {
 
 /**
  * Sets aside a code check that has not been confirmed ("Not now"). Nothing
- * was pinned or saved before "They match". The claim stays recorded
- * (`unverified.ts`): the relay already links this device, so its computer
- * still cannot be picked without comparing the code; Add a computer just
- * stops offering it. A check already waiting for the host's approval is
- * kept: its computer is saved and dialing.
+ * was pinned, saved or allowed before "They match", so its computer stays
+ * out of the allowlist (`verified.ts`) and cannot be used; the check is kept
+ * for this page load so a pick can reopen it, but Add a computer stops
+ * offering it. A check already waiting for the host's approval is kept: its
+ * computer is saved and dialing.
  *
- * `machineId` sets aside a recorded claim that is not on screen.
+ * `machineId` sets aside a kept check that is not on screen.
  */
 export function setAsideCodeCheck(machineId?: string): void {
-  const pending = remoteStore.getState().sasConfirm;
+  const { sasConfirm: pending, codeChecks } = remoteStore.getState();
   const target = machineId ?? pending?.active.machineId;
   if (pending && pending.active.machineId === target) {
     if (pending.waiting) return;
     patch({ sasConfirm: null });
   }
-  if (target) setClaimAside(target, true);
+  const record = target ? codeChecks[target] : undefined;
+  if (target && record && !record.setAside) {
+    patch({ codeChecks: { ...codeChecks, [target]: { ...record, setAside: true } } });
+  }
 }
 
 export type ConnectPairingPayload = {
@@ -2062,7 +2056,7 @@ export async function pairMachine(raw: string): Promise<boolean> {
       online: true,
       relay: true,
     };
-    claimed({ active, method: "qr", sas: "1234 5678 9012", attempt, claimId: newClaimId() });
+    claimed({ active, method: "qr", sas: "1234 5678 9012", attempt });
     return false;
   }
 
@@ -2090,50 +2084,11 @@ export async function pairMachine(raw: string): Promise<boolean> {
   const client = await loadConnectClient();
   if (!client) return false;
   const done = claimBusy();
-  // The QR names its machine and key, so the claim is recorded before it is
-  // sent: an answer lost on the way back must not leave a link nobody knows
-  // of. A refusal from connect removes it again.
-  const claimId = newClaimId();
-  const deviceId = client.device.id;
-  recordUnverifiedClaim({
-    active: {
-      connectUrl: client.connectUrl,
-      machineId: payload.machineId,
-      machineName:
-        remoteStore.getState().machines.find((machine) => machine.id === payload.machineId)?.name ??
-        payload.machineId,
-      daemonNoiseKey: payload.daemonNoiseKey,
-      addresses: [],
-      online: true,
-      relay: true,
-    },
-    method: "qr",
-    sas: null,
-    deviceId,
-    claimId,
-    setAside: false,
-  });
   try {
-    const answer = await trackClaim(
-      client.claimPairing(raw, defaultDeviceName()).then((claim) => {
-        const machine = claim.machine;
-        // The daemon's key in the QR is authoritative for the first handshake.
-        updateUnverifiedClaim(claimId, (recorded) => ({
-          ...recorded,
-          active: {
-            ...recorded.active,
-            machineName: machine.name,
-            addresses: machine.addresses,
-            online: machine.online,
-          },
-        }));
-        return claim;
-      }),
-    ).catch((error: unknown) => {
-      // Connect answered and refused: nothing was linked.
-      if (refusedByConnect(error)) removeUnverifiedClaim(claimId);
-      throw error;
-    });
+    // Nothing is claimed before the allowlist is begun (`ensureVerifiedBegun`):
+    // its seed must never see a link this claim made.
+    await ensureVerifiedBegun(client);
+    const answer = await client.claimPairing(raw, defaultDeviceName());
     const machine = answer.machine;
     const active: ActiveRemote = {
       connectUrl: client.connectUrl,
@@ -2148,7 +2103,7 @@ export async function pairMachine(raw: string): Promise<boolean> {
     // pending until a person compares the code. Derive it from the key the QR
     // pinned, not from anything connect could have substituted.
     const sas = await client.pairingSas(payload.daemonNoiseKey);
-    claimed({ active, method: "qr", sas, attempt, claimId, deviceId });
+    claimed({ active, method: "qr", sas, attempt, deviceId: client.device.id });
     return false;
   } catch (error) {
     if (!isLatestAttempt(attempt)) return false;
@@ -2185,37 +2140,32 @@ function claimBusy(): () => void {
   };
 }
 
-/** Whether connect answered a request and refused it (so it did nothing). */
-function refusedByConnect(error: unknown): boolean {
-  const status = (error as { status?: unknown } | null)?.status;
-  return typeof status === "number" && status >= 400 && status < 500;
-}
-
 /**
- * A claim produced its code. The claim is recorded with it whatever happens
- * next; the code check opens only while the claim's attempt is the newest,
- * so a claim that a newer one superseded never covers that one's check.
+ * A claim produced its code. The check is kept for this page load whatever
+ * happens next, so a pick can reopen it; it opens now only while the claim's
+ * attempt is the newest, so a claim that a newer one superseded never covers
+ * that one's check. Nothing is allowed until "They match".
  */
 function claimed({
   active,
   method,
   sas,
   attempt,
-  claimId,
   deviceId = remoteStore.getState().device?.id ?? null,
 }: {
   active: ActiveRemote;
   method: "qr" | "code";
   sas: string;
   attempt: number;
-  claimId: string;
   deviceId?: string | null;
 }): void {
-  // The mock relay links nothing, and the demo must leave nothing behind
-  // that would outlive it (ADR-069).
-  if (!mockFixtures) {
-    recordUnverifiedClaim({ active, method, sas, deviceId, claimId, setAside: false });
-  }
+  const { codeChecks } = remoteStore.getState();
+  patch({
+    codeChecks: {
+      ...codeChecks,
+      [active.machineId]: { active, method, sas, deviceId, setAside: false },
+    },
+  });
   if (!isLatestAttempt(attempt)) return;
   patch({
     sasConfirm: newCodeCheck({ sas, machineName: active.machineName, active, method }, attempt),
@@ -2284,7 +2234,7 @@ export async function pairByCode(code: string): Promise<boolean> {
       online: machine.online,
       relay: true,
     };
-    claimed({ active, method: "code", sas: "1234 5678 9012", attempt, claimId: newClaimId() });
+    claimed({ active, method: "code", sas: "1234 5678 9012", attempt });
     return false;
   }
   const client = await loadConnectClient();
@@ -2293,40 +2243,11 @@ export async function pairByCode(code: string): Promise<boolean> {
     return false;
   }
   const done = claimBusy();
-  const claimId = newClaimId();
-  const deviceId = client.device.id;
   try {
-    // A typed code names no machine, so the claim is recorded the moment its
-    // answer does; a pick in flight waits for that (`claimsSettled`).
-    const answer = await trackClaim(
-      client.claimPairingCode(code, defaultDeviceName()).then((claim) => {
-        // A key that does not decode still leaves a link: it is recorded
-        // without one, so its machine stays blocked until it is paired again.
-        let recordedKey = "";
-        try {
-          recordedKey = base64UrlToHex(claim.daemon_noise_public_key);
-        } catch {
-          // Recorded without a key or code; the claim fails below.
-        }
-        recordUnverifiedClaim({
-          active: {
-            connectUrl: client.connectUrl,
-            machineId: claim.machine.id,
-            machineName: claim.machine.name,
-            daemonNoiseKey: recordedKey,
-            addresses: claim.machine.addresses,
-            online: claim.machine.online,
-            relay: true,
-          },
-          method: "code",
-          sas: null,
-          deviceId,
-          claimId,
-          setAside: false,
-        });
-        return claim;
-      }),
-    );
+    // Nothing is claimed before the allowlist is begun (`ensureVerifiedBegun`):
+    // its seed must never see a link this claim made.
+    await ensureVerifiedBegun(client);
+    const answer = await client.claimPairingCode(code, defaultDeviceName());
     const machine = answer.machine;
     const daemonNoiseKey = base64UrlToHex(answer.daemon_noise_public_key);
     const active: ActiveRemote = {
@@ -2339,7 +2260,7 @@ export async function pairByCode(code: string): Promise<boolean> {
       relay: true,
     };
     const sas = await client.pairingSas(daemonNoiseKey);
-    claimed({ active, method: "code", sas, attempt, claimId, deviceId });
+    claimed({ active, method: "code", sas, attempt, deviceId: client.device.id });
     return false;
   } catch (error) {
     if (!isLatestAttempt(attempt)) return false;
@@ -2375,12 +2296,19 @@ export async function pairByCode(code: string): Promise<boolean> {
  * check only takes itself off the screen and ends without a word, whatever
  * the host said.
  *
- * "They match" is the code compared: the claim's record (`unverified.ts`) is
- * cleared here, for this daemon key, and its computer may be picked again.
+ * "They match" counts only for the newest attempt: a check that a newer
+ * claim superseded ends here quietly, before anything is saved (a pick
+ * reopens it under a fresh attempt). For the newest one it is the code
+ * compared, so its computer goes on the allowlist (`verified.ts`) for the
+ * daemon key the code was derived from, before anything else is saved.
  */
 export async function confirmPairingSas(): Promise<boolean> {
   const pending = remoteStore.getState().sasConfirm;
   if (!pending || pending.waiting) return false;
+  if (!isLatestAttempt(pending.attempt)) {
+    patch({ sasConfirm: null });
+    return false;
+  }
   // This check is the one on screen.
   const isShown = () => remoteStore.getState().sasConfirm?.attempt === pending.attempt;
   let approved = false;
@@ -2393,7 +2321,13 @@ export async function confirmPairingSas(): Promise<boolean> {
       (approved ? state.sasConfirm === null : state.sasConfirm?.attempt === pending.attempt);
     return ours && state.activeMachineId === pending.active.machineId;
   };
-  clearVerifiedClaim(pending.active.machineId, pending.active.daemonNoiseKey);
+  const { device, codeChecks } = remoteStore.getState();
+  // The demo must leave nothing behind that would outlive it (ADR-069).
+  if (!mockFixtures && device) {
+    addVerified(device.id, pending.active.machineId, pending.active.daemonNoiseKey);
+  }
+  const { [pending.active.machineId]: _finished, ...openChecks } = codeChecks;
+  patch({ codeChecks: openChecks });
   if (mockFixtures) {
     writeActiveRemote(pending.active);
     patch({
@@ -2496,15 +2430,13 @@ async function waitForHostApproval(
  * key. Nothing was pinned. Revoke this device's registration so the pairing
  * cannot be used, and sign out.
  *
- * Revoked, the device's claims go with it (`forgetRevokedDevice`). When the
- * revoke fails, the claim stays recorded: connect still links this device,
- * so its computer must not become pickable by being rejected.
+ * The computer never reaches the allowlist (`verified.ts`), so it stays
+ * blocked even when the revoke fails and connect still links this device.
  */
 export async function rejectPairingSas(): Promise<void> {
   if (mockFixtures) {
-    // A real mismatch revokes this device, and every claim with it.
-    clearUnverifiedClaims();
-    patch({ sasConfirm: null, error: { kind: "codesDiffer" } });
+    // A real mismatch revokes this device, and every check with it.
+    patch({ sasConfirm: null, codeChecks: {}, error: { kind: "codesDiffer" } });
     return;
   }
   const client = await loadConnectClient();

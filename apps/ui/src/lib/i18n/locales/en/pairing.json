@@ -102,7 +102,7 @@
       "unconfirmedBody": "rein-connect didn't say whether this phone is paired with {{name}}. Try again, or pair now: on {{name}}, run <code>{{command}}</code>, then scan the QR code or type the code it shows.",
       "codeNotCompared": "Code not compared yet",
       "pairAgainTitle": "Compare the code with {{name}} first",
-      "pairAgainBody": "This phone claimed a pairing with {{name}}, but its code can't be shown again here. On {{name}}, run <code>{{command}}</code>, then scan the QR code or type the code it shows, and compare the new code.",
+      "pairAgainBody": "This phone is linked to {{name}}, but it never compared {{name}}'s code here, or {{name}} has a new key since. On {{name}}, run <code>{{command}}</code>, then scan the QR code or type the code it shows, and compare the code.",
       "pickAs": "Signed in as {{account}}. Tap the computer this phone should use."
     },
     "resume": {

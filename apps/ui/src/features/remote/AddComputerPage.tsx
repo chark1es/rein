@@ -43,10 +43,12 @@ import {
 } from "./ConnectSignIn";
 import { remoteErrorText } from "./remoteError";
 import {
+  type CodeCheckRecord,
   continuePairing,
   DEFAULT_CONNECT_URL,
   dropResumePairing,
   machineLink,
+  machineVerified,
   openCodeCheck,
   parseConnectPairing,
   pendingCodeCheckFor,
@@ -60,7 +62,6 @@ import {
   signInWithDeviceCode,
   useRemote,
 } from "./remoteStore";
-import type { UnverifiedClaim } from "./unverified";
 
 /** What `reind` prints a direct LAN/Tailscale pairing with. Not translated. */
 const DIRECT_COMMAND = "reind pair --direct";
@@ -373,12 +374,14 @@ function machineStatus(
     connection: string;
     now: number;
     paired: boolean;
-    /** A claim with it was never compared (`pendingCodeCheckFor`). */
+    /** An open code check with it (`pendingCodeCheckFor`). */
     codeCheck: boolean;
+    /** Linked, but this device never compared its code (`machineVerified`). */
+    unverified: boolean;
   },
 ): { tone: "on" | "off" | "wait"; text: string } {
   if (!machineEnabled(machine)) return { tone: "off", text: i18n.t("settings:hosts.disabled") };
-  if (state.codeCheck && !state.active) {
+  if ((state.codeCheck || state.unverified) && !state.active) {
     return { tone: "wait", text: i18n.t("pairing:add.connect.codeNotCompared") };
   }
   if (!state.paired) return { tone: "off", text: i18n.t("pairing:add.connect.notPaired") };
@@ -410,8 +413,8 @@ function machineStatus(
 
 /**
  * Why a computer cannot be picked yet; Add a computer shows the way into
- * pairing. `pairAgain`: a claim with it was never compared, and its code
- * cannot be shown again here.
+ * pairing. `pairAgain`: this device is linked to it but never compared its
+ * code (`verified.ts`), and no check with it is open here.
  */
 type PairReason = "unpaired" | "unconfirmed" | "pairAgain";
 
@@ -435,8 +438,12 @@ function MachineRow({
     (state) =>
       state.activeMachineId === machine.id || machineLink(state, machine.id) !== "unlinked",
   );
-  // The same answer the pick asks: a claim whose code was never compared.
+  // The same answers the pick asks: an open code check, then the allowlist.
   const codeCheck = useRemote((state) => pendingCodeCheckFor(state, machine.id) !== null);
+  const unverified = useRemote(
+    (state) =>
+      machineLink(state, machine.id) === "linked" && machineVerified(state, machine.id) === "no",
+  );
   const connection = useApp((state) => state.connection.status);
   const noComputer = useApp((state) => state.noComputer);
   const now = useNow();
@@ -449,6 +456,7 @@ function MachineRow({
     now,
     paired,
     codeCheck,
+    unverified,
   });
   // An offline one can still be picked: rein-connect's presence can lag, and
   // the computer may answer on its LAN or tailnet address. Home's connection
@@ -565,8 +573,8 @@ function MachinePicker({
  * A computer on the account that this phone was never paired with. The relay
  * would refuse the session, so the way in is a pairing made on that computer:
  * its QR code or its code, then the code check and the host's approval. A
- * computer claimed here whose code cannot be shown again (`pairAgain`) takes
- * the same way: its code has to be compared before it is used.
+ * computer this device is linked to but never compared a code with
+ * (`pairAgain`) takes the same way: its code is compared before it is used.
  */
 function PairFirst({
   machine,
@@ -578,7 +586,7 @@ function PairFirst({
   machine: MachineSummary;
   /**
    * `unconfirmed`: the link could not be checked, so pairing is offered with a
-   * retry. `pairAgain`: its code was never compared and cannot be shown again.
+   * retry. `pairAgain`: linked, but its code was never compared here.
    */
   reason: PairReason;
   scan: Scan;
@@ -657,88 +665,51 @@ function PairFirst({
 
 /**
  * Code checks left before they were finished: the one on screen (Back from
- * `/pairing`), and every claim recorded as never compared (`unverified.ts`),
- * which a reload or a restart keeps. "Not now" stops offering a claim here;
- * its computer still cannot be used before its code is compared, and its
- * row says so. Once confirmed, a check waits for the host and can only be
+ * `/pairing`), and every other one this page load showed and kept
+ * (`codeChecks`). "Not now" stops offering one here; its computer still
+ * cannot be used before its code is compared (`verified.ts`), and its row
+ * says so. Once confirmed, a check waits for the host and can only be
  * returned to.
  */
-function CodeCheckNotes({ scan, onType }: { scan: Scan; onType: () => void }) {
+function CodeCheckNotes() {
   const shown = useRemote((state) => state.sasConfirm);
-  const unverified = useRemote((state) => state.unverified);
-  const offered = Object.values(unverified).filter(
-    (claim) => !claim.setAside && claim.active.machineId !== shown?.active.machineId,
+  const codeChecks = useRemote((state) => state.codeChecks);
+  const offered = Object.values(codeChecks).filter(
+    (record) => !record.setAside && record.active.machineId !== shown?.active.machineId,
   );
   return (
     <>
       {shown ? <CodeCheckNote pending={shown} /> : null}
-      {offered.map((claim) => (
-        <ClaimNote key={claim.active.machineId} claim={claim} scan={scan} onType={onType} />
+      {offered.map((record) => (
+        <KeptCheckNote key={record.active.machineId} record={record} />
       ))}
     </>
   );
 }
 
-/** A recorded claim's note: reopen its code check, or pair again when it cannot be. */
-function ClaimNote({
-  claim,
-  scan,
-  onType,
-}: {
-  claim: UnverifiedClaim;
-  scan: Scan;
-  onType: () => void;
-}) {
+/** A kept code check's note: open it again, or set it aside. */
+function KeptCheckNote({ record }: { record: CodeCheckRecord }) {
   const { t } = useTranslation(["pairing", "common"]);
-  const machineId = claim.active.machineId;
-  const resumable = useRemote((state) => pendingCodeCheckFor(state, machineId)?.kind !== "stale");
+  const machineId = record.active.machineId;
+  // A check kept for another device key or relay cannot be shown again.
+  const resumable = useRemote((state) => pendingCodeCheckFor(state, machineId) !== null);
   const titleId = useId();
-  const name = claim.active.machineName;
+  const name = record.active.machineName;
+  if (!resumable) return null;
   return (
     <section className="q-ac-note lead" aria-labelledby={titleId}>
       <div className="q-ac-note-head">
-        <h3 id={titleId}>
-          {resumable ? t("add.check.title", { name }) : t("add.connect.pairAgainTitle", { name })}
-        </h3>
+        <h3 id={titleId}>{t("add.check.title", { name })}</h3>
       </div>
-      <p className="q-ac-note-body">
-        {resumable ? (
-          t("add.check.body", { name })
-        ) : (
-          <Trans
-            t={t}
-            i18nKey="add.connect.pairAgainBody"
-            values={{ name, command: PAIR_COMMAND }}
-            components={{ code: <span className="q-mono" /> }}
-          />
-        )}
-      </p>
+      <p className="q-ac-note-body">{t("add.check.body", { name })}</p>
       <div className="q-ac-note-acts">
-        {resumable ? (
-          <button
-            type="button"
-            className="q-btn primary"
-            onClick={() => returnToCodeCheck(machineId)}
-          >
-            {t("add.check.open")}
-          </button>
-        ) : (
-          <>
-            <button
-              type="button"
-              className="q-btn primary"
-              disabled={scan.scanning}
-              onClick={() => void scan.start()}
-            >
-              <ScanLineIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-              {t("add.connect.pairFirstScan")}
-            </button>
-            <button type="button" className="q-btn secondary" onClick={onType}>
-              <KeyRoundIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-              {t("add.connect.pairFirstType")}
-            </button>
-          </>
-        )}
+        <button
+          type="button"
+          className="q-btn primary"
+          onClick={() => returnToCodeCheck(machineId)}
+        >
+          {t("add.check.open")}
+        </button>
         <button type="button" className="q-btn ghost" onClick={() => setAsideCodeCheck(machineId)}>
           {t("add.check.setAside")}
         </button>
@@ -828,7 +799,7 @@ function ConnectSection({
         <h2 id="add-connect">{t("add.connect.heading")}</h2>
         {signedIn ? <RefreshButton variant="ghost" onRefresh={refresh} /> : null}
       </div>
-      <CodeCheckNotes scan={scan} onType={() => pasteRef.current?.focus()} />
+      <CodeCheckNotes />
       {signedIn && resume ? <ResumePairing raw={resume} /> : null}
       {signedIn ? (
         <MachinePicker scan={scan} pasteRef={pasteRef} />

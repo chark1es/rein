@@ -42,7 +42,7 @@ import {
   setAsideCodeCheck,
 } from "./remoteStore";
 import { setConnectClient } from "./session";
-import { clearUnverifiedClaims } from "./unverified";
+import { addVerified, clearVerified, forgetVerifiedForTests, verifiedMachines } from "./verified";
 
 const MACHINE: MachineSummary = {
   id: "machine-1",
@@ -78,6 +78,16 @@ function qrLink(): string {
   );
 }
 
+/** The daemon device rein-connect lists for machine-1, with its published key. */
+function publishedDaemon(byte: number) {
+  return {
+    id: "daemon-1",
+    kind: "daemon",
+    machine_id: MACHINE.id,
+    noise_static_public_key: keyB64(byte),
+  };
+}
+
 function fakeClient(claimedDaemonKeyByte = 0xbb) {
   const client = {
     connectUrl: "http://relay.test",
@@ -93,9 +103,10 @@ function fakeClient(claimedDaemonKeyByte = 0xbb) {
       daemon_noise_public_key: keyB64(claimedDaemonKeyByte),
     })),
     pairingSas: vi.fn(async () => PHONE_SAS),
+    // The relay's account answer, with the key machine-1's daemon published.
     me: vi.fn(async () => ({
       user: { id: "user-1", email: null, display_name: "Dev", avatar_url: null },
-      devices: [{ id: "phone" }],
+      devices: [{ id: "phone" }, publishedDaemon(claimedDaemonKeyByte)] as never[],
     })),
     machines: vi.fn(async () => [MACHINE]),
     linkedMachines: vi.fn(async () => ({ supported: true, machines: [MACHINE] })),
@@ -118,7 +129,7 @@ function signedIn() {
     active: null,
     activeMachineId: null,
     sasConfirm: null,
-    unverified: {},
+    codeChecks: {},
     busy: null,
     error: null,
   });
@@ -142,8 +153,8 @@ beforeEach(() => {
   host.restarts = 0;
   host.toasts = [];
   host.ready.clear();
-  // Unverified claims are durable: every test starts with none recorded.
-  clearUnverifiedClaims();
+  // The allowlist is durable: every test starts with it begun and empty.
+  clearVerified();
   signedIn();
 });
 
@@ -226,6 +237,8 @@ describe("the wait for the host's approval", () => {
     }));
     setConnectClient(client as never);
     remoteStore.setState({ ...remoteStore.getState(), machines: [MACHINE, OTHER] });
+    // Paired with OTHER before: its code was compared on this device.
+    addVerified("phone", OTHER.id, "cc".repeat(32));
     expect(await pairByCode("ABCD-EFGH")).toBe(false);
 
     const confirmation = confirmPairingSas();
@@ -332,7 +345,7 @@ describe("a newer code check", () => {
     expect(getRemoteState().busy).toBeNull();
   });
 
-  it("is not covered by an older claim that answers after it, which is still recorded", async () => {
+  it("is not covered by an older claim that answers after it, which is still kept", async () => {
     const OTHER: MachineSummary = { ...MACHINE, id: "machine-2", name: "borealis" };
     const client = fakeClient();
     let landA: () => void = () => {};
@@ -362,7 +375,7 @@ describe("a newer code check", () => {
       sas: NEWER_SAS,
       active: { machineId: MACHINE.id },
     });
-    expect(getRemoteState().unverified[OTHER.id]).toBeDefined();
+    expect(getRemoteState().codeChecks[OTHER.id]).toBeDefined();
     expect(getRemoteState().busy).toBeNull();
   });
 
@@ -397,6 +410,7 @@ describe("the computer in use", () => {
       linkedMachines: [MACHINE],
       linkedSupported: true,
     });
+    addVerified("phone", MACHINE.id, "aa".repeat(32));
 
     expect(await activateMachine(MACHINE.id)).toBe(true);
     expect(getRemoteState().activeMachineId).toBe(MACHINE.id);
@@ -517,7 +531,12 @@ describe("selecting a machine", () => {
   it("explains a missing host key in the active language, keeping the command", async () => {
     await setLocalePreference("ja");
     // The account lists the machine, but its daemon has not published a key.
-    setConnectClient(fakeClient() as never);
+    const client = fakeClient();
+    client.me.mockResolvedValue({
+      user: { id: "user-1", email: null, display_name: "Dev", avatar_url: null },
+      devices: [{ id: "phone" }] as never[],
+    });
+    setConnectClient(client as never);
 
     const selected = await activateMachine(MACHINE.id);
 
@@ -598,68 +617,66 @@ describe("a pairing link opened while signed out", () => {
   });
 });
 
-describe("a machine whose link this device does not know yet (ADR-083)", () => {
+describe("a device whose allowlist was never begun (ADR-083)", () => {
   const ORION: MachineSummary = { ...MACHINE, id: "machine-2", name: "orion" };
 
-  function unknownLinks() {
+  beforeEach(() => {
+    // As on a device that ran a version before the allowlist.
+    forgetVerifiedForTests();
     remoteStore.setState({
       ...getRemoteState(),
       machines: [MACHINE, ORION],
       linkedMachines: [],
       linkedSupported: null,
     });
-  }
+  });
 
-  it("is not saved when the link cannot be checked", async () => {
+  it("saves nothing when the allowlist cannot begin: the relay did not answer", async () => {
     const client = fakeClient();
     client.linkedMachines.mockRejectedValue(new Error("proof failed"));
     setConnectClient(client as never);
-    unknownLinks();
 
-    expect(await pickMachine(ORION.id, { quiet: true })).toBe("unconfirmed");
-    // Asked again before deciding, and nothing saved on the guess.
-    expect(client.linkedMachines).toHaveBeenCalledOnce();
+    expect(await pickMachine(MACHINE.id, { quiet: true })).toBe("unconfirmed");
     expect(getRemoteState().active).toBeNull();
     expect(getRemoteState().activeMachineId).toBeNull();
     expect(getRemoteState().busy).toBeNull();
     expect(host.restarts).toBe(0);
-    expect(client.me).not.toHaveBeenCalled();
     expect(host.toasts).toEqual([]);
+    expect(verifiedMachines()).toBeNull();
 
     // Callers without their own way into pairing are told.
-    expect(await activateMachine(ORION.id)).toBe(false);
-    expect(host.toasts.at(-1)?.title).toBe("Couldn't check that this device is paired with orion.");
+    expect(await activateMachine(MACHINE.id)).toBe(false);
+    expect(host.toasts.at(-1)?.title).toBe("Couldn't check that this device is paired with atlas.");
   });
 
-  it("asks again, and sends a machine the relay says is not linked into pairing", async () => {
+  it("begins it with the linked computers when picking, and uses one of them", async () => {
     const client = fakeClient();
-    client.linkedMachines.mockResolvedValue({ supported: true, machines: [MACHINE] });
     setConnectClient(client as never);
-    unknownLinks();
 
-    expect(await pickMachine(ORION.id, { quiet: true })).toBe("unpaired");
-    expect(getRemoteState().active).toBeNull();
-    expect(host.restarts).toBe(0);
-    // The fresh answer is kept, so the row now says so too.
-    expect(machineLink(getRemoteState(), ORION.id)).toBe("unlinked");
+    expect(await pickMachine(MACHINE.id)).toBe("connected");
+    expect(verifiedMachines()).toEqual({
+      deviceId: "phone",
+      machines: { [MACHINE.id]: "bb".repeat(32) },
+    });
   });
 
-  it("leaves it to an old relay that cannot filter, as before", async () => {
+  it("begins it on an old relay that cannot filter with the computer in use only", async () => {
     const client = fakeClient();
     client.linkedMachines.mockResolvedValue({ supported: false, machines: [MACHINE, ORION] });
     client.me.mockResolvedValue({
       user: { id: "user-1", email: null, display_name: "Dev", avatar_url: null },
       devices: [
         { id: "phone" },
+        publishedDaemon(0xbb),
         { id: "d-orion", kind: "daemon", machine_id: ORION.id, noise_static_public_key: keyB64(1) },
-      ] as never,
+      ] as never[],
     });
     setConnectClient(client as never);
-    unknownLinks();
 
-    expect(await pickMachine(ORION.id)).toBe("connected");
-    expect(getRemoteState().activeMachineId).toBe(ORION.id);
-    expect(host.restarts).toBe(1);
+    expect(await pickMachine(ORION.id, { quiet: true })).toBe("unpaired");
+    expect(getRemoteState().activeMachineId).toBeNull();
+    expect(host.restarts).toBe(0);
+    expect(verifiedMachines()).toEqual({ deviceId: "phone", machines: {} });
   });
 });
 
@@ -729,13 +746,16 @@ describe("a machine with an unfinished code check", () => {
     expect(vi.mocked(navigate).mock.calls).toEqual([[CHECK_ROUTE], [CHECK_ROUTE]]);
   });
 
-  it("is not saved by a pick whose link check was in flight when the claim began", async () => {
+  it("goes back to the check a claim opened while the pick was on its way", async () => {
+    // Paired before; a new claim with it opens a check while the pick waits.
+    addVerified("phone", MACHINE.id, "bb".repeat(32));
     const client = fakeClient();
-    let answer: (linked: { supported: boolean; machines: MachineSummary[] }) => void = () => {};
-    client.linkedMachines = vi.fn(
+    let answerMe: () => void = () => {};
+    const me = client.me;
+    client.me = vi.fn(
       () =>
-        new Promise<{ supported: boolean; machines: MachineSummary[] }>((resolve) => {
-          answer = resolve;
+        new Promise<Awaited<ReturnType<typeof me>>>((resolve) => {
+          answerMe = () => void me().then(resolve);
         }),
     );
     setConnectClient(client as never);
@@ -743,7 +763,7 @@ describe("a machine with an unfinished code check", () => {
     const picking = pickMachine(MACHINE.id, { quiet: true });
     await vi.advanceTimersByTimeAsync(0);
     await pairByCode("ABCD-EFGH");
-    answer({ supported: true, machines: [MACHINE] });
+    answerMe();
 
     expect(await picking).toBe("codeCheck");
     expect(getRemoteState().activeMachineId).toBeNull();
@@ -766,7 +786,7 @@ describe("an approved code check's last steps", () => {
           answerMe = () =>
             resolve({
               user: { id: "user-1", email: null, display_name: "Dev", avatar_url: null },
-              devices: [{ id: "phone" }],
+              devices: [{ id: "phone" }] as never[],
             });
         }),
     );
@@ -845,7 +865,7 @@ describe("an approved code check's last steps", () => {
   });
 });
 
-describe("a claim whose code was never compared", () => {
+describe("a computer whose code this device never compared", () => {
   const CHECK_ROUTE = { kind: "placeholder", surface: "pairing", path: "/pairing" };
 
   /** The relay lists the claim's link, as it does the moment a claim lands. */
@@ -863,10 +883,30 @@ describe("a claim whose code was never compared", () => {
     return vi.mocked(navigate);
   }
 
-  it("blocks its computer after Not now: a published daemon key, then a pick, reopens the check", async () => {
-    const client = fakeClient();
+  /** A claim whose request never answers, so its link is all that is left. */
+  function heldClaim() {
+    let land: () => void = () => {};
+    const claim = vi.fn(
+      () =>
+        new Promise<Awaited<ReturnType<ReturnType<typeof fakeClient>["claimPairingCode"]>>>(
+          (resolve) => {
+            land = () =>
+              resolve({
+                pairing: PAIRING,
+                machine: MACHINE,
+                daemon_noise_public_key: keyB64(0xbb),
+              });
+          },
+        ),
+    );
+    return { claim, land: () => land() };
+  }
+
+  it("is not used after Not now, though the relay publishes its key: a pick reopens the check", async () => {
+    const client = fakeClient(0xaa);
     setConnectClient(client as never);
-    // A QR carries the daemon key the host published.
+    // A QR carries the daemon key the host published, which the account
+    // answer lists too: nothing but the allowlist stands in the way.
     await pairMachine(qrLink());
     relayListsTheLink();
     setAsideCodeCheck();
@@ -885,10 +925,17 @@ describe("a claim whose code was never compared", () => {
       active: { machineId: MACHINE.id, daemonNoiseKey: "aa".repeat(32) },
     });
     expect(navigate.mock.calls).toEqual([[CHECK_ROUTE]]);
-    expect(getRemoteState().unverified[MACHINE.id]?.setAside).toBe(false);
+    expect(getRemoteState().codeChecks[MACHINE.id]?.setAside).toBe(false);
+
+    // With no check kept to reopen, the allowlist alone blocks it.
+    setAsideCodeCheck();
+    remoteStore.setState({ ...getRemoteState(), codeChecks: {} });
+    expect(await pickMachine(MACHINE.id, { quiet: true })).toBe("pairAgain");
+    expect(getRemoteState().activeMachineId).toBeNull();
+    expect(host.restarts).toBe(0);
   });
 
-  it("blocks its computer after Not now from every caller, for a typed code too", async () => {
+  it("is not used after Not now from every caller, for a typed code too", async () => {
     setConnectClient(fakeClient() as never);
     await pairByCode("ABCD-EFGH");
     relayListsTheLink();
@@ -900,10 +947,10 @@ describe("a claim whose code was never compared", () => {
     expect(host.restarts).toBe(0);
   });
 
-  it("is kept by Not now, and Add a computer stops offering it", async () => {
+  it("is kept by Not now for this page load, and Add a computer stops offering it", async () => {
     setConnectClient(fakeClient() as never);
     await pairByCode("ABCD-EFGH");
-    expect(getRemoteState().unverified[MACHINE.id]).toMatchObject({
+    expect(getRemoteState().codeChecks[MACHINE.id]).toMatchObject({
       sas: PHONE_SAS,
       deviceId: "phone",
       setAside: false,
@@ -911,7 +958,7 @@ describe("a claim whose code was never compared", () => {
 
     setAsideCodeCheck();
 
-    expect(getRemoteState().unverified[MACHINE.id]).toMatchObject({ setAside: true });
+    expect(getRemoteState().codeChecks[MACHINE.id]).toMatchObject({ setAside: true });
   });
 
   it("says to pair again, saving nothing, when its code cannot be shown again", async () => {
@@ -933,104 +980,68 @@ describe("a claim whose code was never compared", () => {
     expect(host.toasts.at(-1)?.title).toBe("Compare the code with atlas first");
   });
 
-  it("is recorded when the claim lands, so a pick waiting on the relay cannot slip past it", async () => {
-    const client = fakeClient();
-    let land: () => void = () => {};
-    client.claimPairingCode = vi.fn(
-      () =>
-        new Promise<Awaited<ReturnType<ReturnType<typeof fakeClient>["claimPairingCode"]>>>(
-          (resolve) => {
-            land = () =>
-              resolve({
-                pairing: PAIRING,
-                machine: MACHINE,
-                daemon_noise_public_key: keyB64(0xbb),
-              });
-          },
-        ),
+  it("is not used by a QR retry after Not now that the relay refuses, nor one whose answer is lost", async () => {
+    const client = fakeClient(0xaa);
+    setConnectClient(client as never);
+    await pairMachine(qrLink());
+    relayListsTheLink();
+    setAsideCodeCheck();
+
+    // The same single-use QR again: the relay refuses it.
+    client.claimPairing.mockRejectedValueOnce(
+      Object.assign(new Error("gone"), { code: "pairing_used", hint: null, status: 410 }),
     );
+    await pairMachine(qrLink());
+    // And once more, with the answer lost on the way back.
+    client.claimPairing.mockRejectedValueOnce(new TypeError("network"));
+    await pairMachine(qrLink());
+
+    // The first check is still there to compare.
+    expect(await pickMachine(MACHINE.id, { quiet: true })).toBe("codeCheck");
+    expect(getRemoteState().sasConfirm).toMatchObject({ sas: PHONE_SAS, waiting: false });
+    setAsideCodeCheck();
+    remoteStore.setState({ ...getRemoteState(), codeChecks: {} });
+    expect(await activateMachine(MACHINE.id)).toBe(false);
+    expect(getRemoteState().activeMachineId).toBeNull();
+    expect(host.restarts).toBe(0);
+  });
+
+  it("is not used while a typed claim is on its way, nor after its answer is lost", async () => {
+    const client = fakeClient();
+    const { claim, land } = heldClaim();
+    client.claimPairingCode = claim;
     setConnectClient(client as never);
     relayListsTheLink();
 
     const claiming = pairByCode("ABCD-EFGH");
-    const picking = pickMachine(MACHINE.id, { quiet: true });
-    await vi.advanceTimersByTimeAsync(0);
-    land();
-
-    expect(await picking).toBe("codeCheck");
-    await claiming;
-    expect(getRemoteState().active).toBeNull();
-    expect(getRemoteState().busy).toBeNull();
-  });
-
-  it("saves nothing when a claim stays on its way too long: it may be with that computer", async () => {
-    const client = fakeClient();
-    let land: () => void = () => {};
-    client.claimPairingCode = vi.fn(
-      () =>
-        new Promise<Awaited<ReturnType<ReturnType<typeof fakeClient>["claimPairingCode"]>>>(
-          (resolve) => {
-            land = () =>
-              resolve({
-                pairing: PAIRING,
-                machine: MACHINE,
-                daemon_noise_public_key: keyB64(0xbb),
-              });
-          },
-        ),
-    );
-    setConnectClient(client as never);
-    relayListsTheLink();
-
-    const claiming = pairByCode("ABCD-EFGH");
-    const picking = pickMachine(MACHINE.id, { quiet: true });
-    await vi.advanceTimersByTimeAsync(15_000);
-
-    expect(await picking).toBe("unconfirmed");
-    expect(getRemoteState().active).toBeNull();
+    // No waiting on the claim: the computer is simply not on the list.
+    expect(await pickMachine(MACHINE.id, { quiet: true })).toBe("pairAgain");
+    expect(getRemoteState().activeMachineId).toBeNull();
     land();
     await claiming;
-  });
 
-  it("is recorded before a QR claim is sent: an answer lost on the way keeps it, a refusal does not", async () => {
+    // An answer lost on the way back leaves nothing to reopen, and nothing allowed.
     const lost = fakeClient();
-    lost.claimPairing = vi.fn(async () => {
+    lost.claimPairingCode = vi.fn(async () => {
       throw new TypeError("network");
     });
     setConnectClient(lost as never);
-    await pairMachine(qrLink());
-    expect(getRemoteState().unverified[MACHINE.id]).toMatchObject({ sas: null });
-    relayListsTheLink();
+    remoteStore.setState({ ...getRemoteState(), sasConfirm: null, codeChecks: {} });
+    await pairByCode("ABCD-EFGH");
     expect(await pickMachine(MACHINE.id, { quiet: true })).toBe("pairAgain");
-
-    clearUnverifiedClaims();
-    const refused = fakeClient();
-    refused.claimPairing = vi.fn(async () => {
-      throw Object.assign(new Error("gone"), { code: "pairing_used", hint: null, status: 410 });
-    });
-    setConnectClient(refused as never);
-    await pairMachine(qrLink());
-    expect(getRemoteState().unverified[MACHINE.id]).toBeUndefined();
+    expect(getRemoteState().active).toBeNull();
+    expect(host.restarts).toBe(0);
   });
 
-  it("ends when the code is compared: They match, then the computer can be picked", async () => {
+  it("is allowed once the code is compared: They match, then the computer can be picked", async () => {
     const client = fakeClient();
-    client.me = vi.fn(async () => ({
-      user: { id: "user-1", email: null, display_name: "Dev", avatar_url: null },
-      devices: [
-        { id: "phone" },
-        {
-          id: "daemon-1",
-          kind: "daemon",
-          machine_id: MACHINE.id,
-          noise_static_public_key: keyB64(0xbb),
-        },
-      ] as never,
-    }));
     setConnectClient(client as never);
     await pairByCode("ABCD-EFGH");
     const confirming = confirmPairingSas();
-    expect(getRemoteState().unverified[MACHINE.id]).toBeUndefined();
+    expect(verifiedMachines()).toEqual({
+      deviceId: "phone",
+      machines: { [MACHINE.id]: "bb".repeat(32) },
+    });
     await waitUntilOnline(confirming);
 
     forgetMachine();
@@ -1038,7 +1049,16 @@ describe("a claim whose code was never compared", () => {
     expect(await pickMachine(MACHINE.id, { quiet: true })).toBe("connected");
   });
 
-  it("stays after a mismatch whose revoke failed: connect still links this device", async () => {
+  it("is not allowed for another daemon key: the host's key changed since the code was compared", async () => {
+    addVerified("phone", MACHINE.id, "cc".repeat(32));
+    setConnectClient(fakeClient(0xbb) as never);
+    relayListsTheLink();
+
+    expect(await pickMachine(MACHINE.id, { quiet: true })).toBe("pairAgain");
+    expect(getRemoteState().activeMachineId).toBeNull();
+  });
+
+  it("is never allowed by a mismatch, even when the revoke fails and connect still links it", async () => {
     const client = fakeClient() as ReturnType<typeof fakeClient> & {
       revokeDevice: () => Promise<void>;
       revokeSession: () => Promise<void>;
@@ -1062,7 +1082,46 @@ describe("a claim whose code was never compared", () => {
       vi.unstubAllGlobals();
     }
 
-    expect(getRemoteState().unverified[MACHINE.id]).toBeDefined();
+    expect(verifiedMachines()?.machines[MACHINE.id]).toBeUndefined();
+  });
+});
+
+describe("a code check reopened after a newer claim failed", () => {
+  it("is a fresh attempt: They match counts, and the computer goes on the allowlist", async () => {
+    const client = fakeClient();
+    setConnectClient(client as never);
+    await pairByCode("ABCD-EFGH");
+    // Back from the check (it stays shown), then a second claim that fails.
+    client.claimPairingCode.mockRejectedValueOnce(new TypeError("network"));
+    await pairByCode("WXYZ-WXYZ");
+    expect(getRemoteState().sasConfirm).toMatchObject({ sas: PHONE_SAS, waiting: false });
+
+    expect(await pickMachine(MACHINE.id, { quiet: true })).toBe("codeCheck");
+    const confirming = confirmPairingSas();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(getRemoteState().sasConfirm?.waiting).toBe(true);
+
+    expect(await waitUntilOnline(confirming)).toBe(true);
+    expect(verifiedMachines()?.machines[MACHINE.id]).toBe("bb".repeat(32));
+    expect(getRemoteState().activeMachineId).toBe(MACHINE.id);
+  });
+
+  it("is not confirmed before it is reopened: the superseded attempt saves nothing", async () => {
+    const client = fakeClient();
+    setConnectClient(client as never);
+    await pairByCode("ABCD-EFGH");
+    client.claimPairingCode.mockRejectedValueOnce(new TypeError("network"));
+    await pairByCode("WXYZ-WXYZ");
+
+    expect(await confirmPairingSas()).toBe(false);
+
+    expect(getRemoteState().sasConfirm).toBeNull();
+    expect(getRemoteState().active).toBeNull();
+    expect(getRemoteState().activeMachineId).toBeNull();
+    expect(verifiedMachines()?.machines[MACHINE.id]).toBeUndefined();
+    expect(host.restarts).toBe(0);
+    // Still there to reopen, under a fresh attempt.
+    expect(await pickMachine(MACHINE.id, { quiet: true })).toBe("codeCheck");
   });
 });
 
