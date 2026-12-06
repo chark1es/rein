@@ -1000,10 +1000,12 @@ impl MemoryService {
         })
     }
 
-    /// Changes settings.
+    /// Changes settings, answering with the view the caller may see.
     pub async fn set_settings(
         &self,
         update: MemorySettingsUpdate,
+        editable: bool,
+        can_write: bool,
     ) -> Result<MemorySettingsView, ProtoError> {
         let was_on = self.enabled();
         self.apply_settings(&update)
@@ -1015,7 +1017,7 @@ impl MemoryService {
             }
         }
         self.emit(Vec::new(), MemoryChangeReason::Settings, None);
-        self.settings_view(true, true).await
+        self.settings_view(editable, can_write).await
     }
 
     /// Saves a settings change and invalidates every prepared block; turning
@@ -1033,11 +1035,14 @@ impl MemoryService {
         Ok(())
     }
 
-    /// Turns memory off (or on) for one project.
+    /// Turns memory off (or on) for one project, answering with the view
+    /// the caller may see.
     pub async fn set_project_excluded(
         &self,
         key: &str,
         excluded: bool,
+        editable: bool,
+        can_write: bool,
     ) -> Result<MemorySettingsView, ProtoError> {
         if !self
             .store
@@ -1051,7 +1056,7 @@ impl MemoryService {
             ));
         }
         self.emit(Vec::new(), MemoryChangeReason::Settings, None);
-        self.settings_view(true, true).await
+        self.settings_view(editable, can_write).await
     }
 
     /// Counts and storage.

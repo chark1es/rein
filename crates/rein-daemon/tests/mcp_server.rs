@@ -5314,10 +5314,14 @@ async fn outside_agents_read_personal_memory_and_only_suggest_new_memories() {
 
     daemon
         .memory
-        .set_settings(rein_protocol::MemorySettingsUpdate {
-            enabled: Some(true),
-            ..rein_protocol::MemorySettingsUpdate::default()
-        })
+        .set_settings(
+            rein_protocol::MemorySettingsUpdate {
+                enabled: Some(true),
+                ..rein_protocol::MemorySettingsUpdate::default()
+            },
+            true,
+            true,
+        )
         .await
         .expect("turn memory on");
     daemon

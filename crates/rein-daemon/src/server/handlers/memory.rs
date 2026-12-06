@@ -23,6 +23,19 @@ pub(super) fn matches(request: &ClientRequest) -> bool {
     matches!(request, ClientRequest::Memory { .. })
 }
 
+/// What this connection may do, by the same checks the writes go through,
+/// so a device sees the controls it may use and no others: settings, export
+/// and delete-all need admin (`editable`); changing memories needs approve
+/// (`can_write`).
+fn reach(conn: &Connection) -> (bool, bool) {
+    let allows =
+        |scope| crate::remote::authorize_scope(&conn.state.devices, &conn.origin, scope).is_ok();
+    (
+        allows(rein_protocol::PairScope::Admin),
+        allows(rein_protocol::PairScope::Approve),
+    )
+}
+
 /// Handles one memory request.
 pub(super) async fn handle(
     conn: &Connection,
@@ -110,27 +123,26 @@ pub(super) async fn handle(
             .await
             .map(|thread| ResponseBody::MemoryThread { thread }),
         MemoryRequest::GetSettings => {
-            // The same checks the writes go through, so a device sees the
-            // controls it may use and no others: settings, export and
-            // delete-all need admin; changing memories needs approve.
-            let allows = |scope| {
-                crate::remote::authorize_scope(&conn.state.devices, &conn.origin, scope).is_ok()
-            };
-            let editable = allows(rein_protocol::PairScope::Admin);
-            let can_write = allows(rein_protocol::PairScope::Approve);
+            let (editable, can_write) = reach(conn);
             memory
                 .settings_view(editable, can_write)
                 .await
                 .map(|settings| ResponseBody::MemorySettings { settings })
         }
-        MemoryRequest::SetSettings { update } => memory
-            .set_settings(update)
-            .await
-            .map(|settings| ResponseBody::MemorySettings { settings }),
-        MemoryRequest::SetProjectExcluded { key, excluded } => memory
-            .set_project_excluded(&key, excluded)
-            .await
-            .map(|settings| ResponseBody::MemorySettings { settings }),
+        MemoryRequest::SetSettings { update } => {
+            let (editable, can_write) = reach(conn);
+            memory
+                .set_settings(update, editable, can_write)
+                .await
+                .map(|settings| ResponseBody::MemorySettings { settings })
+        }
+        MemoryRequest::SetProjectExcluded { key, excluded } => {
+            let (editable, can_write) = reach(conn);
+            memory
+                .set_project_excluded(&key, excluded, editable, can_write)
+                .await
+                .map(|settings| ResponseBody::MemorySettings { settings })
+        }
         MemoryRequest::Stats => memory
             .stats()
             .await

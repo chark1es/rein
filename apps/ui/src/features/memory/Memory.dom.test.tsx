@@ -3,7 +3,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { MemoryRequest, ResponseBody } from "@/gen";
+import type { MemoryPatch, MemoryRequest, ResponseBody } from "@/gen";
 import { clientProto, ReinRequestError } from "@/lib/client/errors";
 import { MockMemory } from "@/lib/client/mockMemory";
 
@@ -381,6 +381,31 @@ describe("reviewing a suggestion with edits", () => {
     expect(dialog.textContent).toContain(
       "Accepting changes only the title and body of the memory it is about.",
     );
+  });
+
+  it("is refused with any field but the title and body, as the daemon refuses it", async () => {
+    await turnOn();
+    const patches: MemoryPatch[] = [
+      { category: "project" },
+      { tags: ["x"] },
+      { importance: 2 },
+      { priority: 1 },
+      { verification: "verified" },
+    ];
+    for (const patch of patches) {
+      const reply = new Promise<ResponseBody>((resolve, reject) => {
+        backend.handle(
+          { type: "review", id: "mem_08", decision: { decision: "edit", patch } },
+          {
+            ok: resolve,
+            err: (code) => reject(new Error(code)),
+            transient: () => {},
+            threadTitle: () => null,
+          },
+        );
+      });
+      await expect(reply).rejects.toThrow("invalid_request");
+    }
   });
 
   it("offers the kind for a new memory an agent suggested", async () => {

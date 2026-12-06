@@ -732,10 +732,16 @@ export class MockMemory {
           };
         }
         const proposal = suggestion.proposal;
+        // The daemon's rule (`Change::only_title_and_body`): an accepted
+        // change to another memory carries a title and a body, nothing else.
         if (
           proposal?.kind === "update" &&
           decision.decision === "edit" &&
-          decision.patch.category != null
+          (decision.patch.category != null ||
+            decision.patch.tags != null ||
+            decision.patch.importance != null ||
+            decision.patch.priority != null ||
+            decision.patch.verification != null)
         ) {
           hooks.err(
             "invalid_request",
