@@ -12,7 +12,7 @@
  */
 
 import { isDemoMode } from "@/features/demo/demoMode";
-import { type BootConfig, MOCK_ALLOWED } from "@/lib/client/config";
+import type { BootConfig } from "@/lib/client/config";
 
 /**
  * Debug builds also offer the daemon URL + access token form, tucked under
@@ -22,6 +22,9 @@ import { type BootConfig, MOCK_ALLOWED } from "@/lib/client/config";
  * `VITE_REIN_DEV_CONNECT=1` for its debug APKs) keep it.
  */
 export const DEV_CONNECT = import.meta.env.DEV || import.meta.env.VITE_REIN_DEV_CONNECT === "1";
+
+/** Same build-time test as `MOCK_ALLOWED` in `lib/client/config.ts`. */
+const DEV_BUILD = import.meta.env.DEV || import.meta.env.VITE_REIN_MOCK === "1";
 
 function tauriMobile(): boolean {
   if (typeof window === "undefined") return false;
@@ -40,7 +43,7 @@ function tauriMobile(): boolean {
  */
 export function isPhoneApp(): boolean {
   if (tauriMobile()) return true;
-  if (!MOCK_ALLOWED || typeof window === "undefined") return false;
+  if (!DEV_BUILD || typeof window === "undefined") return false;
   return new URLSearchParams(window.location.search).get("shell") === "phone";
 }
 
