@@ -485,6 +485,8 @@ pub enum Topic {
     Forge,
     /// CLIProxyAPI capability and configuration events.
     Proxy,
+    /// Memory changes and injections (ADR-082).
+    Memory,
     /// Everything the connection is allowed to see.
     All,
 }

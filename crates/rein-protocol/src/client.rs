@@ -829,6 +829,14 @@ pub enum ClientRequest {
         /// Operation to perform.
         request: crate::mcp::McpRequest,
     },
+    /// One memory operation (ADR-082).
+    ///
+    /// Memory grows over five phases, so its requests ride one envelope like
+    /// [`Self::Mcp`] instead of adding top-level variants for each.
+    Memory {
+        /// Operation to perform.
+        request: crate::memory::MemoryRequest,
+    },
     /// List skills, the install matrix and per-harness directories.
     SkillsList {
         /// Host to inspect.
@@ -2369,6 +2377,7 @@ impl ClientRequest {
                 crate::mcp::McpRequest::RespondApproval { .. } => Approve,
                 _ => Admin,
             },
+            Self::Memory { request } => request.required_scope(),
             Self::Subagent { request } => match request {
                 crate::subagents::SubagentRequest::ListSubagents { .. }
                 | crate::subagents::SubagentRequest::GetSubagent { .. } => View,

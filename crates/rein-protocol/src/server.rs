@@ -228,6 +228,15 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         usage_hidden_models: bool,
+        /// Whether the daemon answers `Memory` requests (ADR-082).
+        ///
+        /// This says the daemon speaks the memory protocol, not that memory is
+        /// on: `MemoryRequest::GetSettings` reports the Labs switch. Omitted
+        /// (`false`) by a daemon that predates memory, for the same reason as
+        /// `account_limits`.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        memory: bool,
     },
     /// Host list.
     Hosts {
@@ -935,6 +944,48 @@ pub enum ResponseBody {
         /// Current view.
         subagent: SubagentView,
     },
+    /// One memory after a read or a change.
+    MemoryItem {
+        /// The memory.
+        memory: crate::memory::Memory,
+    },
+    /// One page of memories.
+    MemoryPage {
+        /// The page.
+        page: crate::memory::MemoryPage,
+    },
+    /// A memory's stored versions, newest first.
+    MemoryRevisions {
+        /// The memory.
+        id: crate::memory::MemoryId,
+        /// Its revisions.
+        revisions: Vec<crate::memory::MemoryRevision>,
+    },
+    /// What memory did in one thread.
+    MemoryThread {
+        /// The view.
+        thread: crate::memory::MemoryThreadView,
+    },
+    /// Memory settings and known projects.
+    MemorySettings {
+        /// The settings.
+        settings: crate::memory::MemorySettingsView,
+    },
+    /// Memory counts and storage.
+    MemoryStats {
+        /// The stats.
+        stats: crate::memory::MemoryStats,
+    },
+    /// Every memory, for a download.
+    MemoryExport {
+        /// The export.
+        export: crate::memory::MemoryExport,
+    },
+    /// Memories were deleted.
+    MemoryDeleted {
+        /// How many.
+        count: u32,
+    },
     /// Harness CLIs on this host and their available updates.
     HarnessVersions {
         /// One row per harness, in stable order.
@@ -1503,6 +1554,19 @@ pub enum Event {
     /// carrying the session, its RTT, and that the session is encrypted. Like
     /// [`Event::FsChanged`], it is transient and carries no durable sequence.
     TransportStatus(crate::transport::TransportStatus),
+    /// Memories changed or were handed to a turn (ADR-082).
+    ///
+    /// Transient, on [`crate::Topic::Memory`]: a client that reconnects reads
+    /// the current state with `MemoryRequest::List` or `MemoryRequest::Thread`.
+    MemoryChanged {
+        /// The memories that changed; empty when settings changed.
+        ids: Vec<crate::memory::MemoryId>,
+        /// What happened.
+        reason: crate::memory::MemoryChangeReason,
+        /// The thread involved: the one a memory was injected into, or whose
+        /// agent wrote it.
+        thread_id: Option<ThreadId>,
+    },
     /// One MCP server changed runtime status (ADR-006).
     ///
     /// This is a **transient** event: the hub can start, fail and restart a
@@ -1707,6 +1771,7 @@ mod tests {
                 thread_lifecycle,
                 account_limits,
                 usage_hidden_models,
+                memory,
                 ..
             } => {
                 assert_eq!(daemon_machine_id, None);
@@ -1717,6 +1782,8 @@ mod tests {
                 assert!(!account_limits);
                 // ... and keeps no hidden models.
                 assert!(!usage_hidden_models);
+                // ... and has no memory store.
+                assert!(!memory);
             }
             other => panic!("unexpected body: {other:?}"),
         }

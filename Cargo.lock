@@ -3551,6 +3551,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "rein-memory"
+version = "2.2.0"
+dependencies = [
+ "blake3",
+ "chrono",
+ "rein-protocol",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "rein-meter"
 version = "2.2.0"
 dependencies = [

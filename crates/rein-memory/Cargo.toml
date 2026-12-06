@@ -1,0 +1,23 @@
+[package]
+name = "rein-memory"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Cross-harness memory store: SQLite + FTS5, ranking, budgets, rendering (ADR-082)"
+
+[dependencies]
+blake3.workspace = true
+chrono.workspace = true
+rein-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
