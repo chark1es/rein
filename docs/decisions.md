@@ -5323,8 +5323,9 @@ The connector now:
   frame resets the deadline. Dials time out after 10 s, and a write that cannot finish within the
   silence limit ends the socket too.
 - **Backs off with half jitter**, 1 s doubling to 30 s, and starts over after any connection that
-  lasted 30 s, however it ended. Close code 1012 (P1's "relay restarting" contract) reconnects
-  within 0–3 s and is not counted as a failure.
+  lasted 30 s, however it ended. Close code 1012 (the relay's "restarting" contract, ADR-089), or
+  a 503 `relay_restarting` answer to a new upgrade during the restart, reconnects within 0–3 s and
+  is not counted as a failure.
 - **Ends a session only on a terminal relay error** (`peer_offline`, `daemon_offline`,
   `session_not_found`, `host_disabled` and the other refusals). Backpressure and unknown codes are
   logged and the session keeps running. Unknown codes are treated as advisory on purpose: a

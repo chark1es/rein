@@ -74,6 +74,10 @@ const CREDENTIALS_POLL: Duration = Duration::from_secs(5);
 /// WebSocket close code for "service restart" (RFC 6455 registry).
 const CLOSE_SERVICE_RESTART: u16 = 1012;
 
+/// The code a restarting relay puts in its close reason and in the body of a
+/// 503 answer to a new upgrade.
+const RELAY_RESTARTING: &[u8] = b"relay_restarting";
+
 /// What a relay session's inbound queue carries.
 enum RelayInbound {
     /// Ciphertext for the Noise session.
@@ -1001,6 +1005,9 @@ enum DialFailure {
     /// rein-connect refused the session itself (`invalid_grant`, a revoked
     /// device). Retrying cannot help until the computer signs in again.
     SignedOut,
+    /// The relay is restarting and refused the upgrade with 503
+    /// `relay_restarting`; treated like close code 1012.
+    Restarting,
     /// Anything worth retrying later.
     Failed {
         reason: RelayLinkError,
@@ -1064,6 +1071,15 @@ impl RelayDial for WebSocketDial {
 fn upgrade_failure(error: &WsError) -> DialFailure {
     match error {
         WsError::Http(response) if response.status().as_u16() == 401 => DialFailure::Unauthorized,
+        WsError::Http(response)
+            if response.status().as_u16() == 503
+                && response.body().as_deref().is_some_and(|body| {
+                    body.windows(RELAY_RESTARTING.len())
+                        .any(|window| window == RELAY_RESTARTING)
+                }) =>
+        {
+            DialFailure::Restarting
+        }
         WsError::Http(response) => DialFailure::Failed {
             reason: RelayLinkError::Refused,
             http_status: Some(response.status().as_u16()),
@@ -1112,6 +1128,7 @@ impl From<DialFailure> for LinkEnd {
         match failure {
             DialFailure::NotSignedIn => Self::NotSignedIn,
             DialFailure::SignedOut => Self::SignedOut,
+            DialFailure::Restarting => Self::Restarting,
             DialFailure::Unauthorized => Self::Failed(RelayLinkError::Refused, Some(401)),
             DialFailure::Failed {
                 reason,
@@ -1254,10 +1271,7 @@ async fn wait_for_session_change(client: &ConnectClient, current: Option<&Creden
 /// Dials once, retrying a stale token once, then serves the socket.
 ///
 /// Returns how the attempt ended and, when a socket came up, for how long.
-async fn connect_once(
-    context: &RelayContext,
-    dial: &dyn RelayDial,
-) -> (LinkEnd, Option<Duration>) {
+async fn connect_once(context: &RelayContext, dial: &dyn RelayDial) -> (LinkEnd, Option<Duration>) {
     let client = &context.client;
     let socket = match dial.dial(client).await {
         Ok(socket) => socket,
@@ -2918,7 +2932,9 @@ mod tests {
     }
 
     impl FakeDial {
-        fn new(script: Vec<Option<DialFailure>>) -> (Arc<Self>, mpsc::UnboundedReceiver<ServerSocket>) {
+        fn new(
+            script: Vec<Option<DialFailure>>,
+        ) -> (Arc<Self>, mpsc::UnboundedReceiver<ServerSocket>) {
             let (servers, rx) = mpsc::unbounded_channel();
             (
                 Arc::new(Self {
@@ -2995,7 +3011,9 @@ mod tests {
             let (state, daemon_dir) = real_daemon_state().await;
             let dir = tempfile::tempdir().expect("connect dir");
             if signed_in {
-                session(dir.path(), 0).save(dir.path()).expect("save session");
+                session(dir.path(), 0)
+                    .save(dir.path())
+                    .expect("save session");
             }
             let identity = rein_transport::keys::DeviceIdentity::generate().expect("identity");
             let client = Arc::new(
@@ -3036,7 +3054,10 @@ mod tests {
     }
 
     /// Waits (in virtual time) for the next socket the connector dials.
-    async fn next_socket(servers: &mut mpsc::UnboundedReceiver<ServerSocket>, within: Duration) -> ServerSocket {
+    async fn next_socket(
+        servers: &mut mpsc::UnboundedReceiver<ServerSocket>,
+        within: Duration,
+    ) -> ServerSocket {
         tokio::time::timeout(within, servers.recv())
             .await
             .expect("the connector dials again in time")
@@ -3099,7 +3120,10 @@ mod tests {
             let highest = backoff.next_delay(failed, None, 0.999_999);
             let base = Duration::from_secs(base);
             assert_eq!(lowest, base / 2, "lowest delay for base {base:?}");
-            assert!(highest < base && highest > base.mul_f64(0.99), "{highest:?} for {base:?}");
+            assert!(
+                highest < base && highest > base.mul_f64(0.99),
+                "{highest:?} for {base:?}"
+            );
         }
         // A connection that stayed up 30 s starts over, even when it ended in
         // an error (a write failure, silence).
@@ -3107,7 +3131,10 @@ mod tests {
         assert!(after_stable < MIN_BACKOFF, "{after_stable:?}");
         // A short connection keeps growing.
         let mut short = Backoff { failures: 2 };
-        assert_eq!(short.next_delay(failed, Some(Duration::from_secs(5)), 0.0), Duration::from_secs(2));
+        assert_eq!(
+            short.next_delay(failed, Some(Duration::from_secs(5)), 0.0),
+            Duration::from_secs(2)
+        );
     }
 
     #[test]
@@ -3166,6 +3193,27 @@ mod tests {
             DialFailure::Failed {
                 reason: RelayLinkError::Refused,
                 http_status: Some(502)
+            }
+        );
+        let restarting = WsError::Http(Box::new(
+            axum::http::Response::builder()
+                .status(503)
+                .body(Some(
+                    br#"{"code":"relay_restarting","message":"restarting"}"#.to_vec(),
+                ))
+                .expect("response"),
+        ));
+        assert_eq!(upgrade_failure(&restarting), DialFailure::Restarting);
+        assert_eq!(
+            LinkEnd::from(DialFailure::Restarting),
+            LinkEnd::Restarting,
+            "a restarting relay's 503 reconnects like close code 1012"
+        );
+        assert_eq!(
+            upgrade_failure(&response(503)),
+            DialFailure::Failed {
+                reason: RelayLinkError::Refused,
+                http_status: Some(503)
             }
         );
         assert_eq!(
@@ -3281,7 +3329,10 @@ mod tests {
             }
         })
         .await;
-        assert!(ended.is_ok(), "the daemon closes the socket after a sign-out");
+        assert!(
+            ended.is_ok(),
+            "the daemon closes the socket after a sign-out"
+        );
         tokio::time::sleep(Duration::from_millis(10)).await;
         assert_eq!(harness.status().state, RelayLinkState::NotSignedIn);
         tokio::time::sleep(Duration::from_secs(120)).await;
@@ -3322,7 +3373,11 @@ mod tests {
         let task = harness.start(Arc::clone(&dial));
         let mut socket = next_socket(&mut servers, Duration::from_millis(10)).await;
         read_hello(&mut socket).await;
-        assert_eq!(dial.dials(), 2, "one refused dial, one retry with the new token");
+        assert_eq!(
+            dial.dials(),
+            2,
+            "one refused dial, one retry with the new token"
+        );
         task.abort();
     }
 
@@ -3362,9 +3417,16 @@ mod tests {
             )
         };
 
-        handle(relay_error("c1", "relay_backpressure")).await.expect("handled");
-        handle(relay_error("c1", "some_future_advisory")).await.expect("handled");
-        assert!(session_rx.try_recv().is_err(), "nothing reached the session");
+        handle(relay_error("c1", "relay_backpressure"))
+            .await
+            .expect("handled");
+        handle(relay_error("c1", "some_future_advisory"))
+            .await
+            .expect("handled");
+        assert!(
+            session_rx.try_recv().is_err(),
+            "nothing reached the session"
+        );
         handle(RelayServerEvent::Frame {
             frame: RelayFrame::data("c1", b"still here".to_vec()),
         })
@@ -3375,8 +3437,13 @@ mod tests {
             _ => panic!("the session must still receive data"),
         }
 
-        handle(relay_error("c1", "peer_offline")).await.expect("handled");
-        assert!(matches!(session_rx.recv().await, Some(RelayInbound::Error(_))));
+        handle(relay_error("c1", "peer_offline"))
+            .await
+            .expect("handled");
+        assert!(matches!(
+            session_rx.recv().await,
+            Some(RelayInbound::Error(_))
+        ));
         assert!(session_rx.recv().await.is_none(), "the session ends");
     }
 
@@ -3428,7 +3495,10 @@ mod tests {
         for _ in 0..400 {
             relay.send(send(&opens[0], b"flood")).await.expect("flood");
         }
-        relay.send(send(&opens[1], b"through")).await.expect("live frame");
+        relay
+            .send(send(&opens[1], b"through"))
+            .await
+            .expect("live frame");
         let received = tokio::time::timeout(Duration::from_secs(1), live.recv())
             .await
             .expect("the live session is not stuck behind the full one")
@@ -3448,7 +3518,10 @@ mod tests {
             }
         })
         .await;
-        assert!(pinged.is_ok(), "the ping went out while a session queue was full");
+        assert!(
+            pinged.is_ok(),
+            "the ping went out while a session queue was full"
+        );
         assert_eq!(dial.dials(), 1);
         task.abort();
     }

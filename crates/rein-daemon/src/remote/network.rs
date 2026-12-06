@@ -493,7 +493,8 @@ mod tests {
         }
 
         async fn addresses(&self) -> Vec<String> {
-            self.builds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.builds
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let mut list = self.current.lock().unwrap().clone();
             list.push("relay:https://connect.invalid".to_owned());
             list
@@ -541,12 +542,16 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn nothing_is_published_while_signed_out_and_signing_in_publishes_at_once() {
         let table = TableAddresses::new(&["192.168.1.20:47810"]);
-        table.signed_in.store(false, std::sync::atomic::Ordering::SeqCst);
+        table
+            .signed_in
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         let (_reconnects, watch) = tokio::sync::watch::channel(0u64);
         let task = tokio::spawn(republish_addresses(table.clone(), watch));
         tokio::time::sleep(std::time::Duration::from_secs(120)).await;
         assert!(table.published().is_empty());
-        table.signed_in.store(true, std::sync::atomic::Ordering::SeqCst);
+        table
+            .signed_in
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         tokio::time::sleep(ADDRESS_CHECK_INTERVAL + std::time::Duration::from_millis(1)).await;
         assert_eq!(table.published().len(), 1);
         task.abort();

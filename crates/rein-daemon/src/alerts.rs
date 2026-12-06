@@ -529,7 +529,11 @@ impl AgentAlertService {
     fn hold(outbox: &mut HashMap<ThreadId, HeldAlert>, activity: AgentActivity) {
         let now = Instant::now();
         outbox.retain(|_, held| now.duration_since(held.held_at) < OUTBOX_TTL);
-        let order = outbox.values().map(|held| held.order + 1).max().unwrap_or(0);
+        let order = outbox
+            .values()
+            .map(|held| held.order + 1)
+            .max()
+            .unwrap_or(0);
         outbox.insert(
             activity.thread_id.clone(),
             HeldAlert {
@@ -1762,18 +1766,37 @@ mod tests {
         let service = flaky_service(&relay).await;
         let first = named("th_a");
         let second = named("th_b");
-        assert!(!service.publish(&first, AgentAlertState::Working, Utc::now()).await);
+        assert!(
+            !service
+                .publish(&first, AgentAlertState::Working, Utc::now())
+                .await
+        );
         // The latest per thread wins: working is superseded by the approval.
-        assert!(!service.publish(&first, AgentAlertState::Approval, Utc::now()).await);
+        assert!(
+            !service
+                .publish(&first, AgentAlertState::Approval, Utc::now())
+                .await
+        );
         // The same transition is not held twice.
-        assert!(!service.publish(&first, AgentAlertState::Approval, Utc::now()).await);
-        assert!(!service.publish(&second, AgentAlertState::Completed, Utc::now()).await);
+        assert!(
+            !service
+                .publish(&first, AgentAlertState::Approval, Utc::now())
+                .await
+        );
+        assert!(
+            !service
+                .publish(&second, AgentAlertState::Completed, Utc::now())
+                .await
+        );
         assert_eq!(service.held().await, 2);
 
         relay.reconnect();
         settle().await;
         let sent = relay.sent.lock().await.clone();
-        let states: Vec<_> = sent.iter().map(|activity| (activity.thread_id.as_str().to_owned(), activity.state)).collect();
+        let states: Vec<_> = sent
+            .iter()
+            .map(|activity| (activity.thread_id.as_str().to_owned(), activity.state))
+            .collect();
         assert_eq!(
             states,
             vec![
@@ -1789,7 +1812,11 @@ mod tests {
         relay.reconnect();
         settle().await;
         assert_eq!(relay.sent.lock().await.len(), 2);
-        assert!(!service.publish(&first, AgentAlertState::Approval, Utc::now()).await);
+        assert!(
+            !service
+                .publish(&first, AgentAlertState::Approval, Utc::now())
+                .await
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -1802,7 +1829,11 @@ mod tests {
         tokio::time::advance(OUTBOX_TTL + Duration::from_secs(1)).await;
         for index in 0..(OUTBOX_LIMIT + 10) {
             service
-                .publish(&named(&format!("th_{index}")), AgentAlertState::Failed, Utc::now())
+                .publish(
+                    &named(&format!("th_{index}")),
+                    AgentAlertState::Failed,
+                    Utc::now(),
+                )
                 .await;
             tokio::time::advance(Duration::from_millis(1)).await;
         }
@@ -1813,10 +1844,15 @@ mod tests {
         let sent = relay.sent.lock().await.clone();
         assert_eq!(sent.len(), OUTBOX_LIMIT);
         assert!(
-            sent.iter().all(|activity| activity.thread_id.as_str() != "th_stale"),
+            sent.iter()
+                .all(|activity| activity.thread_id.as_str() != "th_stale"),
             "an alert older than the TTL is dropped"
         );
-        assert_eq!(sent[0].thread_id.as_str(), "th_10", "the oldest ten were evicted");
+        assert_eq!(
+            sent[0].thread_id.as_str(),
+            "th_10",
+            "the oldest ten were evicted"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -1824,18 +1860,26 @@ mod tests {
         let relay = FlakyRelay::down();
         let service = flaky_service(&relay).await;
         let thread = named("th_a");
-        service.publish(&thread, AgentAlertState::Working, Utc::now()).await;
+        service
+            .publish(&thread, AgentAlertState::Working, Utc::now())
+            .await;
         // The relay comes back but the flush has not run yet; a newer state
         // goes out directly and the held one must never follow it.
         relay.up.store(true, std::sync::atomic::Ordering::SeqCst);
-        assert!(service.publish(&thread, AgentAlertState::Completed, Utc::now()).await);
+        assert!(
+            service
+                .publish(&thread, AgentAlertState::Completed, Utc::now())
+                .await
+        );
         service.flush().await;
         let sent = relay.sent.lock().await.clone();
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].state, AgentAlertState::Completed);
 
         relay.up.store(false, std::sync::atomic::Ordering::SeqCst);
-        service.publish(&named("th_b"), AgentAlertState::Failed, Utc::now()).await;
+        service
+            .publish(&named("th_b"), AgentAlertState::Failed, Utc::now())
+            .await;
         assert_eq!(service.held().await, 1);
         service.set_enabled(false).await.expect("disable");
         assert_eq!(service.held().await, 0);
