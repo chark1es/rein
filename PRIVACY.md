@@ -72,6 +72,19 @@ If you sign in to the rein service, the relay keeps the following:
 Every server also briefly holds the IP address of each connection in memory,
 to rate-limit abuse.
 
+### Memory (only if you turn it on)
+
+Memory is a Labs feature on your computer, off until you turn it on. It keeps
+short notes about you, your projects and what worked, written by you or saved
+by your agents, in a file on your computer (`memory.db`). None of it is sent to
+the rein server. When an agent runs a turn, the notes that fit that turn are
+added to what your computer sends that agent's model provider (for example
+Anthropic or OpenAI), the same way your prompt is: they reach that provider
+under its own terms. rein refuses to save notes that look like keys, tokens or
+passwords. You can export every note, turn memory off for a thread or a
+project, and delete one note or all of them in Settings → Memory; deleting a
+note does not touch your conversations.
+
 ## What we don't collect
 
 - Your prompts, the agents' replies, their reasoning, tool output, diffs, file

@@ -218,7 +218,11 @@ namespace, lists tools for a scope, and executes calls. The built-in `EchoProvid
 way without changing the hub, the HTTP layer or any adapter.
 
 The thread-scoped PR tools and `thread_status` are the `AgentToolsProvider` in
-`crates/rein-daemon/src/mcp_server/agent_tools.rs`. Outside agents use the same `/mcp` route with
+`crates/rein-daemon/src/mcp_server/agent_tools.rs`. The memory tools (`rein__memory_search`,
+`_get`, `_list`, `_remember`, `_update`, `_forget`, `_feedback`, `_context`) are the
+`MemoryToolsProvider` in `crates/rein-daemon/src/memory/tools.rs`, listed only while Settings →
+Labs → Memory is on, the harness's rein-tools switch is on and memory is not off for the thread or
+its project ([memory.md](memory.md), ADR-085). Outside agents use the same `/mcp` route with
 an OAuth token and a smaller tool set; see [outside-agents.md](outside-agents.md).
 
 ### Waiting tools

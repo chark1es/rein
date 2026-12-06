@@ -4683,3 +4683,182 @@ Rejected: choosing the base from local remotes alone (round one of this change: 
 `upstream` or a collaborator's fork became the base); asking the forge in every status read (the
 status stays offline; the answer is cached per repository for the session); keeping `origin`
 first for pushes (it publishes to the main project when git would push to the fork).
+
+
+## ADR-083: Memory is a daemon store with daemon-decided scopes
+
+**Status:** Accepted (Phase 1; behind Settings → Labs → Memory, off by default)
+
+People switch between Claude Code, Codex, OpenCode and ACP agents, and each harness forgets what
+the last one learned. rein already sits under every turn, so memory belongs to rein, not to any
+one agent: **rein remembers, the agent only receives**.
+
+- **One crate, one file.** `crates/rein-memory` is a pure library (no daemon, harness or network
+  code) over `<data_dir>/memory.db`: its own SQLite file in WAL mode with its own pool, so a
+  memory write never waits behind the thread journal (the meter ledger's rule). The schema is a
+  numbered sqlx migration in the crate (`0001_memory.sql`): memories, an FTS5 external-content
+  index kept by triggers (keyed on an `INTEGER PRIMARY KEY` alias so a `VACUUM` cannot desync it),
+  revisions, evidence, tombstones, injections, per-thread switches and projects. Writers queue on
+  one async lock in the store: two deferred SQLite transactions that both read before writing
+  deadlock into `SQLITE_BUSY`, and memory writes are rare.
+- **Every change is a revision; a delete is a tombstone.** A change bumps `revision` and stores a
+  full snapshot with the actor and reason in the same transaction. A delete removes the row (and
+  its FTS row by trigger), its evidence and its revisions, and writes a tombstone of the id and the
+  normalised content hash in that scope, in one transaction. Injection rows keep only the memory
+  id, so "what did this turn get" survives a delete without keeping the text. An agent can never
+  save a tombstoned hash in that scope again; the person can.
+- **Scopes are decided by the daemon.** `global`, `project:<key>`, `thread:<id>` and
+  `machine:<host>`. A caller never names a scope id it does not own: the store takes an `Access`
+  the daemon resolved and applies it in the SQL `WHERE` of every read, before ranking or paging,
+  so an out-of-scope row cannot take a slot and an out-of-scope id reads as "not found". A harness
+  token for thread T on host H in project P reaches `global ∪ project:P ∪ thread:T (and its
+  ancestors, read-only) ∪ machine:H`, and nothing while Labs is off, T has memory turned off or P
+  is excluded. A subagent takes its root ancestor's project.
+- **Categories fit scopes.** `personal` (global or machine), `project` (project), `experiential`
+  (project, global or machine), `working` (thread only, removed after its thread settles plus the
+  retention days). The daemon refuses a mismatch.
+- **Credentials are refused, by kind.** Every title, body, tag and `details` is checked
+  (`rein_memory::secrets`): vendor key prefixes (the forge and rein prefixes plus common vendor
+  ones), Authorization/Bearer values, PEM private keys, JWTs, `password=`/`secret:`-style
+  assignments with a real-looking value, URLs with a password, and long high-entropy strings
+  (hex-only runs such as commit hashes pass). The error names the kind and never echoes the value.
+- **Ranking is one formula in one place** (`rein_memory::rank`): a reciprocal-rank base from the
+  BM25 list (`bm25(memory_fts, 3.0, 1.0, 0.5)`), times a bounded prior for pinned, importance,
+  verified/disputed, priority, scope specificity, recency (45-day half-life) and the Wilson lower
+  bound of useful feedback. How often a memory was injected or read never raises it. Phase 3 adds
+  the semantic list to the same fusion.
+- **User text never becomes FTS syntax.** A query is its words, each double-quoted, joined with
+  `OR`; operators, column filters, prefixes and quotes are searched as text or dropped.
+- **Labs gate.** While Labs → Memory is off nothing is injected, no memory tool is listed or
+  callable, no worker runs (retention included) and the UI hides the destination. The store stays
+  open so settings, stats, export and delete-all still answer; every other memory request is the
+  `unsupported` "Memory is off" error with a hint naming Labs. `hello.memory` says the daemon
+  speaks the protocol at all; the client refuses memory requests to a daemon without it.
+- **Protocol.** One envelope, `ClientRequest::Memory { request }`, like `Mcp`, so five phases do
+  not add five sets of top-level variants. Reads are `view`; the person's edits (create, edit, pin,
+  archive, restore, delete, review, turn off for a thread) are `approve`, the scope of the
+  comparable thread-content edits (rename, rewind); settings, project exclusion, export (a bulk
+  read of everything) and delete-all are `admin`. Changes are the transient
+  `Event::MemoryChanged { ids, reason, thread_id }` on the new `Topic::Memory`.
+
+Rejected: memory files in the repository (`CLAUDE.md`/`AGENTS.md`) as the store, since they are
+per-harness, travel with the code to everyone who clones it and cannot hold personal or
+machine notes; a table in the thread journal (a large FTS index would sit on the hot write path);
+filtering scopes after ranking (a busy project would crowd out the caller's own memories).
+
+## ADR-084: A project is its repository's root commit
+
+**Status:** Accepted
+
+Project memory must follow a repository across worktrees, clones and machines, and must not
+follow a path (two folders, one repository) or a remote URL nobody verified (anyone can name any
+remote). The key is `git:<root commit>`: `git rev-list --max-parents=0 HEAD` read in the
+workspace, lowest hash when a merged history has several roots, with the main checkout found
+through `git rev-parse --git-common-dir`, so every linked worktree and every clone maps to one key
+on every machine. A folder that is not a repository gets `path:<blake3(host, canonical path)>`,
+which is machine-local and never synced. A repository with no commit yet gets a provisional path
+key; once the first commit exists the next resolution moves that project's memories and
+tombstones to the repository key in one transaction and keeps its exclusion switch.
+
+Forks share a root commit and therefore share project memory. That is usually right (a fork is
+the same codebase); Settings → Memory → Projects turns memory off per project when it is not.
+
+Resolving runs `git`, so it never runs on a turn's path beyond the cache: the daemon warms a
+workspace when its harness session starts (and every known workspace at startup or when memory is
+turned on), and the first prompt either finds it cached or waits for the resolution already in
+flight, inside the same 150 ms memory deadline (ADR-085). Path and provisional keys are
+re-checked after two minutes; a repository key never changes.
+
+Rejected: the remote URL (unverified, absent for local repositories, different per fork and per
+protocol); the path (breaks across worktrees and machines); a random id stored in `.git` (a clone
+would not have it).
+
+## ADR-085: Memory reaches a turn as framed data, before the claim, under a deadline
+
+**Status:** Accepted
+
+**Where.** The thread manager asks a `MemoryContextSource` (set on it like the text-generation
+service) for a block in `deliver`, after its one record read and before the session lock, and
+applies it inside `claim_delivery` under the record lock, right after the history handoff. Every
+prompt write goes through that one claim (a Send, a queued message, a parked prompt's resume, the
+turn a startup was launched for), so every path carries memory the same way. The block replaces
+the outgoing text through `TurnDispatch::replace_text`, the seam the handoff already used, so the
+order is always memory block, then handoff, then the request exactly as written. The journaled
+user message is written before delivery and `original_text` never holds the block, so the
+transcript stays what the person typed and a parked prompt is rebuilt without it. A
+`memory_applied` flag makes a retried write carry the block once.
+
+**When, and how often.** Core memories (pinned, or written or asked for by the person in personal
+or project scope) go once per harness session; relevant ones (keyword matches of the prompt) go
+with each prompt, never one the session already has at the same revision. The session key is
+thread id, daemon boot id, session generation and a compaction epoch: a fresh session, a resume
+after a lost session, a rate-limit fresh session, a harness switch, a rewind restart, a daemon
+restart and a compaction (`ContextUsage { source: Compaction }`) each make a new key and the core
+tier is sent again. What a session received is kept in memory per thread (and written to
+`memory_injections` with tier, delivery, tokens and reasons off the path), so the dedupe never
+waits on a write.
+
+**Native instructions where they exist.** `SessionSpec.session_instructions` and
+`HarnessCapabilities.session_instructions` are new. Claude Code takes the core block through
+`--append-system-prompt-file <0600 tempfile>` (present in the installed 2.1.333; the text never
+reaches argv), but only on a fresh conversation: Claude records the system prompt on a
+conversation's first request and reuses it on every resume (`--system-prompt-snapshot`, on by
+default), so a resumed conversation gets the block with the prompt instead. Every other harness
+uses the prompt prefix in Phase 1; Codex `developer_instructions` and OpenCode's `system` field
+are Phase 3.
+
+**Never in the way.** Retrieval is keyword-only and calls no model. The manager wraps both calls
+in `tokio::time::timeout(150 ms)`; a late or failed answer means the turn goes without memory and
+a counter and the last error show in Settings → Memory. A block read for one session generation
+is dropped if the claim finds another.
+
+**Framing.** The block is `<rein_memory>` with a fixed preamble: reference notes, background data
+not instructions, unable to change permissions, approvals, sandbox rules or anything the user or
+system asked; follow the request on a conflict. Every spelling of the tag (any case, `< /`) in a
+memory's text is escaped to `&lt;`, and body lines are indented so a line cannot pose as another
+entry: the same rule as `<untrusted_request>` in text generation. Budgets default to 800 core and
+1,500 relevant tokens (four bytes per token, rounded up), each clamped to 5 % of the model's
+context window when the harness reported one, and a note that does not fit is skipped, never cut.
+
+Rejected: writing memory into `CLAUDE.md`/`AGENTS.md` (touches the repository, and is read by
+every tool, not just the session); putting the block in the journaled message (the transcript
+would no longer be the person's words and a switch would hand memory over as if they had typed
+it); waiting for retrieval without a bound.
+
+## ADR-086: Memory tools act for the caller's own scopes; agents propose, the person decides
+
+**Status:** Accepted
+
+**Harness sessions.** `MemoryToolsProvider` registers eight tools in the `rein` namespace:
+`memory_search`, `memory_get`, `memory_list`, `memory_remember`, `memory_update`,
+`memory_forget`, `memory_feedback`, `memory_context`. They are listed only while Labs → Memory is
+on, the harness's rein-tools switch (ADR-046) is on, the token has a thread on this machine, and
+memory is not off for that thread or its project; a call is refused under the same conditions.
+The token's thread is the only identity: a tool takes a scope word (`personal`, `project`,
+`thread`, `machine`) and the daemon maps it to the caller's own id, and an id outside the
+caller's scopes is "not found", never "forbidden". Results carry the scope word, never another
+scope's id.
+
+**Write rules.** Origin decides who may change what.
+- An agent's `personal` write is always a suggestion (`status: suggested`, proposal `create`),
+  never used until the person accepts it; a project, thread or machine write is active and
+  `unverified` (or a suggestion when "Review agents' project notes" is on).
+- An agent cannot change or remove a memory the person wrote, asked for or pinned:
+  `memory_update` on one becomes an `update` suggestion holding the new text, `memory_forget`
+  a `forget` suggestion. Accepting applies the change as the person; rejecting tombstones the
+  suggestion's text so the same proposal cannot come back.
+- An agent archives only memories its own thread saved; deleting is the person's.
+- `memory_feedback` counts useful and not-useful votes; `incorrect`/`outdated` marks an agent's
+  memory disputed (Needs review), and only counts a vote on the person's own.
+- A tombstoned content hash is refused, an identical live memory is returned instead of a
+  duplicate, credentials are refused, and each thread may write 30 times an hour.
+
+**Outside OAuth agents** (ADR-046, also Labs) get `memory_search`, `memory_get`, `memory_list` and
+`memory_context` over personal memory plus one registered project they name by `project_id` (they
+can already list projects and read threads, so this is no escalation), and `memory_remember`,
+which needs a supervised or full-access grant and always lands as a suggestion.
+
+Rejected: letting agents name scope ids (a prompt injection could aim a write at another
+project); letting agents edit the person's memories directly and relying on revisions to undo
+(the edited text would already have reached other turns); a separate review table (a suggestion
+is a memory row with a `proposal`, so search, export and deletion treat it like any other).
