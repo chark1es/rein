@@ -1,4 +1,4 @@
-import { CheckIcon } from "lucide-react";
+import { CheckIcon, ChevronLeftIcon } from "lucide-react";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -22,8 +22,22 @@ import {
 import { useNow } from "@/hooks/use-now";
 import { machineSeed } from "@/lib/entities";
 import { formatNumber } from "@/lib/i18n";
+import { ADD_COMPUTER_ROUTE } from "@/lib/router";
 import { navigate } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
+
+/**
+ * Back from the code check. It only leaves: the code stays pending, nothing
+ * is revoked, and Add a computer offers the way back to it. With nothing
+ * behind this screen (a link opened it), Back lands on Add a computer.
+ */
+function leaveCodeCheck(): void {
+  if (window.history.state !== null && window.history.length > 1) {
+    window.history.back();
+    return;
+  }
+  navigate(ADD_COMPUTER_ROUTE, { replace: true });
+}
 
 /** How long a typed pairing code lives, as the host mints it. */
 const CODE_TTL_MINUTES = 5;
@@ -106,7 +120,10 @@ export function PairingPage() {
         }
       >
         <div className="q-ph-nav">
-          <span />
+          <button type="button" className="navbtn" onClick={leaveCodeCheck}>
+            <ChevronLeftIcon className="q-icon s22 -ms-1" strokeWidth={1.5} aria-hidden />
+            {t("add.back")}
+          </button>
           <span className="ttl">{waiting ? t("sas.waitingTitle") : t("sas.checkTitle")}</span>
           <span />
         </div>

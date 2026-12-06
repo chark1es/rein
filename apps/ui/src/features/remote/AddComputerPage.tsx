@@ -43,13 +43,15 @@ import {
 } from "./ConnectSignIn";
 import { remoteErrorText } from "./remoteError";
 import {
-  activateMachine,
   continuePairing,
   DEFAULT_CONNECT_URL,
   dropResumePairing,
   machineLink,
+  openCodeCheck,
   parseConnectPairing,
+  pickMachine,
   refresh,
+  setAsideCodeCheck,
   setConnectUrl,
   signIn,
   signInWithDeviceCode,
@@ -371,11 +373,22 @@ function machineStatus(
 ): { tone: "on" | "off" | "wait"; text: string } {
   if (!machineEnabled(machine)) return { tone: "off", text: i18n.t("settings:hosts.disabled") };
   if (!state.paired) return { tone: "off", text: i18n.t("pairing:add.connect.notPaired") };
-  const dialing = state.active && state.connection !== "online" && state.connection !== "offline";
+  // `degraded` is still reaching it, the way the relay fallback does.
+  const dialing =
+    state.active && (state.connection === "connecting" || state.connection === "degraded");
   if (state.connecting || dialing) {
     return { tone: "wait", text: i18n.t("settings:hosts.connecting") };
   }
-  if (state.active) return { tone: "on", text: i18n.t("pairing:add.connect.inUse") };
+  if (state.active) {
+    // In use is a choice, not a connection: it is green only while connected.
+    if (state.connection === "online") {
+      return { tone: "on", text: i18n.t("pairing:add.connect.inUse") };
+    }
+    return {
+      tone: "off",
+      text: `${i18n.t("pairing:add.connect.inUse")} · ${i18n.t("settings:hosts.offline")}`,
+    };
+  }
   if (machine.online) return { tone: "on", text: i18n.t("settings:hosts.online") };
   const seen = machine.last_seen ? Date.parse(machine.last_seen) : Number.NaN;
   return {
@@ -386,19 +399,23 @@ function machineStatus(
   };
 }
 
+/** Why a computer cannot be picked yet; Add a computer shows the way into pairing. */
+type PairReason = "unpaired" | "unconfirmed";
+
 function MachineRow({
   machine,
   onUnpaired,
 }: {
   machine: MachineSummary;
-  /** Tapping a computer this phone is not paired with explains how to pair. */
-  onUnpaired: (machine: MachineSummary) => void;
+  /** Tapping a computer this phone is not (known to be) paired with explains how to pair. */
+  onUnpaired: (machine: MachineSummary, reason: PairReason) => void;
 }) {
   // Subscribes the row to language changes; the words come from `i18n.t`.
   useTranslation(["pairing", "settings"]);
   const activeId = useRemote((state) => state.activeMachineId);
   const busy = useRemote((state) => state.busy);
   // The relay only opens a session to a computer this device is linked to.
+  // An unknown link is checked again when tapped, never assumed.
   const paired = useRemote((state) => machineLink(state, machine.id) !== "unlinked");
   const connection = useApp((state) => state.connection.status);
   const noComputer = useApp((state) => state.noComputer);
@@ -421,11 +438,13 @@ function MachineRow({
       disabled={!tappable || busy !== null}
       onClick={() => {
         if (!paired) {
-          onUnpaired(machine);
+          onUnpaired(machine, "unpaired");
           return;
         }
-        void activateMachine(machine.id).then((ok) => {
-          if (ok) navigate({ kind: "inbox" }, { replace: true });
+        void pickMachine(machine.id, { quiet: true }).then((outcome) => {
+          if (outcome === "connected") navigate({ kind: "inbox" }, { replace: true });
+          else if (outcome === "unpaired" || outcome === "unconfirmed")
+            onUnpaired(machine, outcome);
         });
       }}
     >
@@ -466,14 +485,21 @@ function MachinePicker({
   const connectUrl = useRemote((state) => state.connectUrl);
   const error = useRemote((state) => state.error);
   const account = user ? (user.email ?? user.display_name ?? user.id) : "";
-  const [unpaired, setUnpaired] = useState<MachineSummary | null>(null);
+  const [unpaired, setUnpaired] = useState<{
+    machine: MachineSummary;
+    reason: PairReason;
+  } | null>(null);
 
   return (
     <>
       {machines.length > 0 ? (
         <div className="q-ph-group">
           {machines.map((machine) => (
-            <MachineRow key={machine.id} machine={machine} onUnpaired={setUnpaired} />
+            <MachineRow
+              key={machine.id}
+              machine={machine}
+              onUnpaired={(next, reason) => setUnpaired({ machine: next, reason })}
+            />
           ))}
         </div>
       ) : (
@@ -490,7 +516,8 @@ function MachinePicker({
       )}
       {unpaired ? (
         <PairFirst
-          machine={unpaired}
+          machine={unpaired.machine}
+          reason={unpaired.reason}
           scan={scan}
           onType={() => pasteRef.current?.focus()}
           onClose={() => setUnpaired(null)}
@@ -513,21 +540,39 @@ function MachinePicker({
  */
 function PairFirst({
   machine,
+  reason,
   scan,
   onType,
   onClose,
 }: {
   machine: MachineSummary;
+  /** `unconfirmed`: the link could not be checked, so pairing is offered with a retry. */
+  reason: PairReason;
   scan: Scan;
   onType: () => void;
   onClose: () => void;
 }) {
   const { t } = useTranslation(["pairing", "common"]);
   const titleId = useId();
+  const busy = useRemote((state) => state.busy);
+  const [retrying, setRetrying] = useState(false);
+  const retry = async () => {
+    setRetrying(true);
+    const outcome = await pickMachine(machine.id, { quiet: true });
+    setRetrying(false);
+    if (outcome === "connected") {
+      onClose();
+      navigate({ kind: "inbox" }, { replace: true });
+    }
+  };
   return (
     <section className="q-ac-note" role="status" aria-labelledby={titleId}>
       <div className="q-ac-note-head">
-        <h3 id={titleId}>{t("add.connect.pairFirstTitle", { name: machine.name })}</h3>
+        <h3 id={titleId}>
+          {reason === "unconfirmed"
+            ? t("add.connect.unconfirmedTitle", { name: machine.name })
+            : t("add.connect.pairFirstTitle", { name: machine.name })}
+        </h3>
         <button type="button" className="q-btn ghost q-ac-link" onClick={onClose}>
           {t("add.connect.pairFirstClose")}
         </button>
@@ -535,7 +580,9 @@ function PairFirst({
       <p className="q-ac-note-body">
         <Trans
           t={t}
-          i18nKey="add.connect.pairFirstBody"
+          i18nKey={
+            reason === "unconfirmed" ? "add.connect.unconfirmedBody" : "add.connect.pairFirstBody"
+          }
           values={{ name: machine.name, command: PAIR_COMMAND }}
           components={{ code: <span className="q-mono" /> }}
         />
@@ -554,6 +601,51 @@ function PairFirst({
           <KeyRoundIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
           {t("add.connect.pairFirstType")}
         </button>
+        {reason === "unconfirmed" ? (
+          <button
+            type="button"
+            className="q-btn ghost"
+            disabled={retrying || busy !== null}
+            onClick={() => void retry()}
+          >
+            {t("common:retry")}
+          </button>
+        ) : null}
+      </div>
+    </section>
+  );
+}
+
+/**
+ * A code check left before it was finished (Back from `/pairing`). Nothing
+ * was decided, so the way back is offered here, and setting it aside changes
+ * nothing; once confirmed it waits for the host and can only be returned to.
+ */
+function CodeCheckNote() {
+  const { t } = useTranslation(["pairing", "common"]);
+  const pending = useRemote((state) => state.sasConfirm);
+  const titleId = useId();
+  if (!pending) return null;
+  const name = pending.machineName;
+  return (
+    <section className="q-ac-note lead" aria-labelledby={titleId}>
+      <div className="q-ac-note-head">
+        <h3 id={titleId}>
+          {pending.waiting ? t("add.check.waitingTitle", { name }) : t("add.check.title", { name })}
+        </h3>
+      </div>
+      <p className="q-ac-note-body">
+        {pending.waiting ? t("add.check.waitingBody", { name }) : t("add.check.body", { name })}
+      </p>
+      <div className="q-ac-note-acts">
+        <button type="button" className="q-btn primary" onClick={openCodeCheck}>
+          {t("add.check.open")}
+        </button>
+        {pending.waiting ? null : (
+          <button type="button" className="q-btn ghost" onClick={setAsideCodeCheck}>
+            {t("add.check.setAside")}
+          </button>
+        )}
       </div>
     </section>
   );
@@ -607,6 +699,7 @@ function ConnectSection({
         <h2 id="add-connect">{t("add.connect.heading")}</h2>
         {signedIn ? <RefreshButton variant="ghost" onRefresh={refresh} /> : null}
       </div>
+      <CodeCheckNote />
       {signedIn && resume ? <ResumePairing raw={resume} /> : null}
       {signedIn ? (
         <MachinePicker scan={scan} pasteRef={pasteRef} />
@@ -619,14 +712,17 @@ function ConnectSection({
       ) : (
         <>
           <SignInCard />
-          {resume ? (
-            // The link is kept; "scan it again" would be the wrong advice.
-            <p className="q-pair-note" role="status">
-              {t("add.resume.signedOut")}
-            </p>
-          ) : error ? (
+          {/* A sign-in that failed (denied, expired, unreachable) says so even
+              with a link kept; only "scan it again" is replaced, since the
+              link is kept and scanning again would be the wrong advice. */}
+          {error && !(resume && error.kind === "signInToScan") ? (
             <p className="q-pair-note q-danger" role="alert">
               {remoteErrorText(error)}
+            </p>
+          ) : null}
+          {resume ? (
+            <p className="q-pair-note" role="status">
+              {t("add.resume.signedOut")}
             </p>
           ) : null}
         </>
@@ -883,17 +979,14 @@ function AdvancedSection() {
  * empty state and Settings → Hosts open it. rein-connect comes first, then a
  * QR, then a pasted link or typed code; Tailscale is not a separate choice,
  * because rein reaches a computer over its LAN or tailnet address whenever it
- * can. A claimed QR or code goes on to the code check (`/pairing`).
+ * can. A claimed QR or code goes on to the code check (`/pairing`): the claim
+ * opens it once (`openCodeCheck`), and this screen never redirects there on
+ * its own, so Back from the code check stays here.
  */
 export function AddComputerPage() {
   const { t } = useTranslation(["pairing", "common"]);
-  const sasConfirm = useRemote((state) => state.sasConfirm);
   const scan = useScan();
   const pasteRef = useRef<HTMLInputElement>(null);
-
-  useEffect(() => {
-    if (sasConfirm) navigate({ kind: "placeholder", surface: "pairing", path: "/pairing" });
-  }, [sasConfirm]);
 
   return (
     <main className="q-main q-ac" aria-labelledby="add-title">

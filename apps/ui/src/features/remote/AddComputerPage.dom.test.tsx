@@ -4,7 +4,9 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 const store = vi.hoisted(() => ({
-  activateMachine: vi.fn(async (_id: string) => true),
+  pickMachine: vi.fn(
+    async (_id: string, _options?: { quiet?: boolean }): Promise<MachinePick> => "connected",
+  ),
   signIn: vi.fn(async (_provider: string) => undefined),
   pairByCode: vi.fn(async (_code: string) => false),
 }));
@@ -18,7 +20,7 @@ vi.mock("./remoteStore", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./remoteStore")>();
   return {
     ...actual,
-    activateMachine: store.activateMachine,
+    pickMachine: store.pickMachine,
     signIn: store.signIn,
     pairByCode: store.pairByCode,
     connectProviders: async () => [
@@ -39,11 +41,13 @@ vi.mock("@/lib/platform/scanner", async (importOriginal) => {
 });
 
 import type { MachineSummary } from "@/gen";
+import type { MachinePick } from "./remoteStore";
 import "@/lib/i18n";
 import { CameraDeniedError, ScanCancelledError } from "@/lib/platform/scanner";
 import { store as appStore, getState } from "@/lib/store/appStore";
 import { installPopupStubs } from "@/test/popups";
 import { AddComputerPage } from "./AddComputerPage";
+import { remoteErrorText } from "./remoteError";
 import { remoteStore } from "./remoteStore";
 
 const initialRemote = remoteStore.getState();
@@ -74,7 +78,7 @@ function signedIn(machines: MachineSummary[], linked: MachineSummary[] = machine
   });
 }
 
-const CONNECT_LINK = `rein://pair?c=${encodeURIComponent("https://relay.example")}&m=m-orion&k=bW9jaw&e=1999999999`;
+const CONNECT_LINK = `rein://pair?c=${encodeURIComponent("https://relay.example")}&m=m-orion&k=bW9jay1ub2lzZS1rZXktZm9yLWRlbW8tcGFpcmluZyE&e=1999999999`;
 
 function signedOut(): void {
   remoteStore.setState({ ...initialRemote, phase: "signed_out", user: null });
@@ -122,13 +126,13 @@ describe("Add a computer (ADR-083)", () => {
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 20));
     });
-    expect(store.activateMachine).not.toHaveBeenCalled();
+    expect(store.pickMachine).not.toHaveBeenCalled();
     expect(remoteStore.getState().activeMachineId).toBeNull();
 
     await act(async () => {
       fireEvent.click(row);
     });
-    expect(store.activateMachine).toHaveBeenCalledWith("m-atlas");
+    expect(store.pickMachine).toHaveBeenCalledWith("m-atlas", { quiet: true });
     expect(getState().ui.route).toEqual({ kind: "inbox" });
   });
 
@@ -165,7 +169,7 @@ describe("Add a computer (ADR-083)", () => {
     await act(async () => {
       fireEvent.click(offline);
     });
-    expect(store.activateMachine).toHaveBeenCalledWith("m-box");
+    expect(store.pickMachine).toHaveBeenCalledWith("m-box", { quiet: true });
     expect(
       screen.getByText("Signed in as me@example.com. Tap the computer this phone should use."),
     ).toBeTruthy();
@@ -242,7 +246,7 @@ describe("Add a computer (ADR-083)", () => {
     await act(async () => {
       fireEvent.click(row);
     });
-    expect(store.activateMachine).not.toHaveBeenCalled();
+    expect(store.pickMachine).not.toHaveBeenCalled();
     expect(remoteStore.getState().activeMachineId).toBeNull();
     const note = screen.getByRole("status", { name: "Pair with orion first" });
     expect(note.textContent).toContain("reind pair");
@@ -316,5 +320,130 @@ describe("Add a computer (ADR-083)", () => {
       ),
     ).toBeTruthy();
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("still says a sign-in failed while that link is kept", () => {
+    signedOut();
+    remoteStore.setState({
+      ...remoteStore.getState(),
+      resumePairing: CONNECT_LINK,
+      error: { kind: "signInDenied" },
+    });
+    render(<AddComputerPage />);
+    expect(screen.getByRole("alert").textContent).toBe(remoteErrorText({ kind: "signInDenied" }));
+    expect(
+      screen.getByText(
+        "Sign in to finish pairing with the link you opened. It is kept until then.",
+      ),
+    ).toBeTruthy();
+  });
+
+  it("offers pairing, not a guess, when the link to a computer cannot be checked", async () => {
+    signedIn([machine("m-orion", "orion")], []);
+    // The relay's linked list never arrived: the link is unknown.
+    remoteStore.setState({ ...remoteStore.getState(), linkedSupported: null });
+    store.pickMachine.mockResolvedValueOnce("unconfirmed");
+    window.history.replaceState({}, "", "/add");
+    render(<AddComputerPage />);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /orion/ }));
+    });
+
+    expect(store.pickMachine).toHaveBeenCalledWith("m-orion", { quiet: true });
+    expect(window.location.pathname).toBe("/add");
+    const note = screen.getByRole("status", { name: "Couldn't check orion" });
+    expect(note.textContent).toContain("reind pair");
+    expect(within(note).getByRole("button", { name: "Scan QR code" })).toBeTruthy();
+
+    // Trying again goes home once the link is confirmed.
+    await act(async () => {
+      fireEvent.click(within(note).getByRole("button", { name: "Retry" }));
+    });
+    expect(store.pickMachine).toHaveBeenCalledTimes(2);
+    expect(getState().ui.route).toEqual({ kind: "inbox" });
+  });
+
+  it("does not call the computer in use green while it is not connected", () => {
+    signedIn([machine("m-atlas", "atlas")]);
+    remoteStore.setState({ ...remoteStore.getState(), activeMachineId: "m-atlas" });
+    appStore.setState({
+      ...getState(),
+      noComputer: false,
+      connection: { ...getState().connection, status: "offline" },
+    });
+    render(<AddComputerPage />);
+    const row = screen.getByRole("button", { name: /atlas/ });
+    expect(row.getAttribute("aria-current")).toBe("true");
+    expect(within(row).getByText("In use · Offline")).toBeTruthy();
+    expect(row.querySelector(".q-dot.on")).toBeNull();
+
+    act(() => {
+      appStore.setState({
+        ...getState(),
+        connection: { ...getState().connection, status: "online" },
+      });
+    });
+    expect(within(row).getByText("In use")).toBeTruthy();
+    expect(row.querySelector(".q-dot.on")).not.toBeNull();
+  });
+});
+
+describe("a code check left with Back (ADR-083)", () => {
+  const PENDING = {
+    sas: "1234 5678 9012",
+    machineName: "orion",
+    active: {
+      connectUrl: "https://relay.example",
+      machineId: "m-orion",
+      machineName: "orion",
+      daemonNoiseKey: "ab".repeat(32),
+      addresses: [],
+      online: true,
+      relay: true,
+    },
+    method: "code" as const,
+    waiting: false,
+  };
+
+  it("stays on Add a computer and offers the way back, instead of pushing forward again", async () => {
+    signedIn([machine("m-orion", "orion")]);
+    remoteStore.setState({ ...remoteStore.getState(), sasConfirm: PENDING });
+    appStore.setState({
+      ...getState(),
+      ui: { ...getState().ui, route: { kind: "placeholder", surface: "add", path: "/add" } },
+    });
+    render(<AddComputerPage />);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    expect(getState().ui.route).toEqual({ kind: "placeholder", surface: "add", path: "/add" });
+
+    expect(screen.getByRole("heading", { name: "Finish pairing with orion" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Compare code" }));
+    expect(getState().ui.route).toEqual({
+      kind: "placeholder",
+      surface: "pairing",
+      path: "/pairing",
+    });
+    expect(remoteStore.getState().sasConfirm).toEqual(PENDING);
+  });
+
+  it("can set it aside, which changes nothing else", () => {
+    signedIn([machine("m-orion", "orion")]);
+    remoteStore.setState({ ...remoteStore.getState(), sasConfirm: PENDING });
+    render(<AddComputerPage />);
+    fireEvent.click(screen.getByRole("button", { name: "Not now" }));
+    expect(remoteStore.getState().sasConfirm).toBeNull();
+    expect(remoteStore.getState().user).not.toBeNull();
+    expect(screen.queryByRole("heading", { name: "Finish pairing with orion" })).toBeNull();
+  });
+
+  it("only offers the way back once the code is confirmed and the host is deciding", () => {
+    signedIn([machine("m-orion", "orion")]);
+    remoteStore.setState({ ...remoteStore.getState(), sasConfirm: { ...PENDING, waiting: true } });
+    render(<AddComputerPage />);
+    expect(screen.getByRole("heading", { name: "Waiting for orion" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Compare code" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Not now" })).toBeNull();
   });
 });

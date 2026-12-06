@@ -531,7 +531,7 @@ export function initializeRemote(): void {
     noteMachines(remoteStore.getState().machines);
     // Mock mode mirrors a phone that just opened a pairing link, so the
     // confirmation screen (scopes, expiry, claim) is reachable in a browser.
-    pendingPairingRaw = `rein://pair?c=${mockConnectUrl()}&m=mock-machine-orion&k=bW9jay1ub2lzZQ&p=view,approve&e=${Math.floor(
+    pendingPairingRaw = `rein://pair?c=${mockConnectUrl()}&m=mock-machine-orion&k=bW9jay1ub2lzZS1rZXktZm9yLWRlbW8tcGFpcmluZyE&p=view,approve&e=${Math.floor(
       (Date.now() + 10 * 60_000) / 1_000,
     )}`;
     return;
@@ -1525,8 +1525,55 @@ export function machineLink(
   return state.linkedMachines.some((machine) => machine.id === machineId) ? "linked" : "unlinked";
 }
 
-/** Connects to a machine discovered through `/v1/machines`. */
-export async function activateMachine(machineId: string): Promise<boolean> {
+/**
+ * What picking a machine came to.
+ *
+ * - `connected`: it is the machine in use now, and the client is dialing it.
+ * - `unpaired`: rein-connect says this device is not linked to it, so the
+ *   relay would refuse the session; the way in is a pairing made on it.
+ * - `unconfirmed`: the link could not be checked (the request failed twice),
+ *   so nothing was saved; the person can retry, or pair to be sure.
+ * - `failed`: anything else (switched off, gone, a failed save); a toast says
+ *   which.
+ */
+export type MachinePick = "connected" | "unpaired" | "unconfirmed" | "failed";
+
+/**
+ * Whether this device is linked to a machine, asking rein-connect again when
+ * the last answer is missing. A machine is never saved on a guess: until the
+ * relay has said, the answer is `unknown`, and an old relay that cannot
+ * filter (`supported: false`) leaves the decision to the relay.
+ */
+async function confirmLink(
+  client: ConnectClient,
+  machineId: string,
+): Promise<"linked" | "unlinked" | "unknown" | "unsupported"> {
+  const known = machineLink(remoteStore.getState(), machineId);
+  if (known !== "unknown") return known;
+  const linked = await client.linkedMachines().catch(() => null as LinkedMachines | null);
+  if (linked === null) return "unknown";
+  if (currentConnectClient() === client) {
+    patch({
+      linkedMachines: withPendingSwitches(linked.machines),
+      linkedSupported: linked.supported,
+    });
+  }
+  if (!linked.supported) return "unsupported";
+  return linked.machines.some((machine) => machine.id === machineId) ? "linked" : "unlinked";
+}
+
+/**
+ * Picks a machine discovered through `/v1/machines`: checks this device may
+ * open a session to it, saves it as the machine in use, and dials it.
+ *
+ * `quiet` leaves the not-paired and not-confirmed outcomes to the caller,
+ * which shows its own way into pairing (Add a computer); every other caller
+ * gets a toast that names the way.
+ */
+export async function pickMachine(
+  machineId: string,
+  { quiet = false }: { quiet?: boolean } = {},
+): Promise<MachinePick> {
   const known = remoteStore.getState().machines.find((candidate) => candidate.id === machineId);
   if (known && !machineEnabled(known)) {
     // Connect refuses the session too; saying so here names the way back.
@@ -1534,36 +1581,52 @@ export async function activateMachine(machineId: string): Promise<boolean> {
       variant: "error",
       title: i18n.t("sidebar:hosts.toasts.machineOff", { name: known.name }),
     });
-    return false;
-  }
-  if (known && machineLink(remoteStore.getState(), machineId) === "unlinked") {
-    // Saving it would only end in the relay refusing the session; the way in
-    // is a pairing made on that machine.
-    pushToast({
-      variant: "error",
-      title: i18n.t("sidebar:hosts.toasts.machineNotPaired", { name: known.name }),
-      description: i18n.t("sidebar:hosts.toasts.machineNotPairedHow", { command: "reind pair" }),
-    });
-    return false;
+    return "failed";
   }
   if (mockFixtures) {
+    // The mock relay has no linked list to ask again: what it said stands.
+    const link = known ? machineLink(remoteStore.getState(), machineId) : "linked";
+    if (known && link === "unlinked") {
+      if (!quiet) notPairedToast(known.name);
+      return "unpaired";
+    }
+    if (link === "unknown") return "unconfirmed";
     patch({ activeMachineId: machineId });
-    return true;
+    return "connected";
   }
   const client = await loadConnectClient();
   const machine = remoteStore.getState().machines.find((candidate) => candidate.id === machineId);
   if (!client || !machine) {
     pushToast({ variant: "error", title: i18n.t("sidebar:hosts.toasts.machineGone") });
-    return false;
+    return "failed";
   }
   patch({ busy: { kind: "connecting", machineId, machineName: machine.name } });
+  const link = await confirmLink(client, machineId);
+  if (link === "unlinked" || link === "unknown") {
+    // Saving it would only end in the relay refusing the session, or in a
+    // guess; the way in is a pairing made on that machine.
+    patch({ busy: null });
+    if (!quiet) {
+      if (link === "unlinked") notPairedToast(machine.name);
+      else {
+        pushToast({
+          variant: "error",
+          title: i18n.t("sidebar:hosts.toasts.machineLinkUnknown", { name: machine.name }),
+          description: i18n.t("sidebar:hosts.toasts.machineNotPairedHow", {
+            command: "reind pair",
+          }),
+        });
+      }
+    }
+    return link === "unlinked" ? "unpaired" : "unconfirmed";
+  }
   try {
     const me = await client.me();
     const active = activeFor(client.connectUrl, machine, me.devices);
     writeActiveRemote(active);
     patch({ active, activeMachineId: machineId, busy: null, error: null });
     restartConnection();
-    return true;
+    return "connected";
   } catch (error) {
     patch({ busy: null, error: describe(error) });
     pushToast({
@@ -1571,8 +1634,21 @@ export async function activateMachine(machineId: string): Promise<boolean> {
       title: i18n.t("sidebar:hosts.toasts.selectFailed"),
       description: remoteErrorText(describe(error)),
     });
-    return false;
+    return "failed";
   }
+}
+
+function notPairedToast(name: string): void {
+  pushToast({
+    variant: "error",
+    title: i18n.t("sidebar:hosts.toasts.machineNotPaired", { name }),
+    description: i18n.t("sidebar:hosts.toasts.machineNotPairedHow", { command: "reind pair" }),
+  });
+}
+
+/** Connects to a machine discovered through `/v1/machines`; true once it is in use. */
+export async function activateMachine(machineId: string): Promise<boolean> {
+  return (await pickMachine(machineId)) === "connected";
 }
 
 /** Stops using the remote machine and returns to whatever local session exists. */
@@ -1585,6 +1661,35 @@ export function forgetMachine(): void {
 // ---------------------------------------------------------------------------
 // Pairing
 // ---------------------------------------------------------------------------
+
+/** The code check, where a claimed pairing is compared and confirmed. */
+const CODE_CHECK_ROUTE = { kind: "placeholder", surface: "pairing", path: "/pairing" } as const;
+
+/**
+ * Opens the code check once, when a claim has produced a code to compare.
+ *
+ * This is the only way into it: the claim navigates, the screens do not
+ * redirect on their own when a code is pending. So Back from the code check
+ * stays where it lands (the pending code waits, and Add a computer offers to
+ * go back to it) instead of being pushed forward again.
+ */
+export function openCodeCheck(): void {
+  const route = getAppState().ui.route;
+  if (route.kind === "placeholder" && route.surface === "pairing") return;
+  navigate(CODE_CHECK_ROUTE);
+}
+
+/**
+ * Sets aside a code check that has not been confirmed. Nothing was pinned or
+ * saved before "They match", so this changes nothing on this device; the
+ * host's pending request simply expires. A check already waiting for the
+ * host's approval is kept: its computer is saved and dialing.
+ */
+export function setAsideCodeCheck(): void {
+  const pending = remoteStore.getState().sasConfirm;
+  if (!pending || pending.waiting) return;
+  patch({ sasConfirm: null });
+}
 
 export type ConnectPairingPayload = {
   connectUrl: string;
@@ -1605,7 +1710,24 @@ export function pendingPairing(): { raw: string; payload: ConnectPairingPayload 
   return payload ? { raw: pendingPairingRaw, payload } : null;
 }
 
-/** Parses `rein://pair?c=...&m=...&k=...&s=...&e=...`. */
+/** A daemon's X25519 Noise key: 32 bytes, 64 hex digits. */
+const NOISE_KEY_HEX = /^[0-9a-f]{64}$/;
+
+/** The daemon key in a pairing QR, or null when it is not a whole key. */
+function pairingNoiseKey(key: string): string | null {
+  try {
+    const hex = base64UrlToHex(key);
+    return NOISE_KEY_HEX.test(hex) ? hex : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Parses `rein://pair?c=...&m=...&k=...&s=...&e=...`, the one decoder for a
+ * rein-connect pairing link. A link it returns null for is never claimed: a
+ * truncated daemon key would only produce a code that cannot match.
+ */
 export function parseConnectPairing(raw: string): ConnectPairingPayload | null {
   let url: URL;
   try {
@@ -1618,11 +1740,13 @@ export function parseConnectPairing(raw: string): ConnectPairingPayload | null {
   const machineId = url.searchParams.get("m");
   const key = url.searchParams.get("k");
   const expires = Number(url.searchParams.get("e") ?? "0");
-  if (!connectUrl || !machineId || !key) return null;
+  if (!connectUrl || !machineId || !key || !/^https?:\/\//i.test(connectUrl)) return null;
+  const daemonNoiseKey = pairingNoiseKey(key);
+  if (!daemonNoiseKey) return null;
   return {
     connectUrl,
     machineId,
-    daemonNoiseKey: base64UrlToHex(key),
+    daemonNoiseKey,
     expiresAt: expires * 1_000,
     scopes: orderedScopes((url.searchParams.get("p") ?? "").split(",").filter(isPairScope)),
     raw,
@@ -1637,12 +1761,12 @@ export function parseConnectPairing(raw: string): ConnectPairingPayload | null {
  * screen targets the right relay.
  */
 export async function pairMachine(raw: string): Promise<boolean> {
-  pendingPairingRaw = raw;
   const payload = parseConnectPairing(raw);
   if (!payload) {
     patch({ error: { kind: "notPairingLink" } });
     return false;
   }
+  pendingPairingRaw = raw;
   if (payload.expiresAt > 0 && payload.expiresAt < Date.now()) {
     patch({ error: { kind: "pairingExpired" } });
     return false;
@@ -1672,6 +1796,7 @@ export async function pairMachine(raw: string): Promise<boolean> {
         waiting: false,
       },
     });
+    openCodeCheck();
     return false;
   }
 
@@ -1717,7 +1842,7 @@ export async function pairMachine(raw: string): Promise<boolean> {
       sasConfirm: { sas, machineName: machine.name, active, method: "qr", waiting: false },
       busy: null,
     });
-    navigate({ kind: "placeholder", surface: "pairing", path: "/pairing" });
+    openCodeCheck();
     return false;
   } catch (error) {
     patch({ busy: null, error: describe(error) });
@@ -1772,7 +1897,7 @@ export async function createPairing(
  * authentication string: nothing is pinned or connected until the person
  * confirms it matches the host's screen (`confirmPairingSas`). Resolves true
  * only when the pairing is complete, which for a typed code is never the case
- * here; the page watches `sasConfirm`.
+ * here; the claim opens the code check (`openCodeCheck`).
  */
 export async function pairByCode(code: string): Promise<boolean> {
   if (mockFixtures) {
@@ -1797,6 +1922,7 @@ export async function pairByCode(code: string): Promise<boolean> {
         waiting: false,
       },
     });
+    openCodeCheck();
     return false;
   }
   const client = await loadConnectClient();
@@ -1823,6 +1949,7 @@ export async function pairByCode(code: string): Promise<boolean> {
       sasConfirm: { sas, machineName: machine.name, active, method: "code", waiting: false },
       busy: null,
     });
+    openCodeCheck();
     return false;
   } catch (error) {
     patch({ busy: null, error: describe(error) });
@@ -1944,7 +2071,7 @@ export function continuePairing(): void {
   if (!raw) return;
   pendingPairingRaw = raw;
   patch({ resumePairing: null, error: null });
-  navigate({ kind: "placeholder", surface: "pairing", path: "/pairing" });
+  navigate(CODE_CHECK_ROUTE);
 }
 
 /** Drops the pairing link opened before sign-in. */

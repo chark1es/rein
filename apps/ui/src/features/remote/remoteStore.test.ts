@@ -12,7 +12,7 @@ vi.mock("@/lib/store/appStore", () => ({
     host.restarts += 1;
   },
   navigate: vi.fn(),
-  getState: () => ({ connection: { status: host.status } }),
+  getState: () => ({ connection: { status: host.status }, ui: { route: { kind: "inbox" } } }),
 }));
 
 import type { MachineSummary, PairingInfo } from "@/gen";
@@ -26,8 +26,10 @@ import {
   machineLink,
   pairByCode,
   pairMachine,
+  pickMachine,
   refresh,
   remoteStore,
+  setAsideCodeCheck,
 } from "./remoteStore";
 import { setConnectClient } from "./session";
 
@@ -362,5 +364,126 @@ describe("a pairing link opened while signed out", () => {
     });
     const { pendingPairing } = await import("./remoteStore");
     expect(pendingPairing()?.raw).toBe(link);
+  });
+});
+
+describe("a machine whose link this device does not know yet (ADR-083)", () => {
+  const ORION: MachineSummary = { ...MACHINE, id: "machine-2", name: "orion" };
+
+  function unknownLinks() {
+    remoteStore.setState({
+      ...getRemoteState(),
+      machines: [MACHINE, ORION],
+      linkedMachines: [],
+      linkedSupported: null,
+    });
+  }
+
+  it("is not saved when the link cannot be checked", async () => {
+    const client = fakeClient();
+    client.linkedMachines.mockRejectedValue(new Error("proof failed"));
+    setConnectClient(client as never);
+    unknownLinks();
+
+    expect(await pickMachine(ORION.id, { quiet: true })).toBe("unconfirmed");
+    // Asked again before deciding, and nothing saved on the guess.
+    expect(client.linkedMachines).toHaveBeenCalledOnce();
+    expect(getRemoteState().active).toBeNull();
+    expect(getRemoteState().activeMachineId).toBeNull();
+    expect(getRemoteState().busy).toBeNull();
+    expect(host.restarts).toBe(0);
+    expect(client.me).not.toHaveBeenCalled();
+    expect(host.toasts).toEqual([]);
+
+    // Callers without their own way into pairing are told.
+    expect(await activateMachine(ORION.id)).toBe(false);
+    expect(host.toasts.at(-1)?.title).toBe("Couldn't check that this device is paired with orion.");
+  });
+
+  it("asks again, and sends a machine the relay says is not linked into pairing", async () => {
+    const client = fakeClient();
+    client.linkedMachines.mockResolvedValue({ supported: true, machines: [MACHINE] });
+    setConnectClient(client as never);
+    unknownLinks();
+
+    expect(await pickMachine(ORION.id, { quiet: true })).toBe("unpaired");
+    expect(getRemoteState().active).toBeNull();
+    expect(host.restarts).toBe(0);
+    // The fresh answer is kept, so the row now says so too.
+    expect(machineLink(getRemoteState(), ORION.id)).toBe("unlinked");
+  });
+
+  it("leaves it to an old relay that cannot filter, as before", async () => {
+    const client = fakeClient();
+    client.linkedMachines.mockResolvedValue({ supported: false, machines: [MACHINE, ORION] });
+    client.me.mockResolvedValue({
+      user: { id: "user-1", email: null, display_name: "Dev", avatar_url: null },
+      devices: [
+        { id: "phone" },
+        { id: "d-orion", kind: "daemon", machine_id: ORION.id, noise_static_public_key: keyB64(1) },
+      ] as never,
+    });
+    setConnectClient(client as never);
+    unknownLinks();
+
+    expect(await pickMachine(ORION.id)).toBe("connected");
+    expect(getRemoteState().activeMachineId).toBe(ORION.id);
+    expect(host.restarts).toBe(1);
+  });
+});
+
+describe("the code check", () => {
+  it("is opened by the claim, once, for a typed code too", async () => {
+    setConnectClient(fakeClient() as never);
+    const { navigate } = await import("@/lib/store/appStore");
+    vi.mocked(navigate).mockClear();
+
+    await pairByCode("ABCD-EFGH");
+
+    expect(vi.mocked(navigate).mock.calls).toEqual([
+      [{ kind: "placeholder", surface: "pairing", path: "/pairing" }],
+    ]);
+  });
+
+  it("can be set aside before it is confirmed, with nothing saved or revoked", async () => {
+    const client = fakeClient() as ReturnType<typeof fakeClient> & { revokeDevice: () => void };
+    client.revokeDevice = vi.fn();
+    setConnectClient(client as never);
+    await pairByCode("ABCD-EFGH");
+    expect(getRemoteState().sasConfirm).not.toBeNull();
+
+    setAsideCodeCheck();
+
+    expect(getRemoteState().sasConfirm).toBeNull();
+    expect(getRemoteState().active).toBeNull();
+    expect(client.revokeDevice).not.toHaveBeenCalled();
+    expect(getRemoteState().user).not.toBeNull();
+  });
+
+  it("is kept once confirmed: the host's approval is still on its way", async () => {
+    setConnectClient(fakeClient() as never);
+    await pairByCode("ABCD-EFGH");
+    const confirming = confirmPairingSas();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(getRemoteState().sasConfirm?.waiting).toBe(true);
+
+    setAsideCodeCheck();
+    expect(getRemoteState().sasConfirm?.waiting).toBe(true);
+
+    await waitUntilOnline(confirming);
+  });
+});
+
+describe("a pairing link that does not decode", () => {
+  it("is never claimed: a truncated daemon key could only give a code that cannot match", async () => {
+    const client = fakeClient();
+    setConnectClient(client as never);
+    const truncated = qrLink().replace(/k=[^&]+/, `k=${keyB64(0xaa).slice(0, 20)}`);
+
+    expect(await pairMachine(truncated)).toBe(false);
+    expect(client.claimPairing).not.toHaveBeenCalled();
+    expect(getRemoteState().error).toEqual({ kind: "notPairingLink" });
+    const { pendingPairing } = await import("./remoteStore");
+    expect(pendingPairing()?.raw).not.toBe(truncated);
   });
 });
