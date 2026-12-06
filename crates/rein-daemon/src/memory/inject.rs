@@ -5,6 +5,10 @@
 //! instructions) before a fresh session starts. The manager enforces the
 //! deadline: a source that answers late or not at all leaves the turn exactly
 //! as it was. Nothing on this path calls a model.
+//!
+//! A turn has one deadline, shared by a fresh session's native retrieval and
+//! the prompt's. A block is re-checked when it is handed over, and recorded
+//! only once the harness took it.
 
 use std::time::Duration;
 
@@ -60,6 +64,11 @@ pub struct PreparedMemory {
     pub session_key: String,
     /// The session generation it was prepared for.
     pub generation: u64,
+    /// The memory settings epoch it was read under. Turning memory off,
+    /// turning it off for the thread or the project, or deleting or
+    /// archiving a memory moves the epoch on, and a block read under an
+    /// older one is not sent.
+    pub settings_epoch: u64,
     /// The `<rein_memory>` block.
     pub block: String,
     /// How it will be delivered.
@@ -81,9 +90,20 @@ pub trait MemoryContextSource: Send + Sync {
     /// then memories that match the prompt.
     async fn prompt_context(&self, request: MemoryContextRequest) -> Option<PreparedMemory>;
 
-    /// Records a block that reached the harness (or is being written to it).
+    /// Whether a prepared block may still be sent, checked at the moment
+    /// it is handed to the harness: memory is on and nothing that decides
+    /// who gets memory changed since it was read.
+    fn still_valid(&self, prepared: &PreparedMemory) -> bool;
+
+    /// Records a block the harness took. Called only after the write (or
+    /// the session start) succeeded, so the audit and the session's dedupe
+    /// set never claim a delivery that did not happen.
     fn delivered(&self, prepared: PreparedMemory, turn_id: Option<TurnId>);
 
     /// Counts a retrieval that missed [`MEMORY_DEADLINE`].
     fn note_timeout(&self);
+
+    /// Counts a block that could not be handed over (a harness that started
+    /// without its instructions file).
+    fn note_failure(&self, message: &str);
 }

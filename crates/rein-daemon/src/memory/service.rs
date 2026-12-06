@@ -128,12 +128,19 @@ pub struct MemoryService {
     counters: Counters,
     rate: Mutex<HashMap<ThreadId, VecDeque<Instant>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
+    /// Moves on whenever who gets memory changes (settings, a thread or
+    /// project switch, a delete or an archive): a block prepared under an
+    /// older epoch is not sent.
+    epoch: AtomicU64,
     closed: AtomicBool,
     wake: Notify,
     /// Test hook: retrieval sleeps this long first. Production never sets it.
     test_delay: Mutex<Option<Duration>>,
     /// Test hook: retrieval fails. Production never sets it.
     test_fail: AtomicBool,
+    /// Test hook: memory is turned off right after the next block is read,
+    /// before it is handed back. Production never sets it.
+    test_off_after_prepare: AtomicBool,
 }
 
 /// The "memory is off" refusal.
@@ -195,10 +202,12 @@ impl MemoryService {
             counters: Counters::default(),
             rate: Mutex::new(HashMap::new()),
             worker: Mutex::new(None),
+            epoch: AtomicU64::new(0),
             closed: AtomicBool::new(false),
             wake: Notify::new(),
             test_delay: Mutex::new(None),
             test_fail: AtomicBool::new(false),
+            test_off_after_prepare: AtomicBool::new(false),
         })
     }
 
@@ -224,9 +233,22 @@ impl MemoryService {
         self.test_fail.store(fail, Ordering::SeqCst);
     }
 
+    /// Turns memory off right after the next block is read and before the
+    /// turn gets it: what a person switching Labs off mid-turn does (tests
+    /// prove the block is not sent).
+    #[doc(hidden)]
+    pub fn turn_off_after_next_prepare_for_tests(&self) {
+        self.test_off_after_prepare.store(true, Ordering::SeqCst);
+    }
+
     /// Change events.
     pub fn subscribe(&self) -> broadcast::Receiver<MemoryEvent> {
         self.events.subscribe()
+    }
+
+    /// Invalidates every prepared block.
+    fn bump_epoch(&self) {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
     }
 
     fn emit(&self, ids: Vec<MemoryId>, reason: MemoryChangeReason, thread_id: Option<ThreadId>) {
@@ -728,6 +750,7 @@ impl MemoryService {
             )
             .await
             .map_err(proto)?;
+        self.bump_epoch();
         self.emit(
             vec![memory.id.clone()],
             if archived {
@@ -744,6 +767,7 @@ impl MemoryService {
     pub async fn delete(&self, id: &MemoryId) -> Result<(), ProtoError> {
         self.require_on()?;
         self.store.delete(id, &Actor::User).await.map_err(proto)?;
+        self.bump_epoch();
         self.emit(vec![id.clone()], MemoryChangeReason::Deleted, None);
         Ok(())
     }
@@ -792,6 +816,9 @@ impl MemoryService {
             .accept_suggestion(id, edit, &Actor::User)
             .await
             .map_err(proto)?;
+        // An accepted delete or change must not go out in a block read
+        // before it.
+        self.bump_epoch();
         let mut ids = vec![id.clone()];
         if let Some(
             MemoryProposal::Update { target, .. } | MemoryProposal::Forget { target, .. },
@@ -908,6 +935,7 @@ impl MemoryService {
             .set_thread_disabled(thread_id, disabled)
             .await
             .map_err(proto)?;
+        self.bump_epoch();
         self.emit(
             Vec::new(),
             MemoryChangeReason::Settings,
@@ -945,8 +973,7 @@ impl MemoryService {
         update: MemorySettingsUpdate,
     ) -> Result<MemorySettingsView, ProtoError> {
         let was_on = self.enabled();
-        self.settings
-            .update(&update)
+        self.apply_settings(&update)
             .map_err(|message| ProtoError::plain(ProtoErrorCode::InvalidRequest, message))?;
         if !was_on && self.enabled() {
             // Warm what the first turns will need.
@@ -954,14 +981,23 @@ impl MemoryService {
                 self.resolver.warm(&path);
             }
         }
+        self.emit(Vec::new(), MemoryChangeReason::Settings, None);
+        self.settings_view(true).await
+    }
+
+    /// Saves a settings change and invalidates every prepared block; turning
+    /// memory off also forgets what each session received.
+    fn apply_settings(&self, update: &MemorySettingsUpdate) -> Result<(), String> {
+        let was_on = self.enabled();
+        self.settings.update(update)?;
+        self.bump_epoch();
         if was_on && !self.enabled() {
             self.sessions
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clear();
         }
-        self.emit(Vec::new(), MemoryChangeReason::Settings, None);
-        self.settings_view(true).await
+        Ok(())
     }
 
     /// Turns memory off (or on) for one project.
@@ -981,6 +1017,7 @@ impl MemoryService {
                 "memory has not seen that project",
             ));
         }
+        self.bump_epoch();
         self.emit(Vec::new(), MemoryChangeReason::Settings, None);
         self.settings_view(true).await
     }
@@ -1042,6 +1079,7 @@ impl MemoryService {
             .await
             .map_err(proto)?;
         let count = u32::try_from(ids.len()).unwrap_or(u32::MAX);
+        self.bump_epoch();
         self.sessions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1596,6 +1634,9 @@ impl MemoryService {
         with_relevant: bool,
         delivery: MemoryDelivery,
     ) -> Result<Option<PreparedMemory>, MemoryError> {
+        // Read before anything else: a change from here on invalidates the
+        // block.
+        let settings_epoch = self.epoch.load(Ordering::SeqCst);
         let settings = self.settings.get();
         if !settings.enabled || !settings.automatic_retrieval {
             return Ok(None);
@@ -1645,10 +1686,17 @@ impl MemoryService {
         let Some(block) = assembly.block else {
             return Ok(None);
         };
+        if self.test_off_after_prepare.swap(false, Ordering::SeqCst) {
+            let _ = self.apply_settings(&MemorySettingsUpdate {
+                enabled: Some(false),
+                ..MemorySettingsUpdate::default()
+            });
+        }
         Ok(Some(PreparedMemory {
             thread_id: request.thread_id,
             session_key: request.session_key,
             generation: request.generation,
+            settings_epoch,
             block,
             delivery,
             entries: assembly
@@ -1697,6 +1745,13 @@ impl MemoryContextSource for MemoryService {
                 None
             }
         }
+    }
+
+    fn still_valid(&self, prepared: &PreparedMemory) -> bool {
+        let settings = self.settings.get();
+        settings.enabled
+            && settings.automatic_retrieval
+            && self.epoch.load(Ordering::SeqCst) == prepared.settings_epoch
     }
 
     fn delivered(&self, prepared: PreparedMemory, turn_id: Option<TurnId>) {
@@ -1758,5 +1813,10 @@ impl MemoryContextSource for MemoryService {
     fn note_timeout(&self) {
         self.counters.timeouts.fetch_add(1, Ordering::Relaxed);
         self.note_error("retrieval missed its 150 ms deadline; the turn went without memory");
+    }
+
+    fn note_failure(&self, message: &str) {
+        self.counters.failures.fetch_add(1, Ordering::Relaxed);
+        self.note_error(format!("injection failed: {message}"));
     }
 }

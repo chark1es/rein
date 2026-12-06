@@ -1917,12 +1917,14 @@ struct TurnDispatch {
     /// appends the block twice. Its accepted prompt is what clears the thread's
     /// durable `handoff_pending` flag.
     handoff_applied: AtomicBool,
-    /// Whether this turn's prompt already carries a memory block.
+    /// The one memory deadline this turn has (ADR-085), set by whichever
+    /// retrieval runs first: a fresh session's native instructions or the
+    /// prompt's block. The other uses what is left of it, never a new one.
     ///
-    /// Set once, under the record lock, when the block is put in front of the
-    /// prompt; a retried write never adds a second one. The block is never
-    /// part of `original_text`, so a parked prompt is rebuilt without it.
-    memory_applied: AtomicBool,
+    /// The block itself is never stored on the dispatch: it is composed onto
+    /// the text the adapter receives, at the write, so a retried or parked
+    /// prompt is never sent with a stale block.
+    memory_deadline: std::sync::OnceLock<tokio::time::Instant>,
     /// The journaled id of the user message this turn's prompt was recorded as.
     ///
     /// A message promoted from the queue was journaled under the turn that was
@@ -2345,7 +2347,7 @@ impl TurnDispatch {
             durable_attempt: AtomicU64::new(0),
             write_settled: tokio::sync::Notify::new(),
             handoff_applied: AtomicBool::new(false),
-            memory_applied: AtomicBool::new(false),
+            memory_deadline: std::sync::OnceLock::new(),
             prompt_item_id: std::sync::Mutex::new(prompt_item_id),
             #[cfg(test)]
             recover_pause: std::sync::Mutex::new(None),
@@ -2396,22 +2398,12 @@ impl TurnDispatch {
         self.handoff_applied.store(true, Ordering::SeqCst);
     }
 
-    /// Whether the prompt already carries a memory block.
-    fn memory_applied(&self) -> bool {
-        self.memory_applied.load(Ordering::SeqCst)
-    }
-
-    /// Puts a memory block in front of the prompt, once.
-    ///
-    /// Called under the record lock after the history handoff, so the block
-    /// comes first, then the handoff, then the request exactly as written.
-    fn apply_memory(&self, block: &str) -> bool {
-        if self.memory_applied.swap(true, Ordering::SeqCst) {
-            return false;
-        }
-        let text = self.input().text;
-        self.replace_text(rein_memory::render::with_prompt(block, &text));
-        true
+    /// The instant this turn's memory retrieval must be done by: started by
+    /// the first retrieval, shared by every later one.
+    fn memory_deadline(&self) -> tokio::time::Instant {
+        *self
+            .memory_deadline
+            .get_or_init(|| tokio::time::Instant::now() + crate::memory::MEMORY_DEADLINE)
     }
 
     /// The most autonomy this turn may run with, when its sender named one.
@@ -14266,21 +14258,22 @@ impl Inner {
             spec.env_overrides = applied.env;
         }
 
-        // Memory never delays a start past its deadline: a late or failed
-        // answer starts the session without it.
+        // Memory never delays a start past the turn's one deadline: a late
+        // or failed answer starts the session without it, and the prompt's
+        // own retrieval gets only what is left of the same deadline.
         let session_memory = match (session_memory_request, self.memory.get()) {
             (Some(request), Some(source)) => {
-                match tokio::time::timeout(
-                    crate::memory::MEMORY_DEADLINE,
-                    source.session_context(request),
-                )
-                .await
+                match tokio::time::timeout_at(turn.memory_deadline(), source.session_context(request))
+                    .await
                 {
-                    Ok(Some(prepared)) => {
+                    // Re-checked as the block is handed over: memory turned
+                    // off (or a thread or project excluded) while it was
+                    // read means it is not sent.
+                    Ok(Some(prepared)) if source.still_valid(&prepared) => {
                         spec.session_instructions = Some(prepared.block.clone());
                         Some(prepared)
                     }
-                    Ok(None) => None,
+                    Ok(_) => None,
                     Err(_) => {
                         source.note_timeout();
                         None
@@ -14311,7 +14304,17 @@ impl Inner {
         let mut session = match started {
             Ok(started) => {
                 if let (Some(prepared), Some(source)) = (session_memory, self.memory.get()) {
-                    source.delivered(prepared, None);
+                    // An adapter that could not hand the block to its
+                    // harness (Claude's prompt file could not be written)
+                    // started without it: that is a failed injection, and
+                    // the first prompt carries the core tier instead.
+                    if started.session_instructions_applied() {
+                        source.delivered(prepared, None);
+                    } else {
+                        source.note_failure(
+                            "the harness started without its memory instructions",
+                        );
+                    }
                 }
                 started
             }
@@ -15591,7 +15594,7 @@ impl Inner {
             }
             // Memory reads its own store, after this lock is released; the
             // request is built here so it names the session it was read for.
-            let memory_request = if dispatch.memory_applied() || self.memory.get().is_none() {
+            let memory_request = if self.memory.get().is_none() {
                 None
             } else {
                 record.session.generation().map(|generation| {
@@ -15628,20 +15631,22 @@ impl Inner {
                 }
             }
         };
-        // Keyword retrieval only, under a hard deadline: a slow or failing
-        // memory store leaves the prompt exactly as the person sent it.
+        // Keyword retrieval only, under the turn's one deadline: a slow or
+        // failing memory store leaves the prompt exactly as the person sent
+        // it. A deadline a fresh session's native retrieval already spent
+        // is not started again.
         let memory = match (memory_request, self.memory.get()) {
             (Some(request), Some(source)) => {
-                match tokio::time::timeout(
-                    crate::memory::MEMORY_DEADLINE,
-                    source.prompt_context(request),
-                )
-                .await
-                {
-                    Ok(prepared) => prepared,
-                    Err(_) => {
-                        source.note_timeout();
-                        None
+                let deadline = dispatch.memory_deadline();
+                if tokio::time::Instant::now() >= deadline {
+                    None
+                } else {
+                    match tokio::time::timeout_at(deadline, source.prompt_context(request)).await {
+                        Ok(prepared) => prepared,
+                        Err(_) => {
+                            source.note_timeout();
+                            None
+                        }
                     }
                 }
             }
@@ -15696,7 +15701,7 @@ impl Inner {
         }
         let mut guard = session.lock().await;
         let generation = match self
-            .claim_delivery(&handle, &dispatch, &session, handoff, memory)
+            .claim_delivery(&handle, &dispatch, &session, handoff)
             .await
         {
             DeliveryClaim::Claimed(generation) => generation,
@@ -15781,11 +15786,33 @@ impl Inner {
         // is the message id a later truncating resume can name. Adapters that
         // record no prompt id ignore the tag.
         let prompt_tag = turn_suffix(&turn_id).to_owned();
-        let sent = guard.send_tagged(dispatch.input(), Some(&prompt_tag)).await;
+        // The memory block goes in front of everything (the handoff, then
+        // the request as written), composed here, at the write, and only
+        // when it was read for the session this prompt is about to reach
+        // and memory is still on for it: Labs, the thread switch, the
+        // project's exclusion and any delete since are re-checked now.
+        let mut input = dispatch.input();
+        let memory = memory.filter(|prepared| {
+            prepared.generation == generation
+                && self
+                    .memory
+                    .get()
+                    .is_some_and(|source| source.still_valid(prepared))
+        });
+        if let Some(prepared) = &memory {
+            input.text = rein_memory::render::with_prompt(&prepared.block, &input.text);
+        }
+        let sent = guard.send_tagged(input, Some(&prompt_tag)).await;
         drop(write_ticket);
         drop(guard);
         match sent {
             Ok(()) => {
+                // Only a prompt the harness took counts as an injection: the
+                // audit rows and the session's dedupe set are written now,
+                // never for a write that failed.
+                if let (Some(prepared), Some(source)) = (memory, self.memory.get()) {
+                    source.delivered(prepared, Some(turn_id.clone()));
+                }
                 // Record which provider message or turn this prompt really
                 // became, so a rewind names the provider's boundary instead of
                 // counting local prompts. This happens before the write is
@@ -15967,7 +15994,6 @@ impl Inner {
         dispatch: &Arc<TurnDispatch>,
         session: &SharedSession,
         handoff: Option<Vec<HistoryMessage>>,
-        memory: Option<crate::memory::PreparedMemory>,
     ) -> DeliveryClaim {
         // Test-only interleaving point: the session is still attached and the
         // prompt is not claimed yet.
@@ -16042,16 +16068,8 @@ impl Inner {
             dispatch.note_handoff_generation(record.meta.switch_generation);
         }
         self.apply_history_handoff(&mut record, dispatch, handoff);
-        // The memory block goes in front of everything, once, and only when it
-        // was read for the session this prompt is about to reach.
-        let memory = memory.filter(|prepared| {
-            prepared.generation == generation && dispatch.apply_memory(&prepared.block)
-        });
         if !dispatch.claim() {
             return DeliveryClaim::Lost;
-        }
-        if let (Some(prepared), Some(source)) = (memory, self.memory.get()) {
-            source.delivered(prepared, Some(dispatch.turn_id.clone()));
         }
         // The session now owns this turn's ceiling and grant. A limit report
         // that names this session belongs to this work, even if the turn has

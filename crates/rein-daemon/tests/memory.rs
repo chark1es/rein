@@ -63,6 +63,15 @@ impl TestDaemon {
 }
 
 async fn boot(data_dir: &Path) -> TestDaemon {
+    boot_with(data_dir, |fake| fake, |fake| fake).await
+}
+
+/// Boots with the Claude and Codex fakes adjusted by the test.
+async fn boot_with(
+    data_dir: &Path,
+    claude: impl FnOnce(FakeHarness) -> FakeHarness,
+    codex: impl FnOnce(FakeHarness) -> FakeHarness,
+) -> TestDaemon {
     let config = Config {
         data_dir: data_dir.to_path_buf(),
         bind: "127.0.0.1:0".parse().expect("bind"),
@@ -72,12 +81,11 @@ async fn boot(data_dir: &Path) -> TestDaemon {
         network_access: None,
         network_port: 0,
     };
-    let (claude, claude_prompts) = FakeHarness::new().with_sent_prompts();
+    let (claude, claude_prompts) = claude(FakeHarness::new()).with_sent_prompts();
     let (claude, claude_mcp) = claude.with_mcp_injection();
     let (claude, claude_instructions) = claude.with_session_instructions();
-    let (codex, codex_prompts) = FakeHarness::new()
-        .with_kind(HarnessKind::Codex)
-        .with_sent_prompts();
+    let (codex, codex_prompts) =
+        codex(FakeHarness::new().with_kind(HarnessKind::Codex)).with_sent_prompts();
     let (codex, codex_mcp) = codex.with_mcp_injection();
     let (codex, codex_injector) = codex.with_event_injector();
     let catalog =
@@ -1099,30 +1107,36 @@ async fn a_slow_or_failing_memory_store_leaves_the_turn_untouched() {
         .await;
     let work = tempfile::tempdir().unwrap();
 
+    // A fresh Claude conversation asks twice (native instructions, then the
+    // prompt) but has one deadline: the store is far slower than it, so
+    // exactly one retrieval is abandoned, and the second is never started.
+    // Counting the abandoned retrievals measures the memory path itself; a
+    // wall clock around the whole turn would also time the harness.
     daemon
         .memory
-        .delay_retrieval_for_tests(Some(Duration::from_secs(3)));
-    let started = Instant::now();
+        .delay_retrieval_for_tests(Some(Duration::from_secs(30)));
     let slow = client
-        .thread(&daemon.host, work.path(), HarnessKind::Codex, "slow store")
+        .thread(&daemon.host, work.path(), HarnessKind::ClaudeCode, "slow store")
         .await;
-    assert!(
-        started.elapsed() < Duration::from_secs(3),
-        "the turn waited for memory: {:?}",
-        started.elapsed()
-    );
     assert_eq!(
-        daemon.fakes.codex_prompts.get(),
+        daemon.fakes.claude_prompts.get(),
         vec!["slow store".to_owned()]
     );
+    assert_eq!(daemon.fakes.claude_instructions.get(), vec![None]);
+    match client.memory(MemoryRequest::Stats).await.unwrap() {
+        ResponseBody::MemoryStats { stats } => {
+            assert_eq!(stats.injection_timeouts, 1, "one deadline per turn: {stats:?}");
+        }
+        other => panic!("{other:?}"),
+    }
 
     daemon.memory.delay_retrieval_for_tests(None);
     daemon.memory.fail_retrieval_for_tests(true);
     client.send_message(&slow, "failing store").await;
-    assert_eq!(daemon.fakes.codex_prompts.get()[1], "failing store");
+    assert_eq!(daemon.fakes.claude_prompts.get()[1], "failing store");
     match client.memory(MemoryRequest::Stats).await.unwrap() {
         ResponseBody::MemoryStats { stats } => {
-            assert!(stats.injection_timeouts >= 1, "{stats:?}");
+            assert_eq!(stats.injection_timeouts, 1, "{stats:?}");
             assert!(stats.injection_failures >= 1, "{stats:?}");
             assert!(stats.last_error.is_some());
         }
@@ -1459,5 +1473,135 @@ async fn an_excluded_project_gets_no_memory_block_and_no_memory_tools() {
     );
     let called = call(&daemon.mcp_url(), &token, "memory_search", json!({"query": "terse"})).await;
     tool_failed(&called);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn memory_turned_off_after_a_block_was_read_is_not_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    client.enable().await;
+    client
+        .create_memory(global_draft("Prefers terse answers"))
+        .await;
+    let work = tempfile::tempdir().unwrap();
+
+    // The prompt path: the block is read, then Labs goes off before the
+    // prompt is written.
+    daemon.memory.turn_off_after_next_prepare_for_tests();
+    let thread = client
+        .thread(&daemon.host, work.path(), HarnessKind::Codex, "hello")
+        .await;
+    assert_eq!(daemon.fakes.codex_prompts.get(), vec!["hello".to_owned()]);
+    assert!(
+        daemon
+            .memory
+            .store()
+            .thread_injections(&thread, 10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "nothing is recorded as sent"
+    );
+
+    // The native path: a fresh Claude conversation's instructions.
+    client.enable().await;
+    daemon.memory.turn_off_after_next_prepare_for_tests();
+    client
+        .thread(&daemon.host, work.path(), HarnessKind::ClaudeCode, "hi")
+        .await;
+    assert_eq!(daemon.fakes.claude_instructions.get(), vec![None]);
+    assert_eq!(daemon.fakes.claude_prompts.get(), vec!["hi".to_owned()]);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_claude_instructions_file_failure_starts_without_it_and_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = boot_with(
+        dir.path(),
+        FakeHarness::with_session_instructions_dropped,
+        |fake| fake,
+    )
+    .await;
+    let mut client = Client::connect(&daemon).await;
+    client.enable().await;
+    client
+        .create_memory(global_draft("Prefers terse answers"))
+        .await;
+    let work = tempfile::tempdir().unwrap();
+    client
+        .thread(&daemon.host, work.path(), HarnessKind::ClaudeCode, "go")
+        .await;
+    assert_eq!(daemon.fakes.claude_instructions.get(), vec![None]);
+    // The session did not get the core tier, so the first prompt carries it.
+    let sent = daemon.fakes.claude_prompts.get();
+    assert!(sent[0].contains("[core] Prefers terse answers"), "{}", sent[0]);
+    assert!(sent[0].ends_with("\n\ngo"));
+    match client.memory(MemoryRequest::Stats).await.unwrap() {
+        ResponseBody::MemoryStats { stats } => {
+            assert_eq!(stats.injection_failures, 1, "{stats:?}");
+            assert!(
+                stats
+                    .last_error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("without its memory instructions")),
+                "{stats:?}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_prompt_the_harness_refused_is_not_recorded_as_injected() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = boot_with(
+        dir.path(),
+        |fake| fake,
+        |fake| fake.with_send_not_sent_once_after(1, "the writer is closed"),
+    )
+    .await;
+    let mut client = Client::connect(&daemon).await;
+    client.enable().await;
+    let work = tempfile::tempdir().unwrap();
+    // No memory yet: the first prompt goes out plain.
+    let thread = client
+        .thread(&daemon.host, work.path(), HarnessKind::Codex, "hello")
+        .await;
+    client
+        .create_memory(global_draft("Prefers terse answers"))
+        .await;
+    // The second write carries the core tier and is refused before it
+    // reaches the harness.
+    client.send_message(&thread, "second").await;
+    let store = daemon.memory.store();
+    let session_rows = |rows: &[(rein_memory::store::InjectionRecord, Option<String>)]| {
+        rows.iter().filter(|(row, _)| row.turn_id.is_some()).count()
+    };
+    let sent = daemon.fakes.codex_prompts.get();
+    let refused = sent
+        .iter()
+        .position(|prompt| prompt.ends_with("second"))
+        .expect("the refused write");
+    assert!(sent[refused].contains("[core] Prefers terse answers"));
+    // Whatever went out after the refusal (a retry of the same prompt or the
+    // next one) still carries the core tier: the refusal did not mark it
+    // as received.
+    client.send_message(&thread, "third").await;
+    let sent = daemon.fakes.codex_prompts.get();
+    let delivered: Vec<&String> = sent[refused + 1..]
+        .iter()
+        .filter(|prompt| prompt.contains("[core] Prefers terse answers"))
+        .collect();
+    assert_eq!(delivered.len(), 1, "{sent:#?}");
+    let rows = store.thread_injections(&thread, 50).await.unwrap();
+    assert_eq!(
+        session_rows(&rows),
+        1,
+        "one delivered block, one audit row: {rows:?}"
+    );
     daemon.stop().await;
 }
