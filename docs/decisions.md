@@ -4009,6 +4009,15 @@ commits…", "Checking providers…"). The owner asked for skeletons and a clean
   in the hosts menu), and the reasons in a disabled button's tooltip ("Detecting
   harnesses…", "Reading git status…"), which explain the button rather than stand in for
   content.
+- **A placeholder only stands in for what is not known yet.** A value already chosen or a list
+  already on screen stays visible, disabled while it refreshes (the IDE's base-branch and
+  commit chips keep their choice through a reload; a chosen commit with no list is named by
+  its short sha).
+- **One fill on every surface.** A bar is the foreground at 9% over whatever is under it, not
+  the opaque `--fill`, which matched the dark dialog surface almost exactly (1.01:1 at the
+  pulse's dimmest frame). Measured at that frame it is about 1.10–1.13:1 on the page, the
+  sidebar, sunk wells and dialogs in both themes; a test in `skeleton.test.tsx` recomputes this
+  from the tokens and fails below 1.09:1.
 
 Rejected: a JS `useDelayedFlag` hook per region (state and timers in every page for what CSS
 does alone); a shimmer gradient (DESIGN.md allows only the opacity pulse); one generic block

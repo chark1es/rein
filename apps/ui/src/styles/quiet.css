@@ -433,8 +433,12 @@
     opacity: 0;
   }
 }
+/* Skeleton bars are the foreground at 9% over whatever surface they sit on, so
+   a bar keeps the same contrast on the page, the sidebar and a dialog, in both
+   themes (an opaque --fill nearly vanished on dark raised surfaces). It is
+   mixed here, on the bar itself, so it always reads the theme it is drawn in. */
 .q-skel {
-  background: var(--fill);
+  background: color-mix(in oklch, var(--fg) 9%, transparent);
   border-radius: 4px;
   animation: q-pulse 1.6s ease-in-out infinite;
 }

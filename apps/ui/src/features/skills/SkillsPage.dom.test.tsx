@@ -45,6 +45,10 @@ describe("the Skills page while the registry is read", () => {
     const main = screen.getByRole("main", { name: "Skills" });
     await expectSkeletonLoad("Loading skills", main);
     // The summary under the heading is a bar that waits like the list does.
-    expect(main.querySelector("h1 + .q-muted .q-skel-wait [data-slot='skeleton']")).not.toBeNull();
+    const summary = main.querySelector("h1 + .q-muted .q-skel-wait");
+    expect(summary?.querySelector("[data-slot='skeleton']")).not.toBeNull();
+    // A fixed height equal to the summary's 18 px line, not the `lh` unit.
+    expect(summary?.className).toContain("h-4.5");
+    expect(summary?.className).not.toMatch(/lh/);
   });
 });

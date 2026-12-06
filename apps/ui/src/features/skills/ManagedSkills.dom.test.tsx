@@ -107,6 +107,10 @@ describe("folder scans", () => {
     const dialog = screen.getByRole("dialog");
     await expectSkeletonLoad("Scanning the harness folders…", dialog);
     expect(dialog.textContent).not.toMatch(/Working/);
+    // Nothing is counted yet: a plain, disabled Add, never "Add 0 skills".
+    const add = screen.getByRole("button", { name: "Add" }) as HTMLButtonElement;
+    expect(add.disabled).toBe(true);
+    expect(dialog.textContent).not.toMatch(/Add 0/);
     expect(dialog.querySelectorAll(".q-li [data-slot='skeleton']").length).toBeGreaterThan(5);
   });
 

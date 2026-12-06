@@ -433,11 +433,15 @@ export function SkillImportDialog({ open, onClose }: { open: boolean; onClose: (
     else setProblem({ kind: "partial" });
   };
 
+  // While the scan runs there is nothing to count yet, so the button just
+  // says Add (disabled) rather than "Add 0 skills".
   const actionLabel = busy
     ? t("skills.import.working")
-    : managing > 0 && adding === 0
-      ? t("skills.import.manage", { count: managing })
-      : t("skills.import.add", { count: chosen.length });
+    : scanning
+      ? t("common:add")
+      : managing > 0 && adding === 0
+        ? t("skills.import.manage", { count: managing })
+        : t("skills.import.add", { count: chosen.length });
 
   return (
     <Dialog open={open} onOpenChange={(value) => (value ? undefined : onClose())}>

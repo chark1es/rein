@@ -415,7 +415,10 @@ function SkeletonList({ label }: { label: string }) {
  */
 function SummarySkeleton({ width }: { width: number }) {
   return (
-    <span className="q-skel-wait flex h-[1lh] items-center">
+    // The summary's own 18 px line (desktop and phone), as a fixed height
+    // rather than `1lh`, which older WebKit and Chromium do not support; the
+    // heading block does not move when the words replace the bar.
+    <span className="q-skel-wait flex h-4.5 items-center">
       <Skeleton width={width} height={10} />
     </span>
   );

@@ -114,6 +114,75 @@ describe("skeleton CSS", () => {
   });
 });
 
+describe("skeleton contrast", () => {
+  const tokens = readFileSync("src/styles/tokens.css", "utf8");
+  const css = readFileSync("src/styles/quiet.css", "utf8");
+
+  /** The `--name: oklch(L C H)` values of one theme block. */
+  function theme(selector: string): Record<string, [number, number, number]> {
+    const start = tokens.indexOf(`${selector} {`);
+    const block = tokens.slice(start, tokens.indexOf("\n}", start));
+    const values: Record<string, [number, number, number]> = {};
+    for (const match of block.matchAll(/--([a-z0-9-]+): oklch\(([\d.]+) ([\d.]+) ([\d.]+)\);/g)) {
+      values[match[1] as string] = [Number(match[2]), Number(match[3]), Number(match[4])];
+    }
+    return values;
+  }
+
+  /** OKLCH to gamma-encoded sRGB, the space browsers composite in. */
+  function srgb([l, c, h]: [number, number, number]): number[] {
+    const a = c * Math.cos((h * Math.PI) / 180);
+    const b = c * Math.sin((h * Math.PI) / 180);
+    const lp = (l + 0.3963377774 * a + 0.2158037573 * b) ** 3;
+    const mp = (l - 0.1055613458 * a - 0.0638541728 * b) ** 3;
+    const sp = (l - 0.0894841775 * a - 1.291485548 * b) ** 3;
+    const linear = [
+      4.0767416621 * lp - 3.3077115913 * mp + 0.2309699292 * sp,
+      -1.2684380046 * lp + 2.6097574011 * mp - 0.3413193965 * sp,
+      -0.0041960863 * lp - 0.7034186147 * mp + 1.707614701 * sp,
+    ];
+    return linear.map((x) => {
+      const v = Math.min(1, Math.max(0, x));
+      return v <= 0.0031308 ? 12.92 * v : 1.055 * v ** (1 / 2.4) - 0.055;
+    });
+  }
+
+  function luminance(rgb: number[]): number {
+    const [r, g, b] = rgb.map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+    return 0.2126 * (r ?? 0) + 0.7152 * (g ?? 0) + 0.0722 * (b ?? 0);
+  }
+
+  const mix = Number(
+    /\.q-skel \{\s*background: color-mix\(in oklch, var\(--fg\) (\d+)%/.exec(css)?.[1],
+  );
+  const dimmest = Number(/@keyframes q-pulse \{\s*50% \{\s*opacity: ([\d.]+);/.exec(css)?.[1]);
+
+  it("mixes the bar from the foreground, so it follows the surface under it", () => {
+    expect(mix).toBeGreaterThan(0);
+    expect(dimmest).toBeGreaterThan(0);
+  });
+
+  // The bar at the darkest point of its pulse must still be told apart from
+  // the page, the sidebar, a sunk well and a dialog or popover, in both themes.
+  for (const [name, selector] of [
+    ["light", ":root"],
+    ["dark", ".dark"],
+  ] as const) {
+    it(`stays visible at the pulse's dimmest frame on every ${name} surface`, () => {
+      const values = theme(selector);
+      const fg = srgb(values.fg ?? theme(":root").fg ?? [0, 0, 0]);
+      for (const surface of ["bg", "bg-side", "bg-sunk", "bg-raised"]) {
+        const under = srgb(values[surface] as [number, number, number]);
+        const alpha = (mix / 100) * dimmest;
+        const bar = under.map((value, index) => (fg[index] ?? 0) * alpha + value * (1 - alpha));
+        const [hi, lo] = [luminance(bar), luminance(under)].sort((x, y) => y - x);
+        const ratio = ((hi ?? 0) + 0.05) / ((lo ?? 0) + 0.05);
+        expect({ surface, ok: ratio >= 1.09 }).toEqual({ surface, ok: true });
+      }
+    });
+  }
+});
+
 describe("loading regions across the app", () => {
   function sources(dir: string): string[] {
     return readdirSync(dir).flatMap((name) => {

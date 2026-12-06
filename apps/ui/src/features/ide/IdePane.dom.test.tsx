@@ -405,6 +405,14 @@ function setTurn(id: TurnId) {
 }
 
 /** Opens a ChipSelect's menu; Radix listens for the pointer down, not the click. */
+function isDisabled(trigger: HTMLElement): boolean {
+  return (
+    trigger.hasAttribute("disabled") ||
+    trigger.hasAttribute("data-disabled") ||
+    trigger.getAttribute("aria-disabled") === "true"
+  );
+}
+
 function openChip(trigger: HTMLElement) {
   fireEvent.pointerDown(trigger, { button: 0, ctrlKey: false, pointerType: "mouse" });
   fireEvent.click(trigger);
@@ -1270,6 +1278,51 @@ describe("one comparison has one branch list and one comment key", () => {
 
     await releaseHold(release);
     await waitFor(() => expect(document.querySelector('[data-slot="chip-skeleton"]')).toBeNull());
+  });
+
+  it("keeps the chosen commit's chip while the commit list reloads, disabled", async () => {
+    await mount();
+    await openDiff();
+    openChip(screen.getByRole("combobox", { name: "Diff source: Uncommitted" }));
+    fireEvent.click(await screen.findByRole("option", { name: /Commits/ }));
+    const chip = await screen.findByRole("combobox", { name: /^Commit: / });
+    const name = chip.getAttribute("aria-label");
+
+    const release = holdNext("fs_diff_commits");
+    fireEvent.click(screen.getByRole("button", { name: "Refresh the branch and commit lists" }));
+    await waitFor(() =>
+      expect(isDisabled(screen.getByRole("combobox", { name: /^Commit: / }))).toBe(true),
+    );
+    // The same commit, never a placeholder, while the list is out.
+    expect(screen.getByRole("combobox", { name: /^Commit: / }).getAttribute("aria-label")).toBe(
+      name,
+    );
+    expect(document.querySelector('[data-slot="chip-skeleton"]')).toBeNull();
+
+    await releaseHold(release);
+    await waitFor(() =>
+      expect(isDisabled(screen.getByRole("combobox", { name: /^Commit: / }))).toBe(false),
+    );
+  });
+
+  it("keeps the base chip while the branch list reloads, disabled", async () => {
+    await mount();
+    await openDiff();
+    openChip(screen.getByRole("combobox", { name: "Diff source: Uncommitted" }));
+    fireEvent.click(await screen.findByRole("option", { name: /Branch/ }));
+    await screen.findByRole("combobox", { name: "Base branch: main" });
+
+    const release = holdNext("fs_branches");
+    fireEvent.click(screen.getByRole("button", { name: "Refresh the branch and commit lists" }));
+    await waitFor(() =>
+      expect(isDisabled(screen.getByRole("combobox", { name: "Base branch: main" }))).toBe(true),
+    );
+    expect(document.querySelector('[data-slot="chip-skeleton"]')).toBeNull();
+
+    await releaseHold(release);
+    await waitFor(() =>
+      expect(isDisabled(screen.getByRole("combobox", { name: "Base branch: main" }))).toBe(false),
+    );
   });
 
   it("keys a branch comment on the resolved base, not on the request", async () => {
