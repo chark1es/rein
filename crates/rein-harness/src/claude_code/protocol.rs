@@ -1297,6 +1297,8 @@ mod tests {
     #[test]
     fn each_request_reports_its_tokens_and_the_context_as_it_streams() {
         let mut parser = ClaudeStreamParser::default();
+        // rein's prompt opens the turn, so its result settles it (ADR-078).
+        parser.note_prompt_sent();
         let stream = |event: &str| {
             format!(
                 r#"{{"type":"stream_event","event":{event},"session_id":"s","parent_tool_use_id":null}}"#
