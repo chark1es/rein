@@ -276,6 +276,11 @@ pub trait ThreadLookup: Send + Sync {
     async fn thread_summary(&self, thread_id: &ThreadId) -> Option<ThreadSummary>;
     /// The thread event stream the watcher follows.
     fn subscribe(&self) -> broadcast::Receiver<WireEvent>;
+    /// Whether the person ended the thread's wait with Stop since this was
+    /// last asked; asking clears it (ADR-072).
+    fn take_wait_stopped(&self, _thread_id: &ThreadId) -> bool {
+        false
+    }
 }
 
 #[async_trait::async_trait]
@@ -286,6 +291,10 @@ impl ThreadLookup for ThreadManager {
 
     fn subscribe(&self) -> broadcast::Receiver<WireEvent> {
         ThreadManager::subscribe(self)
+    }
+
+    fn take_wait_stopped(&self, thread_id: &ThreadId) -> bool {
+        ThreadManager::take_wait_stopped(self, thread_id)
     }
 }
 
@@ -441,8 +450,12 @@ impl AgentAlertService {
                     let alerts = published.entry(thread_id.clone()).or_default();
                     alerts.reset_turn(true);
                     // The wait woke the thread: this turn ends with its own
-                    // completion.
+                    // completion, and an older Stop of a wait says nothing
+                    // about it.
                     alerts.deferred_finish = false;
+                    if let Some(manager) = self.manager.as_ref() {
+                        manager.take_wait_stopped(&thread_id);
+                    }
                     if alerts.working_turn.as_ref() == Some(&turn_id) {
                         false
                     } else {
@@ -607,6 +620,14 @@ impl AgentAlertService {
                 return;
             }
         }
+        // The person ended the wait with Stop: they know, and nothing finished.
+        if self
+            .manager
+            .as_ref()
+            .is_some_and(|manager| manager.take_wait_stopped(&summary.thread_id))
+        {
+            return;
+        }
         if summary.placed_by_user
             || summary.lifecycle.settled_override == Some(rein_protocol::SettledOverride::Settled)
             || summary.agent_state != rein_protocol::AgentState::Done
@@ -714,6 +735,8 @@ mod tests {
     #[derive(Default)]
     struct Lookup {
         summaries: HashMap<ThreadId, ThreadSummary>,
+        /// Threads whose wait the person ended with Stop.
+        stopped: std::sync::Mutex<HashSet<ThreadId>>,
     }
 
     #[async_trait::async_trait]
@@ -725,6 +748,10 @@ mod tests {
         fn subscribe(&self) -> broadcast::Receiver<WireEvent> {
             // These tests call `observe` directly; no watcher is started.
             broadcast::channel(1).0.subscribe()
+        }
+
+        fn take_wait_stopped(&self, thread_id: &ThreadId) -> bool {
+            self.stopped.lock().expect("stopped").remove(thread_id)
         }
     }
 
@@ -1222,6 +1249,36 @@ mod tests {
             sent.iter()
                 .all(|activity| activity.state == AgentAlertState::Working),
             "the held finish was dropped for the woken turn: {sent:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_wait_the_person_stopped_is_not_announced_as_finished() {
+        let recorder = Arc::new(Recorder::default());
+        let mut lookup = Lookup::default();
+        lookup
+            .summaries
+            .insert(ThreadId::new("th_test"), waiting_summary());
+        let lookup = Arc::new(lookup);
+        let service = Arc::new(AgentAlertService::new(
+            Arc::new(AgentAlertSettingsStore::in_memory()),
+            Some(Arc::clone(&lookup) as Arc<dyn ThreadLookup>),
+            Arc::clone(&recorder) as Arc<dyn ActivityPublisher>,
+            None,
+        ));
+        service.set_enabled(true).await.expect("enable");
+
+        observe(&service, completion(TurnStatus::Completed)).await;
+        // The person pressed Stop on the waiting thread, which released it.
+        lookup
+            .stopped
+            .lock()
+            .expect("stopped")
+            .insert(ThreadId::new("th_test"));
+        observe(&service, Event::ThreadUpserted(finished_summary())).await;
+        assert!(
+            recorder.sent.lock().await.is_empty(),
+            "they ended it themselves; nothing finished"
         );
     }
 

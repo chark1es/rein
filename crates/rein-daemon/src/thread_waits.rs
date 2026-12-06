@@ -36,6 +36,11 @@ pub const MAX_MARKED: usize = 20;
 /// fires a wake-up up to a minute early and never late by much; past this the
 /// wake-up was lost (the process was replaced) and the hold must end.
 const WAKEUP_GRACE: Duration = Duration::minutes(2);
+/// How long a scheduled wake-up holds the thread after it was due. The
+/// scheduler runs it within moments; one still listed well after that was
+/// lost (a crash between admission and the run), and must not keep the
+/// thread waiting on a time in the past.
+const SCHEDULED_WAKEUP_GRACE: Duration = Duration::minutes(5);
 
 /// The harness's own background work, as one session generation reported it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -85,6 +90,14 @@ impl ThreadWaits {
         tasks: Vec<NativeBackgroundTask>,
         wakeup_at: Option<DateTime<Utc>>,
     ) {
+        for (task_id, marked) in &mut self.marked {
+            // A name the agent marked before the harness reported a task by
+            // it is that task's mark from now on: listed once, with the task,
+            // and ended when the harness reports it gone.
+            if tasks.iter().any(|task| &task.task_id == task_id) {
+                marked.native = true;
+            }
+        }
         self.marked.retain(|task_id, marked| {
             !marked.native || tasks.iter().any(|task| &task.task_id == task_id)
         });
@@ -244,6 +257,9 @@ impl ThreadWaits {
             });
         }
         for (at, task_id) in wakeups {
+            if now > *at + SCHEDULED_WAKEUP_GRACE {
+                continue;
+            }
             waits.push(ThreadWait::Wakeup {
                 at: *at,
                 scheduled_task_id: Some(task_id.clone()),
@@ -435,5 +451,46 @@ mod tests {
         assert_eq!(mark_deadline(at(0), None), at(60));
         assert_eq!(mark_deadline(at(0), Some(0)), at(1));
         assert_eq!(mark_deadline(at(0), Some(100_000)), at(0) + MAX_WAIT);
+    }
+
+    #[test]
+    fn a_marked_name_the_harness_later_reports_is_listed_once() {
+        let mut waits = ThreadWaits::default();
+        waits.set_native(1, Vec::new(), None);
+        waits.mark(
+            &["b9".into()],
+            true,
+            Some("the build".into()),
+            at(30),
+            Some(1),
+            true,
+        );
+        waits.set_native(1, vec![task("b9", WaitTaskKind::Command)], None);
+        let own = waits.own_waits(at(0), Some(1), &[], &[]);
+        assert_eq!(own.len(), 1, "one wait, not two: {own:?}");
+        assert!(matches!(
+            &own[0],
+            ThreadWait::Task { task: WaitTaskKind::Command, label: Some(label), .. } if label == "the build"
+        ));
+        // It is the harness's task now: it ends when the harness says so.
+        waits.set_native(1, Vec::new(), None);
+        assert!(waits.own_waits(at(0), Some(1), &[], &[]).is_empty());
+    }
+
+    #[test]
+    fn a_scheduled_wakeup_long_past_due_holds_nothing() {
+        let mut waits = ThreadWaits::default();
+        let id = ScheduleTaskId::new_uuid_v7();
+        let due = at(10);
+        assert_eq!(
+            waits
+                .own_waits(at(12), None, &[], &[(due, id.clone())])
+                .len(),
+            1
+        );
+        assert!(
+            waits.own_waits(at(16), None, &[], &[(due, id)]).is_empty(),
+            "a wake-up the scheduler lost does not keep the thread waiting"
+        );
     }
 }

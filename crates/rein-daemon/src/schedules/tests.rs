@@ -1184,6 +1184,59 @@ async fn running_a_wakeup_by_hand_spends_its_slot() {
 }
 
 #[tokio::test]
+async fn a_spent_wakeup_left_armed_by_a_crash_stops_holding_its_thread() {
+    let clock = Arc::new(ManualClock::at(Utc::now()));
+    let fixture = fixture(FakeHarness::new(), clock).await;
+    let thread_id = a_finished_thread(&fixture).await;
+    let wake = wakeup_for(&fixture, &thread_id, 2).await;
+
+    // A crash between admission and the run's write: the slot is spent but
+    // the task still names its next run.
+    let spent = {
+        let mut tasks = fixture.service.inner.tasks.lock().await;
+        let task = tasks.get_mut(&wake.task_id).expect("task");
+        task.once_consumed_slot = task.schedule.once_slot(&task.timezone);
+        task.once_consumed = true;
+        task.clone()
+    };
+    fixture
+        .journal
+        .upsert_schedule(&spent)
+        .await
+        .expect("store");
+
+    // After a restart the snapshot never lists it.
+    let reopened = ScheduleService::open(
+        Arc::clone(&fixture.journal),
+        Arc::clone(&fixture.manager),
+        HostId::new("host_schedule_test"),
+        fixture.clock.clone(),
+    )
+    .await
+    .expect("reopen");
+    assert!(reopened.wakeups_for(&thread_id).is_empty());
+
+    // Without a restart, its due slot is refused as stale and the refusal
+    // takes it out of the snapshot.
+    assert_eq!(fixture.service.wakeups_for(&thread_id).len(), 1);
+    fixture.clock.advance(chrono::Duration::minutes(3));
+    fixture.service.run_due().await;
+    assert!(
+        fixture.service.wakeups_for(&thread_id).is_empty(),
+        "a spent slot does not keep its thread waiting on a time in the past"
+    );
+    assert!(
+        fixture
+            .service
+            .runs(&wake.task_id)
+            .await
+            .expect("runs")
+            .is_empty(),
+        "and it never runs"
+    );
+}
+
+#[tokio::test]
 async fn deleting_or_pausing_a_wakeup_takes_it_out_of_the_snapshot() {
     let clock = Arc::new(ManualClock::at(Utc::now()));
     let fixture = fixture(FakeHarness::new(), clock).await;

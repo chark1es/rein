@@ -1014,6 +1014,11 @@ impl ScheduleService {
                 if let Err(error) = self.inner.journal.upsert_schedule(&task).await {
                     tracing::warn!(task = %task_id, %error, "could not clear a spent once slot");
                 }
+                // The wake-up snapshot must drop it too, or its thread keeps
+                // waiting on a slot that will never run.
+                self.inner.announce(ScheduleEvent::Upserted {
+                    task: Box::new(task.clone()),
+                });
                 lock(&self.inner.in_flight).remove(task_id);
                 return Err(AdmissionError::StaleSlot);
             }
@@ -2044,7 +2049,13 @@ fn note_wakeup(
     wakeups: &mut HashMap<ScheduleTaskId, (rein_protocol::ThreadId, DateTime<Utc>)>,
     task: &ScheduleTask,
 ) {
-    match (is_wakeup(task), task.thread_id.clone(), task.next_run_at) {
+    // A once task whose slot was already spent (a crash after admission
+    // left its next run armed) wakes nothing.
+    match (
+        is_wakeup(task) && !task.once_consumed,
+        task.thread_id.clone(),
+        task.next_run_at,
+    ) {
         (true, Some(thread_id), Some(at)) => {
             wakeups.insert(task.task_id.clone(), (thread_id, at));
         }

@@ -865,6 +865,9 @@ struct Inner {
     /// How many working subagent children each parent has, by thread id, as
     /// the last tick counted them.
     working_children: std::sync::Mutex<HashMap<String, u32>>,
+    /// Threads whose wait the person ended with Stop, until the phone alert
+    /// reads it.
+    waits_stopped: std::sync::Mutex<HashSet<String>>,
     /// When the auto-settle sweep last ran.
     last_settlement_sweep: std::sync::Mutex<Option<DateTime<Utc>>>,
     /// Set when something the sweep reads changed (a turn ended, a setting
@@ -4730,6 +4733,7 @@ impl ThreadManager {
             link_facts: std::sync::OnceLock::new(),
             wakeups: std::sync::OnceLock::new(),
             working_children: std::sync::Mutex::new(HashMap::new()),
+            waits_stopped: std::sync::Mutex::new(HashSet::new()),
             last_settlement_sweep: std::sync::Mutex::new(None),
             settlement_sweep_requested: AtomicBool::new(false),
             pull_request_refresh: std::sync::Mutex::new(None),
@@ -5314,6 +5318,16 @@ impl ThreadManager {
             self.inner.request_settlement_sweep();
         }
         Some(outcome)
+    }
+
+    /// Whether the person ended the thread's wait with Stop since this was
+    /// last asked; asking clears it (the phone alert's read, ADR-072).
+    pub fn take_wait_stopped(&self, thread_id: &ThreadId) -> bool {
+        self.inner
+            .waits_stopped
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(thread_id.as_str())
     }
 
     /// What the thread waits on, as its summary last published it.
@@ -9279,6 +9293,13 @@ impl ThreadManager {
                 "thread {thread_id} has no running turn and nothing to stop waiting for"
             )));
         }
+        // Noted before the release is published, so the phone alert that the
+        // release would trigger knows the person ended the wait.
+        self.inner
+            .waits_stopped
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(thread_id.as_str().to_owned());
         if watched && let Some(source) = self.inner.link_facts.get() {
             source.stop_watching(thread_id).await;
         }

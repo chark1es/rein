@@ -4396,7 +4396,16 @@ keeps such a thread working and wakes it; rein now does the same.
   in Full Access cannot undo a later downgrade.
 - **Stop ends a wait.** Stop with no turn running ends the agent's marks, the hold of the
   harness's own work and wake-up, and the PR watches. A scheduled wake-up stays until deleted and
-  subagents until stopped; a thread waiting only on those shows no Stop.
+  subagents until stopped; a thread waiting only on those shows no Stop. The phone's held
+  "completed" alert is dropped when the person ended the wait themselves. A Stop that lands on a
+  turn Claude started by itself while a Send waits behind it is carried to the Send's turn: its
+  result reports interrupted and the interrupt is sent again as that turn starts.
+- **Stale waits cannot linger.** A scheduled wake-up still listed five minutes after it was due
+  holds nothing (a crash between admission and the run), and a spent once slot leaves the
+  wake-up snapshot when its stale admission is refused or the daemon restarts. A name the agent
+  marked that the harness later reports as a task becomes that task's mark: listed once, ended
+  with the task. A prompt echo while Claude's own turn is open is logged as a warning, so a
+  change in the CLI's ordering shows up.
 
 Rejected: a new `AgentState::Waiting` (agent state is journaled harness activity, and an older
 client would read an unknown state as idle; the wait is a projection of other facts); holding a

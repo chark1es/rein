@@ -59,9 +59,11 @@ pub(crate) struct BackgroundTracker {
     /// Whether this CLI echoes rein's prompts. Every rein turn starts with an
     /// echo when it does, so this is known from the first turn on.
     echoes: bool,
-    /// Prompts rein wrote whose turn has not started, for a CLI that does not
-    /// echo them: root output is then taken as the oldest one's turn.
+    /// Prompts rein wrote whose turn has not started. For a CLI that does not
+    /// echo them, root output is taken as the oldest one's turn.
     unstarted_prompts: u32,
+    /// Echoes seen: turns of rein's prompts that started.
+    prompt_turns: u64,
 }
 
 /// Who started a turn.
@@ -87,9 +89,27 @@ impl BackgroundTracker {
     pub(crate) fn note_prompt_echo(&mut self) {
         self.echoes = true;
         self.unstarted_prompts = self.unstarted_prompts.saturating_sub(1);
-        if self.turn != Some(TurnOwner::Provider) {
+        if self.turn == Some(TurnOwner::Provider) {
+            // Not seen from the CLI so far (probed: a queued prompt is echoed
+            // after the running turn's result). Said out loud, so a change in
+            // the CLI's behaviour shows up instead of silently misfiling turns.
+            tracing::warn!(
+                "claude echoed a prompt while its own turn was open; keeping that turn's owner"
+            );
+        } else {
             self.turn = Some(TurnOwner::Rein);
+            self.prompt_turns = self.prompt_turns.saturating_add(1);
         }
+    }
+
+    /// Prompts rein wrote that Claude has not taken up yet.
+    pub(crate) fn queued_prompts(&self) -> u32 {
+        self.unstarted_prompts
+    }
+
+    /// Turns of rein's prompts that started.
+    pub(crate) fn prompt_turns_started(&self) -> u64 {
+        self.prompt_turns
     }
 
     /// The owner of the open turn.

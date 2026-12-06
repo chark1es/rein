@@ -255,6 +255,16 @@ impl ClaudeStreamParser {
         self.background.note_prompt_sent();
     }
 
+    /// How many prompts rein wrote that Claude has not taken up yet.
+    pub fn queued_prompts(&self) -> u32 {
+        self.background.queued_prompts()
+    }
+
+    /// How many turns of rein's prompts have started (echoes seen).
+    pub fn prompt_turns_started(&self) -> u64 {
+        self.background.prompt_turns_started()
+    }
+
     /// Feeds one stdout line and returns the events it produced.
     ///
     /// Blank lines produce nothing. A line that is not JSON produces a
