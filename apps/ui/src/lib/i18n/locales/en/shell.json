@@ -327,6 +327,10 @@
     "memoryUnsupported": {
       "message": "This daemon has no memory.",
       "hint": "Update rein on that machine to use cross-harness memory."
+    },
+    "unsupportedVersion": {
+      "message": "This app and the daemon don't share a protocol version.",
+      "hint": "Update rein on both sides, then reconnect."
     }
   },
   "notifications": {
@@ -371,5 +375,77 @@
     "detail": "Sample data on this device. Nothing is sent anywhere.",
     "exit": "Exit demo",
     "unavailable": "Not available in demo mode."
+  },
+  "connection": {
+    "headline": {
+      "network": "This device is offline",
+      "relayUnavailable": "Can't reach rein-connect",
+      "relayRestarting": "Reconnecting to {{name}}",
+      "relayRestartingUnnamed": "Reconnecting to your computer",
+      "hostOffline": "{{name}} is offline",
+      "hostOfflineUnnamed": "Your computer is offline",
+      "hostUnreachable": "Can't reach {{name}}",
+      "hostUnreachableUnnamed": "Can't reach your computer",
+      "hostDisabled": "{{name}} is switched off",
+      "hostDisabledUnnamed": "Your computer is switched off",
+      "signedOut": "Sign in again to reach {{name}}",
+      "signedOutUnnamed": "Sign in again to reach your computer",
+      "authExpired": "{{name}} no longer accepts this device",
+      "authExpiredUnnamed": "Your computer no longer accepts this device",
+      "approvalPending": "Waiting for {{name}} to let this device in",
+      "approvalPendingUnnamed": "Waiting for your computer to let this device in",
+      "unsupportedVersion": "{{name}} runs a rein version this app can't use",
+      "unsupportedVersionUnnamed": "Your computer runs a rein version this app can't use"
+    },
+    "offlineSince": "since {{time}}",
+    "savedThreads": "showing saved threads",
+    "savedThreadsAt": "showing threads from {{time}}",
+    "retrying": "retrying",
+    "actions": {
+      "retry": "Retry now",
+      "signIn": "Sign in",
+      "settings": "Open settings"
+    },
+    "details": "Details",
+    "hideDetails": "Hide details",
+    "detailsLabel": "Connection details",
+    "copy": "Copy details",
+    "copied": "Copied",
+    "hops": {
+      "label": "Path",
+      "device": "This device",
+      "relay": "rein-connect",
+      "ok": "reached",
+      "failed": "stopped here",
+      "unchecked": "not checked"
+    },
+    "facts": {
+      "reason": "Reason",
+      "lastError": "Last error",
+      "attempts": "Attempts",
+      "nextRetry": "Next retry",
+      "downSince": "Down since",
+      "route": "Route",
+      "routeRelay": "rein-connect",
+      "routeDirect": "Direct",
+      "appVersion": "App version"
+    },
+    "steps": {
+      "network1": "Connect this device to Wi-Fi or mobile data. rein reconnects on its own.",
+      "relayUnavailable1": "Check this device's internet connection.",
+      "relayUnavailable2": "A VPN, firewall or content blocker can stop this device from reaching rein-connect.",
+      "relayUnavailable3": "If rein-connect itself is down, rein reconnects when it is back.",
+      "relayRestarting1": "rein-connect is restarting. rein reconnects on its own within a few seconds.",
+      "hostOffline1": "Make sure {{name}} is awake and online.",
+      "hostOffline2": "Check that rein is running on {{name}}. rein reconnects as soon as it is.",
+      "hostUnreachable1": "Make sure {{name}} is awake and rein is running on it.",
+      "hostUnreachable2": "If this keeps happening, check the network between this device and {{name}}.",
+      "hostDisabled1": "Switch {{name}} back on in Settings → Hosts & devices.",
+      "signedOut1": "Sign in to rein-connect again on this device. Your threads stay where they are.",
+      "authExpired1": "Pair this device with {{name}} again from Settings → Hosts & devices.",
+      "approvalPending1": "Approve this device on {{name}}, where the code check is shown.",
+      "unsupportedVersion1": "Update rein on {{name}} and on this device so both run the same version."
+    },
+    "yourComputer": "your computer"
   }
 }

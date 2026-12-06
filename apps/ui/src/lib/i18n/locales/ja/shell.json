@@ -325,6 +325,10 @@
     "memoryUnsupported": {
       "message": "このデーモンにはメモリがありません。",
       "hint": "エージェント間で共有するメモリを使うには、そのマシンの rein を更新してください。"
+    },
+    "unsupportedVersion": {
+      "message": "このアプリとデーモンに共通のプロトコルバージョンがありません。",
+      "hint": "両方の rein を更新してから再接続してください。"
     }
   },
   "notifications": {
@@ -363,5 +367,77 @@
     "detail": "このデバイス上のサンプルデータです。どこにも送信されません。",
     "exit": "デモを終了",
     "unavailable": "デモモードでは利用できません。"
+  },
+  "connection": {
+    "headline": {
+      "network": "このデバイスはオフラインです",
+      "relayUnavailable": "rein-connect に接続できません",
+      "relayRestarting": "{{name}} に再接続しています",
+      "relayRestartingUnnamed": "コンピューターに再接続しています",
+      "hostOffline": "{{name}} はオフラインです",
+      "hostOfflineUnnamed": "コンピューターはオフラインです",
+      "hostUnreachable": "{{name}} に接続できません",
+      "hostUnreachableUnnamed": "コンピューターに接続できません",
+      "hostDisabled": "{{name}} はオフに切り替えられています",
+      "hostDisabledUnnamed": "コンピューターはオフに切り替えられています",
+      "signedOut": "{{name}} に接続するにはもう一度サインインしてください",
+      "signedOutUnnamed": "コンピューターに接続するにはもう一度サインインしてください",
+      "authExpired": "{{name}} はこのデバイスを受け付けなくなりました",
+      "authExpiredUnnamed": "コンピューターはこのデバイスを受け付けなくなりました",
+      "approvalPending": "{{name}} がこのデバイスを許可するのを待っています",
+      "approvalPendingUnnamed": "コンピューターがこのデバイスを許可するのを待っています",
+      "unsupportedVersion": "{{name}} の rein のバージョンはこのアプリでは使えません",
+      "unsupportedVersionUnnamed": "コンピューターの rein のバージョンはこのアプリでは使えません"
+    },
+    "offlineSince": "{{time}} から",
+    "savedThreads": "保存済みのスレッドを表示中",
+    "savedThreadsAt": "{{time}} 時点のスレッドを表示中",
+    "retrying": "再試行中",
+    "actions": {
+      "retry": "今すぐ再試行",
+      "signIn": "サインイン",
+      "settings": "設定を開く"
+    },
+    "details": "詳細",
+    "hideDetails": "詳細を隠す",
+    "detailsLabel": "接続の詳細",
+    "copy": "詳細をコピー",
+    "copied": "コピーしました",
+    "hops": {
+      "label": "経路",
+      "device": "このデバイス",
+      "relay": "rein-connect",
+      "ok": "到達",
+      "failed": "ここで停止",
+      "unchecked": "未確認"
+    },
+    "facts": {
+      "reason": "理由",
+      "lastError": "最後のエラー",
+      "attempts": "試行回数",
+      "nextRetry": "次の再試行",
+      "downSince": "切断時刻",
+      "route": "経路",
+      "routeRelay": "rein-connect",
+      "routeDirect": "直接",
+      "appVersion": "アプリのバージョン"
+    },
+    "steps": {
+      "network1": "このデバイスを Wi-Fi かモバイルデータに接続してください。rein は自動で再接続します。",
+      "relayUnavailable1": "このデバイスのインターネット接続を確認してください。",
+      "relayUnavailable2": "VPN、ファイアウォール、コンテンツブロッカーが rein-connect への接続を妨げることがあります。",
+      "relayUnavailable3": "rein-connect 自体が停止している場合は、復旧後に rein が再接続します。",
+      "relayRestarting1": "rein-connect が再起動しています。rein は数秒以内に自動で再接続します。",
+      "hostOffline1": "{{name}} がスリープしておらず、オンラインであることを確認してください。",
+      "hostOffline2": "{{name}} で rein が動いていることを確認してください。動き次第 rein が再接続します。",
+      "hostUnreachable1": "{{name}} がスリープしておらず、rein が動いていることを確認してください。",
+      "hostUnreachable2": "繰り返し起きる場合は、このデバイスと {{name}} の間のネットワークを確認してください。",
+      "hostDisabled1": "設定 → ホストとデバイス で {{name}} をオンに戻してください。",
+      "signedOut1": "このデバイスで rein-connect にもう一度サインインしてください。スレッドはそのまま残ります。",
+      "authExpired1": "設定 → ホストとデバイス から、このデバイスを {{name}} ともう一度ペアリングしてください。",
+      "approvalPending1": "コードの確認が表示されている {{name}} で、このデバイスを許可してください。",
+      "unsupportedVersion1": "{{name}} とこのデバイスの rein を更新し、同じバージョンにしてください。"
+    },
+    "yourComputer": "コンピューター"
   }
 }

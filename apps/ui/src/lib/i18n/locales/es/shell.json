@@ -329,6 +329,10 @@
     "memoryUnsupported": {
       "message": "Este daemon no tiene memoria.",
       "hint": "Actualiza rein en esa máquina para usar la memoria compartida entre agentes."
+    },
+    "unsupportedVersion": {
+      "message": "Esta app y el daemon no comparten una versión del protocolo.",
+      "hint": "Actualiza rein en ambos lados y vuelve a conectar."
     }
   },
   "notifications": {
@@ -379,5 +383,77 @@
     "detail": "Datos de ejemplo en este dispositivo. No se envía nada a ninguna parte.",
     "exit": "Salir de la demostración",
     "unavailable": "No disponible en el modo de demostración."
+  },
+  "connection": {
+    "headline": {
+      "network": "Este dispositivo está sin conexión",
+      "relayUnavailable": "No se puede contactar con rein-connect",
+      "relayRestarting": "Reconectando con {{name}}",
+      "relayRestartingUnnamed": "Reconectando con tu computadora",
+      "hostOffline": "{{name}} está sin conexión",
+      "hostOfflineUnnamed": "Tu computadora está sin conexión",
+      "hostUnreachable": "No se puede contactar con {{name}}",
+      "hostUnreachableUnnamed": "No se puede contactar con tu computadora",
+      "hostDisabled": "{{name}} está desactivada",
+      "hostDisabledUnnamed": "Tu computadora está desactivada",
+      "signedOut": "Inicia sesión de nuevo para llegar a {{name}}",
+      "signedOutUnnamed": "Inicia sesión de nuevo para llegar a tu computadora",
+      "authExpired": "{{name}} ya no acepta este dispositivo",
+      "authExpiredUnnamed": "Tu computadora ya no acepta este dispositivo",
+      "approvalPending": "Esperando a que {{name}} admita este dispositivo",
+      "approvalPendingUnnamed": "Esperando a que tu computadora admita este dispositivo",
+      "unsupportedVersion": "{{name}} usa una versión de rein que esta app no puede usar",
+      "unsupportedVersionUnnamed": "Tu computadora usa una versión de rein que esta app no puede usar"
+    },
+    "offlineSince": "desde las {{time}}",
+    "savedThreads": "mostrando hilos guardados",
+    "savedThreadsAt": "mostrando hilos de las {{time}}",
+    "retrying": "reintentando",
+    "actions": {
+      "retry": "Reintentar ahora",
+      "signIn": "Iniciar sesión",
+      "settings": "Abrir ajustes"
+    },
+    "details": "Detalles",
+    "hideDetails": "Ocultar detalles",
+    "detailsLabel": "Detalles de la conexión",
+    "copy": "Copiar detalles",
+    "copied": "Copiado",
+    "hops": {
+      "label": "Ruta",
+      "device": "Este dispositivo",
+      "relay": "rein-connect",
+      "ok": "alcanzado",
+      "failed": "se detuvo aquí",
+      "unchecked": "sin comprobar"
+    },
+    "facts": {
+      "reason": "Motivo",
+      "lastError": "Último error",
+      "attempts": "Intentos",
+      "nextRetry": "Próximo intento",
+      "downSince": "Caída desde",
+      "route": "Ruta",
+      "routeRelay": "rein-connect",
+      "routeDirect": "Directa",
+      "appVersion": "Versión de la app"
+    },
+    "steps": {
+      "network1": "Conecta este dispositivo a Wi-Fi o a datos móviles. rein vuelve a conectar por su cuenta.",
+      "relayUnavailable1": "Comprueba la conexión a internet de este dispositivo.",
+      "relayUnavailable2": "Una VPN, un cortafuegos o un bloqueador de contenido puede impedir que este dispositivo llegue a rein-connect.",
+      "relayUnavailable3": "Si rein-connect está caído, rein vuelve a conectar cuando regrese.",
+      "relayRestarting1": "rein-connect se está reiniciando. rein vuelve a conectar por su cuenta en unos segundos.",
+      "hostOffline1": "Asegúrate de que {{name}} esté encendida y conectada.",
+      "hostOffline2": "Comprueba que rein se esté ejecutando en {{name}}. rein vuelve a conectar en cuanto lo esté.",
+      "hostUnreachable1": "Asegúrate de que {{name}} esté encendida y de que rein se esté ejecutando en ella.",
+      "hostUnreachable2": "Si sigue pasando, revisa la red entre este dispositivo y {{name}}.",
+      "hostDisabled1": "Vuelve a activar {{name}} en Ajustes → Hosts y dispositivos.",
+      "signedOut1": "Vuelve a iniciar sesión en rein-connect en este dispositivo. Tus hilos siguen donde están.",
+      "authExpired1": "Vuelve a vincular este dispositivo con {{name}} desde Ajustes → Hosts y dispositivos.",
+      "approvalPending1": "Aprueba este dispositivo en {{name}}, donde se muestra la comprobación del código.",
+      "unsupportedVersion1": "Actualiza rein en {{name}} y en este dispositivo para que ambos usen la misma versión."
+    },
+    "yourComputer": "tu computadora"
   }
 }

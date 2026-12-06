@@ -36,6 +36,15 @@ export type ConnectionSnapshot = {
   latencyMs: number | null;
   /** Last transport or protocol failure; cleared by a successful hello. */
   error: ProtoError | null;
+  /**
+   * When the link last went down (ms), kept until the next successful hello.
+   * Null while online and during a first connect that has not failed yet.
+   */
+  downSince?: number | null;
+  /** When the next reconnect attempt is due (ms), while one is scheduled. */
+  nextRetryAt?: number | null;
+  /** The last socket close, for the connection details (relay 1012 etc.). */
+  lastClose?: { code: number; reason: string } | null;
 };
 
 export type ReadyInfo = {
@@ -112,6 +121,12 @@ export interface Transport {
   connect: (handlers: TransportHandlers) => void;
   send: (data: string | ArrayBuffer | Uint8Array) => void;
   close: () => void;
+  /**
+   * Re-probes the transport's paths now without ending the session (the
+   * secure transport's re-dial, ADR-091). Optional: a transport without it
+   * is closed and opened again when a probe goes unanswered.
+   */
+  redialNow?(): void;
 }
 
 export type TransportContext = {
@@ -131,7 +146,12 @@ export type ClientOptions = {
   transportLabel?: string;
   requestTimeoutMs?: number;
   reconnect?: {
-    /** First retry delay; doubles on each consecutive failure. */
+    /**
+     * The wait before the first retry after a drop. Defaults to 250 ms, or
+     * `baseMs` when that is shorter.
+     */
+    firstMs?: number;
+    /** Second retry delay; doubles on each consecutive failure after it. */
     baseMs?: number;
     /** Capped retry interval, kept for as long as the socket stays down. */
     maxMs?: number;
