@@ -1,4 +1,4 @@
-//! Stable project identity (ADR-083).
+//! Stable project identity (ADR-084).
 //!
 //! A project key must be the same for every worktree and clone of one
 //! repository on every machine, and must not depend on a path or on a remote

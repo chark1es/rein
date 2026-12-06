@@ -1,5 +1,5 @@
 /**
- * Memory (ADR-082): the person's view of what rein remembers.
+ * Memory (ADR-083): the person's view of what rein remembers.
  *
  * The daemon owns every memory and decides who may see it; this store only
  * mirrors what the Memory page, the thread indicator and Settings → Memory

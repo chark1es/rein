@@ -232,7 +232,7 @@ function seeds(): Memory[] {
 }
 
 /**
- * The mock daemon's memory (ADR-082). Off by default, exactly as a real
+ * The mock daemon's memory (ADR-083). Off by default, exactly as a real
  * daemon starts: Settings → Labs → Memory turns it on.
  */
 export class MockMemory {

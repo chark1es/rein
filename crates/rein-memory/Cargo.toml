@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Cross-harness memory store: SQLite + FTS5, ranking, budgets, rendering (ADR-082)"
+description = "Cross-harness memory store: SQLite + FTS5, ranking, budgets, rendering (ADR-083)"
 
 [dependencies]
 blake3.workspace = true

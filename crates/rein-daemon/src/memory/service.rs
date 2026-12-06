@@ -1,4 +1,4 @@
-//! The daemon's memory service (ADR-082).
+//! The daemon's memory service (ADR-083).
 //!
 //! It owns `memory.db` and `memory-settings.json`, decides every caller's
 //! scope, applies the write rules (who may change what), hands memory to turns

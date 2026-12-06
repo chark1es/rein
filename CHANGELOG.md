@@ -16,7 +16,7 @@ All notable changes to rein are recorded here. The format follows
   you, and changes to notes you wrote or pinned, wait for your review. A Memory page lists, searches
   and edits every note with its history, the thread footer shows what a turn received and why, and
   Settings → Memory holds budgets, per-project switches, retention, export and delete-all. Notes
-  that look like credentials are refused (ADR-082 to ADR-085, docs/memory.md).
+  that look like credentials are refused (ADR-083 to ADR-086, docs/memory.md).
 
 ### Fixed
 

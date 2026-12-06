@@ -1,4 +1,4 @@
-//! Project identity, resolved off the turn path and cached (ADR-083).
+//! Project identity, resolved off the turn path and cached (ADR-084).
 //!
 //! Resolving runs `git`, which a turn must never wait on beyond its memory
 //! deadline. A thread's workspace is warmed when its harness session starts;

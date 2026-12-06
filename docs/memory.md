@@ -3,10 +3,10 @@
 rein keeps short notes about you, your projects and what worked, and hands the relevant ones to
 whichever agent runs the next turn: a memory Claude Code saves in a project reaches a Codex thread
 in the same project. **rein remembers; the agent only receives.** The design is in
-[ADR-082](decisions.md#adr-082-memory-is-a-daemon-store-with-daemon-decided-scopes) (store and
-scopes), [ADR-083](decisions.md#adr-083-a-project-is-its-repositorys-root-commit) (project
-identity), [ADR-084](decisions.md#adr-084-memory-reaches-a-turn-as-framed-data-before-the-claim-under-a-deadline)
-(injection) and [ADR-085](decisions.md#adr-085-memory-tools-act-for-the-callers-own-scopes-agents-propose-the-person-decides)
+[ADR-083](decisions.md#adr-083-memory-is-a-daemon-store-with-daemon-decided-scopes) (store and
+scopes), [ADR-084](decisions.md#adr-084-a-project-is-its-repositorys-root-commit) (project
+identity), [ADR-085](decisions.md#adr-085-memory-reaches-a-turn-as-framed-data-before-the-claim-under-a-deadline)
+(injection) and [ADR-086](decisions.md#adr-086-memory-tools-act-for-the-callers-own-scopes-agents-propose-the-person-decides)
 (tools and authorization).
 
 This is Phase 1 of five. Automatic learning from conversations (Phase 2), semantic retrieval

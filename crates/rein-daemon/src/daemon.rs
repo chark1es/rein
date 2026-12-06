@@ -808,7 +808,7 @@ impl DaemonBuilder {
         ));
         mcp.set_outside_agents(Arc::clone(&outside));
 
-        // Cross-harness memory (ADR-082): its own SQLite file beside the
+        // Cross-harness memory (ADR-083): its own SQLite file beside the
         // journal, so a memory write never blocks a thread write. It is a
         // Labs feature, off by default; the store opens either way so export,
         // stats and delete-all work while it is off.
@@ -1011,7 +1011,7 @@ pub struct Daemon {
     text_generation: Arc<crate::text_generation::TextGenerationService>,
     guest: Arc<crate::guest::GuestService>,
     schedules: Arc<ScheduleService>,
-    /// Cross-harness memory (ADR-082).
+    /// Cross-harness memory (ADR-083).
     memory: Arc<crate::memory::MemoryService>,
     /// The network-listener setting resolved at build time.
     network_access_enabled: bool,

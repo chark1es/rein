@@ -1,4 +1,4 @@
--- Phase 1 of cross-harness memory (ADR-082). Never edit a shipped migration;
+-- Phase 1 of cross-harness memory (ADR-083). Never edit a shipped migration;
 -- add a new numbered file instead.
 
 CREATE TABLE memories (

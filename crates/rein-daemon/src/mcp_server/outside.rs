@@ -70,7 +70,7 @@ pub struct OutsideAgents {
     /// Production never installs one, so this costs one option check per MCP
     /// request.
     admission_pause: Mutex<Option<Arc<AdmissionPause>>>,
-    /// Memory, when the daemon has it (ADR-085). Its read tools are listed
+    /// Memory, when the daemon has it (ADR-086). Its read tools are listed
     /// while Labs → Memory is on.
     memory: std::sync::OnceLock<Arc<crate::memory::MemoryService>>,
 }
@@ -129,7 +129,7 @@ impl OutsideAgents {
         }
     }
 
-    /// Adds the memory tools (ADR-085).
+    /// Adds the memory tools (ADR-086).
     pub fn set_memory(&self, memory: Arc<crate::memory::MemoryService>) {
         let _ = self.memory.set(memory);
     }

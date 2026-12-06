@@ -844,7 +844,7 @@ struct Inner {
     meter: std::sync::OnceLock<Arc<MeterHub>>,
     /// Title generation, installed once by the daemon assembly.
     text_generation: std::sync::OnceLock<Arc<dyn TextGeneration>>,
-    /// Memory for turns (ADR-084), installed once by the daemon assembly.
+    /// Memory for turns (ADR-085), installed once by the daemon assembly.
     memory: std::sync::OnceLock<Arc<dyn crate::memory::MemoryContextSource>>,
     /// Names this daemon run in memory session keys, so a session after a
     /// restart is never mistaken for one that already had its core memories.
@@ -1392,7 +1392,7 @@ struct ThreadRecord {
     session_gen: u64,
     /// Bumped when the harness compacts the conversation: what memory a
     /// session received before is gone from its context, so memory session
-    /// keys change and the core tier is sent again (ADR-084).
+    /// keys change and the core tier is sent again (ADR-085).
     memory_epoch: u64,
     /// The generation whose session reported `SessionStarted`.
     ///
@@ -4953,7 +4953,7 @@ impl ThreadManager {
         let _ = self.inner.text_generation.set(service);
     }
 
-    /// Attaches memory for turns (ADR-084).
+    /// Attaches memory for turns (ADR-085).
     ///
     /// Called once during daemon assembly. Without one, prompts go out
     /// exactly as they were sent.
@@ -14202,7 +14202,7 @@ impl Inner {
                 },
             };
             // A fresh conversation on a harness with its own session
-            // instructions takes the core memories there (ADR-084). A resumed
+            // instructions takes the core memories there (ADR-085). A resumed
             // one does not: Claude Code keeps the system prompt its
             // conversation started with (`--system-prompt-snapshot`), so the
             // block goes with the prompt instead.
