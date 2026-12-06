@@ -5321,13 +5321,22 @@ written but never read.
   close path: the socket's sessions get a `close` at their other end, and a daemon is marked
   offline as of its *last frame*, not the moment the relay noticed. The timings are
   `RELAY_PING_INTERVAL_SECS` / `RELAY_IDLE_TIMEOUT_SECS` in `rein-protocol`.
-- **Backpressure never ends a session.** Each socket has a byte budget for routed data
-  (`relay_queue_bytes`, 4 MiB; an empty queue always takes one frame so any allowed frame fits)
-  on top of its event-count bound (`relay_queue_depth`, now 1024). A data frame waits up to 2 s
-  for room, then is dropped silently; the Noise session layer retransmits unacknowledged records.
-  After one drop the socket is marked congested and further data for it is dropped without
-  waiting until its queue drains to half, so one stalled reader costs a sender at most one 2 s
-  stall per episode instead of 2 s per frame across all its sessions. **The relay no longer sends
+- **One writer, two lanes, no waiting on shared loops.** Each socket has exactly one writer
+  task and one outbox (`relay/outbox.rs`) with two lanes. The *control* lane (errors, opens,
+  presence, snapshots, pairing notices) has its own bound of 256; a socket that lets it fill has
+  stopped reading and is dropped (`overloaded`). The *data* lane holds every payload-bearing
+  frame in order (session data, guest requests and chunks, ping echoes), charged against a byte
+  budget (`relay_queue_bytes`, 4 MiB; an empty queue always takes one frame so any allowed frame
+  fits) and an event cap (`relay_queue_depth`, 1024). A `close` and a guest `cancel` ride the
+  data lane so they arrive after the data queued before them, but are never charged or dropped.
+  The writer takes, in order: a restart, a ping that is due, control, then data; every write
+  races the restart signal and a 20 s deadline.
+- **Backpressure never ends a session, and never waits.** Routing a data frame happens on the
+  sender's read loop, which all of that socket's sessions share (a daemon serving two tabs), so
+  it never waits: the frame fits the target's budget now or is dropped silently, and the Noise
+  session layer retransmits unacknowledged records. "Full" is read under the same lock the
+  writer releases into, so a queue that drained is never left reporting full. Only a guest
+  exchange's own HTTP task waits for room (up to its timeout). **The relay no longer sends
   `relay_backpressure` for data at all**, informational or not: a per-frame error would only add
   traffic, and older daemons treat any error with a `conn_id` as end of stream. A session ends
   only when one end closes it or its socket is gone (`peer_offline`).
@@ -5338,7 +5347,8 @@ written but never read.
 - **Graceful restart.** On SIGTERM/SIGINT the relay stops accepting, refuses new `/relay`
   upgrades with `503 relay_restarting`, closes every relay socket with close code 1012 ("service
   restart") and reason `relay_restarting`, and waits up to 10 s for socket cleanup and in-flight
-  HTTP requests before exiting. It publishes no offline presence for daemons during a restart:
+  HTTP requests before exiting. A socket stuck in a write still gets its close attempt (bounded to
+  1 s). The compose files set `stop_grace_period: 15s` so Docker does not kill the drain. It publishes no offline presence for daemons during a restart:
   every socket is closing and the daemons are back within seconds. *Contract for daemons and
   apps:* 1012 means "reconnect after a random 0–3 s, don't count it as a failure or grow the
   backoff".
@@ -5359,9 +5369,10 @@ written but never read.
 cleanly. A slow phone sees retransmits instead of a reconnect. Redeploys cost a few seconds of
 relay path, not an error. Memory per socket is bounded by the byte budget plus the event bound.
 
-Rejected: waiting indefinitely for a slow reader (one stalled phone would freeze the daemon's
-socket for every other session); a per-session forwarding task (ordering per `conn_id` is kept
-for free by queuing inline, and the congestion flag already bounds the stall); keeping
+Rejected: waiting for a slow reader at all, even briefly (a 2 s wait on the daemon's read loop
+for one stalled tab delays the other tab's probe replies past a 1 s path timeout); a congestion
+flag beside the counts (it could be set after the queue drained and stay set); a per-session
+forwarding task (more tasks and state for nothing the drop policy does not already give); keeping
 `relay_backpressure` as an informational event (no client needs it, and old daemons would end
 the session on it); moving relay state out of process for zero-downtime deploys (a larger
 change; the drain plus fast reconnect covers redeploys).

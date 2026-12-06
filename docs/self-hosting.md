@@ -184,8 +184,8 @@ both, using the snake_case names shown below.
 | `REIN_CONNECT_PUSH_COMPLETION_MAX_AGE_SECS` | `120` | Finished work older than this never alerts. |
 | `REIN_CONNECT_GUEST_ANSWER_TIMEOUT_SECS` | `120` | How long Connect waits for a relayed guest exchange's answer before forgetting the exchange. |
 | `REIN_CONNECT_RELAY_MAX_FRAME_BYTES` | `8388608` | Largest relay frame payload a device may send (8 MiB). The relay socket refuses a larger WebSocket message and closes; a larger decoded payload is answered `frame_too_large`. |
-| `REIN_CONNECT_RELAY_QUEUE_DEPTH` | `1024` | How many events one relay socket may have waiting to be written. |
-| `REIN_CONNECT_RELAY_QUEUE_BYTES` | `4194304` | How many bytes of session data one relay socket may have waiting (4 MiB; at least 64 KiB). Data for a device that falls further behind waits up to 2 s, then is dropped; the encrypted session resends it, and the session stays open (ADR-089). |
+| `REIN_CONNECT_RELAY_QUEUE_DEPTH` | `1024` | How many data frames (session data, guest requests and chunks) one relay socket may have waiting to be written. |
+| `REIN_CONNECT_RELAY_QUEUE_BYTES` | `4194304` | How many bytes of those frames one relay socket may have waiting (4 MiB; at least 64 KiB). A frame for a device that is further behind is dropped at once, never waited for; the encrypted session resends it, and the session stays open. Errors, presence and session closes have their own small queue and still get through; a device that lets even that fill has stopped reading and is disconnected (ADR-089). |
 | `REIN_CONNECT_RETENTION_SWEEP_SECS` | `3600` | How often the retention sweep deletes expired sign-in state (ADR-070). `0` turns it off. |
 | `REIN_CONNECT_AUDIT_RETENTION_DAYS` | `0` | Audit-log rows older than this many days are deleted by the sweep. `0` keeps them while the account exists. |
 | `REIN_CONNECT_USAGE_RETENTION_DAYS` | `0` | Synced usage rows older than this many days are deleted by the sweep. `0` keeps them while the account exists. |
@@ -311,9 +311,10 @@ It describes the hosted service at rein.spwnd.dev, so most self-hosted relays le
   restart", reason `relay_restarting`), waits up to 10 s for sockets to finish and HTTP requests
   in flight, then exits (ADR-089). Daemons and apps reconnect within a few seconds and do not
   treat the close as a failure; connections on the direct and Tailscale paths are not touched.
-  Docker's default 10 s stop grace period is enough; give the container a few seconds more
-  (`stop_grace_period: 15s`) if your proxy holds long requests open. A relay that is draining
-  answers new `/relay` upgrades with `503 relay_restarting`.
+  Set `stop_grace_period: 15s` on the relay container (the compose files in `deploy/` do):
+  Docker's default of 10 s equals the drain, so without it Docker may kill the relay before the
+  drain finishes. On Kubernetes the default 30 s termination grace period is already enough. A
+  relay that is draining answers new `/relay` upgrades with `503 relay_restarting`.
 - **Dead connections:** the relay pings every socket every 15 s and drops one it has heard
   nothing from for 45 s, so a laptop that went to sleep shows offline within a minute and its
   open sessions end at the other side. A proxy in front of the relay must allow WebSocket

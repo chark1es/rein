@@ -32,10 +32,11 @@ All notable changes to rein are recorded here. The format follows
   pings every relay socket every 15 s and drops one that has been silent for 45 s, so a computer
   that went to sleep shows offline within a minute instead of staying "online" forever. A phone or
   computer that falls behind no longer has its sessions cut: the relay holds up to 4 MiB for it,
-  then drops data the encrypted session resends. Opening a session to a computer that is offline
+  then drops data the encrypted session resends, without slowing anyone else's sessions; errors
+  and closes still get through. Opening a session to a computer that is offline
   now fails at once instead of after 10 s. Two browser tabs signed in as the same device no longer
   push each other off the relay. Restarting or redeploying the relay closes sockets with a
-  "restarting" code (1012) and drains for up to 10 s, so apps and daemons reconnect within seconds
+  "restarting" code (1012) and drains for up to 10 s (set `stop_grace_period: 15s`), so apps and daemons reconnect within seconds
   without reporting an error. `/v1/machines` and presence updates say when a computer was last
   seen (`last_seen_at`) and since when it has been online (`online_since`). The frame size limit
   is now enforced (ADR-089, docs/self-hosting.md).
