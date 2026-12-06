@@ -21,6 +21,7 @@
 //!    (`lifecycle`).
 
 mod commands;
+mod control;
 mod daemon;
 mod diagnostics;
 mod install_mode;
@@ -29,6 +30,8 @@ mod legacy;
 mod lifecycle;
 mod platform;
 mod preview;
+mod remote_update;
+mod remote_updates;
 mod settings;
 mod shutdown;
 mod stall;
@@ -176,6 +179,7 @@ pub fn run() {
         .manage(DaemonState::default())
         .manage(Quitting::default())
         .manage(preview::PreviewStore::default())
+        .manage(remote_updates::RemoteUpdates::default())
         // A prepared preview gets its own origin, because a `srcdoc` frame
         // would inherit this window's `script-src 'self'` policy.
         .register_uri_scheme_protocol(preview::PREVIEW_SCHEME, |context, request| {
