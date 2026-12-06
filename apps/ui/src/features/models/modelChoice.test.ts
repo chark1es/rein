@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { HarnessModel } from "@/gen";
 
 import {
+  agentNamesNoModels,
   choiceForCatalog,
   choiceForTarget,
   isModelPlaceholder,
@@ -103,6 +104,21 @@ describe("new-thread model choice", () => {
     expect(modelToSend("", false, true)).toBe("");
   });
 
+  it("treats only a successful empty read as an agent that picks its own", () => {
+    const list = (status: "ready" | "error" | "detecting", ids: string[] = []) =>
+      ({ status, models: ids.map((id) => model(id)) }) as never;
+    expect(agentNamesNoModels(list("ready"))).toBe(true);
+    expect(agentNamesNoModels(list("ready", ["m-1"]))).toBe(false);
+    // A failed or unfinished read proves nothing.
+    expect(agentNamesNoModels(list("error"))).toBe(false);
+    expect(agentNamesNoModels(list("detecting"))).toBe(false);
+    expect(agentNamesNoModels(undefined)).toBe(false);
+    // A fresh probe that worked decides; one that failed falls back to the list.
+    expect(agentNamesNoModels(list("error"), { models: [] })).toBe(true);
+    expect(agentNamesNoModels(list("error"), { models: [], error: "no answer" })).toBe(false);
+    expect(agentNamesNoModels(list("ready"), { models: [], error: "no answer" })).toBe(true);
+  });
+
   it("tells the harness's own list from a proxy's", () => {
     const list = (kind: "harness" | "proxy") =>
       ({ source: kind === "proxy" ? { kind, profile_id: "p" } : { kind } }) as never;
@@ -119,6 +135,10 @@ describe("new-thread model choice", () => {
     // Nothing detected: the thread's own value stands.
     expect(shownModel("default", [])).toBe("default");
     expect(isModelPlaceholder(" Default ")).toBe(true);
+    // What a session reported running is the label, whatever is selected.
+    expect(shownModel("default", models, "agent-own")).toBe("agent-own");
+    expect(shownModel("model-a", models, "agent-own")).toBe("agent-own");
+    expect(shownModel("model-a", models, null)).toBe("model-a");
     expect(isModelPlaceholder("default-model")).toBe(false);
   });
 });

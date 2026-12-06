@@ -21,12 +21,12 @@ import {
 } from "@/features/harnesses/harnessStore";
 import { ModelField } from "@/features/models/ModelField";
 import {
+  agentNamesNoModels,
   isNativeList,
   modelToSend,
-  realModels,
   useModelChoice,
 } from "@/features/models/modelChoice";
-import { catalogKey, listDetecting, useModels } from "@/features/models/modelStore";
+import { catalogKey, useModels } from "@/features/models/modelStore";
 import { useProjects } from "@/features/projects/store";
 import type { HarnessKind, ScheduleDraft, ScheduleRun, ScheduleTask, ScheduleTaskId } from "@/gen";
 import { onScheduleFrame } from "@/lib/client/frames";
@@ -433,8 +433,6 @@ function ScheduleEditor({
   // detected it and follows that list until the person picks or types a
   // model; a stored task keeps its model while it keeps its harness.
   const catalog = useModels((state) => state.catalogs[catalogKey(draft.harness, agentId)]);
-  const modelsLoaded = useModels((state) => state.loaded);
-  const modelsError = useModels((state) => state.error);
   // The model a stored task keeps while it keeps its harness and agent.
   const stored =
     task && task.harness === draft.harness && task.agent_id === agentId ? task.model : null;
@@ -452,10 +450,7 @@ function ScheduleEditor({
   // new-thread form: the task runs with no model.
   const agent = agentId ? agents.find((entry) => entry.id === agentId) : undefined;
   const agentPicksModel =
-    agent?.installed === true &&
-    agent.models.length === 0 &&
-    realModels(catalog?.models ?? []).length === 0 &&
-    !listDetecting(catalog, { loaded: modelsLoaded, error: modelsError });
+    agent?.installed === true && agent.models.length === 0 && agentNamesNoModels(catalog);
   const patch = (next: Partial<ScheduleDraft>) => setDraft({ ...draft, ...next });
   const save = async () => {
     // What the person picked is saved as it is. An untouched field keeps a

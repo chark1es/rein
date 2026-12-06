@@ -1,6 +1,7 @@
 import { ChevronDownIcon } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from "@/components/ui/popover";
 import { useAcpAgents, useHarnesses, useHarnessVersions } from "@/features/harnesses/harnessStore";
 import {
@@ -8,12 +9,14 @@ import {
   ModelPickerList,
   modelOptions,
 } from "@/features/models/ModelPicker";
+import { agentNamesNoModels } from "@/features/models/modelChoice";
 import { catalogKey, useModels } from "@/features/models/modelStore";
 import { proxyModelsFor, useProxyCatalog } from "@/features/proxy/proxyStore";
 import type { DroppedSetting, HarnessKind, RuntimeMode, ThreadSummary } from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { harnessLabel, threadHarnessLabel } from "@/lib/entities";
 import { formatList, i18n } from "@/lib/i18n";
+import { HARNESS_DEFAULT_MODEL } from "@/lib/models";
 import { pushToast, switchThreadHarness, useApp } from "@/lib/store/appStore";
 import { activeThread } from "@/lib/thread-selection";
 import { modeLabel, threadModelChoices } from "@/lib/threadControls";
@@ -93,7 +96,7 @@ function targetsFor(
  * text. A refusal stays on screen and the list stays open.
  */
 function SwitchPanel({ summary, onClose }: { summary: ThreadSummary; onClose: () => void }) {
-  const { t } = useTranslation(["thread", "common"]);
+  const { t } = useTranslation(["thread", "common", "dialogs", "composer"]);
   useProxyCatalog();
   useHarnessVersions();
   useAcpAgents();
@@ -126,7 +129,22 @@ function SwitchPanel({ summary, onClose }: { summary: ThreadSummary; onClose: ()
     );
     return { key: target.key, label: target.label, options: modelOptions(ids, detected) };
   });
-  const unlisted = groups.filter((group) => group.options.length === 0);
+  // A configured agent known to name no models picks its own: it is chosen
+  // as it is, with no model, like the composer's "Use {agent}".
+  const picksOwn = new Set(
+    targets
+      .filter((target) => {
+        if (!target.agentId) return false;
+        const agent = agents.find((candidate) => candidate.id === target.agentId);
+        return (
+          agent?.models.length === 0 &&
+          agentNamesNoModels(catalogs[catalogKey("acp", target.agentId)]) &&
+          groups.find((group) => group.key === target.key)?.options.length === 0
+        );
+      })
+      .map((target) => target.key),
+  );
+  const unlisted = groups.filter((group) => group.options.length === 0 && !picksOwn.has(group.key));
 
   const pick = async (model: string, key: string) => {
     const target = targets.find((candidate) => candidate.key === key);
@@ -170,6 +188,26 @@ function SwitchPanel({ summary, onClose }: { summary: ThreadSummary; onClose: ()
         onPick={pick}
         label={t("harnessSwitch.modelLabel")}
       />
+      {targets
+        .filter((target) => picksOwn.has(target.key))
+        .map((target) => (
+          <div
+            key={target.key}
+            className="flex shrink-0 items-center gap-2 border-t border-border px-2.5 py-1.5"
+          >
+            <span className="min-w-0 flex-1 text-xs text-muted-foreground">
+              {t("dialogs:newThread.agent.picksOwnModel", { name: target.label })}
+            </span>
+            <Button
+              type="button"
+              size="sm"
+              variant="secondary"
+              onClick={() => void pick(HARNESS_DEFAULT_MODEL, target.key)}
+            >
+              {t("composer:picker.useProvider", { provider: target.label })}
+            </Button>
+          </div>
+        ))}
       {error ? (
         <p
           className="m-0 shrink-0 border-t border-border px-2.5 py-1.5 text-xs text-destructive"

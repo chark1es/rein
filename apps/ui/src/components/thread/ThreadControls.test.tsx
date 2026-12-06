@@ -486,7 +486,23 @@ describe("ThreadControls", () => {
   });
 
   it("moves the thread to an agent that names no models, on the model it picks", async () => {
-    resetModelStoreForTests({ loaded: true });
+    // Its list was read successfully and is empty.
+    resetModelStoreForTests({
+      catalogs: {
+        "acp:solo": {
+          harness: "acp",
+          agent_id: "solo",
+          status: "ready",
+          models: [],
+          source: { kind: "harness" },
+          fetched_at: "2026-11-28T00:00:00.000Z",
+          error: null,
+          refreshing: false,
+          revision: 1,
+        },
+      },
+      loaded: true,
+    });
     mock.loaded = true;
     mock.rows = [{ harness: "claude_code", installed: "2.1.329" }];
     mock.agents = [{ id: "solo", name: "Solo", installed: true, modes: [], models: [] }];
@@ -511,6 +527,27 @@ describe("ThreadControls", () => {
         "solo",
       ),
     );
+  });
+
+  it("shows the model a session reported, and compares picks with the selection", () => {
+    mock.agents = [{ id: "demo", modes: [], models: [{ id: "m-1" }, { id: "m-2" }] }];
+    render(
+      <ThreadControls
+        summary={summary({
+          harness: "acp",
+          agent_id: "demo",
+          model: "default",
+          reported_model: "m-2",
+          models: ["m-1", "m-2"],
+        })}
+      />,
+    );
+    // The label is what runs; the selection stays the agent's default.
+    expect(modelTrigger().textContent).toContain("m-2");
+    openModelPanel();
+    // Picking the model it runs is a real selection, so it is sent.
+    fireEvent.click(screen.getByRole("option", { name: /m-2/ }));
+    expect(mock.actions.setThreadModel).toHaveBeenCalledWith("th_1", "m-2");
   });
 
   it("shows a thread on such an agent as the agent's pick, not as default", () => {

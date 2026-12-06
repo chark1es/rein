@@ -1716,6 +1716,50 @@ describe("NewThreadView drafts", () => {
     });
   });
 
+  it("keeps an agent whose probe failed recoverable, not agent-managed", async () => {
+    mock.state.hosts = { host_a: host("host_a", "atlas") };
+    mock.state.localHostId = "host_a";
+    mock.harness.agents = [
+      {
+        id: "demo",
+        name: "Demo agent",
+        command: "demo-agent",
+        env: {},
+        working_dir: { kind: "thread_workspace" },
+        installed: true,
+        models: [],
+        modes: [],
+        version: null,
+        path: "/usr/bin/demo-agent",
+      },
+    ];
+    // The agent's handshake failed and nothing was ever listed.
+    mock.harness.probes = {
+      demo: {
+        id: "demo",
+        installed: true,
+        version: null,
+        models: [],
+        modes: [],
+        error: "the agent did not answer",
+      },
+    };
+    applyCatalog({
+      ...native("acp", [], "demo"),
+      status: "error",
+      error: "the agent did not answer",
+    });
+
+    render(<NewThreadView />);
+    await waitFor(() => expect(providerShown()).toBe("Claude Code"));
+    await browse("Demo agent");
+    // Not "picks its own": the search (to type an id) and Refresh stay.
+    expect(screen.queryByText(/names no models and picks its own/)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Use Demo agent" })).toBeNull();
+    expect(screen.getByRole("combobox", { name: /Search Demo agent models/ })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Refresh Demo agent models" })).toBeTruthy();
+  });
+
   it("keeps Start disabled with an empty model until one is chosen", async () => {
     resetModelStoreForTests({ catalogs: {}, loaded: true });
     mock.createThread.mockResolvedValue(true);

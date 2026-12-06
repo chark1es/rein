@@ -4548,6 +4548,20 @@ stored value, placeholder included. A configured agent that names no models is c
 ("Agent picks the model"), from a new thread, a thread's picker or a new scheduled task, and
 sends no model.
 
+The person's selection and what a harness reports are two fields, persisted apart. The thread
+row's `model` and `reasoning_effort` are only ever the selection (the `default` placeholder and
+no level while untouched); `reported_model` is what a session said it runs instead (an ACP
+agent's current model on a thread left on its default, or a resumed agent that kept its own
+model), cleared when the selection changes or the harness switches. Only the selection is sent:
+on start, on resume and when a session's settings are reconciled. A report feeds display (the
+summary's `reported_model`) and pricing only, so a later session that opens on another model is
+never switched back to an old report. `effort_named` records whether rein ever named a level on
+the provider conversation a thread resumes (a level set, even if cleared since; unknown for an
+older row, which named one every turn); the daemon hands it to the session, and the Codex
+adapter restores the configured level on a resumed conversation only when it holds, so
+"untouched" survives restarts and resumes. A restored level must be one the current model takes,
+else the model's own default.
+
 The wire keeps working for what already exists: every adapter still treats a blank or
 `default` model as "pass none", the daemon still accepts it from an older client, a cached list
 an older daemon wrote is dropped on load and detected again, and a thread left on `default` is shown on

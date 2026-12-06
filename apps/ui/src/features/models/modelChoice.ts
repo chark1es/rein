@@ -43,6 +43,21 @@ export function preferredModel(models: readonly HarnessModel[]): string {
 }
 
 /**
+ * Whether a configured agent is known to name no models (so it picks its
+ * own): a fresh probe from this device succeeded and listed none, or, with no
+ * such probe, the daemon's stored list was read successfully and is empty. A
+ * failed probe or a list in error proves nothing: the picker keeps its search,
+ * the error and Refresh instead.
+ */
+export function agentNamesNoModels(
+  catalog: HarnessModelCatalog | undefined,
+  probe?: { models: readonly unknown[]; error?: string | null } | null,
+): boolean {
+  if (probe && !probe.error) return probe.models.length === 0;
+  return catalog?.status === "ready" && realModels(catalog.models).length === 0;
+}
+
+/**
  * Whether a model list is the harness's own (or a configured agent's), as
  * opposed to a proxy profile's catalogue. Only a harness has a configuration
  * of its own to fall back on. A list not read yet counts as the harness's.
@@ -70,11 +85,18 @@ export function modelToSend(model: string, picked: boolean, native: boolean): st
 }
 
 /**
- * The model a thread is shown on: its own, or for a thread an older client
- * left on the `default` placeholder, the model the harness reports as its
- * default (what that thread runs), else the placeholder as it is.
+ * The model a thread is shown on (a label, never sent): what its session
+ * reported running when that differs from the selection, else its selected
+ * model, else for a thread left on the `default` placeholder the model the
+ * harness reports as its default, else the placeholder as it is.
  */
-export function shownModel(model: string, models: readonly HarnessModel[]): string {
+export function shownModel(
+  model: string,
+  models: readonly HarnessModel[],
+  reported?: string | null,
+): string {
+  const running = reported?.trim();
+  if (running) return running;
   if (!isModelPlaceholder(model)) return model;
   return preferredModel(models) || model;
 }

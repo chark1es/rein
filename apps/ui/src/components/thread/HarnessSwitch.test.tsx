@@ -231,6 +231,48 @@ describe("HarnessSwitch", () => {
     expect(mock.switchThreadHarness).toHaveBeenCalledWith("th_1", "codex", "my-model", null);
   });
 
+  it("moves the thread to an agent that names no models, with no model", async () => {
+    mock.switchThreadHarness.mockResolvedValueOnce({ ok: true, dropped: [] });
+    mock.agents = [{ id: "solo", name: "Solo", installed: true, models: [] }];
+    // Its list was read successfully and is empty.
+    resetModelStoreForTests({
+      catalogs: {
+        codex: CODEX,
+        "acp:solo": { ...CODEX, harness: "acp", agent_id: "solo", models: [] },
+      },
+      loaded: true,
+    });
+    render(<HarnessSwitch summary={summary()} />);
+    const dialog = openSwitch();
+    expect(dialog.textContent).toContain("ACP · Solo names no models and picks its own.");
+    expect(dialog.textContent).not.toContain("ACP · Solo listed no models yet");
+    fireEvent.click(screen.getByRole("button", { name: "Use ACP · Solo" }));
+    await waitFor(() =>
+      expect(mock.switchThreadHarness).toHaveBeenCalledWith("th_1", "acp", "default", "solo"),
+    );
+  });
+
+  it("offers no such action for an agent whose list failed", () => {
+    mock.agents = [{ id: "solo", name: "Solo", installed: true, models: [] }];
+    resetModelStoreForTests({
+      catalogs: {
+        codex: CODEX,
+        "acp:solo": {
+          ...CODEX,
+          harness: "acp",
+          agent_id: "solo",
+          status: "error",
+          error: "handshake failed",
+          models: [],
+        },
+      },
+      loaded: true,
+    });
+    render(<HarnessSwitch summary={summary()} />);
+    openSwitch();
+    expect(screen.queryByRole("button", { name: "Use ACP · Solo" })).toBeNull();
+  });
+
   it("lists an ACP target's own models, never a sibling agent's", () => {
     mock.agents = [
       { id: "agent-a", name: "Agent A", installed: true, models: [{ id: "model-a" }] },

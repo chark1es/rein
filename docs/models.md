@@ -52,7 +52,12 @@ or a workspace OpenCode config). That holds for every harness list, marked or no
 catalogue sends the model shown. Nothing downstream fills an untouched value in: the Codex
 adapter names no turn `effort` until the thread carries a level rein named, and clearing one
 restores the workspace's configured `model_reasoning_effort`. An edited scheduled task keeps its
-stored model while the field is untouched. Codex's configured `model_reasoning_effort`
+stored model while the field is untouched.
+
+The thread row keeps the selection (`model`, `reasoning_effort`) apart from what a session
+reports running (`reported_model`, shown by the picker and used for pricing). Only the selection
+is ever sent to a harness, on start, resume and reconciliation; `effort_named` tells a resumed
+session whether rein ever named a level on that conversation (ADR-072). Codex's configured `model_reasoning_effort`
 is each model's `default_effort` when the model takes it. A configured agent that names no models
 is chosen as it is ("Agent picks the model") and sends no model. With nothing detected the field
 stays empty and Start is disabled. The daemon refuses a blank model.

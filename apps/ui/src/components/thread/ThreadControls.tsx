@@ -7,7 +7,7 @@ import { keptEffort } from "@/features/models/effortChoice";
 import { ModelStatus } from "@/features/models/ModelField";
 import { type ModelPickerGroup, modelOptions } from "@/features/models/ModelPicker";
 import { type ModelProvider, ModelSelector } from "@/features/models/ModelSelector";
-import { shownModel } from "@/features/models/modelChoice";
+import { agentNamesNoModels, shownModel } from "@/features/models/modelChoice";
 import { catalogKey, detectedModel, listDetecting, useModels } from "@/features/models/modelStore";
 import { proxyModelsFor, useProxyCatalog } from "@/features/proxy/proxyStore";
 import { useThreadSettings } from "@/features/threads/settings";
@@ -121,9 +121,11 @@ export function ThreadControls({ summary }: { summary: ThreadSummary }) {
   // effort levels before a session reports them.
   const detected =
     catalogs[catalogKey(summary.harness, summary.agent_id ?? null)]?.models ?? NO_MODELS;
-  // A thread an older client left on the `default` placeholder is shown on
-  // the model the harness reports as its default, which is what it runs.
-  const model = shownModel(summary.model, detected);
+  // A label only: what the session reported running (an agent's own model
+  // on a thread left on its default), else the selection, else for a thread
+  // on the placeholder the harness's reported default. A pick is compared
+  // with the selection, `summary.model`, which is all that is ever sent.
+  const model = shownModel(summary.model, detected, summary.reported_model);
   const modes = threadModeChoices(
     summary.harness,
     agent?.modes.map((mode) => mode.id),
@@ -260,10 +262,12 @@ export function ThreadControls({ summary }: { summary: ThreadSummary }) {
       ...(disabledHint ? { disabled: true, disabledHint } : {}),
       loading: entry.installed && detecting("acp", entry.id),
       // An agent that names no models picks its own: it is chosen as it is.
+      // Only a successful read proves it; a failed one keeps the search, the
+      // error and Refresh.
       ...(entry.installed &&
       !detecting("acp", entry.id) &&
-      list.length === 0 &&
-      entry.models.length === 0
+      entry.models.length === 0 &&
+      agentNamesNoModels(catalogs[catalogKey("acp", entry.id)])
         ? { picksOwnModel: t("dialogs:newThread.agent.picksOwnModel", { name: label }) }
         : {
             status: (

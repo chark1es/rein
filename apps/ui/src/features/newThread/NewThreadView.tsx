@@ -37,7 +37,12 @@ import { useEffortChoice } from "@/features/models/effortChoice";
 import { ModelStatus, useModelStatus } from "@/features/models/ModelField";
 import { modelOptions } from "@/features/models/ModelPicker";
 import { type ModelProvider, ModelSelector } from "@/features/models/ModelSelector";
-import { isNativeList, modelToSend, useModelChoice } from "@/features/models/modelChoice";
+import {
+  agentNamesNoModels,
+  isNativeList,
+  modelToSend,
+  useModelChoice,
+} from "@/features/models/modelChoice";
 import {
   catalogKey,
   detectedModel,
@@ -455,13 +460,15 @@ export function NewThreadView() {
     ...new Set([...detected.map((entry) => entry.id), ...(harness === "acp" ? agentModels : [])]),
   ].filter((id) => !isModelPlaceholder(id));
   // A configured agent that names no models picks its own: it can still be
-  // chosen and started, with no model sent (no row stands in for one).
+  // chosen and started, with no model sent (no row stands in for one). Only a
+  // read that succeeded proves it; a failed one keeps the search, the error
+  // and Refresh.
   const agentPicksModel =
     harness === "acp" &&
     selectedAgent?.installed === true &&
     !probing &&
     modelIds.length === 0 &&
-    !isDetecting("acp", agentId);
+    agentNamesNoModels(catalogs[catalogKey("acp", agentId)], probe);
   const modelStatus = useModelStatus(
     harness,
     harness === "acp" ? agentId : null,
@@ -913,7 +920,10 @@ export function NewThreadView() {
         groups: [{ key: "harness", label: "", options }],
         ...(disabledHint ? { disabled: true, disabledHint } : {}),
         loading,
-        ...(agent.installed && !loading && options.length === 0
+        ...(agent.installed &&
+        !loading &&
+        options.length === 0 &&
+        agentNamesNoModels(catalogs[catalogKey("acp", agent.id)], agentProbe)
           ? { picksOwnModel: t("newThread.agent.picksOwnModel", { name: agent.name }) }
           : {
               status: (
