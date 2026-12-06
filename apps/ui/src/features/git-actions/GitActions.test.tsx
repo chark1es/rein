@@ -353,6 +353,74 @@ describe("GitActions button", () => {
     expect(request.mock.calls.some(([body]) => body.type === "forge_detect_repo")).toBe(false);
   });
 
+  it("names the main project in the button, menu and open for a fork", async () => {
+    // origin pushes to alice/fork; the daemon resolved acme/parent as the base.
+    const FORK = { ...REPO, owner: "alice", repo: "fork" };
+    const PARENT = { ...REPO, owner: "acme", repo: "parent" };
+    const forkUrl = "https://github.com/alice/fork.git";
+    daemon({
+      status: retarget(PUSHED_STATUS, {
+        repo: FORK as GitPushTarget["repo"],
+        url: forkUrl,
+        pr_base: {
+          remote: "upstream",
+          repo: PARENT as GitPushTarget["repo"] & object,
+          default_branch: "main",
+          ahead_of_default: 1,
+        },
+      }),
+    });
+    renderButton();
+    const button = await screen.findByRole("button", { name: "Create PR into acme/parent" });
+    // The forge was asked on the main project, for the fork's head.
+    const lookup = request.mock.calls.find(([body]) => body.type === "forge_list_prs")?.[0];
+    expect(lookup).toMatchObject({
+      repo: PARENT,
+      filter: { type: "by_branch", branch: "feature/widget", owner: "alice" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Git action options" }));
+    expect(await screen.findByText("Create pull request into acme/parent")).toBeTruthy();
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+
+    fireEvent.click(button);
+    await waitFor(() => expect(writes()).toContain("forge_open_pr"));
+    const open = request.mock.calls.find(([body]) => body.type === "forge_open_pr")?.[0];
+    expect(open).toMatchObject({
+      repo: PARENT,
+      base: "main",
+      expect: {
+        branch: "feature/widget",
+        push_remote: "origin",
+        push_url: forkUrl,
+        base_repo: PARENT,
+      },
+    });
+  });
+
+  it("names the fork when asking before pushing its default branch", async () => {
+    const FORK = { ...REPO, owner: "alice", repo: "fork" };
+    daemon({
+      status: retarget(
+        { ...DIRTY, branch: "main" },
+        {
+          branch: "main",
+          repo: FORK as GitPushTarget["repo"],
+          ahead_of_default: null,
+          pr_base: {
+            remote: "upstream",
+            repo: REPO as GitPushTarget["repo"] & object,
+            default_branch: "main",
+            ahead_of_default: 1,
+          },
+        },
+      ),
+    });
+    renderButton();
+    fireEvent.click(await screen.findByRole("button", { name: "Commit & push" }));
+    expect(await screen.findByText(/default branch of your fork, alice\/fork/)).toBeTruthy();
+    expect(writes()).toEqual([]);
+  });
+
   it("keeps the chain's pin when the PR dialog takes over for a missing base", async () => {
     daemon({ status: retarget(COMMITTED_STATUS, { default_branch: null }) });
     renderButton();

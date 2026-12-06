@@ -5,7 +5,9 @@ import type { ForgePrSummary, ForgeRepoRef, GitPushTarget, GitThreadStatus } fro
 import {
   buildMenuItems,
   type ForgeContext,
+  forkBaseName,
   isNotARepository,
+  pullRequestBase,
   pushesToDefaultBranch,
   resolveQuickAction,
 } from "./logic";
@@ -310,5 +312,76 @@ describe("isNotARepository", () => {
     expect(isNotARepository("fatal: not a git repository (or any parent)")).toBe(true);
     expect(isNotARepository("git status timed out")).toBe(false);
     expect(isNotARepository(null)).toBe(false);
+  });
+});
+
+describe("a fork's pull request base", () => {
+  const FORK: ForgeRepoRef = { ...REPO, owner: "alice", repo: "fork" };
+  const PARENT: ForgeRepoRef = { ...REPO, owner: "acme", repo: "parent" };
+  const fork = (pr: Partial<NonNullable<GitPushTarget["pr_base"]>> = {}) =>
+    status(
+      {},
+      {
+        repo: FORK,
+        url: "https://github.com/alice/fork.git",
+        ahead: 0,
+        ahead_of_default: 0,
+        pr_base: {
+          remote: "upstream",
+          repo: PARENT,
+          default_branch: "main",
+          ahead_of_default: 3,
+          ...pr,
+        },
+      },
+    );
+
+  it("opens on the main project's default branch with the fork owner's head", () => {
+    const fromFork = fork().push_target;
+    if (!fromFork) throw new Error("a push target");
+    expect(pullRequestBase(fromFork)).toEqual({
+      repo: PARENT,
+      branch: "main",
+      headOwner: "alice",
+      aheadOfDefault: 3,
+    });
+    expect(forkBaseName(fork())).toBe("acme/parent");
+  });
+
+  it("stays on the push repository for a branch that is not in a fork", () => {
+    const plain = status().push_target;
+    if (!plain) throw new Error("a push target");
+    expect(pullRequestBase(plain)).toEqual({
+      repo: REPO,
+      branch: "main",
+      headOwner: null,
+      aheadOfDefault: 0,
+    });
+    expect(forkBaseName(status())).toBeNull();
+  });
+
+  it("counts commits against the main project, not the fork's own default", () => {
+    // Level with the fork's main, but three commits the main project lacks.
+    const ready: ForgeContext = { kind: "ready", repo: PARENT, openPr: null };
+    expect(resolveQuickAction(fork(), ready)).toEqual({
+      kind: "run",
+      action: "pr",
+      label: "createPr",
+    });
+    expect(resolveQuickAction(fork({ ahead_of_default: 0 }), ready)).toMatchObject({
+      kind: "hint",
+    });
+  });
+
+  it("still asks before pushing the fork's own default branch", () => {
+    const onMain = status(
+      { branch: "main" },
+      {
+        repo: FORK,
+        ahead_of_default: null,
+        pr_base: { remote: "upstream", repo: PARENT, default_branch: "main", ahead_of_default: 2 },
+      },
+    );
+    expect(pushesToDefaultBranch(onMain, "commit_push")).toBe(true);
   });
 });

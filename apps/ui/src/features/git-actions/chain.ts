@@ -8,7 +8,7 @@ import type {
   GitThreadStatus,
 } from "@/gen";
 
-import { CHAIN_STEPS, type GitChainAction, type GitStep } from "./logic";
+import { CHAIN_STEPS, type GitChainAction, type GitStep, pullRequestBase } from "./logic";
 
 /**
  * Runs one git chain end to end: commit with a generated message, push with
@@ -24,7 +24,8 @@ import { CHAIN_STEPS, type GitChainAction, type GitStep } from "./logic";
  * no longer matches (a branch switched while the message was being written,
  * an upstream moved to another remote), so a chain decided for `feature`
  * never commits or pushes `main`, and its pull request opens on the
- * repository it pushed to.
+ * repository it pushed to, or, from a fork, on the main project it was
+ * decided for.
  */
 
 /** What the button shows while a chain runs. */
@@ -54,8 +55,15 @@ export type ChainDeps = {
     threadId: string,
     base: string,
   ): Promise<{ title: string; body: string; fallback?: boolean }>;
-  /** The pull request already open for `branch`, asked right before creating one. */
-  findOpenPr(repo: ForgeRepoRef, branch: string): Promise<ForgePrSummary | null>;
+  /**
+   * The pull request already open on `repo` for `branch`, asked right before
+   * creating one; `headOwner` is the fork's owner for a request from a fork.
+   */
+  findOpenPr(
+    repo: ForgeRepoRef,
+    branch: string,
+    headOwner: string | null,
+  ): Promise<ForgePrSummary | null>;
   openPr(
     threadId: string,
     repo: ForgeRepoRef,
@@ -139,6 +147,15 @@ export function chainTarget(status: GitThreadStatus, action: GitChainAction): Gi
   };
 }
 
+/**
+ * The pin for the pull request step: the chain's pin plus the repository the
+ * request opens on (the main project for a fork, else the push repository),
+ * so a changed upstream refuses the open instead of moving it.
+ */
+export function pullRequestPin(target: GitTarget, repo: ForgeRepoRef): GitTarget {
+  return { ...target, base_repo: repo };
+}
+
 export async function runGitChain(
   deps: ChainDeps,
   input: ChainInput,
@@ -186,11 +203,15 @@ export async function runGitChain(
   }
 
   if (steps.includes("pr")) {
-    const repo = pushTarget?.repo ?? null;
-    const base = pushTarget?.default_branch ?? null;
-    // Without the push remote's repository or default branch the request's
-    // target is the person's call, not a guess: hand over to the dialog,
-    // which keeps this chain's pin.
+    // The main project for a fork (head `owner:branch`), else the push
+    // repository and its remote's default branch.
+    const prBase = pushTarget ? pullRequestBase(pushTarget) : null;
+    const repo = prBase?.repo ?? null;
+    const base = prBase?.branch ?? null;
+    const headOwner = prBase?.headOwner ?? null;
+    // Without a repository or base branch the request's target is the
+    // person's call, not a guess: hand over to the dialog, which keeps this
+    // chain's pin.
     if (!repo || !base) return { kind: "needs_pr_details", done, status: input.status };
     onPhase("generating_pr");
     let text: { title: string; body: string; fallback?: boolean };
@@ -207,7 +228,7 @@ export async function runGitChain(
     // request for the same branch.
     onPhase("checking_pr");
     try {
-      const existing = await deps.findOpenPr(repo, target.branch);
+      const existing = await deps.findOpenPr(repo, target.branch, headOwner);
       if (existing) {
         done.existingPr = existing;
         return { kind: "done", done };
@@ -217,9 +238,16 @@ export async function runGitChain(
     }
     onPhase("opening_pr");
     try {
-      done.pr = await deps.openPr(input.threadId, repo, text.title.trim(), text.body, base, target);
+      done.pr = await deps.openPr(
+        input.threadId,
+        repo,
+        text.title.trim(),
+        text.body,
+        base,
+        pullRequestPin(target, repo),
+      );
     } catch (cause) {
-      const existing = await deps.findOpenPr(repo, target.branch).catch(() => null);
+      const existing = await deps.findOpenPr(repo, target.branch, headOwner).catch(() => null);
       if (existing) {
         done.existingPr = existing;
         return { kind: "done", done };

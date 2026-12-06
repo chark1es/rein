@@ -173,6 +173,7 @@
   "pullRequest": {
     "title": "Create pull request",
     "repo": "{{repo}} on {{forge}}. The daemon pushes the branch when it needs to.",
+    "repoFromFork": "Opens on {{repo}} on {{forge}}, from {{head}}. The daemon pushes the branch to your fork when it needs to.",
     "looking": "Looking for a forge remote…",
     "noRemote": "No supported forge remote is configured for this workspace.",
     "titleField": "Title",
@@ -202,6 +203,11 @@
       "createPr": "Create PR",
       "viewPr": "View PR"
     },
+    "actionInto": {
+      "commitPushPr": "Commit, push & PR into {{repo}}",
+      "pushPr": "Push & create PR into {{repo}}",
+      "createPr": "Create PR into {{repo}}"
+    },
     "phase": {
       "generating_message": "Writing commit message…",
       "committing": "Committing…",
@@ -228,7 +234,8 @@
       "commit": "Commit…",
       "push": "Push",
       "pr": "Create pull request",
-      "view_pr": "View pull request"
+      "view_pr": "View pull request",
+      "prInto": "Create pull request into {{repo}}"
     },
     "reason": {
       "busy": "A git action is running.",
@@ -264,7 +271,8 @@
     "confirm": {
       "title": "Push to {{branch}}?",
       "body": "{{branch}} is the repository's default branch. This pushes to it directly, without a pull request.",
-      "continue": "Push to {{branch}}"
+      "continue": "Push to {{branch}}",
+      "bodyFork": "{{branch}} is the default branch of your fork, {{repo}}. This pushes to it directly, without a pull request."
     },
     "alreadyOpen": "{{ref}} is already open."
   },

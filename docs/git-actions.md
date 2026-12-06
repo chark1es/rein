@@ -26,6 +26,9 @@ and offers one action. It decides from one record only, the status's
 - the remote's **default branch**, from `<remote>/HEAD` (then `<remote>/main`
   or `<remote>/master`), whatever the remote is called, and the commits
   `HEAD` has that it lacks.
+- for a fork, the **main project** a pull request goes to (`pr_base`, see
+  *Forks* below): its remote, repository and default branch, and the commits
+  `HEAD` has that it lacks.
 
 What to offer, whether to ask before pushing the default branch, the pull
 request's repository and base, every dialog the chain hands over to, and the
@@ -50,13 +53,53 @@ branch with nothing the base lacks is offered **Push**. "No remote" and "several
 `origin` and no `branch.<name>.remote`" (status `remote_count`) are told apart:
 the second is fixed by setting the branch's upstream, not by adding a remote.
 
-The pull request's repository is the push target's repository, never a
-separately detected remote, so the push and the request name the same
-repository. When the push URL is not a supported forge, the PR step is off and
-the menu names the remote. The open
-pull request comes from the forge (`by_branch` on that repository); a lookup
-that fails or has no signed-in account only removes the PR step, and the menu
-says why.
+The pull request's repository is the push target's repository, or, for a
+fork, the main project the push target names (see *Forks*); never a
+separately detected remote. When the push URL is not a supported forge, the PR
+step is off and the menu names the remote. The open pull request comes from
+the forge (`by_branch` on that repository, by the fork owner's head for a
+fork); a lookup that fails or has no signed-in account only removes the PR
+step, and the menu says why.
+
+### Forks
+
+When the repository the branch is pushed to is a fork, one click opens the
+request on the main project, from the fork's branch into the main project's
+default branch, as GitHub's own flow does (head `alice:feature`, base
+`acme/parent:main`). The daemon resolves it with the rest of the push target,
+by one rule: the first of
+
+1. the push remote itself (a remote that fetches the parent and pushes to the
+   fork through `pushurl`),
+2. the branch's configured remote (`branch.<name>.remote`),
+3. a remote named `upstream`,
+
+whose fetch URL (`git remote get-url`, else the configured `url` when a
+rewrite leaves no forge address) names a **different repository on the same
+forge and host** is the base. When none does, the request opens on the push
+repository as for any other branch. rein does not ask the forge whether the
+repository really is a fork; a request into an unrelated repository is refused
+by the forge with its own message.
+
+- The push is unchanged: it goes to the push remote and the push URL's
+  repository (the fork). Only the request moves.
+- The button, the menu and the dialog name the main project ("Create PR into
+  acme/parent"); the toasts already name the request (`acme/parent#12`).
+- "Commits for a PR" are counted against the main project's default branch
+  (`<base remote>/<default>`), and the text is written against it.
+- The existing-request lookup, the recheck right before the open and the
+  duplicate resolution all ask the main project for a request whose head is
+  the fork's branch.
+- The question before pushing straight to the default branch uses the fork's
+  own default branch, which is what the push would update, and says so. A
+  pull request from the fork's default branch is not offered: use a branch.
+- The open's pin also carries the repository it opens on (`base_repo`): a
+  changed, added or removed upstream refuses the open, naming both
+  repositories, rather than opening somewhere else.
+- GitHub, Gitea and Forgejo open a request from a fork with an `owner:branch`
+  head. GitLab, Bitbucket Cloud and Azure DevOps name the source repository
+  differently and rein does not do that yet: in a fork there, the request
+  still opens inside the push repository, as before.
 
 One click runs the chain step by step, and the button shows the step it is on
 (*Writing commit message…*, *Committing…*, *Pushing…*, *Checking for an open
@@ -85,15 +128,16 @@ pull request…*, *Writing pull request…*, *Opening pull request…*):
 
 **The chain is pinned.** It is decided from one status, and every write in it
 (`GitCommit`, `GitPush`, `ForgeOpenPr`) carries that status's branch and, when
-the chain pushes, its push target's remote and push URL as `expect`; a
+the chain pushes, its push target's remote and push URL as `expect` (the open
+also carries the repository it opens on, see *Forks*); a
 commit-only chain pins only the branch, so a remote it never uses cannot stop
 it. The daemon refuses the write before it changes anything when the
 workspace no longer matches: another branch is checked out (an agent or a
 terminal switched it while the message was being written), a push would now go
 to a different remote, or the remote now pushes to a different URL. With a pin,
 `ForgeOpenPr` opens only on the repository the pinned remote's push URL names
-and refuses any other, so one click can never publish the branch to two
-repositories or move its upstream. A confirmation or a dialog that continues a
+(or, for a fork, the main project the pin names) and refuses any other, so one
+click can never publish the branch to two repositories or move its upstream. A confirmation or a dialog that continues a
 chain carries the same status and pin; it never re-decides from a newer one. The refusal names what moved
 ("the workspace is now on main, not feature, so nothing was committed"). The
 panel's own buttons send no `expect`: they act on whatever is checked out.

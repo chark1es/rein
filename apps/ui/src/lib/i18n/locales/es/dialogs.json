@@ -178,6 +178,7 @@
   "pullRequest": {
     "title": "Crear pull request",
     "repo": "{{repo}} en {{forge}}. El daemon hace push de la rama cuando hace falta.",
+    "repoFromFork": "Se abre en {{repo}} en {{forge}}, desde {{head}}. El daemon hace push de la rama a tu fork cuando hace falta.",
     "looking": "Buscando un remoto de la forja…",
     "noRemote": "Este espacio de trabajo no tiene configurado ningún remoto de una forja compatible.",
     "titleField": "Título",
@@ -207,6 +208,11 @@
       "createPr": "Crear PR",
       "viewPr": "Ver PR"
     },
+    "actionInto": {
+      "commitPushPr": "Commit, push y PR en {{repo}}",
+      "pushPr": "Push y crear PR en {{repo}}",
+      "createPr": "Crear PR en {{repo}}"
+    },
     "phase": {
       "generating_message": "Escribiendo el mensaje de commit…",
       "committing": "Haciendo commit…",
@@ -233,7 +239,8 @@
       "commit": "Commit…",
       "push": "Push",
       "pr": "Crear pull request",
-      "view_pr": "Ver pull request"
+      "view_pr": "Ver pull request",
+      "prInto": "Crear pull request en {{repo}}"
     },
     "reason": {
       "busy": "Hay una acción de git en curso.",
@@ -269,7 +276,8 @@
     "confirm": {
       "title": "¿Hacer push a {{branch}}?",
       "body": "{{branch}} es la rama predeterminada del repositorio. Esto envía los cambios directamente, sin pull request.",
-      "continue": "Push a {{branch}}"
+      "continue": "Push a {{branch}}",
+      "bodyFork": "{{branch}} es la rama predeterminada de tu fork, {{repo}}. Esto envía los cambios directamente, sin pull request."
     },
     "alreadyOpen": "{{ref}} ya está abierta."
   },

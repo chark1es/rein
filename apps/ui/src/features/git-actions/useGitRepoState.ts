@@ -4,16 +4,25 @@ import { accountsForRepo, type ForgeApi } from "@/features/forge/store";
 import type { ForgePrSummary, ForgeRepoRef, GitPushTarget, GitThreadStatus } from "@/gen";
 
 import { describeError } from "./chain";
-import type { ForgeContext } from "./logic";
+import { type ForgeContext, pullRequestBase } from "./logic";
 import type { GitActionsApi } from "./store";
 
-/** The open (or draft) pull request whose head is `branch`. */
+/**
+ * The open (or draft) pull request on `repo` whose head is `branch`; from a
+ * fork, the branch in `headOwner`'s namespace (`alice:feature`), so a
+ * same-named branch in the main project is never taken for it.
+ */
 export async function findOpenPullRequest(
   forge: ForgeApi,
   repo: ForgeRepoRef,
   branch: string,
+  headOwner: string | null = null,
 ): Promise<ForgePrSummary | null> {
-  const { prs } = await forge.listPrs(repo, { type: "by_branch", branch });
+  const { prs } = await forge.listPrs(repo, {
+    type: "by_branch",
+    branch,
+    ...(headOwner ? { owner: headOwner } : {}),
+  });
   return (
     prs.find((pr) => pr.head_branch === branch && (pr.state === "open" || pr.state === "draft")) ??
     null
@@ -21,26 +30,32 @@ export async function findOpenPullRequest(
 }
 
 /**
- * Asks the forge what the button needs about the push target's repository:
- * whether an account can open a request on it, and the open request for
- * the branch, if any.
+ * Asks the forge what the button needs about the repository the branch's
+ * pull request opens on: whether an account can open a request there, and
+ * the open request for the branch, if any.
  *
  * The repository is the daemon's: the one the push remote's push URL names
- * (`push_target.repo`). Nothing is detected separately, so the button, the
- * push and the pull request always name the same repository. Nothing is
- * cached across calls.
+ * (`push_target.repo`), or, for a fork, the main project it resolved
+ * (`push_target.pr_base`), where the request is looked up by the fork's
+ * head. Nothing is detected separately, so the button, the push and the
+ * pull request always follow one record. Nothing is cached across calls.
  */
 export async function loadForgeContext(
   forge: ForgeApi,
   target: GitPushTarget | null,
 ): Promise<ForgeContext> {
   if (!target) return { kind: "none" };
-  const repo = target.repo;
+  if (!target.repo) return { kind: "none", pushRemote: target.remote };
+  const { repo, headOwner } = pullRequestBase(target);
   if (!repo) return { kind: "none", pushRemote: target.remote };
   try {
     const { accounts } = await forge.accounts();
     if (accountsForRepo(accounts, repo).length === 0) return { kind: "no_account", repo };
-    return { kind: "ready", repo, openPr: await findOpenPullRequest(forge, repo, target.branch) };
+    return {
+      kind: "ready",
+      repo,
+      openPr: await findOpenPullRequest(forge, repo, target.branch, headOwner),
+    };
   } catch (cause) {
     return { kind: "error", repo, message: describeError(cause) };
   }
@@ -71,6 +86,7 @@ function keyOf(status: GitThreadStatus): ForgeKey {
     target?.remote ?? null,
     target?.url ?? null,
     target?.repo ?? null,
+    target?.pr_base?.repo ?? null,
   ]);
 }
 

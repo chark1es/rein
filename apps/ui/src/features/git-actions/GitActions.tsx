@@ -39,10 +39,12 @@ import {
 import {
   buildMenuItems,
   CHAIN_LABEL,
+  forkBaseName,
   type GitChainAction,
   type GitMenuItem,
   isNotARepository,
   type MenuReason,
+  pullRequestBase,
   pushesToDefaultBranch,
   type QuickAction,
   type QuickLabel,
@@ -141,7 +143,8 @@ export function GitActions({
         git.commit(id, message, includeUnstaged, null, expect),
       push: (id, setUpstream, expect) => git.push(id, setUpstream, expect),
       generatePullRequest: (id, base) => git.generatePullRequest(id, base, true),
-      findOpenPr: (repo, branch) => findOpenPullRequest(forgeApi(), repo, branch),
+      findOpenPr: (repo, branch, headOwner) =>
+        findOpenPullRequest(forgeApi(), repo, branch, headOwner),
       openPr: (id, repo, title, body, base, expect) =>
         forgeApi().openPr(id, repo, title, body, base, false, expect),
     }),
@@ -329,6 +332,17 @@ export function GitActions({
 
   const quick = resolveQuickAction(status, forge, statusError);
   const menuItems = buildMenuItems(status, forge, phase !== null);
+  /** The main project a fork's pull request opens on, named in the labels. */
+  const intoRepo = forkBaseName(status);
+
+  /** A chain's words; one that opens a pull request in a fork names the main project. */
+  const actionText = (label: QuickLabel, from: GitThreadStatus | null = status): string => {
+    const into = forkBaseName(from);
+    if (into && (label === "commitPushPr" || label === "pushPr" || label === "createPr")) {
+      return t(`gitButton.actionInto.${label}`, { repo: into });
+    }
+    return t(`gitButton.action.${label}`);
+  };
 
   const reasonText = (reason: MenuReason): string => {
     if (reason === "noAccount" && forge.kind === "no_account") {
@@ -338,7 +352,11 @@ export function GitActions({
     if (reason === "forgeElsewhere" && forge.kind === "none" && forge.pushRemote) {
       return t("gitButton.reason.forgeElsewhere", { remote: forge.pushRemote });
     }
-    const base = status?.push_target?.default_branch ?? status?.default_branch;
+    const prBase = status?.push_target ? pullRequestBase(status.push_target) : null;
+    const base =
+      prBase?.branch && intoRepo
+        ? `${intoRepo}:${prBase.branch}`
+        : (prBase?.branch ?? status?.default_branch);
     if (reason === "noCommits" && base) {
       return t("gitButton.reason.noCommitsAhead", { base });
     }
@@ -392,14 +410,14 @@ export function GitActions({
         <Tip label={hintText(quick)} type="description">
           <button type="button" className="q-btn q-git-part main off" aria-disabled="true">
             {quickIcon(quick.label)}
-            <span className="q-clabel">{t(`gitButton.action.${quick.label}`)}</span>
+            <span className="q-clabel">{actionText(quick.label)}</span>
           </button>
         </Tip>
       ) : (
-        <CollapsedLabelTip label={t(`gitButton.action.${quick.label}`)}>
+        <CollapsedLabelTip label={actionText(quick.label)}>
           <button type="button" className="q-btn q-git-part main" onClick={onQuick}>
             {quickIcon(quick.label)}
-            <span className="q-clabel">{t(`gitButton.action.${quick.label}`)}</span>
+            <span className="q-clabel">{actionText(quick.label)}</span>
           </button>
         </CollapsedLabelTip>
       )}
@@ -435,7 +453,9 @@ export function GitActions({
               {...(item.disabledReason ? { description: reasonText(item.disabledReason) } : {})}
               onSelect={() => onMenuItem(item)}
             >
-              {t(`gitButton.menu.${item.id}`)}
+              {item.id === "pr" && intoRepo
+                ? t("gitButton.menu.prInto", { repo: intoRepo })
+                : t(`gitButton.menu.${item.id}`)}
             </MenuItem>
           ))}
         </MenuContent>
@@ -444,6 +464,10 @@ export function GitActions({
   ) : null;
 
   const confirmBranch = confirming?.status.branch ?? "";
+  // In a fork the push updates the fork's own default branch; say whose.
+  const confirmRepo = forkBaseName(confirming?.status ?? null)
+    ? confirming?.status.push_target?.repo
+    : null;
 
   if (!status && isNotARepository(statusError)) return null;
 
@@ -464,7 +488,7 @@ export function GitActions({
         {...(panelChain
           ? {
               chain: {
-                label: t(`gitButton.action.${CHAIN_LABEL[panelChain.action]}`),
+                label: actionText(CHAIN_LABEL[panelChain.action], panelChain.status),
                 notice: t("gitButton.needsMessage"),
                 openSettings: () => {
                   setPanelChain(null);
@@ -503,7 +527,12 @@ export function GitActions({
           <DialogHeader>
             <DialogTitle>{t("gitButton.confirm.title", { branch: confirmBranch })}</DialogTitle>
             <DialogDescription>
-              {t("gitButton.confirm.body", { branch: confirmBranch })}
+              {confirmRepo
+                ? t("gitButton.confirm.bodyFork", {
+                    branch: confirmBranch,
+                    repo: `${confirmRepo.owner}/${confirmRepo.repo}`,
+                  })
+                : t("gitButton.confirm.body", { branch: confirmBranch })}
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>

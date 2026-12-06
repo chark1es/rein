@@ -24,6 +24,7 @@ import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
 import { ForgeApi, forgeLabel } from "@/features/forge/store";
 import { describeError, NO_MESSAGE } from "@/features/git-actions/chain";
+import { pullRequestBase } from "@/features/git-actions/logic";
 import { gitActionsApi, type PullRequestText } from "@/features/git-actions/store";
 import type { ForgeRepoRef, GitThreadStatus, ThreadSummary } from "@/gen";
 import { getClient, pushToast } from "@/lib/store/appStore";
@@ -471,11 +472,13 @@ export function CreatePullRequestDialog({
   // arrives, must not rewrite text the person is editing.
   // With a push target (every daemon that sends one), the request opens on
   // the repository the branch is pushed to, against that remote's default
-  // branch, and the open is pinned to that branch and remote: the same
-  // record the git button decides from. A daemon without it falls back to
-  // the first detected forge remote, as before.
+  // branch, or, from a fork, on the main project against its default branch
+  // (`pr_base`). The open is pinned to that branch, remote and repository:
+  // the same record the git button decides from. A daemon without it falls
+  // back to the first detected forge remote, as before.
   const target = status?.push_target ?? null;
-  const defaultBase = target ? (target.default_branch ?? "") : (status?.default_branch ?? "");
+  const prBase = target ? pullRequestBase(target) : null;
+  const defaultBase = prBase ? (prBase.branch ?? "") : (status?.default_branch ?? "");
   const opening = useRef({ title: summary.title, base: defaultBase });
   opening.current = { title: summary.title, base: defaultBase };
   const [title, setTitle] = useState(opening.current.title);
@@ -505,7 +508,7 @@ export function CreatePullRequestDialog({
     setNoRemote(false);
   }, [open]);
 
-  const targetRepo = target?.repo ?? null;
+  const targetRepo = prBase?.repo ?? null;
   const hasTarget = target !== null;
   useEffect(() => {
     if (!open) return;
@@ -568,7 +571,16 @@ export function CreatePullRequestDialog({
         body,
         base.trim(),
         draft,
-        target ? { branch: target.branch, push_remote: target.remote, push_url: target.url } : null,
+        target
+          ? {
+              branch: target.branch,
+              push_remote: target.remote,
+              push_url: target.url,
+              // Pinned like the button's own open: a changed upstream refuses
+              // it rather than opening on another repository.
+              ...(prBase?.repo ? { base_repo: prBase.repo } : {}),
+            }
+          : null,
       );
       pushToast({
         title: t("pullRequest.opened", {
@@ -593,10 +605,16 @@ export function CreatePullRequestDialog({
           <DialogTitle>{t("pullRequest.title")}</DialogTitle>
           <DialogDescription>
             {repo
-              ? t("pullRequest.repo", {
-                  repo: `${repo.owner}/${repo.repo}`,
-                  forge: forgeLabel(repo.forge),
-                })
+              ? prBase?.headOwner
+                ? t("pullRequest.repoFromFork", {
+                    repo: `${repo.owner}/${repo.repo}`,
+                    forge: forgeLabel(repo.forge),
+                    head: `${prBase.headOwner}:${target?.branch ?? ""}`,
+                  })
+                : t("pullRequest.repo", {
+                    repo: `${repo.owner}/${repo.repo}`,
+                    forge: forgeLabel(repo.forge),
+                  })
               : ((repoError && shownError(repoError, t)) ??
                 (noRemote ? (
                   t("pullRequest.noRemote")

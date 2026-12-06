@@ -118,7 +118,58 @@ export function pushTarget(status: GitThreadStatus): GitPushTarget | null {
   return status.push_target ?? null;
 }
 
-/** Whether the checked-out branch is the push remote's default branch. */
+/**
+ * Where a pull request from this branch opens, as the daemon resolved it:
+ * the main project and its default branch when the push repository is a
+ * fork of it (`push_target.pr_base`), else the push repository and the push
+ * remote's default branch. `headOwner` is the fork's owner when the request
+ * comes from another repository (its head is `owner:branch`), else `null`.
+ */
+export type PullRequestBase = {
+  repo: ForgeRepoRef | null;
+  branch: string | null;
+  headOwner: string | null;
+  /** Commits the base branch lacks, when known. */
+  aheadOfDefault: number | null;
+};
+
+export function pullRequestBase(target: GitPushTarget): PullRequestBase {
+  const base = target.pr_base ?? null;
+  if (base) {
+    return {
+      repo: base.repo,
+      branch: base.default_branch,
+      headOwner: target.repo?.owner ?? null,
+      // Without a local copy of the main project's branch, the fork's own
+      // default branch is the closest count rein has.
+      aheadOfDefault:
+        typeof base.ahead_of_default === "number"
+          ? base.ahead_of_default
+          : (target.ahead_of_default ?? null),
+    };
+  }
+  return {
+    repo: target.repo ?? null,
+    branch: target.default_branch,
+    headOwner: null,
+    aheadOfDefault: target.ahead_of_default ?? null,
+  };
+}
+
+/**
+ * The main project's `owner/repo` when a pull request from this branch opens
+ * there rather than on the repository it is pushed to; the button, menu and
+ * dialog name it ("Create PR into acme/parent"). `null` otherwise.
+ */
+export function forkBaseName(status: GitThreadStatus | null): string | null {
+  const base = status?.push_target?.pr_base ?? null;
+  return base ? `${base.repo.owner}/${base.repo.repo}` : null;
+}
+
+/**
+ * Whether the checked-out branch is the push remote's default branch: in a
+ * fork, the fork's own default branch, which is what a push would update.
+ */
 export function onDefaultBranch(status: GitThreadStatus): boolean {
   const target = pushTarget(status);
   return target !== null && target.default_branch === target.branch;
@@ -147,12 +198,13 @@ export function canOpenPullRequest(status: GitThreadStatus, forge: ForgeContext)
 }
 
 /**
- * Commits a pull request from this branch would carry: those the push
- * remote's default branch lacks, else (no default known) those its own
- * remote branch lacks, else unknown.
+ * Commits a pull request from this branch would carry: those its base branch
+ * lacks (the main project's for a fork, else the push remote's default),
+ * else (no default known) those its own remote branch lacks, else unknown.
  */
 function commitsForPullRequest(target: GitPushTarget): number | null {
-  if (typeof target.ahead_of_default === "number") return target.ahead_of_default;
+  const ahead = pullRequestBase(target).aheadOfDefault;
+  if (typeof ahead === "number") return ahead;
   return target.remote_branch_exists ? target.ahead : null;
 }
 

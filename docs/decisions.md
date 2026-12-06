@@ -4602,3 +4602,42 @@ Rejected: hiding the alias only in the UI (the label was the only place its reso
 pre-selecting a level rein chose when the CLI names none (a guessed default is a hard-coded
 one).
 
+## ADR-082: A fork's pull request opens on the main project, resolved with the push target
+
+**Status:** Accepted
+
+In a fork (`origin` fetches `acme/parent` and pushes to `alice/fork`, through `pushurl` or a
+separate remote), the one-click chain opened the request inside the fork, fork branch into fork
+default. GitHub's own flow opens it on the main project from `alice:feature` into
+`acme/parent:main`, and that is what people mean by "open a PR" from a fork.
+
+- **The base is part of the push target.** The daemon resolves `push_target.pr_base` (remote,
+  repository, default branch, commits ahead of it) in the same pass as the rest of the target.
+  The candidates, in order: the push remote itself (its fetch URL), the branch's configured
+  remote (`branch.<name>.remote`), a remote named `upstream`. The first whose fetch URL
+  (`insteadOf` applied, else the configured `url`) names a different repository on the push
+  repository's forge and host is the base. None of them: no `pr_base`, and the request opens on
+  the push repository exactly as before. The push itself never changes: it still goes to the
+  push remote and the push URL's repository.
+- **The client follows one record.** The pull request's repository, base branch, "commits for a
+  PR" count, the existing-PR lookup, the pre-create recheck and the duplicate resolution all use
+  `pr_base` when it is there. The lookup asks the main project for a head in the fork owner's
+  namespace (`ForgePrFilter::ByBranch { owner }`), so a same-named branch in the main project is
+  never taken for it. The "push to the default branch?" question still uses the push remote's
+  default, which is the fork's own.
+- **The pin covers the base.** The open's `GitTarget` carries `base_repo`. The daemon resolves
+  the target again before opening and refuses when the request would now open on another
+  repository (an upstream added, removed or repointed), with both names in the message. A client
+  that predates the field sends none and gets the old behaviour (open on the push repository).
+- **Only forges that take `owner:branch`.** GitHub, Gitea and Forgejo open a request from another
+  repository with that head, so only they get a `pr_base`. GitLab (source and target project ids),
+  Bitbucket (source repository object) and Azure DevOps (`forkSource`) need different plumbing; they
+  keep opening in the push repository, and their clients refuse a cross-repository head instead
+  of opening on the wrong repository.
+
+Rejected: asking the forge whether the push repository really is a fork of the base (the status
+is read without the network; a request into an unrelated repository is refused by the forge with
+its own message); preferring `upstream` over the push remote's fetch URL (a `pushurl` fork has no
+`upstream`, and its fetch URL is the clearest statement of the parent); offering a pull request
+from the fork's default branch (with `pushurl`, pushing `main` moves `origin/main`, the only local
+copy of the main project's branch, so the comparison would be against itself).
