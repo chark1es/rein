@@ -10,6 +10,7 @@ import type {
 } from "@/gen";
 
 import { type ChainDeps, type ChainPhase, NO_MESSAGE, runGitChain } from "./chain";
+import type { ForgeContext } from "./logic";
 
 const EMPTY = { count: 0, paths: [], truncated: false };
 
@@ -123,16 +124,34 @@ const FORK_STATUS = withTarget({
   url: FORK_URL,
   repo: FORK,
   ahead_of_default: 1,
-  pr_base: { remote: "upstream", repo: REPO, default_branch: "trunk", ahead_of_default: 2 },
+  pr_candidates: [{ remote: "upstream", repo: REPO, default_branch: "trunk", ahead_of_default: 2 }],
 });
 
+/** The forge confirmed acme/widget as alice/fork's parent. */
+const CONFIRMED: ForgeContext = {
+  kind: "ready",
+  repo: REPO,
+  openPr: null,
+  base: { repo: REPO, branch: "trunk", remote: "upstream", headOwner: "alice", aheadOfDefault: 2 },
+  pushDefault: "main",
+};
+
 describe("runGitChain", () => {
+  it("opens on the push repository when the forge confirmed no parent", async () => {
+    // Candidates alone never route a request: no confirmation, same repository.
+    const api = deps();
+    await runGitChain(api, { threadId: "th_1", action: "pr", status: FORK_STATUS });
+    expect(api.calls).toContain("findOpenPr(alice/fork,feature/widget)");
+    expect(api.calls.at(-1)).toContain(`openPr(${JSON.stringify(FORK)}`);
+  });
+
   it("opens a fork's request on the main project's default branch, head and pin included", async () => {
     const api = deps();
     const outcome = await runGitChain(api, {
       threadId: "th_1",
       action: "push_pr",
       status: FORK_STATUS,
+      forge: CONFIRMED,
     });
     expect(outcome.kind).toBe("done");
     const forkPin = { branch: "feature/widget", push_remote: "origin", push_url: FORK_URL };
@@ -140,7 +159,7 @@ describe("runGitChain", () => {
       // The push goes to the fork, pinned to its remote and URL.
       `push(true,${JSON.stringify(forkPin)})`,
       // The text is written against the main project's default branch.
-      "generatePullRequest(trunk)",
+      "generatePullRequest(trunk,upstream)",
       // The open request is looked up on the main project by the fork's head.
       "findOpenPr(acme/widget,alice:feature/widget)",
       `openPr(${JSON.stringify(REPO)},Add the widget,It helps.,trunk,${JSON.stringify({ ...forkPin, base_repo: REPO })})`,
@@ -158,7 +177,12 @@ describe("runGitChain", () => {
         throw new Error("A pull request already exists for alice:feature/widget.");
       },
     });
-    const outcome = await runGitChain(api, { threadId: "th_1", action: "pr", status: FORK_STATUS });
+    const outcome = await runGitChain(api, {
+      threadId: "th_1",
+      action: "pr",
+      status: FORK_STATUS,
+      forge: CONFIRMED,
+    });
     expect(outcome).toEqual({ kind: "done", done: { existingPr: EXISTING } });
     expect(lookups).toEqual([
       "acme/widget alice:feature/widget",
@@ -168,13 +192,22 @@ describe("runGitChain", () => {
 
   it("hands a fork whose main project names no default branch to the dialog", async () => {
     const api = deps();
-    const status = withTarget({
-      url: FORK_URL,
-      repo: FORK,
-      ahead_of_default: 1,
-      pr_base: { remote: "upstream", repo: REPO, default_branch: null, ahead_of_default: null },
+    const forge: ForgeContext = {
+      ...CONFIRMED,
+      base: {
+        repo: REPO,
+        branch: null,
+        remote: "upstream",
+        headOwner: "alice",
+        aheadOfDefault: null,
+      },
+    };
+    const outcome = await runGitChain(api, {
+      threadId: "th_1",
+      action: "pr",
+      status: FORK_STATUS,
+      forge,
     });
-    const outcome = await runGitChain(api, { threadId: "th_1", action: "pr", status });
     expect(outcome.kind).toBe("needs_pr_details");
     expect(api.calls).toEqual([]);
   });
@@ -193,7 +226,7 @@ describe("runGitChain", () => {
       "generateCommitMessage(true)",
       `commit(Add the widget,true,${pinned})`,
       `push(true,${pinned})`,
-      "generatePullRequest(main)",
+      "generatePullRequest(main,null)",
       // Asked right before the open, after the slow generation.
       "findOpenPr(acme/widget,feature/widget)",
       `openPr(${JSON.stringify(REPO)},Add the widget,It helps.,main,${prPinned})`,

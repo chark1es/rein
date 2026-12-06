@@ -32,6 +32,7 @@ import type { ForgeIssueSummary } from "./ForgeIssueSummary";
 import type { ForgePrSummary } from "./ForgePrSummary";
 import type { ForgePullRequest } from "./ForgePullRequest";
 import type { ForgeRemote } from "./ForgeRemote";
+import type { ForgeRepoInfo } from "./ForgeRepoInfo";
 import type { ForgeRepoRef } from "./ForgeRepoRef";
 import type { ForgeReviewComment } from "./ForgeReviewComment";
 import type { FsBranchList } from "./FsBranchList";
@@ -548,7 +549,11 @@ page: number,
 /**
  * Another page exists.
  */
-has_more: boolean, } | { "type": "forge_pr", 
+has_more: boolean, } | { "type": "forge_repo_info", 
+/**
+ * The answer.
+ */
+info: ForgeRepoInfo, } | { "type": "forge_pr", 
 /**
  * Detail.
  */

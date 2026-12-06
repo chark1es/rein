@@ -131,40 +131,36 @@ pub struct GitTarget {
     #[serde(default)]
     pub push_url: Option<String>,
     /// The repository the chain's pull request opens on, as the chain saw
-    /// it: the push target's `pr_base` repository in a fork, else the push
-    /// repository. A pinned open is refused when the workspace now resolves
-    /// another one (an `upstream` remote added, removed or repointed), so a
-    /// changed upstream never sends the request somewhere else. A client
-    /// older than the field sends nothing and the request opens on the push
-    /// repository, as it always did.
+    /// it: the forge-confirmed parent of the push repository in a fork, else
+    /// the push repository. A pinned open on a parent is refused unless the
+    /// forge still names it the push repository's parent and a remote still
+    /// fetches it, so a changed upstream never sends the request somewhere
+    /// else. A client older than the field sends nothing and the request
+    /// opens on the push repository, as it always did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub base_repo: Option<crate::forge::ForgeRepoRef>,
 }
 
-/// Where a pull request from a fork goes: the main project's repository and
-/// its default branch, when it is not the repository the branch is pushed
-/// to.
+/// A remote that may hold a fork's main project: its fetch URL names a
+/// different repository on the push repository's forge and host.
 ///
-/// Resolved by the daemon with the rest of the push target. The candidates,
-/// in order, are the push remote's fetch URL, the branch's configured remote
-/// (`branch.<name>.remote`) and a remote named `upstream`; the first whose
-/// fetch URL names a different repository on the same forge is the base.
-/// Only forges whose API opens a request from another repository's branch
-/// (GitHub, Gitea, Forgejo) get one; elsewhere the request stays on the
-/// push repository.
+/// Local configuration only nominates. A remote named `upstream` can point at
+/// an unrelated project, and a branch's remote can be a collaborator's fork,
+/// so the git button opens a pull request on a candidate only when the forge
+/// confirms that it is the push repository's parent (`ForgeRepoInfo`).
+/// Without that confirmation the request opens on the push repository.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-pub struct GitPrBase {
-    /// The remote whose fetch URL names the base repository.
+pub struct GitPrCandidate {
+    /// The remote whose fetch URL names `repo`.
     pub remote: String,
-    /// The base repository. The request's head is `<push owner>:<branch>`.
+    /// The repository the fetch URL names.
     pub repo: crate::forge::ForgeRepoRef,
-    /// The base repository's default branch, from `<remote>/HEAD` (then
-    /// `<remote>/main` or `<remote>/master`). `None` when the remote names
-    /// none: the base branch is then the person's call.
+    /// The remote's default branch as the workspace knows it, from
+    /// `<remote>/HEAD` (then `<remote>/main` or `<remote>/master`).
     pub default_branch: Option<String>,
-    /// Commits on `HEAD` that `<remote>/<default>` lacks; `None` without a
-    /// default branch or a local copy of it.
+    /// Commits on `HEAD` that `<remote>/<default_branch>` lacks; `None`
+    /// without a default branch or a local copy of it.
     #[ts(type = "number | null")]
     pub ahead_of_default: Option<u32>,
 }
@@ -184,8 +180,8 @@ pub struct GitPushTarget {
     pub url: String,
     /// The forge repository that URL names, when it is a supported forge.
     /// The branch is published here and nowhere else; a pull request from a
-    /// chain opens here too, unless `pr_base` names the main project of a
-    /// fork.
+    /// chain opens here too, unless the forge confirms that one of
+    /// `pr_candidates` is the main project this repository was forked from.
     #[serde(default)]
     pub repo: Option<crate::forge::ForgeRepoRef>,
     /// The branch pushed; it lands on the same name on `remote`.
@@ -206,12 +202,14 @@ pub struct GitPushTarget {
     /// default branch itself or without a default branch.
     #[ts(type = "number | null")]
     pub ahead_of_default: Option<u32>,
-    /// The main project a pull request targets when `repo` is a fork of it
-    /// (see [`GitPrBase`]). `None` when the request opens on `repo` against
-    /// `default_branch`, as for any branch that is not in a fork.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub pr_base: Option<GitPrBase>,
+    /// Remotes that may hold the main project `repo` was forked from (see
+    /// [`GitPrCandidate`]), the push remote first. Read offline from git;
+    /// one becomes a pull request's base only once the forge confirms it is
+    /// `repo`'s parent. Empty for a forge rein does not open cross-repository
+    /// requests on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<Vec<GitPrCandidate>>")]
+    pub pr_candidates: Vec<GitPrCandidate>,
 }
 
 impl GitThreadStatus {

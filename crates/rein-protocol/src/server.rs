@@ -597,6 +597,11 @@ pub enum ResponseBody {
         /// Another page exists.
         has_more: bool,
     },
+    /// What the forge says about one repository.
+    ForgeRepoInfo {
+        /// The answer.
+        info: crate::forge::ForgeRepoInfo,
+    },
     /// One pull request.
     ForgePr {
         /// Detail.

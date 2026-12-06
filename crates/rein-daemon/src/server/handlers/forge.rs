@@ -27,6 +27,7 @@ pub(super) fn matches(request: &ClientRequest) -> bool {
             | ClientRequest::ForgeRemoveAccount { .. }
             | ClientRequest::ForgeDetectRepo { .. }
             | ClientRequest::ForgeListPrs { .. }
+            | ClientRequest::ForgeRepoInfo { .. }
             | ClientRequest::ForgeGetPr { .. }
             | ClientRequest::ForgeGetPrDiff { .. }
             | ClientRequest::ForgeListPrComments { .. }
@@ -139,6 +140,13 @@ pub(super) async fn handle(
                 page: result.page,
                 has_more: result.has_more,
             })
+            .map_err(ForgeServiceError::into_proto),
+        ClientRequest::ForgeRepoInfo { account_id, repo } => conn
+            .state
+            .forge
+            .repo_info(account_id.as_deref(), &repo)
+            .await
+            .map(|info| ResponseBody::ForgeRepoInfo { info })
             .map_err(ForgeServiceError::into_proto),
         ClientRequest::ForgeGetPr {
             account_id,

@@ -4,12 +4,14 @@
 
 use std::path::{Path, PathBuf};
 
+use rein_protocol::{ForgeRepoInfo, ForgeRepoParent};
+
 use rein_protocol::{ForgeKind, ForgePrFilter, ForgeRepoRef, GitTarget};
 use serde_json::json;
 use wiremock::matchers::{body_json, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use super::{ForgeService, pinned_open};
+use super::{ForgeService, PinnedOpen, decide_open, pinned_workspace};
 use rein_forge::Forge;
 
 const PARENT_URL: &str = "https://github.com/acme/parent.git";
@@ -151,40 +153,76 @@ impl Fork {
         status
     }
 
-    /// The pin a client sends, from the status it decided on.
-    fn pin(&self) -> GitTarget {
+    /// The pin a client sends for a request on `base`, from the status it
+    /// decided on.
+    fn pin(&self, base: &ForgeRepoRef) -> GitTarget {
         let target = self.status().push_target.expect("a push target");
         GitTarget {
             branch: target.branch.clone(),
             push_remote: Some(target.remote.clone()),
             push_url: Some(target.url.clone()),
-            base_repo: Some(
-                target
-                    .pr_base
-                    .map(|base| base.repo)
-                    .or(target.repo)
-                    .expect("a forge repository"),
-            ),
+            base_repo: Some(base.clone()),
         }
+    }
+
+    /// The daemon's decision for `pin`, with the forge's answer `info`.
+    fn decide(
+        &self,
+        pin: &GitTarget,
+        info: Option<&rein_protocol::ForgeRepoInfo>,
+    ) -> Result<PinnedOpen, super::ForgeServiceError> {
+        let pinned = pinned_workspace(&self.work, pin, &hosts())?;
+        decide_open(&pinned, pin.base_repo.as_ref(), pin, info)
     }
 }
 
-/// Opens the pinned request against a fake GitHub that expects it on the
-/// main project with an owner-qualified head.
-async fn open_into_parent(repo: &Fork) {
-    let pin = repo.pin();
-    let plan = pinned_open(&repo.work, pin.base_repo.as_ref(), &pin, &hosts()).expect("plan");
-    assert_eq!(plan.repo, github("acme", "parent"));
-    assert_eq!(plan.head_repo, Some(github("alice", "fork")));
-    assert_eq!(plan.push_remote, "origin");
+/// What the fake GitHub says about `alice/fork`: a fork of `acme/parent`.
+fn fork_info(fork_default: &str, parent_default: &str) -> ForgeRepoInfo {
+    ForgeRepoInfo {
+        repo: github("alice", "fork"),
+        default_branch: Some(fork_default.into()),
+        parent: Some(ForgeRepoParent {
+            repo: github("acme", "parent"),
+            default_branch: Some(parent_default.into()),
+        }),
+    }
+}
 
+/// A repository the forge says is not a fork.
+fn not_a_fork(repo: ForgeRepoRef) -> ForgeRepoInfo {
+    ForgeRepoInfo {
+        repo,
+        default_branch: Some("main".into()),
+        parent: None,
+    }
+}
+
+/// A fake GitHub that answers `GET /repos/alice/fork` once (the daemon
+/// keeps the answer) and opens a request on `acme/parent` from `alice:<head>`.
+async fn fake_github(fork_default: &str, head: &str) -> MockServer {
     let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/repos/alice/fork"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "fork",
+            "owner": {"login": "alice"},
+            "fork": true,
+            "default_branch": fork_default,
+            "parent": {
+                "name": "parent",
+                "owner": {"login": "acme"},
+                "default_branch": "main",
+            },
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
     Mock::given(method("POST"))
         .and(path("/api/v3/repos/acme/parent/pulls"))
         .and(body_json(json!({
             "title": "Grow the widget",
             "body": "Grows the widget.",
-            "head": "alice:feature",
+            "head": format!("alice:{head}"),
             "base": "main",
             "draft": false,
         })))
@@ -194,7 +232,7 @@ async fn open_into_parent(repo: &Fork) {
             "state": "open",
             "draft": false,
             "user": {"login": "alice"},
-            "head": {"ref": "feature", "sha": "abc123"},
+            "head": {"ref": head, "sha": "abc123"},
             "base": {"ref": "main", "sha": "def456"},
             "updated_at": "2024-05-01T12:00:00Z",
             "html_url": "https://github.com/acme/parent/pull/9",
@@ -202,10 +240,36 @@ async fn open_into_parent(repo: &Fork) {
         .expect(1)
         .mount(&server)
         .await;
+    server
+}
+
+/// The whole pinned open against the fake GitHub: the forge's answer for
+/// the push repository (asked twice, fetched once), the decision, the push
+/// to the fork and the request on the main project.
+async fn open_into_parent(repo: &Fork, head: &str, fork_default: &str) {
+    let server = fake_github(fork_default, head).await;
     let client = rein_forge::GitHubClient::new(&server.uri(), "", 120).expect("client");
     let data = tempfile::tempdir().expect("data dir");
     let service = ForgeService::open(data.path()).expect("forge service");
     service.shutdown();
+
+    // The button's forge lookup, then the open's own confirmation: one GET.
+    let info = service
+        .repo_info_with(&client, &github("alice", "fork"))
+        .await
+        .expect("repo info");
+    assert_eq!(info, fork_info(fork_default, "main"));
+    let again = service
+        .repo_info_with(&client, &github("alice", "fork"))
+        .await
+        .expect("cached");
+    assert_eq!(again, info);
+
+    let pin = repo.pin(&github("acme", "parent"));
+    let plan = repo.decide(&pin, Some(&info)).expect("plan");
+    assert_eq!(plan.repo, github("acme", "parent"));
+    assert_eq!(plan.head_repo, Some(github("alice", "fork")));
+
     let pr = service
         .open_pr_until(
             &repo.work,
@@ -222,46 +286,43 @@ async fn open_into_parent(repo: &Fork) {
         .await
         .expect("open");
     assert_eq!(pr.summary.number, 9);
-    let head = repo.git(&["rev-parse", "HEAD"]);
+    let head_commit = repo.git(&["rev-parse", "HEAD"]);
     assert_eq!(
-        Fork::bare_head(&repo.fork, "feature").as_deref(),
-        Some(head.as_str()),
+        Fork::bare_head(&repo.fork, head).as_deref(),
+        Some(head_commit.as_str()),
         "the branch was pushed to the fork"
     );
-    assert_eq!(
-        Fork::bare_head(&repo.parent, "feature"),
-        None,
+    assert_ne!(
+        Fork::bare_head(&repo.parent, head).as_deref(),
+        Some(head_commit.as_str()),
         "nothing was pushed to the main project"
     );
 }
 
 #[tokio::test]
-async fn a_fork_through_pushurl_opens_its_pull_request_on_the_main_project() {
+async fn a_fork_through_pushurl_opens_its_pull_request_on_the_confirmed_main_project() {
     let repo = Fork::via_pushurl();
     let target = repo.status().push_target.expect("a push target");
     assert_eq!(target.repo, Some(github("alice", "fork")));
-    let base = target.pr_base.expect("the main project is the base");
-    assert_eq!(base.remote, "origin");
-    assert_eq!(base.repo, github("acme", "parent"));
-    assert_eq!(base.default_branch.as_deref(), Some("main"));
-    assert_eq!(base.ahead_of_default, Some(1));
-    open_into_parent(&repo).await;
+    // The push remote's fetch URL nominates the main project.
+    let candidate = &target.pr_candidates[0];
+    assert_eq!(candidate.remote, "origin");
+    assert_eq!(candidate.repo, github("acme", "parent"));
+    assert_eq!(candidate.default_branch.as_deref(), Some("main"));
+    assert_eq!(candidate.ahead_of_default, Some(1));
+    open_into_parent(&repo, "feature", "main").await;
 }
 
 #[tokio::test]
-async fn a_fork_with_an_upstream_remote_opens_its_pull_request_on_the_main_project() {
+async fn a_fork_with_an_upstream_remote_opens_its_pull_request_on_the_confirmed_main_project() {
     let repo = Fork::via_upstream_remote();
     let target = repo.status().push_target.expect("a push target");
     assert_eq!(target.remote, "origin");
     assert_eq!(target.repo, Some(github("alice", "fork")));
-    // The fork's own default branch decides the "push to main?" question.
-    assert_eq!(target.default_branch.as_deref(), Some("main"));
-    let base = target.pr_base.expect("the main project is the base");
-    assert_eq!(base.remote, "upstream");
-    assert_eq!(base.repo, github("acme", "parent"));
-    assert_eq!(base.default_branch.as_deref(), Some("main"));
-    assert_eq!(base.ahead_of_default, Some(1));
-    open_into_parent(&repo).await;
+    assert_eq!(target.pr_candidates.len(), 1);
+    assert_eq!(target.pr_candidates[0].remote, "upstream");
+    assert_eq!(target.pr_candidates[0].ahead_of_default, Some(1));
+    open_into_parent(&repo, "feature", "main").await;
 }
 
 #[tokio::test]
@@ -273,12 +334,198 @@ async fn a_repository_that_is_not_a_fork_opens_on_its_own_repository() {
     repo.feature();
     let target = repo.status().push_target.expect("a push target");
     assert_eq!(target.repo, Some(github("alice", "fork")));
-    assert_eq!(target.pr_base, None);
-    let pin = repo.pin();
-    assert_eq!(pin.base_repo, Some(github("alice", "fork")));
-    let plan = pinned_open(&repo.work, pin.base_repo.as_ref(), &pin, &hosts()).expect("plan");
+    assert!(target.pr_candidates.is_empty());
+    let pin = repo.pin(&github("alice", "fork"));
+    // Nothing to confirm: no forge answer is needed.
+    let plan = repo.decide(&pin, None).expect("plan");
     assert_eq!(plan.repo, github("alice", "fork"));
     assert_eq!(plan.head_repo, None, "the head is the plain branch name");
+}
+
+/// Finding 1: `branch.<name>.pushRemote` names the fork while `origin`
+/// fetches the main project. `git push` goes to the fork, and so does rein.
+#[tokio::test]
+async fn a_branch_push_remote_is_honoured_over_origin() {
+    let repo = Fork::new();
+    repo.git(&["remote", "add", "origin", PARENT_URL]);
+    repo.git(&["remote", "add", "fork", FORK_URL]);
+    repo.git(&["fetch", "-q", "origin"]);
+    repo.git(&["remote", "set-head", "origin", "main"]);
+    repo.feature();
+    repo.git(&["config", "branch.feature.pushRemote", "fork"]);
+    let target = repo.status().push_target.expect("a push target");
+    assert_eq!(target.remote, "fork");
+    assert_eq!(target.repo, Some(github("alice", "fork")));
+    let pushed = crate::git_actions::push_blocking(&repo.work, true).expect("push");
+    assert_eq!(pushed.remote_branch, "fork/feature");
+    let head = repo.git(&["rev-parse", "HEAD"]);
+    assert_eq!(Fork::bare_head(&repo.fork, "feature"), Some(head));
+    assert_eq!(
+        Fork::bare_head(&repo.parent, "feature"),
+        None,
+        "nothing reached the main project"
+    );
+
+    // `remote.pushDefault` is honoured the same way when the branch sets none.
+    repo.git(&["config", "--unset", "branch.feature.pushRemote"]);
+    repo.git(&["config", "remote.pushDefault", "fork"]);
+    assert_eq!(
+        repo.status().push_target.expect("a push target").remote,
+        "fork"
+    );
+}
+
+/// Finding 2: the fork is `origin` (by `remote.pushDefault`) and `feature`
+/// tracks the main project's `main`. The push publishes to the fork without
+/// rewriting the tracking, and the open still accepts the pin it was given.
+#[tokio::test]
+async fn a_push_never_rewrites_the_branchs_tracking_and_the_open_keeps_its_pin() {
+    let repo = Fork::new();
+    repo.git(&["remote", "add", "origin", FORK_URL]);
+    repo.git(&["remote", "add", "project", PARENT_URL]);
+    for remote in ["origin", "project"] {
+        repo.git(&["fetch", "-q", remote]);
+        repo.git(&["remote", "set-head", remote, "main"]);
+    }
+    repo.git(&["config", "remote.pushDefault", "origin"]);
+    repo.git(&["switch", "-q", "-c", "feature", "--track", "project/main"]);
+    std::fs::write(repo.work.join("a.txt"), "two\n").expect("write");
+    repo.git(&["commit", "-qam", "Grow the widget"]);
+
+    let target = repo.status().push_target.expect("a push target");
+    assert_eq!(target.remote, "origin");
+    assert_eq!(target.pr_candidates[0].remote, "project");
+    let pin = repo.pin(&github("acme", "parent"));
+
+    crate::git_actions::push_blocking(&repo.work, true).expect("push");
+    assert_eq!(repo.git(&["config", "branch.feature.remote"]), "project");
+    assert_eq!(
+        repo.git(&["config", "branch.feature.merge"]),
+        "refs/heads/main"
+    );
+    let plan = repo
+        .decide(&pin, Some(&fork_info("main", "main")))
+        .expect("the pin still holds after the push");
+    assert_eq!(plan.repo, github("acme", "parent"));
+
+    // Without `pushDefault`, git's own order sends the push to the branch's
+    // remote, and rein follows git.
+    repo.git(&["config", "--unset", "remote.pushDefault"]);
+    assert_eq!(
+        repo.status().push_target.expect("a push target").remote,
+        "project"
+    );
+}
+
+/// Finding 3: with `pushurl`, `origin/HEAD` is the main project's default,
+/// while the fork's own default (`trunk`) only the forge knows. Both come
+/// back from the forge, separately.
+#[tokio::test]
+async fn the_forks_own_default_and_the_parents_default_come_from_the_forge() {
+    let repo = Fork::via_pushurl();
+    let target = repo.status().push_target.expect("a push target");
+    assert_eq!(
+        target.default_branch.as_deref(),
+        Some("main"),
+        "all git can see is the fetch repository's default"
+    );
+    open_into_parent(&repo, "feature", "trunk").await;
+}
+
+/// Finding 4: a standalone repository with an unrelated `upstream` remote.
+/// The forge says it is not a fork, so the request stays on the repository
+/// itself, and a pin naming the unrelated project is refused.
+#[tokio::test]
+async fn an_unrelated_upstream_remote_is_never_a_pull_request_base() {
+    let repo = Fork::new();
+    repo.git(&["remote", "add", "origin", FORK_URL]);
+    repo.git(&["remote", "add", "upstream", PARENT_URL]);
+    for remote in ["origin", "upstream"] {
+        repo.git(&["fetch", "-q", remote]);
+    }
+    repo.feature();
+    let info = not_a_fork(github("alice", "fork"));
+    let same = repo
+        .decide(&repo.pin(&github("alice", "fork")), Some(&info))
+        .expect("same-repository request");
+    assert_eq!(same.repo, github("alice", "fork"));
+    let error = repo
+        .decide(&repo.pin(&github("acme", "parent")), Some(&info))
+        .expect_err("not a fork");
+    assert!(error.to_string().contains("not a fork"), "{error}");
+}
+
+/// Finding 5: the branch's remote is a collaborator's fork. It is a
+/// candidate, but the forge names `acme/parent` as the parent, so only that
+/// can be the base.
+#[tokio::test]
+async fn a_collaborators_fork_is_never_taken_for_the_parent() {
+    let repo = Fork::via_upstream_remote();
+    let bob = tempfile::tempdir().expect("bob");
+    run(
+        None,
+        &[
+            "init",
+            "-q",
+            "--bare",
+            "-b",
+            "main",
+            bob.path().to_str().unwrap(),
+        ],
+    );
+    let bob_url = "https://github.com/bob/fork.git";
+    repo.git(&[
+        "config",
+        &format!("url.file://{}.insteadOf", bob.path().display()),
+        bob_url,
+    ]);
+    repo.git(&["remote", "add", "bob", bob_url]);
+    repo.git(&["config", "branch.feature.remote", "bob"]);
+    repo.git(&["config", "branch.feature.merge", "refs/heads/main"]);
+    repo.git(&["config", "remote.pushDefault", "origin"]);
+    let target = repo.status().push_target.expect("a push target");
+    let names: Vec<_> = target
+        .pr_candidates
+        .iter()
+        .map(|candidate| candidate.repo.full_name())
+        .collect();
+    assert_eq!(names, vec!["bob/fork", "acme/parent"]);
+    let error = repo
+        .decide(
+            &repo.pin(&github("bob", "fork")),
+            Some(&fork_info("main", "main")),
+        )
+        .expect_err("bob's fork is not the parent");
+    assert!(
+        error.to_string().contains("its parent is acme/parent"),
+        "{error}"
+    );
+    let plan = repo
+        .decide(
+            &repo.pin(&github("acme", "parent")),
+            Some(&fork_info("main", "main")),
+        )
+        .expect("the confirmed parent");
+    assert_eq!(plan.repo, github("acme", "parent"));
+}
+
+/// Finding 6: a pull request from the fork's own default branch
+/// (`alice:main` into `acme/parent:main`) opens once the parent is confirmed.
+#[tokio::test]
+async fn a_pull_request_from_the_forks_default_branch_opens_on_the_parent() {
+    let repo = Fork::new();
+    repo.git(&["remote", "add", "origin", FORK_URL]);
+    repo.git(&["remote", "add", "upstream", PARENT_URL]);
+    for remote in ["origin", "upstream"] {
+        repo.git(&["fetch", "-q", remote]);
+        repo.git(&["remote", "set-head", remote, "main"]);
+    }
+    std::fs::write(repo.work.join("a.txt"), "two\n").expect("write");
+    repo.git(&["commit", "-qam", "Grow the widget"]);
+    let target = repo.status().push_target.expect("a push target");
+    assert_eq!(target.branch, "main");
+    assert_eq!(target.pr_candidates[0].ahead_of_default, Some(1));
+    open_into_parent(&repo, "main", "main").await;
 }
 
 /// The open request is looked up on the main project, by the fork's head,
@@ -286,8 +533,10 @@ async fn a_repository_that_is_not_a_fork_opens_on_its_own_repository() {
 #[tokio::test]
 async fn the_open_request_for_a_forks_branch_is_found_on_the_main_project() {
     let repo = Fork::via_upstream_remote();
-    let pin = repo.pin();
-    let plan = pinned_open(&repo.work, pin.base_repo.as_ref(), &pin, &hosts()).expect("plan");
+    let pin = repo.pin(&github("acme", "parent"));
+    let plan = repo
+        .decide(&pin, Some(&fork_info("main", "main")))
+        .expect("plan");
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/api/v3/repos/acme/parent/pulls"))
@@ -326,53 +575,57 @@ async fn the_open_request_for_a_forks_branch_is_found_on_the_main_project() {
 
 #[tokio::test]
 async fn a_pinned_open_is_refused_when_the_upstream_url_changes() {
+    let info = fork_info("main", "main");
     let repo = Fork::via_upstream_remote();
-    let pin = repo.pin();
+    let pin = repo.pin(&github("acme", "parent"));
     repo.git(&[
         "remote",
         "set-url",
         "upstream",
         "https://github.com/other/parent.git",
     ]);
-    let error = pinned_open(&repo.work, pin.base_repo.as_ref(), &pin, &hosts())
+    let error = repo
+        .decide(&pin, Some(&info))
         .expect_err("the upstream moved");
-    let text = error.to_string();
     assert!(
-        text.contains("other/parent") && text.contains("acme/parent"),
-        "the refusal names both repositories: {text}"
+        error
+            .to_string()
+            .contains("no remote of this workspace fetches acme/parent"),
+        "{error}"
     );
 
-    // The same with `pushurl`: the push URL is unchanged, but the remote now
-    // fetches another project, so the request would open elsewhere.
+    // With `pushurl`: the push URL is unchanged, but the remote now fetches
+    // another project.
     let repo = Fork::via_pushurl();
-    let pin = repo.pin();
+    let pin = repo.pin(&github("acme", "parent"));
     repo.git(&[
         "remote",
         "set-url",
         "origin",
         "https://github.com/other/parent.git",
     ]);
-    pinned_open(&repo.work, pin.base_repo.as_ref(), &pin, &hosts())
+    repo.decide(&pin, Some(&info))
         .expect_err("the fetch URL moved");
 
-    // Removing the upstream makes it a plain repository: still refused, as
-    // the request would now open on the fork.
+    // The upstream removed: refused, rather than opening on the fork.
     let repo = Fork::via_upstream_remote();
-    let pin = repo.pin();
+    let pin = repo.pin(&github("acme", "parent"));
     repo.git(&["remote", "remove", "upstream"]);
-    pinned_open(&repo.work, pin.base_repo.as_ref(), &pin, &hosts())
+    repo.decide(&pin, Some(&info))
         .expect_err("the upstream is gone");
 }
 
 /// A client older than `base_repo` sends no base: the request opens on the
-/// push repository, exactly as before.
+/// push repository, exactly as before, and the forge is not asked.
 #[tokio::test]
 async fn a_pin_without_a_base_repository_opens_on_the_push_repository() {
     let repo = Fork::via_upstream_remote();
-    let mut pin = repo.pin();
+    let mut pin = repo.pin(&github("acme", "parent"));
     pin.base_repo = None;
+    let pinned = pinned_workspace(&repo.work, &pin, &hosts()).expect("pinned");
+    assert!(!pinned.wants_parent(&pin));
     let fork = github("alice", "fork");
-    let plan = pinned_open(&repo.work, Some(&fork), &pin, &hosts()).expect("plan");
+    let plan = decide_open(&pinned, Some(&fork), &pin, None).expect("plan");
     assert_eq!(plan.repo, fork);
     assert_eq!(plan.head_repo, None);
 }

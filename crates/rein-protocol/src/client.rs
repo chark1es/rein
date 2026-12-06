@@ -1342,6 +1342,17 @@ pub enum ClientRequest {
         /// Page number, starting at 1.
         page: u32,
     },
+    /// What the forge says about one repository: its default branch and,
+    /// for a fork, the repository it was forked from. The git button asks
+    /// this for the repository a branch is pushed to, and opens a pull
+    /// request on the parent only when the forge confirms it. The daemon
+    /// keeps a successful answer for the session.
+    ForgeRepoInfo {
+        /// Account to use; the daemon picks the only matching one when omitted.
+        account_id: Option<String>,
+        /// Repository to describe.
+        repo: crate::forge::ForgeRepoRef,
+    },
     /// Fetch one pull request's detail.
     ForgeGetPr {
         /// Account to use.
@@ -1685,6 +1696,12 @@ pub enum ClientRequest {
         /// default branch.
         #[serde(default)]
         base: Option<String>,
+        /// The remote whose copy of `base` the branch is compared with: a
+        /// fork's main project, once the forge confirmed it. `None` uses the
+        /// push remote, as before.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        base_remote: Option<String>,
         /// When no model can write the text (generation is off, the thread's
         /// agent is not supported, or none is installed), write a plain one
         /// from the change instead of answering empty. The reply says so.
@@ -2151,6 +2168,7 @@ impl ClientRequest {
             | Self::ForgeListAccounts
             | Self::ForgeDetectRepo { .. }
             | Self::ForgeListPrs { .. }
+            | Self::ForgeRepoInfo { .. }
             | Self::ForgeGetPr { .. }
             | Self::ForgeGetPrDiff { .. }
             | Self::ForgeListPrComments { .. }

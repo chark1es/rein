@@ -36,7 +36,7 @@ use rein_protocol::{
     ForgeAccount, ForgeCapabilities, ForgeChecks, ForgeComment, ForgeCommentPage, ForgeCommits,
     ForgeCredentialSource, ForgeDiffPage, ForgeIssue, ForgeIssueComment, ForgeIssueCommentPage,
     ForgeIssueFilter, ForgeIssuePage, ForgeIssueUpdate, ForgeKind, ForgeNewPr, ForgePrFilter,
-    ForgePrSummary, ForgePullRequest, ForgeRepoRef, ForgeReviewComment,
+    ForgePrSummary, ForgePullRequest, ForgeRepoInfo, ForgeRepoRef, ForgeReviewComment,
 };
 
 pub use azure::AzureDevOpsClient;
@@ -171,6 +171,19 @@ pub trait Forge: Send + Sync {
 
     /// Opens a pull request whose head branch already exists.
     async fn open_pr(&self, repo: &ForgeRepoRef, request: &ForgeNewPr) -> Result<ForgePullRequest>;
+
+    /// The repository's default branch and, for a fork, its parent.
+    ///
+    /// Only forges that open a pull request from a fork's branch
+    /// ([`ForgeKind::opens_pr_from_fork`]) answer with a parent; the default
+    /// names none, so a pull request stays on the repository itself.
+    async fn repo_info(&self, repo: &ForgeRepoRef) -> Result<ForgeRepoInfo> {
+        Ok(ForgeRepoInfo {
+            repo: repo.clone(),
+            default_branch: None,
+            parent: None,
+        })
+    }
 
     /// Lists issues from the repository's tracker.
     ///

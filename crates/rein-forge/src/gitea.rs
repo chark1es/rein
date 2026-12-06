@@ -458,6 +458,12 @@ impl Forge for GiteaClient {
         map_comment(&value).ok_or_else(|| ForgeError::Parse("Gitea returned no comment".into()))
     }
 
+    async fn repo_info(&self, repo: &ForgeRepoRef) -> Result<rein_protocol::ForgeRepoInfo> {
+        validate_repo(repo)?;
+        let value = self.http.get_json(&self.repo_url(repo)).await?;
+        Ok(crate::common::repo_info_from(repo, &value))
+    }
+
     async fn open_pr(&self, repo: &ForgeRepoRef, request: &ForgeNewPr) -> Result<ForgePullRequest> {
         self.open_pr_within(repo, request, crate::http::DEFAULT_REQUEST_TIMEOUT)
             .await

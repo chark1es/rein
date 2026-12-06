@@ -103,6 +103,7 @@ function daemon({
   remotes = [
     { remote: "origin", repo: REPO, url: "https://github.com/acme/widget.git" },
   ] as unknown[],
+  repoInfo = null as unknown,
   fail = {} as Partial<Record<string, string>>,
 }: {
   status?: GitThreadStatus;
@@ -111,6 +112,8 @@ function daemon({
   messageFallback?: boolean;
   prText?: { title: string; body: string; fallback?: boolean };
   remotes?: unknown[];
+  /** What the forge says about the push repository; not a fork by default. */
+  repoInfo?: unknown;
   fail?: Partial<Record<string, string>>;
 } = {}) {
   let current = status;
@@ -127,6 +130,11 @@ function daemon({
           type: "forge_accounts",
           accounts: [{ account_id: "a1", forge: "github", base_url: "https://github.com" }],
           capabilities: [],
+        };
+      case "forge_repo_info":
+        return {
+          type: "forge_repo_info",
+          info: repoInfo ?? { repo: body.repo, default_branch: "main", parent: null },
         };
       case "forge_list_prs":
         return {
@@ -172,6 +180,7 @@ function writes(): string[] {
     "forge_detect_repo",
     "forge_list_accounts",
     "forge_list_prs",
+    "forge_repo_info",
   ]);
   return request.mock.calls.map(([body]) => (body as Body).type).filter((type) => !reads.has(type));
 }
@@ -354,7 +363,8 @@ describe("GitActions button", () => {
   });
 
   it("names the main project in the button, menu and open for a fork", async () => {
-    // origin pushes to alice/fork; the daemon resolved acme/parent as the base.
+    // origin pushes to alice/fork; `upstream` fetches acme/parent, and the
+    // forge confirms it is the fork's parent.
     const FORK = { ...REPO, owner: "alice", repo: "fork" };
     const PARENT = { ...REPO, owner: "acme", repo: "parent" };
     const forkUrl = "https://github.com/alice/fork.git";
@@ -362,13 +372,20 @@ describe("GitActions button", () => {
       status: retarget(PUSHED_STATUS, {
         repo: FORK as GitPushTarget["repo"],
         url: forkUrl,
-        pr_base: {
-          remote: "upstream",
-          repo: PARENT as GitPushTarget["repo"] & object,
-          default_branch: "main",
-          ahead_of_default: 1,
-        },
+        pr_candidates: [
+          {
+            remote: "upstream",
+            repo: PARENT as GitPushTarget["repo"] & object,
+            default_branch: "main",
+            ahead_of_default: 1,
+          },
+        ],
       }),
+      repoInfo: {
+        repo: FORK,
+        default_branch: "main",
+        parent: { repo: PARENT, default_branch: "main" },
+      },
     });
     renderButton();
     const button = await screen.findByRole("button", { name: "Create PR into acme/parent" });
@@ -395,6 +412,35 @@ describe("GitActions button", () => {
         base_repo: PARENT,
       },
     });
+    // The text is written against the main project's copy of its default.
+    const text = request.mock.calls.find(
+      ([body]) => body.type === "generate_pull_request_text",
+    )?.[0];
+    expect(text).toMatchObject({ base: "main", base_remote: "upstream" });
+  });
+
+  it("keeps the request on the push repository when the forge confirms no parent", async () => {
+    // An `upstream` remote naming an unrelated project: a candidate, but the
+    // forge says the push repository is not a fork.
+    const OTHER = { ...REPO, owner: "someone", repo: "else" };
+    daemon({
+      status: retarget(PUSHED_STATUS, {
+        ahead_of_default: 1,
+        pr_candidates: [
+          {
+            remote: "upstream",
+            repo: OTHER as GitPushTarget["repo"] & object,
+            default_branch: "main",
+            ahead_of_default: 4,
+          },
+        ],
+      }),
+    });
+    renderButton();
+    fireEvent.click(await screen.findByRole("button", { name: "Create PR" }));
+    await waitFor(() => expect(writes()).toContain("forge_open_pr"));
+    const open = request.mock.calls.find(([body]) => body.type === "forge_open_pr")?.[0];
+    expect(open).toMatchObject({ repo: REPO, expect: { ...PINNED, base_repo: REPO } });
   });
 
   it("names the fork when asking before pushing its default branch", async () => {
@@ -406,14 +452,22 @@ describe("GitActions button", () => {
           branch: "main",
           repo: FORK as GitPushTarget["repo"],
           ahead_of_default: null,
-          pr_base: {
-            remote: "upstream",
-            repo: REPO as GitPushTarget["repo"] & object,
-            default_branch: "main",
-            ahead_of_default: 1,
-          },
+          // Nothing the main project lacks, so no request is offered.
+          pr_candidates: [
+            {
+              remote: "upstream",
+              repo: REPO as GitPushTarget["repo"] & object,
+              default_branch: "main",
+              ahead_of_default: 0,
+            },
+          ],
         },
       ),
+      repoInfo: {
+        repo: FORK,
+        default_branch: "main",
+        parent: { repo: REPO, default_branch: "main" },
+      },
     });
     renderButton();
     fireEvent.click(await screen.findByRole("button", { name: "Commit & push" }));

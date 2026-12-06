@@ -206,6 +206,7 @@ async fn run(
         ClientRequest::GeneratePullRequestText {
             thread_id,
             base,
+            base_remote,
             fallback,
         } => {
             let enabled = state.text_generation.source_control_enabled().await;
@@ -216,13 +217,9 @@ async fn run(
                     fallback: false,
                 });
             }
-            let input = git_actions::pull_request_input(
-                &state.manager,
-                &thread_id,
-                base,
-                Some(state.forge.hosts()),
-            )
-            .await?;
+            let input =
+                git_actions::pull_request_input(&state.manager, &thread_id, base, base_remote)
+                    .await?;
             let generated = if enabled {
                 let harness = thread_harness(state, &thread_id).await?;
                 match state

@@ -3134,6 +3134,7 @@ fn request_name(request: &ClientRequest) -> &'static str {
         ClientRequest::ForgeRemoveAccount { .. } => "forge_remove_account",
         ClientRequest::ForgeDetectRepo { .. } => "forge_detect_repo",
         ClientRequest::ForgeListPrs { .. } => "forge_list_prs",
+        ClientRequest::ForgeRepoInfo { .. } => "forge_repo_info",
         ClientRequest::ForgeGetPr { .. } => "forge_get_pr",
         ClientRequest::ForgeGetPrDiff { .. } => "forge_get_pr_diff",
         ClientRequest::ForgeListPrComments { .. } => "forge_list_pr_comments",

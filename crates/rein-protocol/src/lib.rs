@@ -88,7 +88,7 @@ pub use fs::{
     FsWriteResult, GitFileStatus,
 };
 pub use git_actions::{
-    GitChangeSet, GitCommitResult, GitOperation, GitPrBase, GitPushResult, GitPushTarget,
+    GitChangeSet, GitCommitResult, GitOperation, GitPrCandidate, GitPushResult, GitPushTarget,
     GitTarget, GitThreadStatus, MAX_GIT_PATHS,
 };
 pub use guest::{

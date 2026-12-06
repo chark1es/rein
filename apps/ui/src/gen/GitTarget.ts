@@ -31,11 +31,11 @@ push_remote: string | null,
 push_url: string | null, 
 /**
  * The repository the chain's pull request opens on, as the chain saw
- * it: the push target's `pr_base` repository in a fork, else the push
- * repository. A pinned open is refused when the workspace now resolves
- * another one (an `upstream` remote added, removed or repointed), so a
- * changed upstream never sends the request somewhere else. A client
- * older than the field sends nothing and the request opens on the push
- * repository, as it always did.
+ * it: the forge-confirmed parent of the push repository in a fork, else
+ * the push repository. A pinned open on a parent is refused unless the
+ * forge still names it the push repository's parent and a remote still
+ * fetches it, so a changed upstream never sends the request somewhere
+ * else. A client older than the field sends nothing and the request
+ * opens on the push repository, as it always did.
  */
 base_repo?: ForgeRepoRef, };

@@ -1239,7 +1239,15 @@ filter: ForgePrFilter,
 /**
  * Page number, starting at 1.
  */
-page: number, } | { "type": "forge_get_pr", 
+page: number, } | { "type": "forge_repo_info", 
+/**
+ * Account to use; the daemon picks the only matching one when omitted.
+ */
+account_id: string | null, 
+/**
+ * Repository to describe.
+ */
+repo: ForgeRepoRef, } | { "type": "forge_get_pr", 
 /**
  * Account to use.
  */
@@ -1630,6 +1638,12 @@ thread_id: ThreadId,
  * default branch.
  */
 base: string | null, 
+/**
+ * The remote whose copy of `base` the branch is compared with: a
+ * fork's main project, once the forge confirmed it. `None` uses the
+ * push remote, as before.
+ */
+base_remote?: string, 
 /**
  * When no model can write the text (generation is off, the thread's
  * agent is not supported, or none is installed), write a plain one

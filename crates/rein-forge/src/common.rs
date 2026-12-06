@@ -117,6 +117,34 @@ pub fn fork_head(
     Ok(format!("{}:{branch}", head.owner))
 }
 
+/// Reads a GitHub- or Gitea-shaped repository object: `default_branch`, and
+/// `parent` (`owner.login`, `name`, `default_branch`) when `fork` is true.
+/// The parent is on the same forge instance as `repo`.
+pub fn repo_info_from(repo: &ForgeRepoRef, value: &Value) -> rein_protocol::ForgeRepoInfo {
+    let parent = value["fork"]
+        .as_bool()
+        .unwrap_or(false)
+        .then(|| &value["parent"])
+        .and_then(|parent| {
+            let owner = text(&parent["owner"], "login");
+            let name = text(parent, "name");
+            (!owner.is_empty() && !name.is_empty()).then(|| rein_protocol::ForgeRepoParent {
+                repo: ForgeRepoRef {
+                    forge: repo.forge,
+                    base_url: repo.base_url.clone(),
+                    owner,
+                    repo: name,
+                },
+                default_branch: optional_text(parent, "default_branch"),
+            })
+        });
+    rein_protocol::ForgeRepoInfo {
+        repo: repo.clone(),
+        default_branch: optional_text(value, "default_branch"),
+        parent,
+    }
+}
+
 /// Refuses a request from another repository on a forge rein does not open
 /// cross-repository requests on (GitLab, Bitbucket Cloud, Azure DevOps). The
 /// daemon never resolves a fork base there, so this only stops a client that

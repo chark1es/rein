@@ -673,8 +673,10 @@ async fn a_branch_tracking_origin_main_pushes_under_its_own_name() {
     );
 }
 
-/// Two remotes: the branch tracks `upstream/main`, but the fork's `origin` is
-/// where rein pushes.
+/// Two remotes: the branch tracks `upstream/main`, and `remote.pushDefault`
+/// names the fork's `origin`, the usual fork setup. The push goes to
+/// `origin`, exactly where `git push` would send it, and the branch keeps
+/// tracking `upstream/main`.
 #[tokio::test]
 async fn a_fork_layout_pushes_to_origin_not_the_upstream_remote() {
     let repo = Repo::new();
@@ -698,6 +700,14 @@ async fn a_fork_layout_pushes_to_origin_not_the_upstream_remote() {
     repo.git(&["commit", "-m", "Fork work"]);
     let head = repo.head();
 
+    // Without `pushDefault`, git's own order picks the branch's remote, and
+    // so does rein: it never pushes somewhere `git push` would not.
+    assert_eq!(
+        push_remote(repo.path(), "main").expect("remote"),
+        "upstream"
+    );
+    repo.git(&["config", "remote.pushDefault", "origin"]);
+
     let pushed = push_blocking(repo.path(), true).expect("push");
     assert_eq!(pushed.remote_branch, "origin/main");
     assert_eq!(bare_head(fork.path(), "main"), head);
@@ -705,6 +715,11 @@ async fn a_fork_layout_pushes_to_origin_not_the_upstream_remote() {
         bare_head(upstream.path(), "main"),
         upstream_head,
         "the upstream remote is not written"
+    );
+    assert_eq!(
+        repo.git(&["rev-parse", "--abbrev-ref", "main@{upstream}"]),
+        "upstream/main",
+        "the push did not rewrite the branch's tracking"
     );
 }
 

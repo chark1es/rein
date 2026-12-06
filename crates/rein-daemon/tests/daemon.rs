@@ -7005,6 +7005,7 @@ async fn git_text_falls_back_to_plain_words_only_when_no_model_can_write() {
         .request(ClientRequest::GeneratePullRequestText {
             thread_id: summary.thread_id.clone(),
             base: Some("main".into()),
+            base_remote: None,
             fallback: true,
         })
         .await
@@ -7053,6 +7054,7 @@ async fn git_text_falls_back_to_plain_words_only_when_no_model_can_write() {
         .request(ClientRequest::GeneratePullRequestText {
             thread_id: summary.thread_id.clone(),
             base: Some("main".into()),
+            base_remote: None,
             fallback: true,
         })
         .await

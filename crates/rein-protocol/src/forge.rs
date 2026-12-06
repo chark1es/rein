@@ -737,6 +737,27 @@ pub struct ForgeCommits {
     pub truncated: bool,
 }
 
+/// What the forge says about one repository: the facts a fork's pull
+/// request needs, which no local git configuration can prove.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ForgeRepoInfo {
+    /// The repository described.
+    pub repo: ForgeRepoRef,
+    /// Its default branch on the forge.
+    pub default_branch: Option<String>,
+    /// The repository it was forked from, when the forge says it is a fork.
+    pub parent: Option<ForgeRepoParent>,
+}
+
+/// The repository a fork was made from, as the forge reports it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ForgeRepoParent {
+    /// The parent repository.
+    pub repo: ForgeRepoRef,
+    /// The parent's default branch, which a pull request from the fork targets.
+    pub default_branch: Option<String>,
+}
+
 /// A title/body pair for a new pull request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ForgeNewPr {

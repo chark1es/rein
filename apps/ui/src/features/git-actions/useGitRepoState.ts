@@ -4,7 +4,7 @@ import { accountsForRepo, type ForgeApi } from "@/features/forge/store";
 import type { ForgePrSummary, ForgeRepoRef, GitPushTarget, GitThreadStatus } from "@/gen";
 
 import { describeError } from "./chain";
-import { type ForgeContext, pullRequestBase } from "./logic";
+import { type ConfirmedBase, confirmBase, type ForgeContext } from "./logic";
 import type { GitActionsApi } from "./store";
 
 /**
@@ -30,34 +30,44 @@ export async function findOpenPullRequest(
 }
 
 /**
- * Asks the forge what the button needs about the repository the branch's
- * pull request opens on: whether an account can open a request there, and
- * the open request for the branch, if any.
+ * Asks the forge what the button needs: whether an account can open a
+ * request, where a request from this branch opens, and the open request for
+ * the branch there, if any.
  *
- * The repository is the daemon's: the one the push remote's push URL names
- * (`push_target.repo`), or, for a fork, the main project it resolved
- * (`push_target.pr_base`), where the request is looked up by the fork's
- * head. Nothing is detected separately, so the button, the push and the
- * pull request always follow one record. Nothing is cached across calls.
+ * The push repository is the daemon's (`push_target.repo`, named by the push
+ * URL). When the status nominates candidate remotes for a fork's main
+ * project, the forge is asked about the push repository (the daemon keeps the
+ * answer for the session): a candidate that is its parent becomes the base,
+ * looked up by the fork's head, and the forge's own default branch for the
+ * push repository decides the "push to the default branch?" question. No
+ * confirmation: the request opens on the push repository, as for any branch.
+ * Nothing is cached here.
  */
 export async function loadForgeContext(
   forge: ForgeApi,
   target: GitPushTarget | null,
 ): Promise<ForgeContext> {
   if (!target) return { kind: "none" };
-  if (!target.repo) return { kind: "none", pushRemote: target.remote };
-  const { repo, headOwner } = pullRequestBase(target);
-  if (!repo) return { kind: "none", pushRemote: target.remote };
+  const push = target.repo;
+  if (!push) return { kind: "none", pushRemote: target.remote };
   try {
     const { accounts } = await forge.accounts();
-    if (accountsForRepo(accounts, repo).length === 0) return { kind: "no_account", repo };
-    return {
-      kind: "ready",
-      repo,
-      openPr: await findOpenPullRequest(forge, repo, target.branch, headOwner),
-    };
+    if (accountsForRepo(accounts, push).length === 0) return { kind: "no_account", repo: push };
+    let base: ConfirmedBase | null = null;
+    let pushDefault: string | null = null;
+    if ((target.pr_candidates ?? []).length > 0) {
+      const info = await forge.repoInfo(push);
+      pushDefault = info.default_branch;
+      base = confirmBase(target, info);
+    }
+    const repo = base?.repo ?? push;
+    if (base && accountsForRepo(accounts, repo).length === 0) {
+      return { kind: "no_account", repo };
+    }
+    const openPr = await findOpenPullRequest(forge, repo, target.branch, base?.headOwner ?? null);
+    return { kind: "ready", repo, openPr, base, pushDefault };
   } catch (cause) {
-    return { kind: "error", repo, message: describeError(cause) };
+    return { kind: "error", repo: push, message: describeError(cause) };
   }
 }
 
@@ -86,7 +96,7 @@ function keyOf(status: GitThreadStatus): ForgeKey {
     target?.remote ?? null,
     target?.url ?? null,
     target?.repo ?? null,
-    target?.pr_base?.repo ?? null,
+    (target?.pr_candidates ?? []).map((candidate) => [candidate.remote, candidate.repo]),
   ]);
 }
 

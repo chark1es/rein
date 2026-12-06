@@ -1,9 +1,17 @@
 import { describe, expect, it } from "vitest";
 
-import type { ForgePrSummary, ForgeRepoRef, GitPushTarget, GitThreadStatus } from "@/gen";
+import type {
+  ForgePrSummary,
+  ForgeRepoInfo,
+  ForgeRepoRef,
+  GitPushTarget,
+  GitThreadStatus,
+} from "@/gen";
 
 import {
   buildMenuItems,
+  type ConfirmedBase,
+  confirmBase,
   type ForgeContext,
   forkBaseName,
   isNotARepository,
@@ -318,70 +326,161 @@ describe("isNotARepository", () => {
 describe("a fork's pull request base", () => {
   const FORK: ForgeRepoRef = { ...REPO, owner: "alice", repo: "fork" };
   const PARENT: ForgeRepoRef = { ...REPO, owner: "acme", repo: "parent" };
-  const fork = (pr: Partial<NonNullable<GitPushTarget["pr_base"]>> = {}) =>
+  const CANDIDATE = {
+    remote: "upstream",
+    repo: PARENT,
+    default_branch: "main",
+    ahead_of_default: 3,
+  };
+  const forkStatus = (branch = "feature/widget") =>
     status(
-      {},
+      { branch },
       {
         repo: FORK,
         url: "https://github.com/alice/fork.git",
         ahead: 0,
         ahead_of_default: 0,
-        pr_base: {
-          remote: "upstream",
-          repo: PARENT,
-          default_branch: "main",
-          ahead_of_default: 3,
-          ...pr,
-        },
+        pr_candidates: [CANDIDATE],
       },
     );
+  const confirmed = (overrides: Partial<ConfirmedBase> = {}): ForgeContext => ({
+    kind: "ready",
+    repo: PARENT,
+    openPr: null,
+    base: {
+      repo: PARENT,
+      branch: "main",
+      remote: "upstream",
+      headOwner: "alice",
+      aheadOfDefault: 3,
+      ...overrides,
+    },
+    pushDefault: "main",
+  });
+  /** The forge was asked and confirmed nothing (not a fork, or no such remote). */
+  const unconfirmed: ForgeContext = {
+    kind: "ready",
+    repo: FORK,
+    openPr: null,
+    base: null,
+    pushDefault: "main",
+  };
 
-  it("opens on the main project's default branch with the fork owner's head", () => {
-    const fromFork = fork().push_target;
-    if (!fromFork) throw new Error("a push target");
-    expect(pullRequestBase(fromFork)).toEqual({
+  it("opens on the confirmed main project's default branch with the fork owner's head", () => {
+    const target = forkStatus().push_target;
+    if (!target) throw new Error("a push target");
+    expect(pullRequestBase(target, confirmed())).toEqual({
       repo: PARENT,
       branch: "main",
       headOwner: "alice",
+      remote: "upstream",
       aheadOfDefault: 3,
     });
-    expect(forkBaseName(fork())).toBe("acme/parent");
+    expect(forkBaseName(confirmed())).toBe("acme/parent");
   });
 
-  it("stays on the push repository for a branch that is not in a fork", () => {
-    const plain = status().push_target;
-    if (!plain) throw new Error("a push target");
-    expect(pullRequestBase(plain)).toEqual({
-      repo: REPO,
+  it("stays on the push repository when the forge confirms no parent", () => {
+    // An `upstream` remote alone (an unrelated project, a collaborator's
+    // fork) never makes a base.
+    const target = forkStatus().push_target;
+    if (!target) throw new Error("a push target");
+    expect(pullRequestBase(target, unconfirmed)).toEqual({
+      repo: FORK,
       branch: "main",
       headOwner: null,
+      remote: null,
       aheadOfDefault: 0,
     });
-    expect(forkBaseName(status())).toBeNull();
+    expect(forkBaseName(unconfirmed)).toBeNull();
+    expect(forkBaseName({ kind: "loading" })).toBeNull();
   });
 
   it("counts commits against the main project, not the fork's own default", () => {
     // Level with the fork's main, but three commits the main project lacks.
-    const ready: ForgeContext = { kind: "ready", repo: PARENT, openPr: null };
-    expect(resolveQuickAction(fork(), ready)).toEqual({
+    expect(resolveQuickAction(forkStatus(), confirmed())).toEqual({
       kind: "run",
       action: "pr",
       label: "createPr",
     });
-    expect(resolveQuickAction(fork({ ahead_of_default: 0 }), ready)).toMatchObject({
+    expect(resolveQuickAction(forkStatus(), confirmed({ aheadOfDefault: 0 }))).toMatchObject({
       kind: "hint",
     });
   });
 
-  it("still asks before pushing the fork's own default branch", () => {
-    const onMain = status(
-      { branch: "main" },
-      {
-        repo: FORK,
-        ahead_of_default: null,
-        pr_base: { remote: "upstream", repo: PARENT, default_branch: "main", ahead_of_default: 2 },
-      },
-    );
-    expect(pushesToDefaultBranch(onMain, "commit_push")).toBe(true);
+  it("treats an unknown main-project count as unknown, not the fork's own count", () => {
+    // The fork's own count is 0; that says nothing about the main project.
+    const items = buildMenuItems(forkStatus(), confirmed({ aheadOfDefault: null }), false);
+    expect(items.find((item) => item.id === "pr")?.disabledReason).toBeNull();
+  });
+
+  it("asks before pushing the fork's own default branch, as the forge names it", () => {
+    // With `pushurl`, origin/HEAD is the main project's `main`; the fork's
+    // own default is `trunk`, which only the forge knows.
+    const onTrunk = status({ branch: "trunk" }, { repo: FORK, default_branch: "main" });
+    const trunkFork: ForgeContext = { ...unconfirmed, pushDefault: "trunk" };
+    expect(pushesToDefaultBranch(onTrunk, "push", trunkFork)).toBe(true);
+    const onMain = status({ branch: "main" }, { repo: FORK, default_branch: "main" });
+    expect(pushesToDefaultBranch(onMain, "push", trunkFork)).toBe(false);
+  });
+
+  it("offers a request from the fork's default branch into a confirmed main project", () => {
+    const onMain = forkStatus("main");
+    expect(resolveQuickAction(onMain, confirmed())).toEqual({
+      kind: "run",
+      action: "pr",
+      label: "createPr",
+    });
+    // Nothing the main project lacks: no request, and none without a base.
+    expect(resolveQuickAction(onMain, confirmed({ aheadOfDefault: 0 }))).toMatchObject({
+      kind: "hint",
+    });
+    const items = buildMenuItems(onMain, unconfirmed, false);
+    expect(items.find((item) => item.id === "pr")?.disabledReason).toBe("onDefault");
+  });
+});
+
+describe("confirmBase", () => {
+  const FORK: ForgeRepoRef = { ...REPO, owner: "alice", repo: "fork" };
+  const PARENT: ForgeRepoRef = { ...REPO, owner: "acme", repo: "parent" };
+  const BOB: ForgeRepoRef = { ...REPO, owner: "bob", repo: "fork" };
+  const target = (candidates: NonNullable<GitPushTarget["pr_candidates"]>): GitPushTarget => ({
+    remote: "origin",
+    url: "https://github.com/alice/fork.git",
+    repo: FORK,
+    branch: "feature",
+    remote_branch_exists: false,
+    ahead: 0,
+    behind: 0,
+    default_branch: "main",
+    ahead_of_default: 0,
+    pr_candidates: candidates,
+  });
+  const info = (parent: ForgeRepoRef | null, parentDefault = "main"): ForgeRepoInfo => ({
+    repo: FORK,
+    default_branch: "main",
+    parent: parent ? { repo: parent, default_branch: parentDefault } : null,
+  });
+
+  it("takes only the candidate the forge names as the parent", () => {
+    const both = target([
+      { remote: "bob", repo: BOB, default_branch: "main", ahead_of_default: 1 },
+      { remote: "upstream", repo: PARENT, default_branch: "main", ahead_of_default: 2 },
+    ]);
+    expect(confirmBase(both, info(PARENT))).toEqual({
+      repo: PARENT,
+      branch: "main",
+      remote: "upstream",
+      headOwner: "alice",
+      aheadOfDefault: 2,
+    });
+    expect(confirmBase(both, info(null))).toBeNull();
+    expect(confirmBase(target([]), info(PARENT))).toBeNull();
+  });
+
+  it("drops the local count when the remote's default is not the forge's", () => {
+    const stale = target([
+      { remote: "upstream", repo: PARENT, default_branch: "master", ahead_of_default: 2 },
+    ]);
+    expect(confirmBase(stale, info(PARENT, "main"))?.aheadOfDefault).toBeNull();
   });
 });

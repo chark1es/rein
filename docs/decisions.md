@@ -4603,41 +4603,43 @@ pre-selecting a level rein chose when the CLI names none (a guessed default is a
 one).
 
 ## ADR-082: A fork's pull request opens on the main project, resolved with the push target
+## ADR-082: A fork's pull request opens on the parent the forge confirms; pushes follow git
 
 **Status:** Accepted
 
 In a fork (`origin` fetches `acme/parent` and pushes to `alice/fork`, through `pushurl` or a
-separate remote), the one-click chain opened the request inside the fork, fork branch into fork
-default. GitHub's own flow opens it on the main project from `alice:feature` into
-`acme/parent:main`, and that is what people mean by "open a PR" from a fork.
+separate remote), the one-click chain opened the request inside the fork. GitHub's own flow opens
+it on the main project from `alice:feature` into `acme/parent:main`.
 
-- **The base is part of the push target.** The daemon resolves `push_target.pr_base` (remote,
-  repository, default branch, commits ahead of it) in the same pass as the rest of the target.
-  The candidates, in order: the push remote itself (its fetch URL), the branch's configured
-  remote (`branch.<name>.remote`), a remote named `upstream`. The first whose fetch URL
-  (`insteadOf` applied, else the configured `url`) names a different repository on the push
-  repository's forge and host is the base. None of them: no `pr_base`, and the request opens on
-  the push repository exactly as before. The push itself never changes: it still goes to the
-  push remote and the push URL's repository.
-- **The client follows one record.** The pull request's repository, base branch, "commits for a
-  PR" count, the existing-PR lookup, the pre-create recheck and the duplicate resolution all use
-  `pr_base` when it is there. The lookup asks the main project for a head in the fork owner's
-  namespace (`ForgePrFilter::ByBranch { owner }`), so a same-named branch in the main project is
-  never taken for it. The "push to the default branch?" question still uses the push remote's
-  default, which is the fork's own.
-- **The pin covers the base.** The open's `GitTarget` carries `base_repo`. The daemon resolves
-  the target again before opening and refuses when the request would now open on another
-  repository (an upstream added, removed or repointed), with both names in the message. A client
-  that predates the field sends none and gets the old behaviour (open on the push repository).
-- **Only forges that take `owner:branch`.** GitHub, Gitea and Forgejo open a request from another
-  repository with that head, so only they get a `pr_base`. GitLab (source and target project ids),
-  Bitbucket (source repository object) and Azure DevOps (`forkSource`) need different plumbing; they
-  keep opening in the push repository, and their clients refuse a cross-repository head instead
-  of opening on the wrong repository.
+- **The push goes where `git push` goes.** The push remote follows git's own precedence:
+  `branch.<name>.pushRemote`, `remote.pushDefault`, `branch.<name>.remote`, then `origin`, else
+  the only remote. rein used to prefer `origin`, which pushed to the main project when a branch's
+  `pushRemote` named the fork. A configured name that is not a remote is refused. A push sets the
+  upstream only on a branch that tracks nothing, so `feature` tracking `upstream/main` keeps it;
+  rewriting it moved the push target under the chain's own pin.
+- **The base is a parent the forge confirms.** Local configuration cannot prove a fork: an
+  `upstream` may be unrelated, a branch's remote may be a collaborator's fork, and with `pushurl`
+  the remote's `HEAD` is the fetch repository's default, not the fork's. The status therefore
+  only nominates `pr_candidates` (remotes whose fetch URL names another repository on the same
+  forge and host), offline. The forge step that already looks up the open request asks once
+  about the push repository (`ForgeRepoInfo`: `fork`, `parent`, both default branches, kept for
+  the session). Only a candidate that is that parent becomes the base; its default branch on the
+  forge is the request's base, and the push repository's own default on the forge decides the
+  "push to the default branch?" question. No confirmation: the request opens on the push
+  repository, exactly as before.
+- **The client follows the confirmed record.** The repository, base branch, commit count (from
+  the candidate's local copy, unknown when it names another branch), the existing-PR lookup by
+  the fork owner's head, the recheck, the duplicate resolution and the PR text's base remote all
+  come from it. A request from the fork's default branch is offered when the parent lacks some
+  of its commits.
+- **The pin covers the base.** The open's `GitTarget` carries `base_repo`. On a parent, the daemon
+  opens only while the forge (cached) still names it the parent and a remote still fetches it;
+  otherwise it refuses, naming both repositories. No `base_repo` (an older client), or the push
+  repository: the push repository, as before.
+- **Only forges that take `owner:branch`.** GitHub, Gitea and Forgejo; the others report no
+  parent and refuse a cross-repository head rather than opening on the wrong repository.
 
-Rejected: asking the forge whether the push repository really is a fork of the base (the status
-is read without the network; a request into an unrelated repository is refused by the forge with
-its own message); preferring `upstream` over the push remote's fetch URL (a `pushurl` fork has no
-`upstream`, and its fetch URL is the clearest statement of the parent); offering a pull request
-from the fork's default branch (with `pushurl`, pushing `main` moves `origin/main`, the only local
-copy of the main project's branch, so the comparison would be against itself).
+Rejected: choosing the base from local remotes alone (round one of this change: an unrelated
+`upstream` or a collaborator's fork became the base); asking the forge in every status read (the
+status stays offline; the answer is cached per repository for the session); keeping `origin`
+first for pushes (it publishes to the main project when git would push to the fork).

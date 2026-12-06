@@ -24,8 +24,9 @@ import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
 import { ForgeApi, forgeLabel } from "@/features/forge/store";
 import { describeError, NO_MESSAGE } from "@/features/git-actions/chain";
-import { pullRequestBase } from "@/features/git-actions/logic";
+import { type ForgeContext, pullRequestBase } from "@/features/git-actions/logic";
 import { gitActionsApi, type PullRequestText } from "@/features/git-actions/store";
+import { loadForgeContext } from "@/features/git-actions/useGitRepoState";
 import type { ForgeRepoRef, GitThreadStatus, ThreadSummary } from "@/gen";
 import { getClient, pushToast } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
@@ -456,12 +457,19 @@ export function GitActionsDialog({
 export function CreatePullRequestDialog({
   summary,
   status,
+  forge: forgeAnswer,
   open,
   onOpenChange,
   onPushed,
 }: {
   summary: ThreadSummary;
   status: GitThreadStatus | null;
+  /**
+   * The forge's answer a chain decided with (a fork's confirmed main
+   * project). Without it, a status that nominates candidates asks the forge
+   * itself when the dialog opens.
+   */
+  forge?: ForgeContext;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onPushed?: () => void;
@@ -477,7 +485,26 @@ export function CreatePullRequestDialog({
   // the same record the git button decides from. A daemon without it falls
   // back to the first detected forge remote, as before.
   const target = status?.push_target ?? null;
-  const prBase = target ? pullRequestBase(target) : null;
+  const [asked, setAsked] = useState<ForgeContext | null>(null);
+  const hasCandidates = (target?.pr_candidates ?? []).length > 0;
+  useEffect(() => {
+    if (!open || forgeAnswer || !target || !hasCandidates) {
+      setAsked(null);
+      return;
+    }
+    let cancelled = false;
+    setAsked({ kind: "loading" });
+    void loadForgeContext(forgeApi(), target).then((context) => {
+      if (!cancelled) setAsked(context);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, forgeAnswer, target, hasCandidates]);
+  const context: ForgeContext = forgeAnswer ?? asked ?? { kind: "loading" };
+  /** Still asking the forge whether a fork's main project is the base. */
+  const confirming = !forgeAnswer && hasCandidates && (asked === null || asked.kind === "loading");
+  const prBase = target ? pullRequestBase(target, context) : null;
   const defaultBase = prBase ? (prBase.branch ?? "") : (status?.default_branch ?? "");
   const opening = useRef({ title: summary.title, base: defaultBase });
   opening.current = { title: summary.title, base: defaultBase };
@@ -508,10 +535,20 @@ export function CreatePullRequestDialog({
     setNoRemote(false);
   }, [open]);
 
-  const targetRepo = prBase?.repo ?? null;
+  // The forge's answer can land after the dialog opened: the base it names
+  // replaces the seeded one (before anyone could have typed a base, since
+  // the dialog cannot open a request while it is still asking).
+  useEffect(() => {
+    if (open && !confirming) setBase(opening.current.base);
+  }, [open, confirming]);
+  const targetRepo = confirming ? null : (prBase?.repo ?? null);
   const hasTarget = target !== null;
   useEffect(() => {
     if (!open) return;
+    if (confirming) {
+      setRepo(null);
+      return;
+    }
     if (hasTarget) {
       setRepo(targetRepo);
       setNoRemote(targetRepo === null);
@@ -534,7 +571,7 @@ export function CreatePullRequestDialog({
     return () => {
       cancelled = true;
     };
-  }, [open, summary.workspace_path, hasTarget, targetRepo]);
+  }, [open, summary.workspace_path, hasTarget, targetRepo, confirming]);
 
   const generate = async () => {
     setGenerating(true);
@@ -544,6 +581,8 @@ export function CreatePullRequestDialog({
       const text: PullRequestText = await api.generatePullRequest(
         summary.thread_id,
         base.trim() || null,
+        false,
+        prBase?.remote ?? null,
       );
       if (!text.title && !text.body) {
         setGenerationOff(true);

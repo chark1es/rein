@@ -39,6 +39,7 @@ import {
 import {
   buildMenuItems,
   CHAIN_LABEL,
+  type ForgeContext,
   forkBaseName,
   type GitChainAction,
   type GitMenuItem,
@@ -53,8 +54,8 @@ import {
 import { type GitActionsApi, gitActionsApi } from "./store";
 import { findOpenPullRequest, useGitRepoState } from "./useGitRepoState";
 
-/** A chain and the status it was decided from. */
-type Pinned = { action: GitChainAction; status: GitThreadStatus };
+/** A chain and the status and forge answer it was decided from. */
+type Pinned = { action: GitChainAction; status: GitThreadStatus; forge: ForgeContext };
 
 /** A failure stays up long enough to read what finished and what did not. */
 const FAILURE_TOAST_MS = 15_000;
@@ -130,7 +131,10 @@ export function GitActions({
   const [confirming, setConfirming] = useState<Pinned | null>(null);
   /** The chain the panel continues once the person writes a message. */
   const [panelChain, setPanelChain] = useState<Pinned | null>(null);
-  const [prDetails, setPrDetails] = useState<GitThreadStatus | null>(null);
+  const [prDetails, setPrDetails] = useState<{
+    status: GitThreadStatus;
+    forge: ForgeContext;
+  } | null>(null);
 
   const deps: ChainDeps = useMemo(
     () => ({
@@ -142,7 +146,8 @@ export function GitActions({
       commit: (id, message, includeUnstaged, expect) =>
         git.commit(id, message, includeUnstaged, null, expect),
       push: (id, setUpstream, expect) => git.push(id, setUpstream, expect),
-      generatePullRequest: (id, base) => git.generatePullRequest(id, base, true),
+      generatePullRequest: (id, base, baseRemote) =>
+        git.generatePullRequest(id, base, true, baseRemote),
       findOpenPr: (repo, branch, headOwner) =>
         findOpenPullRequest(forgeApi(), repo, branch, headOwner),
       openPr: (id, repo, title, body, base, expect) =>
@@ -251,7 +256,12 @@ export function GitActions({
   );
 
   const report = useCallback(
-    (action: GitChainAction, pinned: GitThreadStatus, outcome: ChainOutcome) => {
+    (
+      action: GitChainAction,
+      pinned: GitThreadStatus,
+      pinnedForge: ForgeContext,
+      outcome: ChainOutcome,
+    ) => {
       switch (outcome.kind) {
         case "done":
           announce(outcome.done);
@@ -270,12 +280,12 @@ export function GitActions({
         case "needs_message":
           // Nothing ran yet: the panel continues the same chain, from the
           // same status, once the person writes the message.
-          setPanelChain({ action, status: pinned });
+          setPanelChain({ action, status: pinned, forge: pinnedForge });
           onPanelOpenChange(true);
           return;
         case "needs_pr_details":
           announce(outcome.done);
-          setPrDetails(outcome.status);
+          setPrDetails({ status: outcome.status, forge: pinnedForge });
           return;
       }
     },
@@ -284,8 +294,9 @@ export function GitActions({
 
   /**
    * Runs `action` decided from `pinned` (the status the button showed when
-   * it was chosen); a confirmation or the panel hands the same status back,
-   * so a continuation never re-decides from a newer one.
+   * it was chosen) and `pinnedForge` (the forge's answer then, which names a
+   * fork's confirmed main project); a confirmation or the panel hands both
+   * back, so a continuation never re-decides from newer ones.
    */
   const runChain = useCallback(
     async (
@@ -295,13 +306,15 @@ export function GitActions({
         includeUnstaged?: boolean;
         confirmed?: boolean;
         pinned?: GitThreadStatus;
+        pinnedForge?: ForgeContext;
       } = {},
     ) => {
       if (running.current) return;
       const pinned = options.pinned ?? status;
+      const pinnedForge = options.pinnedForge ?? forge;
       if (!pinned) return;
-      if (!options.confirmed && pushesToDefaultBranch(pinned, action)) {
-        setConfirming({ action, status: pinned });
+      if (!options.confirmed && pushesToDefaultBranch(pinned, action, pinnedForge)) {
+        setConfirming({ action, status: pinned, forge: pinnedForge });
         return;
       }
       running.current = true;
@@ -312,6 +325,7 @@ export function GitActions({
             threadId,
             action,
             status: pinned,
+            forge: pinnedForge,
             ...(options.message ? { message: options.message } : {}),
             ...(options.includeUnstaged === undefined
               ? {}
@@ -320,23 +334,23 @@ export function GitActions({
           setPhase,
         );
         if (outcome.done.pr || outcome.done.existingPr) notifyThreadLinks(threadId);
-        report(action, pinned, outcome);
+        report(action, pinned, pinnedForge, outcome);
       } finally {
         running.current = false;
         setPhase(null);
         void refresh(true);
       }
     },
-    [deps, refresh, report, status, threadId],
+    [deps, forge, refresh, report, status, threadId],
   );
 
   const quick = resolveQuickAction(status, forge, statusError);
   const menuItems = buildMenuItems(status, forge, phase !== null);
   /** The main project a fork's pull request opens on, named in the labels. */
-  const intoRepo = forkBaseName(status);
+  const intoRepo = forkBaseName(forge);
 
   /** A chain's words; one that opens a pull request in a fork names the main project. */
-  const actionText = (label: QuickLabel, from: GitThreadStatus | null = status): string => {
+  const actionText = (label: QuickLabel, from: ForgeContext = forge): string => {
     const into = forkBaseName(from);
     if (into && (label === "commitPushPr" || label === "pushPr" || label === "createPr")) {
       return t(`gitButton.actionInto.${label}`, { repo: into });
@@ -352,7 +366,7 @@ export function GitActions({
     if (reason === "forgeElsewhere" && forge.kind === "none" && forge.pushRemote) {
       return t("gitButton.reason.forgeElsewhere", { remote: forge.pushRemote });
     }
-    const prBase = status?.push_target ? pullRequestBase(status.push_target) : null;
+    const prBase = status?.push_target ? pullRequestBase(status.push_target, forge) : null;
     const base =
       prBase?.branch && intoRepo
         ? `${intoRepo}:${prBase.branch}`
@@ -465,9 +479,8 @@ export function GitActions({
 
   const confirmBranch = confirming?.status.branch ?? "";
   // In a fork the push updates the fork's own default branch; say whose.
-  const confirmRepo = forkBaseName(confirming?.status ?? null)
-    ? confirming?.status.push_target?.repo
-    : null;
+  const confirmRepo =
+    confirming && forkBaseName(confirming.forge) ? confirming.status.push_target?.repo : null;
 
   if (!status && isNotARepository(statusError)) return null;
 
@@ -488,7 +501,7 @@ export function GitActions({
         {...(panelChain
           ? {
               chain: {
-                label: actionText(CHAIN_LABEL[panelChain.action], panelChain.status),
+                label: actionText(CHAIN_LABEL[panelChain.action], panelChain.forge),
                 notice: t("gitButton.needsMessage"),
                 openSettings: () => {
                   setPanelChain(null);
@@ -500,11 +513,17 @@ export function GitActions({
                   });
                 },
                 run: (message: string, includeUnstaged: boolean) => {
-                  const { action, status: pinned } = panelChain;
+                  const { action, status: pinned, forge: pinnedForge } = panelChain;
                   setPanelChain(null);
                   onPanelOpenChange(false);
                   // The quick action already asked about the default branch.
-                  void runChain(action, { message, includeUnstaged, confirmed: true, pinned });
+                  void runChain(action, {
+                    message,
+                    includeUnstaged,
+                    confirmed: true,
+                    pinned,
+                    pinnedForge,
+                  });
                 },
               },
             }
@@ -512,7 +531,8 @@ export function GitActions({
       />
       <CreatePullRequestDialog
         summary={summary}
-        status={prDetails}
+        status={prDetails?.status ?? null}
+        {...(prDetails ? { forge: prDetails.forge } : {})}
         open={prDetails !== null}
         onOpenChange={(open) => {
           if (!open) setPrDetails(null);
@@ -544,7 +564,11 @@ export function GitActions({
                 const pending = confirming;
                 setConfirming(null);
                 if (pending) {
-                  void runChain(pending.action, { confirmed: true, pinned: pending.status });
+                  void runChain(pending.action, {
+                    confirmed: true,
+                    pinned: pending.status,
+                    pinnedForge: pending.forge,
+                  });
                 }
               }}
             >

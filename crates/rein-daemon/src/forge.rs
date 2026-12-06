@@ -295,6 +295,10 @@ pub struct ForgeService {
     /// Repository write ownership, keyed by forge and repository, cached for
     /// [`WRITE_OWNERSHIP_TTL`] because every issue read and write asks.
     owned_repos: Mutex<HashMap<String, (bool, std::time::Instant)>>,
+    /// What the forge said about a repository (default branch, fork parent),
+    /// kept for the session: the git button asks on every forge refresh, and
+    /// a fork's parent does not change under a running daemon.
+    repo_infos: Mutex<HashMap<String, rein_protocol::ForgeRepoInfo>>,
     requests_per_minute: u32,
 }
 
@@ -323,6 +327,7 @@ impl ForgeService {
             poller: Mutex::new(None),
             flows: Mutex::new(HashMap::new()),
             owned_repos: Mutex::new(HashMap::new()),
+            repo_infos: Mutex::new(HashMap::new()),
             requests_per_minute,
         });
         service.start_poller();
@@ -722,6 +727,43 @@ impl ForgeService {
         .unwrap_or(false)
     }
 
+    /// What the forge says about one repository: its default branch and,
+    /// for a fork, its parent. A successful answer is kept for the session.
+    pub async fn repo_info(
+        &self,
+        account_id: Option<&str>,
+        repo: &ForgeRepoRef,
+    ) -> Result<rein_protocol::ForgeRepoInfo, ForgeServiceError> {
+        if let Some(known) = self.cached_repo_info(repo) {
+            return Ok(known);
+        }
+        let (_account, client) = self.resolve_client(account_id, repo)?;
+        self.repo_info_with(client.as_ref(), repo).await
+    }
+
+    /// [`Self::repo_info`] through `client`, sharing the session cache.
+    pub(crate) async fn repo_info_with(
+        &self,
+        client: &dyn Forge,
+        repo: &ForgeRepoRef,
+    ) -> Result<rein_protocol::ForgeRepoInfo, ForgeServiceError> {
+        if let Some(known) = self.cached_repo_info(repo) {
+            return Ok(known);
+        }
+        let info = client.repo_info(repo).await?;
+        if let Ok(mut cache) = self.repo_infos.lock() {
+            cache.insert(repo_info_key(repo), info.clone());
+        }
+        Ok(info)
+    }
+
+    fn cached_repo_info(&self, repo: &ForgeRepoRef) -> Option<rein_protocol::ForgeRepoInfo> {
+        self.repo_infos
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(&repo_info_key(repo)).cloned())
+    }
+
     /// Lists PRs for one repository.
     pub async fn list_prs(
         &self,
@@ -1118,16 +1160,26 @@ impl ForgeService {
         draft: bool,
         expect: &rein_protocol::GitTarget,
     ) -> Result<ForgePullRequest, ForgeServiceError> {
-        let plan = {
+        let pinned = {
             let workspace = workspace.to_path_buf();
             let expect = expect.clone();
             let hosts = self.hosts.clone();
-            tokio::task::spawn_blocking(move || {
-                pinned_open(&workspace, repo.as_ref(), &expect, &hosts)
-            })
-            .await
-            .map_err(|error| ForgeServiceError::Local(format!("git check failed: {error}")))??
+            tokio::task::spawn_blocking(move || pinned_workspace(&workspace, &expect, &hosts))
+                .await
+                .map_err(|error| ForgeServiceError::Local(format!("git check failed: {error}")))??
         };
+        // A request on the parent needs the forge to say, again, that it is
+        // the parent; the session cache makes that free after the first ask.
+        let info = if pinned.wants_parent(expect) {
+            let (_account, client) = self.resolve_client(None, &pinned.push_repo)?;
+            Some(
+                self.repo_info_with(client.as_ref(), &pinned.push_repo)
+                    .await?,
+            )
+        } else {
+            None
+        };
+        let plan = decide_open(&pinned, repo.as_ref(), expect, info.as_ref())?;
         let (account, client) = self.resolve_client(None, &plan.repo)?;
         let pr = self
             .open_pr_until(
@@ -1541,35 +1593,60 @@ impl ForgeService {
     }
 }
 
+/// The session cache key of one repository: forge, host, and the owner and
+/// name without case, as the forges compare them.
+fn repo_info_key(repo: &ForgeRepoRef) -> String {
+    format!(
+        "{:?}|{}|{}/{}",
+        repo.forge,
+        repo.base_url.trim_end_matches('/').to_ascii_lowercase(),
+        repo.owner.to_ascii_lowercase(),
+        repo.repo.to_ascii_lowercase()
+    )
+}
+
+/// The workspace side of a pinned open, read offline: where the branch is
+/// pushed, and the remotes that may hold its main project.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PinnedWorkspace {
+    /// The remote the branch is pushed to before the open.
+    pub push_remote: String,
+    /// The repository that remote's push URL names.
+    pub push_repo: ForgeRepoRef,
+    /// Remotes whose fetch URL names another repository on the same forge.
+    pub candidates: Vec<rein_protocol::GitPrCandidate>,
+}
+
+impl PinnedWorkspace {
+    /// Whether the pin asks for a request on another repository than the push
+    /// repository, which only the forge can confirm.
+    pub fn wants_parent(&self, expect: &rein_protocol::GitTarget) -> bool {
+        expect
+            .base_repo
+            .as_ref()
+            .is_some_and(|base| !crate::git_actions::same_repo(base, &self.push_repo))
+    }
+}
+
 /// Where a pinned chain's pull request opens and from which branch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PinnedOpen {
     /// The remote the branch is pushed to before the open.
     pub push_remote: String,
-    /// The repository the request opens on: the main project for a fork,
+    /// The repository the request opens on: the confirmed parent for a fork,
     /// else the push repository.
     pub repo: ForgeRepoRef,
     /// The fork the branch lives in, when it is not `repo`.
     pub head_repo: Option<ForgeRepoRef>,
 }
 
-/// Decides a pinned open from the workspace as it is now, refusing it when
-/// the workspace no longer matches the pin.
-///
-/// The branch, push remote and push URL are checked as for every pinned
-/// write. The push target is then resolved again: its push repository is
-/// where the branch is published, and its `pr_base` (a fork's main project)
-/// or else the push repository is where the request opens. A pin that names
-/// the request's repository (`base_repo`) must still match it, so a changed
-/// `upstream` refuses the open instead of sending it elsewhere. A pin from a
-/// client older than `base_repo` opens on the push repository, as it always
-/// did. The repository the client asked for must be the one chosen.
-pub(crate) fn pinned_open(
+/// Reads the workspace for a pinned open, refusing it when the branch, push
+/// remote or push URL moved (the same check as every pinned write).
+pub(crate) fn pinned_workspace(
     workspace: &Path,
-    asked: Option<&ForgeRepoRef>,
     expect: &rein_protocol::GitTarget,
     hosts: &ForgeHosts,
-) -> Result<PinnedOpen, ForgeServiceError> {
+) -> Result<PinnedWorkspace, ForgeServiceError> {
     let push_remote = expect.push_remote.clone().ok_or_else(|| {
         ForgeError::InvalidRequest("a pull request needs the remote its branch is pushed to".into())
     })?;
@@ -1588,48 +1665,89 @@ pub(crate) fn pinned_open(
             target.url
         ))
     })?;
-    let base_repo = target
-        .pr_base
-        .as_ref()
-        .map(|pr_base| pr_base.repo.clone())
-        .unwrap_or_else(|| push_repo.clone());
-    let repo = match &expect.base_repo {
-        Some(pinned) if !crate::git_actions::same_repo(pinned, &base_repo) => {
-            return Err(ForgeError::Conflict(format!(
-                "a pull request from {} would now open on {}, not {}, so nothing was pushed or opened; run the action again to use the new repository",
-                expect.branch,
-                base_repo.full_name(),
-                pinned.full_name(),
-            ))
-            .into());
+    Ok(PinnedWorkspace {
+        push_remote,
+        push_repo,
+        candidates: target.pr_candidates,
+    })
+}
+
+/// Decides where a pinned open goes.
+///
+/// A pin that names no repository, or the push repository, opens on the push
+/// repository, exactly as before forks were routed. A pin that names another
+/// repository opens there only while the forge still says it is the push
+/// repository's parent (`info`) and a remote still fetches it; anything else
+/// is refused, so a changed upstream or a fork relationship the forge does not
+/// confirm never sends the request somewhere else. The repository the client
+/// asked for must be the one chosen.
+pub(crate) fn decide_open(
+    pinned: &PinnedWorkspace,
+    asked: Option<&ForgeRepoRef>,
+    expect: &rein_protocol::GitTarget,
+    info: Option<&rein_protocol::ForgeRepoInfo>,
+) -> Result<PinnedOpen, ForgeServiceError> {
+    use crate::git_actions::same_repo;
+    let push_repo = &pinned.push_repo;
+    let repo = match expect.base_repo.as_ref() {
+        Some(base) if !same_repo(base, push_repo) => {
+            let parent = info.and_then(|info| info.parent.as_ref());
+            if !parent.is_some_and(|parent| same_repo(&parent.repo, base)) {
+                return Err(ForgeError::Conflict(format!(
+                    "{} is not a fork of {} on the forge ({}), so nothing was pushed or opened; run the action again",
+                    push_repo.full_name(),
+                    base.full_name(),
+                    parent.map_or_else(
+                        || "the forge names no parent".to_owned(),
+                        |parent| format!("its parent is {}", parent.repo.full_name())
+                    ),
+                ))
+                .into());
+            }
+            if !pinned
+                .candidates
+                .iter()
+                .any(|candidate| same_repo(&candidate.repo, base))
+            {
+                return Err(ForgeError::Conflict(format!(
+                    "a pull request from {} would now open on {}, not {}: no remote of this workspace fetches {} any more, so nothing was pushed or opened; run the action again",
+                    expect.branch,
+                    push_repo.full_name(),
+                    base.full_name(),
+                    base.full_name(),
+                ))
+                .into());
+            }
+            base.clone()
         }
-        Some(_) => base_repo,
-        None => push_repo.clone(),
+        _ => push_repo.clone(),
     };
     if let Some(asked) = asked
-        && !crate::git_actions::same_repo(asked, &repo)
+        && !same_repo(asked, &repo)
     {
-        let message = if crate::git_actions::same_repo(&repo, &push_repo) {
+        let message = if same_repo(&repo, push_repo) {
             format!(
-                "{} is not where {} pushes ({push_remote} pushes to {}); nothing was pushed or opened",
+                "{} is not where {} pushes ({} pushes to {}); nothing was pushed or opened",
                 asked.full_name(),
                 expect.branch,
+                pinned.push_remote,
                 push_repo.full_name(),
             )
         } else {
             format!(
-                "{} is not where a pull request from {} opens ({push_remote} pushes to the fork {}, and the request opens on {}); nothing was pushed or opened",
+                "{} is not where a pull request from {} opens ({} pushes to the fork {}, and the request opens on {}); nothing was pushed or opened",
                 asked.full_name(),
                 expect.branch,
+                pinned.push_remote,
                 push_repo.full_name(),
                 repo.full_name(),
             )
         };
         return Err(ForgeError::Conflict(message).into());
     }
-    let head_repo = (!crate::git_actions::same_repo(&repo, &push_repo)).then_some(push_repo);
+    let head_repo = (!same_repo(&repo, push_repo)).then(|| push_repo.clone());
     Ok(PinnedOpen {
-        push_remote,
+        push_remote: pinned.push_remote.clone(),
         repo,
         head_repo,
     })

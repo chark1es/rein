@@ -1,4 +1,10 @@
-import type { ForgePrSummary, ForgeRepoRef, GitPushTarget, GitThreadStatus } from "@/gen";
+import type {
+  ForgePrSummary,
+  ForgeRepoInfo,
+  ForgeRepoRef,
+  GitPushTarget,
+  GitThreadStatus,
+} from "@/gen";
 
 /**
  * What the git button does, decided from the workspace's live state.
@@ -44,8 +50,42 @@ export type ForgeContext =
   | { kind: "no_account"; repo: ForgeRepoRef }
   /** The lookup failed; its message is shown where a PR action would be. */
   | { kind: "error"; repo: ForgeRepoRef | null; message: string }
-  /** Ready: `openPr` is the open pull request for this branch, when one exists. */
-  | { kind: "ready"; repo: ForgeRepoRef; openPr: ForgePrSummary | null };
+  /**
+   * Ready: `repo` is where a pull request opens and `openPr` the open request
+   * for this branch there, when one exists. `base` is the main project the
+   * forge confirmed the push repository was forked from (the request then
+   * opens there, from the fork's branch); `pushDefault` is the push
+   * repository's own default branch as the forge reports it. Both are absent
+   * when the forge was not asked (no candidate remote) or confirmed nothing.
+   */
+  | {
+      kind: "ready";
+      repo: ForgeRepoRef;
+      openPr: ForgePrSummary | null;
+      base?: ConfirmedBase | null;
+      pushDefault?: string | null;
+    };
+
+/**
+ * A fork's main project, confirmed by the forge: the push repository's
+ * parent, fetched by one of the status's `pr_candidates`.
+ */
+export type ConfirmedBase = {
+  /** The parent repository; the request opens here. */
+  repo: ForgeRepoRef;
+  /** The parent's default branch on the forge: the request's base. */
+  branch: string | null;
+  /** The remote that fetches the parent, for the base-side comparison. */
+  remote: string;
+  /** The fork's owner: the request's head is `headOwner:branch`. */
+  headOwner: string;
+  /**
+   * Commits `HEAD` has that the parent's default branch lacks, from the
+   * remote's local copy; `null` when that copy is missing or names another
+   * branch than the forge's default.
+   */
+  aheadOfDefault: number | null;
+};
 
 /** Words for the button, as keys under `dialogs:gitButton.action`. */
 export type QuickLabel =
@@ -119,40 +159,83 @@ export function pushTarget(status: GitThreadStatus): GitPushTarget | null {
 }
 
 /**
- * Where a pull request from this branch opens, as the daemon resolved it:
- * the main project and its default branch when the push repository is a
- * fork of it (`push_target.pr_base`), else the push repository and the push
- * remote's default branch. `headOwner` is the fork's owner when the request
- * comes from another repository (its head is `owner:branch`), else `null`.
+ * Where a pull request from this branch opens: the forge-confirmed main
+ * project and its default branch for a fork (`forge.base`), else the push
+ * repository and the push remote's default branch. `headOwner` is the
+ * fork's owner when the request comes from another repository (its head is
+ * `owner:branch`), else `null`; `remote` is the remote whose copy of the
+ * base the branch is compared with (`null`: the push remote).
  */
 export type PullRequestBase = {
   repo: ForgeRepoRef | null;
   branch: string | null;
   headOwner: string | null;
+  remote: string | null;
   /** Commits the base branch lacks, when known. */
   aheadOfDefault: number | null;
 };
 
-export function pullRequestBase(target: GitPushTarget): PullRequestBase {
-  const base = target.pr_base ?? null;
+/** The forge-confirmed main project, when the forge confirmed one. */
+export function confirmedBase(forge: ForgeContext): ConfirmedBase | null {
+  return forge.kind === "ready" ? (forge.base ?? null) : null;
+}
+
+export function pullRequestBase(target: GitPushTarget, forge: ForgeContext): PullRequestBase {
+  const base = confirmedBase(forge);
   if (base) {
     return {
       repo: base.repo,
-      branch: base.default_branch,
-      headOwner: target.repo?.owner ?? null,
-      // Without a local copy of the main project's branch, the fork's own
-      // default branch is the closest count rein has.
-      aheadOfDefault:
-        typeof base.ahead_of_default === "number"
-          ? base.ahead_of_default
-          : (target.ahead_of_default ?? null),
+      branch: base.branch,
+      headOwner: base.headOwner,
+      remote: base.remote,
+      // Unknown stays unknown: the fork's own count says nothing about
+      // what the main project lacks.
+      aheadOfDefault: base.aheadOfDefault,
     };
   }
   return {
     repo: target.repo ?? null,
     branch: target.default_branch,
     headOwner: null,
+    remote: null,
     aheadOfDefault: target.ahead_of_default ?? null,
+  };
+}
+
+/** Whether two references name the same repository (owner and name without case). */
+export function sameRepo(a: ForgeRepoRef, b: ForgeRepoRef): boolean {
+  return (
+    a.forge === b.forge &&
+    a.base_url.replace(/\/+$/, "").toLowerCase() === b.base_url.replace(/\/+$/, "").toLowerCase() &&
+    a.owner.toLowerCase() === b.owner.toLowerCase() &&
+    a.repo.toLowerCase() === b.repo.toLowerCase()
+  );
+}
+
+/**
+ * The main project a fork's pull request opens on, when the forge confirms
+ * it: the push repository's parent (from `ForgeRepoInfo`) that one of the
+ * status's candidate remotes fetches. Local configuration alone never makes a
+ * base: an `upstream` may be unrelated, and a branch's remote may be a
+ * collaborator's fork.
+ */
+export function confirmBase(target: GitPushTarget, info: ForgeRepoInfo): ConfirmedBase | null {
+  const parent = info.parent;
+  const push = target.repo;
+  if (!parent || !push) return null;
+  const candidate = (target.pr_candidates ?? []).find((known) => sameRepo(known.repo, parent.repo));
+  if (!candidate) return null;
+  return {
+    repo: parent.repo,
+    branch: parent.default_branch,
+    remote: candidate.remote,
+    headOwner: push.owner,
+    // The local count is against the remote's own idea of its default;
+    // when that is another branch than the forge's, it is not this count.
+    aheadOfDefault:
+      candidate.default_branch !== null && candidate.default_branch === parent.default_branch
+        ? candidate.ahead_of_default
+        : null,
   };
 }
 
@@ -161,18 +244,42 @@ export function pullRequestBase(target: GitPushTarget): PullRequestBase {
  * there rather than on the repository it is pushed to; the button, menu and
  * dialog name it ("Create PR into acme/parent"). `null` otherwise.
  */
-export function forkBaseName(status: GitThreadStatus | null): string | null {
-  const base = status?.push_target?.pr_base ?? null;
+export function forkBaseName(forge: ForgeContext): string | null {
+  const base = confirmedBase(forge);
   return base ? `${base.repo.owner}/${base.repo.repo}` : null;
 }
 
 /**
- * Whether the checked-out branch is the push remote's default branch: in a
- * fork, the fork's own default branch, which is what a push would update.
+ * The push repository's own default branch: what the forge reports, when it
+ * was asked, else the push remote's `HEAD`. With `pushurl` the remote's
+ * `HEAD` is the fetch repository's default, which is not the fork's.
  */
-export function onDefaultBranch(status: GitThreadStatus): boolean {
+export function pushDefaultBranch(target: GitPushTarget, forge: ForgeContext): string | null {
+  const reported = forge.kind === "ready" ? (forge.pushDefault ?? null) : null;
+  return reported ?? target.default_branch;
+}
+
+/**
+ * Whether the checked-out branch is the push repository's default branch,
+ * which a push would update directly.
+ */
+export function onDefaultBranch(
+  status: GitThreadStatus,
+  forge: ForgeContext = { kind: "loading" },
+): boolean {
   const target = pushTarget(status);
-  return target !== null && target.default_branch === target.branch;
+  return target !== null && pushDefaultBranch(target, forge) === target.branch;
+}
+
+/**
+ * Whether the default branch rules out a pull request: on the push
+ * repository's default branch, unless a confirmed main project lacks some of
+ * its commits (`alice:main` into `acme/parent:main` is a real request).
+ */
+function blockedOnDefault(status: GitThreadStatus, forge: ForgeContext): boolean {
+  if (!onDefaultBranch(status, forge)) return false;
+  const base = confirmedBase(forge);
+  return !(base && (base.aheadOfDefault ?? 0) > 0);
 }
 
 /**
@@ -194,7 +301,7 @@ export function openPullRequest(forge: ForgeContext): ForgePrSummary | null {
  * no request already open for the branch, and a branch that is not the base.
  */
 export function canOpenPullRequest(status: GitThreadStatus, forge: ForgeContext): boolean {
-  return forge.kind === "ready" && forge.openPr === null && !onDefaultBranch(status);
+  return forge.kind === "ready" && forge.openPr === null && !blockedOnDefault(status, forge);
 }
 
 /**
@@ -202,9 +309,10 @@ export function canOpenPullRequest(status: GitThreadStatus, forge: ForgeContext)
  * lacks (the main project's for a fork, else the push remote's default),
  * else (no default known) those its own remote branch lacks, else unknown.
  */
-function commitsForPullRequest(target: GitPushTarget): number | null {
-  const ahead = pullRequestBase(target).aheadOfDefault;
+function commitsForPullRequest(target: GitPushTarget, forge: ForgeContext): number | null {
+  const ahead = pullRequestBase(target, forge).aheadOfDefault;
   if (typeof ahead === "number") return ahead;
+  if (confirmedBase(forge)) return null;
   return target.remote_branch_exists ? target.ahead : null;
 }
 
@@ -227,7 +335,10 @@ export function resolveQuickAction(
   // A chain that could end in a pull request waits for the forge's answer
   // rather than offering a shorter chain that silently skips the request.
   const forgePending =
-    target !== null && forge.kind === "loading" && !onDefaultBranch(status) && target.behind === 0;
+    target !== null &&
+    forge.kind === "loading" &&
+    !onDefaultBranch(status, forge) &&
+    target.behind === 0;
 
   if (hasChanges(status)) {
     // Behind the remote branch the push lands on, a push would be rejected;
@@ -243,7 +354,7 @@ export function resolveQuickAction(
 
   // A pull request needs commits the default branch lacks; a push of commits
   // the base already has (a branch reset to main) is only a push.
-  const commits = commitsForPullRequest(target);
+  const commits = commitsForPullRequest(target, forge);
   const prWorthIt = prPossible && (commits ?? 1) > 0;
 
   if (!target.remote_branch_exists) {
@@ -314,7 +425,7 @@ export function buildMenuItems(
     if (target === null) return noRemoteReason(status);
     if (target.behind > 0) return "behind";
     if (target.remote_branch_exists && target.ahead === 0) return "nothingToPush";
-    if (!target.remote_branch_exists && commitsForPullRequest(target) === 0) {
+    if (!target.remote_branch_exists && commitsForPullRequest(target, forge) === 0) {
       return "nothingToPush";
     }
     return null;
@@ -338,9 +449,9 @@ export function buildMenuItems(
     if (forge.kind === "none") return forge.pushRemote ? "forgeElsewhere" : "noForge";
     if (forge.kind === "no_account") return "noAccount";
     if (forge.kind === "error") return "forgeError";
-    if (onDefaultBranch(status)) return "onDefault";
+    if (blockedOnDefault(status, forge)) return "onDefault";
     if (target.behind > 0) return "behind";
-    if ((commitsForPullRequest(target) ?? 1) === 0) return "noCommits";
+    if ((commitsForPullRequest(target, forge) ?? 1) === 0) return "noCommits";
     return null;
   })();
   // Creating a request pushes first when the remote lacks the branch's
@@ -358,8 +469,9 @@ export function buildMenuItems(
 export function pushesToDefaultBranch(
   status: GitThreadStatus | null,
   action: GitChainAction,
+  forge: ForgeContext = { kind: "loading" },
 ): boolean {
-  return status !== null && onDefaultBranch(status) && CHAIN_STEPS[action].includes("push");
+  return status !== null && onDefaultBranch(status, forge) && CHAIN_STEPS[action].includes("push");
 }
 
 /**

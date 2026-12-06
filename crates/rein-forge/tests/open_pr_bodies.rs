@@ -473,3 +473,69 @@ async fn gitea_filters_a_forks_branch_by_the_head_repository_owner() {
         vec![2]
     );
 }
+
+/// GitHub's repository object names a fork's parent and both default
+/// branches; a repository that is not a fork has no parent.
+#[tokio::test]
+async fn github_repo_info_reads_the_fork_parent_and_both_default_branches() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/repos/alice/widget"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "widget",
+            "owner": {"login": "alice"},
+            "fork": true,
+            "default_branch": "trunk",
+            "parent": {"name": "widget", "owner": {"login": "acme"}, "default_branch": "main"},
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/repos/acme/widget"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "widget",
+            "owner": {"login": "acme"},
+            "fork": false,
+            "default_branch": "main",
+        })))
+        .mount(&server)
+        .await;
+    let client = GitHubClient::new(&server.uri(), "token", 120).unwrap();
+    let fork = fork_of(ForgeKind::GitHub, &server.uri());
+    let info = client.repo_info(&fork).await.unwrap();
+    assert_eq!(info.default_branch.as_deref(), Some("trunk"));
+    let parent = info.parent.expect("a parent");
+    assert_eq!(parent.repo, repo(ForgeKind::GitHub, &server.uri()));
+    assert_eq!(parent.default_branch.as_deref(), Some("main"));
+    let plain = client
+        .repo_info(&repo(ForgeKind::GitHub, &server.uri()))
+        .await
+        .unwrap();
+    assert_eq!(plain.parent, None);
+}
+
+/// Gitea's repository object has the same shape.
+#[tokio::test]
+async fn gitea_repo_info_reads_the_fork_parent() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/repos/alice/widget"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "widget",
+            "owner": {"login": "alice"},
+            "fork": true,
+            "default_branch": "main",
+            "parent": {"name": "widget", "owner": {"login": "acme"}, "default_branch": "main"},
+        })))
+        .mount(&server)
+        .await;
+    let client = GiteaClient::new(ForgeKind::Gitea, &server.uri(), "token", 120).unwrap();
+    let info = client
+        .repo_info(&fork_of(ForgeKind::Gitea, &server.uri()))
+        .await
+        .unwrap();
+    assert_eq!(
+        info.parent.map(|parent| parent.repo),
+        Some(repo(ForgeKind::Gitea, &server.uri()))
+    );
+}

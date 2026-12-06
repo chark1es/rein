@@ -8,7 +8,13 @@ import type {
   GitThreadStatus,
 } from "@/gen";
 
-import { CHAIN_STEPS, type GitChainAction, type GitStep, pullRequestBase } from "./logic";
+import {
+  CHAIN_STEPS,
+  type ForgeContext,
+  type GitChainAction,
+  type GitStep,
+  pullRequestBase,
+} from "./logic";
 
 /**
  * Runs one git chain end to end: commit with a generated message, push with
@@ -24,8 +30,8 @@ import { CHAIN_STEPS, type GitChainAction, type GitStep, pullRequestBase } from 
  * no longer matches (a branch switched while the message was being written,
  * an upstream moved to another remote), so a chain decided for `feature`
  * never commits or pushes `main`, and its pull request opens on the
- * repository it pushed to, or, from a fork, on the main project it was
- * decided for.
+ * repository it pushed to, or, from a fork, on the main project the forge
+ * confirmed when it was decided.
  */
 
 /** What the button shows while a chain runs. */
@@ -51,9 +57,11 @@ export type ChainDeps = {
     expect: GitTarget,
   ): Promise<GitCommitResult>;
   push(threadId: string, setUpstream: boolean, expect: GitTarget): Promise<GitPushResult>;
+  /** `baseRemote` is the remote whose copy of `base` is compared (a fork's main project). */
   generatePullRequest(
     threadId: string,
     base: string,
+    baseRemote: string | null,
   ): Promise<{ title: string; body: string; fallback?: boolean }>;
   /**
    * The pull request already open on `repo` for `branch`, asked right before
@@ -83,6 +91,12 @@ export type ChainInput = {
    * the pin on every write.
    */
   status: GitThreadStatus;
+  /**
+   * The forge's answer the chain was chosen with: a fork's confirmed main
+   * project, if any, is where the request opens. Absent: the push
+   * repository, as for any branch.
+   */
+  forge?: ForgeContext;
   /** A message the person wrote; generated when absent. */
   message?: string;
   /** Stage tracked changes and new files first. The button always does. */
@@ -205,7 +219,9 @@ export async function runGitChain(
   if (steps.includes("pr")) {
     // The main project for a fork (head `owner:branch`), else the push
     // repository and its remote's default branch.
-    const prBase = pushTarget ? pullRequestBase(pushTarget) : null;
+    const prBase = pushTarget
+      ? pullRequestBase(pushTarget, input.forge ?? { kind: "loading" })
+      : null;
     const repo = prBase?.repo ?? null;
     const base = prBase?.branch ?? null;
     const headOwner = prBase?.headOwner ?? null;
@@ -216,7 +232,7 @@ export async function runGitChain(
     onPhase("generating_pr");
     let text: { title: string; body: string; fallback?: boolean };
     try {
-      text = await deps.generatePullRequest(input.threadId, base);
+      text = await deps.generatePullRequest(input.threadId, base, prBase?.remote ?? null);
     } catch (cause) {
       return { kind: "failed", step: "pr", error: describeError(cause), done };
     }
