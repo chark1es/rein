@@ -1121,6 +1121,12 @@ pub enum ClientRequest {
     /// for example `192.168.1.20:47810`; they are empty while the listener is
     /// off or failed to bind.
     GetNetworkAccess,
+    /// Read the daemon's own link to rein-connect: whether it is up and since
+    /// when, when the next attempt is due and why the last one failed.
+    ///
+    /// A daemon older than this request answers it as unknown; a client then
+    /// shows nothing rather than a guess.
+    GetRelayStatus,
     /// Turn the dedicated network listener on or off.
     ///
     /// Enabling binds `<wildcard>:<network port>` (default `47810`) and serves
@@ -2265,6 +2271,7 @@ impl ClientRequest {
             | Self::ScanSessionImports { .. }
             | Self::SessionImportStatus { .. }
             | Self::GetNetworkAccess
+            | Self::GetRelayStatus
             | Self::ListDirectDevices
             | Self::ListTextGenerators
             | Self::GetTextGenerationSettings
@@ -3061,6 +3068,7 @@ mod tests {
             // Reading the listener state is harmless; changing it, or opening
             // a pairing window that admits a device, is administrative.
             (ClientRequest::GetNetworkAccess, View),
+            (ClientRequest::GetRelayStatus, View),
             (ClientRequest::SetNetworkAccess { enabled: true }, Admin),
             (
                 ClientRequest::CreateDirectPairing {

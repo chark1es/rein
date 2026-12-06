@@ -928,6 +928,11 @@ pub enum ResponseBody {
         /// Newest first. An entry stays until the host confirms or rejects it.
         confirmations: Vec<crate::connect::PairingConfirmation>,
     },
+    /// The daemon's own link to rein-connect.
+    RelayStatus {
+        /// Where the link stands.
+        status: crate::RelayLinkStatus,
+    },
     /// The daemon's dedicated network listener and what a device would dial.
     NetworkAccess {
         /// Whether the persisted setting is on. A bind failure leaves this

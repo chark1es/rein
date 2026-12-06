@@ -661,6 +661,10 @@ impl DaemonBuilder {
             Arc::clone(&connect),
             Arc::clone(&devices),
         );
+        // The relay connector and its companions follow this client's stored
+        // session, so they run whether or not the daemon was signed in at
+        // start (ADR-090).
+        let connect_client = Arc::clone(&connect);
 
         // The skill registry lives beside the journal and is shared by every
         // client of this daemon. Skills always get the connect client, signed
@@ -950,6 +954,7 @@ impl DaemonBuilder {
             skills,
             secure,
             remote,
+            connect: connect_client,
             devices,
             mcp,
             outside,
@@ -991,6 +996,9 @@ pub struct Daemon {
     skills: Arc<rein_skills::SkillsService>,
     secure: Option<Arc<SecureService>>,
     remote: Option<Arc<RemoteState>>,
+    /// The connect client, signed in or not: the relay connector, presence
+    /// and usage sync follow its stored session.
+    connect: Arc<ConnectClient>,
     devices: Arc<DeviceRegistry>,
     mcp: Arc<McpService>,
     /// Outside-agent OAuth and its MCP endpoint.
@@ -1312,6 +1320,7 @@ impl Daemon {
             text_generation: Arc::clone(&self.text_generation),
             guest: Arc::clone(&self.guest),
             alerts: Arc::clone(&self.alerts),
+            relay: Arc::clone(&self.relay_dialer),
             schedules: Arc::clone(&self.schedules),
             memory: Arc::clone(&self.memory),
         };
@@ -1374,32 +1383,33 @@ impl Daemon {
             Arc::clone(&self.meter),
             self.hosts.local_id().as_str().to_owned(),
         )));
-        if let Some(remote) = &remote {
-            remote_tasks.push(tokio::spawn(usage_sync_loop(
-                Arc::clone(&self.meter),
-                Arc::clone(&remote.client),
-            )));
-        }
-        if let Some(remote) = &remote
-            && let Some(service) = &secure
-        {
+        // These follow the stored connect session instead of a snapshot taken
+        // at start: a `reind login` after the daemon started brings the relay
+        // up within seconds, and a `reind logout` takes it down (ADR-090).
+        // Each skips its work while signed out.
+        remote_tasks.push(tokio::spawn(usage_sync_loop(
+            Arc::clone(&self.meter),
+            Arc::clone(&self.connect),
+        )));
+        if let Some(service) = &secure {
             remote_tasks.push(tokio::spawn(crate::remote::peers::run_peer_sync(
-                Arc::clone(&remote.client),
+                Arc::clone(&self.connect),
                 mcp.peers(),
-                Arc::clone(&remote.devices),
+                Arc::clone(&devices),
                 Arc::clone(&self.hosts),
             )));
             remote_tasks.push(tokio::spawn(crate::remote::run_relay(
                 state.clone(),
                 Arc::clone(service),
-                Arc::clone(&remote.client),
-                Arc::clone(&remote.devices),
+                Arc::clone(&self.connect),
+                Arc::clone(&devices),
                 Arc::clone(&self.relay_dialer),
             )));
             remote_tasks.push(tokio::spawn(publish_presence(
                 state.clone(),
-                Arc::clone(&remote.client),
+                Arc::clone(&self.connect),
                 config.clone(),
+                self.relay_dialer.watch_reconnects(),
             )));
         }
 
@@ -1756,6 +1766,8 @@ async fn usage_sync_loop(meter: Arc<rein_meter::MeterHub>, client: Arc<ConnectCl
     let mut failing = false;
     loop {
         ticker.tick().await;
+        // Pick up a `reind login` or `reind logout` made by another process.
+        client.reload_credentials();
         if !client.is_logged_in() {
             continue;
         }
@@ -1804,31 +1816,89 @@ async fn usage_sync_loop(meter: Arc<rein_meter::MeterHub>, client: Arc<ConnectCl
 
 /// Reports hosts and address candidates, then keeps presence fresh.
 ///
-/// The first tick fires immediately so a freshly started daemon appears online
-/// as soon as the relay connects. A failure is only logged: connect may be
-/// restarting, and the next tick retries.
-async fn publish_presence(state: AppState, client: Arc<ConnectClient>, config: Config) {
+/// Hosts go out every minute and on every relay reconnect. Addresses follow
+/// [`crate::remote::network::republish_addresses`]: a network change reaches
+/// connect within seconds. A failure is only logged: connect may be
+/// restarting, and the next round retries. Nothing is sent while signed out.
+async fn publish_presence(
+    state: AppState,
+    client: Arc<ConnectClient>,
+    config: Config,
+    reconnects: tokio::sync::watch::Receiver<u64>,
+) {
+    let port = Arc::new(DaemonAddresses {
+        client: Arc::clone(&client),
+        config,
+    });
+    let addresses = tokio::spawn(crate::remote::network::republish_addresses(
+        port,
+        reconnects.clone(),
+    ));
+    // Aborting this task (daemon shutdown) must stop the address loop too.
+    let _addresses = AbortOnDrop(addresses);
+    let mut reconnects = reconnects;
+    let mut watching = true;
     let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        ticker.tick().await;
+        tokio::select! {
+            _ = ticker.tick() => {}
+            changed = reconnects.changed(), if watching => watching = changed.is_ok(),
+        }
+        if !client.is_logged_in() {
+            continue;
+        }
         let hosts = machine_hosts(&state.hosts);
         if let Err(error) = client.update_hosts(hosts).await {
             tracing::debug!(%error, "could not publish hosts to connect");
         }
-        let relay = client
+    }
+}
+
+/// Aborts a task when dropped.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// The daemon's real interfaces and connect, for the address publisher.
+struct DaemonAddresses {
+    client: Arc<ConnectClient>,
+    config: Config,
+}
+
+impl DaemonAddresses {
+    fn relay_url(&self) -> Option<String> {
+        self.client
             .credentials()
-            .map(|credentials| credentials.connect_url);
+            .map(|credentials| credentials.connect_url)
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::remote::network::AddressPort for DaemonAddresses {
+    fn signed_in(&self) -> bool {
+        self.client.is_logged_in()
+    }
+
+    fn fingerprint(&self) -> Vec<String> {
+        crate::remote::network::address_fingerprint(&self.config, self.relay_url().as_deref())
+    }
+
+    async fn addresses(&self) -> Vec<String> {
         // Address discovery may run the tailscale CLI, which blocks.
-        let addresses = {
-            let config = config.clone();
-            tokio::task::spawn_blocking(move || advertised_addresses(&config, relay.as_deref()))
-                .await
-                .unwrap_or_default()
-        };
-        if let Err(error) = client.update_addresses(addresses).await {
-            tracing::debug!(%error, "could not publish addresses to connect");
-        }
+        let config = self.config.clone();
+        let relay = self.relay_url();
+        tokio::task::spawn_blocking(move || advertised_addresses(&config, relay.as_deref()))
+            .await
+            .unwrap_or_default()
+    }
+
+    async fn publish(&self, addresses: Vec<String>) -> anyhow::Result<()> {
+        self.client.update_addresses(addresses).await
     }
 }
 

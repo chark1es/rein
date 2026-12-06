@@ -1,0 +1,125 @@
+//! The daemon's own link to rein-connect, as Settings → Remote shows it.
+//!
+//! The daemon keeps one WebSocket to the relay so other devices can reach it
+//! (ADR-010). This module is the read-only report of that link: whether it is
+//! up and since when, when the next attempt is due, and why the last one
+//! failed. Reasons are closed codes, never error text: a dial error can carry
+//! the relay URL, whose query string holds an access token.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+/// Where the daemon's relay link stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum RelayLinkState {
+    /// This daemon runs without the secure transport, so it never joins the
+    /// relay.
+    Off,
+    /// No rein-connect session is stored; `reind login` starts the link
+    /// without a restart.
+    NotSignedIn,
+    /// rein-connect refused the stored session (the refresh token is invalid
+    /// or this computer was removed). The daemon stops retrying until the
+    /// computer is signed in again.
+    SignedOut,
+    /// Dialling, or waiting for the next attempt.
+    Connecting,
+    /// The socket is up and the relay has been heard from recently.
+    Connected,
+}
+
+/// Why the last relay attempt or connection ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum RelayLinkError {
+    /// The relay could not be reached (DNS, TCP or TLS failed).
+    Unreachable,
+    /// The relay did not answer the dial in time.
+    Timeout,
+    /// The relay answered the upgrade with an error status.
+    Refused,
+    /// Nothing arrived from the relay for two ping intervals, so the socket
+    /// was treated as dead.
+    Silent,
+    /// The relay closed the socket.
+    Closed,
+    /// The relay closed the socket because it is restarting (close code 1012).
+    Restarting,
+    /// The access token could not be refreshed for a reason other than a
+    /// refused session, usually a network failure.
+    RefreshFailed,
+}
+
+/// The daemon's relay link, for `GetRelayStatus`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct RelayLinkStatus {
+    /// Where the link stands.
+    pub state: RelayLinkState,
+    /// When the current socket came up, while `connected`.
+    #[serde(default)]
+    #[ts(optional)]
+    pub connected_since: Option<DateTime<Utc>>,
+    /// When the next attempt is due, while `connecting` and waiting.
+    #[serde(default)]
+    #[ts(optional)]
+    pub next_retry_at: Option<DateTime<Utc>>,
+    /// Why the last attempt or connection ended, when one did.
+    #[serde(default)]
+    #[ts(optional)]
+    pub last_error: Option<RelayLinkError>,
+    /// HTTP status of a refused upgrade, when `last_error` is `refused`.
+    #[serde(default)]
+    #[ts(optional)]
+    pub http_status: Option<u16>,
+    /// Failed attempts since the link was last up for long enough to count as
+    /// stable.
+    #[serde(default)]
+    pub attempts: u32,
+}
+
+impl RelayLinkStatus {
+    /// A status with only a state.
+    pub fn new(state: RelayLinkState) -> Self {
+        Self {
+            state,
+            connected_since: None,
+            next_retry_at: None,
+            last_error: None,
+            http_status: None,
+            attempts: 0,
+        }
+    }
+}
+
+impl Default for RelayLinkStatus {
+    fn default() -> Self {
+        Self::new(RelayLinkState::Off)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_minimal_status_round_trips_and_older_payloads_still_parse() {
+        let status = RelayLinkStatus::new(RelayLinkState::NotSignedIn);
+        let json = serde_json::to_value(&status).expect("serialise");
+        assert_eq!(json["state"], "not_signed_in");
+        // A payload carrying only the state (what a minimal daemon would send)
+        // fills every optional field with its default.
+        let parsed: RelayLinkStatus =
+            serde_json::from_str(r#"{"state":"connecting"}"#).expect("parse minimal payload");
+        assert_eq!(parsed.state, RelayLinkState::Connecting);
+        assert_eq!(parsed.attempts, 0);
+        assert!(parsed.last_error.is_none());
+    }
+
+    #[test]
+    fn reasons_use_stable_snake_case_codes() {
+        let json = serde_json::to_string(&RelayLinkError::RefreshFailed).expect("serialise");
+        assert_eq!(json, "\"refresh_failed\"");
+    }
+}

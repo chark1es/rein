@@ -85,6 +85,17 @@ impl ConnectStatusError {
     pub fn status(&self) -> reqwest::StatusCode {
         self.status
     }
+
+    /// An answer as `decode` would build it, for tests elsewhere in the crate.
+    #[cfg(test)]
+    pub(crate) fn for_test(status: u16, code: Option<&str>) -> Self {
+        Self {
+            what: "test".to_owned(),
+            status: reqwest::StatusCode::from_u16(status).expect("a valid status"),
+            code: code.map(str::to_owned),
+            body: String::new(),
+        }
+    }
 }
 
 impl std::fmt::Display for ConnectStatusError {

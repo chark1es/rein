@@ -237,6 +237,101 @@ pub fn advertised_addresses(config: &Config, relay_url: Option<&str>) -> Vec<Str
     out
 }
 
+/// How often the address publisher compares what the list depends on.
+///
+/// The comparison is cheap (an interface listing and a settings file), so a
+/// changed Wi-Fi network or a tailnet coming up reaches connect within
+/// seconds instead of at the next minute.
+pub const ADDRESS_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How often the list is published even when nothing changed, as before.
+pub const ADDRESS_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// What the advertised list depends on, cheap enough to read every few
+/// seconds: the interface addresses, the network-access switch and the relay.
+///
+/// The full list may run the tailscale CLI, so it is only rebuilt when this
+/// changes or the refresh is due.
+pub fn address_fingerprint(config: &Config, relay_url: Option<&str>) -> Vec<String> {
+    let mut fingerprint: Vec<String> = interface_addresses()
+        .into_iter()
+        .map(|ip| ip.to_string())
+        .collect();
+    fingerprint.push(format!("network:{}", config.network_access_enabled()));
+    fingerprint.push(format!("relay:{}", relay_url.unwrap_or_default()));
+    fingerprint
+}
+
+/// Where the address publisher reads from and publishes to. The daemon wires
+/// the real interfaces and connect; tests use a table.
+#[async_trait::async_trait]
+pub trait AddressPort: Send + Sync {
+    /// Whether there is a session to publish with.
+    fn signed_in(&self) -> bool;
+    /// See [`address_fingerprint`].
+    fn fingerprint(&self) -> Vec<String>;
+    /// The full advertised list.
+    async fn addresses(&self) -> Vec<String>;
+    /// Publishes the list to connect.
+    async fn publish(&self, addresses: Vec<String>) -> anyhow::Result<()>;
+}
+
+/// Keeps connect's address list for this machine current.
+///
+/// Every [`ADDRESS_CHECK_INTERVAL`] it compares the fingerprint; a change, a
+/// relay reconnect or the [`ADDRESS_REFRESH_INTERVAL`] rebuilds the list, and
+/// a list that differs from the last published one (or a due refresh) is
+/// published. A failed publish is retried at the next change, reconnect or
+/// refresh rather than every few seconds against a connect that is down.
+pub async fn republish_addresses(
+    port: std::sync::Arc<dyn AddressPort>,
+    mut reconnects: tokio::sync::watch::Receiver<u64>,
+) {
+    let mut ticker = tokio::time::interval(ADDRESS_CHECK_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut fingerprint: Option<Vec<String>> = None;
+    let mut published: Option<Vec<String>> = None;
+    let mut refreshed: Option<tokio::time::Instant> = None;
+    let mut watching = true;
+    loop {
+        let reconnected = tokio::select! {
+            _ = ticker.tick() => false,
+            changed = reconnects.changed(), if watching => {
+                // A dialer that is gone leaves only the timer.
+                watching = changed.is_ok();
+                watching
+            }
+        };
+        if !port.signed_in() {
+            // Signing in again publishes at once.
+            fingerprint = None;
+            published = None;
+            refreshed = None;
+            continue;
+        }
+        let now = tokio::time::Instant::now();
+        let current = port.fingerprint();
+        let due = refreshed.is_none_or(|at| now.duration_since(at) >= ADDRESS_REFRESH_INTERVAL);
+        let changed = fingerprint.as_ref() != Some(&current);
+        if !(changed || due || reconnected) {
+            continue;
+        }
+        fingerprint = Some(current);
+        let addresses = port.addresses().await;
+        if !(due || reconnected) && published.as_ref() == Some(&addresses) {
+            continue;
+        }
+        refreshed = Some(now);
+        match port.publish(addresses.clone()).await {
+            Ok(()) => published = Some(addresses),
+            Err(error) => {
+                published = None;
+                tracing::debug!(%error, "could not publish addresses to connect");
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

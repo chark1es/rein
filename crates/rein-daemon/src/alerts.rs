@@ -13,6 +13,11 @@
 //! `working` transition is published once per turn start, not for the events
 //! inside the turn, so an Android Live Update is not refreshed per token or
 //! tool call (ADR-053).
+//!
+//! An alert that cannot be handed to the relay because the socket is down is
+//! not lost: the latest one per thread waits in a small outbox (at most
+//! [`OUTBOX_LIMIT`] threads, each for at most [`OUTBOX_TTL`]) and is sent once
+//! when the relay reconnects (ADR-090).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -23,8 +28,15 @@ use rein_protocol::{
     AgentActivity, AgentAlertSettings, AgentAlertState, Event, ThreadId, ThreadSummary, TurnId,
     TurnStatus,
 };
-use tokio::sync::{Mutex, RwLock, broadcast};
+use tokio::sync::{Mutex, RwLock, broadcast, watch};
 use tokio::task::JoinHandle;
+use tokio::time::{Duration, Instant};
+
+/// How many threads may have an alert waiting for the relay.
+pub const OUTBOX_LIMIT: usize = 50;
+
+/// How long an alert may wait for the relay before it is too stale to send.
+pub const OUTBOX_TTL: Duration = Duration::from_secs(600);
 
 use crate::journal::WireEvent;
 use crate::threads::ThreadManager;
@@ -257,6 +269,12 @@ pub fn approval_state(kind: rein_protocol::ApprovalKind) -> AgentAlertState {
 pub trait ActivityPublisher: Send + Sync {
     /// Publishes one activity; false means the relay is not connected.
     async fn publish(&self, activity: AgentActivity) -> bool;
+
+    /// Changes each time the relay reconnects, so held alerts can be sent.
+    /// `None` means there is nothing to wait for.
+    fn reconnects(&self) -> Option<watch::Receiver<u64>> {
+        None
+    }
 }
 
 #[async_trait::async_trait]
@@ -264,6 +282,16 @@ impl ActivityPublisher for crate::remote::RelayDialer {
     async fn publish(&self, activity: AgentActivity) -> bool {
         self.publish_activity(activity)
     }
+
+    fn reconnects(&self) -> Option<watch::Receiver<u64>> {
+        Some(self.watch_reconnects())
+    }
+}
+
+/// An alert waiting for the relay.
+struct HeldAlert {
+    activity: AgentActivity,
+    held_at: Instant,
 }
 
 /// Where an alert reads the thread's title and project from.
@@ -345,7 +373,12 @@ pub struct AgentAlertService {
     /// thread on a switched-off host alerts no one (ADR-057).
     hosts: Option<Arc<crate::hosts::HostInventory>>,
     published: Mutex<HashMap<ThreadId, ThreadAlerts>>,
+    /// The latest alert per thread that the relay could not take, oldest
+    /// first by `held_at`. Every send goes through this lock, so a flush and
+    /// a fresh publish for the same thread can never interleave.
+    outbox: Mutex<HashMap<ThreadId, HeldAlert>>,
     watcher: Mutex<Option<JoinHandle<()>>>,
+    flusher: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl std::fmt::Debug for AgentAlertService {
@@ -371,7 +404,9 @@ impl AgentAlertService {
             worktree_roots,
             hosts: None,
             published: Mutex::new(HashMap::new()),
+            outbox: Mutex::new(HashMap::new()),
             watcher: Mutex::new(None),
+            flusher: Mutex::new(None),
         }
     }
 
@@ -392,12 +427,14 @@ impl AgentAlertService {
         let settings = self.settings.set(AgentAlertSettings { enabled }).await?;
         if !enabled {
             self.published.lock().await.clear();
+            self.outbox.lock().await.clear();
         }
         Ok(settings)
     }
 
     /// Starts the one observation loop. Repeated calls are ignored.
     pub async fn start(self: &Arc<Self>) {
+        self.start_flusher().await;
         let mut slot = self.watcher.lock().await;
         if slot.is_some() {
             return;
@@ -418,6 +455,95 @@ impl AgentAlertService {
                 }
             }
         }));
+    }
+
+    /// Sends held alerts each time the relay reconnects.
+    async fn start_flusher(self: &Arc<Self>) {
+        let mut slot = self.flusher.lock().await;
+        if slot.is_some() {
+            return;
+        }
+        let Some(mut reconnects) = self.publisher.reconnects() else {
+            return;
+        };
+        // The service holds this task's handle, so the task holds the service
+        // weakly: dropping the service ends the loop at its next wake.
+        let service = Arc::downgrade(self);
+        *slot = Some(tokio::spawn(async move {
+            while reconnects.changed().await.is_ok() {
+                let Some(service) = service.upgrade() else {
+                    return;
+                };
+                service.flush().await;
+            }
+        }));
+    }
+
+    /// Sends every held alert that is still fresh, oldest first.
+    ///
+    /// Each is removed once the relay takes it, so a later reconnect never
+    /// sends it again; the first refusal stops the flush and keeps the rest.
+    pub async fn flush(&self) {
+        let mut outbox = self.outbox.lock().await;
+        if outbox.is_empty() {
+            return;
+        }
+        if !self.settings.get().await.enabled {
+            outbox.clear();
+            return;
+        }
+        let now = Instant::now();
+        outbox.retain(|_, held| now.duration_since(held.held_at) < OUTBOX_TTL);
+        let mut waiting: Vec<(ThreadId, Instant)> = outbox
+            .iter()
+            .map(|(thread, held)| (thread.clone(), held.held_at))
+            .collect();
+        waiting.sort_by_key(|(_, held_at)| *held_at);
+        for (thread, _) in waiting {
+            let Some(held) = outbox.get(&thread) else {
+                continue;
+            };
+            let state = held.activity.state;
+            if !self.publisher.publish(held.activity.clone()).await {
+                return;
+            }
+            outbox.remove(&thread);
+            self.published
+                .lock()
+                .await
+                .entry(thread)
+                .or_default()
+                .published = Some(state);
+        }
+    }
+
+    /// How many alerts wait for the relay.
+    pub async fn held(&self) -> usize {
+        self.outbox.lock().await.len()
+    }
+
+    /// Keeps an alert the relay could not take, replacing an older one for
+    /// the same thread; past [`OUTBOX_LIMIT`] the oldest thread's is dropped.
+    fn hold(outbox: &mut HashMap<ThreadId, HeldAlert>, activity: AgentActivity) {
+        let now = Instant::now();
+        outbox.retain(|_, held| now.duration_since(held.held_at) < OUTBOX_TTL);
+        outbox.insert(
+            activity.thread_id.clone(),
+            HeldAlert {
+                activity,
+                held_at: now,
+            },
+        );
+        while outbox.len() > OUTBOX_LIMIT {
+            let Some(oldest) = outbox
+                .iter()
+                .min_by_key(|(_, held)| held.held_at)
+                .map(|(thread, _)| thread.clone())
+            else {
+                break;
+            };
+            outbox.remove(&oldest);
+        }
     }
 
     /// Handles one thread event.
@@ -665,7 +791,8 @@ impl AgentAlertService {
 
     /// Publishes one transition if the switch is on and it is new.
     ///
-    /// Returns whether it was handed to the relay.
+    /// Returns whether it was handed to the relay. One the relay could not
+    /// take is held and sent when it reconnects.
     pub async fn publish(
         &self,
         thread: &ActivityThread,
@@ -693,9 +820,21 @@ impl AgentAlertService {
             at,
             transition: uuid::Uuid::now_v7().to_string(),
         };
-        if !self.publisher.publish(activity).await {
+        let mut outbox = self.outbox.lock().await;
+        if outbox
+            .get(&thread.id)
+            .is_some_and(|held| held.activity.state == state)
+        {
+            // The same transition already waits for the relay.
             return false;
         }
+        if !self.publisher.publish(activity.clone()).await {
+            Self::hold(&mut outbox, activity);
+            return false;
+        }
+        // Anything older for this thread is superseded by what was just sent.
+        outbox.remove(&thread.id);
+        drop(outbox);
         self.published
             .lock()
             .await

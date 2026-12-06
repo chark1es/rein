@@ -132,6 +132,8 @@ pub struct AppState {
     pub guest: Arc<crate::guest::GuestService>,
     /// Phone alerts published through Connect while switched on (ADR-051).
     pub alerts: Arc<crate::alerts::AgentAlertService>,
+    /// The daemon's relay socket: peer dialling and the link status.
+    pub relay: Arc<crate::remote::RelayDialer>,
     /// Scheduled tasks and webhook automations.
     pub schedules: Arc<crate::schedules::ScheduleService>,
     /// Cross-harness memory (ADR-085).
