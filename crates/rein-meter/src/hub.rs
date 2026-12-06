@@ -203,26 +203,26 @@ fn row_members(merges: &ModelMerges, row: &str) -> Vec<String> {
         .collect()
 }
 
-/// Refuses a change built from rows that changed since it was built.
+/// Why a change built from rows that changed since it was shown is refused.
+fn changed_since(row: &str) -> PriceError {
+    PriceError::Changed(format!(
+        "the row {row} changed since it was shown; nothing was changed"
+    ))
+}
+
+/// Refuses a change built from rows that changed since they were shown,
+/// before the change itself is checked, so a stale view is told so rather
+/// than given a rule error about rows it never saw:
 ///
 /// - every row in `seen` must hold exactly the members the sender saw (an
 ///   empty list: no such row);
 /// - every named model now in a row must be in one of those rows, so a model
-///   the sender saw on its own has not been merged elsewhere meanwhile;
-/// - the change may move only the models it names, besides a model joining
-///   or leaving the row named after it (the rules do that by themselves), so
-///   it never dissolves or empties a row through a member it did not see.
+///   the sender saw on its own has not been merged elsewhere meanwhile.
 pub fn check_seen_rows(
     current: &ModelMerges,
-    next: &ModelMerges,
     named: &std::collections::BTreeSet<String>,
     seen: &SeenRows,
 ) -> Result<(), PriceError> {
-    let changed = |row: &str| {
-        PriceError::Changed(format!(
-            "the row {row} changed on another device since; nothing was changed"
-        ))
-    };
     for (row, members) in seen {
         let row = row.trim();
         let mut members: Vec<String> = members
@@ -232,7 +232,7 @@ pub fn check_seen_rows(
         members.sort();
         members.dedup();
         if row_members(current, row) != members {
-            return Err(changed(row));
+            return Err(changed_since(row));
         }
     }
     let rows: std::collections::BTreeSet<&str> = seen.keys().map(|row| row.trim()).collect();
@@ -240,14 +240,31 @@ pub fn check_seen_rows(
         if let Some(row) = current.get(model)
             && !rows.contains(row.as_str())
         {
-            return Err(changed(row));
+            return Err(changed_since(row));
         }
     }
+    Ok(())
+}
+
+/// Refuses a conditional change whose plan would move a model it does not
+/// name, so it does exactly what was asked (an Undo exactly its inverse).
+/// The one exception is a row's namesake leaving because its row dissolves;
+/// a namesake that would join (it started running since) is refused, and a
+/// change that means it to join names it.
+pub fn check_plan_moves_only_named(
+    current: &ModelMerges,
+    next: &ModelMerges,
+    named: &std::collections::BTreeSet<String>,
+) -> Result<(), PriceError> {
     for (model, change) in merge_delta(current, next) {
-        let own = |row: &Option<String>| row.as_deref() == Some(model.as_str());
-        if !named.contains(&model) && !own(&change.before) && !own(&change.after) {
+        if named.contains(&model) {
+            continue;
+        }
+        let dissolving_namesake =
+            change.before.as_deref() == Some(model.as_str()) && change.after.is_none();
+        if !dissolving_namesake {
             let row = change.before.or(change.after).unwrap_or(model);
-            return Err(changed(&row));
+            return Err(changed_since(&row));
         }
     }
     Ok(())
@@ -363,8 +380,8 @@ impl MeterHub {
     /// before anything is saved. Totals and prices are not affected.
     ///
     /// `seen` makes the change conditional on the rows it was built from
-    /// (see [`check_seen_rows`]); a change built from rows another device
-    /// changed since saves nothing. Returns the saved settings and what
+    /// (see [`check_seen_rows`]) and on doing exactly what it names (see
+    /// [`check_plan_moves_only_named`]); otherwise it saves nothing. Returns the saved settings and what
     /// changed for each model, rows dissolved or joined by the rules
     /// included, both read under the same lock as the save, so the change
     /// can be undone exactly.
@@ -380,9 +397,13 @@ impl MeterHub {
             .keys()
             .map(|model| model.trim().to_owned())
             .collect();
-        let next = plan_model_merges(&current, changes, &ran)?;
+        // A stale view is told so before any rule is checked.
         if let Some(seen) = &seen {
-            check_seen_rows(&current, &next, &named, seen)?;
+            check_seen_rows(&current, &named, seen)?;
+        }
+        let next = plan_model_merges(&current, changes, &ran)?;
+        if seen.is_some() {
+            check_plan_moves_only_named(&current, &next, &named)?;
         }
         self.inner.store.replace_model_merges(&next).await?;
         let delta = merge_delta(&current, &next);
@@ -1490,7 +1511,11 @@ mod tests {
             .await
             .expect("other row");
         let (after, delta) = hub
-            .set_model_merges(merge(&[("b", Some("a"))]), seen(&[("a", &[])]))
+            // A conditional change names the namesake it means to join.
+            .set_model_merges(
+                merge(&[("a", Some("a")), ("b", Some("a"))]),
+                seen(&[("a", &[])]),
+            )
             .await
             .expect("merge");
         // The namesake joined by the rules is part of what changed.
@@ -1538,6 +1563,60 @@ mod tests {
             3,
             "c stays in the row; nothing was saved"
         );
+    }
+
+    #[tokio::test]
+    async fn an_undo_does_exactly_its_inverse_even_when_a_namesake_starts_running() {
+        let hub = MeterHub::in_memory().await.expect("hub");
+        hub.set_model_merges(merge(&[("a", Some("X")), ("b", Some("X"))]), None)
+            .await
+            .expect("row X, named after no model");
+        let (after, delta) = hub
+            .set_model_merges(
+                merge(&[("a", None), ("b", None)]),
+                seen(&[("X", &["a", "b"])]),
+            )
+            .await
+            .expect("unmerge");
+        let (undo, condition) = undo_of(&delta, &after.merged);
+        // A model called X runs for the first time before the Undo.
+        record_model(&hub, "r1", "X", 1.0).await;
+        assert!(matches!(
+            hub.set_model_merges(undo, condition).await,
+            Err(PriceError::Changed(_))
+        ));
+        assert!(
+            hub.usage_prices(true)
+                .await
+                .expect("prices")
+                .merged
+                .is_empty(),
+            "the Undo did not merge X in"
+        );
+        // Unconditional, the rules still put a namesake in its row.
+        let (joined, _) = hub
+            .set_model_merges(merge(&[("a", Some("X")), ("b", Some("X"))]), None)
+            .await
+            .expect("plain merge");
+        assert_eq!(joined.merged.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_stale_view_is_told_so_before_any_rule() {
+        let hub = MeterHub::in_memory().await.expect("hub");
+        // Another device made row b of b and c.
+        hub.set_model_merges(merge(&[("b", Some("b")), ("c", Some("b"))]), None)
+            .await
+            .expect("other row");
+        // This page saw a and b on their own; the plan would also break the
+        // chain rule (b is a row's name), but the stale view comes first.
+        let stale = hub
+            .set_model_merges(
+                merge(&[("a", Some("X")), ("b", Some("X"))]),
+                seen(&[("X", &[])]),
+            )
+            .await;
+        assert!(matches!(stale, Err(PriceError::Changed(_))), "{stale:?}");
     }
 
     #[tokio::test]
