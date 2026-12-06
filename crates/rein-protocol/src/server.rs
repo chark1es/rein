@@ -361,6 +361,11 @@ pub enum ResponseBody {
         /// The planned method and whether file restore is available.
         plan: crate::RewindPlan,
     },
+    /// This machine's Labs switch for git actions.
+    GitSettings {
+        /// The saved settings.
+        settings: crate::git_actions::GitSettings,
+    },
     /// This machine's Labs switches for rewinding.
     RewindSettings {
         /// Current settings.
@@ -596,6 +601,11 @@ pub enum ResponseBody {
         page: u32,
         /// Another page exists.
         has_more: bool,
+    },
+    /// What the forge says about one repository.
+    ForgeRepoInfo {
+        /// The answer.
+        info: crate::forge::ForgeRepoInfo,
     },
     /// One pull request.
     ForgePr {

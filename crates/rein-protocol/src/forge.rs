@@ -66,6 +66,14 @@ impl ForgeKind {
         }
     }
 
+    /// Whether the forge's API opens a pull request from a branch in another
+    /// repository (a fork) as `owner:branch`. GitLab, Bitbucket Cloud and
+    /// Azure DevOps name the source repository differently, and rein does not
+    /// open cross-repository requests there.
+    pub fn opens_pr_from_fork(self) -> bool {
+        matches!(self, Self::GitHub | Self::Gitea | Self::Forgejo)
+    }
+
     /// Parses a slug or display name.
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
@@ -270,6 +278,12 @@ pub enum ForgePrFilter {
     ByBranch {
         /// Source branch name.
         branch: String,
+        /// Owner of the repository the branch lives in, for a request from
+        /// a fork (`alice` in `alice:feature`). `None` means the listed
+        /// repository's own owner.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        owner: Option<String>,
     },
 }
 
@@ -723,6 +737,27 @@ pub struct ForgeCommits {
     pub truncated: bool,
 }
 
+/// What the forge says about one repository: the facts a fork's pull
+/// request needs, which no local git configuration can prove.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ForgeRepoInfo {
+    /// The repository described.
+    pub repo: ForgeRepoRef,
+    /// Its default branch on the forge.
+    pub default_branch: Option<String>,
+    /// The repository it was forked from, when the forge says it is a fork.
+    pub parent: Option<ForgeRepoParent>,
+}
+
+/// The repository a fork was made from, as the forge reports it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ForgeRepoParent {
+    /// The parent repository.
+    pub repo: ForgeRepoRef,
+    /// The parent's default branch, which a pull request from the fork targets.
+    pub default_branch: Option<String>,
+}
+
 /// A title/body pair for a new pull request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ForgeNewPr {
@@ -732,6 +767,12 @@ pub struct ForgeNewPr {
     pub body: String,
     /// Source branch, already pushed.
     pub head: String,
+    /// The repository `head` lives in when it is not the one the request
+    /// opens on (a fork). GitHub, Gitea and Forgejo send `owner:branch`;
+    /// the other forges refuse it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub head_repo: Option<ForgeRepoRef>,
     /// Target branch.
     pub base: String,
     /// Open as a draft. GitHub, Bitbucket and Azure DevOps carry a draft field;
@@ -1014,6 +1055,7 @@ mod tests {
     fn filter_is_internally_tagged() {
         let value = serde_json::to_value(ForgePrFilter::ByBranch {
             branch: "rein/fix".into(),
+            owner: None,
         })
         .unwrap();
         assert_eq!(value["type"], "by_branch");

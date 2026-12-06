@@ -168,6 +168,7 @@
   "pullRequest": {
     "title": "创建拉取请求",
     "repo": "{{forge}} 上的 {{repo}}。守护进程会在需要时推送分支。",
+    "repoFromFork": "在 {{forge}} 上的 {{repo}} 中打开，来源为 {{head}}。需要时，守护进程会先把分支推送到你的复刻。",
     "looking": "正在查找代码托管平台的远程…",
     "noRemote": "这个工作区没有配置受支持的代码托管平台的远程。",
     "titleField": "标题",
@@ -197,6 +198,11 @@
       "createPr": "创建 PR",
       "viewPr": "查看 PR"
     },
+    "actionInto": {
+      "commitPushPr": "提交、推送并向 {{repo}} 创建 PR",
+      "pushPr": "推送并向 {{repo}} 创建 PR",
+      "createPr": "向 {{repo}} 创建 PR"
+    },
     "phase": {
       "generating_message": "正在撰写提交信息…",
       "committing": "正在提交…",
@@ -223,7 +229,8 @@
       "commit": "提交…",
       "push": "推送",
       "pr": "创建拉取请求",
-      "view_pr": "查看拉取请求"
+      "view_pr": "查看拉取请求",
+      "prInto": "向 {{repo}} 创建拉取请求"
     },
     "reason": {
       "busy": "有 git 操作正在运行。",
@@ -259,7 +266,9 @@
     "confirm": {
       "title": "推送到 {{branch}}？",
       "body": "{{branch}} 是仓库的默认分支。此操作会直接推送到该分支，不经过拉取请求。",
-      "continue": "推送到 {{branch}}"
+      "continue": "推送到 {{branch}}",
+      "bodyFork": "{{branch}} 是你的复刻 {{repo}} 的默认分支。此操作会直接推送到该分支，不经过拉取请求。",
+      "bodyUnknown": "rein 无法确认 {{repo}} 的默认分支，{{branch}} 可能就是它。此操作会直接推送到该分支，不经过拉取请求。"
     },
     "alreadyOpen": "{{ref}} 已经打开。"
   },

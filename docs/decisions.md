@@ -4602,3 +4602,84 @@ Rejected: hiding the alias only in the UI (the label was the only place its reso
 pre-selecting a level rein chose when the CLI names none (a guessed default is a hard-coded
 one).
 
+## ADR-082: A fork's pull request opens on the parent the forge confirms (Labs); pushes follow git
+
+**Status:** Accepted. Fork routing ships behind a Labs switch, off by default; the push rules ship
+for everyone.
+
+In a fork (`origin` fetches `acme/parent` and pushes to `alice/fork`, through `pushurl` or a
+separate remote), the one-click chain opened the request inside the fork. GitHub's own flow opens
+it on the main project from `alice:feature` into `acme/parent:main`.
+
+- **The push honours explicit choices and git's `simple` rule.** An explicit
+  `branch.<name>.pushRemote` or `remote.pushDefault` wins (rein used to prefer `origin`, which
+  pushed to the main project when `pushRemote` named the fork); a value that is not a remote,
+  `.` included, is refused. The branch's own remote is used implicitly only where `simple` would
+  use it (it tracks the same-name branch there); otherwise `origin` as before, so the
+  `gh repo fork` layout (`feature` cut from `upstream/main`) pushes to the fork. A push re-points
+  an upstream on the same remote (`origin/main` to `origin/feature`, as before) and never moves
+  one off another remote, which had moved the push target under the chain's own pin.
+- **Readiness is the push repository's.** With `pushurl`, the push remote's refs mirror the fetch
+  repository; the status marks them `counts_unknown`, and the client never reads them as behind:
+  the daemon's push probe decides. Unknown is never safe: while the forge has not answered, a
+  request to another repository is off, the dialog will not open one, and every push asks first
+  until the fork's own default branch is known.
+- **The base is a parent the forge confirms.** Local configuration cannot prove a fork: an
+  `upstream` may be unrelated, a branch's remote may be a collaborator's fork, and with `pushurl`
+  the remote's `HEAD` is the fetch repository's default, not the fork's. The status therefore
+  only nominates `pr_candidates` (remotes whose fetch URL names another repository on the same
+  forge and host), offline. The forge step that already looks up the open request asks once
+  about the push repository (`ForgeRepoInfo`: `fork`, `parent`, both default branches, kept for
+  the session). Only a candidate that is that parent becomes the base; its default branch on the
+  forge is the request's base, and the push repository's own default on the forge decides the
+  "push to the default branch?" question. No confirmation: the request opens on the push
+  repository, exactly as before.
+- **The client follows the confirmed record.** The repository, base branch, commit count (from
+  the candidate's local copy, unknown when it names another branch), the existing-PR lookup by
+  the fork owner's head, the recheck, the duplicate resolution and the PR text's base remote all
+  come from it. A request from the fork's default branch is offered when the parent lacks some
+  of its commits.
+- **The pin covers the base.** The open's `GitTarget` carries `base_repo`. On a parent, the daemon
+  opens only while the forge (cached) still names it the parent and a remote still fetches it;
+  otherwise it refuses, naming both repositories. No `base_repo` (an older client), or the push
+  repository: the push repository, as before.
+- **Only forges that take `owner:branch`.** GitHub, Gitea and Forgejo; the others report no
+  parent and refuse a cross-repository head rather than opening on the wrong repository.
+
+- **Fork routing is Labs-only for now.** Settings → Labs → **Open fork pull requests in the main
+  project** (`GitSettings.fork_prs`, `<data_dir>/git-settings.json`) is off by default. Off: the
+  status carries no `pr_candidates` and no `counts_unknown`, so the client never asks
+  `ForgeRepoInfo`, never confirms a base and never says "into …"; the pull request opens on the
+  push repository exactly as ADR-077 describes, and the daemon refuses a pin whose `base_repo`
+  differs from the push repository. The push precedence and upstream rules above are git-compat
+  fixes and apply either way. Three council rounds left races specific to split remotes; those
+  are the follow-ups below, and fixing them is the condition for leaving Labs.
+- **Unknown counts need two forge repositories.** `counts_unknown` is set only when the push
+  remote's fetch and push URLs both name forge repositories and they differ; split https/ssh
+  URLs, an unknown host or a mirror path are not a fork, and marking them made every push ask.
+
+Follow-ups before it leaves Labs:
+
+- After `alice:main` is pushed on a split remote (`pushurl`), git moves
+  `refs/remotes/origin/main` to the fork's commit, so the parent's count reads
+  zero and **Create PR** greys out. Compare against a fetch-only parent ref or
+  ask the forge for the comparison.
+- **Create PR** can push the fork's default branch without the confirmation:
+  the guard only looks at chains with an explicit push step, and the open
+  pushes first. Confirm once the push probe says a write is needed.
+- An open pull request plus new local commits on a split remote shows
+  **View PR** and offers no push.
+- Without a confirmed parent, the base on a split remote is the fetch
+  repository's default; use the push repository's (`pushDefaultBranch`).
+- The repository-info cache lives for the daemon session; give it a TTL, or
+  cache only the parent.
+- A same-forge collaborator remote makes the pull request depend on the
+  repository-info lookup (acceptable while it is in Labs).
+- GitHub's existing-request lookup for a fork in the parent's own
+  organisation (`acme:feature`) cannot tell `acme/fork`'s branch from
+  `acme/parent`'s; match the head repository client-side.
+
+Rejected: choosing the base from local remotes alone (round one of this change: an unrelated
+`upstream` or a collaborator's fork became the base); asking the forge in every status read (the
+status stays offline; the answer is cached per repository for the session); keeping `origin`
+first for pushes (it publishes to the main project when git would push to the fork).

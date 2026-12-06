@@ -17,6 +17,8 @@ vi.mock("@/lib/store/appStore", () => ({
 }));
 vi.mock("@/lib/platform/openExternal", () => ({ openExternalUrl }));
 
+import { CreatePullRequestDialog } from "@/components/thread/GitActionsDialog";
+
 import { GitActions } from "./GitActions";
 
 const EMPTY = { count: 0, paths: [], truncated: false };
@@ -103,6 +105,7 @@ function daemon({
   remotes = [
     { remote: "origin", repo: REPO, url: "https://github.com/acme/widget.git" },
   ] as unknown[],
+  repoInfo = null as unknown,
   fail = {} as Partial<Record<string, string>>,
 }: {
   status?: GitThreadStatus;
@@ -111,6 +114,8 @@ function daemon({
   messageFallback?: boolean;
   prText?: { title: string; body: string; fallback?: boolean };
   remotes?: unknown[];
+  /** What the forge says about the push repository; not a fork by default. */
+  repoInfo?: unknown;
   fail?: Partial<Record<string, string>>;
 } = {}) {
   let current = status;
@@ -127,6 +132,11 @@ function daemon({
           type: "forge_accounts",
           accounts: [{ account_id: "a1", forge: "github", base_url: "https://github.com" }],
           capabilities: [],
+        };
+      case "forge_repo_info":
+        return {
+          type: "forge_repo_info",
+          info: repoInfo ?? { repo: body.repo, default_branch: "main", parent: null },
         };
       case "forge_list_prs":
         return {
@@ -172,6 +182,7 @@ function writes(): string[] {
     "forge_detect_repo",
     "forge_list_accounts",
     "forge_list_prs",
+    "forge_repo_info",
   ]);
   return request.mock.calls.map(([body]) => (body as Body).type).filter((type) => !reads.has(type));
 }
@@ -351,6 +362,215 @@ describe("GitActions button", () => {
       expect: { branch: "feature/widget", push_remote: "origin", push_url: forkUrl },
     });
     expect(request.mock.calls.some(([body]) => body.type === "forge_detect_repo")).toBe(false);
+  });
+
+  it("names the main project in the button, menu and open for a fork", async () => {
+    // origin pushes to alice/fork; `upstream` fetches acme/parent, and the
+    // forge confirms it is the fork's parent.
+    const FORK = { ...REPO, owner: "alice", repo: "fork" };
+    const PARENT = { ...REPO, owner: "acme", repo: "parent" };
+    const forkUrl = "https://github.com/alice/fork.git";
+    daemon({
+      status: retarget(PUSHED_STATUS, {
+        repo: FORK as GitPushTarget["repo"],
+        url: forkUrl,
+        pr_candidates: [
+          {
+            remote: "upstream",
+            repo: PARENT as GitPushTarget["repo"] & object,
+            default_branch: "main",
+            ahead_of_default: 1,
+          },
+        ],
+      }),
+      repoInfo: {
+        repo: FORK,
+        default_branch: "main",
+        parent: { repo: PARENT, default_branch: "main" },
+      },
+    });
+    renderButton();
+    const button = await screen.findByRole("button", { name: "Create PR into acme/parent" });
+    // The forge was asked on the main project, for the fork's head.
+    const lookup = request.mock.calls.find(([body]) => body.type === "forge_list_prs")?.[0];
+    expect(lookup).toMatchObject({
+      repo: PARENT,
+      filter: { type: "by_branch", branch: "feature/widget", owner: "alice" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Git action options" }));
+    expect(await screen.findByText("Create pull request into acme/parent")).toBeTruthy();
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+
+    fireEvent.click(button);
+    await waitFor(() => expect(writes()).toContain("forge_open_pr"));
+    const open = request.mock.calls.find(([body]) => body.type === "forge_open_pr")?.[0];
+    expect(open).toMatchObject({
+      repo: PARENT,
+      base: "main",
+      expect: {
+        branch: "feature/widget",
+        push_remote: "origin",
+        push_url: forkUrl,
+        base_repo: PARENT,
+      },
+    });
+    // The text is written against the main project's copy of its default.
+    const text = request.mock.calls.find(
+      ([body]) => body.type === "generate_pull_request_text",
+    )?.[0];
+    expect(text).toMatchObject({ base: "main", base_remote: "upstream" });
+  });
+
+  it("keeps the request on the push repository when the forge confirms no parent", async () => {
+    // An `upstream` remote naming an unrelated project: a candidate, but the
+    // forge says the push repository is not a fork.
+    const OTHER = { ...REPO, owner: "someone", repo: "else" };
+    daemon({
+      status: retarget(PUSHED_STATUS, {
+        ahead_of_default: 1,
+        pr_candidates: [
+          {
+            remote: "upstream",
+            repo: OTHER as GitPushTarget["repo"] & object,
+            default_branch: "main",
+            ahead_of_default: 4,
+          },
+        ],
+      }),
+    });
+    renderButton();
+    fireEvent.click(await screen.findByRole("button", { name: "Create PR" }));
+    await waitFor(() => expect(writes()).toContain("forge_open_pr"));
+    const open = request.mock.calls.find(([body]) => body.type === "forge_open_pr")?.[0];
+    expect(open).toMatchObject({ repo: REPO, expect: { ...PINNED, base_repo: REPO } });
+  });
+
+  it("names the fork when asking before pushing its default branch", async () => {
+    const FORK = { ...REPO, owner: "alice", repo: "fork" };
+    daemon({
+      status: retarget(
+        { ...DIRTY, branch: "main" },
+        {
+          branch: "main",
+          repo: FORK as GitPushTarget["repo"],
+          ahead_of_default: null,
+          // Nothing the main project lacks, so no request is offered.
+          pr_candidates: [
+            {
+              remote: "upstream",
+              repo: REPO as GitPushTarget["repo"] & object,
+              default_branch: "main",
+              ahead_of_default: 0,
+            },
+          ],
+        },
+      ),
+      repoInfo: {
+        repo: FORK,
+        default_branch: "main",
+        parent: { repo: REPO, default_branch: "main" },
+      },
+    });
+    renderButton();
+    fireEvent.click(await screen.findByRole("button", { name: "Commit & push" }));
+    expect(await screen.findByText(/default branch of your fork, alice\/fork/)).toBeTruthy();
+    expect(writes()).toEqual([]);
+  });
+
+  it("asks before pushing while a split remote's own default branch is unknown", async () => {
+    // origin fetches acme/parent and pushes to alice/fork; the forge lookup
+    // failed, so the fork's default branch is unknown and any push asks.
+    const FORK = { ...REPO, owner: "alice", repo: "fork" };
+    const PARENT = { ...REPO, owner: "acme", repo: "parent" };
+    daemon({
+      status: retarget(
+        { ...DIRTY, branch: "trunk" },
+        {
+          branch: "trunk",
+          repo: FORK as GitPushTarget["repo"],
+          url: "https://github.com/alice/fork.git",
+          default_branch: "main",
+          counts_unknown: true,
+          pr_candidates: [
+            {
+              remote: "origin",
+              repo: PARENT as GitPushTarget["repo"] & object,
+              default_branch: "main",
+              ahead_of_default: 1,
+            },
+          ],
+        },
+      ),
+      fail: { forge_repo_info: "the forge timed out" },
+    });
+    renderButton();
+    fireEvent.click(await screen.findByRole("button", { name: "Commit & push" }));
+    expect(
+      await screen.findByText(/could not confirm which branch is the default of alice\/fork/),
+    ).toBeTruthy();
+    expect(writes()).toEqual([]);
+  });
+
+  it("never opens the PR dialog's request in the fork after a failed forge lookup", async () => {
+    const FORK = { ...REPO, owner: "alice", repo: "fork" };
+    const PARENT = { ...REPO, owner: "acme", repo: "parent" };
+    const status = retarget(PUSHED_STATUS, {
+      repo: FORK as GitPushTarget["repo"],
+      url: "https://github.com/alice/fork.git",
+      pr_candidates: [
+        {
+          remote: "upstream",
+          repo: PARENT as GitPushTarget["repo"] & object,
+          default_branch: "main",
+          ahead_of_default: 1,
+        },
+      ],
+    });
+    daemon({ status, fail: { forge_repo_info: "the forge timed out" } });
+    render(
+      <CreatePullRequestDialog summary={THREAD} status={status} open onOpenChange={() => {}} />,
+    );
+    expect(await screen.findByText(/the forge timed out/)).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("Base branch"), { target: { value: "main" } });
+    const open = screen.getByRole("button", { name: "Open pull request" });
+    expect(open.hasAttribute("disabled")).toBe(true);
+    fireEvent.click(open);
+    expect(writes()).toEqual([]);
+  });
+
+  it("names the sign-in the PR dialog needs instead of looking forever", async () => {
+    // A candidate remote, but no account signed in to the forge: the dialog
+    // says so and Open stays off; the skeleton is only for a running lookup.
+    const FORK = { ...REPO, owner: "alice", repo: "fork" };
+    const PARENT = { ...REPO, owner: "acme", repo: "parent" };
+    const status = retarget(PUSHED_STATUS, {
+      repo: FORK as GitPushTarget["repo"],
+      pr_candidates: [
+        {
+          remote: "upstream",
+          repo: PARENT as GitPushTarget["repo"] & object,
+          default_branch: "main",
+          ahead_of_default: 1,
+        },
+      ],
+    });
+    daemon({ status });
+    const base = request.getMockImplementation();
+    request.mockImplementation(async (body: Body) =>
+      body.type === "forge_list_accounts"
+        ? { type: "forge_accounts", accounts: [], capabilities: [] }
+        : base?.(body),
+    );
+    render(
+      <CreatePullRequestDialog summary={THREAD} status={status} open onOpenChange={() => {}} />,
+    );
+    expect(await screen.findByText(/Sign in to GitHub in Settings → Forges/)).toBeTruthy();
+    expect(screen.queryByText("Looking for a forge remote…")).toBeNull();
+    fireEvent.change(screen.getByLabelText("Base branch"), { target: { value: "main" } });
+    expect(screen.getByRole("button", { name: "Open pull request" }).hasAttribute("disabled")).toBe(
+      true,
+    );
+    expect(writes()).toEqual([]);
   });
 
   it("keeps the chain's pin when the PR dialog takes over for a missing base", async () => {

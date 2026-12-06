@@ -6811,6 +6811,7 @@ async fn a_pinned_git_chain_refuses_every_write_once_the_workspace_moves() {
         branch: "feature".into(),
         push_remote: Some(target.remote.clone()),
         push_url: Some(target.url.clone()),
+        base_repo: None,
     };
 
     // A pull request on the mirror's repository is refused before any push.
@@ -7004,6 +7005,7 @@ async fn git_text_falls_back_to_plain_words_only_when_no_model_can_write() {
         .request(ClientRequest::GeneratePullRequestText {
             thread_id: summary.thread_id.clone(),
             base: Some("main".into()),
+            base_remote: None,
             fallback: true,
         })
         .await
@@ -7052,6 +7054,7 @@ async fn git_text_falls_back_to_plain_words_only_when_no_model_can_write() {
         .request(ClientRequest::GeneratePullRequestText {
             thread_id: summary.thread_id.clone(),
             base: Some("main".into()),
+            base_remote: None,
             fallback: true,
         })
         .await

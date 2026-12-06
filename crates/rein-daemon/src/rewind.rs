@@ -114,7 +114,7 @@ impl RewindSettingsStore {
 
 /// Writes a small settings file through a rename, so a crash never leaves a
 /// half-written preference behind.
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = path
         .parent()
         .ok_or_else(|| format!("{} has no parent folder", path.display()))?;

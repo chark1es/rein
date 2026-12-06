@@ -185,10 +185,9 @@ impl Forge for GiteaClient {
             "{}/pulls?state=open&limit=50&page={page}",
             self.repo_url(repo)
         );
-        if let ForgePrFilter::ByBranch { branch } = filter {
-            // Gitea has no head filter; it is applied after the page is read.
-            let _ = branch;
-        }
+        // Gitea has no head filter; `ByBranch` is applied after each page is
+        // read, by branch name and, for a request from a fork, the head
+        // repository's owner.
         if matches!(filter, ForgePrFilter::Open) {
             let value = self.http.get_json(&url).await?;
             let items = value
@@ -235,7 +234,12 @@ impl Forge for GiteaClient {
                                     .any(|reviewer| text(reviewer, "login") == viewer.login)
                             })
                     }),
-                    ForgePrFilter::ByBranch { branch } => pr.head_branch == *branch,
+                    ForgePrFilter::ByBranch { branch, owner } => {
+                        pr.head_branch == *branch
+                            && owner
+                                .as_deref()
+                                .is_none_or(|owner| head_owner(item).eq_ignore_ascii_case(owner))
+                    }
                     ForgePrFilter::Open => true,
                 };
                 if keep {
@@ -454,6 +458,12 @@ impl Forge for GiteaClient {
         map_comment(&value).ok_or_else(|| ForgeError::Parse("Gitea returned no comment".into()))
     }
 
+    async fn repo_info(&self, repo: &ForgeRepoRef) -> Result<rein_protocol::ForgeRepoInfo> {
+        validate_repo(repo)?;
+        let value = self.http.get_json(&self.repo_url(repo)).await?;
+        Ok(crate::common::repo_info_from(repo, &value))
+    }
+
     async fn open_pr(&self, repo: &ForgeRepoRef, request: &ForgeNewPr) -> Result<ForgePullRequest> {
         self.open_pr_within(repo, request, crate::http::DEFAULT_REQUEST_TIMEOUT)
             .await
@@ -480,6 +490,7 @@ impl Forge for GiteaClient {
         } else {
             request.title.clone()
         };
+        let head = crate::common::fork_head(repo, &request.head, request.head_repo.as_ref())?;
         let value = self
             .http
             .post_json_within(
@@ -487,7 +498,7 @@ impl Forge for GiteaClient {
                 &json!({
                     "title": title,
                     "body": request.body,
-                    "head": request.head,
+                    "head": head,
                     "base": request.base,
                 }),
                 budget,
@@ -566,6 +577,21 @@ impl GiteaClient {
 
 fn urlencode(value: &str) -> String {
     url::form_urlencoded::byte_serialize(value.as_bytes()).collect::<String>()
+}
+
+/// The owner of the repository a pull request's head branch lives in:
+/// `head.repo.owner.login`, else the owner part of `head.repo.full_name`.
+/// Empty when the head repository is gone (a deleted fork).
+fn head_owner(value: &Value) -> String {
+    let repo = &value["head"]["repo"];
+    let login = text(&repo["owner"], "login");
+    if !login.is_empty() {
+        return login;
+    }
+    text(repo, "full_name")
+        .split_once('/')
+        .map(|(owner, _)| owner.to_owned())
+        .unwrap_or_default()
 }
 
 pub(crate) fn map_pr_summary(repo: &ForgeRepoRef, value: &Value) -> Option<ForgePrSummary> {

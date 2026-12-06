@@ -107,6 +107,20 @@ pub struct GitThreadStatus {
     pub remote_count: Option<u32>,
 }
 
+/// This machine's Labs switch for git actions.
+///
+/// **Open fork pull requests in the main project** is off until the person
+/// turns it on in Settings → Labs. While it is off, a status names no fork
+/// candidates, every pull request opens on the repository the branch is
+/// pushed to, and the daemon refuses a pinned open on any other repository.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct GitSettings {
+    /// Whether Settings → Labs → **Open fork pull requests in the main
+    /// project** is on for this machine.
+    #[serde(default)]
+    pub fork_prs: bool,
+}
+
 /// The branch and remote a git chain was decided from, pinned for every write
 /// in it.
 ///
@@ -130,6 +144,39 @@ pub struct GitTarget {
     /// same remote name can name another repository.
     #[serde(default)]
     pub push_url: Option<String>,
+    /// The repository the chain's pull request opens on, as the chain saw
+    /// it: the forge-confirmed parent of the push repository in a fork, else
+    /// the push repository. A pinned open on a parent is refused unless the
+    /// forge still names it the push repository's parent and a remote still
+    /// fetches it, so a changed upstream never sends the request somewhere
+    /// else. A client older than the field sends nothing and the request
+    /// opens on the push repository, as it always did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub base_repo: Option<crate::forge::ForgeRepoRef>,
+}
+
+/// A remote that may hold a fork's main project: its fetch URL names a
+/// different repository on the push repository's forge and host.
+///
+/// Local configuration only nominates. A remote named `upstream` can point at
+/// an unrelated project, and a branch's remote can be a collaborator's fork,
+/// so the git button opens a pull request on a candidate only when the forge
+/// confirms that it is the push repository's parent (`ForgeRepoInfo`).
+/// Without that confirmation the request opens on the push repository.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct GitPrCandidate {
+    /// The remote whose fetch URL names `repo`.
+    pub remote: String,
+    /// The repository the fetch URL names.
+    pub repo: crate::forge::ForgeRepoRef,
+    /// The remote's default branch as the workspace knows it, from
+    /// `<remote>/HEAD` (then `<remote>/main` or `<remote>/master`).
+    pub default_branch: Option<String>,
+    /// Commits on `HEAD` that `<remote>/<default_branch>` lacks; `None`
+    /// without a default branch or a local copy of it.
+    #[ts(type = "number | null")]
+    pub ahead_of_default: Option<u32>,
 }
 
 /// Where a push of the checked-out branch goes, as the daemon resolved it.
@@ -146,7 +193,9 @@ pub struct GitPushTarget {
     /// with any credentials redacted.
     pub url: String,
     /// The forge repository that URL names, when it is a supported forge.
-    /// A pull request from a chain opens here and nowhere else.
+    /// The branch is published here and nowhere else; a pull request from a
+    /// chain opens here too, unless the forge confirms that one of
+    /// `pr_candidates` is the main project this repository was forked from.
     #[serde(default)]
     pub repo: Option<crate::forge::ForgeRepoRef>,
     /// The branch pushed; it lands on the same name on `remote`.
@@ -167,6 +216,23 @@ pub struct GitPushTarget {
     /// default branch itself or without a default branch.
     #[ts(type = "number | null")]
     pub ahead_of_default: Option<u32>,
+    /// Whether the push remote fetches a different repository than it pushes
+    /// to (`pushurl` naming a fork). Its remote-tracking refs then describe
+    /// the fetch repository, so `remote_branch_exists`, `ahead`, `behind`,
+    /// `default_branch` and `ahead_of_default` say nothing about the push
+    /// repository: a client treats them as unknown and lets the daemon's push
+    /// probe decide, never reads them as "behind".
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<bool>")]
+    pub counts_unknown: bool,
+    /// Remotes that may hold the main project `repo` was forked from (see
+    /// [`GitPrCandidate`]), the push remote first. Read offline from git;
+    /// one becomes a pull request's base only once the forge confirms it is
+    /// `repo`'s parent. Empty for a forge rein does not open cross-repository
+    /// requests on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<Vec<GitPrCandidate>>")]
+    pub pr_candidates: Vec<GitPrCandidate>,
 }
 
 impl GitThreadStatus {

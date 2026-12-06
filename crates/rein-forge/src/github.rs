@@ -338,11 +338,16 @@ impl Forge for GitHubClient {
                 ),
                 false,
             ),
-            ForgePrFilter::ByBranch { branch } => (
+            ForgePrFilter::ByBranch { branch, owner } => (
                 format!(
                     "{}/pulls?state=open&per_page=50&page={page}&head={}",
                     self.repo_url(repo),
-                    urlencode(&format!("{}:{branch}", repo.owner))
+                    // A request from a fork has its head in the fork owner's
+                    // namespace (`alice:feature`); GitHub filters on that.
+                    urlencode(&format!(
+                        "{}:{branch}",
+                        owner.as_deref().unwrap_or(&repo.owner)
+                    ))
                 ),
                 false,
             ),
@@ -594,6 +599,12 @@ impl Forge for GitHubClient {
         map_comment(&value).ok_or_else(|| ForgeError::Parse("GitHub returned no comment".into()))
     }
 
+    async fn repo_info(&self, repo: &ForgeRepoRef) -> Result<rein_protocol::ForgeRepoInfo> {
+        validate_repo(repo)?;
+        let value = self.http.get_json(&self.repo_url(repo)).await?;
+        Ok(crate::common::repo_info_from(repo, &value))
+    }
+
     async fn open_pr(&self, repo: &ForgeRepoRef, request: &ForgeNewPr) -> Result<ForgePullRequest> {
         self.open_pr_within(repo, request, crate::http::DEFAULT_REQUEST_TIMEOUT)
             .await
@@ -611,21 +622,22 @@ impl Forge for GitHubClient {
                 "opening a PR needs a head and a base branch".into(),
             ));
         }
+        let head = crate::common::fork_head(repo, &request.head, request.head_repo.as_ref())?;
         let url = format!("{}/pulls", self.repo_url(repo));
-        let value = self
-            .http
-            .post_json_within(
-                &url,
-                &json!({
-                    "title": request.title,
-                    "body": request.body,
-                    "head": request.head,
-                    "base": request.base,
-                    "draft": request.draft,
-                }),
-                budget,
-            )
-            .await?;
+        let mut body = json!({
+            "title": request.title,
+            "body": request.body,
+            "head": head,
+            "base": request.base,
+            "draft": request.draft,
+        });
+        // A fork in the same organisation as its parent (`acme/fork` into
+        // `acme/parent`) is ambiguous as `acme:feature`; GitHub requires the
+        // head repository's name then, and accepts it for any fork.
+        if let Some(fork) = request.head_repo.as_ref().filter(|fork| *fork != repo) {
+            body["head_repo"] = json!(fork.repo);
+        }
+        let value = self.http.post_json_within(&url, &body, budget).await?;
         map_pr_detail(repo, &value)
     }
 

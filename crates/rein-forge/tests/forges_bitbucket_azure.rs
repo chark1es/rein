@@ -447,6 +447,7 @@ async fn bitbucket_filtered_lists_use_the_documented_q_filter() {
         (
             ForgePrFilter::ByBranch {
                 branch: "alice/fix".into(),
+                owner: None,
             },
             "source.branch.name = \"alice/fix\"".to_owned(),
         ),
@@ -1932,6 +1933,7 @@ async fn bitbucket_writes_replies_comments_and_pull_requests() {
                 head: "alice/fix".into(),
                 base: "main".into(),
                 draft: false,
+                head_repo: None,
             },
         )
         .await
@@ -2014,6 +2016,7 @@ async fn azure_writes_replies_comments_and_pull_requests() {
                 head: "alice/fix".into(),
                 base: "main".into(),
                 draft: false,
+                head_repo: None,
             },
         )
         .await

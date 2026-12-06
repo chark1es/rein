@@ -143,9 +143,16 @@ export class GitActionsApi {
     threadId: string,
     base: string | null,
     fallback = false,
+    baseRemote: string | null = null,
   ): Promise<PullRequestText> {
     const response = await this.call(
-      { type: "generate_pull_request_text", thread_id: threadId, base, fallback },
+      {
+        type: "generate_pull_request_text",
+        thread_id: threadId,
+        base,
+        fallback,
+        ...(baseRemote ? { base_remote: baseRemote } : {}),
+      },
       "generated_pull_request_text",
       { timeoutMs: GENERATE_TIMEOUT_MS },
     );

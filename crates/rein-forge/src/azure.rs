@@ -515,7 +515,8 @@ impl Forge for AzureDevOpsClient {
             ForgePrFilter::ReviewRequested => {
                 query.push(("searchCriteria.reviewerId", self.identity_id().await?));
             }
-            ForgePrFilter::ByBranch { branch } => {
+            ForgePrFilter::ByBranch { branch, owner } => {
+                crate::common::refuse_fork_head(repo, None, owner.as_deref())?;
                 query.push((
                     "searchCriteria.sourceRefName",
                     format!("refs/heads/{branch}"),
@@ -918,6 +919,7 @@ impl Forge for AzureDevOpsClient {
         budget: std::time::Duration,
     ) -> Result<ForgePullRequest> {
         validate_repo(repo)?;
+        crate::common::refuse_fork_head(repo, request.head_repo.as_ref(), None)?;
         if request.head.trim().is_empty() || request.base.trim().is_empty() {
             return Err(ForgeError::InvalidRequest(
                 "opening a pull request needs a source and a target branch".into(),

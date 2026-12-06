@@ -21,6 +21,7 @@ import type {
   ForgePrState,
   ForgePullRequest,
   ForgeRemote,
+  ForgeRepoInfo,
   ForgeRepoRef,
   ForgeReviewComment,
   ForgeReviewState,
@@ -91,6 +92,15 @@ export class ForgeApi {
       "forge_prs",
     );
     return { prs: response.prs, page: response.page, hasMore: response.has_more };
+  }
+
+  /** The forge's default branch for `repo` and, for a fork, its parent. */
+  async repoInfo(repo: ForgeRepoRef): Promise<ForgeRepoInfo> {
+    const response = await this.call(
+      { type: "forge_repo_info", account_id: null, repo },
+      "forge_repo_info",
+    );
+    return response.info;
   }
 
   async getPr(repo: ForgeRepoRef, number: number): Promise<ForgePullRequest> {

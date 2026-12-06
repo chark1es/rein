@@ -168,6 +168,7 @@
   "pullRequest": {
     "title": "プルリクエストを作成",
     "repo": "{{forge}} の {{repo}}。必要に応じてデーモンがブランチをプッシュします。",
+    "repoFromFork": "{{forge}} の {{repo}} に、{{head}} から作成します。必要に応じて、デーモンがブランチをフォークにプッシュします。",
     "looking": "Forge のリモートを探しています…",
     "noRemote": "このワークスペースには、対応している Forge のリモートが設定されていません。",
     "titleField": "タイトル",
@@ -197,6 +198,11 @@
       "createPr": "PR を作成",
       "viewPr": "PR を表示"
     },
+    "actionInto": {
+      "commitPushPr": "コミット・プッシュ・{{repo}} に PR",
+      "pushPr": "プッシュして {{repo}} に PR を作成",
+      "createPr": "{{repo}} に PR を作成"
+    },
     "phase": {
       "generating_message": "コミットメッセージを作成中…",
       "committing": "コミット中…",
@@ -223,7 +229,8 @@
       "commit": "コミット…",
       "push": "プッシュ",
       "pr": "プルリクエストを作成",
-      "view_pr": "プルリクエストを表示"
+      "view_pr": "プルリクエストを表示",
+      "prInto": "{{repo}} にプルリクエストを作成"
     },
     "reason": {
       "busy": "git 操作を実行中です。",
@@ -259,7 +266,9 @@
     "confirm": {
       "title": "{{branch}} にプッシュしますか？",
       "body": "{{branch}} はリポジトリのデフォルトブランチです。プルリクエストを使わずに直接プッシュします。",
-      "continue": "{{branch}} にプッシュ"
+      "continue": "{{branch}} にプッシュ",
+      "bodyFork": "{{branch}} はフォーク {{repo}} のデフォルトブランチです。プルリクエストを使わずに直接プッシュします。",
+      "bodyUnknown": "rein は {{repo}} のデフォルトブランチを確認できなかったため、{{branch}} がそれである可能性があります。プルリクエストを使わずに直接プッシュします。"
     },
     "alreadyOpen": "{{ref}} はすでに開いています。"
   },

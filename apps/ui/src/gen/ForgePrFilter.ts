@@ -7,4 +7,10 @@ export type ForgePrFilter = { "type": "open" } | { "type": "mine" } | { "type": 
 /**
  * Source branch name.
  */
-branch: string, };
+branch: string, 
+/**
+ * Owner of the repository the branch lives in, for a request from
+ * a fork (`alice` in `alice:feature`). `None` means the listed
+ * repository's own owner.
+ */
+owner?: string, };

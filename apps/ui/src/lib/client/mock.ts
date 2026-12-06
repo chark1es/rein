@@ -2136,6 +2136,7 @@ class MockDaemon {
   private skillInventory: SkillInventory;
   /** Settings → Labs → Rewind files with Edit from here, off by default. */
   private rewindFilesEnabled = false;
+  private gitForkPrs = false;
   private accountLimitsInterval: AccountLimitsInterval = "five_minutes";
   private usagePriceOverrides: Record<string, ModelPriceOverride> = {};
   private usageHiddenModels = new Set<string>();
@@ -2769,6 +2770,13 @@ class MockDaemon {
         this.emit(body.thread_id, { type: "thread_upserted", ...entry.summary });
         return;
       }
+      case "get_git_settings":
+        this.ok(frame.id, { type: "git_settings", settings: { fork_prs: this.gitForkPrs } });
+        return;
+      case "set_git_fork_prs_enabled":
+        this.gitForkPrs = body.enabled === true;
+        this.ok(frame.id, { type: "git_settings", settings: { fork_prs: this.gitForkPrs } });
+        return;
       case "get_rewind_settings":
         this.ok(frame.id, {
           type: "rewind_settings",

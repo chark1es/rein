@@ -673,8 +673,11 @@ async fn a_branch_tracking_origin_main_pushes_under_its_own_name() {
     );
 }
 
-/// Two remotes: the branch tracks `upstream/main`, but the fork's `origin` is
-/// where rein pushes.
+/// The `gh repo fork` layout: `origin` is the fork, `upstream` the main
+/// project, and the work branch was cut from `upstream/main`. With no
+/// `pushRemote` or `pushDefault` the push goes to `origin`: git's `simple`
+/// push would not use `upstream` for a branch tracking another name. The
+/// branch keeps tracking `upstream/main`.
 #[tokio::test]
 async fn a_fork_layout_pushes_to_origin_not_the_upstream_remote() {
     let repo = Repo::new();
@@ -687,10 +690,10 @@ async fn a_fork_layout_pushes_to_origin_not_the_upstream_remote() {
         "upstream",
         upstream.path().to_str().unwrap(),
     ]);
-    // Seed the upstream remote, and make the branch track it.
+    // Seed the upstream remote and cut the work branch from it.
     repo.git(&["push", "upstream", "main"]);
     repo.git(&["fetch", "upstream"]);
-    repo.git(&["branch", "--set-upstream-to=upstream/main"]);
+    repo.git(&["switch", "-c", "feature", "--track", "upstream/main"]);
     let upstream_head = bare_head(upstream.path(), "main");
 
     repo.write("local.txt", "fork work\n");
@@ -699,12 +702,108 @@ async fn a_fork_layout_pushes_to_origin_not_the_upstream_remote() {
     let head = repo.head();
 
     let pushed = push_blocking(repo.path(), true).expect("push");
-    assert_eq!(pushed.remote_branch, "origin/main");
-    assert_eq!(bare_head(fork.path(), "main"), head);
+    assert_eq!(pushed.remote_branch, "origin/feature");
+    assert_eq!(bare_head(fork.path(), "feature"), head);
     assert_eq!(
         bare_head(upstream.path(), "main"),
         upstream_head,
         "the upstream remote is not written"
+    );
+    assert_eq!(
+        repo.git(&["rev-parse", "--abbrev-ref", "feature@{upstream}"]),
+        "upstream/main",
+        "an upstream on another remote is never rewritten"
+    );
+
+    // A branch that tracks the same-name branch on its remote is pushed
+    // there, as git's `simple` push does; an explicit `pushDefault` wins.
+    repo.git(&["switch", "main"]);
+    repo.git(&["branch", "--set-upstream-to=upstream/main"]);
+    assert_eq!(
+        push_remote(repo.path(), "main").expect("remote"),
+        "upstream"
+    );
+    repo.git(&["config", "remote.pushDefault", "origin"]);
+    assert_eq!(push_remote(repo.path(), "main").expect("remote"), "origin");
+}
+
+/// An explicit `pushRemote = .` (git's "this repository") is refused rather
+/// than read as unset and pushed to `origin`.
+#[tokio::test]
+async fn an_explicit_push_remote_that_is_not_a_remote_is_refused() {
+    let repo = Repo::new();
+    let origin = Bare::new();
+    repo.git(&["remote", "add", "origin", origin.path().to_str().unwrap()]);
+    repo.git(&["config", "branch.main.pushRemote", "."]);
+    let error = push_remote(repo.path(), "main").expect_err("refused");
+    assert!(
+        error.to_string().contains("branch.main.pushRemote is ."),
+        "{error}"
+    );
+    assert!(push_blocking(repo.path(), true).is_err());
+    let pushed = Command::new("git")
+        .args(["--git-dir", origin.path().to_str().unwrap()])
+        .args(["rev-parse", "--verify", "--quiet", "refs/heads/main"])
+        .output()
+        .expect("rev-parse");
+    assert!(!pushed.status.success(), "nothing was pushed");
+}
+
+/// Finding D of round 3: a branch that tracks a local branch (`remote = .`,
+/// from `git switch -c feature --track main`) tracks no remote, so its first
+/// push sets the upstream to the pushed branch.
+#[tokio::test]
+async fn a_branch_tracking_a_local_branch_gets_its_upstream_on_first_push() {
+    let repo = Repo::new();
+    let origin = Bare::new();
+    repo.git(&["remote", "add", "origin", origin.path().to_str().unwrap()]);
+    repo.git(&["switch", "-c", "feature", "--track", "main"]);
+    assert_eq!(repo.git(&["config", "branch.feature.remote"]), ".");
+    repo.write("feature.txt", "feature\n");
+    repo.git(&["add", "feature.txt"]);
+    repo.git(&["commit", "-m", "Feature"]);
+    push_blocking(repo.path(), true).expect("push");
+    assert_eq!(
+        repo.git(&["rev-parse", "--abbrev-ref", "feature@{upstream}"]),
+        "origin/feature"
+    );
+}
+
+/// Not a fork: a branch cut from `origin/main` and pushed for the first time
+/// tracks `origin/<branch>` afterwards, exactly as before.
+#[tokio::test]
+async fn a_first_push_from_a_branch_cut_from_origin_main_re_points_its_upstream() {
+    let repo = Repo::new();
+    let origin = Bare::new();
+    repo.git(&["remote", "add", "origin", origin.path().to_str().unwrap()]);
+    repo.git(&["push", "-u", "origin", "main"]);
+    repo.git(&["switch", "-c", "feature", "--track", "origin/main"]);
+    repo.write("feature.txt", "feature\n");
+    repo.git(&["add", "feature.txt"]);
+    repo.git(&["commit", "-m", "Feature"]);
+    push_blocking(repo.path(), true).expect("push");
+    assert_eq!(
+        repo.git(&["rev-parse", "--abbrev-ref", "feature@{upstream}"]),
+        "origin/feature"
+    );
+
+    // The push before a pull request does the same.
+    repo.git(&["switch", "-c", "second", "--track", "origin/main"]);
+    repo.write("second.txt", "second\n");
+    repo.git(&["add", "second.txt"]);
+    repo.git(&["commit", "-m", "Second"]);
+    assert!(
+        push_for_pull_request_blocking(
+            repo.path(),
+            "origin",
+            "second",
+            Deadline::after(OPEN_PR_BUDGET)
+        )
+        .expect("push")
+    );
+    assert_eq!(
+        repo.git(&["rev-parse", "--abbrev-ref", "second@{upstream}"]),
+        "origin/second"
     );
 }
 
@@ -1843,6 +1942,7 @@ fn a_pinned_target_matches_until_the_branch_or_push_remote_moves() {
         branch: "feature".into(),
         push_remote: Some("origin".into()),
         push_url: None,
+        base_repo: None,
     };
     check_target(repo.path(), &pinned, "pushed").expect("the workspace matches");
 
@@ -1856,6 +1956,7 @@ fn a_pinned_target_matches_until_the_branch_or_push_remote_moves() {
         branch: "feature".into(),
         push_remote: Some("work".into()),
         push_url: None,
+        base_repo: None,
     };
     check_target(repo.path(), &work, "pushed").expect("work is the push remote");
     repo.git(&["config", "branch.feature.remote", "mirror"]);
@@ -1949,7 +2050,7 @@ fn status_with_repo(repo: &Repo) -> GitThreadStatus {
     );
     let mut status = status_blocking(repo.path()).expect("status");
     if let Some(target) = status.push_target.as_mut() {
-        resolve_push_repo(repo.path(), target, &hosts);
+        resolve_push_repo(repo.path(), target, &hosts, true);
     }
     status
 }
@@ -1986,6 +2087,7 @@ fn a_remote_that_fetches_the_parent_and_pushes_to_a_fork_names_the_fork() {
         branch: "feature".into(),
         push_remote: Some("origin".into()),
         push_url: Some(target.url),
+        base_repo: None,
     };
     check_target(repo.path(), &pinned, "pushed").expect("unchanged");
     repo.git(&[
@@ -2176,6 +2278,7 @@ fn a_commit_only_pin_ignores_the_remote() {
         branch: "feature".into(),
         push_remote: None,
         push_url: None,
+        base_repo: None,
     };
     repo.git(&["remote", "remove", "origin"]);
     check_target(repo.path(), &pinned, "committed").expect("a commit needs no remote");

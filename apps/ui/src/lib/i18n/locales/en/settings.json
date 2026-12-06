@@ -1301,7 +1301,12 @@
     "skills": "Skills",
     "managedSkills": "Manage skill folders with rein",
     "managedSkillsHint": "Each harness sees exactly the skills selected on the Skills page; folders rein does not manage are moved aside, not deleted. Off by default while it is still being hardened.",
-    "managedSkillsOffNote": "Turning this off also turns managed skill folders off and puts the folders rein moved aside back. Installing, updating and removing skills works either way."
+    "managedSkillsOffNote": "Turning this off also turns managed skill folders off and puts the folders rein moved aside back. Installing, updating and removing skills works either way.",
+    "git": "Git",
+    "forkPrs": "Open fork pull requests in the main project",
+    "forkPrsHint": "When a branch is pushed to your fork, the git button opens its pull request on the project the fork was made from, once the forge confirms which project that is. Off by default while it is still being hardened.",
+    "forkPrsOffNote": "While this is off, every pull request opens on the repository the branch is pushed to, as before, and rein never asks the forge about a fork.",
+    "forkPrsFailed": "The fork pull request switch could not be changed"
   },
   "access": {
     "title": "Sharing & access",

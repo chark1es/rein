@@ -10,6 +10,7 @@ import type {
 } from "@/gen";
 
 import { type ChainDeps, type ChainPhase, NO_MESSAGE, runGitChain } from "./chain";
+import type { ForgeContext } from "./logic";
 
 const EMPTY = { count: 0, paths: [], truncated: false };
 
@@ -101,8 +102,10 @@ function deps(overrides: Partial<ChainDeps> = {}): ChainDeps & { calls: string[]
       title: "Add the widget",
       body: "It helps.",
     }),
-    findOpenPr: async (repo: ForgeRepoRef, branch: string) => {
-      calls.push(`findOpenPr(${repo.repo},${branch})`);
+    findOpenPr: async (repo: ForgeRepoRef, branch: string, headOwner: string | null) => {
+      calls.push(
+        `findOpenPr(${repo.owner}/${repo.repo},${headOwner ? `${headOwner}:` : ""}${branch})`,
+      );
       return null;
     },
     openPr: record("openPr", OPENED),
@@ -111,8 +114,103 @@ function deps(overrides: Partial<ChainDeps> = {}): ChainDeps & { calls: string[]
 }
 
 const pinned = JSON.stringify(PINNED);
+/** The pull request step's pin: the chain's, plus the repository it opens on. */
+const prPinned = JSON.stringify({ ...PINNED, base_repo: REPO });
+
+/** A fork: origin pushes to alice/fork, and the main project is acme/widget. */
+const FORK: ForgeRepoRef = { ...REPO, owner: "alice", repo: "fork" };
+const FORK_URL = "https://github.com/alice/fork.git";
+const FORK_STATUS = withTarget({
+  url: FORK_URL,
+  repo: FORK,
+  ahead_of_default: 1,
+  pr_candidates: [{ remote: "upstream", repo: REPO, default_branch: "trunk", ahead_of_default: 2 }],
+});
+
+/** The forge confirmed acme/widget as alice/fork's parent. */
+const CONFIRMED: ForgeContext = {
+  kind: "ready",
+  repo: REPO,
+  openPr: null,
+  base: { repo: REPO, branch: "trunk", remote: "upstream", headOwner: "alice" },
+  pushDefault: "main",
+};
 
 describe("runGitChain", () => {
+  it("opens on the push repository when the forge confirmed no parent", async () => {
+    // Candidates alone never route a request: no confirmation, same repository.
+    const api = deps();
+    await runGitChain(api, { threadId: "th_1", action: "pr", status: FORK_STATUS });
+    expect(api.calls).toContain("findOpenPr(alice/fork,feature/widget)");
+    expect(api.calls.at(-1)).toContain(`openPr(${JSON.stringify(FORK)}`);
+  });
+
+  it("opens a fork's request on the main project's default branch, head and pin included", async () => {
+    const api = deps();
+    const outcome = await runGitChain(api, {
+      threadId: "th_1",
+      action: "push_pr",
+      status: FORK_STATUS,
+      forge: CONFIRMED,
+    });
+    expect(outcome.kind).toBe("done");
+    const forkPin = { branch: "feature/widget", push_remote: "origin", push_url: FORK_URL };
+    expect(api.calls).toEqual([
+      // The push goes to the fork, pinned to its remote and URL.
+      `push(true,${JSON.stringify(forkPin)})`,
+      // The text is written against the main project's default branch.
+      "generatePullRequest(trunk,upstream)",
+      // The open request is looked up on the main project by the fork's head.
+      "findOpenPr(acme/widget,alice:feature/widget)",
+      `openPr(${JSON.stringify(REPO)},Add the widget,It helps.,trunk,${JSON.stringify({ ...forkPin, base_repo: REPO })})`,
+    ]);
+  });
+
+  it("looks for the fork's request on the main project again when the open is refused", async () => {
+    const lookups: string[] = [];
+    const api = deps({
+      findOpenPr: async (repo, branch, headOwner) => {
+        lookups.push(`${repo.owner}/${repo.repo} ${headOwner}:${branch}`);
+        return lookups.length === 1 ? null : EXISTING;
+      },
+      openPr: async () => {
+        throw new Error("A pull request already exists for alice:feature/widget.");
+      },
+    });
+    const outcome = await runGitChain(api, {
+      threadId: "th_1",
+      action: "pr",
+      status: FORK_STATUS,
+      forge: CONFIRMED,
+    });
+    expect(outcome).toEqual({ kind: "done", done: { existingPr: EXISTING } });
+    expect(lookups).toEqual([
+      "acme/widget alice:feature/widget",
+      "acme/widget alice:feature/widget",
+    ]);
+  });
+
+  it("hands a fork whose main project names no default branch to the dialog", async () => {
+    const api = deps();
+    const forge: ForgeContext = {
+      ...CONFIRMED,
+      base: {
+        repo: REPO,
+        branch: null,
+        remote: "upstream",
+        headOwner: "alice",
+      },
+    };
+    const outcome = await runGitChain(api, {
+      threadId: "th_1",
+      action: "pr",
+      status: FORK_STATUS,
+      forge,
+    });
+    expect(outcome.kind).toBe("needs_pr_details");
+    expect(api.calls).toEqual([]);
+  });
+
   it("runs commit, push and PR in order, every write pinned to the branch and remote", async () => {
     const api = deps();
     const phases: ChainPhase[] = [];
@@ -127,10 +225,10 @@ describe("runGitChain", () => {
       "generateCommitMessage(true)",
       `commit(Add the widget,true,${pinned})`,
       `push(true,${pinned})`,
-      "generatePullRequest(main)",
+      "generatePullRequest(main,null)",
       // Asked right before the open, after the slow generation.
-      "findOpenPr(widget,feature/widget)",
-      `openPr(${JSON.stringify(REPO)},Add the widget,It helps.,main,${pinned})`,
+      "findOpenPr(acme/widget,feature/widget)",
+      `openPr(${JSON.stringify(REPO)},Add the widget,It helps.,main,${prPinned})`,
     ]);
     expect(phases).toEqual([
       "generating_message",
