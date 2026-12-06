@@ -58,6 +58,21 @@ describe("a phone with no computer (ADR-083)", () => {
     expect(screen.queryByRole("button", { name: "Reconnect" })).toBeNull();
   });
 
+  it("offers nothing in the wide sidebar that needs a computer", () => {
+    noComputer();
+    store.setState({
+      ...getState(),
+      ui: { ...getState().ui, layout: { ...getState().ui.layout, sidebarOpen: true } },
+    });
+    render(<AppShell />);
+    // No new thread, no project to add: they would go to a stopped client.
+    expect(screen.queryByRole("button", { name: "New thread" })).toBeNull();
+    expect(screen.queryByText("No projects yet")).toBeNull();
+    expect(screen.queryByRole("button", { name: /Add a project/ })).toBeNull();
+    // The one way forward is in the main pane.
+    expect(screen.getByRole("button", { name: "Add a computer" })).toBeTruthy();
+  });
+
   it("is not reported as offline", () => {
     noComputer();
     const { container } = render(<OfflineBanner />);

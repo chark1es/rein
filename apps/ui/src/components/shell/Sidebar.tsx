@@ -691,16 +691,19 @@ function ThreadsSidebar() {
               <PanelLeftCloseIcon className="q-icon" strokeWidth={1.5} aria-hidden />
             </button>
           </Tip>
-          <Tip label={t("newThread")} command="thread.new">
-            <button
-              type="button"
-              className="q-ibtn"
-              aria-label={t("newThread")}
-              onClick={() => openNewThread()}
-            >
-              <SquarePenIcon className="q-icon" strokeWidth={1.5} aria-hidden />
-            </button>
-          </Tip>
+          {/* A new thread needs a computer to run on (ADR-083). */}
+          {noComputer ? null : (
+            <Tip label={t("newThread")} command="thread.new">
+              <button
+                type="button"
+                className="q-ibtn"
+                aria-label={t("newThread")}
+                onClick={() => openNewThread()}
+              >
+                <SquarePenIcon className="q-icon" strokeWidth={1.5} aria-hidden />
+              </button>
+            </Tip>
+          )}
         </div>
         <button
           type="button"
@@ -746,7 +749,10 @@ function ThreadsSidebar() {
       ) : null}
 
       <div className="q-side-list q-scroll">
-        {loading && Object.keys(threads).length === 0 ? (
+        {noComputer ? // The main pane says "No computer connected" and offers Add a computer,
+        // and the footer names the state; projects and threads live on a
+        // computer, so there is nothing to list or add here yet.
+        null : loading && Object.keys(threads).length === 0 ? (
           <FilterGroupSkeleton />
         ) : allEmpty ? (
           <div className="q-empty q-side-empty">
@@ -1083,6 +1089,7 @@ export function SidebarReveal({ variant = "header" }: { variant?: "header" | "ra
   const { t } = useTranslation("sidebar");
   const layout = useApp((state) => state.ui.layout);
   const needsYou = useNeedsYouCount();
+  const noComputer = useApp((state) => state.noComputer);
   const shown = !layout.sidebarOpen;
   // Layout effect: the rail must give way before the first paint, or a
   // header's button and the rail's would both flash on screen.
@@ -1107,16 +1114,18 @@ export function SidebarReveal({ variant = "header" }: { variant?: "header" | "ra
           {needsYou > 0 ? <span className="q-pip" aria-hidden="true" /> : null}
         </button>
       </Tip>
-      <Tip label={t("newThread")} command="thread.new" side={side}>
-        <button
-          type="button"
-          className="q-ibtn"
-          aria-label={t("newThread")}
-          onClick={() => openNewThread()}
-        >
-          <SquarePenIcon className="q-icon" strokeWidth={1.5} aria-hidden />
-        </button>
-      </Tip>
+      {noComputer ? null : (
+        <Tip label={t("newThread")} command="thread.new" side={side}>
+          <button
+            type="button"
+            className="q-ibtn"
+            aria-label={t("newThread")}
+            onClick={() => openNewThread()}
+          >
+            <SquarePenIcon className="q-icon" strokeWidth={1.5} aria-hidden />
+          </button>
+        </Tip>
+      )}
       {rail ? null : <span className="q-vsep" />}
     </div>
   );
