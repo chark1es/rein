@@ -2376,16 +2376,23 @@ mod tests {
     /// The Activity arm answers before it touches storage, so a lazy pool is
     /// enough to drive the real `dispatch` path without Postgres.
     fn inert_state() -> AppState {
-        let config = Arc::new(Config {
+        inert_state_with(|_| {})
+    }
+
+    fn inert_state_with(tweak: impl FnOnce(&mut Config)) -> AppState {
+        let mut config = Config {
             public_base_url: "http://localhost:8787".to_string(),
             database_url: "postgres://inert:inert@127.0.0.1:1/rein".to_string(),
             kek: b64(&random_bytes(32)),
             signing_key: Some(b64(&random_bytes(32))),
             allow_insecure: true,
             ..Config::default()
-        });
+        };
+        tweak(&mut config);
+        let config = Arc::new(config);
         let pool = PgPoolOptions::new()
             .max_connections(1)
+            .acquire_timeout(Duration::from_millis(50))
             .connect_lazy(&config.database_url)
             .expect("a well-formed lazy pool URL");
         let store = Store::from_pool(pool);
@@ -2502,6 +2509,8 @@ mod tests {
                 }
                 .to_string(),
                 tx,
+                budget: SendBudget::new(1 << 20),
+                connected_at: Utc::now(),
             },
             rx,
         )
@@ -2539,7 +2548,7 @@ mod tests {
             matches!(open, RelayServerEvent::Frame { frame } if frame.kind == RelayFrameKind::Open)
         );
 
-        hub.route(client, RelayFrame::data("c1", b"ping".to_vec()))
+        hub.route(client_connection, RelayFrame::data("c1", b"ping".to_vec()))
             .await
             .unwrap();
         let forwarded = daemon_rx.recv().await.unwrap();
@@ -2551,7 +2560,7 @@ mod tests {
             other => panic!("unexpected event: {other:?}"),
         }
 
-        hub.route(daemon, RelayFrame::data("c1", b"pong".to_vec()))
+        hub.route(daemon_connection, RelayFrame::data("c1", b"pong".to_vec()))
             .await
             .unwrap();
         let back = client_rx.recv().await.unwrap();
@@ -2560,21 +2569,24 @@ mod tests {
         // A third device cannot inject into someone else's session.
         let outsider = Uuid::now_v7();
         let (outsider_peer, _) = peer(outsider, user, None, 2);
+        let outsider_connection = outsider_peer.connection_id;
         hub.register(outsider_peer).await;
         let error = hub
-            .route(outsider, RelayFrame::data("c1", b"x".to_vec()))
+            .route(outsider_connection, RelayFrame::data("c1", b"x".to_vec()))
             .await
             .unwrap_err();
         assert_eq!(error.body().code, "session_forbidden");
 
         // Closing removes the session.
-        hub.route(client, RelayFrame::close("c1")).await.unwrap();
+        hub.route(client_connection, RelayFrame::close("c1"))
+            .await
+            .unwrap();
         let closed = daemon_rx.recv().await.unwrap();
         assert!(
             matches!(closed, RelayServerEvent::Frame { frame } if frame.kind == RelayFrameKind::Close)
         );
         assert_eq!(
-            hub.route(client, RelayFrame::data("c1", b"x".to_vec()))
+            hub.route(client_connection, RelayFrame::data("c1", b"x".to_vec()))
                 .await
                 .unwrap_err()
                 .body()
@@ -2683,7 +2695,7 @@ mod tests {
         // The removal is also what stops the old conn_id from routing to the
         // replacement.
         let error = hub
-            .route(client, RelayFrame::data("c1", b"late".to_vec()))
+            .route(client_connection, RelayFrame::data("c1", b"late".to_vec()))
             .await
             .unwrap_err();
         assert_eq!(error.body().code, "session_not_found");
@@ -2805,6 +2817,8 @@ mod tests {
                     machine_id: Uuid::now_v7().to_string(),
                     online: true,
                     last_seen: None,
+                    last_seen_at: None,
+                    online_since: None,
                 },
             },
         )
@@ -2818,6 +2832,8 @@ mod tests {
                         machine_id: Uuid::now_v7().to_string(),
                         online: false,
                         last_seen: None,
+                        last_seen_at: None,
+                        online_since: None,
                     },
                 },
             )
@@ -2897,6 +2913,8 @@ mod tests {
             machine_id: Some(Uuid::now_v7()),
             kind: "daemon".to_owned(),
             tx,
+            budget: SendBudget::new(1 << 20),
+            connected_at: chrono::Utc::now(),
         })
         .await;
         connection
@@ -2918,6 +2936,8 @@ mod tests {
                 machine_id: (kind == "daemon").then(Uuid::now_v7),
                 kind: kind.to_owned(),
                 tx,
+                budget: SendBudget::new(1 << 20),
+                connected_at: chrono::Utc::now(),
             }
         };
         let (daemon, phone, other) = (
@@ -3497,5 +3517,698 @@ mod tests {
         .await
         .expect_err("a malformed daemon payload is refused");
         assert_eq!(error.body().code, "activity_invalid");
+    }
+
+    // ---- liveness, backpressure, restarts, multiple sockets (ADR-089) ----
+
+    type Inbound = futures::channel::mpsc::UnboundedSender<
+        std::result::Result<Message, std::convert::Infallible>,
+    >;
+
+    /// One end of a socket served by `serve_peer`, without a network.
+    struct FakeSocket {
+        /// What the peer sends. Kept alive: dropping it ends the stream.
+        inbound: Inbound,
+        /// What the relay wrote to the peer.
+        outbound: futures::channel::mpsc::UnboundedReceiver<Message>,
+    }
+
+    impl FakeSocket {
+        /// Everything the relay has written so far.
+        fn written(&mut self) -> Vec<Message> {
+            let mut out = Vec::new();
+            while let Ok(message) = self.outbound.try_recv() {
+                out.push(message);
+            }
+            out
+        }
+    }
+
+    fn spawn_peer(
+        state: &AppState,
+        authed: Authed,
+    ) -> (FakeSocket, tokio::task::JoinHandle<SocketEnd>) {
+        let (inbound, stream) = futures::channel::mpsc::unbounded();
+        let (sink, outbound) = futures::channel::mpsc::unbounded();
+        let task = tokio::spawn(serve_peer(
+            state.clone(),
+            sink,
+            stream,
+            authed,
+            false,
+            Liveness::RELAY,
+        ));
+        (FakeSocket { inbound, outbound }, task)
+    }
+
+    /// The connection a device's newest socket registered under.
+    async fn connection_of(hub: &RelayHub, device: Uuid) -> Uuid {
+        loop {
+            if let Some(peer) = hub.peers.read().await.newest(device) {
+                return peer.connection_id;
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    fn session(
+        conn_id: &str,
+        client: &Peer,
+        daemon: &Peer,
+        client_connection: Uuid,
+        daemon_connection: Uuid,
+    ) -> Session {
+        Session {
+            conn_id: conn_id.to_owned(),
+            client_device_id: client.device_id,
+            daemon_device_id: daemon.device_id,
+            machine_id: daemon.machine_id.expect("a daemon peer"),
+            user_id: client.user_id,
+            client_connection,
+            daemon_connection,
+        }
+    }
+
+    async fn next_presence(rx: &mut mpsc::Receiver<RelayServerEvent>) -> PresenceUpdate {
+        loop {
+            if let RelayServerEvent::Presence { presence } =
+                rx.recv().await.expect("the watcher's queue is open")
+            {
+                return presence;
+            }
+        }
+    }
+
+    fn is_close(event: &RelayServerEvent, conn_id: &str) -> bool {
+        matches!(event, RelayServerEvent::Frame { frame }
+            if frame.kind == RelayFrameKind::Close && frame.conn_id == conn_id)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_socket_is_dropped_after_45_seconds_and_its_sessions_close() {
+        // A laptop that went to sleep leaves a half-open socket: no close, no
+        // frames. The relay must notice on its own, drop it, and tell the
+        // other end of every session it held.
+        let state = inert_state();
+        let client = authed("desktop");
+        let client_device = client.device.id;
+        let user = client.user.id;
+        let (daemon_peer, mut daemon_rx) = peer(Uuid::now_v7(), user, Some(Uuid::now_v7()), 8);
+        let daemon_connection = daemon_peer.connection_id;
+        state.relay.register(daemon_peer.clone()).await;
+
+        let started = Instant::now();
+        let (mut socket, task) = spawn_peer(&state, client);
+        let client_connection = connection_of(&state.relay, client_device).await;
+        let client_peer = state
+            .relay
+            .peers
+            .read()
+            .await
+            .get(client_connection)
+            .cloned()
+            .unwrap();
+        state.relay.sessions.write().await.insert(
+            "c1".into(),
+            session(
+                "c1",
+                &client_peer,
+                &daemon_peer,
+                client_connection,
+                daemon_connection,
+            ),
+        );
+        drop(client_peer);
+
+        assert_eq!(task.await.expect("socket task"), SocketEnd::Idle);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_secs(45) && elapsed < Duration::from_secs(46),
+            "dropped after {elapsed:?}, not 45 s"
+        );
+        let pings = socket
+            .written()
+            .into_iter()
+            .filter(|message| matches!(message, Message::Ping(_)))
+            .count();
+        assert!(pings >= 2, "the relay sent {pings} pings in 45 s");
+        assert!(
+            is_close(&daemon_rx.recv().await.expect("daemon queue"), "c1"),
+            "the session's other end was not told"
+        );
+        assert!(!state.relay.online(client_device).await);
+        assert!(state.relay.sessions.read().await.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn any_inbound_frame_keeps_a_socket_alive() {
+        let state = inert_state();
+        let client = authed("desktop");
+        let device = client.device.id;
+        let started = Instant::now();
+        let (socket, task) = spawn_peer(&state, client);
+        connection_of(&state.relay, device).await;
+
+        tokio::time::sleep(Duration::from_secs(40)).await;
+        socket
+            .inbound
+            .unbounded_send(Ok(Message::Pong(Default::default())))
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert!(
+            !task.is_finished(),
+            "a socket that answered 30 s ago was dropped"
+        );
+        assert!(state.relay.online(device).await);
+
+        assert_eq!(task.await.expect("socket task"), SocketEnd::Idle);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_secs(85) && elapsed < Duration::from_secs(86),
+            "the deadline did not restart at the pong: {elapsed:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_quiet_daemon_goes_offline_as_of_the_last_frame_it_sent() {
+        let state = inert_state();
+        let daemon = authed("daemon");
+        let device = daemon.device.id;
+        let user = daemon.user.id;
+        let machine = daemon.device.machine_id.unwrap();
+        let (watcher, mut watcher_rx) = peer(Uuid::now_v7(), user, None, 16);
+        state.relay.register(watcher).await;
+
+        let before_connect = Utc::now();
+        let (socket, task) = spawn_peer(&state, daemon);
+        let online = next_presence(&mut watcher_rx).await;
+        assert!(online.online);
+        assert_eq!(online.machine_id, machine.to_string());
+        let since = online.online_since.expect("an online push says since when");
+        assert!(since >= before_connect);
+        assert_eq!(
+            state.relay.machine_online_since(machine).await,
+            Some(since)
+        );
+        assert_eq!(connection_of(&state.relay, device).await, {
+            state.relay.link(device).await.unwrap().connection_id
+        });
+
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let before = Utc::now();
+        socket
+            .inbound
+            .unbounded_send(Ok(Message::Pong(Default::default())))
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let after = Utc::now();
+
+        assert_eq!(task.await.expect("socket task"), SocketEnd::Idle);
+        let offline = next_presence(&mut watcher_rx).await;
+        assert!(!offline.online);
+        assert_eq!(offline.online_since, None);
+        let last = offline.last_seen_at.expect("an offline push says since when");
+        assert!(
+            last >= before && last <= after,
+            "offline since {last}, but the last frame arrived between {before} and {after}"
+        );
+        assert!(!state.relay.machine_online(machine).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_peer_loses_frames_never_its_session() {
+        let hub = RelayHub::new();
+        let user = Uuid::now_v7();
+        let (mut daemon_peer, mut daemon_rx) = peer(Uuid::now_v7(), user, Some(Uuid::now_v7()), 1024);
+        daemon_peer.budget = SendBudget::new(MIN_QUEUE_BYTES);
+        let budget = Arc::clone(&daemon_peer.budget);
+        let (client_peer, mut client_rx) = peer(Uuid::now_v7(), user, None, 8);
+        let (client_connection, daemon_connection) =
+            (client_peer.connection_id, daemon_peer.connection_id);
+        hub.register(daemon_peer.clone()).await;
+        hub.register(client_peer.clone()).await;
+        hub.open(
+            session(
+                "c1",
+                &client_peer,
+                &daemon_peer,
+                client_connection,
+                daemon_connection,
+            ),
+            RelayFrame::open("c1", daemon_peer.machine_id.unwrap().to_string()),
+        )
+        .await
+        .unwrap();
+        daemon_rx.recv().await.expect("the open");
+
+        // The daemon reads nothing. Twenty 16 KiB frames overflow its 64 KiB
+        // budget many times over.
+        let started = Instant::now();
+        for _ in 0..20 {
+            hub.route(client_connection, RelayFrame::data("c1", vec![7; 16 * 1024]))
+                .await
+                .expect("a slow peer is never an error for the sender");
+        }
+        let took = started.elapsed();
+        assert!(
+            took >= SEND_WAIT && took < SEND_WAIT * 2,
+            "the sender waited {took:?}: one wait per congestion, not one per frame"
+        );
+        assert!(budget.congested());
+        assert!(hub.dropped_frames() >= 17, "{} dropped", hub.dropped_frames());
+        assert!(
+            hub.sessions.read().await.contains_key("c1"),
+            "backpressure ended the session"
+        );
+        assert!(
+            client_rx.try_recv().is_err(),
+            "the sender was told something about a dropped frame"
+        );
+
+        // The daemon catches up, as its writer would.
+        let mut delivered = 0;
+        while let Ok(event) = daemon_rx.try_recv() {
+            budget.release(charged_cost(&event));
+            delivered += 1;
+        }
+        assert!(delivered >= 1);
+        assert_eq!(budget.queued(), 0);
+        assert!(!budget.congested(), "a drained queue stayed congested");
+
+        hub.route(client_connection, RelayFrame::data("c1", b"after".to_vec()))
+            .await
+            .unwrap();
+        match daemon_rx.recv().await.expect("daemon queue") {
+            RelayServerEvent::Frame { frame } => assert_eq!(frame.payload, b"after"),
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_full_event_queue_drops_data_without_ending_the_session() {
+        // A small count bound fills before the byte budget does.
+        let hub = RelayHub::new();
+        let user = Uuid::now_v7();
+        let (daemon_peer, mut daemon_rx) = peer(Uuid::now_v7(), user, Some(Uuid::now_v7()), 1);
+        let (client_peer, _client_rx) = peer(Uuid::now_v7(), user, None, 8);
+        let (client_connection, daemon_connection) =
+            (client_peer.connection_id, daemon_peer.connection_id);
+        hub.register(daemon_peer.clone()).await;
+        hub.register(client_peer.clone()).await;
+        hub.sessions.write().await.insert(
+            "c1".into(),
+            session(
+                "c1",
+                &client_peer,
+                &daemon_peer,
+                client_connection,
+                daemon_connection,
+            ),
+        );
+        for _ in 0..3 {
+            hub.route(client_connection, RelayFrame::data("c1", b"x".to_vec()))
+                .await
+                .expect("never an error");
+        }
+        assert_eq!(hub.dropped_frames(), 2);
+        assert!(hub.sessions.read().await.contains_key("c1"));
+        let event = daemon_rx.recv().await.unwrap();
+        daemon_peer.budget.release(charged_cost(&event));
+        assert_eq!(daemon_peer.budget.queued(), 0, "a dropped frame kept its bytes");
+    }
+
+    #[tokio::test]
+    async fn only_a_gone_peer_ends_a_session() {
+        let hub = RelayHub::new();
+        let user = Uuid::now_v7();
+        let (daemon_peer, daemon_rx) = peer(Uuid::now_v7(), user, Some(Uuid::now_v7()), 8);
+        let (client_peer, _client_rx) = peer(Uuid::now_v7(), user, None, 8);
+        let (client_connection, daemon_connection) =
+            (client_peer.connection_id, daemon_peer.connection_id);
+        hub.register(daemon_peer.clone()).await;
+        hub.register(client_peer.clone()).await;
+        hub.sessions.write().await.insert(
+            "c1".into(),
+            session(
+                "c1",
+                &client_peer,
+                &daemon_peer,
+                client_connection,
+                daemon_connection,
+            ),
+        );
+        // The daemon's socket is gone but its cleanup has not run yet.
+        drop(daemon_rx);
+        let error = hub
+            .route(client_connection, RelayFrame::data("c1", b"x".to_vec()))
+            .await
+            .unwrap_err();
+        assert_eq!(error.body().code, "peer_offline");
+        assert!(!hub.sessions.read().await.contains_key("c1"));
+    }
+
+    #[test]
+    fn a_budget_always_takes_one_frame_and_clears_congestion_at_half() {
+        let budget = SendBudget::new(0);
+        assert_eq!(budget.capacity, MIN_QUEUE_BYTES, "the floor applies");
+        // A frame larger than the whole budget still fits an empty queue.
+        assert!(budget.try_charge(MIN_QUEUE_BYTES * 3));
+        assert!(!budget.try_charge(1));
+        budget.mark_congested();
+        budget.release(MIN_QUEUE_BYTES * 3);
+        assert!(!budget.congested());
+        assert!(budget.try_charge(MIN_QUEUE_BYTES / 2 + 1));
+        assert!(budget.try_charge(MIN_QUEUE_BYTES / 2 - 1));
+        assert!(!budget.try_charge(1));
+        budget.mark_congested();
+        budget.release(1);
+        assert!(budget.congested(), "still more than half full");
+        budget.release(MIN_QUEUE_BYTES / 2);
+        assert!(!budget.congested());
+        // Releasing more than was charged never wraps.
+        budget.release(usize::MAX);
+        assert_eq!(budget.queued(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_open_to_a_daemon_socket_that_is_gone_answers_daemon_offline() {
+        let hub = RelayHub::new();
+        let user = Uuid::now_v7();
+        let (daemon_peer, daemon_rx) = peer(Uuid::now_v7(), user, Some(Uuid::now_v7()), 8);
+        let (client_peer, _client_rx) = peer(Uuid::now_v7(), user, None, 8);
+        hub.register(daemon_peer.clone()).await;
+        hub.register(client_peer.clone()).await;
+        drop(daemon_rx);
+        let error = hub
+            .open(
+                session(
+                    "c1",
+                    &client_peer,
+                    &daemon_peer,
+                    client_peer.connection_id,
+                    daemon_peer.connection_id,
+                ),
+                RelayFrame::open("c1", daemon_peer.machine_id.unwrap().to_string()),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.body().code, "daemon_offline");
+        assert!(hub.sessions.read().await.is_empty(), "a failed open was kept");
+    }
+
+    #[tokio::test]
+    async fn a_refused_open_is_answered_under_its_conn_id() {
+        let state = inert_state();
+        let client = authed("desktop");
+        let (client_peer, mut rx) = peer(client.device.id, client.user.id, None, 8);
+        let connection = client_peer.connection_id;
+        state.relay.register(client_peer).await;
+        let open = RelayFrame {
+            conn_id: "c-open".into(),
+            kind: RelayFrameKind::Open,
+            payload: b"not json".to_vec(),
+        };
+        handle_text(
+            &state,
+            &client,
+            connection,
+            &serde_json::to_string(&open).unwrap(),
+        )
+        .await;
+        match rx.recv().await.expect("an answer") {
+            RelayServerEvent::Error { conn_id, error } => {
+                assert_eq!(conn_id.as_deref(), Some("c-open"));
+                assert_eq!(error.code, "open_invalid");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        // Other refusals stay unscoped: they end no session.
+        handle_text(&state, &client, connection, "{ not a frame").await;
+        assert!(matches!(
+            rx.recv().await.expect("an answer"),
+            RelayServerEvent::Error { conn_id: None, .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_payload_over_the_frame_limit_is_refused() {
+        let state = inert_state_with(|config| config.relay_max_frame_bytes = 8);
+        let client = authed("desktop");
+        let (client_peer, mut rx) = peer(client.device.id, client.user.id, None, 8);
+        let connection = client_peer.connection_id;
+        state.relay.register(client_peer).await;
+        let frame = RelayFrame::data("c1", vec![0; 9]);
+        handle_text(
+            &state,
+            &client,
+            connection,
+            &serde_json::to_string(&frame).unwrap(),
+        )
+        .await;
+        match rx.recv().await.expect("an answer") {
+            RelayServerEvent::Error { conn_id, error } => {
+                assert_eq!(conn_id, None);
+                assert_eq!(error.code, "frame_too_large");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_over_the_limit_closes_the_socket() {
+        use futures::{SinkExt as _, StreamExt as _};
+        use tokio_tungstenite::tungstenite::Message as Client;
+
+        let app = axum::Router::new().route(
+            "/ws",
+            axum::routing::get(|ws: WebSocketUpgrade| async move {
+                limit_upgrade(ws, 1024).on_upgrade(|mut socket| async move {
+                    while let Some(Ok(message)) = socket.recv().await {
+                        if let Message::Text(text) = message {
+                            let _ = socket.send(Message::Text(text)).await;
+                        }
+                    }
+                })
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{address}/ws"))
+            .await
+            .unwrap();
+
+        socket.send(Client::Text("hi".into())).await.unwrap();
+        assert_eq!(
+            socket.next().await.unwrap().unwrap(),
+            Client::Text("hi".into())
+        );
+
+        let too_big = "x".repeat(max_message_bytes(1024) + 1);
+        let _ = socket.send(Client::Text(too_big.into())).await;
+        let ended = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match socket.next().await {
+                    None | Some(Err(_)) | Some(Ok(Client::Close(_))) => return,
+                    Some(Ok(_)) => {}
+                }
+            }
+        })
+        .await;
+        assert!(ended.is_ok(), "an oversized message was accepted");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_restart_closes_every_socket_with_1012() {
+        let state = inert_state();
+        let desktop = authed("desktop");
+        let daemon = authed("daemon");
+        let devices = [desktop.device.id, daemon.device.id];
+        let (mut first, first_task) = spawn_peer(&state, desktop);
+        let (mut second, second_task) = spawn_peer(&state, daemon);
+        for device in devices {
+            connection_of(&state.relay, device).await;
+        }
+
+        state.relay.begin_shutdown();
+        for (socket, task) in [(&mut first, first_task), (&mut second, second_task)] {
+            assert_eq!(task.await.expect("socket task"), SocketEnd::Restarting);
+            let close = socket
+                .written()
+                .into_iter()
+                .find_map(|message| match message {
+                    Message::Close(frame) => frame,
+                    _ => None,
+                })
+                .expect("a close frame");
+            assert_eq!(close.code, rein_protocol::RELAY_RESTART_CLOSE_CODE);
+            assert_eq!(close.code, 1012);
+            assert_eq!(close.reason.as_str(), "relay_restarting");
+        }
+        for device in devices {
+            assert!(!state.relay.online(device).await);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stopping_relay_waits_for_its_sockets_then_exits() {
+        let state = inert_state();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socket = state.relay.track_socket();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let server = tokio::spawn(crate::serve_until(listener, state.clone(), async {
+            let _ = stopped.await;
+        }));
+        stop.send(()).unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(state.relay.shutting_down());
+        assert!(!server.is_finished(), "exited with a socket still open");
+        let started = Instant::now();
+        drop(socket);
+        tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .expect("the drain finished once the socket closed")
+            .unwrap()
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drain_gives_up_after_ten_seconds() {
+        let state = inert_state();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _stuck = state.relay.track_socket();
+        let started = Instant::now();
+        crate::serve_until(listener, state.clone(), async {})
+            .await
+            .unwrap();
+        let took = started.elapsed();
+        assert!(
+            took >= DRAIN_TIMEOUT && took < DRAIN_TIMEOUT + Duration::from_secs(1),
+            "the drain took {took:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_draining_relay_refuses_new_sockets_with_relay_restarting() {
+        let state = inert_state();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = crate::router(state.clone())
+            .into_make_service_with_connect_info::<std::net::SocketAddr>();
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        state.relay.begin_shutdown();
+        let refused = tokio_tungstenite::connect_async(format!("ws://{address}/relay"))
+            .await
+            .expect_err("a draining relay took a socket");
+        match refused {
+            tokio_tungstenite::tungstenite::Error::Http(response) => {
+                assert_eq!(response.status(), 503);
+                let body = String::from_utf8_lossy(response.body().as_deref().unwrap_or_default())
+                    .to_string();
+                assert!(body.contains("relay_restarting"), "{body}");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn two_sockets_of_one_device_both_work_and_never_cross() {
+        // Two browser tabs on one profile are one device with two sockets.
+        let hub = RelayHub::new();
+        let user = Uuid::now_v7();
+        let device = Uuid::now_v7();
+        let (daemon_peer, mut daemon_rx) = peer(Uuid::now_v7(), user, Some(Uuid::now_v7()), 8);
+        let (tab_a, mut a_rx) = peer(device, user, None, 8);
+        let (tab_b, mut b_rx) = peer(device, user, None, 8);
+        let (a, b, d) = (
+            tab_a.connection_id,
+            tab_b.connection_id,
+            daemon_peer.connection_id,
+        );
+        hub.register(daemon_peer.clone()).await;
+        hub.register(tab_a.clone()).await;
+        hub.register(tab_b.clone()).await;
+        assert!(!a_rx.is_closed(), "the second tab evicted the first");
+        assert_eq!(hub.sockets_of(device).await, 2);
+
+        let machine = daemon_peer.machine_id.unwrap().to_string();
+        hub.open(
+            session("ca", &tab_a, &daemon_peer, a, d),
+            RelayFrame::open("ca", machine.clone()),
+        )
+        .await
+        .unwrap();
+        hub.open(
+            session("cb", &tab_b, &daemon_peer, b, d),
+            RelayFrame::open("cb", machine),
+        )
+        .await
+        .unwrap();
+        daemon_rx.recv().await.unwrap();
+        daemon_rx.recv().await.unwrap();
+
+        hub.route(d, RelayFrame::data("ca", b"to a".to_vec()))
+            .await
+            .unwrap();
+        hub.route(d, RelayFrame::data("cb", b"to b".to_vec()))
+            .await
+            .unwrap();
+        assert!(matches!(a_rx.recv().await.unwrap(),
+            RelayServerEvent::Frame { frame } if frame.payload == b"to a"));
+        assert!(matches!(b_rx.recv().await.unwrap(),
+            RelayServerEvent::Frame { frame } if frame.payload == b"to b"));
+        assert!(a_rx.try_recv().is_err() && b_rx.try_recv().is_err());
+
+        // A tab cannot speak for the other tab's session.
+        let error = hub
+            .route(a, RelayFrame::data("cb", b"x".to_vec()))
+            .await
+            .unwrap_err();
+        assert_eq!(error.body().code, "session_forbidden");
+
+        // Closing one tab ends only its own session.
+        let closed = hub.unregister(device, a).await;
+        assert!(closed.live);
+        assert_eq!(closed.sessions.len(), 1);
+        assert_eq!(closed.sessions[0].conn_id, "ca");
+        assert!(hub.online(device).await);
+        hub.route(d, RelayFrame::data("cb", b"still".to_vec()))
+            .await
+            .unwrap();
+        assert!(matches!(b_rx.recv().await.unwrap(),
+            RelayServerEvent::Frame { frame } if frame.payload == b"still"));
+    }
+
+    #[tokio::test]
+    async fn a_device_keeps_a_bounded_number_of_sockets() {
+        let hub = RelayHub::new();
+        let (user, device) = (Uuid::now_v7(), Uuid::now_v7());
+        let mut queues = Vec::new();
+        for _ in 0..=MAX_CLIENT_SOCKETS_PER_DEVICE {
+            let (tab, rx) = peer(device, user, None, 1);
+            hub.register(tab).await;
+            queues.push(rx);
+        }
+        assert_eq!(hub.sockets_of(device).await, MAX_CLIENT_SOCKETS_PER_DEVICE);
+        assert!(queues[0].is_closed(), "the oldest socket was kept");
+        assert!(queues[1..].iter().all(|rx| !rx.is_closed()));
+    }
+
+    #[tokio::test]
+    async fn a_daemon_keeps_one_socket() {
+        let hub = RelayHub::new();
+        let (user, device, machine) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let (first, first_rx) = peer(device, user, Some(machine), 1);
+        let (second, second_rx) = peer(device, user, Some(machine), 1);
+        hub.register(first).await;
+        hub.register(second.clone()).await;
+        assert!(first_rx.is_closed(), "the older daemon socket was kept");
+        assert!(!second_rx.is_closed());
+        assert_eq!(hub.sockets_of(device).await, 1);
+        assert_eq!(
+            hub.link(device).await.unwrap().connection_id,
+            second.connection_id
+        );
     }
 }

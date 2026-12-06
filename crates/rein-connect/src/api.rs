@@ -3801,6 +3801,8 @@ mod tests {
             machine_id: None,
             kind: "daemon".to_owned(),
             tx,
+            budget: crate::relay::SendBudget::new(1 << 20),
+            connected_at: chrono::Utc::now(),
         })
         .await;
         (
