@@ -4,6 +4,7 @@ import type {
   HostId,
   HostSummary,
   ProtoError,
+  SelfUpdate,
   ServerFrame,
   TransportStatus,
 } from "@/gen";
@@ -57,6 +58,12 @@ export type ReadyInfo = {
    */
   threadLifecycle: number;
   serverVersion: string;
+  /**
+   * How another rein can update this daemon's machine, and whether this
+   * connection may ask (ADR-085). `null` for an older daemon, which cannot
+   * be updated from elsewhere.
+   */
+  selfUpdate: SelfUpdate | null;
   deviceId: string;
   /**
    * The connect machine the daemon owns, when it is signed in.

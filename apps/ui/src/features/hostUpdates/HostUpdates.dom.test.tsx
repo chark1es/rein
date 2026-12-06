@@ -1,0 +1,132 @@
+// @vitest-environment jsdom
+
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { SelfUpdate } from "@/gen";
+import { setLocalePreference } from "@/lib/i18n";
+
+vi.mock("@/lib/store/appStore", () => ({
+  getState: () => ({ connection: { status: "offline" }, serverVersion: null, selfUpdate: null }),
+  useApp: () => null,
+}));
+vi.mock("@/features/remote/remoteStore", () => ({
+  getRemoteState: () => ({ machines: [], activeMachineId: null }),
+  shellKind: () => "web",
+  useRemote: () => null,
+}));
+const update = vi.hoisted(() => vi.fn());
+vi.mock("./hostUpdateStore", async (original) => {
+  const real = await original<typeof import("./hostUpdateStore")>();
+  return { ...real, updateMachine: update };
+});
+
+import { HostUpdateConfirm, HostVersionCell } from "./HostUpdates";
+import type { FleetMachine } from "./hostUpdateLogic";
+import { patchHostUpdatesForTests, resetHostUpdatesForTests } from "./hostUpdateStore";
+
+const updatable: SelfUpdate = {
+  method: "daemon",
+  blocked: null,
+  allowed: true,
+  busy: false,
+  not_applied_version: null,
+};
+
+function machine(overrides: Partial<FleetMachine> = {}): FleetMachine {
+  return {
+    machineId: "m-orion",
+    name: "orion",
+    online: true,
+    turnedOff: false,
+    hostedByThisApp: false,
+    probe: { version: "2.1.0", selfUpdate: updatable },
+    unreachable: false,
+    running: false,
+    ...overrides,
+  };
+}
+
+beforeEach(() => {
+  setLocalePreference("en");
+  resetHostUpdatesForTests();
+  update.mockReset();
+});
+afterEach(cleanup);
+
+describe("HostVersionCell", () => {
+  it("offers Update on a machine behind this app", () => {
+    render(<HostVersionCell machine={machine()} target="2.2.0" />);
+    expect(screen.getByText("2.1.0")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Update rein on orion" }));
+    expect(update).toHaveBeenCalledWith("m-orion");
+  });
+
+  it("shows only the version of a current machine", () => {
+    render(<HostVersionCell machine={machine()} target="2.1.0" />);
+    expect(screen.getByText("2.1.0")).toBeTruthy();
+    expect(screen.queryByRole("button")).toBeNull();
+  });
+
+  it("says why a machine behind this app cannot be updated from here", () => {
+    render(
+      <HostVersionCell
+        machine={machine({
+          probe: {
+            version: "2.1.0",
+            selfUpdate: { ...updatable, method: "none", blocked: "no_service" },
+          },
+        })}
+        target="2.2.0"
+      />,
+    );
+    expect(screen.getByText("Update on that machine")).toBeTruthy();
+    expect(screen.queryByRole("button")).toBeNull();
+  });
+
+  it("renders each stage of a run, and Retry after a failure", () => {
+    const { rerender } = render(<HostVersionCell machine={machine()} target="2.2.0" />);
+    const stages: Array<[Parameters<typeof patchHostUpdatesForTests>[0], string]> = [
+      [{ runs: { "m-orion": { kind: "checking" } } }, "Checking"],
+      [{ runs: { "m-orion": { kind: "downloading", percent: 40 } } }, "Downloading 40%"],
+      [{ runs: { "m-orion": { kind: "installing", version: "2.2.0" } } }, "Installing 2.2.0"],
+      [{ runs: { "m-orion": { kind: "restarting", version: "2.2.0" } } }, "Restarting"],
+      [{ runs: { "m-orion": { kind: "updated", version: "2.2.0" } } }, "Updated to 2.2.0"],
+    ];
+    for (const [state, text] of stages) {
+      patchHostUpdatesForTests(state);
+      rerender(<HostVersionCell machine={machine()} target="2.2.0" />);
+      expect(screen.getByRole("status").textContent).toBe(text);
+      expect(screen.queryByRole("button")).toBeNull();
+    }
+    patchHostUpdatesForTests({
+      runs: {
+        "m-orion": { kind: "failed", failure: { kind: "stillOld", version: "2.1.0" } },
+      },
+    });
+    rerender(<HostVersionCell machine={machine()} target="2.2.0" />);
+    expect(screen.getByRole("status").textContent).toBe("Failed: it came back on 2.1.0");
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(update).toHaveBeenCalledWith("m-orion");
+  });
+});
+
+describe("HostUpdateConfirm", () => {
+  it("names the machines and their running turns", () => {
+    patchHostUpdatesForTests({
+      confirm: {
+        machines: [
+          { machineId: "a", name: "orion", running: 2 },
+          { machineId: "b", name: "vega", running: null },
+        ],
+      },
+    });
+    render(<HostUpdateConfirm />);
+    expect(
+      screen.getByText(
+        "Updating restarts rein on orion (2 running) and vega, and the turns running there stop.",
+      ),
+    ).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Update and restart" })).toBeTruthy();
+  });
+});

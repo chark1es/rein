@@ -1599,6 +1599,27 @@ function activeFor(
 }
 
 /**
+ * The transport descriptor for another machine on the account, for a
+ * short-lived session beside the one in use (updating it, ADR-085). `null`
+ * when it is not listed or its daemon key is unknown. Nothing is saved.
+ */
+export function remoteDescriptorFor(machineId: string): ActiveRemote | null {
+  const state = remoteStore.getState();
+  const machine = state.machines.find((candidate) => candidate.id === machineId);
+  if (!machine) return null;
+  try {
+    return activeFor(state.connectUrl, machine, state.devices);
+  } catch {
+    return null;
+  }
+}
+
+/** Whether this page shows the mock or demo account (no real machines). */
+export function remoteUsesFixtures(): boolean {
+  return mockFixtures;
+}
+
+/**
  * Whether this device may open a session to a machine on its account.
  *
  * The account lists every machine, but rein-connect only opens a session to a

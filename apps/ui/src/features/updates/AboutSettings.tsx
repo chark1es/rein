@@ -1,5 +1,6 @@
 import { useTranslation } from "react-i18next";
 import { Switch } from "@/components/ui/switch";
+import { OtherMachinesField } from "@/features/hostUpdates/HostUpdates";
 import { formatNumber, formatRelativeTime, i18n } from "@/lib/i18n";
 import type { AppUpdateState } from "@/lib/platform/appUpdate";
 import { updateShell } from "@/lib/platform/appUpdate";
@@ -99,6 +100,8 @@ export function AboutSettings() {
             </div>
           </div>
         </div>
+        {/* The phone and the web update other machines too (ADR-085). */}
+        <OtherMachinesField desktop={false} />
       </div>
     );
   }
@@ -195,6 +198,7 @@ export function AboutSettings() {
           <span className="q-mono q-muted">{daemonVersion ?? "—"}</span>
         </div>
       </div>
+      <OtherMachinesField desktop />
     </div>
   );
 }

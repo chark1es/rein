@@ -2524,7 +2524,29 @@ class MockDaemon {
           usage_hidden_models: true,
           memory: true,
           usage_model_merges: true,
+          // The mock machine was started by hand, so it says to update it
+          // there (ADR-085).
+          self_update: {
+            method: "none",
+            blocked: "no_service",
+            allowed: true,
+            busy: false,
+            not_applied_version: null,
+          },
         });
+        return;
+      case "prepare_host_update":
+      case "commit_host_update":
+        this.ok(frame.id, {
+          type: "host_update",
+          refused:
+            body.type === "prepare_host_update"
+              ? { kind: "unavailable", blocked: "no_service" }
+              : { kind: "not_prepared" },
+        });
+        return;
+      case "cancel_host_update":
+        this.ok(frame.id, { type: "host_update", refused: null });
         return;
       case "list_hosts":
         this.ok(frame.id, { type: "hosts", hosts: this.hosts });

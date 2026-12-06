@@ -9720,3 +9720,31 @@ button.q-upd-notes:hover {
   color: var(--fg-3);
   text-align: left;
 }
+
+/* Settings → Hosts: a machine's version and its update (ADR-085). */
+.q-host-ver {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-width: 0;
+}
+.q-host-ver-st {
+  font-size: 12px;
+  color: var(--fg-2);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.q-host-ver-st.q-danger {
+  color: var(--danger);
+}
+.q-btn.q-host-ver-btn {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 12px;
+}
+.q-field.q-field-sub > .lab > .t {
+  font-weight: 400;
+  color: var(--fg-2);
+  padding-inline-start: 12px;
+}

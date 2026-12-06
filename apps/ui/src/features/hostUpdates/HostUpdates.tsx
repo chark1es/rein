@@ -1,0 +1,236 @@
+/**
+ * Updating other machines in Settings (ADR-085): the version cell of the
+ * Machines table, "Update all", and the question before running work stops.
+ */
+
+import { useEffect, useMemo } from "react";
+import { useTranslation } from "react-i18next";
+
+import { ConfirmDialog } from "@/components/common/ConfirmDialog";
+import { LoadingState, Skeleton } from "@/components/ui/skeleton";
+import { useRemote } from "@/features/remote/remoteStore";
+import { useAppUpdate } from "@/features/updates/appUpdateStore";
+import type { MachineSummary } from "@/gen";
+import { useApp } from "@/lib/store/appStore";
+
+import { collectUpdateTargets, type FleetMachine, isBehind, skipReason } from "./hostUpdateLogic";
+import {
+  answerConfirmation,
+  dismissRun,
+  fleet,
+  getHostUpdates,
+  probeMachines,
+  targetVersion,
+  updateAll,
+  updateMachine,
+  useHostUpdates,
+} from "./hostUpdateStore";
+import { confirmText, runText, skipText } from "./hostUpdateText";
+
+/**
+ * The machines as the update logic sees them, kept in step with the relay's
+ * list, the app's connection and the probes. Probes run once per mount.
+ */
+export function useFleet(machines: MachineSummary[]): { list: FleetMachine[]; target: string } {
+  const probes = useHostUpdates((state) => state.probes);
+  const unreachable = useHostUpdates((state) => state.unreachable);
+  const runs = useHostUpdates((state) => state.runs);
+  const serverVersion = useApp((state) => state.serverVersion);
+  const selfUpdate = useApp((state) => state.selfUpdate);
+  const status = useApp((state) => state.connection.status);
+  const appUpdate = useAppUpdate((view) => view.update);
+  const activeId = useRemote((state) => state.activeMachineId);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the store reads these; they only say when to read again.
+  const list = useMemo(
+    () => fleet(machines),
+    [machines, probes, unreachable, runs, serverVersion, selfUpdate, status, activeId],
+  );
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the target follows the app's own update state.
+  const target = useMemo(() => targetVersion(), [appUpdate]);
+  const online = machines.filter((machine) => machine.online).length;
+  useEffect(() => {
+    if (online > 0) void probeMachines();
+  }, [online]);
+  return { list, target };
+}
+
+/** The Machines table's version cell: version, then an action or a reason. */
+export function HostVersionCell({ machine, target }: { machine: FleetMachine; target: string }) {
+  const { t } = useTranslation("settings");
+  const probing = useHostUpdates((state) => state.probing);
+  const run = useHostUpdates((state) => state.runs[machine.machineId]);
+  const version = machine.probe?.version ?? null;
+
+  if (run) {
+    return (
+      <span className="q-host-ver">
+        {version ? <span className="q-mono q-muted">{version}</span> : null}
+        <span
+          className={run.kind === "failed" ? "q-host-ver-st q-danger" : "q-host-ver-st"}
+          role="status"
+          aria-live="polite"
+        >
+          {runText(run)}
+        </span>
+        {run.kind === "failed" ? (
+          <button
+            type="button"
+            className="q-btn secondary q-host-ver-btn"
+            onClick={() => {
+              dismissRun(machine.machineId);
+              void updateMachine(machine.machineId);
+            }}
+          >
+            {t("hostUpdate.run.retry")}
+          </button>
+        ) : null}
+      </span>
+    );
+  }
+
+  if (version === null) {
+    if (probing && machine.online && !machine.turnedOff && !machine.hostedByThisApp) {
+      return <Skeleton width={44} height={9} />;
+    }
+    return <span className="q-muted">—</span>;
+  }
+
+  const behind = !machine.hostedByThisApp && isBehind(version, target);
+  const reason = behind ? skipReason(machine) : null;
+  return (
+    <span className="q-host-ver">
+      <span className="q-mono q-muted">{version}</span>
+      {!behind ? null : reason === null ? (
+        <button
+          type="button"
+          className="q-btn secondary q-host-ver-btn"
+          aria-label={t("hostUpdate.updateLabel", { name: machine.name })}
+          onClick={() => void updateMachine(machine.machineId)}
+        >
+          {t("hostUpdate.update")}
+        </button>
+      ) : (
+        <span className="q-host-ver-st q-muted">{skipText(reason)}</span>
+      )}
+    </span>
+  );
+}
+
+/** "Update all", shown when at least one machine can be updated from here. */
+export function UpdateAllButton({ list, target }: { list: FleetMachine[]; target: string }) {
+  const { t } = useTranslation("settings");
+  const batch = useHostUpdates((state) => state.batch);
+  const { targets } = collectUpdateTargets(list, target);
+  if (targets.length === 0 && !batch) return null;
+  return (
+    <button
+      type="button"
+      className="q-btn secondary"
+      disabled={batch || targets.length === 0}
+      onClick={() => void updateAll()}
+    >
+      {t("hostUpdate.updateAll")}
+    </button>
+  );
+}
+
+/**
+ * Settings → About: how many other machines run an older rein, "Update all",
+ * and each machine's progress while it runs. This app's own update stays in
+ * the rows above and runs last.
+ */
+export function OtherMachinesField({ desktop }: { desktop: boolean }) {
+  const machines = useRemote((state) => state.machines);
+  // Signed out, or no machine on the account: nothing to update.
+  if (machines.length === 0) return null;
+  return <OtherMachines machines={machines} desktop={desktop} />;
+}
+
+function OtherMachines({ machines, desktop }: { machines: MachineSummary[]; desktop: boolean }) {
+  const { t } = useTranslation("settings");
+  const { list, target } = useFleet(machines);
+  const runs = useHostUpdates((state) => state.runs);
+  const probing = useHostUpdates((state) => state.probing);
+  const { targets, skipped } = collectUpdateTargets(list, target);
+  const behind = list.filter(
+    (machine) => !machine.hostedByThisApp && isBehind(machine.probe?.version ?? null, target),
+  ).length;
+  const running = list.filter((machine) => runs[machine.machineId] !== undefined);
+  const summary =
+    behind > 0
+      ? t("hostUpdate.behind", { count: behind, version: target })
+      : probing
+        ? null
+        : t("hostUpdate.current", { version: target });
+  return (
+    <>
+      <div className="q-field">
+        <div className="lab">
+          <div className="t">{t("hostUpdate.otherMachines")}</div>
+          <div className="s">
+            {summary === null ? (
+              <LoadingState label={t("hostUpdate.checkingMachines")} inline>
+                <Skeleton width={180} height={9} />
+              </LoadingState>
+            ) : (
+              summary
+            )}
+            {desktop && targets.length > 0 ? ` ${t("hostUpdate.thisAppLast")}` : null}
+          </div>
+        </div>
+        <div className="ctl">
+          <UpdateAllButton list={list} target={target} />
+        </div>
+      </div>
+      {running.map((machine) => (
+        <div key={machine.machineId} className="q-field q-field-sub">
+          <div className="lab">
+            <div className="t">{machine.name}</div>
+          </div>
+          <div className="ctl">
+            <HostVersionCell machine={machine} target={target} />
+          </div>
+        </div>
+      ))}
+      {running.length === 0
+        ? skipped
+            .filter((entry) => entry.reason !== "offline" && entry.reason !== "turnedOff")
+            .map((entry) => (
+              <div key={entry.machineId} className="q-field q-field-sub">
+                <div className="lab">
+                  <div className="t">{entry.name}</div>
+                </div>
+                <div className="ctl">
+                  <span className="q-muted">{skipText(entry.reason)}</span>
+                </div>
+              </div>
+            ))
+        : null}
+      <HostUpdateConfirm />
+    </>
+  );
+}
+
+/** Asks before restarting machines where turns run. Mount where updates start. */
+export function HostUpdateConfirm() {
+  const { t } = useTranslation("settings");
+  const confirm = useHostUpdates((state) => state.confirm);
+  return (
+    <ConfirmDialog
+      open={confirm !== null}
+      title={t("hostUpdate.confirmTitle")}
+      description={confirm ? confirmText(confirm.machines) : ""}
+      confirmLabel={t("hostUpdate.confirmAction")}
+      onOpenChange={(open) => {
+        // The dialog reports the close before the confirm, so a "no" waits a
+        // tick and stands only when nothing answered meanwhile.
+        if (!open) {
+          queueMicrotask(() => {
+            if (getHostUpdates().confirm) answerConfirmation(false);
+          });
+        }
+      }}
+      onConfirm={() => answerConfirmation(true)}
+    />
+  );
+}

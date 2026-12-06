@@ -1395,5 +1395,63 @@
       "outsideOnFailed": "No se pudieron activar los agentes externos.",
       "outsideOffFailed": "No se pudieron desactivar los agentes externos."
     }
+  },
+  "hostUpdate": {
+    "version": "Versión",
+    "update": "Actualizar",
+    "updateLabel": "Actualizar rein en {{name}}",
+    "updateAll": "Actualizar todo",
+    "otherMachines": "Otras máquinas",
+    "behind_one": "{{count, number}} máquina ejecuta un rein anterior a {{version}}.",
+    "behind_many": "{{count, number}} máquinas ejecutan un rein anterior a {{version}}.",
+    "behind_other": "{{count, number}} máquinas ejecutan un rein anterior a {{version}}.",
+    "current": "Todas las máquinas accesibles desde aquí ejecutan {{version}} o una versión posterior.",
+    "none": "Aquí aparecen las máquinas de tu cuenta de rein-connect.",
+    "thisAppLast": "Esta app se actualiza al final, porque se reinicia.",
+    "checkingMachines": "Comprobando tus máquinas",
+    "skip": {
+      "offline": "Sin conexión",
+      "turnedOff": "Desactivada",
+      "noPermission": "Sin permiso",
+      "alreadyUpdating": "Ya se está actualizando",
+      "onThatMachine": "Actualízala en esa máquina",
+      "reinstallService": "Ejecuta reind service install allí",
+      "devBuild": "Versión de desarrollo",
+      "loading": "Sin comprobar",
+      "didNotApply": "La actualización no se aplicó allí"
+    },
+    "run": {
+      "checking": "Comprobando",
+      "downloading": "Descargando",
+      "downloadingPercent": "Descargando {{percent}}",
+      "installing": "Instalando {{version}}",
+      "restarting": "Reiniciando",
+      "updated": "Actualizada a {{version}}",
+      "upToDate": "Actualizada",
+      "failed": "Error: {{reason}}",
+      "retry": "Reintentar"
+    },
+    "failure": {
+      "unavailable": "no se puede actualizar desde aquí",
+      "busy": "ya hay otra actualización en curso allí",
+      "notApplied": "{{version}} no se aplicó allí antes",
+      "checkFailed": "no se pudo contactar con el servidor de versiones",
+      "downloadFailed": "la actualización no se descargó",
+      "installFailed": "la actualización no se pudo instalar",
+      "notPrepared": "la descarga caducó",
+      "activeTurns": "empezó trabajo allí mientras tanto",
+      "appUnresponsive": "la app de esa máquina no respondió",
+      "unreachable": "no se pudo contactar con la máquina",
+      "didNotComeBack": "no volvió a tiempo",
+      "stillOld": "volvió con la versión {{version}}",
+      "cancelled": "cancelada"
+    },
+    "confirmTitle": "¿Detener el trabajo en curso?",
+    "confirmBody": "Al actualizar se reinicia rein en {{machines}}, y los turnos en curso allí se detienen.",
+    "confirmMachine_one": "{{name}} ({{count, number}} en curso)",
+    "confirmMachine_many": "{{name}} ({{count, number}} en curso)",
+    "confirmMachine_other": "{{name}} ({{count, number}} en curso)",
+    "confirmMachineUnknown": "{{name}}",
+    "confirmAction": "Actualizar y reiniciar"
   }
 }

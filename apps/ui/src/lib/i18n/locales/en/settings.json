@@ -1373,5 +1373,61 @@
       "outsideOnFailed": "Couldn't turn on outside agents.",
       "outsideOffFailed": "Couldn't turn off outside agents."
     }
+  },
+  "hostUpdate": {
+    "version": "Version",
+    "update": "Update",
+    "updateLabel": "Update rein on {{name}}",
+    "updateAll": "Update all",
+    "otherMachines": "Other machines",
+    "behind_one": "{{count, number}} machine runs an older rein than {{version}}.",
+    "behind_other": "{{count, number}} machines run an older rein than {{version}}.",
+    "current": "Every machine reachable from here runs {{version}} or newer.",
+    "none": "Machines on your rein-connect account show here.",
+    "thisAppLast": "This app updates last, because it restarts.",
+    "checkingMachines": "Checking your machines",
+    "skip": {
+      "offline": "Offline",
+      "turnedOff": "Turned off",
+      "noPermission": "No permission",
+      "alreadyUpdating": "Already updating",
+      "onThatMachine": "Update on that machine",
+      "reinstallService": "Run reind service install there",
+      "devBuild": "Development build",
+      "loading": "Not checked yet",
+      "didNotApply": "Update did not apply there"
+    },
+    "run": {
+      "checking": "Checking",
+      "downloading": "Downloading",
+      "downloadingPercent": "Downloading {{percent}}",
+      "installing": "Installing {{version}}",
+      "restarting": "Restarting",
+      "updated": "Updated to {{version}}",
+      "upToDate": "Up to date",
+      "failed": "Failed: {{reason}}",
+      "retry": "Retry"
+    },
+    "failure": {
+      "unavailable": "it can't be updated from here",
+      "busy": "another update is running there",
+      "notApplied": "{{version}} did not apply there before",
+      "checkFailed": "the release server could not be reached",
+      "downloadFailed": "the update did not download",
+      "installFailed": "the update could not be installed",
+      "notPrepared": "the download expired",
+      "activeTurns": "work started there meanwhile",
+      "appUnresponsive": "the app there did not answer",
+      "unreachable": "the machine could not be reached",
+      "didNotComeBack": "it did not come back in time",
+      "stillOld": "it came back on {{version}}",
+      "cancelled": "cancelled"
+    },
+    "confirmTitle": "Stop running work?",
+    "confirmBody": "Updating restarts rein on {{machines}}, and the turns running there stop.",
+    "confirmMachine_one": "{{name}} ({{count, number}} running)",
+    "confirmMachine_other": "{{name}} ({{count, number}} running)",
+    "confirmMachineUnknown": "{{name}}",
+    "confirmAction": "Update and restart"
   }
 }

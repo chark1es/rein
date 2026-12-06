@@ -1050,6 +1050,7 @@ describe("stored lifecycle (ADR-056)", () => {
       daemonTimezone: "",
       threadLifecycle: 2,
       serverVersion: "test",
+      selfUpdate: null,
       deviceId: "device_test",
       daemonMachineId: null,
     });
@@ -2149,6 +2150,7 @@ describe("a completed handshake", () => {
     daemonTimezone: "",
     threadLifecycle: 2,
     serverVersion: "test",
+    selfUpdate: null,
     deviceId: "device_test",
     daemonMachineId: "m-atlas",
   };

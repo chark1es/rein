@@ -1,0 +1,215 @@
+/**
+ * Updating other machines from this rein (ADR-085), as pure functions: which
+ * machines are behind, which of them can be updated from here and why not,
+ * the order "Update all" runs in, and how a machine's progress reads. A port
+ * of T3 Code's `collectServerUpdateTargets` and its run states.
+ */
+
+import type { HostUpdateFailure, HostUpdateStage, SelfUpdate, SelfUpdateBlock } from "@/gen";
+
+/** `major.minor.patch` and an optional pre-release, or `null`. */
+function parse(version: string): { core: number[]; pre: string | null } | null {
+  const match = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+.*)?$/.exec(version.trim());
+  if (!match) return null;
+  return { core: [Number(match[1]), Number(match[2]), Number(match[3])], pre: match[4] ?? null };
+}
+
+/** Semver order of `a` and `b`; versions that do not parse compare equal. */
+export function compareVersions(a: string, b: string): number {
+  const left = parse(a);
+  const right = parse(b);
+  if (!left || !right) return 0;
+  for (let index = 0; index < 3; index += 1) {
+    const delta = (left.core[index] ?? 0) - (right.core[index] ?? 0);
+    if (delta !== 0) return Math.sign(delta);
+  }
+  if (left.pre === right.pre) return 0;
+  // A release sorts after its pre-releases.
+  if (left.pre === null) return 1;
+  if (right.pre === null) return -1;
+  return left.pre < right.pre ? -1 : 1;
+}
+
+/** Whether a machine on `hostVersion` runs an older rein than `target`. */
+export function isBehind(hostVersion: string | null, target: string | null): boolean {
+  if (!hostVersion || !target) return false;
+  return compareVersions(hostVersion, target) < 0;
+}
+
+/**
+ * The version other machines should reach: the newest of this app's own
+ * version and the releases it knows of (a desktop app's offered or
+ * downloaded update).
+ */
+export function fleetTargetVersion(
+  appVersion: string,
+  known: ReadonlyArray<string | null | undefined>,
+): string {
+  let target = appVersion;
+  for (const version of known) {
+    if (version && compareVersions(version, target) > 0) target = version;
+  }
+  return target;
+}
+
+/** What this app knows about one machine on the account. */
+export type FleetMachine = {
+  machineId: string;
+  name: string;
+  /** The relay lists it online. */
+  online: boolean;
+  /** Its main host is switched off for the account. */
+  turnedOff: boolean;
+  /** This app's own machine: its update is this app's update. */
+  hostedByThisApp: boolean;
+  /** What its daemon said in `hello`; `null` until a probe answered. */
+  probe: { version: string; selfUpdate: SelfUpdate | null } | null;
+  /** A probe was tried and could not connect. */
+  unreachable: boolean;
+  /** An update of it runs from this app now. */
+  running: boolean;
+};
+
+/** Why a machine is not updated from here. */
+export type SkipReason =
+  | "offline"
+  | "turnedOff"
+  | "loading"
+  | "noPermission"
+  | "alreadyUpdating"
+  | "onThatMachine"
+  | "reinstallService"
+  | "devBuild"
+  | "didNotApply";
+
+export type UpdateTarget = { machineId: string; name: string; fromVersion: string };
+export type SkippedMachine = { machineId: string; name: string; reason: SkipReason };
+
+function blockedReason(blocked: SelfUpdateBlock | null | undefined): SkipReason {
+  switch (blocked) {
+    case "dev_build":
+      return "devBuild";
+    case "service_no_restart":
+      return "reinstallService";
+    default:
+      // Started by hand, by an app that is not attached, or an older daemon.
+      return "onThatMachine";
+  }
+}
+
+/**
+ * Splits machines into those "Update all" updates and those it skips with a
+ * reason. A machine that already runs `target` (or newer), and this app's own
+ * machine (it updates with the app, last), are neither.
+ */
+export function collectUpdateTargets(
+  machines: ReadonlyArray<FleetMachine>,
+  target: string,
+): { targets: UpdateTarget[]; skipped: SkippedMachine[] } {
+  const targets: UpdateTarget[] = [];
+  const skipped: SkippedMachine[] = [];
+  for (const machine of machines) {
+    if (machine.hostedByThisApp) continue;
+    const version = machine.probe?.version ?? null;
+    if (version !== null && !isBehind(version, target)) continue;
+    const skip = (reason: SkipReason) =>
+      skipped.push({ machineId: machine.machineId, name: machine.name, reason });
+    const reason = skipReason(machine);
+    if (reason !== null) {
+      skip(reason);
+      continue;
+    }
+    targets.push({ machineId: machine.machineId, name: machine.name, fromVersion: version ?? "" });
+  }
+  return { targets, skipped };
+}
+
+/** Why one machine cannot be updated from here now, or `null` when it can. */
+export function skipReason(machine: FleetMachine): SkipReason | null {
+  if (machine.turnedOff) return "turnedOff";
+  if (machine.running) return "alreadyUpdating";
+  if (!machine.online || machine.unreachable) return "offline";
+  const probe = machine.probe;
+  if (probe === null) return "loading";
+  const selfUpdate = probe.selfUpdate;
+  if (selfUpdate === null) return "onThatMachine";
+  if (!selfUpdate.allowed) return "noPermission";
+  if (selfUpdate.busy) return "alreadyUpdating";
+  if (selfUpdate.method === "none") return blockedReason(selfUpdate.blocked);
+  return null;
+}
+
+/** Where one machine's update is, as this app follows it. */
+export type HostRun =
+  | { kind: "checking" }
+  | { kind: "downloading"; percent: number | null }
+  | { kind: "installing"; version: string }
+  | { kind: "restarting"; version: string }
+  | { kind: "updated"; version: string }
+  | { kind: "upToDate" }
+  | { kind: "failed"; failure: RunFailure };
+
+/** Why a machine's update stopped, as the row words it. */
+export type RunFailure =
+  | { kind: "daemon"; failure: HostUpdateFailure; detail: string | null }
+  | { kind: "unreachable" }
+  | { kind: "didNotComeBack" }
+  | { kind: "stillOld"; version: string }
+  | { kind: "cancelled" };
+
+/** The run state after a progress frame, or `null` when it changes nothing. */
+export function runFromStage(stage: HostUpdateStage): HostRun | null {
+  switch (stage.stage) {
+    case "checking":
+      return { kind: "checking" };
+    case "downloading":
+      return { kind: "downloading", percent: stage.percent };
+    case "installing":
+      return { kind: "installing", version: stage.target_version };
+    case "restarting":
+      return { kind: "restarting", version: stage.target_version };
+    case "up_to_date":
+      return { kind: "upToDate" };
+    case "failed":
+      return {
+        kind: "failed",
+        failure: { kind: "daemon", failure: stage.failure, detail: stage.detail },
+      };
+    case "cancelled":
+      return { kind: "failed", failure: { kind: "cancelled" } };
+    case "ready_to_install":
+      // The commit follows at once; installing says it.
+      return null;
+  }
+}
+
+/**
+ * The proof: after the restart the machine answers again. On the target
+ * version (or newer) it updated; on its old one the install did not take.
+ */
+export function proveRestart(reconnectedVersion: string, target: string): HostRun {
+  return compareVersions(reconnectedVersion, target) >= 0
+    ? { kind: "updated", version: reconnectedVersion }
+    : { kind: "failed", failure: { kind: "stillOld", version: reconnectedVersion } };
+}
+
+/** Whether a run is still going. */
+export function runActive(run: HostRun | undefined): boolean {
+  return (
+    run !== undefined &&
+    (run.kind === "checking" ||
+      run.kind === "downloading" ||
+      run.kind === "installing" ||
+      run.kind === "restarting")
+  );
+}
+
+/**
+ * The machines whose running turns the person must agree to stop, with
+ * their counts; empty when nothing runs. `null` counts (unknown) ask too.
+ */
+export function machinesToConfirm(
+  counts: ReadonlyArray<{ machineId: string; name: string; running: number | null }>,
+): Array<{ machineId: string; name: string; running: number | null }> {
+  return counts.filter((entry) => entry.running === null || entry.running > 0);
+}
