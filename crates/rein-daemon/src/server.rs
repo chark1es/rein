@@ -134,6 +134,8 @@ pub struct AppState {
     pub alerts: Arc<crate::alerts::AgentAlertService>,
     /// Scheduled tasks and webhook automations.
     pub schedules: Arc<crate::schedules::ScheduleService>,
+    /// Cross-harness memory (ADR-082).
+    pub memory: Arc<crate::memory::MemoryService>,
     /// Server boot time, for `/healthz`.
     pub started: Instant,
 }
@@ -1754,6 +1756,7 @@ impl Connection {
                             account_limits: true,
                             usage_prices: true,
                             usage_hidden_models: true,
+                            memory: true,
                         })
                     }
                 }

@@ -844,6 +844,11 @@ struct Inner {
     meter: std::sync::OnceLock<Arc<MeterHub>>,
     /// Title generation, installed once by the daemon assembly.
     text_generation: std::sync::OnceLock<Arc<dyn TextGeneration>>,
+    /// Memory for turns (ADR-084), installed once by the daemon assembly.
+    memory: std::sync::OnceLock<Arc<dyn crate::memory::MemoryContextSource>>,
+    /// Names this daemon run in memory session keys, so a session after a
+    /// restart is never mistaken for one that already had its core memories.
+    memory_boot: String,
     /// Thread worktrees, installed once by the daemon assembly.
     worktrees: std::sync::OnceLock<Arc<crate::worktrees::create::WorktreeCreator>>,
     /// The rein-managed folder (chats go in its `chats` folder), read at each
@@ -1385,6 +1390,10 @@ struct ThreadRecord {
     /// fresh, larger number so a startup that returns late can prove the slot
     /// is still the one it claimed.
     session_gen: u64,
+    /// Bumped when the harness compacts the conversation: what memory a
+    /// session received before is gone from its context, so memory session
+    /// keys change and the core tier is sent again (ADR-084).
+    memory_epoch: u64,
     /// The generation whose session reported `SessionStarted`.
     ///
     /// A death of a generation that never reached that point is an agent that
@@ -1908,6 +1917,12 @@ struct TurnDispatch {
     /// appends the block twice. Its accepted prompt is what clears the thread's
     /// durable `handoff_pending` flag.
     handoff_applied: AtomicBool,
+    /// Whether this turn's prompt already carries a memory block.
+    ///
+    /// Set once, under the record lock, when the block is put in front of the
+    /// prompt; a retried write never adds a second one. The block is never
+    /// part of `original_text`, so a parked prompt is rebuilt without it.
+    memory_applied: AtomicBool,
     /// The journaled id of the user message this turn's prompt was recorded as.
     ///
     /// A message promoted from the queue was journaled under the turn that was
@@ -2330,6 +2345,7 @@ impl TurnDispatch {
             durable_attempt: AtomicU64::new(0),
             write_settled: tokio::sync::Notify::new(),
             handoff_applied: AtomicBool::new(false),
+            memory_applied: AtomicBool::new(false),
             prompt_item_id: std::sync::Mutex::new(prompt_item_id),
             #[cfg(test)]
             recover_pause: std::sync::Mutex::new(None),
@@ -2378,6 +2394,24 @@ impl TurnDispatch {
     /// Records that the turn's prompt was prepared for delivery.
     fn note_handoff_applied(&self) {
         self.handoff_applied.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the prompt already carries a memory block.
+    fn memory_applied(&self) -> bool {
+        self.memory_applied.load(Ordering::SeqCst)
+    }
+
+    /// Puts a memory block in front of the prompt, once.
+    ///
+    /// Called under the record lock after the history handoff, so the block
+    /// comes first, then the handoff, then the request exactly as written.
+    fn apply_memory(&self, block: &str) -> bool {
+        if self.memory_applied.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        let text = self.input().text;
+        self.replace_text(rein_memory::render::with_prompt(block, &text));
+        true
     }
 
     /// The most autonomy this turn may run with, when its sender named one.
@@ -2959,6 +2993,38 @@ impl Drop for RestoreReservation {
 }
 
 impl Inner {
+    /// The memory session key for a thread's live session generation.
+    fn memory_session_key(&self, record: &ThreadRecord, generation: u64) -> String {
+        format!(
+            "{}:{}:{generation}:{}",
+            record.meta.thread_id, self.memory_boot, record.memory_epoch
+        )
+    }
+
+    /// What memory needs to know about a turn about to go out on
+    /// `generation`.
+    fn memory_request(
+        &self,
+        record: &ThreadRecord,
+        generation: u64,
+        prompt: String,
+    ) -> crate::memory::MemoryContextRequest {
+        crate::memory::MemoryContextRequest {
+            thread_id: record.meta.thread_id.clone(),
+            parent_thread_id: record.meta.parent_thread_id.clone(),
+            workspace_path: record.meta.workspace_path.clone(),
+            harness: record.meta.harness,
+            generation,
+            session_key: self.memory_session_key(record, generation),
+            prompt,
+            context_window: record
+                .meta
+                .context
+                .as_ref()
+                .and_then(|reading| reading.window),
+        }
+    }
+
     /// A brief, consistent-enough view of every thread for a rewind's safety
     /// checks. Each record is locked on its own, never two at once.
     async fn thread_facts(&self, except: &ThreadId) -> Vec<ThreadFact> {
@@ -4744,6 +4810,8 @@ impl ThreadManager {
             acp_capabilities: std::sync::OnceLock::new(),
             meter: std::sync::OnceLock::new(),
             text_generation: std::sync::OnceLock::new(),
+            memory: std::sync::OnceLock::new(),
+            memory_boot: uuid::Uuid::now_v7().simple().to_string(),
             worktrees: std::sync::OnceLock::new(),
             managed_root: std::sync::OnceLock::new(),
             reported_efforts: Arc::new(std::sync::OnceLock::new()),
@@ -4883,6 +4951,14 @@ impl ThreadManager {
     /// harness want.
     pub fn set_text_generation(&self, service: Arc<dyn TextGeneration>) {
         let _ = self.inner.text_generation.set(service);
+    }
+
+    /// Attaches memory for turns (ADR-084).
+    ///
+    /// Called once during daemon assembly. Without one, prompts go out
+    /// exactly as they were sent.
+    pub fn set_memory_source(&self, source: Arc<dyn crate::memory::MemoryContextSource>) {
+        let _ = self.inner.memory.set(source);
     }
 
     /// Attaches thread worktree creation. Called once by daemon assembly; a
@@ -5984,6 +6060,7 @@ impl ThreadManager {
             last_turn_id: None,
             session: SessionSlot::None,
             session_gen: 0,
+            memory_epoch: 0,
             started_generation: None,
             handoff_satisfied_by: None,
             pump: None,
@@ -6251,6 +6328,7 @@ impl ThreadManager {
             last_turn_id: None,
             session: SessionSlot::None,
             session_gen: 0,
+            memory_epoch: 0,
             started_generation: None,
             handoff_satisfied_by: None,
             pump: None,
@@ -6778,6 +6856,7 @@ impl ThreadManager {
             last_turn_id: None,
             session: SessionSlot::None,
             session_gen: 0,
+            memory_epoch: 0,
             started_generation: None,
             handoff_satisfied_by: None,
             pump: None,
@@ -13024,6 +13103,7 @@ impl Inner {
                 last_turn_id: None,
                 session: SessionSlot::None,
                 session_gen: 0,
+                memory_epoch: 0,
                 started_generation: None,
                 handoff_satisfied_by: None,
                 pump: None,
@@ -13929,7 +14009,16 @@ impl Inner {
         // an agent for nobody would leave a session no turn asked for, and a
         // failure would be blamed on whichever turn arrived next. The slot
         // returns to `None`, so a Send that arrives now starts its own session.
-        let (harness, snapshot, mut spec, generation, turn, started_settings, launch_revision) = {
+        let (
+            harness,
+            snapshot,
+            mut spec,
+            generation,
+            turn,
+            started_settings,
+            launch_revision,
+            session_memory_request,
+        ) = {
             let mut record = handle.lock().await;
             if record.closed || self.closed.load(Ordering::Relaxed) {
                 drop(record);
@@ -14112,6 +14201,21 @@ impl Inner {
                     _ => None,
                 },
             };
+            // A fresh conversation on a harness with its own session
+            // instructions takes the core memories there (ADR-084). A resumed
+            // one does not: Claude Code keeps the system prompt its
+            // conversation started with (`--system-prompt-snapshot`), so the
+            // block goes with the prompt instead.
+            // The project behind this workspace is resolved while the harness
+            // starts, so the first prompt finds it cached.
+            if let Some(source) = self.memory.get() {
+                source.warm(&record.meta.workspace_path);
+            }
+            let session_memory_request = (self.memory.get().is_some()
+                && rein_harness::capabilities(harness_kind).session_instructions
+                && spec.resume_id.is_none()
+                && !spec.native_fork)
+                .then(|| self.memory_request(&record, generation, String::new()));
             (
                 harness,
                 snapshot,
@@ -14120,6 +14224,7 @@ impl Inner {
                 turn,
                 started_settings,
                 launch_revision,
+                session_memory_request,
             )
         };
 
@@ -14161,6 +14266,29 @@ impl Inner {
             spec.env_overrides = applied.env;
         }
 
+        // Memory never delays a start past its deadline: a late or failed
+        // answer starts the session without it.
+        let session_memory = match (session_memory_request, self.memory.get()) {
+            (Some(request), Some(source)) => {
+                match tokio::time::timeout(
+                    crate::memory::MEMORY_DEADLINE,
+                    source.session_context(request),
+                )
+                .await
+                {
+                    Ok(Some(prepared)) => {
+                        spec.session_instructions = Some(prepared.block.clone());
+                        Some(prepared)
+                    }
+                    Ok(None) => None,
+                    Err(_) => {
+                        source.note_timeout();
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
         let native_attempt = spec.native_fork;
         // Set only for a native fork: the pump reports the copy's confirmation
         // here, and the startup waits for it after writing the prompt.
@@ -14181,7 +14309,12 @@ impl Inner {
                 .map_err(StartFailure::Failed)
         };
         let mut session = match started {
-            Ok(started) => started,
+            Ok(started) => {
+                if let (Some(prepared), Some(source)) = (session_memory, self.memory.get()) {
+                    source.delivered(prepared, None);
+                }
+                started
+            }
             Err(StartFailure::Failed(error)) => {
                 // An imported conversation prefers its harness-native resume.
                 // A resume the harness cannot honour falls back to a bounded
@@ -15448,7 +15581,7 @@ impl Inner {
         // and whether its prompt owes the thread's history. The journal is read
         // only when it does, before the session lock and before the claim's
         // record lock: a long thread must not stall either.
-        let handoff = {
+        let (handoff, memory_request) = {
             let mut record = handle.lock().await;
             if record.dispatch_for(&dispatch.turn_id).is_none() || !record.session.is_live(&session)
             {
@@ -15456,6 +15589,15 @@ impl Inner {
                 self.recover_delivery(&handle, &dispatch).await;
                 return;
             }
+            // Memory reads its own store, after this lock is released; the
+            // request is built here so it names the session it was read for.
+            let memory_request = if dispatch.memory_applied() || self.memory.get().is_none() {
+                None
+            } else {
+                record.session.generation().map(|generation| {
+                    self.memory_request(&record, generation, dispatch.original_text())
+                })
+            };
             // The turn runs on the model of the session its prompt goes out
             // on: a failover or a pick made while it waited applies once the
             // session took it, and one made after this point is the next
@@ -15470,12 +15612,12 @@ impl Inner {
                 active.model = model;
             }
             if dispatch.handoff_applied() || !record.needs_history_handoff() {
-                None
+                (None, memory_request)
             } else {
                 let thread_id = record.meta.thread_id.clone();
                 drop(record);
                 match self.journaled_history(&thread_id).await {
-                    Ok(history) => Some(history),
+                    Ok(history) => (Some(history), memory_request),
                     Err(error) => {
                         // The history could not be read, so this turn must not
                         // reach the harness without it. The durable flag stays
@@ -15485,6 +15627,25 @@ impl Inner {
                     }
                 }
             }
+        };
+        // Keyword retrieval only, under a hard deadline: a slow or failing
+        // memory store leaves the prompt exactly as the person sent it.
+        let memory = match (memory_request, self.memory.get()) {
+            (Some(request), Some(source)) => {
+                match tokio::time::timeout(
+                    crate::memory::MEMORY_DEADLINE,
+                    source.prompt_context(request),
+                )
+                .await
+                {
+                    Ok(prepared) => prepared,
+                    Err(_) => {
+                        source.note_timeout();
+                        None
+                    }
+                }
+            }
+            _ => None,
         };
         // A complete pre-turn checkpoint covers every tracked file, including
         // ones a shell command changes without a tool call naming them. It is
@@ -15535,7 +15696,7 @@ impl Inner {
         }
         let mut guard = session.lock().await;
         let generation = match self
-            .claim_delivery(&handle, &dispatch, &session, handoff)
+            .claim_delivery(&handle, &dispatch, &session, handoff, memory)
             .await
         {
             DeliveryClaim::Claimed(generation) => generation,
@@ -15806,6 +15967,7 @@ impl Inner {
         dispatch: &Arc<TurnDispatch>,
         session: &SharedSession,
         handoff: Option<Vec<HistoryMessage>>,
+        memory: Option<crate::memory::PreparedMemory>,
     ) -> DeliveryClaim {
         // Test-only interleaving point: the session is still attached and the
         // prompt is not claimed yet.
@@ -15880,8 +16042,16 @@ impl Inner {
             dispatch.note_handoff_generation(record.meta.switch_generation);
         }
         self.apply_history_handoff(&mut record, dispatch, handoff);
+        // The memory block goes in front of everything, once, and only when it
+        // was read for the session this prompt is about to reach.
+        let memory = memory.filter(|prepared| {
+            prepared.generation == generation && dispatch.apply_memory(&prepared.block)
+        });
         if !dispatch.claim() {
             return DeliveryClaim::Lost;
+        }
+        if let (Some(prepared), Some(source)) = (memory, self.memory.get()) {
+            source.delivered(prepared, Some(dispatch.turn_id.clone()));
         }
         // The session now owns this turn's ceiling and grant. A limit report
         // that names this session belongs to this work, even if the turn has
@@ -17164,6 +17334,9 @@ impl Inner {
                     // every usable report, persisted with the row. A window
                     // the harness names is learned for its model, so other
                     // threads on it have one before their first report.
+                    if source == rein_harness::ContextSource::Compaction {
+                        record.memory_epoch += 1;
+                    }
                     if used_tokens > 0 || source == rein_harness::ContextSource::Compaction {
                         let model = record.active.as_ref().map_or_else(
                             || record.meta.model.clone(),

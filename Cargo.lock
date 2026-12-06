@@ -3449,6 +3449,7 @@ dependencies = [
  "rein-forge",
  "rein-harness",
  "rein-mcp",
+ "rein-memory",
  "rein-meter",
  "rein-protocol",
  "rein-proxy",

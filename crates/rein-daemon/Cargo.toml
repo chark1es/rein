@@ -31,6 +31,7 @@ rein-harness.workspace = true
 rein-mcp.workspace = true
 rein-protocol.workspace = true
 rein-proxy.workspace = true
+rein-memory.workspace = true
 rein-meter.workspace = true
 rein-skills.workspace = true
 rein-transport.workspace = true

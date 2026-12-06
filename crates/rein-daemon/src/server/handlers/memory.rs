@@ -1,0 +1,171 @@
+//! Memory requests and the transient change stream (ADR-082).
+//!
+//! While Settings → Labs → Memory is off, only the settings, stats, export and
+//! delete-all requests are answered; everything else is the "memory is off"
+//! error. Changes travel as transient `MemoryChanged` frames on
+//! [`Topic::Memory`]; a client that reconnects re-reads what it shows.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rein_protocol::{
+    ClientRequest, Event, MemoryRequest, ProtoError, ResponseBody, ServerFrame, Topic,
+};
+use tokio::task::JoinHandle;
+
+use crate::memory::{MemoryEvent, memory_off};
+use crate::server::Connection;
+use crate::server::forward::{
+    ForwardConfig, ForwardContext, ForwardFrame, FullPolicy, LagPolicy, forward_loop,
+};
+
+/// Requests owned by this service.
+pub(super) fn matches(request: &ClientRequest) -> bool {
+    matches!(request, ClientRequest::Memory { .. })
+}
+
+/// Handles one memory request.
+pub(super) async fn handle(
+    conn: &Connection,
+    request: ClientRequest,
+) -> Result<ResponseBody, ProtoError> {
+    let ClientRequest::Memory { request } = request else {
+        return Err(crate::server::not_implemented(&request));
+    };
+    let memory = &conn.state.memory;
+    if !memory.enabled() && !request.allowed_while_off() {
+        return Err(memory_off());
+    }
+    match request {
+        MemoryRequest::List {
+            filter,
+            cursor,
+            limit,
+        } => memory
+            .list(filter, cursor, limit)
+            .await
+            .map(|page| ResponseBody::MemoryPage { page }),
+        MemoryRequest::Search {
+            query,
+            filter,
+            limit,
+        } => memory
+            .search(query, filter, limit)
+            .await
+            .map(|page| ResponseBody::MemoryPage { page }),
+        MemoryRequest::Get { id } => memory
+            .get(&id)
+            .await
+            .map(|memory| ResponseBody::MemoryItem { memory }),
+        MemoryRequest::Create { draft } => memory
+            .create(draft)
+            .await
+            .map(|memory| ResponseBody::MemoryItem { memory }),
+        MemoryRequest::Update {
+            id,
+            patch,
+            expected_revision,
+        } => memory
+            .update(&id, patch, expected_revision)
+            .await
+            .map(|memory| ResponseBody::MemoryItem { memory }),
+        MemoryRequest::SetPinned { id, pinned } => memory
+            .set_pinned(&id, pinned)
+            .await
+            .map(|memory| ResponseBody::MemoryItem { memory }),
+        MemoryRequest::Archive { id } => memory
+            .set_archived(&id, true)
+            .await
+            .map(|memory| ResponseBody::MemoryItem { memory }),
+        MemoryRequest::Restore { id } => memory
+            .set_archived(&id, false)
+            .await
+            .map(|memory| ResponseBody::MemoryItem { memory }),
+        MemoryRequest::Delete { id } => memory
+            .delete(&id)
+            .await
+            .map(|()| ResponseBody::MemoryDeleted { count: 1 }),
+        MemoryRequest::Revisions { id } => memory
+            .revisions(&id)
+            .await
+            .map(|revisions| ResponseBody::MemoryRevisions { id, revisions }),
+        MemoryRequest::Review { id, decision } => {
+            memory
+                .review(&id, decision)
+                .await
+                .map(|result| match result {
+                    Some(memory) => ResponseBody::MemoryItem { memory },
+                    // A rejection, or an accepted forget, leaves nothing to show.
+                    None => ResponseBody::MemoryDeleted { count: 1 },
+                })
+        }
+        MemoryRequest::Thread { thread_id } => memory
+            .thread_view(&thread_id)
+            .await
+            .map(|thread| ResponseBody::MemoryThread { thread }),
+        MemoryRequest::SetThreadDisabled {
+            thread_id,
+            disabled,
+        } => memory
+            .set_thread_disabled(&thread_id, disabled)
+            .await
+            .map(|thread| ResponseBody::MemoryThread { thread }),
+        MemoryRequest::GetSettings => {
+            // The same check a save goes through, so a view-only device can
+            // read the settings without being offered controls.
+            let editable = crate::remote::authorize_scope(
+                &conn.state.devices,
+                &conn.origin,
+                rein_protocol::PairScope::Admin,
+            )
+            .is_ok();
+            memory
+                .settings_view(editable)
+                .await
+                .map(|settings| ResponseBody::MemorySettings { settings })
+        }
+        MemoryRequest::SetSettings { update } => memory
+            .set_settings(update)
+            .await
+            .map(|settings| ResponseBody::MemorySettings { settings }),
+        MemoryRequest::SetProjectExcluded { key, excluded } => memory
+            .set_project_excluded(&key, excluded)
+            .await
+            .map(|settings| ResponseBody::MemorySettings { settings }),
+        MemoryRequest::Stats => memory
+            .stats()
+            .await
+            .map(|stats| ResponseBody::MemoryStats { stats }),
+        MemoryRequest::Export => memory
+            .export()
+            .await
+            .map(|export| ResponseBody::MemoryExport { export }),
+        MemoryRequest::DeleteAll { scope } => memory
+            .delete_all(scope)
+            .await
+            .map(|count| ResponseBody::MemoryDeleted { count }),
+    }
+}
+
+/// Spawns the change forwarder for one connection.
+pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
+    tokio::spawn(forward_loop(
+        conn.state.memory.subscribe(),
+        ForwardContext::for_connection(conn),
+        ForwardConfig {
+            label: "memory broadcast",
+            topic: Some(Topic::Memory),
+            lag: LagPolicy::Skip,
+            full: FullPolicy::Drop,
+        },
+        |event: MemoryEvent, last: &AtomicU64| {
+            Some(ForwardFrame::transient(ServerFrame::Event {
+                seq: last.load(Ordering::Relaxed),
+                event: Event::MemoryChanged {
+                    ids: event.ids,
+                    reason: event.reason,
+                    thread_id: event.thread_id,
+                },
+            }))
+        },
+    ))
+}

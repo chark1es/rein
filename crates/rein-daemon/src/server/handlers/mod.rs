@@ -22,6 +22,7 @@ pub(super) mod harness_versions;
 pub(super) mod hosts;
 pub(super) mod import;
 pub(super) mod mcp;
+pub(super) mod memory;
 pub(super) mod network_access;
 pub(super) mod projects;
 pub(super) mod proxy;
@@ -88,6 +89,7 @@ declare_services! {
     GitActions => git_actions,
     Skills => skills,
     Mcp => mcp,
+    Memory => memory,
     Subagents => subagents,
     Usage => usage,
     AccountLimits => account_limits,
