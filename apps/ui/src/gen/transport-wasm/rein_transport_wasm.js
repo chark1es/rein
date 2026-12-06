@@ -50,6 +50,15 @@ export class SecureTransport {
         wasm.securetransport_on_packet(this.__wbg_ptr, callback);
     }
     /**
+     * Receives `(pathIndex)` when that path's socket must be replaced by a
+     * fresh one. Call `path_open` when it opens or `path_closed` if it
+     * cannot; the session resumes on it with its ticket.
+     * @param {Function} callback
+     */
+    on_redial(callback) {
+        wasm.securetransport_on_redial(this.__wbg_ptr, callback);
+    }
+    /**
      * Receives a `TransportStatus` JSON snapshot.
      * @param {Function} callback
      */
@@ -105,6 +114,14 @@ export class SecureTransport {
         if (ret[1]) {
             throw takeFromExternrefTable0(ret[0]);
         }
+    }
+    /**
+     * Probes every ready path now and re-dials failed ones without waiting
+     * for their backoff. Call on wake, app foreground or a network change.
+     * @param {number} now_ms
+     */
+    redial_now(now_ms) {
+        wasm.securetransport_redial_now(this.__wbg_ptr, now_ms);
     }
     /**
      * The current resume token, when the daemon has issued one.

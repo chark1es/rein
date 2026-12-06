@@ -26,6 +26,12 @@ export class SecureTransport {
      */
     on_packet(callback: Function): void;
     /**
+     * Receives `(pathIndex)` when that path's socket must be replaced by a
+     * fresh one. Call `path_open` when it opens or `path_closed` if it
+     * cannot; the session resumes on it with its ticket.
+     */
+    on_redial(callback: Function): void;
+    /**
      * Receives a `TransportStatus` JSON snapshot.
      */
     on_status(callback: Function): void;
@@ -45,6 +51,11 @@ export class SecureTransport {
      * Feeds one binary packet received on a socket.
      */
     receive(index: number, bytes: Uint8Array | number[], now_ms: number): void;
+    /**
+     * Probes every ready path now and re-dials failed ones without waiting
+     * for their backoff. Call on wake, app foreground or a network change.
+     */
+    redial_now(now_ms: number): void;
     /**
      * The current resume token, when the daemon has issued one.
      */
@@ -132,11 +143,13 @@ export interface InitOutput {
     readonly securetransport_on_closed: (a: number, b: any) => void;
     readonly securetransport_on_frame: (a: number, b: any) => void;
     readonly securetransport_on_packet: (a: number, b: any) => void;
+    readonly securetransport_on_redial: (a: number, b: any) => void;
     readonly securetransport_on_status: (a: number, b: any) => void;
     readonly securetransport_on_ticket: (a: number, b: any) => void;
     readonly securetransport_path_closed: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly securetransport_path_open: (a: number, b: number, c: number) => [number, number];
     readonly securetransport_receive: (a: number, b: number, c: number, d: number, e: number) => [number, number];
+    readonly securetransport_redial_now: (a: number, b: number) => void;
     readonly securetransport_resume_token_hex: (a: number) => [number, number];
     readonly securetransport_send: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly securetransport_start: (a: number, b: number) => [number, number];
