@@ -111,12 +111,12 @@
   },
   "tier": {
     "core": "基本",
-    "relevant": "一致"
+    "relevant": "関連"
   },
   "reason": {
     "pinned": "ピン留め",
     "yours": "あなたが作成",
-    "keyword": "「{{terms}}」に一致",
+    "keyword": "キーワード: {{terms}}",
     "scope": {
       "global": "すべて",
       "project": "このプロジェクト",

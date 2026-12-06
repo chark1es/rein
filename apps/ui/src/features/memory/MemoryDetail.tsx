@@ -78,7 +78,7 @@ export function MemoryDetail({ id }: { id: string }) {
       {isPhone ? (
         <div className="q-ph-nav q-mem-ph-nav">{back}</div>
       ) : (
-        <header className="q-page-head q-mem-head">
+        <header className="q-page-head q-mem-head q-mem-head-detail">
           {back}
           <span className="grow" />
           {memory ? <Actions memory={memory} /> : null}

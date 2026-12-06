@@ -166,6 +166,7 @@ function Loaded({ settings, editable }: { settings: Settings; editable: boolean 
           </div>
           <div className="ctl">
             <ChipSelect
+              className="q-mem-select"
               label={t("settings.core")}
               value={String(settings.core_budget_tokens)}
               disabled={!editable || saving || !settings.automatic_retrieval}
@@ -184,6 +185,7 @@ function Loaded({ settings, editable }: { settings: Settings; editable: boolean 
           </div>
           <div className="ctl">
             <ChipSelect
+              className="q-mem-select"
               label={t("settings.relevant")}
               value={String(settings.relevant_budget_tokens)}
               disabled={!editable || saving || !settings.automatic_retrieval}
@@ -258,6 +260,7 @@ function Loaded({ settings, editable }: { settings: Settings; editable: boolean 
           </div>
           <div className="ctl">
             <ChipSelect
+              className="q-mem-select"
               label={t("settings.working")}
               value={String(settings.working_retention_days)}
               disabled={!editable || saving}
@@ -275,6 +278,7 @@ function Loaded({ settings, editable }: { settings: Settings; editable: boolean 
           </div>
           <div className="ctl">
             <ChipSelect
+              className="q-mem-select"
               label={t("settings.archive")}
               value={
                 settings.archive_unused_after_days === null

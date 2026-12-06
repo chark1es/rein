@@ -133,7 +133,9 @@ function MemoryList() {
         <div className="q-ph-body">
           <div className="q-mem-ph-tools">
             <SearchField />
-            <ViewSwitch compact />
+            <div className="q-mem-views-scroll">
+              <ViewSwitch />
+            </div>
           </div>
           <ReviewNote />
           <div className="q-ph-group">
@@ -202,7 +204,7 @@ function SearchField() {
   );
 }
 
-function ViewSwitch({ compact = false }: { compact?: boolean }) {
+function ViewSwitch() {
   const { t } = useTranslation("memory");
   const view = useMemory((state) => state.view);
   const suggested = useMemory((state) => state.suggestedCount);
@@ -210,7 +212,6 @@ function ViewSwitch({ compact = false }: { compact?: boolean }) {
   return (
     <SegmentedControl
       className="q-mem-views"
-      width={compact ? "full" : "auto"}
       aria-label={t("views.label")}
       value={view}
       onValueChange={(next) => {

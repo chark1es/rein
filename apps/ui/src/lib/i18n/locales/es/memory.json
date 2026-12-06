@@ -119,12 +119,12 @@
   },
   "tier": {
     "core": "Básica",
-    "relevant": "Coincidente"
+    "relevant": "Relevante"
   },
   "reason": {
     "pinned": "Fijada",
     "yours": "Escrita por ti",
-    "keyword": "Coincide con «{{terms}}»",
+    "keyword": "Palabras clave: {{terms}}",
     "scope": {
       "global": "En todas partes",
       "project": "Este proyecto",

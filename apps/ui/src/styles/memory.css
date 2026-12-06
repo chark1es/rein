@@ -50,6 +50,18 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.q-mem-head-detail {
+  --page-w: 720px;
+}
+.q-mem-select {
+  width: 168px;
+}
+.q-mem-views-scroll {
+  margin: 0 -16px;
+  padding: 0 16px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
 .q-mem-wrap {
   max-width: 880px;
   margin: 0 auto;
@@ -57,6 +69,9 @@
 }
 .q-mem-views {
   margin-bottom: 14px;
+}
+.q-mem-views-scroll .q-mem-views {
+  margin-bottom: 0;
 }
 .q-mem-note {
   display: flex;

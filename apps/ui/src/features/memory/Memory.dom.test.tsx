@@ -21,8 +21,8 @@ vi.mock("@/lib/store/appStore", () => ({
 
 vi.mock("@/hooks/use-media-query", () => ({ useIsPhone: () => false }));
 
-import { MemoryLabsGroup, MemorySettingsForm } from "./MemorySettings";
 import { MemoryPage } from "./MemoryPage";
+import { MemoryLabsGroup, MemorySettingsForm } from "./MemorySettings";
 import {
   applyMemoryEvent,
   getMemoryState,
@@ -100,7 +100,9 @@ describe("the Memory page", () => {
     const rows = within(list).getAllByRole("button");
     expect(rows[0]?.textContent).toContain("Prefers short answers with the command first");
     expect(rows[0]?.textContent).toContain("Everywhere");
-    expect(within(list).getByText("Auth tests are flaky when the fixture clock is real")).toBeTruthy();
+    expect(
+      within(list).getByText("Auth tests are flaky when the fixture clock is real"),
+    ).toBeTruthy();
     expect(list.textContent).toContain("Claude Code");
     // Suggestions wait for the person: the one blue line on the page.
     expect(screen.getByText(/wait for you/)).toBeTruthy();
@@ -193,9 +195,7 @@ describe("a memory's detail", () => {
     const confirm = await screen.findByRole("alertdialog");
     expect(confirm.textContent).toContain("Thread history is not touched.");
     fireEvent.click(within(confirm).getByRole("button", { name: "Delete" }));
-    await waitFor(() =>
-      expect(requests.some((request) => request.type === "delete")).toBe(true),
-    );
+    await waitFor(() => expect(requests.some((request) => request.type === "delete")).toBe(true));
     expect(getMemoryState().missing.mem_04).toBe(true);
   });
 
@@ -236,7 +236,7 @@ describe("the thread's memory popover", () => {
     expect(screen.getByText("Sent this session")).toBeTruthy();
     expect(document.body.textContent).toContain("Prefers short answers with the command first");
     expect(document.body.textContent).toContain("Core");
-    expect(document.body.textContent).toContain("Matched “auth, flaky, fixture”");
+    expect(document.body.textContent).toContain("Keywords: auth, flaky, fixture");
     expect(document.body.textContent).toContain("38 tokens");
     expect(document.body.textContent).toContain("Saved by this thread");
     fireEvent.click(screen.getByRole("switch", { name: "Use memory in this thread" }));
@@ -274,9 +274,9 @@ describe("Settings → Memory and Labs", () => {
     const rein = screen.getByRole("switch", { name: "Use memory in rein" });
     fireEvent.click(rein);
     await waitFor(() =>
-      expect(getMemoryState().settings?.projects.find((p) => p.display_name === "rein")?.excluded).toBe(
-        true,
-      ),
+      expect(
+        getMemoryState().settings?.projects.find((p) => p.display_name === "rein")?.excluded,
+      ).toBe(true),
     );
   });
 

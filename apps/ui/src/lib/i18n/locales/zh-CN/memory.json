@@ -111,12 +111,12 @@
   },
   "tier": {
     "core": "基础",
-    "relevant": "匹配"
+    "relevant": "相关"
   },
   "reason": {
     "pinned": "已置顶",
     "yours": "由你编写",
-    "keyword": "匹配“{{terms}}”",
+    "keyword": "关键词：{{terms}}",
     "scope": {
       "global": "所有地方",
       "project": "此项目",

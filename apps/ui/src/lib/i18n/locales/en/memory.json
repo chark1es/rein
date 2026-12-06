@@ -115,12 +115,12 @@
   },
   "tier": {
     "core": "Core",
-    "relevant": "Matched"
+    "relevant": "Relevant"
   },
   "reason": {
     "pinned": "Pinned",
     "yours": "Written by you",
-    "keyword": "Matched “{{terms}}”",
+    "keyword": "Keywords: {{terms}}",
     "scope": {
       "global": "Everywhere",
       "project": "This project",
