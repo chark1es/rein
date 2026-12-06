@@ -117,7 +117,11 @@ type SessionSent = (String, HashSet<(MemoryId, u32)>);
 #[derive(Default)]
 struct Counters {
     injected: AtomicU64,
+    /// Retrievals (and project resolutions for them or a tool call) that
+    /// missed their deadline.
     timeouts: AtomicU64,
+    /// Pre-send checks that missed their own deadline.
+    check_timeouts: AtomicU64,
     failures: AtomicU64,
     last_error: Mutex<Option<(String, DateTime<Utc>)>>,
 }
@@ -158,6 +162,9 @@ pub struct MemoryService {
     /// block, after a fresh session took its native instructions.
     /// Production never sets it.
     test_off_before_prompt: AtomicBool,
+    /// The turn's memory budget and the pre-send check's, in milliseconds:
+    /// [`MEMORY_DEADLINE`] unless a test widened it.
+    budget_ms: AtomicU64,
     /// Test hook: runs inside the next pre-send check of a prompt's block,
     /// while its git probe is answering. Production never sets it.
     test_during_prompt_check: Mutex<Option<Box<dyn FnOnce(&MemoryService) + Send>>>,
@@ -182,6 +189,10 @@ pub fn proto(error: MemoryError) -> ProtoError {
         MemoryError::Store(_) => ProtoErrorCode::Internal,
     };
     ProtoError::plain(code, error.to_string())
+}
+
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
 fn truncate_chars(value: &str, max: usize) -> String {
@@ -231,6 +242,7 @@ impl MemoryService {
             test_after_prepare: Mutex::new(None),
             test_off_before_prompt: AtomicBool::new(false),
             test_during_prompt_check: Mutex::new(None),
+            budget_ms: AtomicU64::new(millis(MEMORY_DEADLINE)),
         })
     }
 
@@ -302,6 +314,14 @@ impl MemoryService {
     #[doc(hidden)]
     pub fn turn_off_before_next_prompt_for_tests(&self) {
         self.test_off_before_prompt.store(true, Ordering::SeqCst);
+    }
+
+    /// Sets the turn's memory budget and the pre-send check's (production:
+    /// [`MEMORY_DEADLINE`]). Functional tests widen it so a loaded machine
+    /// does not race 150 ms; deadline tests keep the production value.
+    #[doc(hidden)]
+    pub fn set_budget_for_tests(&self, budget: Duration) {
+        self.budget_ms.store(millis(budget), Ordering::SeqCst);
     }
 
     /// Turns memory off inside the next pre-send check of a prompt's block,
@@ -1138,6 +1158,7 @@ impl MemoryService {
             storage_bytes: self.store.storage_bytes().await,
             injected_since_start: self.counters.injected.load(Ordering::Relaxed),
             injection_timeouts: self.counters.timeouts.load(Ordering::Relaxed),
+            check_timeouts: self.counters.check_timeouts.load(Ordering::Relaxed),
             injection_failures: self.counters.failures.load(Ordering::Relaxed),
             last_error_at: last.as_ref().map(|(_, at)| *at),
             last_error: last.map(|(message, _)| message),
@@ -1215,16 +1236,20 @@ impl MemoryService {
         match self.resolver.resolve(workspace, deadline).await {
             Ok(identity) => Some(identity),
             Err(why) => {
-                self.note_unresolved(why);
+                self.note_unresolved(why, false);
                 None
             }
         }
     }
 
     /// Counts a use that went without memory because its project could not
-    /// be established: a timeout as a timeout, anything else as a failure.
-    fn note_unresolved(&self, why: Unresolved) {
+    /// be established: a timeout as a timeout (a pre-send check's apart from
+    /// a retrieval's), anything else as a failure.
+    fn note_unresolved(&self, why: Unresolved, check: bool) {
         match why {
+            Unresolved::TimedOut if check => {
+                self.counters.check_timeouts.fetch_add(1, Ordering::Relaxed)
+            }
             Unresolved::TimedOut => self.counters.timeouts.fetch_add(1, Ordering::Relaxed),
             Unresolved::Failed(_) => self.counters.failures.fetch_add(1, Ordering::Relaxed),
         };
@@ -1852,6 +1877,10 @@ impl MemoryService {
 
 #[async_trait::async_trait]
 impl MemoryContextSource for MemoryService {
+    fn budget(&self) -> Duration {
+        Duration::from_millis(self.budget_ms.load(Ordering::SeqCst))
+    }
+
     fn warm(&self, workspace_path: &str) {
         if self.enabled() {
             self.resolver.warm(workspace_path);
@@ -1891,7 +1920,7 @@ impl MemoryContextSource for MemoryService {
         // Git is asked again, within the check's own deadline, and must
         // describe the checkout the block was read for: same top level, git
         // and common dir, anchor, HEAD commit and shallowness.
-        let deadline = tokio::time::Instant::now() + MEMORY_DEADLINE;
+        let deadline = tokio::time::Instant::now() + self.budget();
         let current = self
             .resolver
             .still_current(&prepared.project, deadline)
@@ -1910,7 +1939,7 @@ impl MemoryContextSource for MemoryService {
             // Settings or memory could have changed while git ran.
             Ok(current) => current && self.still_fresh(prepared),
             Err(why) => {
-                self.note_unresolved(why);
+                self.note_unresolved(why, true);
                 false
             }
         }

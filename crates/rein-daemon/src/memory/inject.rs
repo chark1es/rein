@@ -95,6 +95,12 @@ pub struct PreparedMemory {
 /// Hands memory to turns.
 #[async_trait::async_trait]
 pub trait MemoryContextSource: Send + Sync {
+    /// How long a turn waits for memory, and how long a pre-send check
+    /// waits for git: [`MEMORY_DEADLINE`] in production.
+    fn budget(&self) -> Duration {
+        MEMORY_DEADLINE
+    }
+
     /// Starts resolving a workspace's project identity off the turn path.
     fn warm(&self, workspace_path: &str);
 

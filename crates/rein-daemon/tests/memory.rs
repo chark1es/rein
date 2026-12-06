@@ -14,6 +14,7 @@ use rein_core::LifecycleSettings;
 use rein_daemon::auth::TokenStore;
 use rein_daemon::config::Config;
 use rein_daemon::daemon::DaemonBuilder;
+use rein_daemon::memory::MEMORY_DEADLINE;
 use rein_daemon::threads::ThreadManagerOptions;
 use rein_harness::{EventInjector, FakeHarness, SentPrompts, SessionInstructions, SessionMcp};
 use rein_protocol::{
@@ -28,6 +29,11 @@ use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 
 const WAIT: Duration = Duration::from_secs(30);
+
+/// The memory budget functional tests run with: wide enough that warm-up on
+/// a loaded machine never races it. Tests of the deadline itself switch to
+/// the production [`MEMORY_DEADLINE`].
+const FUNCTIONAL_BUDGET: Duration = Duration::from_secs(5);
 
 struct Fakes {
     claude_prompts: SentPrompts,
@@ -103,6 +109,7 @@ async fn boot_with(
         .await
         .expect("build daemon");
     let memory = daemon.memory();
+    memory.set_budget_for_tests(FUNCTIONAL_BUDGET);
     let token = TokenStore::new(data_dir)
         .load()
         .expect("read token")
@@ -1112,6 +1119,7 @@ async fn a_slow_or_failing_memory_store_leaves_the_turn_untouched() {
     // exactly one retrieval is abandoned, and the second is never started.
     // Counting the abandoned retrievals measures the memory path itself; a
     // wall clock around the whole turn would also time the harness.
+    daemon.memory.set_budget_for_tests(MEMORY_DEADLINE);
     daemon
         .memory
         .delay_retrieval_for_tests(Some(Duration::from_secs(30)));
@@ -1179,6 +1187,8 @@ async fn a_hung_git_leaves_the_turn_untouched_and_is_counted() {
     std::fs::write(&hung, "#!/bin/sh\nexec sleep 30\n").unwrap();
     std::fs::set_permissions(&hung, std::fs::Permissions::from_mode(0o755)).unwrap();
     daemon.memory.use_git_for_project_tests(hung);
+    // Warm-up ran with the wide budget; the deadline itself is production's.
+    daemon.memory.set_budget_for_tests(MEMORY_DEADLINE);
     // A new memory, so the prompt would otherwise carry a block.
     client
         .create_memory(global_draft("Hung git keyword note"))
@@ -1195,14 +1205,65 @@ async fn a_hung_git_leaves_the_turn_untouched_and_is_counted() {
         stats.injection_timeouts > before.injection_timeouts,
         "{stats:?}"
     );
+    assert_eq!(stats.check_timeouts, before.check_timeouts, "{stats:?}");
     assert!(took < Duration::from_secs(20), "{took:?}");
     assert_eq!(daemon.memory.project_probes_under_lock_for_tests(), 0);
 
     daemon
         .memory
         .use_git_for_project_tests(PathBuf::from("git"));
+    daemon.memory.set_budget_for_tests(FUNCTIONAL_BUDGET);
     client.send_message(&thread, "Hung git keyword again").await;
     assert!(daemon.fakes.codex_prompts.get()[2].contains("<rein_memory>"));
+    daemon.stop().await;
+}
+
+/// A block read in time whose pre-send check cannot get git's answer is
+/// not sent, and the miss is counted as a check timeout, not as a
+/// retrieval timeout.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_pre_send_check_that_misses_its_deadline_is_counted_apart_from_retrieval() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    client.enable().await;
+    client
+        .create_memory(global_draft("Prefers terse answers"))
+        .await;
+    let work = repo("check");
+    let thread = client
+        .thread(&daemon.host, work.path(), HarnessKind::Codex, "warm")
+        .await;
+    assert!(daemon.fakes.codex_prompts.get()[0].contains("<rein_memory>"));
+    client
+        .create_memory(global_draft("Check deadline keyword note"))
+        .await;
+    let before = memory_stats(&mut client).await;
+
+    // The block is read with a working git; git hangs from then on, so
+    // only the pre-send check waits for it, at production's budget.
+    let bin = tempfile::tempdir().unwrap();
+    let hung = bin.path().join("git");
+    std::fs::write(&hung, "#!/bin/sh\nexec sleep 30\n").unwrap();
+    std::fs::set_permissions(&hung, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let memory = Arc::clone(&daemon.memory);
+    daemon.memory.after_next_prepare_for_tests(move || {
+        memory.use_git_for_project_tests(hung);
+        memory.set_budget_for_tests(MEMORY_DEADLINE);
+    });
+    client.send_message(&thread, "Check deadline keyword").await;
+    assert_eq!(
+        daemon.fakes.codex_prompts.get()[1],
+        "Check deadline keyword"
+    );
+    let stats = memory_stats(&mut client).await;
+    assert_eq!(stats.check_timeouts, before.check_timeouts + 1, "{stats:?}");
+    assert_eq!(
+        stats.injection_timeouts, before.injection_timeouts,
+        "the block was read in time: {stats:?}"
+    );
     daemon.stop().await;
 }
 

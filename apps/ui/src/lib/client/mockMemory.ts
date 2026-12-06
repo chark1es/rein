@@ -508,6 +508,7 @@ export class MockMemory {
             storage_bytes: 98_304 + all.length * 2_048,
             injected_since_start: 71,
             injection_timeouts: 0,
+            check_timeouts: 0,
             injection_failures: 0,
             last_error: null,
             last_error_at: null,

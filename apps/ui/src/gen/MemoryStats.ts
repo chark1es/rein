@@ -37,6 +37,12 @@ injected_since_start: number,
  */
 injection_timeouts: number, 
 /**
+ * Blocks held back because the pre-send check (git asked again right
+ * before the write) missed its own deadline, since start. Counted apart
+ * from `injection_timeouts`: the block was read in time.
+ */
+check_timeouts: number, 
+/**
  * Injections skipped because retrieval failed, since start.
  */
 injection_failures: number, 

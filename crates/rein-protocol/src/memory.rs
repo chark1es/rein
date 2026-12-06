@@ -754,6 +754,12 @@ pub struct MemoryStats {
     /// Injections skipped because retrieval missed its deadline, since start.
     #[ts(type = "number")]
     pub injection_timeouts: u64,
+    /// Blocks held back because the pre-send check (git asked again right
+    /// before the write) missed its own deadline, since start. Counted apart
+    /// from `injection_timeouts`: the block was read in time.
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub check_timeouts: u64,
     /// Injections skipped because retrieval failed, since start.
     #[ts(type = "number")]
     pub injection_failures: u64,

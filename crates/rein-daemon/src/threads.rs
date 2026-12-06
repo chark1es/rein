@@ -2410,11 +2410,11 @@ impl TurnDispatch {
     }
 
     /// The instant this turn's memory retrieval must be done by: started by
-    /// the first retrieval, shared by every later one.
-    fn memory_deadline(&self) -> tokio::time::Instant {
+    /// the first retrieval (`budget` from then), shared by every later one.
+    fn memory_deadline(&self, budget: std::time::Duration) -> tokio::time::Instant {
         *self
             .memory_deadline
-            .get_or_init(|| tokio::time::Instant::now() + crate::memory::MEMORY_DEADLINE)
+            .get_or_init(|| tokio::time::Instant::now() + budget)
     }
 
     /// The most autonomy this turn may run with, when its sender named one.
@@ -14299,7 +14299,7 @@ impl Inner {
         let session_memory = match (session_memory_request, self.memory.get()) {
             (Some(request), Some(source)) => {
                 match tokio::time::timeout_at(
-                    turn.memory_deadline(),
+                    turn.memory_deadline(source.budget()),
                     source.session_context(request),
                 )
                 .await
@@ -15682,7 +15682,7 @@ impl Inner {
         // is not started again.
         let memory = match (memory_request, self.memory.get()) {
             (Some(request), Some(source)) => {
-                let deadline = dispatch.memory_deadline();
+                let deadline = dispatch.memory_deadline(source.budget());
                 if tokio::time::Instant::now() >= deadline {
                     None
                 } else {
