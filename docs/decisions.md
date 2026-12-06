@@ -4776,7 +4776,12 @@ the first screen can simply be home.
   approval after "They match" belongs to that pairing: it ends only on a completed handshake
   from a client built for that machine (its transport pins the machine's key, and a daemon that
   names its machine must name this one). An online status is not enough, since it may belong to
-  a computer picked after Back; picking another computer ends the wait quietly.
+  a computer picked after Back; picking another computer ends the wait quietly. Picking the
+  computer of a check that is not both confirmed and approved goes back to that check instead
+  (`pendingCodeCheckFor`, asked by `pickMachine` for every caller): the claim already linked
+  this device on the relay, so the linked list is no proof the code was compared. After the
+  approval, every step (the refresh, the toast, the way home) first asks that the same attempt
+  is still the newest and its computer still in use; otherwise the pairing ends without a word.
 - **Launch links are consumed once, across reloads and restarts.** The deep-link plugin answers
   `getCurrent` with the launching link, and on Android with each newer intent's, for the
   activity's whole life; a page reload (leaving demo mode, a new daemon address) would act on it

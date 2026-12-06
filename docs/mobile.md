@@ -200,7 +200,10 @@ nothing is revoked, and Add a computer shows **Finish pairing with {name}** with
 and **Not now** (nothing was saved yet, so setting it aside changes nothing). Once you confirm
 the code, the computer is saved and waits for the host's approval; Back still leaves, and the
 note reads **Waiting for {name}**. Only a completed handshake with that computer ends the wait: if
-you pick another computer meanwhile, it ends quietly, and nothing is reported as paired.
+you pick another computer meanwhile, it ends quietly, and nothing is reported as paired. Picking
+the computer of an unfinished code check, from any list, opens that check instead of using the
+computer, and an approval that lands after you started another check or chose another computer
+says nothing and leaves you where you are.
 
 Once a computer is set, the app goes back to home, where the line under the title shows it
 connecting. Picking a computer and a direct pairing rebuild the client in place, with no page
