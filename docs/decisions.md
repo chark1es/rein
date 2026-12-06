@@ -4873,8 +4873,11 @@ stale (Labs off, the thread or project excluded, any memory change), nothing is 
 session, which has not made a request, is detached and shut down, any conversation id it reported
 is forgotten (there is no conversation, and resuming one would bring the instructions back), the
 next start goes without native memory, and the claimed prompt is put back and delivered on that
-fresh session with its own freshly checked block. The native block is recorded as delivered only
-after that first write returned `Ok`. An adapter that could not hand its
+fresh session. It carries a prompt block only if the turn's one deadline has time left (usually
+it does not, so that turn goes without memory: fail closed). The native block is recorded as
+delivered only after that first write returned `Ok`. The check uses the same store generation as
+every block, so any committed memory write during a fresh Claude start (another thread's agent
+saving a note included) restarts it: rare, and safe, at the cost of a second start. An adapter that could not hand its
 instructions over (Claude's 0600 file could not be written) starts without them, reports
 `session_instructions_applied() == false`, and the daemon counts a failed injection and lets the
 first prompt carry the core tier.

@@ -87,8 +87,9 @@ Claude Code takes the core tier as its appended system prompt instead
 (`--append-system-prompt-file`, a `0600` temp file), on a fresh conversation only. Those
 instructions go to the provider with the first prompt, so they are checked again right before that
 prompt is written: if memory was turned off (or anything they were read under changed) since the
-session started, Claude is restarted without them and the prompt goes to the new session. Other
-harnesses get the block in front of the prompt.
+session started, Claude is restarted without them and the prompt goes to the new session (usually
+without memory for that turn, since its 150 ms are spent). Other harnesses get the block in front
+of the prompt.
 
 A turn waits at most **150 ms** for memory, once: a fresh Claude conversation's instructions and
 its first prompt share the same deadline. Retrieval is keyword search only and calls no model; a
