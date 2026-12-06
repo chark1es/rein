@@ -119,11 +119,12 @@ function commitOptions(
  * A source chip whose options are still being read: the chip's own frame
  * with a bar where its label goes. The frame is there at once and only the
  * bar waits 180 ms, so the bar does not jump when the real chip replaces it.
+ * No opacity on the frame: it would dim the bar below its contrast floor.
  */
 function ChipSkeleton({ label }: { label: string }) {
   return (
     <span
-      className={cn(selectTriggerVariants(), "pointer-events-none w-36 opacity-70")}
+      className={cn(selectTriggerVariants(), "pointer-events-none w-36")}
       data-slot="chip-skeleton"
     >
       <LoadingState inline label={label} className="min-w-0 flex-1">
