@@ -5301,3 +5301,64 @@ Rejected: letting agents name scope ids (a prompt injection could aim a write at
 project); letting agents edit the person's memories directly and relying on revisions to undo
 (the edited text would already have reached other turns); a separate review table (a suggestion
 is a memory row with a `proposal`, so search, export and deletion treat it like any other).
+
+## ADR-093: A message is idempotent by a client message id; the client keeps an outbox
+
+**Status:** Accepted
+
+A reply in flight when the connection dropped was rejected as an internal
+error: the composer showed "Couldn't send the reply" and the row vanished,
+although the daemon may already have appended it. Resending blindly could put
+the same words in the thread (or into a running turn) twice, so the client
+never resent a write, and a reply written while the app was reconnecting failed
+the same way.
+
+`SendMessage.client_message_id` is an optional, client-generated id (a UUID)
+that makes a send idempotent per thread, the way `create_thread.start_id` makes
+a start idempotent (ADR-062). The daemon journals the message under the item id
+`item_client_<id>`, so the thread's own record says whether that id arrived:
+
+- A send still running is joined; one that finished within an hour is answered
+  again from memory (the acceptance, or the same refusal), in its own task, so a
+  request whose connection dropped never cancels the send a resend joins.
+- Past that, or after a daemon restart, the thread is read: a waiting queue row
+  answers with its queued id, a delivery claim or the transcript row (looked up
+  through a partial expression index on the item id) as accepted, and a steer
+  whose delivery is unknown answers `delivery_unclear` again. The answer is
+  never "send it again" for a message the thread already holds.
+- A transient internal failure is not remembered: it changed nothing.
+
+Deriving the item id instead of keeping a separate receipts table means there
+is no window in which the message is journaled but its receipt is not: the
+receipt is the append. It also lets the client match its optimistic row to the
+transcript row by id instead of by equal text. Guest sends keep their own item
+ids and attachment holds; a client id names the item without holding
+attachments. `hello.client_message_ids` says a daemon does this.
+
+The client sends every reply through a per-thread outbox, in order. With the
+connection up and nothing waiting ahead, the composer gets the first answer as
+before (sent, unclear, or a refusal that keeps the draft). A reply written
+while offline or reconnecting, or whose answer was lost to a drop, timeout or
+missing socket, waits (*Waiting for connection*) and is sent again with the same
+id once the connection is online. `ReinClient` itself resends an idempotent
+request — a read, a keyed start, or a keyed send to a daemon that reports
+`client_message_ids` — after every drop until its deadline, not only once. Only
+a daemon's refusal ends a reply; after the composer cleared, it stays as a
+*Not sent* row with the text, Retry and Discard. A reply still unsent two
+minutes after it first waited is kept the same way: long enough for a sleep or
+a network change, short enough that it never lands long after the person
+stopped expecting it. Each thread holds at most 20 waiting replies. An outbox
+reply is never sent to a different computer than the one it was written for.
+Against an older daemon the id is ignored, so a reply whose answer was lost is
+never resent and fails as before, while one that never left the client is still
+held and sent.
+
+The outbox lives in memory: it survives navigation and reconnects but not a
+reload. Persisting unsent replies across a reload (with their attachments) is
+left for later; the composer's own draft storage already covers a reply that
+never left the composer.
+
+Rejected: a receipts table written after the append (a crash between the two
+would let a resend duplicate the message); resending writes without an id
+(an older daemon appends twice); keeping the reply as a draft instead of a row
+(the person loses sight of it in another thread).

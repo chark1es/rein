@@ -37,6 +37,15 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **A reply sent while the connection drops is no longer lost or sent twice.** A reply written
+  while the app is offline or reconnecting shows in the thread as *Waiting for connection* and is
+  sent when the computer is back; one cut off mid-send is sent again after the reconnect instead of
+  turning into "Couldn't send the reply". Each reply carries an id the computer remembers, so a
+  resend (even after the computer restarted) is recognised and never appears twice. Only a real
+  refusal fails; a computer that stays out of reach for two minutes leaves the reply in the thread
+  as *Not sent* with **Retry** and **Discard**, words kept. An older computer still works, without
+  the automatic resend (ADR-093).
+
 - **Undoing a hide on the Usage page leaves alone what another device changed since.** If a model
   you hid was shown or hidden again elsewhere before you pressed Undo, the Undo does nothing and
   says so, instead of showing a model someone else just hid (ADR-084).
