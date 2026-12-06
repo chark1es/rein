@@ -6273,6 +6273,257 @@ dl.q-tool-io-in {
   margin-top: 22px;
   min-width: 200px;
 }
+/* Add a computer (ADR-083): grouped inset lists in T3 Code's order,
+   rein-connect first. One column on every width, phone-first. */
+.q-ac-body {
+  width: 100%;
+  max-width: 560px;
+  margin: 0 auto;
+  padding: 6px 0 calc(var(--rein-safe-area-bottom, 0px) + 32px);
+}
+.q-ac-sec {
+  margin-bottom: 26px;
+}
+.q-ac-gh {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+  padding: 0 32px 4px;
+}
+.q-ac-gh > h2 {
+  flex: 1;
+  margin: 0;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--fg-2);
+}
+.q-ac-sec > .q-ph-group {
+  margin-bottom: 0;
+}
+.q-ac-sec > .q-pair-note {
+  margin-top: 8px;
+}
+.q-ac-signin {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+  padding: 16px 16px 12px;
+}
+.q-ac-signin-title {
+  font-size: 16px;
+  line-height: 22px;
+  font-weight: 600;
+  color: var(--fg);
+}
+.q-ac-signin-body {
+  margin: 0 0 12px;
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--fg-2);
+}
+.q-ac-wide {
+  width: 100%;
+}
+.q-ac-probe {
+  display: flex;
+  justify-content: center;
+  padding-top: 6px;
+}
+.q-ac-busy {
+  margin: 6px 0 0;
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--fg-2);
+  text-align: center;
+}
+.q-btn.q-ac-link {
+  color: var(--accent-tx);
+  font-size: 14px;
+}
+.q-btn.q-ac-other {
+  align-self: center;
+  margin-top: 6px;
+}
+.q-ac-alert {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0 0 12px;
+  padding: 10px 10px 10px 12px;
+  border-radius: 8px;
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 13px;
+  line-height: 18px;
+}
+.q-ac-alert > svg {
+  margin-top: 2px;
+}
+.q-ac-alert b {
+  font-weight: 600;
+}
+/* The camera notice sits under its group, on the page gutter. */
+.q-ac-alert-block {
+  margin: 10px 16px 0;
+  align-items: center;
+  background: var(--fill);
+  color: var(--fg-2);
+}
+.q-ac-alert-block b {
+  color: var(--fg);
+}
+/* The server row under the sign-in block takes the list's inset hairline. */
+.q-ac-signin + .q-ph-li::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 16px;
+  right: 0;
+  height: 1px;
+  background: var(--line);
+}
+.q-ac-server {
+  gap: 8px;
+  font-size: 15px;
+}
+.q-ac-server-url {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: 13px / 18px var(--mono);
+  color: var(--fg-2);
+}
+.q-ac-server.editing {
+  padding-block: 6px;
+}
+/* Fields inside a grouped list are the row itself: no box of their own. */
+.q-ac-input {
+  flex: 1;
+  min-width: 0;
+  height: 36px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--fg);
+  font-size: 16px;
+}
+.q-ac-input.q-mono {
+  font-size: 14px;
+}
+.q-ac-input::placeholder {
+  color: var(--fg-3);
+}
+.q-ac-input:focus-visible {
+  outline: none;
+}
+.q-ph-group:has(.q-ac-input:focus-visible) {
+  box-shadow:
+    inset 0 0 0 1px var(--focus),
+    0 0 0 3px color-mix(in oklch, var(--focus) 25%, transparent);
+}
+.q-ac-paste {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 52px;
+  padding: 0 8px 0 16px;
+}
+.q-ac-machine {
+  min-height: 60px;
+}
+.q-ac-machine-name {
+  display: block;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.q-ac-sub {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.q-ac-machine.off {
+  color: var(--fg-3);
+}
+.q-ac-machine[disabled] {
+  cursor: default;
+}
+.q-ac-machine:not([disabled]):active,
+.q-ac-row:not([disabled]):active {
+  background: var(--hover);
+}
+.q-ac-machine[aria-current="true"] {
+  background: var(--sel);
+}
+.q-ac-chev {
+  color: var(--fg-3);
+}
+.q-ac-row {
+  min-height: 64px;
+  align-items: center;
+}
+.q-ac-glyph {
+  width: 36px;
+  height: 36px;
+  display: grid;
+  place-items: center;
+  flex: none;
+  border-radius: 8px;
+  background: var(--fill-2);
+  color: var(--fg-2);
+}
+.q-ac-empty {
+  margin: 0;
+  padding: 14px 16px;
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--fg-2);
+}
+.q-ac-devcode {
+  container-type: inline-size;
+  padding: 0 16px;
+}
+.q-ac-adv-trigger.q-ac-adv-trigger {
+  margin: 0 22px;
+  min-height: 44px;
+  font-size: 14px;
+}
+.q-ac-adv-tag {
+  margin-inline-start: 6px;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--fg-3);
+}
+.q-ac-adv-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 4px;
+  padding: 14px 16px 16px;
+}
+.q-ac-field {
+  font-size: 13px;
+  color: var(--fg-2);
+}
+.q-ac-input.q-ac-boxed {
+  flex: none;
+  height: 40px;
+  margin-bottom: 8px;
+  padding: 0 12px;
+  border-radius: 8px;
+  background: var(--bg);
+  box-shadow: inset 0 0 0 1px var(--input);
+}
+.q-ac-input.q-ac-boxed:focus-visible {
+  box-shadow:
+    inset 0 0 0 1px var(--focus),
+    0 0 0 3px color-mix(in oklch, var(--focus) 25%, transparent);
+}
+
 /* "Reconnecting to atlas": the line under the large title, with Reconnect
    at its end once the client stopped retrying. */
 .q-home-status {
@@ -8710,6 +8961,10 @@ button.q-upd-notes:hover {
   .q-devcode-actions {
     justify-content: center;
   }
+}
+/* Inside the phone's grouped list the group's edge closes the panel. */
+.q-ac-devcode .q-devcode {
+  border-bottom: 0;
 }
 /* A segmented control with many or long options (.q-seg-stack) becomes a
    one-column list when the page is too narrow for it in a row, judged by the

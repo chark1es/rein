@@ -52,7 +52,7 @@ const isMobileShell =
 /** Normalises what someone types or scans into a WebSocket URL. */
 export function normaliseDaemon(raw: string): string {
   let value = raw.trim();
-  if (value.length === 0) throw new Error(i18n.t("pairing:phoneShell.enterUrl"));
+  if (value.length === 0) throw new Error(i18n.t("pairing:add.advanced.enterUrl"));
 
   // `10.0.2.2:47800` and `http://host:47800` are the two things people paste
   // most often; the protocol must become ws/wss, and `/ws` is the daemon route.
@@ -61,7 +61,7 @@ export function normaliseDaemon(raw: string): string {
   if (url.protocol === "http:") url.protocol = "ws:";
   if (url.protocol === "https:") url.protocol = "wss:";
   if (url.protocol !== "ws:" && url.protocol !== "wss:") {
-    throw new Error(i18n.t("pairing:phoneShell.badScheme"));
+    throw new Error(i18n.t("pairing:add.advanced.badScheme"));
   }
   if (url.pathname === "" || url.pathname === "/") url.pathname = "/ws";
   return url.toString();

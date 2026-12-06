@@ -31,6 +31,7 @@ import { NewThreadView } from "@/features/newThread/NewThreadView";
 import { PreviewPanel } from "@/features/preview/PreviewPanel";
 import { AddProjectDialog } from "@/features/projects/AddProjectDialog";
 import { loadProjects } from "@/features/projects/store";
+import { AddComputerPage } from "@/features/remote/AddComputerPage";
 import { AppUpdateRestartDialog } from "@/features/updates/SidebarUpdatePill";
 import { UsagePage } from "@/features/usage/UsagePage";
 import { useIsPhone } from "@/hooks/use-media-query";
@@ -67,6 +68,8 @@ function Surface({ surface, path }: { surface: string; path: string }) {
       return <SettingsPage section={path.split("/")[2] ?? "hosts"} />;
     case "pairing":
       return <PairingPage />;
+    case "add":
+      return <AddComputerPage />;
     default:
       return <InboxDetailEmpty />;
   }
@@ -131,7 +134,9 @@ function ShellLayout() {
     if (localHostId) void loadProjects();
   }, [localHostId]);
   const isThread = route.kind === "thread";
-  const pairing = route.kind === "placeholder" && route.surface === "pairing";
+  // Pushed screens with their own back button: no tab bar under them.
+  const pairing =
+    route.kind === "placeholder" && (route.surface === "pairing" || route.surface === "add");
   const surface =
     route.kind === "hosts" ? (
       <SettingsPage section="hosts" />

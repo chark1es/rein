@@ -27,6 +27,7 @@ import type {
   MachineSummary,
   PairingInfo,
   PairScope,
+  ProviderInfo,
 } from "@/gen";
 import { MOCK_ALLOWED, readBootConfig } from "@/lib/client/config";
 import { rotateDeviceIdentity } from "@/lib/client/secure";
@@ -70,6 +71,7 @@ import {
   deviceRegistration,
   isDeviceRevoked,
   type LinkedMachines,
+  listProviders,
   normalizeTokens,
   onDeviceRevoked,
   pollDeviceGrant,
@@ -395,6 +397,36 @@ function mockMachines(scenario = "default"): MachineSummary[] {
     : all;
 }
 
+/**
+ * Which mock account the dev build shows, for screenshots of the phone's Add a
+ * computer screen: `?account=signed-out`, `one` (a single computer) or `three`,
+ * none of them in use. Without the parameter, the usual mock account.
+ */
+function mockAccount(): "signed-out" | "one" | "three" | null {
+  if (typeof window === "undefined") return null;
+  const value = new URLSearchParams(window.location.search).get("account");
+  return value === "signed-out" || value === "one" || value === "three" ? value : null;
+}
+
+/**
+ * The relay's sign-in providers. The dev mock account answers with one
+ * provider and asks no relay; everything else asks the relay.
+ */
+export function connectProviders(connectUrl: string): Promise<ProviderInfo[]> {
+  if (mockFixtures) {
+    return Promise.resolve([
+      {
+        id: "mock",
+        display_name: "OrbitID",
+        issuer: "https://id.example.com",
+        device_grant: true,
+        redirect_uris: [],
+      },
+    ]);
+  }
+  return listProviders(connectUrl);
+}
+
 function mockDevice(id: string, name: string, kind: ConnectDevice["kind"]): ConnectDevice {
   return {
     id,
@@ -456,6 +488,11 @@ export function initializeRemote(): void {
   }
   if (MOCK_ALLOWED && config.mock) {
     mockFixtures = true;
+    const account = mockAccount();
+    if (account === "signed-out") {
+      patch({ phase: "signed_out", connectUrl: mockConnectUrl() });
+      return;
+    }
     const user: ConnectUser = {
       id: "mock-user",
       email: "dev@example.com",
@@ -473,11 +510,12 @@ export function initializeRemote(): void {
         mockDevice("mock-web", "rein web", "web"),
         mockDevice("mock-phone", "iPhone 16 Pro", "mobile"),
       ],
-      machines: mockMachines(config.scenario),
-      linkedMachines: mockMachines(config.scenario),
+      machines: mockMachines(account === "one" ? "empty" : config.scenario),
+      linkedMachines: mockMachines(account === "one" ? "empty" : config.scenario),
       linkedSupported: true,
       pairings: [],
-      activeMachineId: readActiveRemote()?.machineId ?? MOCK_MACHINE_ID,
+      // A phone picking its first computer has none in use yet.
+      activeMachineId: account === null ? (readActiveRemote()?.machineId ?? MOCK_MACHINE_ID) : null,
       lastSyncAt: Date.now(),
     });
     noteMachines(remoteStore.getState().machines);

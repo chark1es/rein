@@ -74,19 +74,54 @@
     "lastSeen": "visto por última vez {{when}}",
     "note": "La presencia es un punto más una palabra. Una distribución WSL es su propio host, así que vincular el host Windows no da acceso a la distribución."
   },
-  "phoneShell": {
-    "daemonUrl": "URL del daemon",
-    "accessToken": "Token de acceso",
-    "tokenPlaceholder": "Token hexadecimal de 64 caracteres",
-    "connect": "Conectar",
-    "hint": "Compilación para emulador: ejecuta `{{script}}`, que inicia el daemon, configura `{{reverse}}` y pasa esta URL y este token. O pega el enlace de vinculación o el QR directo que muestra el host.",
-    "saving": "Guardando la vinculación…",
-    "enterUrl": "Escribe la URL del daemon.",
-    "badScheme": "La URL del daemon debe ser ws:// o wss:// (http/https también sirven)."
-  },
   "add": {
     "errors": {
-      "linkFailed": "No se pudo usar ese enlace"
+      "linkFailed": "No se pudo usar ese enlace",
+      "notPairingLink": "Eso no es un enlace ni un código de vinculación de rein.",
+      "notCode": "Los códigos tienen 8 letras y números, como ABCD-EFGH.",
+      "daemonLinkDevOnly": "Los enlaces de daemon solo funcionan en compilaciones de depuración. Usa rein-connect o un enlace de reind pair --direct.",
+      "signInForCode": "Inicia sesión en rein-connect arriba para usar un código."
+    },
+    "back": "Atrás",
+    "title": "Añadir un ordenador",
+    "connect": {
+      "heading": "rein-connect",
+      "loading": "Comprobando rein-connect",
+      "signInTitle": "Inicia sesión en rein-connect",
+      "signInBody": "Accede a tus ordenadores desde cualquier lugar, sin configurar la red.",
+      "server": "Servidor",
+      "change": "Cambiar",
+      "inUse": "En uso",
+      "pickAs": "Sesión iniciada como {{account}}. Toca el ordenador que debe usar este teléfono."
+    },
+    "scan": {
+      "heading": "Código QR",
+      "action": "Escanear un código QR",
+      "hint": "De <code>{{command}}</code> o de los ajustes de hosts de un ordenador",
+      "unavailable": "Para escanear hace falta la app del teléfono. Pega el enlace abajo.",
+      "deniedTitle": "Se necesita acceso a la cámara",
+      "deniedBody": "rein no tiene acceso a la cámara. Permítelo en Ajustes para escanear, o pega el enlace abajo.",
+      "openSettings": "Abrir Ajustes"
+    },
+    "paste": {
+      "heading": "Enlace o código",
+      "label": "Enlace o código de vinculación",
+      "placeholder": "rein://… o ABCD-EFGH",
+      "submit": "Añadir",
+      "help": "Los códigos necesitan una sesión en rein-connect. Sin cuenta, ejecuta <code>{{command}}</code> en un ordenador de tu red o tailnet y escanea o pega su enlace.",
+      "routes": "rein llega a un ordenador con sesión en rein-connect de forma directa o por Tailscale cuando puede, y a través del relay cuando no."
+    },
+    "advanced": {
+      "title": "Conectar por URL",
+      "tag": "Compilaciones de depuración",
+      "hint": "La compilación para emulador ejecuta <code>{{script}}</code>, que inicia un daemon, configura <code>{{reverse}}</code> y abre la app con esta URL y este token.",
+      "daemonUrl": "URL del daemon",
+      "accessToken": "Token de acceso",
+      "tokenPlaceholder": "Token hexadecimal de 64 caracteres",
+      "connect": "Conectar",
+      "saving": "Guardando la vinculación…",
+      "enterUrl": "Escribe la URL del daemon.",
+      "badScheme": "La URL del daemon debe ser ws:// o wss:// (http/https también sirven)."
     }
   }
 }

@@ -190,7 +190,9 @@ build_apk() {
   fi
 
   log "Building the debug APK (${TARGETS})"
-  (cd "${MOBILE_DIR}" && bun run tauri android build "${args[@]}")
+  # Debug APKs keep the daemon URL + token form under Add a computer →
+  # Connect by URL (ADR-083); `vite build` folds it away in release builds.
+  (cd "${MOBILE_DIR}" && VITE_REIN_DEV_CONNECT=1 bun run tauri android build "${args[@]}")
 
   local apk
   apk="$(newest_apk || true)"

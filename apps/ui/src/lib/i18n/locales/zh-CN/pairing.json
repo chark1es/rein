@@ -72,19 +72,54 @@
     "lastSeen": "最后在线：{{when}}",
     "note": "在线状态由一个圆点加一个词表示。WSL 发行版是独立的主机，因此配对 Windows 主机不会授予该发行版的访问权限。"
   },
-  "phoneShell": {
-    "daemonUrl": "守护进程 URL",
-    "accessToken": "访问 token",
-    "tokenPlaceholder": "64 位十六进制 token",
-    "connect": "连接",
-    "hint": "模拟器构建：运行 `{{script}}`，它会启动守护进程、设置 `{{reverse}}`，并传入这个 URL 和 token。也可以粘贴主机上显示的配对链接或直连二维码。",
-    "saving": "正在保存配对…",
-    "enterUrl": "请输入守护进程 URL。",
-    "badScheme": "守护进程 URL 必须是 ws:// 或 wss://（http/https 也可以）。"
-  },
   "add": {
     "errors": {
-      "linkFailed": "无法使用该链接"
+      "linkFailed": "无法使用该链接",
+      "notPairingLink": "这不是 rein 配对链接或配对码。",
+      "notCode": "配对码由 8 个字母和数字组成，例如 ABCD-EFGH。",
+      "daemonLinkDevOnly": "守护进程链接仅适用于调试构建。请使用 rein-connect 或 reind pair --direct 生成的链接。",
+      "signInForCode": "请先在上方登录 rein-connect，再使用配对码。"
+    },
+    "back": "返回",
+    "title": "添加电脑",
+    "connect": {
+      "heading": "rein-connect",
+      "loading": "正在检查 rein-connect",
+      "signInTitle": "登录 rein-connect",
+      "signInBody": "随时随地访问你的电脑，无需任何网络设置。",
+      "server": "服务器",
+      "change": "更改",
+      "inUse": "使用中",
+      "pickAs": "已用 {{account}} 登录。点按这部手机要使用的电脑。"
+    },
+    "scan": {
+      "heading": "二维码",
+      "action": "扫描二维码",
+      "hint": "来自 <code>{{command}}</code> 或电脑上的主机设置",
+      "unavailable": "扫描需要手机应用。请改为在下方粘贴链接。",
+      "deniedTitle": "需要相机权限",
+      "deniedBody": "rein 的相机权限已关闭。请在“设置”中允许后再扫描，或在下方粘贴链接。",
+      "openSettings": "打开设置"
+    },
+    "paste": {
+      "heading": "链接或配对码",
+      "label": "配对链接或配对码",
+      "placeholder": "rein://… 或 ABCD-EFGH",
+      "submit": "添加",
+      "help": "配对码需要登录 rein-connect。没有账户时，请在你网络或 tailnet 中的电脑上运行 <code>{{command}}</code>，然后扫描或粘贴它显示的链接。",
+      "routes": "对于已登录 rein-connect 的电脑，rein 会尽可能直接或通过 Tailscale 连接，否则通过中继连接。"
+    },
+    "advanced": {
+      "title": "通过 URL 连接",
+      "tag": "调试构建",
+      "hint": "模拟器构建会运行 <code>{{script}}</code>：它启动守护进程、设置 <code>{{reverse}}</code>，并用这个 URL 和 token 打开应用。",
+      "daemonUrl": "守护进程 URL",
+      "accessToken": "访问 token",
+      "tokenPlaceholder": "64 位十六进制 token",
+      "connect": "连接",
+      "saving": "正在保存配对…",
+      "enterUrl": "请输入守护进程 URL。",
+      "badScheme": "守护进程 URL 必须是 ws:// 或 wss://（http/https 也可以）。"
     }
   }
 }

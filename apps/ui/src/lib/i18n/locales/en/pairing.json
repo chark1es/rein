@@ -51,7 +51,7 @@
     "waitingHost": "Waiting for host…"
   },
   "errors": {
-    "notPairingLink": "That QR code is not an rein pairing link.",
+    "notPairingLink": "That QR code is not a rein pairing link.",
     "expired": "That pairing code has expired. Generate a new one on the host.",
     "signInToScan": "Sign in to rein-connect first, then scan the pairing code again.",
     "signInToType": "Sign in to rein-connect first, then enter the code again.",
@@ -73,19 +73,54 @@
     "lastSeen": "last seen {{when}}",
     "note": "Presence is a dot plus a word. A WSL distribution is its own host, so pairing the Windows host does not grant the distribution."
   },
-  "phoneShell": {
-    "daemonUrl": "Daemon URL",
-    "accessToken": "Access token",
-    "tokenPlaceholder": "64-character hex token",
-    "connect": "Connect",
-    "hint": "Emulator build: run `{{script}}`, which starts the daemon, wires `{{reverse}}` and passes this URL and token. Or paste the pairing link / direct QR shown on the host.",
-    "saving": "Saving the pairing…",
-    "enterUrl": "Enter a daemon URL.",
-    "badScheme": "The daemon URL must be ws:// or wss:// (http/https also work)."
-  },
   "add": {
     "errors": {
-      "linkFailed": "Couldn't use that link"
+      "linkFailed": "Couldn't use that link",
+      "notPairingLink": "That isn't a rein pairing link or code.",
+      "notCode": "Codes have 8 letters and numbers, like ABCD-EFGH.",
+      "daemonLinkDevOnly": "Daemon links work only in debug builds. Use rein-connect or a link from reind pair --direct.",
+      "signInForCode": "Sign in to rein-connect above to use a code."
+    },
+    "back": "Back",
+    "title": "Add a computer",
+    "connect": {
+      "heading": "rein-connect",
+      "loading": "Checking rein-connect",
+      "signInTitle": "Sign in to rein-connect",
+      "signInBody": "Reach your computers from anywhere, with no network setup.",
+      "server": "Server",
+      "change": "Change",
+      "inUse": "In use",
+      "pickAs": "Signed in as {{account}}. Tap the computer this phone should use."
+    },
+    "scan": {
+      "heading": "QR code",
+      "action": "Scan a QR code",
+      "hint": "From <code>{{command}}</code> or a computer's Hosts settings",
+      "unavailable": "Scanning needs the phone app. Paste the link below instead.",
+      "deniedTitle": "Camera access needed",
+      "deniedBody": "Camera access is off for rein. Allow it in Settings to scan, or paste the link below.",
+      "openSettings": "Open Settings"
+    },
+    "paste": {
+      "heading": "Link or code",
+      "label": "Pairing link or code",
+      "placeholder": "rein://… or ABCD-EFGH",
+      "submit": "Add",
+      "help": "Codes need rein-connect sign-in. Without an account, run <code>{{command}}</code> on a computer on your network or tailnet, then scan or paste its link.",
+      "routes": "rein reaches a computer signed in to rein-connect directly or over Tailscale when it can, and through the relay when it can't."
+    },
+    "advanced": {
+      "title": "Connect by URL",
+      "tag": "Debug builds",
+      "hint": "The emulator build runs <code>{{script}}</code>, which starts a daemon, wires <code>{{reverse}}</code> and opens the app with this URL and token.",
+      "daemonUrl": "Daemon URL",
+      "accessToken": "Access token",
+      "tokenPlaceholder": "64-character hex token",
+      "connect": "Connect",
+      "saving": "Saving the pairing…",
+      "enterUrl": "Enter a daemon URL.",
+      "badScheme": "The daemon URL must be ws:// or wss:// (http/https also work)."
     }
   }
 }

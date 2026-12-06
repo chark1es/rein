@@ -72,19 +72,54 @@
     "lastSeen": "最終確認：{{when}}",
     "note": "在席状況はドットと単語で示されます。WSL ディストリビューションはそれ自体が 1 つのホストなので、Windows ホストをペアリングしてもディストリビューションへのアクセスは付与されません。"
   },
-  "phoneShell": {
-    "daemonUrl": "デーモンの URL",
-    "accessToken": "アクセストークン",
-    "tokenPlaceholder": "64 文字の 16 進トークン",
-    "connect": "接続",
-    "hint": "エミュレーター用ビルド：`{{script}}` を実行すると、デーモンを起動し、`{{reverse}}` を設定して、この URL とトークンを渡します。ホストに表示されたペアリングリンクや直接接続用の QR を貼り付けることもできます。",
-    "saving": "ペアリングを保存しています…",
-    "enterUrl": "デーモンの URL を入力してください。",
-    "badScheme": "デーモンの URL は ws:// または wss:// にしてください（http/https も使えます）。"
-  },
   "add": {
     "errors": {
-      "linkFailed": "そのリンクは使用できませんでした"
+      "linkFailed": "そのリンクは使用できませんでした",
+      "notPairingLink": "rein のペアリングリンクまたはコードではありません。",
+      "notCode": "コードは ABCD-EFGH のような 8 文字の英数字です。",
+      "daemonLinkDevOnly": "デーモンのリンクはデバッグビルドでのみ使えます。rein-connect か reind pair --direct のリンクを使ってください。",
+      "signInForCode": "コードを使うには、上で rein-connect にサインインしてください。"
+    },
+    "back": "戻る",
+    "title": "コンピューターを追加",
+    "connect": {
+      "heading": "rein-connect",
+      "loading": "rein-connect を確認中",
+      "signInTitle": "rein-connect にサインイン",
+      "signInBody": "ネットワークの設定なしで、どこからでもコンピューターに接続できます。",
+      "server": "サーバー",
+      "change": "変更",
+      "inUse": "使用中",
+      "pickAs": "{{account}} としてサインイン済みです。このスマートフォンで使うコンピューターをタップしてください。"
+    },
+    "scan": {
+      "heading": "QR コード",
+      "action": "QR コードをスキャン",
+      "hint": "<code>{{command}}</code> またはコンピューターのホスト設定に表示されます",
+      "unavailable": "スキャンにはスマートフォンアプリが必要です。代わりに下にリンクを貼り付けてください。",
+      "deniedTitle": "カメラへのアクセスが必要です",
+      "deniedBody": "rein のカメラへのアクセスがオフになっています。設定で許可してからスキャンするか、下にリンクを貼り付けてください。",
+      "openSettings": "設定を開く"
+    },
+    "paste": {
+      "heading": "リンクまたはコード",
+      "label": "ペアリングリンクまたはコード",
+      "placeholder": "rein://… または ABCD-EFGH",
+      "submit": "追加",
+      "help": "コードを使うには rein-connect へのサインインが必要です。アカウントがない場合は、同じネットワークまたは tailnet 上のコンピューターで <code>{{command}}</code> を実行し、表示されたリンクをスキャンするか貼り付けてください。",
+      "routes": "rein-connect にサインインしたコンピューターには、可能なら直接または Tailscale 経由で、できない場合はリレー経由で接続します。"
+    },
+    "advanced": {
+      "title": "URL で接続",
+      "tag": "デバッグビルド",
+      "hint": "エミュレーター用ビルドは <code>{{script}}</code> を実行します。デーモンを起動し、<code>{{reverse}}</code> を設定して、この URL とトークンでアプリを開きます。",
+      "daemonUrl": "デーモンの URL",
+      "accessToken": "アクセストークン",
+      "tokenPlaceholder": "64 文字の 16 進トークン",
+      "connect": "接続",
+      "saving": "ペアリングを保存しています…",
+      "enterUrl": "デーモンの URL を入力してください。",
+      "badScheme": "デーモンの URL は ws:// または wss:// にしてください（http/https も使えます）。"
     }
   }
 }
