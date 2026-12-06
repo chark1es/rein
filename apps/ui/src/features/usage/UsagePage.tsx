@@ -426,10 +426,24 @@ function Breakdown({
     () => (byModel ? mergedRows(report.merged) : new Map<string, string[]>()),
     [byModel, report.merged],
   );
+  // The client these rows were read through: their actions and the merge
+  // dialog act only through it.
+  const generation = useUsage((state) => state.reportGeneration);
   const [merging, setMerging] = useState<{
     target: MergeTarget;
     mode: "merge" | "rename";
   } | null>(null);
+  // What the merge dialog offers: every model the daemon listed, and any row
+  // of this report that is a model of its own (one that ran after the prices
+  // were read). Merged rows come from the report's own merges.
+  const mergeModels = useMemo(() => {
+    if (!byModel) return [];
+    const ids = new Set((prices?.models ?? []).map((entry) => entry.model));
+    for (const group of report.groups) {
+      if (!merged.has(group.key)) ids.add(group.key);
+    }
+    return [...ids];
+  }, [byModel, prices, report.groups, merged]);
   // Any model the ledger names can be priced, including one first seen after
   // the prices were read; "unknown" stands for rows with no model at all,
   // which no price would match.
@@ -574,6 +588,8 @@ function Breakdown({
                           canHide={canHide}
                           onMerge={openMerge}
                           onRename={openRename}
+                          hidden={hidden}
+                          generation={generation}
                         />
                       ) : null}
                     </td>
@@ -589,6 +605,9 @@ function Breakdown({
         open={merging !== null}
         target={merging?.target ?? null}
         mode={merging?.mode ?? "merge"}
+        models={mergeModels}
+        merged={report.merged}
+        generation={generation}
         onOpenChange={(open) => {
           if (!open) setMerging(null);
         }}

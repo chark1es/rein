@@ -337,8 +337,9 @@ describe("ReinClient", () => {
             }
             if (frame.body.type !== "set_usage_model_merges") return false;
             reply({
-              type: "usage_prices",
+              type: "usage_model_merges",
               prices: { overrides: {}, models: [], editable: true, merged: {} },
+              changed: {},
             });
             return true;
           }),
@@ -360,7 +361,7 @@ describe("ReinClient", () => {
 
     const current = helloWith({ usage_model_merges: true });
     current.client.start();
-    expect((await current.client.request(merge)).type).toBe("usage_prices");
+    expect((await current.client.request(merge)).type).toBe("usage_model_merges");
     current.client.stop();
   });
 

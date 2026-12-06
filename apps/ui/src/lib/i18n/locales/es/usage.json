@@ -370,6 +370,7 @@
     "toastBody": "Los totales y los precios no cambian.",
     "undo": "Deshacer",
     "failed": "No se pudieron cambiar las filas combinadas",
+    "undoFailed": "No se pudo deshacer el cambio",
     "pricesFor": "Precios de los modelos de {{row}}"
   }
 }

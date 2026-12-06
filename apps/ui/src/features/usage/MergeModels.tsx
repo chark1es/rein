@@ -13,12 +13,12 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import type { ProtoError, UsagePrices } from "@/gen";
+import type { ProtoError } from "@/gen";
 import { errorWords } from "@/lib/client/errors";
 import { formatList, i18n } from "@/lib/i18n";
 
 import { changeMerges } from "./ModelControls";
-import { mergedRows, useUsage } from "./usageStore";
+import { type ModelMerges, mergedRows } from "./usageStore";
 
 /** One choice in the merge list: a model on its own, or a row already merged. */
 export type MergeEntry = { key: string; name: string; members: string[] };
@@ -27,21 +27,26 @@ export type MergeEntry = { key: string; name: string; members: string[] };
 export type MergeTarget = { row: string; members: readonly string[] | null };
 
 /**
- * What the merge dialog lists: every model the daemon knows, with the models
- * already merged shown once, as their row. `unknown` (turns with no model) is
- * never offered. The row it was opened from is always listed, even when it
- * ran after the prices were read.
+ * What the merge dialog lists: every model it knows, with the models already
+ * merged shown once, as their row. Membership comes from one map, the one
+ * the rows on screen were built from, so no model is offered twice. `unknown`
+ * (turns with no model) is never offered. The row it was opened from is
+ * always listed.
  */
-export function mergeEntries(prices: UsagePrices | null, target: MergeTarget): MergeEntry[] {
-  const rows = mergedRows(prices?.merged);
+export function mergeEntries(
+  models: readonly string[],
+  merged: ModelMerges | undefined,
+  target: MergeTarget,
+): MergeEntry[] {
+  const rows = mergedRows(merged);
   const inRow = new Set([...rows.values()].flat());
   const entries: MergeEntry[] = [...rows].map(([row, members]) => ({
     key: `row:${row}`,
     name: row,
     members,
   }));
-  for (const { model } of prices?.models ?? []) {
-    if (inRow.has(model) || model === "unknown") continue;
+  for (const model of new Set(models)) {
+    if (inRow.has(model) || rows.has(model) || model === "unknown") continue;
     entries.push({ key: `model:${model}`, name: model, members: [model] });
   }
   const own = targetKey(target);
@@ -66,14 +71,22 @@ export function MergeModelsDialog({
   onOpenChange,
   target,
   mode,
+  models,
+  merged,
+  generation,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   target: MergeTarget | null;
   mode: "merge" | "rename";
+  /** Every model id to offer, besides the ones already merged. */
+  models: readonly string[];
+  /** The merges the rows on screen were built from. */
+  merged: ModelMerges | undefined;
+  /** The client those rows were read through; the change goes nowhere else. */
+  generation: number;
 }) {
   const { t } = useTranslation("usage");
-  const prices = useUsage((state) => state.prices);
   const [checked, setChecked] = useState<ReadonlySet<string>>(new Set());
   const [filter, setFilter] = useState("");
   const [name, setName] = useState("");
@@ -93,7 +106,10 @@ export function MergeModelsDialog({
     setError(null);
   }, [open, target]);
 
-  const entries = useMemo(() => (target ? mergeEntries(prices, target) : []), [prices, target]);
+  const entries = useMemo(
+    () => (target ? mergeEntries(models, merged, target) : []),
+    [models, merged, target],
+  );
   const needle = filter.trim().toLowerCase();
   const shown = needle
     ? entries.filter(
@@ -103,6 +119,8 @@ export function MergeModelsDialog({
       )
     : entries;
   const selected = entries.filter((entry) => checked.has(entry.key));
+  // Distinct models, not entries: one merged row already holds several.
+  const picked = new Set(selected.flatMap((entry) => entry.members));
   const trimmed = name.trim();
   // A name to pick from: every id and row name among the chosen ones.
   const suggestions = [
@@ -111,7 +129,7 @@ export function MergeModelsDialog({
   const members = target?.members && target.members.length > 1 ? target.members : null;
   const ready =
     mode === "merge"
-      ? selected.length >= 2 && trimmed !== ""
+      ? picked.size >= 2 && trimmed !== ""
       : members !== null && trimmed !== "" && trimmed !== target?.row;
 
   const toggle = (key: string, on: boolean) =>
@@ -124,13 +142,12 @@ export function MergeModelsDialog({
 
   const submit = async () => {
     if (!ready || saving || !target) return;
-    const ids =
-      mode === "merge" ? selected.flatMap((entry) => entry.members) : [...(members ?? [])];
+    const ids = mode === "merge" ? [...picked] : [...(members ?? [])];
     const changes = Object.fromEntries(ids.map((model) => [model, trimmed]));
     setSaving(true);
     setError(null);
     const done = mode === "merge" ? i18n.t("usage:merge.merged", { row: trimmed }) : null;
-    const result = await changeMerges(changes, done, { inline: true });
+    const result = await changeMerges(changes, done, { inline: true, generation });
     setSaving(false);
     if (result.ok) onOpenChange(false);
     else if (result.error) setError(result.error);
@@ -232,7 +249,7 @@ export function MergeModelsDialog({
             <p className="m-0 text-xs text-destructive" role="alert">
               {errorWords(error).message}
             </p>
-          ) : mode === "merge" && selected.length < 2 ? (
+          ) : mode === "merge" && picked.size < 2 ? (
             <p className="q-faint m-0 text-xs">{t("merge.pickTwo")}</p>
           ) : null}
         </DialogBody>

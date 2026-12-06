@@ -30,7 +30,7 @@ import { errorWords } from "@/lib/client/errors";
 import { i18n } from "@/lib/i18n";
 import { dismissToast, pushToast } from "@/lib/toast";
 
-import { mergeUndo, onUsageClientReplaced, setModelMerges, setModelsHidden } from "./usageStore";
+import { mergeInverse, onUsageClientReplaced, setModelMerges, setModelsHidden } from "./usageStore";
 
 /**
  * Hides or shows models and says so. Hiding offers Undo, since the row it was
@@ -87,25 +87,33 @@ export async function hideModels(
 export async function changeMerges(
   changes: Record<string, string | null>,
   done: string | null,
-  options: { generation?: number; inline?: boolean } = {},
+  options: {
+    /** The client the rows it was chosen from were read through. */
+    generation?: number;
+    inline?: boolean;
+    /** Only if each model is still in this row (an Undo); see `setModelMerges`. */
+    expected?: Record<string, string | null>;
+  } = {},
 ): Promise<{ ok: true } | { ok: false; error: ProtoError | null }> {
   if (Object.keys(changes).length === 0) return { ok: true };
-  const result = await setModelMerges(
-    changes,
-    options.generation === undefined ? {} : { generation: options.generation },
-  );
+  const result = await setModelMerges(changes, {
+    ...(options.generation === undefined ? {} : { generation: options.generation }),
+    ...(options.expected === undefined ? {} : { expected: options.expected }),
+  });
   if (!result.ok) {
     if (result.error && !options.inline) {
       pushToast({
-        title: i18n.t("usage:merge.failed"),
+        title: i18n.t(options.expected ? "usage:merge.undoFailed" : "usage:merge.failed"),
         description: errorWords(result.error).message,
         variant: "error",
       });
     }
     return result;
   }
-  const undo = mergeUndo(result.before, result.after);
-  if (done === null || Object.keys(undo).length === 0) return { ok: true };
+  // Undo is exactly what this change did, as the daemon said, and only
+  // while the models are still where it left them.
+  const undo = mergeInverse(result.changed);
+  if (done === null || Object.keys(undo.changes).length === 0) return { ok: true };
   let stop = () => {};
   const id = pushToast({
     title: done,
@@ -114,7 +122,10 @@ export async function changeMerges(
       label: i18n.t("usage:merge.undo"),
       onClick: () => {
         stop();
-        void changeMerges(undo, null, { generation: result.generation });
+        void changeMerges(undo.changes, null, {
+          generation: result.generation,
+          expected: undo.expected,
+        });
       },
     },
   });
@@ -123,10 +134,11 @@ export async function changeMerges(
 }
 
 /** Takes the whole row apart: every member goes back to its own row. */
-export function unmergeRow(row: string, members: readonly string[]): void {
+export function unmergeRow(row: string, members: readonly string[], generation?: number): void {
   void changeMerges(
     Object.fromEntries(members.map((model) => [model, null])),
     i18n.t("usage:merge.unmerged", { row }),
+    generation === undefined ? {} : { generation },
   );
 }
 
@@ -136,7 +148,12 @@ export function unmergeRow(row: string, members: readonly string[]): void {
  * model left, since the daemon would otherwise put it straight back (its
  * turns land in the row by name).
  */
-export function removeFromRow(row: string, members: readonly string[], model: string): void {
+export function removeFromRow(
+  row: string,
+  members: readonly string[],
+  model: string,
+  generation?: number,
+): void {
   const left = members.filter((member) => member !== model);
   const changes: Array<[string, string | null]> = [[model, null]];
   if (left.length < 2) {
@@ -145,7 +162,11 @@ export function removeFromRow(row: string, members: readonly string[], model: st
     const name = left[0] ?? row;
     for (const member of left) changes.push([member, name]);
   }
-  void changeMerges(Object.fromEntries(changes), i18n.t("usage:merge.removed", { model, row }));
+  void changeMerges(
+    Object.fromEntries(changes),
+    i18n.t("usage:merge.removed", { model, row }),
+    generation === undefined ? {} : { generation },
+  );
 }
 
 /**
@@ -162,6 +183,8 @@ export function ModelRowMenu({
   canHide,
   onMerge = null,
   onRename = null,
+  hidden = new Set<string>(),
+  generation,
 }: {
   model: string;
   /** The models merged into this row, when it is a merged row. */
@@ -173,6 +196,10 @@ export function ModelRowMenu({
   onMerge?: ((row: string) => void) | null;
   /** Opens the rename dialog for this merged row. */
   onRename?: ((row: string) => void) | null;
+  /** Models hidden now: hiding a merged row hides (and its Undo shows) only the rest. */
+  hidden?: ReadonlySet<string>;
+  /** The client the row was read through; its actions go nowhere else. */
+  generation?: number;
 }) {
   const { t } = useTranslation("usage");
   const phone = useIsPhone();
@@ -199,7 +226,10 @@ export function ModelRowMenu({
           ) : null}
           {(onEditPrice || onMerge) && canHide ? <MenuSeparator /> : null}
           {canHide ? (
-            <MenuItem icon={<EyeOffIcon />} onSelect={() => void hideModels([model], true)}>
+            <MenuItem
+              icon={<EyeOffIcon />}
+              onSelect={() => void hideModels([model], true, generation)}
+            >
               {t("rowMenu.hide")}
             </MenuItem>
           ) : null}
@@ -221,7 +251,7 @@ export function ModelRowMenu({
         <MenuItem
           icon={<CircleMinusIcon />}
           aria-label={t("merge.removeFor", { model: id })}
-          onSelect={() => removeFromRow(model, list, id)}
+          onSelect={() => removeFromRow(model, list, id, generation)}
         >
           {t("merge.remove")}
         </MenuItem>
@@ -245,7 +275,7 @@ export function ModelRowMenu({
             <MenuItem icon={<CombineIcon />} onSelect={() => onMerge(model)}>
               {t("merge.mergeWith")}
             </MenuItem>
-            <MenuItem icon={<UngroupIcon />} onSelect={() => unmergeRow(model, list)}>
+            <MenuItem icon={<UngroupIcon />} onSelect={() => unmergeRow(model, list, generation)}>
               {t("merge.unmerge")}
             </MenuItem>
           </>
@@ -254,7 +284,14 @@ export function ModelRowMenu({
         {canHide ? (
           <MenuItem
             icon={<EyeOffIcon />}
-            onSelect={() => void hideModels([...list], true, undefined, model)}
+            onSelect={() =>
+              void hideModels(
+                list.filter((id) => !hidden.has(id.trim())),
+                true,
+                generation,
+                model,
+              )
+            }
           >
             {t("rowMenu.hide")}
           </MenuItem>

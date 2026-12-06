@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import type { UsagePrices, UsageReport } from "@/gen";
 
-import { createMockTransport, planModelMerges } from "./mock";
+import { createMockTransport, effectiveModelMerges, planModelMerges } from "./mock";
 
 /** Sends one request to the demo daemon and returns its `Ok` body. */
 function harness() {
@@ -48,6 +48,34 @@ describe("merging models in the demo daemon", () => {
     expect(planModelMerges(current, { b: null }, new Set())).toEqual(new Map());
   });
 
+  it("keeps ids and names to the daemon's 256 code points", () => {
+    const none = new Map<string, string>();
+    // 256 code points, some of them outside the basic plane, is allowed.
+    const longest = `${"a".repeat(254)}😀😀`;
+    expect(planModelMerges(none, { a: longest, b: longest }, new Set())).toEqual(
+      new Map([
+        ["a", longest],
+        ["b", longest],
+      ]),
+    );
+    const tooLong = `${longest}a`;
+    expect(planModelMerges(none, { a: tooLong, b: tooLong }, new Set())).toBe(
+      "a model id can be at most 256 characters",
+    );
+    expect(planModelMerges(none, { [tooLong]: "Row" }, new Set())).toBe(
+      "a model id can be at most 256 characters",
+    );
+  });
+
+  it("counts a model that ran under a row's name as a member", () => {
+    const saved = new Map([
+      ["a", "opus"],
+      ["b", "opus"],
+    ]);
+    expect(effectiveModelMerges(saved, new Set(["opus"])).get("opus")).toBe("opus");
+    expect(effectiveModelMerges(saved, new Set()).has("opus")).toBe(false);
+  });
+
   it("merges the report only when asked, and keeps the totals", async () => {
     const { request, close } = harness();
     const prices = (await request({ type: "get_usage_prices" })) as {
@@ -59,8 +87,17 @@ describe("merging models in the demo daemon", () => {
     const saved = (await request({
       type: "set_usage_model_merges",
       changes: { [first]: "Merged", [second]: "Merged" },
-    })) as { prices: UsagePrices };
+    })) as {
+      type: string;
+      prices: UsagePrices;
+      changed: Record<string, { before: string | null; after: string | null }>;
+    };
+    expect(saved.type).toBe("usage_model_merges");
     expect(saved.prices.merged).toEqual({ [first]: "Merged", [second]: "Merged" });
+    expect(saved.changed).toEqual({
+      [first]: { before: null, after: "Merged" },
+      [second]: { before: null, after: "Merged" },
+    });
 
     const query = {
       type: "get_usage",

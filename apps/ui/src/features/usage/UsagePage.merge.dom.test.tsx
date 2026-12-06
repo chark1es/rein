@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { UsagePrices, UsageReport, UsageTotals } from "@/gen";
-import { installPopupStubs } from "@/test/popups";
+import { installPopupStubs, stubPhoneLayout } from "@/test/popups";
 
 const mock = vi.hoisted(() => ({
   app: {
@@ -121,7 +121,14 @@ beforeEach(() => {
   mock.responses = {
     get_usage: { type: "usage_report", report },
     get_usage_prices: { type: "usage_prices", prices },
-    set_usage_model_merges: { type: "usage_prices", prices: { ...prices, merged: {} } },
+    set_usage_model_merges: {
+      type: "usage_model_merges",
+      prices: { ...prices, merged: {} },
+      changed: {
+        [OPUS]: { before: OPUS, after: null },
+        [PROXY]: { before: OPUS, after: null },
+      },
+    },
     set_hidden_usage_models: { type: "usage_prices", prices: { ...prices, hidden: [OPUS, PROXY] } },
   };
   resetUsageStoreForTests();
@@ -188,18 +195,24 @@ describe("a merged row", () => {
     expect(mock.requests.filter((body) => body.type === "get_usage").length).toBeGreaterThan(1);
     const toast = toasts.pushed.find((entry) => entry.title === `${OPUS} unmerged`);
     expect(toast?.action).toBeTruthy();
-    mock.responses.set_usage_model_merges = { type: "usage_prices", prices };
+    mock.responses.set_usage_model_merges = { type: "usage_model_merges", prices, changed: {} };
     await act(async () => toast?.action?.onClick());
+    // Exactly what Unmerge did, while the models are still on their own.
     expect(merges().at(-1)).toEqual({
       type: "set_usage_model_merges",
       changes: { [OPUS]: OPUS, [PROXY]: OPUS },
+      expected: { [OPUS]: null, [PROXY]: null },
     });
   });
 
   it("renames every member at once", async () => {
     mock.responses.set_usage_model_merges = {
-      type: "usage_prices",
+      type: "usage_model_merges",
       prices: { ...prices, merged: { [OPUS]: "Opus 5.5", [PROXY]: "Opus 5.5" } },
+      changed: {
+        [OPUS]: { before: OPUS, after: "Opus 5.5" },
+        [PROXY]: { before: OPUS, after: "Opus 5.5" },
+      },
     };
     render(<UsagePage />);
     await screen.findAllByText(OPUS);
@@ -249,6 +262,31 @@ describe("a merged row", () => {
     expect(legendKeys()).toEqual(["gpt-6", GO].sort());
   });
 
+  it("hides only the models not hidden yet, so Undo shows only those", async () => {
+    mock.responses.get_usage_prices = {
+      type: "usage_prices",
+      prices: { ...prices, hidden: [PROXY] },
+    };
+    render(<UsagePage />);
+    await screen.findAllByText(OPUS);
+    openMenu(screen.getByRole("button", { name: `Actions for ${OPUS}` }));
+    await pick("Hide from usage");
+    expect(mock.requests).toContainEqual({
+      type: "set_hidden_usage_models",
+      changes: { [OPUS]: true },
+    });
+    const toast = toasts.pushed.find((entry) => entry.title === `${OPUS} hidden`);
+    mock.responses.set_hidden_usage_models = {
+      type: "usage_prices",
+      prices: { ...prices, hidden: [PROXY] },
+    };
+    await act(async () => toast?.action?.onClick());
+    expect(mock.requests.filter((body) => body.type === "set_hidden_usage_models").at(-1)).toEqual({
+      type: "set_hidden_usage_models",
+      changes: { [OPUS]: false },
+    });
+  });
+
   it("stays while only some of its models are hidden", async () => {
     mock.responses.get_usage_prices = {
       type: "usage_prices",
@@ -273,8 +311,9 @@ describe("the merge dialog", () => {
   it("merges the row with a row already merged, named after one of its ids", async () => {
     const after = { [OPUS]: OPUS, [PROXY]: OPUS, [GO]: OPUS };
     mock.responses.set_usage_model_merges = {
-      type: "usage_prices",
+      type: "usage_model_merges",
       prices: { ...prices, merged: after },
+      changed: { [GO]: { before: null, after: OPUS } },
     };
     const dialog = await openFrom(GO);
     const merge = within(dialog).getByRole("button", { name: "Merge" });
@@ -298,9 +337,47 @@ describe("the merge dialog", () => {
     const toast = toasts.pushed.find((entry) => entry.title === `Merged into ${OPUS}`);
     expect(toast?.action).toBeTruthy();
     // Undo puts the opencode id back on its own and leaves the old row.
-    mock.responses.set_usage_model_merges = { type: "usage_prices", prices };
+    mock.responses.set_usage_model_merges = { type: "usage_model_merges", prices, changed: {} };
     await act(async () => toast?.action?.onClick());
-    expect(merges().at(-1)).toEqual({ type: "set_usage_model_merges", changes: { [GO]: null } });
+    expect(merges().at(-1)).toEqual({
+      type: "set_usage_model_merges",
+      changes: { [GO]: null },
+      expected: { [GO]: OPUS },
+    });
+  });
+
+  it("counts models, not entries: one merged row is already two", async () => {
+    mock.responses.set_usage_model_merges = {
+      type: "usage_model_merges",
+      prices: { ...prices, merged: { [OPUS]: "Opus", [PROXY]: "Opus" } },
+      changed: {},
+    };
+    const dialog = await openFrom(GO);
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: GO }));
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: OPUS }));
+    fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "Opus" } });
+    const merge = within(dialog).getByRole("button", { name: "Merge" });
+    expect(merge.hasAttribute("disabled")).toBe(false);
+    await act(async () => fireEvent.click(merge));
+    expect(merges()).toEqual([
+      { type: "set_usage_model_merges", changes: { [OPUS]: "Opus", [PROXY]: "Opus" } },
+    ]);
+  });
+
+  it("lists a row merged on another device once, as the rows on screen show it", async () => {
+    // The prices were read before another device merged; the report is newer.
+    mock.responses.get_usage_prices = {
+      type: "usage_prices",
+      prices: { ...prices, merged: {} },
+    };
+    const dialog = await openFrom(GO);
+    expect(within(dialog).getByRole("checkbox", { name: OPUS })).toBeTruthy();
+    expect(within(dialog).queryByRole("checkbox", { name: PROXY })).toBeNull();
+    expect(within(dialog).getAllByRole("checkbox")).toHaveLength(3);
+    // And the prices are read again, so the rest of the page catches up.
+    expect(mock.requests.filter((body) => body.type === "get_usage_prices").length).toBeGreaterThan(
+      1,
+    );
   });
 
   it("filters the list and shows the daemon's refusal in place", async () => {
@@ -334,5 +411,33 @@ describe("a daemon that predates merging", () => {
     expect(await screen.findByRole("menuitem", { name: "Set custom price…" })).toBeTruthy();
     expect(screen.queryByRole("menuitem", { name: "Merge with…" })).toBeNull();
     expect(screen.queryByRole("menuitem", { name: "Unmerge" })).toBeNull();
+  });
+});
+
+describe("a merged row on a phone", () => {
+  beforeEach(() => stubPhoneLayout(true));
+  afterEach(() => stubPhoneLayout(false));
+
+  it("lists each model's own price and way out under its id", async () => {
+    render(<UsagePage />);
+    await screen.findAllByText(OPUS);
+    openMenu(screen.getByRole("button", { name: `Actions for ${OPUS}` }));
+    // No submenus: each member's actions sit in the menu itself.
+    expect(screen.queryByRole("menuitem", { name: `Actions for ${PROXY} in this row` })).toBeNull();
+    const prices = await screen.findAllByRole("menuitem", { name: /custom price/ });
+    expect(prices.map((item) => item.textContent)).toEqual([
+      "Set custom price…",
+      "Edit custom price…",
+    ]);
+    await act(async () => fireEvent.click(prices[1] as HTMLElement));
+    const dialog = await screen.findByRole("dialog", { name: "Model prices" });
+    expect(within(dialog).getByText(PROXY)).toBeTruthy();
+
+    openMenu(screen.getByRole("button", { name: `Actions for ${OPUS}` }));
+    await pick(`Remove ${OPUS} from this row`);
+    // The row's namesake leaves a row of two: the row is taken apart.
+    expect(merges()).toEqual([
+      { type: "set_usage_model_merges", changes: { [OPUS]: null, [PROXY]: null } },
+    ]);
   });
 });

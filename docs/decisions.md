@@ -4884,24 +4884,37 @@ on its own. People wanted to count them as one row.
   after one of their ids or a name of their own. `meter_model_merges` maps every member id to its
   row's name, a member whose id is the name included, beside `meter_hidden_models` (ADR-074); it
   travels in `UsagePrices.merged` and changes with `SetUsageModelMerges` (admin scope), gated by
-  `hello.usage_model_merges`. Every device on that daemon sees the same rows.
+  `hello.usage_model_merges`. Every device on that daemon sees the same rows. A model that ran
+  under a row's name and is in no other row is reported as a member even when it first ran after
+  the row was named: its turns land in the row by name, so the count, the member list, hiding and
+  the custom-price marker must see it too.
 - **The daemon checks the whole set.** Ids and names are trimmed and checked like a price's model
   id; `unknown` (turns with no model) is never merged; a row may not be named after a model that
   is in another row (no chains); a model that ran under a row's name joins that row, since its
   turns would land there by name anyway; a row left with fewer than two models is dissolved.
   Renaming sets every member to the new name.
+- **Undo is exactly what the change did.** The answer (`UsageModelMerges`) carries, for every
+  model whose row changed, its row before and after, computed and read under the same lock as the
+  save, rules' side effects included. Undo sends the inverse with an `expected` condition (each
+  model must still be where the change left it); if another device moved one since, nothing is
+  saved and the page says so. Diffing the page's own copy of the merges was rejected: that copy
+  can be older than the daemon's, and its Undo erased rows another device had made.
 - **The daemon merges the report, and only when asked.** `GetUsage` takes an opt-in
   `merge_models`; with it, model groups and series count each member in its row, on the rows
   before any sum, so a merged row's tokens per second and first-token time are means over every
   member's turns. Only the Usage page asks. The thread usage line, sync, budget checks and every
   other report keep exact ids, so nothing that matches a model id by name (prices, failover,
   limits) is surprised. The report echoes the merges it applied (`UsageReport.merged`), and the
-  page labels rows from that, so a row's name and members always describe the numbers in it even
-  when the prices were read before another device changed the merges.
+  page labels rows, builds the merge dialog and takes every action's model ids from that one map,
+  so a row's name and members always describe the numbers in it. A report whose merges differ from
+  the prices' (another device changed them) makes the page read the prices again. Row actions are
+  bound to the client their report came through: switching machines drops the report, ignores a
+  read still on its way, and sends nothing a stale row offered.
 - **Totals and prices do not change.** Merging is a view: the stat strip and every total are the
   same merged or not, and custom prices stay per exact model id (a merged row's menu edits each
   member's own). Hidden models are still filtered by exact id; a merged row is hidden only when
-  every member is, and hiding it hides every member in one change.
+  every member is, and hiding it hides the members not hidden yet in one change, so its Undo shows
+  only those.
 - **Limits are not merged.** A provider's per-model window (`seven_day:<model>`) is a quota the
   provider keeps for that id; adding windows together would show a limit no provider enforces.
 

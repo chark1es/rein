@@ -360,6 +360,7 @@
     "toastBody": "Totals and prices don't change.",
     "undo": "Undo",
     "failed": "Couldn't change the merged rows",
+    "undoFailed": "Couldn't undo the change",
     "pricesFor": "Prices for the models in {{row}}"
   }
 }

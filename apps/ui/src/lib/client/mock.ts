@@ -3553,14 +3553,36 @@ class MockDaemon {
         return;
       }
       case "set_usage_model_merges": {
-        const ran = new Set([...this.threads.values()].map((entry) => entry.summary.model));
-        const planned = planModelMerges(this.usageModelMerges, body.changes, ran);
+        const ran = this.ranModels();
+        const current = effectiveModelMerges(this.usageModelMerges, ran);
+        for (const [model, row] of Object.entries(body.expected ?? {})) {
+          if ((current.get(model.trim()) ?? null) !== (row?.trim() ?? null)) {
+            this.err(
+              frame.id,
+              "invalid_request",
+              `${model.trim()} has moved to another row since; nothing was changed`,
+              null,
+            );
+            return;
+          }
+        }
+        const planned = planModelMerges(current, body.changes, ran);
         if (typeof planned === "string") {
           this.err(frame.id, "invalid_request", planned, null);
           return;
         }
         this.usageModelMerges = planned;
-        this.ok(frame.id, { type: "usage_prices", prices: this.usagePrices() });
+        const changed: Record<string, { before: string | null; after: string | null }> = {};
+        for (const model of new Set([...current.keys(), ...planned.keys()])) {
+          const before = current.get(model) ?? null;
+          const after = planned.get(model) ?? null;
+          if (before !== after) changed[model] = { before, after };
+        }
+        this.ok(frame.id, {
+          type: "usage_model_merges",
+          prices: this.usagePrices(),
+          changed,
+        });
         return;
       }
       case "get_account_limits_settings":
@@ -4997,7 +5019,8 @@ class MockDaemon {
     const models = new Set<string>(Object.keys(this.usagePriceOverrides));
     for (const thread of this.threads.values()) models.add(thread.summary.model);
     for (const model of this.usageHiddenModels) models.add(model);
-    for (const model of this.usageModelMerges.keys()) models.add(model);
+    const merged = effectiveModelMerges(this.usageModelMerges, this.ranModels());
+    for (const model of merged.keys()) models.add(model);
     return {
       overrides: { ...this.usagePriceOverrides },
       models: [...models].sort().map((model) => ({
@@ -5013,8 +5036,13 @@ class MockDaemon {
       })),
       editable: true,
       hidden: [...this.usageHiddenModels].sort(),
-      merged: Object.fromEntries(this.usageModelMerges),
+      merged: Object.fromEntries(merged),
     };
+  }
+
+  /** Every model a demo thread ran on, trimmed, as the merge rules match them. */
+  private ranModels(): Set<string> {
+    return new Set([...this.threads.values()].map((entry) => entry.summary.model.trim()));
   }
 
   private usageReport(body: Extract<ClientRequest, { type: "get_usage" }>): UsageReport {
@@ -5030,6 +5058,7 @@ class MockDaemon {
     );
 
     const merge = body.merge_models === true;
+    const merges = effectiveModelMerges(this.usageModelMerges, this.ranModels());
     const keyOf = (thread: ThreadSummary, grouping: UsageGroupBy): string => {
       switch (grouping) {
         case "harness":
@@ -5037,9 +5066,7 @@ class MockDaemon {
           return thread.harness.replaceAll("_", "-");
         case "model":
           // Merged in the report, like the daemon, only when asked.
-          return merge
-            ? (this.usageModelMerges.get(thread.model.trim()) ?? thread.model)
-            : thread.model;
+          return merge ? (merges.get(thread.model.trim()) ?? thread.model) : thread.model;
         case "machine":
           return thread.host;
         case "workspace":
@@ -5118,9 +5145,7 @@ class MockDaemon {
       buckets,
       series,
       groups: grouped,
-      ...(merge && this.usageModelMerges.size > 0
-        ? { merged: Object.fromEntries(this.usageModelMerges) }
-        : {}),
+      ...(merge && merges.size > 0 ? { merged: Object.fromEntries(merges) } : {}),
     };
   }
 
@@ -6741,6 +6766,34 @@ export type { TurnStatus };
  * joins it, and a row of fewer than two is dissolved. Returns the new
  * merges, or why they were refused.
  */
+/** The longest model id or row name the daemon keeps, in code points. */
+const MAX_MODEL_ID = 256;
+
+/**
+ * The merges as the daemon reports them: the saved ones, plus each model
+ * that ran whose id is a row's name and that is in no other row.
+ */
+export function effectiveModelMerges(
+  saved: ReadonlyMap<string, string>,
+  ran: ReadonlySet<string>,
+): Map<string, string> {
+  const merges = new Map(saved);
+  for (const name of new Set(saved.values())) {
+    if (!saved.has(name) && ran.has(name)) merges.set(name, name);
+  }
+  return merges;
+}
+
+/** Why an id or row name would be refused, as the daemon words it, or null. */
+function modelIdProblem(id: string): string | null {
+  if (!id) return "a model setting needs a model id";
+  if ([...id].length > MAX_MODEL_ID) {
+    return `a model id can be at most ${MAX_MODEL_ID} characters`;
+  }
+  if (id === "unknown") return "turns with no model cannot be merged";
+  return null;
+}
+
 export function planModelMerges(
   current: ReadonlyMap<string, string>,
   changes: Partial<Record<string, string | null>>,
@@ -6749,15 +6802,15 @@ export function planModelMerges(
   const next = new Map(current);
   for (const [rawModel, rawRow] of Object.entries(changes)) {
     const model = rawModel.trim();
-    if (!model) return "a model setting needs a model id";
-    if (model === "unknown") return "turns with no model cannot be merged";
+    const modelProblem = modelIdProblem(model);
+    if (modelProblem) return modelProblem;
     if (rawRow === null || rawRow === undefined) {
       next.delete(model);
       continue;
     }
     const row = rawRow.trim();
-    if (!row) return "a model setting needs a model id";
-    if (row === "unknown") return "turns with no model cannot be merged";
+    const rowProblem = modelIdProblem(row);
+    if (rowProblem) return rowProblem;
     next.set(model, row);
   }
   for (const name of new Set(next.values())) {

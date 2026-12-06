@@ -350,6 +350,7 @@
     "toastBody": "合计和价格不变。",
     "undo": "撤销",
     "failed": "无法更改合并的行",
+    "undoFailed": "无法撤销此更改",
     "pricesFor": "{{row}} 中模型的价格"
   }
 }
