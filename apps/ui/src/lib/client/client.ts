@@ -453,13 +453,15 @@ export type ResponseOf<T extends ClientRequest["type"]> = T extends "memory"
                     ? Extract<ResponseBody, { type: "usage_prices" }>
                     : T extends "set_usage_model_merges"
                       ? Extract<ResponseBody, { type: "usage_model_merges" }>
-                    : T extends "get_agent_alert_settings" | "set_agent_alert_settings"
-                      ? Extract<ResponseBody, { type: "agent_alert_settings" }>
-                      : T extends "get_thread_lifecycle_settings" | "set_thread_lifecycle_settings"
-                        ? Extract<ResponseBody, { type: "thread_lifecycle_settings" }>
-                        : T extends "terminal_shells"
-                          ? Extract<ResponseBody, { type: "terminal_shells" }>
-                          : ResponseOfRest<T>;
+                      : T extends "get_agent_alert_settings" | "set_agent_alert_settings"
+                        ? Extract<ResponseBody, { type: "agent_alert_settings" }>
+                        : T extends
+                              | "get_thread_lifecycle_settings"
+                              | "set_thread_lifecycle_settings"
+                          ? Extract<ResponseBody, { type: "thread_lifecycle_settings" }>
+                          : T extends "terminal_shells"
+                            ? Extract<ResponseBody, { type: "terminal_shells" }>
+                            : ResponseOfRest<T>;
 
 /**
  * Events that carry no durable position: `seq` is the daemon's current
@@ -823,6 +825,7 @@ export class ReinClient {
     }
     if (MEMORY_REQUESTS.has(body.type) && !this.memorySupported) {
       throw new ReinRequestError(clientProto("unsupported", "memoryUnsupported"));
+    }
     if (USAGE_MODEL_MERGE_REQUESTS.has(body.type) && !this.usageModelMergesSupported) {
       throw new ReinRequestError(clientProto("unsupported", "usageModelMergesUnsupported"));
     }
