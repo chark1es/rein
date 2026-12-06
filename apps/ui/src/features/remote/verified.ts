@@ -88,6 +88,28 @@ export function verifiedMachines(): VerifiedMachines | null {
   return current;
 }
 
+/**
+ * The set as storage holds it now, falling back to this page load's copy
+ * when storage holds nothing (a webview that refuses writes). Another tab of
+ * the same origin may have begun or changed the set since this one read it,
+ * so every write starts from here, never from a cached copy alone.
+ */
+function fresh(): VerifiedMachines | null {
+  const stored = read();
+  if (stored !== null) current = stored;
+  return current ?? null;
+}
+
+// Another tab's write: follow it, so this tab neither seeds over a set that
+// was already begun nor allows a computer from a stale copy.
+if (typeof window !== "undefined") {
+  window.addEventListener("storage", (event) => {
+    if (event.key !== VERIFIED_KEY && event.key !== null) return;
+    current = read();
+    for (const listener of [...listeners]) listener(current);
+  });
+}
+
 function write(next: VerifiedMachines): void {
   current = next;
   try {
@@ -115,7 +137,7 @@ export function isVerified(
  * from that device's key, not this one's.
  */
 export function addVerified(deviceId: string, machineId: string, daemonNoiseKey: string): void {
-  const now = verifiedMachines();
+  const now = fresh();
   const machines = now?.deviceId === deviceId ? now.machines : {};
   write({ deviceId, machines: { ...machines, [machineId]: daemonNoiseKey } });
 }
@@ -124,9 +146,11 @@ export function addVerified(deviceId: string, machineId: string, daemonNoiseKey:
  * Begins the set with the computers this device was already linked to, once:
  * a set already begun is left alone. Callers make sure no claim was sent
  * since the linked list they pass was asked for (`ensureVerifiedBegun`).
+ * Storage is read again first: another tab may have begun the set (and then
+ * claimed a computer) after this tab last looked.
  */
 export function seedVerified(deviceId: string, machines: Record<string, string>): void {
-  if (verifiedMachines() !== null) return;
+  if (fresh() !== null) return;
   write({ deviceId, machines });
 }
 

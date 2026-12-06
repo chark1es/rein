@@ -4796,8 +4796,11 @@ the first screen can simply be home.
     under the old flows stay usable that way. Every claim waits for that seed before it is sent,
     so the linked list it reads was asked for before any claim of this version existed; when the
     seed cannot be read, nothing is claimed or picked. A relay too old to filter its list seeds
-    only the computer in use. Accepted: a webview that refuses storage begins the set again on
-    the next start, as it also forgets the computer in use.
+    only the computer in use. Every write re-reads storage first, and a `storage` event from
+    another tab of the same origin replaces this tab's copy, so a tab that read "never begun"
+    before another tab began the set (and claimed a computer) does not seed over it. Accepted: a
+    webview that refuses storage begins the set again on the next start, as it also forgets the
+    computer in use.
   - *Considered instead:* recording each claim not yet compared (round 6). That is a blocklist:
     every path that fails to write or keep the record (a retry overwriting it, a typed claim
     whose answer is lost before anything is written, a reconciliation that runs late) is a
@@ -4805,7 +4808,8 @@ the first screen can simply be home.
     The allowlist needs none of that: a missing record means "blocked".
   - *Resuming a check.* Only the code checks shown in this page load are kept (`codeChecks`, in
     memory), so Back and "Not now" can reopen them, and Add a computer's "Finish pairing with"
-    note offers them until "Not now"; a reload or restart drops them, and the computer stays
+    note offers them until "Not now" (its Compare code reopens through `returnToCodeCheck`, as a
+    fresh attempt, like a pick); a reload or restart drops them, and the computer stays
     blocked and is paired again. A failed retry never replaces a kept check.
 - **A code check is superseded when the newer claim starts.** Every claim (QR, code, link) takes
   a new attempt synchronously, before any await, and so does a reopened check, so a check

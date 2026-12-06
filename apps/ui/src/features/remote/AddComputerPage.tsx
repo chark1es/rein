@@ -49,7 +49,6 @@ import {
   dropResumePairing,
   machineLink,
   machineVerified,
-  openCodeCheck,
   parseConnectPairing,
   pendingCodeCheckFor,
   pickMachine,
@@ -734,7 +733,11 @@ function CodeCheckNote({ pending }: { pending: SasConfirm }) {
         {pending.waiting ? t("add.check.waitingBody", { name }) : t("add.check.body", { name })}
       </p>
       <div className="q-ac-note-acts">
-        <button type="button" className="q-btn primary" onClick={openCodeCheck}>
+        <button
+          type="button"
+          className="q-btn primary"
+          onClick={() => returnToCodeCheck(pending.active.machineId)}
+        >
           {t("add.check.open")}
         </button>
         {pending.waiting ? null : (

@@ -425,7 +425,9 @@ describe("a code check left with Back (ADR-083)", () => {
 
   it("stays on Add a computer and offers the way back, instead of pushing forward again", async () => {
     signedIn([machine("m-orion", "orion")]);
-    remoteStore.setState({ ...remoteStore.getState(), sasConfirm: PENDING });
+    // Attempt 0 is never current: a newer claim began since and failed.
+    const stale = { ...PENDING, attempt: 0 };
+    remoteStore.setState({ ...remoteStore.getState(), sasConfirm: stale });
     appStore.setState({
       ...getState(),
       ui: { ...getState().ui, route: { kind: "placeholder", surface: "add", path: "/add" } },
@@ -443,7 +445,10 @@ describe("a code check left with Back (ADR-083)", () => {
       surface: "pairing",
       path: "/pairing",
     });
-    expect(remoteStore.getState().sasConfirm).toEqual(PENDING);
+    const reopened = remoteStore.getState().sasConfirm;
+    expect(reopened).toMatchObject({ sas: PENDING.sas, waiting: false, active: PENDING.active });
+    // Compare code reopens it as a fresh attempt, so its "They match" counts.
+    expect(reopened?.attempt).toBeGreaterThan(0);
   });
 
   it("can set it aside, which changes nothing else", () => {
