@@ -1574,13 +1574,52 @@ keeps running, and the UI does not claim otherwise.
 
 | State | Where | Copy | Behaviour |
 |---|---|---|---|
-| Reconnecting | Status bar + thin banner | “Reconnecting to **atlas**… last update 12:04.” | Read-only cached data; keeps retrying at the capped interval, retries at once when the app is focused or the network returns, and Reconnect is always offered; no modal |
+| Reconnecting | Status bar + thin banner (desktop), the line under Inbox (phone) | One headline per reason, below; “· retrying” while the client is trying on its own | Read-only cached data; nothing shows for a drop that heals within a second; **Retry now** where retrying helps; Details with steps and copyable facts; no modal |
 | Direct → relay fallback | Status bar | “Using the relay for **atlas** · 84 ms.” | Automatic only if the user enabled fallback; otherwise a one-click “Use relay” |
 | Stale | Affected panes | “Showing cached data from 12:04.” | Refresh action; stale chip persists until fresh |
 | Permission denied | Inline at action | “You can view this thread but not approve. Ask the owner of **atlas** for approval access.” | Action hidden or disabled with reason; never a generic 403 |
 | Version mismatch | Host detail + banner | “**atlas** runs rein 0.9; this app is 0.10. Terminal attach needs an update.” | Offer update instructions; degrade only the affected feature |
 | Partial outage | Status bar | “3 of 4 hosts connected.” | Hosts list marks the missing host; no global blocking |
 | Clock skew | Pairing / limits | “**atlas**’s clock is 3 min ahead. Countdowns use the host’s clock.” | Correct display; never silently trust the device clock |
+
+#### Why the connection is down (ADR-092)
+
+The client names every failure the way T3 Code's connection model does: a **reason**, whether rein
+keeps trying on its own (**transient**) or needs the person (**blocked**), and the **hop** where
+the link stopped: this device → rein-connect → the computer (a direct route has no middle hop).
+The desktop banner and the phone's line under Inbox read the same model and say the same words.
+
+| Reason | Kind | Headline | Action |
+|---|---|---|---|
+| `network` | transient | “This device is offline · showing threads from 12:04” | none; shows at once |
+| `relay_unavailable` | transient | “Can't reach rein-connect” | Retry now |
+| `relay_restarting` | transient | “Reconnecting to **atlas**” (rein-connect closed with 1012) | Retry now; waits 4 s before showing |
+| `host_offline` | transient | “**atlas** is offline · since 14:02” (the time only when rein-connect says it) | Retry now |
+| `host_unreachable` | transient | “Can't reach **atlas**” | Retry now |
+| `approval_pending` | transient | “Waiting for **atlas** to let this device in” | Retry now |
+| `signed_out` | blocked | “Sign in again to reach **atlas**” | Sign in (Settings → Account) |
+| `auth_expired` | blocked | “**atlas** no longer accepts this device” | Open settings (Hosts & devices) |
+| `host_disabled` | blocked | “**atlas** is switched off” | Open settings |
+| `unsupported_version` | blocked | “**atlas** runs a rein version this app can't use” | Retry now (after updating) |
+
+A transient problem waits about a second before it shows, so a blip never flashes; a blocked one,
+this device being offline, or a client that stopped retrying shows at once. **Details** opens the
+steps that fix it, the hops with where it stopped (“This device ✓ › rein-connect ✓ › atlas ✕”), and
+the facts (reason, last error, attempts, next retry, down since, route, app version) with **Copy
+details**. While a rein-connect computer is unreachable the app re-reads its presence every 15 s, and
+a presence push saying it is back retries at once.
+
+**Recovery.** The first retry comes about 250 ms after a drop, then the jittered backoff (capped at
+8 s for a remote computer). A link that drops within 30 s of its handshake keeps its backoff, so a
+flapping link slows down. The app coming to the foreground, the window gaining focus, the network
+returning and the phone app resuming all reset the backoff and retry at once; on a socket the
+client still believes is open they send one cheap request with a 3 s deadline instead, asking the
+transport to re-dial its paths first on a network change or resume. With nothing received for
+10 s the client asks the same; 15 s with nothing at all and it asks the transport to re-dial,
+then replaces the connection if that does not answer within 3 s. A liveness check that runs far
+later than planned means the device slept, so it probes rather than dropping. While the transport
+reports `degraded` it is re-dialing inside its resume grace, so the client shows Reconnecting and
+leaves it alone.
 
 ---
 

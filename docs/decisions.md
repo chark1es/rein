@@ -5301,3 +5301,61 @@ Rejected: letting agents name scope ids (a prompt injection could aim a write at
 project); letting agents edit the person's memories directly and relying on revisions to undo
 (the edited text would already have reached other turns); a separate review table (a suggestion
 is a memory row with a `proposal`, so search, export and deletion treat it like any other).
+
+## ADR-092: The app names why the connection is down and recovers on its own
+
+**Status:** Accepted
+
+**Context.** A dropped connection showed "Reconnecting" with the reason only in a tooltip, and the
+phone said "Reconnecting to atlas" forever whether the computer was asleep, rein-connect was down
+or the account was signed out. Wake events (focus, network back, visible again) were ignored while
+the client believed its socket was open, so a socket that died while a phone slept stayed "online"
+until a request timed out. The relay's presence pushes were dropped by the browser transport, so a
+computer going offline showed up only at the next 30 s poll.
+
+**Decision.**
+
+- **One status model** (`apps/ui/src/lib/client/connectionStatus.ts`), after T3 Code's
+  `connection/{model,errors,diagnosis}`: a failure has a reason (`network`, `relay_unavailable`,
+  `relay_restarting`, `host_offline`, `host_unreachable`, `host_disabled`, `signed_out`,
+  `auth_expired`, `approval_pending`, `unsupported_version`), a kind (transient: rein keeps trying;
+  blocked: the person must act) and the hop where it stopped (device → relay → host). It is a pure
+  function of the client snapshot, `navigator.onLine` and what rein-connect last said (presence,
+  whether it answered, sign-in, a pending approval). Close code 1012 or `relay_restarting` is a
+  quiet transient restart (contract with ADR-089); 4402 and a daemon's `unsupported` hello are
+  blocked; the secure transport's typed relay failures (`relaySignedOut`, `relayHostOffline`,
+  `relayUnreachable`, or their `reason` param, ADR-091) map to their reasons.
+- **What the person sees.** The desktop banner (now on every screen, not only on settings-type
+  pages; beside the thread list a stopped connection stays with the sidebar's own notice) and the
+  phone's line under Inbox show one headline per reason, at most one action (Retry now, Sign in,
+  Open settings), and a Details disclosure with steps, the hops and copyable facts. A transient
+  problem shows only after the link has been down for a second (four for a relay restart); a
+  blocked one, a device with no network, or a client that stopped retrying shows at once. Cached
+  content stays on screen.
+- **Recovery.** First retry after about 250 ms, then the existing jittered backoff; a connection
+  that drops within 30 s of its hello keeps its backoff. Focus, visibility, `online` and the phone
+  app's resume reset the backoff and retry at once, and on a socket that still looks open send a
+  cheap `list_hosts` with a 3 s deadline. Idle liveness: nothing received for 10 s → probe; nothing
+  at all for 15 s → replace the connection. Before replacing anything the client calls the
+  transport's optional `redialNow()` (ADR-091) and gives it one more 3 s probe, because tearing the
+  transport down throws away its resume grace; while the transport reports `degraded` the client
+  shows Reconnecting and does not tear it down at all. A liveness check that fires far later than
+  planned means the device slept, so it probes instead of dropping.
+- **Presence.** The secure transport forwards relay `presence` events to a small registry
+  (`relayPresence.ts`, the only edit to `secure.ts`); the remote store applies them to its machine
+  rows at once, reads `last_seen_at` (ADR-089) or the older `last_seen` for "offline since", and
+  polls every 60 s instead of 30 s as a fallback. While a rein-connect computer is unreachable the
+  banner asks for a fresh read every 15 s, and a computer reported back online wakes the client.
+- **Mobile.** The shell's Tauri `WindowEvent::Resumed` (Android `onResume`, iOS
+  `applicationWillEnterForeground`) dispatches `rein-app-resumed` into the webview, which the
+  client treats as a network wake. A DOM event keeps the UI free of the Tauri JS package.
+
+**Consequences.** The banner can blame the wrong hop when rein-connect has not been asked yet; it
+then says "Can't reach atlas" with the relay hop marked "not checked" rather than guessing. An
+idle connection costs one small request every 10 s (the 15 s latency ping it replaces cost about
+the same). The status words live in `shell:connection.*` in all four languages.
+
+Rejected: a separate "diagnose" request to rein-connect before showing anything (slower, and a
+second network dependency while the network is the likely problem); showing "Reconnecting" for
+every drop at once (flicker on every relay hop switch); tearing the transport down on the first
+silent probe (loses the 120 s resume grace and forces a full replay).

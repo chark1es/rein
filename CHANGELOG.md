@@ -28,6 +28,17 @@ All notable changes to rein are recorded here. The format follows
 
 ### Changed
 
+- **The app says why it can't reach your computer, and gets back by itself.** The banner on the
+  desktop and the line under Inbox on the phone now name the problem: this device is offline, rein-connect
+  can't be reached, *atlas* is offline (since 14:02, when rein-connect says), sign in again, *atlas*
+  no longer accepts this device, and so on, with the one action that helps (Retry now, Sign in,
+  Open settings) and **Details**: what to try, where the connection stopped (this device →
+  rein-connect → atlas) and the facts to copy into a report. A drop that heals within a second shows
+  nothing. The first retry comes after about 250 ms; bringing the app back, refocusing the window or
+  the network returning retries at once, and checks a connection that only looks open with a quick
+  request instead of trusting it; 15 s of silence replaces a dead connection. A computer going
+  offline or coming back is shown as soon as rein-connect says so instead of at the next poll, and
+  a computer coming back reconnects at once (ADR-092).
 - **The phone app opens on home, like T3 Code's.** It no longer asks for a daemon URL and access
   token on every launch: a phone with a rein-connect computer reconnects in place, and one with
   nothing set up says **No computer connected** with **Add a computer**. That screen puts
