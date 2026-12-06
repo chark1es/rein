@@ -1758,6 +1758,7 @@ impl Connection {
                             usage_hidden_models: true,
                             memory: true,
                             usage_model_merges: true,
+                            self_update: None,
                         })
                     }
                 }

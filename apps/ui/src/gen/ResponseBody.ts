@@ -54,6 +54,7 @@ import type { HarnessModelCatalog } from "./HarnessModelCatalog";
 import type { HarnessVersionInfo } from "./HarnessVersionInfo";
 import type { HostId } from "./HostId";
 import type { HostSummary } from "./HostSummary";
+import type { HostUpdateFailure } from "./HostUpdateFailure";
 import type { ImportProgress } from "./ImportProgress";
 import type { ImportScan } from "./ImportScan";
 import type { LimitsReport } from "./LimitsReport";
@@ -101,6 +102,7 @@ import type { RewoundPrompt } from "./RewoundPrompt";
 import type { ScheduleRun } from "./ScheduleRun";
 import type { ScheduleTask } from "./ScheduleTask";
 import type { ScheduleTaskId } from "./ScheduleTaskId";
+import type { SelfUpdate } from "./SelfUpdate";
 import type { SeqEvent } from "./SeqEvent";
 import type { SkillConflict } from "./SkillConflict";
 import type { SkillDetail } from "./SkillDetail";
@@ -233,7 +235,17 @@ memory?: boolean,
  * Omitted (`false`) by a daemon that predates merging, for the same
  * reason as `account_limits`.
  */
-usage_model_merges?: boolean, } | { "type": "hosts", 
+usage_model_merges?: boolean, 
+/**
+ * How another rein can update this machine, and whether this
+ * connection may ask (ADR-085). An older daemon omits it: it cannot
+ * be updated from elsewhere.
+ */
+self_update?: SelfUpdate, } | { "type": "host_update", 
+/**
+ * Why the request was refused; absent when it was accepted.
+ */
+refused: HostUpdateFailure | null, } | { "type": "hosts", 
 /**
  * Reachable hosts.
  */
