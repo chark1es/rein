@@ -172,8 +172,15 @@
     "sendFailed": {
       "title": "No se pudo enviar la respuesta a {{host}}.",
       "titleAnyHost": "No se pudo enviar la respuesta al host.",
-      "description": "{{message}} Tu borrador sigue en el compositor."
+      "description": "{{message}} Tu borrador sigue en el compositor.",
+      "kept": "{{message}} Se queda en el hilo, marcado como No enviado, para que puedas reintentarlo."
     },
+    "notSent": {
+      "title": "Una respuesta no se envió.",
+      "description": "{{host}} estuvo inaccesible durante dos minutos. La respuesta se queda en el hilo, marcada como No enviado, para que puedas reintentarla.",
+      "descriptionAnyHost": "El host estuvo inaccesible durante dos minutos. La respuesta se queda en el hilo, marcada como No enviado, para que puedas reintentarla."
+    },
+    "outboxFull": "Ya hay demasiadas respuestas esperando a enviarse en este hilo. Tu borrador sigue en el compositor.",
     "queueFailed": {
       "edit": "No se pudo editar el mensaje en cola.",
       "remove": "No se pudo quitar el mensaje en cola.",

@@ -1,5 +1,5 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { CircleCheckIcon } from "lucide-react";
+import { CircleCheckIcon, RotateCcwIcon, XIcon } from "lucide-react";
 import { useEffect, useMemo, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
@@ -11,7 +11,7 @@ import { harnessLabel } from "@/lib/entities";
 import { absoluteTime, formatCost, formatTokens } from "@/lib/format";
 import { formatDuration } from "@/lib/i18n";
 import { isSettled, isWorking } from "@/lib/inbox";
-import { useApp } from "@/lib/store/appStore";
+import { discardUnsentMessage, retryUnsentMessage, useApp } from "@/lib/store/appStore";
 import type { MessageItem, PendingMessage, StreamTurn } from "@/lib/store/projection";
 import { isRealTurn } from "@/lib/store/projection";
 import { cn } from "@/lib/utils";
@@ -43,14 +43,52 @@ export function nextTurnIndex(
   return realTurns.find((index) => index > current) ?? (realTurns.at(-1) as number);
 }
 
-function PendingTurn({ message }: { message: PendingMessage }) {
+/**
+ * The person's message before the transcript has it: sending, waiting for the
+ * connection in the outbox, sent, or kept as Not sent with its text and a
+ * Retry (ADR-093).
+ */
+export function PendingTurn({ threadId, message }: { threadId: string; message: PendingMessage }) {
   const { t } = useTranslation("thread");
+  if (message.unsent) {
+    return (
+      <div className="q-turn q-you-msg" data-unsent>
+        {message.text ? <div className="q-bubble">{message.text}</div> : null}
+        <MessageAttachments attachments={message.attachments} align="end" />
+        <div className="q-you-meta">
+          <span className="q-unsent">{t("stream.notSent")}</span>
+          <button
+            type="button"
+            className="q-btn ghost q-edit-here"
+            onClick={() => retryUnsentMessage(threadId, message.id)}
+          >
+            <RotateCcwIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+            {t("stream.retry")}
+          </button>
+          <button
+            type="button"
+            className="q-btn ghost q-edit-here"
+            onClick={() => discardUnsentMessage(threadId, message.id)}
+          >
+            <XIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+            {t("stream.discard")}
+          </button>
+        </div>
+      </div>
+    );
+  }
   return (
     <div className={cn("q-turn q-you-msg", message.sending && "q-faint")}>
       {message.text ? <div className="q-bubble">{message.text}</div> : null}
       <MessageAttachments attachments={message.attachments} align="end" />
       <div className="q-you-meta">
-        <span>{message.sending ? t("stream.sending") : t("stream.sent")}</span>
+        <span>
+          {!message.sending
+            ? t("stream.sent")
+            : message.waiting
+              ? t("stream.waiting")
+              : t("stream.sending")}
+        </span>
       </div>
     </div>
   );
@@ -191,7 +229,7 @@ export function ThreadStream({
               : (lastItem?.itemId ?? "")
         }`
       : lastRow.kind === "pending"
-        ? `${lastRow.key}:${lastRow.message.sending}`
+        ? `${lastRow.key}:${lastRow.message.sending}:${lastRow.message.unsent ?? false}`
         : `${lastRow.key}:${lastRow.message.text.length}`
     : "";
 
@@ -257,7 +295,7 @@ export function ThreadStream({
                   staleAt={item.index === rows.length - 1 ? staleAt : null}
                 />
               ) : row.kind === "pending" ? (
-                <PendingTurn message={row.message} />
+                <PendingTurn threadId={threadId} message={row.message} />
               ) : (
                 <QueuedTurn
                   threadId={threadId}

@@ -166,8 +166,15 @@
     "sendFailed": {
       "title": "无法将回复发送到 {{host}}。",
       "titleAnyHost": "无法将回复发送到主机。",
-      "description": "{{message}} 你的草稿仍在输入框中。"
+      "description": "{{message}} 你的草稿仍在输入框中。",
+      "kept": "{{message}} 它会留在对话中并标记为“未发送”，你可以重试。"
     },
+    "notSent": {
+      "title": "有一条回复未发送。",
+      "description": "{{host}} 两分钟内都无法连接。这条回复会留在对话中并标记为“未发送”，你可以重试。",
+      "descriptionAnyHost": "主机两分钟内都无法连接。这条回复会留在对话中并标记为“未发送”，你可以重试。"
+    },
+    "outboxFull": "此对话中已有太多回复在等待发送。你的草稿仍在输入框中。",
     "queueFailed": {
       "edit": "无法编辑排队的消息。",
       "remove": "无法移除排队的消息。",

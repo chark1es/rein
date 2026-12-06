@@ -73,6 +73,10 @@
     "label": "对话内容",
     "sending": "正在发送…",
     "sent": "已发送",
+    "waiting": "等待连接",
+    "notSent": "未发送",
+    "retry": "重试",
+    "discard": "丢弃",
     "imported": "从 {{harness}} 导入 · {{time}}",
     "finished": "完成于 {{time}} · {{duration}} · {{tokens}} token · 约 {{cost}}"
   },

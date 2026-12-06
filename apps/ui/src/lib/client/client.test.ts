@@ -1164,6 +1164,109 @@ describe("ReinClient", () => {
     }
   });
 
+  it("resends a message with a client id across repeated drops when the daemon deduplicates", async () => {
+    vi.useFakeTimers();
+    try {
+      const helloDedup = (frame: ClientFrame, reply: Reply) => {
+        if (frame.body.type !== "hello") return false;
+        reply({
+          type: "hello",
+          protocol_version: 1,
+          server_version: "test",
+          device_id: "dev_test",
+          daemon_machine_id: null,
+          local_host: "host_test",
+          hosts: [],
+          daemon_timezone: "Europe/Berlin",
+          client_message_ids: true,
+        });
+        return true;
+      };
+      // A successful hello resets the attempt counter, so sockets are counted.
+      let sockets = 0;
+      const { client, transports } = harness(() =>
+        sockets++ < 2
+          ? // The first two sockets drop before the answer comes back.
+            new FakeTransport(
+              (frame, reply) => helloDedup(frame, reply) || frame.body.type === "send_message",
+            )
+          : new FakeTransport((frame, reply) => {
+              if (helloDedup(frame, reply)) return true;
+              if (frame.body.type !== "send_message") return false;
+              reply({
+                type: "message_accepted",
+                thread_id: "t1",
+                turn_id: "turn_1",
+                seq: 9,
+                unrecorded: false,
+              });
+              return true;
+            }),
+      );
+
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(client.clientMessageIds).toBe(true);
+      const send = client.request({
+        type: "send_message",
+        thread_id: "t1",
+        steer: false,
+        text: "hi",
+        attachments: [],
+        client_message_id: "cm-1",
+      });
+      await vi.advanceTimersByTimeAsync(1);
+      transports[0]?.drop();
+      await vi.advanceTimersByTimeAsync(20);
+      transports[1]?.drop();
+      await vi.advanceTimersByTimeAsync(20);
+
+      await expect(send).resolves.toMatchObject({ type: "message_accepted" });
+      const ids = transports
+        .flatMap((transport) => transport.sent)
+        .filter((frame) => frame.body.type === "send_message")
+        .map((frame) => (frame.body as { client_message_id?: string }).client_message_id);
+      expect(ids).toEqual(["cm-1", "cm-1", "cm-1"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("never resends a message with a client id to a daemon that does not deduplicate", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, transports } = harness((context) =>
+        context.attempt === 0
+          ? new FakeTransport((frame) => frame.body.type === "send_message")
+          : new FakeTransport(),
+      );
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(client.clientMessageIds).toBe(false);
+      const outcome = client
+        .request({
+          type: "send_message",
+          thread_id: "t1",
+          steer: false,
+          text: "hi",
+          attachments: [],
+          client_message_id: "cm-2",
+        })
+        .then(
+          () => "resolved",
+          () => "rejected",
+        );
+      await vi.advanceTimersByTimeAsync(1);
+      transports[0]?.drop();
+      await vi.advanceTimersByTimeAsync(20);
+
+      await expect(outcome).resolves.toBe("rejected");
+      expect(transports[1]?.sent.map((frame) => frame.body.type)).not.toContain("send_message");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("resumes the subscription from the last applied sequence", async () => {
     const { client, transports } = harness();
 

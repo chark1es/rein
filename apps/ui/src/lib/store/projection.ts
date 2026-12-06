@@ -147,6 +147,13 @@ export type PendingMessage = {
   attachments: Attachment[];
   at: string;
   sending: boolean;
+  /** Held by the outbox until the connection is back (ADR-093). */
+  waiting?: boolean;
+  /**
+   * Never confirmed: the host refused it after the composer cleared, or stayed
+   * out of reach. The row keeps the text and offers Retry (ADR-093).
+   */
+  unsent?: boolean;
 };
 
 export type ApprovalState = {
@@ -419,11 +426,16 @@ export function foldEvent(
       if (item.kind === "message") {
         if (item.role === "user") {
           if (messageExists(log, item.item_id)) return log;
-          const pendingIndex = log.pending.findIndex(
-            (message) => message.text.trim() === item.text.trim(),
-          );
+          // A row sent with a client message id carries the item id the
+          // daemon journals it under (ADR-093), so it is matched exactly, and
+          // two rows with the same words each wait for their own item. An
+          // older daemon names its own item ids, so equal text is the fallback.
+          const byId = log.pending.findIndex((message) => message.id === item.item_id);
+          const pendingIndex =
+            byId >= 0
+              ? byId
+              : log.pending.findIndex((message) => message.text.trim() === item.text.trim());
           if (pendingIndex >= 0) log.pending.splice(pendingIndex, 1);
-          log.pending = log.pending.filter((message) => message.id !== item.item_id);
           const cue: StreamTurn = {
             id: `cue:user:${item.item_id}`,
             startedAt: itemAt,

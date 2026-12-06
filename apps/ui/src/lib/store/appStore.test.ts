@@ -16,6 +16,8 @@ const fake = vi.hoisted(() => {
     },
     start: () => undefined,
     stop: () => undefined,
+    // Whether the daemon deduplicates a resent message (ADR-093).
+    clientMessageIds: true,
   };
   // The rein-connect machine in use, as `features/remote/active` reads it.
   const active: { current: { machineId: string } | null } = { current: null };
@@ -46,6 +48,7 @@ import { lastToast, shownToasts } from "@/test/toasts";
 import {
   applyEvent,
   createThread,
+  discardUnsentMessage,
   dropThread,
   editQueuedMessage,
   forkThread,
@@ -58,13 +61,16 @@ import {
   moveThread,
   navigate,
   noticeRewindFallback,
+  OUTBOX_GIVE_UP_MS,
   onConnectionReady,
   openNewThread,
   openThread,
   pinThread,
   planRewind,
   requestUnpin,
+  resetOutboxForTests,
   restartConnection,
+  retryUnsentMessage,
   rewindThread,
   sendMessage,
   sendQueuedNow,
@@ -1317,7 +1323,12 @@ describe("queued messages", () => {
 
   beforeEach(() => {
     fake.request.mockClear();
+    resetOutboxForTests();
     seedQueue();
+    store.setState({
+      ...getState(),
+      connection: { ...getState().connection, status: "online" },
+    });
   });
 
   it("steers the oldest queued message and leaves the rest", () => {
@@ -2173,5 +2184,204 @@ describe("a completed handshake", () => {
       { machineId: "m-atlas", daemonMachineId: "m-atlas" },
       { machineId: null, daemonMachineId: "m-atlas" },
     ]);
+  });
+});
+
+describe("the send outbox (ADR-093)", () => {
+  const threadId = "outbox_thread";
+  type SendBody = {
+    type: string;
+    text?: string;
+    client_message_id?: string;
+    steer?: boolean;
+  };
+  const sends = () =>
+    fake.request.mock.calls
+      .map((call) => call[0] as SendBody)
+      .filter((body) => body.type === "send_message");
+  const pending = () => getState().logs[threadId]?.pending ?? [];
+  const setConnection = (status: "online" | "offline") => {
+    const state = getState();
+    store.setState({ ...state, connection: { ...state.connection, status } });
+  };
+  const accepted = { type: "message_accepted", queued_message_id: null, unrecorded: false };
+  /** Lets the outbox's awaited steps run. */
+  const settle = async () => {
+    for (let index = 0; index < 10; index += 1) await Promise.resolve();
+  };
+  const dropped = () => new ReinRequestError(clientProto("internal", "closed"), null);
+
+  beforeEach(() => {
+    fake.request.mockReset();
+    fake.client.clientMessageIds = true;
+    resetOutboxForTests();
+    store.setState({
+      ...getState(),
+      threads: { [threadId]: threadSummary({ threadId, host: "outbox_host" }) },
+      logs: { [threadId]: { ...createThreadLog(), loaded: true } },
+      daemonMachineId: null,
+    });
+    setConnection("online");
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("holds a message sent while offline and sends it once on reconnect", async () => {
+    setConnection("offline");
+    const outcome = await sendMessage(threadId, "written on the train");
+
+    expect(outcome).toBe("queued");
+    expect(sends()).toHaveLength(0);
+    expect(pending()).toHaveLength(1);
+    expect(pending()[0]).toMatchObject({ sending: true, waiting: true });
+
+    fake.request.mockResolvedValue(accepted);
+    setConnection("online");
+    await settle();
+
+    expect(sends()).toHaveLength(1);
+    const id = sends()[0]?.client_message_id;
+    expect(id).toBeTruthy();
+    expect(pending()[0]).toMatchObject({ id: `item_client_${id}`, sending: false, waiting: false });
+  });
+
+  it("resends a send cut off in flight with the same id and shows it once", async () => {
+    fake.request.mockImplementationOnce(async () => {
+      setConnection("offline");
+      throw dropped();
+    });
+    const toastsBefore = shownToasts().length;
+    const outcome = await sendMessage(threadId, "mid-drop");
+
+    // Not failed: the row stays as sending and the composer clears.
+    expect(outcome).toBe("queued");
+    expect(shownToasts()).toHaveLength(toastsBefore);
+    expect(pending()).toHaveLength(1);
+    expect(pending()[0]?.sending).toBe(true);
+
+    fake.request.mockResolvedValue(accepted);
+    setConnection("online");
+    await settle();
+
+    const [first, second] = sends();
+    expect(sends()).toHaveLength(2);
+    expect(second?.client_message_id).toBe(first?.client_message_id);
+
+    // The transcript row replaces exactly that optimistic row.
+    const itemId = `item_client_${first?.client_message_id}`;
+    store.setState(
+      applyEvent(getState(), {
+        seq: 50,
+        event: {
+          type: "item_completed",
+          thread_id: threadId,
+          turn_id: "turn_2",
+          item: {
+            kind: "message",
+            item_id: itemId,
+            role: "user",
+            text: "mid-drop",
+            attachments: [],
+          },
+        },
+      } as EventEnvelope),
+    );
+    expect(pending()).toHaveLength(0);
+  });
+
+  it("still reports a real refusal as failed and keeps the draft", async () => {
+    fake.request.mockRejectedValueOnce(
+      new ReinRequestError(protoError("not_found", "thread outbox_thread does not exist"), null),
+    );
+
+    const outcome = await sendMessage(threadId, "to nowhere");
+
+    expect(outcome).toBe("failed");
+    expect(pending()).toHaveLength(0);
+    expect(lastToast()?.variant).toBe("error");
+    expect(sends()).toHaveLength(1);
+  });
+
+  it("keeps a message refused after it was queued as Not sent, and retries it as a new message", async () => {
+    setConnection("offline");
+    await sendMessage(threadId, "refused later");
+    fake.request.mockRejectedValueOnce(
+      new ReinRequestError(protoError("conflict", "the agent is still starting"), null),
+    );
+    setConnection("online");
+    await settle();
+
+    expect(pending()[0]).toMatchObject({ text: "refused later", unsent: true, sending: false });
+    expect(lastToast()?.variant).toBe("error");
+
+    fake.request.mockResolvedValue(accepted);
+    const localId = pending()[0]?.id ?? "";
+    retryUnsentMessage(threadId, localId);
+    await settle();
+
+    const [refused, retried] = sends();
+    expect(retried?.client_message_id).not.toBe(refused?.client_message_id);
+    expect(pending()[0]).toMatchObject({ unsent: false, sending: false });
+  });
+
+  it("sends the outbox in order", async () => {
+    setConnection("offline");
+    await sendMessage(threadId, "one");
+    await sendMessage(threadId, "two");
+    fake.request.mockResolvedValue(accepted);
+    setConnection("online");
+    await settle();
+    await settle();
+
+    expect(sends().map((body) => body.text)).toEqual(["one", "two"]);
+  });
+
+  it("never resends to an older daemon that would append it twice", async () => {
+    fake.client.clientMessageIds = false;
+    fake.request.mockImplementationOnce(async () => {
+      setConnection("offline");
+      throw dropped();
+    });
+
+    const outcome = await sendMessage(threadId, "maybe landed");
+
+    expect(outcome).toBe("failed");
+    expect(pending()).toHaveLength(0);
+    setConnection("online");
+    await settle();
+    expect(sends()).toHaveLength(1);
+  });
+
+  it("gives up after two minutes offline and keeps the text with a Retry under the same id", async () => {
+    vi.useFakeTimers();
+    setConnection("offline");
+    await sendMessage(threadId, "never reached");
+
+    await vi.advanceTimersByTimeAsync(OUTBOX_GIVE_UP_MS + 10);
+
+    expect(pending()[0]).toMatchObject({ text: "never reached", unsent: true });
+    expect(lastToast()?.title).toBe("A reply wasn’t sent.");
+    expect(sends()).toHaveLength(0);
+
+    fake.request.mockResolvedValue(accepted);
+    setConnection("online");
+    retryUnsentMessage(threadId, pending()[0]?.id ?? "");
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(sends()).toHaveLength(1);
+    expect(`item_client_${sends()[0]?.client_message_id}`).toBe(pending()[0]?.id);
+  });
+
+  it("discards a Not sent message when asked", async () => {
+    vi.useFakeTimers();
+    setConnection("offline");
+    await sendMessage(threadId, "let it go");
+    await vi.advanceTimersByTimeAsync(OUTBOX_GIVE_UP_MS + 10);
+
+    discardUnsentMessage(threadId, pending()[0]?.id ?? "");
+
+    expect(pending()).toHaveLength(0);
   });
 });

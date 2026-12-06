@@ -169,8 +169,15 @@
     "sendFailed": {
       "title": "Couldn’t send the reply to {{host}}.",
       "titleAnyHost": "Couldn’t send the reply to the host.",
-      "description": "{{message}} Your draft is still in the composer."
+      "description": "{{message}} Your draft is still in the composer.",
+      "kept": "{{message}} It stays in the thread, marked Not sent, so you can retry it."
     },
+    "notSent": {
+      "title": "A reply wasn’t sent.",
+      "description": "{{host}} stayed out of reach for two minutes. The reply stays in the thread, marked Not sent, so you can retry it.",
+      "descriptionAnyHost": "The host stayed out of reach for two minutes. The reply stays in the thread, marked Not sent, so you can retry it."
+    },
+    "outboxFull": "Too many replies are already waiting to be sent in this thread. Your draft is still in the composer.",
     "queueFailed": {
       "edit": "Couldn’t edit the queued message.",
       "remove": "Couldn’t remove the queued message.",

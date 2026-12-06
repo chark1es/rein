@@ -354,6 +354,34 @@ describe("foldEvent", () => {
     expect(log.turns[0]?.imported).toBeUndefined();
   });
 
+  it("matches a row sent with a client id to its own item, not the first with equal words", () => {
+    const log = createThreadLog();
+    const row = (id: string) => ({
+      id,
+      text: "again",
+      attachments: [],
+      at: "2026-01-01T00:00:00.000Z",
+      sending: true,
+    });
+    log.pending.push(row("item_client_a"), row("item_client_b"));
+
+    const next = foldEvent(log, {
+      type: "item_completed",
+      thread_id: "t1",
+      turn_id: "turn_1",
+      item: {
+        kind: "message",
+        item_id: "item_client_b",
+        role: "user",
+        text: "again",
+        attachments: [],
+      },
+    });
+
+    // The second send's row goes; the first still waits for its own item.
+    expect(next.pending.map((message) => message.id)).toEqual(["item_client_a"]);
+  });
+
   it("replaces a matching pending message with the server's user message", () => {
     const log = createThreadLog();
     log.pending.push({
