@@ -4705,7 +4705,8 @@ the first screen can simply be home.
   the loopback default, and home shows **No computer connected**, one sentence and **Add a
   computer**. Not being paired is never an error: the offline banner stays hidden and Settings →
   Hosts reads "No computer connected" in muted text, not a red Offline. Desktop and the browser
-  are unchanged; they always have a daemon.
+  are unchanged; they always have a daemon. A phone app wider than the phone breakpoint (rotated,
+  or a tablet) gets the same empty state in the wide layout's main pane.
 - **Reconnecting is one quiet line.** Under home's title, from the client's own
   `ConnectionSnapshot`: "Connecting to atlas", "Reconnecting to atlas", or "Can't reach atlas"
   with Reconnect once retries stop, as T3's header reads "Reconnecting to {name}". The name is the
@@ -4720,22 +4721,45 @@ the first screen can simply be home.
      the person, not even the only computer** (the owner's decision; T3 does the same): a tap
      calls `activateMachine`, and a claimed QR or typed code goes on to the existing code check
      (`/pairing`, ADR-030).
+     **Only a computer this device is paired with can be picked.** rein-connect lists every
+     machine on the account but opens a session only to one the device is linked to
+     (`machine_forbidden`, "this device is not paired with the machine"), and the daemon's
+     allowlist refuses an unknown key over the LAN or Tailscale too; the relay does not provision
+     a link on pick. So the list reads `/v1/machines?linked=true` (`machineLink`): an unlinked
+     computer says **Not paired with this phone**, and tapping it explains how to pair (run
+     `reind pair` on it, then scan its QR code or type its code) with **Scan QR code** and **Type
+     code** going into the steps below, which end on the code check and the host's approval.
+     `activateMachine` refuses an unlinked machine for every caller. When the relay's linked list
+     is unknown (not read yet, or a relay too old to filter), the pick goes ahead and the relay
+     decides. An offline computer that is paired can be picked: presence can lag, and it may
+     answer on its LAN or tailnet address.
   2. **Scan a QR code.** A connect QR (`rein://pair?c=&m=`), a direct QR from
      `reind pair --direct` (`rein://pair?e=&d=&p=`), and in debug builds a daemon-token link. The
-     scanner's preview is no longer windowed: windowed mode puts the camera behind a transparent
-     webview, and every surface of the app is opaque. A refused camera says how to allow it and
-     offers Open Settings.
+     scanner runs windowed: the plugin puts the camera behind the webview, the page goes
+     see-through (`q-scanning` on `<html>`), and the screen draws an aiming frame and a **Cancel**
+     button over it that calls the plugin's `cancel`. Full-screen mode put the camera above the
+     page, with no way out on iOS. Cancelling is not an error. A refused camera says how to allow
+     it and offers Open Settings.
   3. **Paste a link or type a code.** One field: a `rein://` link routes like a scan; an
      8-character code uses `pairByCode`, which needs rein-connect sign-in, and says so when signed
      out. The helper text says a LAN or tailnet computer works without an account through
      `reind pair --direct`, and that a computer signed in to rein-connect is reached directly or
      over Tailscale when it can be and through the relay otherwise (`direct < tailscale < relay`,
      ADR-009). Tailscale is not a separate choice.
+- **Every hand-off lands on home.** A direct pairing, the debug URL form and a computer picked
+  from the list replace Add a computer's history entry with home (a reload starts on `/`), where
+  the connection line shows the computer coming up; a rein-connect QR or code goes through the
+  code check and then home. A rein-connect link opened while signed out is kept: after sign-in,
+  Add a computer offers **Continue** into the claim screen instead of asking for a new scan.
+- **Demo mode writes no pairing.** The demo puts its `localStorage` back when it ends (ADR-069),
+  but pairings live in the Keychain or Keystore, so a direct pairing or daemon URL entered in the
+  demo is refused ("Not available in demo mode") before anything is written.
 - **The daemon URL and token form is for debug builds only**, under **Connect by URL** on the
   same screen. `DEV_CONNECT` is `import.meta.env.DEV || VITE_REIN_DEV_CONNECT === "1"`, both
   build-time constants: `bun run dev` and the debug APKs `scripts/mobile-android.sh build` makes
   (it sets the variable) keep it, and a release `vite build` drops it. A daemon link pasted or
-  scanned in a release build is refused with a reason.
+  scanned in a release build is refused with a reason. Submitting the form forgets a stored
+  direct pairing and a rein-connect machine in use, because boot prefers either over a token.
 - **The `rein://connect?daemon=&token=` deep link stays accepted in release builds.** It is how
   `scripts/mobile-android.sh run` launches the app, and refusing it would break that workflow and
   every link already printed for a phone. The link only carries a daemon address and a token the
@@ -4753,4 +4777,6 @@ Rejected: a setup wizard in front of home (T3 has none, and it hid the app from 
 users); selecting the only machine automatically (the owner wants a deliberate pick, as in T3);
 Tailscale as its own option (it is a route, not a kind of computer); keeping the daemon form in
 release builds behind a disclosure (it invites a pairing path that has no host approval or code
-check); a sheet for Add a computer (no deep-link target, no back gesture).
+check); a sheet for Add a computer (no deep-link target, no back gesture); saving an unpaired
+computer as the one in use and letting the relay refuse it (the phone reported success and never
+reached host approval).

@@ -168,15 +168,25 @@ choice: a computer is reached over its LAN or tailnet address whenever it can be
    account's computers are listed with their status, and none is picked for you, even when there
    is only one. A computer signed in to rein-connect is reached directly or over Tailscale when it
    can be and through the relay otherwise (`direct < tailscale < relay`, see `transport.md`). The
-   **Server** row changes the relay before sign-in.
+   **Server** row changes the relay before sign-in. A computer on the account that this phone was
+   never paired with reads **Not paired with this phone**: rein-connect only opens sessions to
+   paired devices. Tapping it says how to pair: run `reind pair` on that computer, then scan its
+   QR code or type its code (steps 2 and 3), compare the code, and approve the phone on the
+   computer. If you opened a pairing link before signing in, it is kept, and after sign-in this
+   section offers **Continue**.
 2. **Scan a QR code.** Accepts the QR a computer shows under Settings → Hosts → **Pair through
    relay** (`rein://pair?c=&m=`, which needs rein-connect sign-in and ends on the code check), the
    QR `reind pair --direct` prints for a LAN or tailnet computer (`rein://pair?e=&d=&p=`, no account
-   needed), and in debug builds a daemon-token link. If the camera permission was refused, the
-   screen says so and offers **Open Settings**.
+   needed), and in debug builds a daemon-token link. The camera opens behind a frame with a
+   **Cancel** button; cancelling just closes it. If the camera permission was refused, the screen
+   says so and offers **Open Settings**.
 3. **Paste a link or type a code.** One field: a `rein://` link is handled like a scan, and the
    8-character code under a rein-connect QR (`ABCD-EFGH`) is claimed with your rein-connect
    session, so it asks you to sign in first when you have not.
+
+Once a computer is set, the app goes back to home, where the line under the title shows it
+connecting. In demo mode, direct pairings and **Connect by URL** are refused: the demo keeps
+nothing, and pairings live in the Keychain or Keystore.
 
 **Connect by URL** (a daemon URL plus the token `reind token` prints) appears under the same
 screen only in debug builds: `bun run dev`, and the debug APKs `scripts/mobile-android.sh build`
