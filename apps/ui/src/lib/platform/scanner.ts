@@ -4,6 +4,11 @@
  * The plugin checks the camera permission instead of asking for it, so the
  * prompt comes from the core permission command first. A refusal is its own
  * error, so the Add a computer screen can say how to turn the camera back on.
+ *
+ * The preview runs windowed: the plugin puts the camera behind a transparent
+ * webview, and the Add a computer screen draws its own frame and Cancel button
+ * over it (`ScanOverlay`). Full-screen mode would put the camera above the
+ * page, with no way out on iOS and none but Back on Android.
  */
 
 type TauriInternals = {
@@ -17,6 +22,14 @@ export class CameraDeniedError extends Error {
   constructor() {
     super("camera denied");
     this.name = "CameraDeniedError";
+  }
+}
+
+/** The person closed the camera. Not an error: nothing is shown for it. */
+export class ScanCancelledError extends Error {
+  constructor() {
+    super("scan cancelled");
+    this.name = "ScanCancelledError";
   }
 }
 
@@ -44,14 +57,19 @@ export function describeScanError(error: unknown): string {
   return String(error);
 }
 
+/** The plugin's rejection when `cancel` stops a scan (Android and iOS). */
+function isCancelled(error: unknown): boolean {
+  return describeScanError(error).trim().toLowerCase() === "cancelled";
+}
+
 /**
  * Opens the camera and resolves the text of the first QR code it reads.
+ * Rejects with {@link ScanCancelledError} when {@link cancelScan} stops it.
  *
- * Not windowed: the plugin draws its own full-screen preview above the page.
- * Windowed mode puts the preview behind a transparent webview, and every
- * surface of the app is opaque, so the camera would run unseen.
+ * Windowed: the preview sits behind the webview, so the page must be see-
+ * through while it runs (the `q-scanning` class on `<html>` does that).
  */
-export async function scanQrCode(): Promise<string> {
+export async function scanQrCode(options: { onOpen?: () => void } = {}): Promise<string> {
   const tauri = internals();
   if (!tauri) throw new ScanUnavailableError();
   const permission = await tauri.invoke<{ camera?: string } | string | null>(
@@ -59,11 +77,27 @@ export async function scanQrCode(): Promise<string> {
   );
   const state = typeof permission === "string" ? permission : permission?.camera;
   if (state === "denied") throw new CameraDeniedError();
-  const result = await tauri.invoke<ScanResult>("plugin:barcode-scanner|scan", {
-    windowed: false,
-    formats: ["QR_CODE"],
-  });
-  return result.content.trim();
+  // The page goes see-through now, as the camera opens behind it.
+  options.onOpen?.();
+  try {
+    const result = await tauri.invoke<ScanResult>("plugin:barcode-scanner|scan", {
+      windowed: true,
+      formats: ["QR_CODE"],
+    });
+    return result.content.trim();
+  } catch (error) {
+    if (isCancelled(error)) throw new ScanCancelledError();
+    throw error;
+  }
+}
+
+/** Closes the camera; the pending {@link scanQrCode} rejects as cancelled. */
+export async function cancelScan(): Promise<void> {
+  try {
+    await internals()?.invoke("plugin:barcode-scanner|cancel");
+  } catch {
+    // No scan running: nothing to close.
+  }
 }
 
 /** Opens this app's page in the system settings, where the camera can be allowed. */

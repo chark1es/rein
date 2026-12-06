@@ -9,7 +9,10 @@ const store = vi.hoisted(() => ({
   pairByCode: vi.fn(async (_code: string) => false),
 }));
 
-const scanner = vi.hoisted(() => ({ scanQrCode: vi.fn<() => Promise<string>>() }));
+const scanner = vi.hoisted(() => ({
+  scanQrCode: vi.fn<(options?: { onOpen?: () => void }) => Promise<string>>(),
+  cancelScan: vi.fn(async () => undefined),
+}));
 
 vi.mock("./remoteStore", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./remoteStore")>();
@@ -32,12 +35,12 @@ vi.mock("./remoteStore", async (importOriginal) => {
 
 vi.mock("@/lib/platform/scanner", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/platform/scanner")>();
-  return { ...actual, scanQrCode: scanner.scanQrCode };
+  return { ...actual, scanQrCode: scanner.scanQrCode, cancelScan: scanner.cancelScan };
 });
 
 import type { MachineSummary } from "@/gen";
 import "@/lib/i18n";
-import { CameraDeniedError } from "@/lib/platform/scanner";
+import { CameraDeniedError, ScanCancelledError } from "@/lib/platform/scanner";
 import { store as appStore, getState } from "@/lib/store/appStore";
 import { installPopupStubs } from "@/test/popups";
 import { AddComputerPage } from "./AddComputerPage";
@@ -58,16 +61,20 @@ function machine(id: string, name: string, online = true): MachineSummary {
   };
 }
 
-function signedIn(machines: MachineSummary[]): void {
+function signedIn(machines: MachineSummary[], linked: MachineSummary[] = machines): void {
   remoteStore.setState({
     ...initialRemote,
     phase: "signed_in",
     user: { id: "u1", email: "me@example.com", display_name: "Me", avatar_url: null },
     machines,
+    linkedMachines: linked,
+    linkedSupported: true,
     activeMachineId: null,
     active: null,
   });
 }
+
+const CONNECT_LINK = `rein://pair?c=${encodeURIComponent("https://relay.example")}&m=m-orion&k=bW9jaw&e=1999999999`;
 
 function signedOut(): void {
   remoteStore.setState({ ...initialRemote, phase: "signed_out", user: null });
@@ -125,7 +132,21 @@ describe("Add a computer (ADR-083)", () => {
     expect(getState().ui.route).toEqual({ kind: "inbox" });
   });
 
-  it("offers every online computer and keeps an offline one out of reach", () => {
+  it("lands on home after a pick, replacing Add a computer in the history", async () => {
+    signedIn([machine("m-atlas", "atlas")]);
+    window.history.replaceState({}, "", "/");
+    window.history.pushState({}, "", "/add");
+    const depth = window.history.length;
+    render(<AddComputerPage />);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /atlas/ }));
+    });
+    expect(getState().ui.route).toEqual({ kind: "inbox" });
+    expect(window.location.pathname).toBe("/");
+    expect(window.history.length).toBe(depth);
+  });
+
+  it("offers an offline computer too: it may answer on its LAN or tailnet", async () => {
     signedIn([
       machine("m-atlas", "atlas"),
       machine("m-orion", "orion"),
@@ -139,8 +160,12 @@ describe("Add a computer (ADR-083)", () => {
       false,
     );
     const offline = screen.getByRole("button", { name: /buildbox/ }) as HTMLButtonElement;
-    expect(offline.disabled).toBe(true);
+    expect(offline.disabled).toBe(false);
     expect(within(offline).getByText(/Offline · /)).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(offline);
+    });
+    expect(store.activateMachine).toHaveBeenCalledWith("m-box");
     expect(
       screen.getByText("Signed in as me@example.com. Tap the computer this phone should use."),
     ).toBeTruthy();
@@ -202,5 +227,94 @@ describe("Add a computer (ADR-083)", () => {
     fireEvent.click(screen.getByRole("button", { name: /Connect by URL/ }));
     expect(screen.getByLabelText("Daemon URL")).toBeTruthy();
     expect(screen.getByLabelText("Access token")).toBeTruthy();
+  });
+
+  it("sends a computer this phone is not paired with into pairing, not into use", async () => {
+    // The relay opens sessions only to linked computers (`machine_forbidden`).
+    signedIn(
+      [machine("m-atlas", "atlas"), machine("m-orion", "orion")],
+      [machine("m-atlas", "atlas")],
+    );
+    render(<AddComputerPage />);
+    const row = screen.getByRole("button", { name: /orion/ });
+    expect(within(row).getByText("Not paired with this phone")).toBeTruthy();
+
+    await act(async () => {
+      fireEvent.click(row);
+    });
+    expect(store.activateMachine).not.toHaveBeenCalled();
+    expect(remoteStore.getState().activeMachineId).toBeNull();
+    const note = screen.getByRole("status", { name: "Pair with orion first" });
+    expect(note.textContent).toContain("reind pair");
+
+    // Its QR code goes through the scanner; its code goes in the field.
+    scanner.scanQrCode.mockResolvedValueOnce(CONNECT_LINK);
+    await act(async () => {
+      fireEvent.click(within(note).getByRole("button", { name: "Scan QR code" }));
+    });
+    expect(scanner.scanQrCode).toHaveBeenCalledOnce();
+    fireEvent.click(within(note).getByRole("button", { name: "Type code" }));
+    expect(document.activeElement).toBe(
+      screen.getByRole("textbox", { name: "Pairing link or code" }),
+    );
+  });
+
+  it("draws Cancel over the camera and treats closing it as nothing gone wrong", async () => {
+    signedOut();
+    let reject: (error: unknown) => void = () => undefined;
+    scanner.scanQrCode.mockImplementationOnce(
+      (options) =>
+        new Promise<string>((_resolve, fail) => {
+          options?.onOpen?.();
+          reject = fail;
+        }),
+    );
+    scanner.cancelScan.mockImplementationOnce(async () => {
+      reject(new ScanCancelledError());
+    });
+    render(<AddComputerPage />);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /Scan a QR code/ }));
+    });
+    const camera = screen.getByRole("dialog", { name: "Point the camera at the pairing QR code." });
+    expect(document.documentElement.classList.contains("q-scanning")).toBe(true);
+
+    await act(async () => {
+      fireEvent.click(within(camera).getByRole("button", { name: "Cancel" }));
+    });
+    expect(scanner.cancelScan).toHaveBeenCalledOnce();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.documentElement.classList.contains("q-scanning")).toBe(false);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("offers to go on with a pairing link opened before sign-in", async () => {
+    signedIn([machine("m-orion", "orion")]);
+    remoteStore.setState({ ...remoteStore.getState(), resumePairing: CONNECT_LINK });
+    render(<AddComputerPage />);
+    expect(screen.getByRole("heading", { name: "Finish pairing with orion" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    expect(getState().ui.route).toEqual({
+      kind: "placeholder",
+      surface: "pairing",
+      path: "/pairing",
+    });
+    expect(remoteStore.getState().resumePairing).toBeNull();
+  });
+
+  it("keeps that link while signed out, without telling the person to scan again", () => {
+    signedOut();
+    remoteStore.setState({
+      ...remoteStore.getState(),
+      resumePairing: CONNECT_LINK,
+      error: { kind: "signInToScan" },
+    });
+    render(<AddComputerPage />);
+    expect(
+      screen.getByText(
+        "Sign in to finish pairing with the link you opened. It is kept until then.",
+      ),
+    ).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 });

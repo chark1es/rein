@@ -90,7 +90,21 @@
       "server": "服务器",
       "change": "更改",
       "inUse": "使用中",
+      "notPaired": "未与这部手机配对",
+      "pairFirstTitle": "请先与 {{name}} 配对",
+      "pairFirstBody": "在 {{name}} 上运行 <code>{{command}}</code>，然后扫描它显示的二维码或输入它显示的代码。你核对代码后，{{name}} 会批准这部手机。",
+      "pairFirstClose": "关闭",
+      "pairFirstScan": "扫描二维码",
+      "pairFirstType": "输入代码",
       "pickAs": "已用 {{account}} 登录。点按这部手机要使用的电脑。"
+    },
+    "resume": {
+      "title": "完成配对",
+      "titleNamed": "完成与 {{name}} 的配对",
+      "body": "你在登录前打开了一个配对链接。继续即可认领它并核对代码。",
+      "continue": "继续",
+      "dismiss": "以后再说",
+      "signedOut": "登录后即可用你打开的链接完成配对。在此之前，该链接会一直保留。"
     },
     "scan": {
       "heading": "二维码",
@@ -99,7 +113,8 @@
       "unavailable": "扫描需要手机应用。请改为在下方粘贴链接。",
       "deniedTitle": "需要相机权限",
       "deniedBody": "rein 的相机权限已关闭。请在“设置”中允许后再扫描，或在下方粘贴链接。",
-      "openSettings": "打开设置"
+      "openSettings": "打开设置",
+      "aim": "将相机对准配对二维码。"
     },
     "paste": {
       "heading": "链接或配对码",

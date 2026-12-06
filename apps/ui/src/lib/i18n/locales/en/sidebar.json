@@ -87,7 +87,9 @@
       "machineGone": "That machine is no longer available.",
       "selectFailed": "Could not select that machine.",
       "switchedOff": "{{name}} is disabled, so rein disconnected from it.",
-      "machineOff": "{{name}} is disabled. Enable it in Settings → Hosts & devices to connect."
+      "machineOff": "{{name}} is disabled. Enable it in Settings → Hosts & devices to connect.",
+      "machineNotPaired": "This device isn’t paired with {{name}} yet.",
+      "machineNotPairedHow": "Run {{command}} on it, then scan its QR code or type its code under Add a computer."
     },
     "errors": {
       "noNoiseKey": "{{name}} has not published its connection key yet. Run {{command}} on it again."

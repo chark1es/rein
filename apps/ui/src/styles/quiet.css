@@ -6524,6 +6524,99 @@ dl.q-tool-io-in {
     0 0 0 3px color-mix(in oklch, var(--focus) 25%, transparent);
 }
 
+/* A step the person has to take before the list works: pair an unpaired
+   computer, or finish a link opened before sign-in. Sits on the page gutter
+   under its group, like the camera notice, on a quiet fill. */
+.q-ac-note {
+  margin: 10px 16px 0;
+  padding: 12px 12px 12px 14px;
+  border-radius: 12px;
+  background: var(--fill);
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--fg-2);
+}
+/* Above the computer list rather than under it. */
+.q-ac-note.lead {
+  margin: 0 16px 12px;
+}
+.q-ac-note-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+}
+.q-ac-note-head > h3 {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  font-size: 15px;
+  line-height: 20px;
+  font-weight: 600;
+  color: var(--fg);
+}
+.q-ac-note-body {
+  margin: 2px 0 12px;
+}
+.q-ac-note-acts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* The QR scanner runs windowed: the camera is behind the webview, so while
+   it is open the page is see-through and only the overlay draws. */
+html.q-scanning,
+html.q-scanning body {
+  background: transparent !important;
+}
+html.q-scanning #root {
+  visibility: hidden;
+}
+.q-scan {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483000;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 20px;
+  padding: calc(var(--rein-safe-area-top, 0px) + 24px) 24px
+    calc(var(--rein-safe-area-bottom, 0px) + 24px);
+  color: oklch(0.99 0 0);
+}
+.q-scan-frame {
+  width: min(64vw, 260px);
+  aspect-ratio: 1;
+  border-radius: 20px;
+  box-shadow:
+    inset 0 0 0 2px oklch(1 0 0 / 0.92),
+    0 0 0 100vmax oklch(0.12 0.004 260 / 0.5);
+}
+.q-scan-hint {
+  max-width: 280px;
+  margin: 0;
+  font-size: 15px;
+  line-height: 20px;
+  text-align: center;
+  text-shadow: 0 1px 2px oklch(0 0 0 / 0.5);
+}
+.q-btn.q-scan-cancel {
+  position: absolute;
+  left: 50%;
+  bottom: calc(var(--rein-safe-area-bottom, 0px) + 28px);
+  translate: -50% 0;
+  min-width: 140px;
+  border-radius: 999px;
+  background: oklch(0.12 0.004 260 / 0.62);
+  box-shadow: inset 0 0 0 1px oklch(1 0 0 / 0.28);
+  color: oklch(0.99 0 0);
+}
+.q-btn.q-scan-cancel:active {
+  background: oklch(0.12 0.004 260 / 0.78);
+}
+
 /* "Reconnecting to atlas": the line under the large title, with Reconnect
    at its end once the client stopped retrying. */
 .q-home-status {

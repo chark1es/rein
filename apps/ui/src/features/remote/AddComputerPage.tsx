@@ -6,7 +6,8 @@ import {
   LoaderIcon,
   ScanLineIcon,
 } from "lucide-react";
-import { type FormEvent, useEffect, useId, useState } from "react";
+import { type FormEvent, type RefObject, useEffect, useId, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Trans, useTranslation } from "react-i18next";
 
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
@@ -22,8 +23,10 @@ import { formatRelativeTime, i18n } from "@/lib/i18n";
 import { DEV_CONNECT } from "@/lib/platform/phoneStart";
 import {
   CameraDeniedError,
+  cancelScan,
   describeScanError,
   openCameraSettings,
+  ScanCancelledError,
   ScanUnavailableError,
   scanQrCode,
 } from "@/lib/platform/scanner";
@@ -41,7 +44,11 @@ import {
 import { remoteErrorText } from "./remoteError";
 import {
   activateMachine,
+  continuePairing,
   DEFAULT_CONNECT_URL,
+  dropResumePairing,
+  machineLink,
+  parseConnectPairing,
   refresh,
   setConnectUrl,
   signIn,
@@ -51,6 +58,9 @@ import {
 
 /** What `reind` prints a direct LAN/Tailscale pairing with. Not translated. */
 const DIRECT_COMMAND = "reind pair --direct";
+
+/** What `reind` prints a rein-connect pairing (QR and code) with. Not translated. */
+const PAIR_COMMAND = "reind pair";
 
 /**
  * Turns a classified value into the words shown under its field, or acts on
@@ -86,6 +96,110 @@ function goBack(): void {
     return;
   }
   navigate({ kind: "inbox" });
+}
+
+// ---------------------------------------------------------------------------
+// Scanning
+// ---------------------------------------------------------------------------
+
+type Scan = {
+  start: () => Promise<void>;
+  scanning: boolean;
+  /** The camera preview is up, behind the see-through page. */
+  cameraOpen: boolean;
+  denied: boolean;
+  error: string | null;
+};
+
+/**
+ * One scanner for the screen: the QR section and an unpaired computer's
+ * "Scan QR code" both start it. Closing the camera is not an error.
+ */
+function useScan(): Scan {
+  const { t } = useTranslation(["pairing", "common"]);
+  const submit = useSubmit();
+  const [scanning, setScanning] = useState(false);
+  const [cameraOpen, setCameraOpen] = useState(false);
+  const [denied, setDenied] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  // Leaving the screen closes a camera left open.
+  const open = useRef(false);
+  open.current = cameraOpen;
+  useEffect(
+    () => () => {
+      if (open.current) void cancelScan();
+    },
+    [],
+  );
+
+  const start = async () => {
+    setScanning(true);
+    setDenied(false);
+    setError(null);
+    try {
+      const content = await scanQrCode({ onOpen: () => setCameraOpen(true) });
+      setCameraOpen(false);
+      const input = readAddInput(content);
+      setError(
+        input.kind === "invalid" && input.reason !== "daemonLinkDevOnly"
+          ? t("errors.notPairingLink")
+          : await submit(input),
+      );
+    } catch (failure) {
+      if (failure instanceof ScanCancelledError) setError(null);
+      else if (failure instanceof CameraDeniedError) setDenied(true);
+      else if (failure instanceof ScanUnavailableError) setError(t("add.scan.unavailable"));
+      else setError(describeScanError(failure));
+    } finally {
+      setCameraOpen(false);
+      setScanning(false);
+    }
+  };
+
+  return { start, scanning, cameraOpen, denied, error };
+}
+
+/**
+ * Drawn over the camera while it runs: the page goes see-through (the
+ * preview is behind the webview), leaving a frame to aim with and a way out.
+ */
+function ScanOverlay() {
+  const { t } = useTranslation(["pairing", "common"]);
+  const titleId = useId();
+  const cancelRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    root.classList.add("q-scanning");
+    cancelRef.current?.focus();
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") void cancelScan();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => {
+      root.classList.remove("q-scanning");
+      window.removeEventListener("keydown", onKey);
+    };
+  }, []);
+
+  return createPortal(
+    <div className="q-scan" role="dialog" aria-modal="true" aria-labelledby={titleId}>
+      <div className="q-scan-frame" aria-hidden />
+      <p id={titleId} className="q-scan-hint">
+        {t("add.scan.aim")}
+      </p>
+      <button
+        ref={cancelRef}
+        type="button"
+        className="q-btn lg q-scan-cancel"
+        onClick={() => void cancelScan()}
+      >
+        {t("common:cancel")}
+      </button>
+    </div>,
+    document.body,
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -247,9 +361,16 @@ function SignInCard() {
 /** A machine's line under its name, in the settings page's words. */
 function machineStatus(
   machine: MachineSummary,
-  state: { active: boolean; connecting: boolean; connection: string; now: number },
+  state: {
+    active: boolean;
+    connecting: boolean;
+    connection: string;
+    now: number;
+    paired: boolean;
+  },
 ): { tone: "on" | "off" | "wait"; text: string } {
   if (!machineEnabled(machine)) return { tone: "off", text: i18n.t("settings:hosts.disabled") };
+  if (!state.paired) return { tone: "off", text: i18n.t("pairing:add.connect.notPaired") };
   const dialing = state.active && state.connection !== "online" && state.connection !== "offline";
   if (state.connecting || dialing) {
     return { tone: "wait", text: i18n.t("settings:hosts.connecting") };
@@ -265,28 +386,46 @@ function machineStatus(
   };
 }
 
-function MachineRow({ machine }: { machine: MachineSummary }) {
+function MachineRow({
+  machine,
+  onUnpaired,
+}: {
+  machine: MachineSummary;
+  /** Tapping a computer this phone is not paired with explains how to pair. */
+  onUnpaired: (machine: MachineSummary) => void;
+}) {
   // Subscribes the row to language changes; the words come from `i18n.t`.
   useTranslation(["pairing", "settings"]);
   const activeId = useRemote((state) => state.activeMachineId);
   const busy = useRemote((state) => state.busy);
+  // The relay only opens a session to a computer this device is linked to.
+  const paired = useRemote((state) => machineLink(state, machine.id) !== "unlinked");
   const connection = useApp((state) => state.connection.status);
   const noComputer = useApp((state) => state.noComputer);
   const now = useNow();
   const active = machine.id === activeId && !noComputer;
   const connecting = busy?.kind === "connecting" && busy.machineId === machine.id;
-  const status = machineStatus(machine, { active, connecting, connection, now });
-  const pickable = machineEnabled(machine) && machine.online && !active;
+  const status = machineStatus(machine, { active, connecting, connection, now, paired });
+  // An offline one can still be picked: rein-connect's presence can lag, and
+  // the computer may answer on its LAN or tailnet address. Home's connection
+  // line says if it does not.
+  const enabled = machineEnabled(machine);
+  const pickable = enabled && paired && !active;
+  const tappable = pickable || (enabled && !paired);
 
   return (
     <button
       type="button"
-      className={cn("q-ph-li q-ac-machine", !pickable && !active && "off")}
+      className={cn("q-ph-li q-ac-machine", (!pickable || !machine.online) && !active && "off")}
       aria-current={active ? "true" : undefined}
-      disabled={!pickable || busy !== null}
+      disabled={!tappable || busy !== null}
       onClick={() => {
+        if (!paired) {
+          onUnpaired(machine);
+          return;
+        }
         void activateMachine(machine.id).then((ok) => {
-          if (ok) navigate({ kind: "inbox" });
+          if (ok) navigate({ kind: "inbox" }, { replace: true });
         });
       }}
     >
@@ -303,7 +442,7 @@ function MachineRow({ machine }: { machine: MachineSummary }) {
       </span>
       {connecting ? (
         <LoaderIcon className="q-icon q-spin q-ac-chev" strokeWidth={1.5} aria-hidden />
-      ) : pickable ? (
+      ) : tappable ? (
         <ChevronRightIcon className="q-icon q-ac-chev" strokeWidth={1.5} aria-hidden />
       ) : null}
     </button>
@@ -314,20 +453,27 @@ function MachineRow({ machine }: { machine: MachineSummary }) {
  * The account's computers. Nothing is picked for the person, not even the
  * only one: this phone uses a computer once someone taps it (ADR-083).
  */
-function MachinePicker() {
+function MachinePicker({
+  scan,
+  pasteRef,
+}: {
+  scan: Scan;
+  pasteRef: RefObject<HTMLInputElement | null>;
+}) {
   const { t } = useTranslation(["pairing", "settings"]);
   const machines = useRemote((state) => state.machines);
   const user = useRemote((state) => state.user);
   const connectUrl = useRemote((state) => state.connectUrl);
   const error = useRemote((state) => state.error);
   const account = user ? (user.email ?? user.display_name ?? user.id) : "";
+  const [unpaired, setUnpaired] = useState<MachineSummary | null>(null);
 
   return (
     <>
       {machines.length > 0 ? (
         <div className="q-ph-group">
           {machines.map((machine) => (
-            <MachineRow key={machine.id} machine={machine} />
+            <MachineRow key={machine.id} machine={machine} onUnpaired={setUnpaired} />
           ))}
         </div>
       ) : (
@@ -342,6 +488,14 @@ function MachinePicker() {
           </p>
         </div>
       )}
+      {unpaired ? (
+        <PairFirst
+          machine={unpaired}
+          scan={scan}
+          onType={() => pasteRef.current?.focus()}
+          onClose={() => setUnpaired(null)}
+        />
+      ) : null}
       {error ? (
         <p className="q-pair-note q-danger" role="alert">
           {remoteErrorText(error)}
@@ -352,19 +506,110 @@ function MachinePicker() {
   );
 }
 
-function ConnectSection() {
+/**
+ * A computer on the account that this phone was never paired with. The relay
+ * would refuse the session, so the way in is a pairing made on that computer:
+ * its QR code or its code, then the code check and the host's approval.
+ */
+function PairFirst({
+  machine,
+  scan,
+  onType,
+  onClose,
+}: {
+  machine: MachineSummary;
+  scan: Scan;
+  onType: () => void;
+  onClose: () => void;
+}) {
+  const { t } = useTranslation(["pairing", "common"]);
+  const titleId = useId();
+  return (
+    <section className="q-ac-note" role="status" aria-labelledby={titleId}>
+      <div className="q-ac-note-head">
+        <h3 id={titleId}>{t("add.connect.pairFirstTitle", { name: machine.name })}</h3>
+        <button type="button" className="q-btn ghost q-ac-link" onClick={onClose}>
+          {t("add.connect.pairFirstClose")}
+        </button>
+      </div>
+      <p className="q-ac-note-body">
+        <Trans
+          t={t}
+          i18nKey="add.connect.pairFirstBody"
+          values={{ name: machine.name, command: PAIR_COMMAND }}
+          components={{ code: <span className="q-mono" /> }}
+        />
+      </p>
+      <div className="q-ac-note-acts">
+        <button
+          type="button"
+          className="q-btn primary"
+          disabled={scan.scanning}
+          onClick={() => void scan.start()}
+        >
+          <ScanLineIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+          {t("add.connect.pairFirstScan")}
+        </button>
+        <button type="button" className="q-btn secondary" onClick={onType}>
+          <KeyRoundIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+          {t("add.connect.pairFirstType")}
+        </button>
+      </div>
+    </section>
+  );
+}
+
+/**
+ * A rein-connect pairing link opened while signed out. Signed in now, the
+ * claim goes on from here: the claim screen, then the code check.
+ */
+function ResumePairing({ raw }: { raw: string }) {
+  const { t } = useTranslation(["pairing", "common"]);
+  const machines = useRemote((state) => state.machines);
+  const payload = parseConnectPairing(raw);
+  const name = payload
+    ? (machines.find((machine) => machine.id === payload.machineId)?.name ?? null)
+    : null;
+  const titleId = useId();
+  return (
+    <section className="q-ac-note lead" aria-labelledby={titleId}>
+      <div className="q-ac-note-head">
+        <h3 id={titleId}>{name ? t("add.resume.titleNamed", { name }) : t("add.resume.title")}</h3>
+      </div>
+      <p className="q-ac-note-body">{t("add.resume.body")}</p>
+      <div className="q-ac-note-acts">
+        <button type="button" className="q-btn primary" onClick={continuePairing}>
+          {t("add.resume.continue")}
+        </button>
+        <button type="button" className="q-btn ghost" onClick={dropResumePairing}>
+          {t("add.resume.dismiss")}
+        </button>
+      </div>
+    </section>
+  );
+}
+
+function ConnectSection({
+  scan,
+  pasteRef,
+}: {
+  scan: Scan;
+  pasteRef: RefObject<HTMLInputElement | null>;
+}) {
   const { t } = useTranslation(["pairing", "common"]);
   const signedIn = useRemote((state) => state.user !== null);
   const phase = useRemote((state) => state.phase);
   const error = useRemote((state) => state.error);
+  const resume = useRemote((state) => state.resumePairing);
   return (
     <section className="q-ac-sec" aria-labelledby="add-connect">
       <div className="q-ac-gh">
         <h2 id="add-connect">{t("add.connect.heading")}</h2>
         {signedIn ? <RefreshButton variant="ghost" onRefresh={refresh} /> : null}
       </div>
+      {signedIn && resume ? <ResumePairing raw={resume} /> : null}
       {signedIn ? (
-        <MachinePicker />
+        <MachinePicker scan={scan} pasteRef={pasteRef} />
       ) : phase === "loading" ? (
         <LoadingState label={t("add.connect.loading")} bodyClassName="q-ph-group q-ac-signin">
           <Skeleton width="58%" height={12} />
@@ -374,7 +619,12 @@ function ConnectSection() {
       ) : (
         <>
           <SignInCard />
-          {error ? (
+          {resume ? (
+            // The link is kept; "scan it again" would be the wrong advice.
+            <p className="q-pair-note" role="status">
+              {t("add.resume.signedOut")}
+            </p>
+          ) : error ? (
             <p className="q-pair-note q-danger" role="alert">
               {remoteErrorText(error)}
             </p>
@@ -389,33 +639,9 @@ function ConnectSection() {
 // QR code
 // ---------------------------------------------------------------------------
 
-function ScanSection() {
+function ScanSection({ scan }: { scan: Scan }) {
   const { t } = useTranslation(["pairing", "common"]);
-  const submit = useSubmit();
-  const [scanning, setScanning] = useState(false);
-  const [denied, setDenied] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  const scan = async () => {
-    setScanning(true);
-    setDenied(false);
-    setError(null);
-    try {
-      const content = await scanQrCode();
-      const input = readAddInput(content);
-      setError(
-        input.kind === "invalid" && input.reason !== "daemonLinkDevOnly"
-          ? t("errors.notPairingLink")
-          : await submit(input),
-      );
-    } catch (failure) {
-      if (failure instanceof CameraDeniedError) setDenied(true);
-      else if (failure instanceof ScanUnavailableError) setError(t("add.scan.unavailable"));
-      else setError(describeScanError(failure));
-    } finally {
-      setScanning(false);
-    }
-  };
+  const { scanning, denied, error } = scan;
 
   return (
     <section className="q-ac-sec" aria-labelledby="add-scan">
@@ -427,7 +653,7 @@ function ScanSection() {
           type="button"
           className="q-ph-li q-ac-row"
           disabled={scanning}
-          onClick={() => void scan()}
+          onClick={() => void scan.start()}
         >
           <span className="q-ac-glyph" aria-hidden>
             {scanning ? (
@@ -478,7 +704,7 @@ function ScanSection() {
 // Link or code
 // ---------------------------------------------------------------------------
 
-function PasteSection() {
+function PasteSection({ inputRef }: { inputRef: RefObject<HTMLInputElement | null> }) {
   const { t } = useTranslation(["pairing", "common"]);
   const submit = useSubmit();
   const busy = useRemote((state) => state.busy);
@@ -507,6 +733,7 @@ function PasteSection() {
           {t("add.paste.label")}
         </label>
         <input
+          ref={inputRef}
           id={fieldId}
           className="q-ac-input"
           value={value}
@@ -661,6 +888,8 @@ function AdvancedSection() {
 export function AddComputerPage() {
   const { t } = useTranslation(["pairing", "common"]);
   const sasConfirm = useRemote((state) => state.sasConfirm);
+  const scan = useScan();
+  const pasteRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (sasConfirm) navigate({ kind: "placeholder", surface: "pairing", path: "/pairing" });
@@ -680,12 +909,13 @@ export function AddComputerPage() {
       </div>
       <div className="q-ph-body">
         <div className="q-ac-body">
-          <ConnectSection />
-          <ScanSection />
-          <PasteSection />
+          <ConnectSection scan={scan} pasteRef={pasteRef} />
+          <ScanSection scan={scan} />
+          <PasteSection inputRef={pasteRef} />
           {DEV_CONNECT ? <AdvancedSection /> : null}
         </div>
       </div>
+      {scan.cameraOpen ? <ScanOverlay /> : null}
     </main>
   );
 }

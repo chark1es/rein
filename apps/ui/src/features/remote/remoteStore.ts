@@ -168,6 +168,11 @@ export type RemoteState = {
   pairing: PairingOffer | null;
   /** A typed-code pairing awaiting the person's check of the code on the host. */
   sasConfirm: SasConfirm | null;
+  /**
+   * A rein-connect pairing link opened while signed out. It is kept so the
+   * claim can go on once the person signs in (Add a computer offers it).
+   */
+  resumePairing: string | null;
   busy: RemoteBusy | null;
   /** A kind, worded by the component that shows it (`remoteErrorText`). */
   error: RemoteError | null;
@@ -247,6 +252,7 @@ function createInitialState(): RemoteState {
     login: null,
     pairing: null,
     sasConfirm: null,
+    resumePairing: null,
     busy: null,
     error: null,
     lastSyncAt: null,
@@ -511,7 +517,11 @@ export function initializeRemote(): void {
         mockDevice("mock-phone", "iPhone 16 Pro", "mobile"),
       ],
       machines: mockMachines(account === "one" ? "empty" : config.scenario),
-      linkedMachines: mockMachines(account === "one" ? "empty" : config.scenario),
+      // The three-computer account has one this phone was never paired with,
+      // so the Add a computer screen shows how that reads.
+      linkedMachines: mockMachines(account === "one" ? "empty" : config.scenario).filter(
+        (machine) => account !== "three" || machine.id !== "mock-machine-orion",
+      ),
       linkedSupported: true,
       pairings: [],
       // A phone picking its first computer has none in use yet.
@@ -1497,6 +1507,24 @@ function activeFor(
   };
 }
 
+/**
+ * Whether this device may open a session to a machine on its account.
+ *
+ * The account lists every machine, but rein-connect only opens a session to a
+ * machine this device is linked to (`machine_forbidden`, "this device is not
+ * paired with the machine"); the daemon's allowlist refuses an unknown key
+ * over the LAN or Tailscale too. A link comes from a claimed pairing (QR or
+ * code) that the host confirmed. `unknown` when the relay's linked list has
+ * not been read, or the relay is too old to filter: the relay decides then.
+ */
+export function machineLink(
+  state: Pick<RemoteState, "linkedMachines" | "linkedSupported">,
+  machineId: string,
+): "linked" | "unlinked" | "unknown" {
+  if (state.linkedSupported !== true) return "unknown";
+  return state.linkedMachines.some((machine) => machine.id === machineId) ? "linked" : "unlinked";
+}
+
 /** Connects to a machine discovered through `/v1/machines`. */
 export async function activateMachine(machineId: string): Promise<boolean> {
   const known = remoteStore.getState().machines.find((candidate) => candidate.id === machineId);
@@ -1505,6 +1533,16 @@ export async function activateMachine(machineId: string): Promise<boolean> {
     pushToast({
       variant: "error",
       title: i18n.t("sidebar:hosts.toasts.machineOff", { name: known.name }),
+    });
+    return false;
+  }
+  if (known && machineLink(remoteStore.getState(), machineId) === "unlinked") {
+    // Saving it would only end in the relay refusing the session; the way in
+    // is a pairing made on that machine.
+    pushToast({
+      variant: "error",
+      title: i18n.t("sidebar:hosts.toasts.machineNotPaired", { name: known.name }),
+      description: i18n.t("sidebar:hosts.toasts.machineNotPairedHow", { command: "reind pair" }),
     });
     return false;
   }
@@ -1643,9 +1681,11 @@ export async function pairMachine(raw: string): Promise<boolean> {
       connectUrl: payload.connectUrl,
       phase: "signed_out",
       error: { kind: "signInToScan" },
+      resumePairing: raw,
     });
     return false;
   }
+  if (state.resumePairing !== null) patch({ resumePairing: null });
   if (payload.connectUrl.replace(/\/+$/, "") !== state.connectUrl.replace(/\/+$/, "")) {
     patch({
       error: { kind: "otherConnect", params: { url: payload.connectUrl } },
@@ -1893,6 +1933,24 @@ export async function rejectPairingSas(): Promise<void> {
   patch({
     error: { kind: "codesDiffer" },
   });
+}
+
+/**
+ * Goes on with the pairing link opened before sign-in: the claim screen
+ * (`/pairing`) shows its computer and permissions, then the code check.
+ */
+export function continuePairing(): void {
+  const raw = remoteStore.getState().resumePairing;
+  if (!raw) return;
+  pendingPairingRaw = raw;
+  patch({ resumePairing: null, error: null });
+  navigate({ kind: "placeholder", surface: "pairing", path: "/pairing" });
+}
+
+/** Drops the pairing link opened before sign-in. */
+export function dropResumePairing(): void {
+  if (pendingPairingRaw === remoteStore.getState().resumePairing) pendingPairingRaw = null;
+  patch({ resumePairing: null });
 }
 
 export function dismissPairing(): void {

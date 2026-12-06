@@ -91,7 +91,21 @@
       "server": "Server",
       "change": "Change",
       "inUse": "In use",
+      "notPaired": "Not paired with this phone",
+      "pairFirstTitle": "Pair with {{name}} first",
+      "pairFirstBody": "On {{name}}, run <code>{{command}}</code>, then scan the QR code or type the code it shows. {{name}} approves this phone once you compare a code.",
+      "pairFirstClose": "Close",
+      "pairFirstScan": "Scan QR code",
+      "pairFirstType": "Type code",
       "pickAs": "Signed in as {{account}}. Tap the computer this phone should use."
+    },
+    "resume": {
+      "title": "Finish pairing",
+      "titleNamed": "Finish pairing with {{name}}",
+      "body": "You opened a pairing link before signing in. Continue to claim it and compare its code.",
+      "continue": "Continue",
+      "dismiss": "Not now",
+      "signedOut": "Sign in to finish pairing with the link you opened. It is kept until then."
     },
     "scan": {
       "heading": "QR code",
@@ -100,7 +114,8 @@
       "unavailable": "Scanning needs the phone app. Paste the link below instead.",
       "deniedTitle": "Camera access needed",
       "deniedBody": "Camera access is off for rein. Allow it in Settings to scan, or paste the link below.",
-      "openSettings": "Open Settings"
+      "openSettings": "Open Settings",
+      "aim": "Point the camera at the pairing QR code."
     },
     "paste": {
       "heading": "Link or code",

@@ -92,7 +92,9 @@
       "machineGone": "Esa máquina ya no está disponible.",
       "selectFailed": "No se pudo seleccionar esa máquina.",
       "switchedOff": "{{name}} está desactivado, así que rein se desconectó de él.",
-      "machineOff": "{{name}} está desactivado. Actívalo en Ajustes → Hosts y dispositivos para conectarte."
+      "machineOff": "{{name}} está desactivado. Actívalo en Ajustes → Hosts y dispositivos para conectarte.",
+      "machineNotPaired": "Este dispositivo aún no está vinculado con {{name}}.",
+      "machineNotPairedHow": "Ejecuta {{command}} en él y escanea su código QR o escribe su código en Añadir un ordenador."
     },
     "errors": {
       "noNoiseKey": "{{name}} aún no ha publicado su clave de conexión. Vuelve a ejecutar {{command}} en esa máquina."

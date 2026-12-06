@@ -21,7 +21,9 @@ import { remoteErrorText } from "./remoteError";
 import {
   activateMachine,
   confirmPairingSas,
+  continuePairing,
   getRemoteState,
+  machineLink,
   pairByCode,
   pairMachine,
   refresh,
@@ -296,5 +298,69 @@ describe("selecting a machine", () => {
       title: "そのマシンを選択できませんでした。",
       description: expected,
     });
+  });
+});
+
+describe("a machine this device is not paired with (ADR-083)", () => {
+  const ORION: MachineSummary = { ...MACHINE, id: "machine-2", name: "orion" };
+
+  it("is not saved as the machine in use: the relay would refuse the session", async () => {
+    const client = fakeClient();
+    setConnectClient(client as never);
+    remoteStore.setState({
+      ...getRemoteState(),
+      machines: [MACHINE, ORION],
+      linkedMachines: [MACHINE],
+      linkedSupported: true,
+    });
+
+    expect(machineLink(getRemoteState(), ORION.id)).toBe("unlinked");
+    const selected = await activateMachine(ORION.id);
+
+    expect(selected).toBe(false);
+    expect(getRemoteState().active).toBeNull();
+    expect(getRemoteState().activeMachineId).toBeNull();
+    expect(host.restarts).toBe(0);
+    expect(client.me).not.toHaveBeenCalled();
+    expect(host.toasts.at(-1)?.title).toBe("This device isn’t paired with orion yet.");
+  });
+
+  it("tells a linked machine from one it cannot judge, which the relay decides", async () => {
+    setConnectClient(fakeClient() as never);
+    remoteStore.setState({
+      ...getRemoteState(),
+      machines: [MACHINE, ORION],
+      linkedMachines: [MACHINE],
+      linkedSupported: true,
+    });
+    expect(machineLink(getRemoteState(), MACHINE.id)).toBe("linked");
+    // An older relay answers without the linked filter; nothing is known.
+    expect(machineLink({ linkedMachines: [], linkedSupported: false }, ORION.id)).toBe("unknown");
+    expect(machineLink({ linkedMachines: [], linkedSupported: null }, ORION.id)).toBe("unknown");
+  });
+});
+
+describe("a pairing link opened while signed out", () => {
+  it("is kept and goes on to the claim once signed in", async () => {
+    remoteStore.setState({ ...getRemoteState(), phase: "signed_out", user: null });
+    const link = qrLink();
+
+    await pairMachine(link);
+    expect(getRemoteState().resumePairing).toBe(link);
+    expect(getRemoteState().error).toEqual({ kind: "signInToScan" });
+
+    signedIn();
+    remoteStore.setState({ ...getRemoteState(), resumePairing: link });
+    continuePairing();
+
+    expect(getRemoteState().resumePairing).toBeNull();
+    const { navigate } = await import("@/lib/store/appStore");
+    expect(navigate).toHaveBeenCalledWith({
+      kind: "placeholder",
+      surface: "pairing",
+      path: "/pairing",
+    });
+    const { pendingPairing } = await import("./remoteStore");
+    expect(pendingPairing()?.raw).toBe(link);
   });
 });

@@ -92,7 +92,21 @@
       "server": "Servidor",
       "change": "Cambiar",
       "inUse": "En uso",
+      "notPaired": "Sin vincular con este teléfono",
+      "pairFirstTitle": "Primero vincula {{name}}",
+      "pairFirstBody": "En {{name}}, ejecuta <code>{{command}}</code> y escanea el código QR o escribe el código que muestra. {{name}} aprueba este teléfono cuando compares un código.",
+      "pairFirstClose": "Cerrar",
+      "pairFirstScan": "Escanear código QR",
+      "pairFirstType": "Escribir código",
       "pickAs": "Sesión iniciada como {{account}}. Toca el ordenador que debe usar este teléfono."
+    },
+    "resume": {
+      "title": "Termina la vinculación",
+      "titleNamed": "Termina la vinculación con {{name}}",
+      "body": "Abriste un enlace de vinculación antes de iniciar sesión. Continúa para reclamarlo y comparar su código.",
+      "continue": "Continuar",
+      "dismiss": "Ahora no",
+      "signedOut": "Inicia sesión para terminar la vinculación con el enlace que abriste. Se guarda hasta entonces."
     },
     "scan": {
       "heading": "Código QR",
@@ -101,7 +115,8 @@
       "unavailable": "Para escanear hace falta la app del teléfono. Pega el enlace abajo.",
       "deniedTitle": "Se necesita acceso a la cámara",
       "deniedBody": "rein no tiene acceso a la cámara. Permítelo en Ajustes para escanear, o pega el enlace abajo.",
-      "openSettings": "Abrir Ajustes"
+      "openSettings": "Abrir Ajustes",
+      "aim": "Apunta la cámara al código QR de vinculación."
     },
     "paste": {
       "heading": "Enlace o código",
