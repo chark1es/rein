@@ -633,6 +633,52 @@ describe("the code check", () => {
   });
 });
 
+describe("a machine with an unfinished code check", () => {
+  const CHECK_ROUTE = { kind: "placeholder", surface: "pairing", path: "/pairing" };
+
+  it("goes back to its code check when picked, though the relay already lists the link", async () => {
+    setConnectClient(fakeClient() as never);
+    await pairByCode("ABCD-EFGH");
+    // Back from the code check, then a refresh: the claim's link is listed.
+    remoteStore.setState({
+      ...getRemoteState(),
+      linkedMachines: [MACHINE],
+      linkedSupported: true,
+    });
+    const { navigate } = await import("@/lib/store/appStore");
+    vi.mocked(navigate).mockClear();
+
+    expect(await pickMachine(MACHINE.id, { quiet: true })).toBe("codeCheck");
+    expect(await activateMachine(MACHINE.id)).toBe(false);
+
+    expect(getRemoteState().activeMachineId).toBeNull();
+    expect(getRemoteState().active).toBeNull();
+    expect(host.restarts).toBe(0);
+    expect(vi.mocked(navigate).mock.calls).toEqual([[CHECK_ROUTE], [CHECK_ROUTE]]);
+  });
+
+  it("is not saved by a pick whose link check was in flight when the claim began", async () => {
+    const client = fakeClient();
+    let answer: (linked: { supported: boolean; machines: MachineSummary[] }) => void = () => {};
+    client.linkedMachines = vi.fn(
+      () =>
+        new Promise<{ supported: boolean; machines: MachineSummary[] }>((resolve) => {
+          answer = resolve;
+        }),
+    );
+    setConnectClient(client as never);
+
+    const picking = pickMachine(MACHINE.id, { quiet: true });
+    await vi.advanceTimersByTimeAsync(0);
+    await pairByCode("ABCD-EFGH");
+    answer({ supported: true, machines: [MACHINE] });
+
+    expect(await picking).toBe("codeCheck");
+    expect(getRemoteState().activeMachineId).toBeNull();
+    expect(getRemoteState().busy).toBeNull();
+  });
+});
+
 describe("a pairing link that does not decode", () => {
   it("is never claimed: a truncated daemon key could only give a code that cannot match", async () => {
     const client = fakeClient();

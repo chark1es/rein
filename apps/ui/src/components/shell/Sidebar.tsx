@@ -61,12 +61,7 @@ import {
 } from "@/features/projects/SidebarProjects";
 import { loadProjects, sidebarProjects, useProjects } from "@/features/projects/store";
 import { UseThisMachineButton } from "@/features/remote/LocalMachineAction";
-import {
-  activateMachine,
-  forgetMachine,
-  shellKind,
-  useRemote,
-} from "@/features/remote/remoteStore";
+import { forgetMachine, pickMachine, shellKind, useRemote } from "@/features/remote/remoteStore";
 import { loadSkills, useSkills } from "@/features/skills/store";
 import { useThreadSettings } from "@/features/threads/settings";
 import { SidebarUpdatePill } from "@/features/updates/SidebarUpdatePill";
@@ -396,8 +391,9 @@ function HostsMenuContent({
                 onSelect={(event) => {
                   if (row.machineId) {
                     event.preventDefault();
-                    void activateMachine(row.machineId).then((ok) => {
-                      if (ok) onClose();
+                    void pickMachine(row.machineId).then((outcome) => {
+                      // In use now, or back on its unfinished code check.
+                      if (outcome === "connected" || outcome === "codeCheck") onClose();
                     });
                     return;
                   }

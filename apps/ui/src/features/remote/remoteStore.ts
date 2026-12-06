@@ -1561,10 +1561,27 @@ export function machineLink(
  *   relay would refuse the session; the way in is a pairing made on it.
  * - `unconfirmed`: the link could not be checked (the request failed twice),
  *   so nothing was saved; the person can retry, or pair to be sure.
+ * - `codeCheck`: a claimed pairing with it is waiting for its code check, so
+ *   the pick went back to that check (`pendingCodeCheckFor`) instead.
  * - `failed`: anything else (switched off, gone, a failed save); a toast says
  *   which.
  */
-export type MachinePick = "connected" | "unpaired" | "unconfirmed" | "failed";
+export type MachinePick = "connected" | "unpaired" | "unconfirmed" | "codeCheck" | "failed";
+
+/**
+ * The code check of a pairing claimed with this machine that has not been
+ * both confirmed and approved yet, or null. Claiming already links this
+ * device on the relay, so the linked list is no proof the check finished:
+ * while this returns a check, picking the machine goes back to it and never
+ * makes the machine the one in use.
+ */
+export function pendingCodeCheckFor(
+  state: Pick<RemoteState, "sasConfirm">,
+  machineId: string,
+): SasConfirm | null {
+  const pending = state.sasConfirm;
+  return pending && pending.active.machineId === machineId ? pending : null;
+}
 
 /**
  * Whether this device is linked to a machine, asking rein-connect again when
@@ -1602,6 +1619,12 @@ export async function pickMachine(
   machineId: string,
   { quiet = false }: { quiet?: boolean } = {},
 ): Promise<MachinePick> {
+  // Every way of picking a machine comes through here, so an unfinished code
+  // check for it always wins over an ordinary selection.
+  if (pendingCodeCheckFor(remoteStore.getState(), machineId)) {
+    openCodeCheck();
+    return "codeCheck";
+  }
   const known = remoteStore.getState().machines.find((candidate) => candidate.id === machineId);
   if (known && !machineEnabled(known)) {
     // Connect refuses the session too; saying so here names the way back.
@@ -1650,6 +1673,12 @@ export async function pickMachine(
   }
   try {
     const me = await client.me();
+    // A claim with it began while the link was checked: its code check, which
+    // the claim opened, comes first.
+    if (pendingCodeCheckFor(remoteStore.getState(), machineId)) {
+      patch({ busy: null });
+      return "codeCheck";
+    }
     const active = activeFor(client.connectUrl, machine, me.devices);
     writeActiveRemote(active);
     patch({ active, activeMachineId: machineId, busy: null, error: null });
@@ -1674,7 +1703,11 @@ function notPairedToast(name: string): void {
   });
 }
 
-/** Connects to a machine discovered through `/v1/machines`; true once it is in use. */
+/**
+ * Connects to a machine discovered through `/v1/machines`; true once it is in
+ * use. A machine with an unfinished code check opens that check instead and
+ * resolves false.
+ */
 export async function activateMachine(machineId: string): Promise<boolean> {
   return (await pickMachine(machineId)) === "connected";
 }
