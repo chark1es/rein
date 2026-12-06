@@ -454,4 +454,101 @@ mod tests {
         assert!(!is_virtual_interface("tailscale0"));
         assert!(!is_virtual_interface("wlan0"));
     }
+
+    /// Interfaces and connect as a table the test changes.
+    struct TableAddresses {
+        signed_in: std::sync::atomic::AtomicBool,
+        current: std::sync::Mutex<Vec<String>>,
+        builds: std::sync::atomic::AtomicUsize,
+        published: std::sync::Mutex<Vec<(tokio::time::Instant, Vec<String>)>>,
+    }
+
+    impl TableAddresses {
+        fn new(addresses: &[&str]) -> std::sync::Arc<Self> {
+            std::sync::Arc::new(Self {
+                signed_in: std::sync::atomic::AtomicBool::new(true),
+                current: std::sync::Mutex::new(addresses.iter().map(|a| (*a).to_owned()).collect()),
+                builds: std::sync::atomic::AtomicUsize::new(0),
+                published: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+
+        fn set(&self, addresses: &[&str]) {
+            *self.current.lock().unwrap() = addresses.iter().map(|a| (*a).to_owned()).collect();
+        }
+
+        fn published(&self) -> Vec<(tokio::time::Instant, Vec<String>)> {
+            self.published.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AddressPort for TableAddresses {
+        fn signed_in(&self) -> bool {
+            self.signed_in.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn fingerprint(&self) -> Vec<String> {
+            self.current.lock().unwrap().clone()
+        }
+
+        async fn addresses(&self) -> Vec<String> {
+            self.builds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut list = self.current.lock().unwrap().clone();
+            list.push("relay:https://connect.invalid".to_owned());
+            list
+        }
+
+        async fn publish(&self, addresses: Vec<String>) -> anyhow::Result<()> {
+            self.published
+                .lock()
+                .unwrap()
+                .push((tokio::time::Instant::now(), addresses));
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_changed_address_is_republished_within_seconds() {
+        let table = TableAddresses::new(&["192.168.1.20:47810"]);
+        let (reconnects, watch) = tokio::sync::watch::channel(0u64);
+        let task = tokio::spawn(republish_addresses(table.clone(), watch));
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        assert_eq!(table.published().len(), 1, "published at start");
+
+        // Nothing changed: the minute refresh is the only publish, and the
+        // full list (which may run the tailscale CLI) is not rebuilt per tick.
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        assert_eq!(table.published().len(), 1);
+        assert_eq!(table.builds.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // A new Wi-Fi network: published at the next check.
+        table.set(&["10.0.0.7:47810"]);
+        let changed = tokio::time::Instant::now();
+        tokio::time::sleep(ADDRESS_CHECK_INTERVAL + std::time::Duration::from_millis(1)).await;
+        let published = table.published();
+        assert_eq!(published.len(), 2);
+        assert!(published[1].0.duration_since(changed) <= ADDRESS_CHECK_INTERVAL);
+        assert_eq!(published[1].1[0], "10.0.0.7:47810");
+
+        // A relay reconnect republishes at once.
+        reconnects.send_replace(1);
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        assert_eq!(table.published().len(), 3);
+        task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nothing_is_published_while_signed_out_and_signing_in_publishes_at_once() {
+        let table = TableAddresses::new(&["192.168.1.20:47810"]);
+        table.signed_in.store(false, std::sync::atomic::Ordering::SeqCst);
+        let (_reconnects, watch) = tokio::sync::watch::channel(0u64);
+        let task = tokio::spawn(republish_addresses(table.clone(), watch));
+        tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+        assert!(table.published().is_empty());
+        table.signed_in.store(true, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(ADDRESS_CHECK_INTERVAL + std::time::Duration::from_millis(1)).await;
+        assert_eq!(table.published().len(), 1);
+        task.abort();
+    }
 }

@@ -292,6 +292,8 @@ impl ActivityPublisher for crate::remote::RelayDialer {
 struct HeldAlert {
     activity: AgentActivity,
     held_at: Instant,
+    /// Hold order, so alerts held in the same instant still flush in order.
+    order: u64,
 }
 
 /// Where an alert reads the thread's title and project from.
@@ -494,11 +496,11 @@ impl AgentAlertService {
         }
         let now = Instant::now();
         outbox.retain(|_, held| now.duration_since(held.held_at) < OUTBOX_TTL);
-        let mut waiting: Vec<(ThreadId, Instant)> = outbox
+        let mut waiting: Vec<(ThreadId, u64)> = outbox
             .iter()
-            .map(|(thread, held)| (thread.clone(), held.held_at))
+            .map(|(thread, held)| (thread.clone(), held.order))
             .collect();
-        waiting.sort_by_key(|(_, held_at)| *held_at);
+        waiting.sort_by_key(|(_, order)| *order);
         for (thread, _) in waiting {
             let Some(held) = outbox.get(&thread) else {
                 continue;
@@ -527,17 +529,19 @@ impl AgentAlertService {
     fn hold(outbox: &mut HashMap<ThreadId, HeldAlert>, activity: AgentActivity) {
         let now = Instant::now();
         outbox.retain(|_, held| now.duration_since(held.held_at) < OUTBOX_TTL);
+        let order = outbox.values().map(|held| held.order + 1).max().unwrap_or(0);
         outbox.insert(
             activity.thread_id.clone(),
             HeldAlert {
                 activity,
                 held_at: now,
+                order,
             },
         );
         while outbox.len() > OUTBOX_LIMIT {
             let Some(oldest) = outbox
                 .iter()
-                .min_by_key(|(_, held)| held.held_at)
+                .min_by_key(|(_, held)| held.order)
                 .map(|(thread, _)| thread.clone())
             else {
                 break;
@@ -1686,5 +1690,154 @@ mod tests {
             ActivityThread::from_summary(&summary, &roots).project,
             "rein"
         );
+    }
+
+    /// A relay that can go down, with the reconnect signal the dialer gives.
+    struct FlakyRelay {
+        up: std::sync::atomic::AtomicBool,
+        sent: Mutex<Vec<AgentActivity>>,
+        reconnects: watch::Sender<u64>,
+    }
+
+    impl FlakyRelay {
+        fn down() -> Arc<Self> {
+            Arc::new(Self {
+                up: std::sync::atomic::AtomicBool::new(false),
+                sent: Mutex::new(Vec::new()),
+                reconnects: watch::Sender::new(0),
+            })
+        }
+
+        fn reconnect(&self) {
+            self.up.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.reconnects.send_modify(|generation| *generation += 1);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ActivityPublisher for FlakyRelay {
+        async fn publish(&self, activity: AgentActivity) -> bool {
+            if !self.up.load(std::sync::atomic::Ordering::SeqCst) {
+                return false;
+            }
+            self.sent.lock().await.push(activity);
+            true
+        }
+
+        fn reconnects(&self) -> Option<watch::Receiver<u64>> {
+            Some(self.reconnects.subscribe())
+        }
+    }
+
+    fn named(id: &str) -> ActivityThread {
+        ActivityThread {
+            id: ThreadId::new(id),
+            title: "Fix the thing".into(),
+            project: "rein".into(),
+        }
+    }
+
+    async fn flaky_service(relay: &Arc<FlakyRelay>) -> Arc<AgentAlertService> {
+        let service = Arc::new(AgentAlertService::new(
+            Arc::new(AgentAlertSettingsStore::in_memory()),
+            None,
+            Arc::clone(relay) as Arc<dyn ActivityPublisher>,
+            None,
+        ));
+        service.set_enabled(true).await.expect("enable");
+        service.start().await;
+        service
+    }
+
+    /// Lets the flusher task run.
+    async fn settle() {
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn alerts_held_while_the_relay_is_down_are_sent_once_on_reconnect() {
+        let relay = FlakyRelay::down();
+        let service = flaky_service(&relay).await;
+        let first = named("th_a");
+        let second = named("th_b");
+        assert!(!service.publish(&first, AgentAlertState::Working, Utc::now()).await);
+        // The latest per thread wins: working is superseded by the approval.
+        assert!(!service.publish(&first, AgentAlertState::Approval, Utc::now()).await);
+        // The same transition is not held twice.
+        assert!(!service.publish(&first, AgentAlertState::Approval, Utc::now()).await);
+        assert!(!service.publish(&second, AgentAlertState::Completed, Utc::now()).await);
+        assert_eq!(service.held().await, 2);
+
+        relay.reconnect();
+        settle().await;
+        let sent = relay.sent.lock().await.clone();
+        let states: Vec<_> = sent.iter().map(|activity| (activity.thread_id.as_str().to_owned(), activity.state)).collect();
+        assert_eq!(
+            states,
+            vec![
+                ("th_a".to_owned(), AgentAlertState::Approval),
+                ("th_b".to_owned(), AgentAlertState::Completed),
+            ],
+            "oldest first, one per thread"
+        );
+        assert_eq!(service.held().await, 0);
+
+        // A second reconnect sends nothing again, and the flushed state now
+        // counts as published.
+        relay.reconnect();
+        settle().await;
+        assert_eq!(relay.sent.lock().await.len(), 2);
+        assert!(!service.publish(&first, AgentAlertState::Approval, Utc::now()).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn held_alerts_expire_and_the_outbox_is_bounded() {
+        let relay = FlakyRelay::down();
+        let service = flaky_service(&relay).await;
+        service
+            .publish(&named("th_stale"), AgentAlertState::Completed, Utc::now())
+            .await;
+        tokio::time::advance(OUTBOX_TTL + Duration::from_secs(1)).await;
+        for index in 0..(OUTBOX_LIMIT + 10) {
+            service
+                .publish(&named(&format!("th_{index}")), AgentAlertState::Failed, Utc::now())
+                .await;
+            tokio::time::advance(Duration::from_millis(1)).await;
+        }
+        assert_eq!(service.held().await, OUTBOX_LIMIT);
+
+        relay.reconnect();
+        settle().await;
+        let sent = relay.sent.lock().await.clone();
+        assert_eq!(sent.len(), OUTBOX_LIMIT);
+        assert!(
+            sent.iter().all(|activity| activity.thread_id.as_str() != "th_stale"),
+            "an alert older than the TTL is dropped"
+        );
+        assert_eq!(sent[0].thread_id.as_str(), "th_10", "the oldest ten were evicted");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_direct_send_supersedes_a_held_alert_and_switching_off_clears_them() {
+        let relay = FlakyRelay::down();
+        let service = flaky_service(&relay).await;
+        let thread = named("th_a");
+        service.publish(&thread, AgentAlertState::Working, Utc::now()).await;
+        // The relay comes back but the flush has not run yet; a newer state
+        // goes out directly and the held one must never follow it.
+        relay.up.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(service.publish(&thread, AgentAlertState::Completed, Utc::now()).await);
+        service.flush().await;
+        let sent = relay.sent.lock().await.clone();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].state, AgentAlertState::Completed);
+
+        relay.up.store(false, std::sync::atomic::Ordering::SeqCst);
+        service.publish(&named("th_b"), AgentAlertState::Failed, Utc::now()).await;
+        assert_eq!(service.held().await, 1);
+        service.set_enabled(false).await.expect("disable");
+        assert_eq!(service.held().await, 0);
     }
 }
