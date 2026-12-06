@@ -411,6 +411,8 @@ pub struct FakeHarness {
     session_efforts: Option<SessionEfforts>,
     /// Every startup's resume and fork intent, when a test asked for it.
     session_starts: Option<SessionStarts>,
+    /// Every startup's session instructions, when a test asked for them.
+    session_instructions: Option<SessionInstructions>,
     /// Every prompt a session was asked to write, when a test asked for it.
     sent_prompts: Option<SentPrompts>,
     /// A test-only latch between a `send`'s prompt and its completion.
@@ -739,6 +741,21 @@ impl SessionStarts {
     }
 }
 
+/// The session instructions each startup of one fake harness carried, in
+/// order (`None` for a startup without any).
+#[derive(Clone, Debug, Default)]
+pub struct SessionInstructions(Arc<Mutex<Vec<Option<String>>>>);
+
+impl SessionInstructions {
+    /// Every startup so far, oldest first.
+    pub fn get(&self) -> Vec<Option<String>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
 /// The prompts one fake harness was asked to write, in order.
 #[derive(Clone, Debug, Default)]
 pub struct SentPrompts(Arc<Mutex<Vec<String>>>);
@@ -953,6 +970,7 @@ impl Default for FakeHarness {
             start_attempts: None,
             session_models: None,
             session_starts: None,
+            session_instructions: None,
             sent_prompts: None,
             session_settings: None,
             session_mcp: None,
@@ -1409,6 +1427,13 @@ impl FakeHarness {
         let starts = SessionStarts::default();
         self.session_starts = Some(starts.clone());
         (self, starts)
+    }
+
+    /// Records each startup's session instructions.
+    pub fn with_session_instructions(mut self) -> (Self, SessionInstructions) {
+        let log = SessionInstructions::default();
+        self.session_instructions = Some(log.clone());
+        (self, log)
     }
 
     /// Records every prompt the daemon writes to a session.
@@ -1969,6 +1994,12 @@ impl Harness for FakeHarness {
                 endpoint: spec.mcp_endpoint.clone(),
                 token: spec.env_overrides.get(crate::ENV_MCP_AUTH_TOKEN).cloned(),
             });
+        }
+        if let Some(log) = &self.session_instructions {
+            log.0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(spec.session_instructions.clone());
         }
         if let Some(starts) = &self.session_starts {
             starts
@@ -3054,6 +3085,7 @@ fn uuid_like(path: &std::path::Path) -> String {
 /// A minimal spec for tests.
 pub fn test_spec() -> SessionSpec {
     SessionSpec {
+        session_instructions: None,
         effort_named: false,
         workspace: PathBuf::from("/tmp/rein-workspace"),
         model: "test-model".into(),

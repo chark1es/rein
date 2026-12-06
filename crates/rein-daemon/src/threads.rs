@@ -14093,6 +14093,7 @@ impl Inner {
             }
             let effort_named = record.meta.effort_named.unwrap_or(true);
             let spec = SessionSpec {
+                session_instructions: None,
                 effort_named,
                 workspace,
                 model: record.meta.model.clone(),

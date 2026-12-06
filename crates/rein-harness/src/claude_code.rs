@@ -246,6 +246,15 @@ impl Harness for ClaudeCodeHarness {
             .filter(|endpoint| !endpoint.trim().is_empty())
             .map(|endpoint| write_mcp_config(endpoint, mcp_token))
             .transpose()?;
+        // rein's memory block rides the CLI's appended system prompt. It is
+        // read from a 0600 file that lives as long as the session, never from
+        // argv, where `ps` could read it.
+        let instructions = spec
+            .session_instructions
+            .as_deref()
+            .filter(|text| !text.trim().is_empty())
+            .map(write_session_instructions)
+            .transpose()?;
 
         let mut command = std::process::Command::new(&install.path);
         command
@@ -270,6 +279,7 @@ impl Harness for ClaudeCodeHarness {
         command.args(session_args(
             &spec,
             mcp_config.as_ref().map(|config| config.path()),
+            instructions.as_ref().map(|file| file.path()),
         ));
 
         for key in SCRUBBED_ENV {
@@ -347,6 +357,7 @@ impl Harness for ClaudeCodeHarness {
             stderr: stderr_ring,
             shared,
             mcp_config,
+            _instructions: instructions,
             first_attachments: spec.attachments,
             first_send: true,
             closed: false,
@@ -373,6 +384,9 @@ pub struct ClaudeCodeSession {
     stderr: StderrRing,
     shared: Arc<Mutex<SharedState>>,
     mcp_config: Option<tempfile::NamedTempFile>,
+    /// The appended system prompt rein wrote for this session, kept until the
+    /// session ends so the CLI can read it whenever it renders the prompt.
+    _instructions: Option<tempfile::NamedTempFile>,
     first_attachments: Vec<AttachmentRef>,
     first_send: bool,
     closed: bool,
@@ -1137,7 +1151,11 @@ fn encode_frame(frame: &serde_json::Value) -> Result<Vec<u8>, HarnessError> {
 ///
 /// Kept separate from the spawn so a test can prove the real flag each thread
 /// setting turns into.
-fn session_args(spec: &SessionSpec, mcp_config: Option<&Path>) -> Vec<String> {
+fn session_args(
+    spec: &SessionSpec,
+    mcp_config: Option<&Path>,
+    instructions: Option<&Path>,
+) -> Vec<String> {
     let mut args = Vec::new();
     if !spec.model.trim().is_empty() && spec.model != "default" {
         args.push("--model".into());
@@ -1169,6 +1187,10 @@ fn session_args(spec: &SessionSpec, mcp_config: Option<&Path>) -> Vec<String> {
     {
         args.push("--resume-session-at".into());
         args.push(message.clone());
+    }
+    if let Some(file) = instructions {
+        args.push("--append-system-prompt-file".into());
+        args.push(file.display().to_string());
     }
     if let Some(config) = mcp_config {
         args.push("--mcp-config".into());
@@ -1209,6 +1231,38 @@ fn mode_for_runtime(runtime_mode: RuntimeMode) -> &'static str {
         RuntimeMode::Plan => "plan",
         RuntimeMode::FullAccess => "bypassPermissions",
     }
+}
+
+/// Writes the session's appended system prompt to a `0600` temp file.
+fn write_session_instructions(text: &str) -> Result<tempfile::NamedTempFile, HarnessError> {
+    use std::io::Write as _;
+
+    let mut file = tempfile::Builder::new()
+        .prefix("rein-claude-instructions-")
+        .suffix(".md")
+        .tempfile()
+        .map_err(|error| HarnessError::Spawn {
+            harness: HarnessKind::ClaudeCode,
+            message: format!("failed to create the session instructions file: {error}"),
+        })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|error| HarnessError::Spawn {
+                harness: HarnessKind::ClaudeCode,
+                message: format!("failed to restrict the session instructions file: {error}"),
+            })?;
+    }
+    file.as_file_mut()
+        .write_all(text.as_bytes())
+        .and_then(|()| file.as_file_mut().flush())
+        .map_err(|error| HarnessError::Spawn {
+            harness: HarnessKind::ClaudeCode,
+            message: format!("failed to write the session instructions: {error}"),
+        })?;
+    Ok(file)
 }
 
 fn write_mcp_config(
@@ -1536,6 +1590,7 @@ mod tests {
 
     fn spec(workspace: &Path) -> SessionSpec {
         SessionSpec {
+            session_instructions: None,
             effort_named: false,
             workspace: workspace.to_path_buf(),
             model: "claude-sonnet-5-5".into(),
@@ -1554,12 +1609,42 @@ mod tests {
     }
 
     #[test]
+    fn session_instructions_go_through_a_private_file_not_argv() {
+        let text = "<rein_memory>\nUse pnpm\n</rein_memory>";
+        let file = write_session_instructions(text).expect("file");
+        assert_eq!(std::fs::read_to_string(file.path()).unwrap(), text);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(file.path()).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let args = session_args(&spec(Path::new("/tmp")), None, Some(file.path()));
+        assert!(
+            args.windows(2).any(|pair| {
+                pair[0] == "--append-system-prompt-file"
+                    && pair[1] == file.path().display().to_string()
+            }),
+            "{args:?}"
+        );
+        assert!(
+            args.iter().all(|arg| !arg.contains("Use pnpm")),
+            "the memory text reached argv: {args:?}"
+        );
+        assert!(
+            !session_args(&spec(Path::new("/tmp")), None, None)
+                .iter()
+                .any(|arg| arg.starts_with("--append-system-prompt"))
+        );
+    }
+
+    #[test]
     fn a_truncating_resume_names_the_first_removed_message() {
         let mut spec = spec(Path::new("/tmp"));
         spec.rewind = Some(SessionRewind::ResumeAtMessage {
             message: "11111111-1111-4111-8111-111111111111".into(),
         });
-        let args = session_args(&spec, None);
+        let args = session_args(&spec, None, None);
         assert!(
             args.windows(2)
                 .any(|pair| { pair[0] == "--resume" && pair[1] == "sess-1" }),
@@ -1617,7 +1702,7 @@ mod tests {
     #[test]
     fn a_thread_starts_claude_with_its_model_effort_and_plan_mode() {
         let workspace = tempfile::tempdir().expect("tempdir");
-        let args = session_args(&spec(workspace.path()), None);
+        let args = session_args(&spec(workspace.path()), None, None);
         let pair = |flag: &str| {
             args.iter()
                 .position(|arg| arg == flag)
@@ -1639,7 +1724,7 @@ mod tests {
         let workspace = tempfile::tempdir().expect("tempdir");
         let mut spec = spec(workspace.path());
         spec.native_fork = true;
-        let args = session_args(&spec, None);
+        let args = session_args(&spec, None, None);
         assert_eq!(
             args.iter().position(|arg| arg == "--resume"),
             Some(
@@ -1659,7 +1744,7 @@ mod tests {
         let mut spec = spec(workspace.path());
         spec.resume_id = None;
         spec.native_fork = true;
-        let args = session_args(&spec, None);
+        let args = session_args(&spec, None, None);
         assert!(!args.iter().any(|arg| arg == "--fork-session"));
         assert!(!args.iter().any(|arg| arg == "--resume"));
     }
@@ -1670,7 +1755,7 @@ mod tests {
         let mut spec = spec(workspace.path());
         spec.model = "default".into();
         spec.reasoning_effort = None;
-        let args = session_args(&spec, None);
+        let args = session_args(&spec, None, None);
         assert!(!args.iter().any(|arg| arg == "--model"));
         assert!(!args.iter().any(|arg| arg == "--effort"));
     }
@@ -1791,6 +1876,7 @@ done
             stderr: StderrRing::new(),
             shared: Arc::new(Mutex::new(SharedState::new())),
             mcp_config: None,
+            _instructions: None,
             first_attachments: Vec::new(),
             first_send: false,
             closed: false,

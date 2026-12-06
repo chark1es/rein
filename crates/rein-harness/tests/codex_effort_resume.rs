@@ -61,6 +61,7 @@ for line in sys.stdin:
 fn resumed(workspace: PathBuf, effort_named: bool) -> SessionSpec {
     std::fs::create_dir_all(&workspace).expect("workspace");
     SessionSpec {
+        session_instructions: None,
         workspace,
         model: "default".into(),
         runtime_mode: RuntimeMode::FullAccess,
