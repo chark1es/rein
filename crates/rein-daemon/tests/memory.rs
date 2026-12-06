@@ -221,9 +221,8 @@ impl Client {
                 if let Some(index) = self.events.iter().position(&predicate) {
                     return self.events.remove(index).expect("event");
                 }
-                match self.frame().await {
-                    ServerFrame::Event { event, .. } => self.events.push_back(event),
-                    _ => {}
+                if let ServerFrame::Event { event, .. } = self.frame().await {
+                    self.events.push_back(event);
                 }
             }
         })
