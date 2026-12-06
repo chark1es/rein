@@ -28,8 +28,9 @@ use tokio::sync::watch;
 const RECHECK: Duration = Duration::from_secs(120);
 
 /// A resolution's answer: `None` when the path could not be resolved, so
-/// project memory is withheld.
-type Answer = Option<ProjectIdentity>;
+/// project memory is withheld. Boxed: an identity is large next to a
+/// pending receiver.
+type Answer = Option<Box<ProjectIdentity>>;
 
 enum Slot {
     Ready(Answer, Instant),
@@ -39,7 +40,7 @@ enum Slot {
 /// What a lookup found.
 enum Lookup {
     /// A fresh identity whose fingerprint holds.
-    Ready(ProjectIdentity),
+    Ready(Box<ProjectIdentity>),
     /// Nothing usable now (the fingerprint broke, or resolving failed): no
     /// project for this use.
     Withheld,
@@ -81,17 +82,20 @@ impl ProjectResolver {
     /// again off this path. A first resolution in flight is waited for.
     pub async fn resolve(self: &Arc<Self>, path: &str) -> Option<ProjectIdentity> {
         match self.lookup(path) {
-            Lookup::Ready(identity) => Some(identity),
+            Lookup::Ready(identity) => Some(*identity),
             Lookup::Withheld => None,
             Lookup::Pending(mut receiver) => loop {
                 if let Some(answer) = receiver.borrow().clone() {
-                    return answer.filter(ProjectIdentity::still_current);
+                    return answer
+                        .map(|identity| *identity)
+                        .filter(ProjectIdentity::still_current);
                 }
                 if receiver.changed().await.is_err() {
                     return receiver
                         .borrow()
                         .clone()
                         .flatten()
+                        .map(|identity| *identity)
                         .filter(ProjectIdentity::still_current);
                 }
             },
@@ -135,7 +139,7 @@ impl ProjectResolver {
             })
             .await;
             let answer = match resolved {
-                Ok(identity) => Some(identity),
+                Ok(identity) => Some(Box::new(identity)),
                 Err(error) => {
                     tracing::warn!(%error, "memory could not resolve a project");
                     None

@@ -202,7 +202,7 @@ pub struct ProjectIdentity {
     /// What the key was derived from.
     pub kind: IdentityKind,
     /// The repository's git common dir and its file identity
-    /// (`<path>\0<dev:ino:birth>`), for a repository: a provisional key is moved
+    /// (`<path>|<dev:ino:birth>`), for a repository: a provisional key is moved
     /// to the repository key only when the repository that got its first
     /// commit is this same one.
     pub anchor: Option<String>,
@@ -233,7 +233,7 @@ impl ProjectIdentity {
 }
 
 fn anchor(common_dir: &Path, id: Option<FileId>) -> Option<String> {
-    id.map(|id| format!("{}\0{id}", common_dir.display()))
+    id.map(|id| format!("{}|{id}", common_dir.display()))
 }
 
 /// Resolves `workspace` on `host`.

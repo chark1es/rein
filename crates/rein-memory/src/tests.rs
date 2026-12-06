@@ -667,7 +667,7 @@ async fn a_provisional_project_is_rekeyed_with_its_memories() {
         root_commit: None,
         excluded: true,
         kind: Some(IdentityKind::Unborn),
-        anchor: Some("/w/demo/.git\01:2:3".into()),
+        anchor: Some("/w/demo/.git|1:2:3".into()),
     };
     assert_eq!(store.record_project(&row, "host").await.unwrap(), 0);
     store.set_project_excluded("path:abc", true).await.unwrap();
@@ -732,7 +732,7 @@ async fn only_an_unborn_repository_with_the_same_anchor_is_rekeyed() {
             &base(
                 "git:a",
                 IdentityKind::Repository,
-                Some("/w/demo/.git\01:1:1"),
+                Some("/w/demo/.git|1:1:1"),
             ),
             "host",
         )
@@ -745,7 +745,7 @@ async fn only_an_unborn_repository_with_the_same_anchor_is_rekeyed() {
             &base(
                 "path:unborn",
                 IdentityKind::Unborn,
-                Some("/w/demo/.git\01:2:2"),
+                Some("/w/demo/.git|1:2:2"),
             ),
             "host",
         )
@@ -760,7 +760,7 @@ async fn only_an_unborn_repository_with_the_same_anchor_is_rekeyed() {
             &base(
                 "git:b",
                 IdentityKind::Repository,
-                Some("/w/demo/.git\01:3:3"),
+                Some("/w/demo/.git|1:3:3"),
             ),
             "host",
         )
