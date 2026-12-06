@@ -28,6 +28,17 @@ All notable changes to rein are recorded here. The format follows
 
 ### Changed
 
+- **A dropped connection comes back without starting over.** When every path to a computer is
+  lost (a phone in the background, a tunnel blip, Wi-Fi to cellular) the app keeps its session and
+  quietly re-dials, first after a quarter second and then up to every 5 s, for up to two minutes;
+  the computer keeps the session that long (it was 8 s). When a path comes back nothing is
+  reloaded or replayed and a message sent meanwhile is delivered once. A relay path now tolerates
+  a 4 s stall (Tailscale 3 s, direct 1.5 s; it was 1 s for all). If the computer no longer has the
+  session, the app starts a new one at once instead of waiting for its retry. A computer whose
+  daemon is not on the relay, a device signed out of rein-connect, and an unreachable
+  rein-connect are now named as such instead of "no route", and an access token close to expiry
+  is refreshed before the relay is dialed (ADR-091).
+
 - **The phone app opens on home, like T3 Code's.** It no longer asks for a daemon URL and access
   token on every launch: a phone with a rein-connect computer reconnects in place, and one with
   nothing set up says **No computer connected** with **Add a computer**. That screen puts

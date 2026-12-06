@@ -5301,3 +5301,61 @@ Rejected: letting agents name scope ids (a prompt injection could aim a write at
 project); letting agents edit the person's memories directly and relying on revisions to undo
 (the edited text would already have reached other turns); a separate review table (a suggestion
 is a memory row with a `proposal`, so search, export and deletion treat it like any other).
+
+## ADR-091: A lost path is re-dialed and resumed, not torn down
+
+**Status:** Accepted
+
+**Context.** The daemon kept a detached session for four path timeouts (8 s), every path timed out
+after 1 s of silence whatever its kind, and the browser transport closed itself as soon as the
+engine reported `degraded`. A phone that spent ten seconds in the background, a tunnel blip, or a
+relay that stalled for a second on cellular therefore cost a full reconnect: `ReinClient` rebuilt
+the transport, the resume ticket was refused, a fresh Noise handshake ran, `Hello` and the
+subscribe replay ran, and any request in flight failed.
+
+**Decision.**
+
+- **Resume grace 120 s** (`SecureOptions::resume_grace`), counted from the session's last
+  authenticated record as before. Memory stays bounded: one detached session holds at most its
+  retransmit buffer (1024 records / 16 MiB) and is closed early when that fills; a device holds
+  at most four detached sessions (`max_detached_per_device`, oldest reclaimed first). An evicted
+  session's application loop is told to stop. The daemon's own path timeout rises to 5 s, above
+  every client path timeout, so the client decides when a path is dead.
+- **A refused resume says so.** A ticket the daemon no longer honours (unknown session, wrong
+  token) is answered with a new reject reason, `SessionExpired` (wire byte 5), sent only after the
+  handshake authenticated an allowed device. The engine ends the session at once
+  (`SESSION_EXPIRED_REASON`). The browser transport then starts a fresh session in place, without
+  backoff, when nobody saw it open; otherwise it closes and the next transport starts fresh. An
+  older client reads byte 5 as a generic rejection and drops its ticket, as before; an older daemon
+  just closes the socket, which the client already handled.
+- **Path timeouts by kind:** direct 1.5 s, Tailscale 3 s, relay 4 s (`path_timeout_ms` remains the
+  floor for all three). A socket that closes still fails its path at once. A handshake in flight
+  and a re-dial waiting for its socket are bounded by the 10 s establish timeout.
+- **Re-dial instead of tear down.** Once a session is established, a failed path is re-dialed with
+  `Effect::Redial`: half-jittered backoff from 250 ms to 5 s while no path is usable, to 30 s for a
+  failed standby while another path carries the session (so a better path comes back). The
+  session is `degraded`, not over: `SecureTransport` stays open, `ReinClient` keeps its session,
+  queued frames are retransmitted on the new path, and nothing is replayed. When no path is back
+  within the resume grace the engine ends the session (`RESUME_GRACE_EXPIRED_REASON`) and reports
+  `offline`. Before the first `Welcome` nothing is re-dialed: the caller owns that retry and its
+  status.
+- **`redial_now`** (wasm `redial_now`, `SecureTransport.redialNow()`, native `Client::redial_now`,
+  the optional `Transport.redialNow`) is the hook for wake, foreground and network-change events:
+  every live path is probed and must answer within 1.5 s (or its own timeout, if shorter), and
+  every failed path is re-dialed without waiting for its backoff.
+- **Each relay socket is new.** A relay re-dial mints a fresh URL (the token is refreshed when it
+  expires within 60 s) and uses a fresh `conn_id`. Mint failures are typed (`RelayMintError`:
+  `signed_out`, `network`) and become `relaySignedOut` / `relayUnreachable` when the relay was the
+  only way. A relay error `peer_offline`, `daemon_offline` or `daemon_missing` for the path's
+  `conn_id` (or with none, from an older relay) fails the relay path at once with
+  `relayHostOffline`; any other relay error is informational.
+- **Candidates follow the machine.** A direct or Tailscale re-dial reads the machine's latest
+  addresses; when its own address is no longer advertised it takes a newly advertised one of the
+  same kind. `refreshMachines` writes the active machine's addresses when they change.
+
+Rejected: re-dialing before a session exists (the client's reconnect policy and status own the
+first connection, and the engine cannot tell an unpaired device from a slow one); a resume grace
+of several minutes or unbounded (a detached session pins its retransmit buffer and keeps its
+application loop running); opening a second socket on a path while the old one is suspected dead
+(two Noise channels for one path id would need a path-generation field in the engine; replacing
+the socket is simpler and the session layer already covers the gap).
