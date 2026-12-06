@@ -4769,18 +4769,23 @@ filtering scopes after ranking (a busy project would crowd out the caller's own 
 
 Project memory must follow a repository across worktrees, clones and machines, and must not
 follow a path (two folders, one repository) or a remote URL nobody verified (anyone can name any
-remote). The key is `git:<root commit>`: `git rev-list --max-parents=0 HEAD` read in the
-workspace, lowest hash when a merged history has several roots, with the main checkout found
+remote). The key is `git:<root commit>`: `git rev-list --max-parents=0 <HEAD's commit>` read in
+the workspace, lowest hash when a merged history has several roots, with the main checkout found
 through `git rev-parse --git-common-dir`, so every linked worktree and every clone maps to one key
-on every machine. A folder that is not a repository gets `path:<blake3(host, canonical path)>`,
-which is machine-local and never synced. A repository with no commit yet gets a provisional path
-key; once the first commit exists the next resolution moves that project's memories and
-tombstones to the repository key in one transaction and keeps its exclusion switch. That move is
-decided inside the transaction against the stored row, which records what its key was derived
-from (`identity_kind`: folder, unborn, repository, local repository) and, for a repository, an
-`anchor` (the git common dir with its device, inode and birth time): only a path key recorded for
-an **unborn** repository with the same anchor moves. A plain folder replaced by a clone, or one
-unborn repository replaced by another, never moves notes.
+on every machine.
+
+**Everything else is machine-local and bound to what is at the path.** A plain folder, a
+repository with no commit yet, a shallow clone (its oldest commit is not its root) and a
+repository whose history git cannot read get `path:<blake3(host, canonical path, anchor)>`, where
+the anchor is the device, inode and birth time of the folder (or of the repository's common dir).
+Another folder or repository put at the same path is therefore another project, and **no key is
+ever moved to another**: there is no re-keying, no provisional key and nothing to migrate. When a
+repository gets its first commit it simply becomes its `git:` project; notes saved before stay on
+the folder's key, still listed on the Memory page under that folder, where the person can edit or
+delete them. The same holds for a folder that becomes a clone. A folder's exclusion switch
+likewise belongs to that folder: deleting it and creating a new one at the same path starts with
+memory on. A file system that renumbers devices across reboots would move a folder to a new key
+(the notes stay, under the old one); repositories, keyed by their root, are unaffected.
 
 Forks share a root commit and therefore share project memory. That is usually right (a fork is
 the same codebase); Settings → Memory → Projects turns memory off per project when it is not.
@@ -4790,31 +4795,47 @@ the worktree tracker (`worktrees/git.rs` `sanitize`): inherited `GIT_DIR`, `GIT_
 `GIT_COMMON_DIR`, `GIT_INDEX_FILE`, object-store, namespace, ceiling, shallow-file and config
 variables are removed, and `--no-replace-objects`, `GIT_NO_REPLACE_OBJECTS=1` and an empty
 `GIT_GRAFT_FILE` stop a replacement ref or graft from splicing another history under `HEAD` (and
-so borrowing that history's root). A shallow clone's oldest commit is not its root, so it gets a
-machine-local path key instead of a guess, and so does a repository whose history git cannot
-read; the log says why. The key is an identity, not a secret: anyone holding a copy of a
-repository's history can build a workspace with its root, which is what "forks share memory"
+so borrowing that history's root). The key is an identity, not a secret: anyone holding a copy of
+a repository's history can build a workspace with its root, which is what "forks share memory"
 already means.
 
 Resolving runs `git`, so it never runs on a turn's path beyond the cache: the daemon warms a
 workspace when its harness session starts (and every known workspace at startup or when memory is
-turned on), and the first prompt either finds it cached or waits for the resolution already in
-flight, inside the same 150 ms memory deadline (ADR-085).
+turned on), and the first prompt either finds it cached or waits for the resolution in flight,
+inside the same 150 ms memory deadline (ADR-085).
 
-**A cached identity is revalidated on every use, without git.** It carries a fingerprint of what it
-was derived from, taken before git ran: the workspace folder's and its `.git` entry's file identity
-(device, inode, birth time), the common dir's, and for an unborn repository whether `HEAD`'s branch
-exists yet (read from the ref files). A session start, a tool call and an injection each check it
-(a few `stat` calls); if it no longer holds or cannot be read, that use gets **no** project
-(personal, thread and machine memory still work) and the path is resolved again off the turn's
-path. A checkout replaced at the same path by an unrelated repository therefore never receives
-the previous repository's memory, and an unborn repository's first commit is noticed on the next
-use instead of after a timer. A folder's path key is also re-resolved after two minutes, since a
-parent folder can become a repository without anything at the workspace changing.
+**The cache is keyed by what the key depends on.** An identity carries a fingerprint: the
+workspace's and its `.git` entry's file identities, and for a repository the common dir's file
+identity (its anchor), the commit `HEAD` names (read from the ref files and `packed-refs`, or with
+`git rev-parse` for a reftable repository) and whether it is shallow. Every use (a session start,
+a tool call, an injection) checks it. When it holds, the cached key is used. When only `HEAD`
+moved, one hardened `git merge-base --is-ancestor <cached root> <new HEAD>` keeps the key or
+resolves again (a branch with unrelated history is another project). Anything else (the checkout
+replaced, a folder turned into a repository, a first commit, a shallow clone deepened) resolves
+from scratch. A history that later merges in an older unrelated root keeps the root it was
+resolved with until it is resolved from scratch. A folder's key is also resolved again after two
+minutes, since a parent folder can become a repository without anything at the workspace
+changing.
+
+**A use whose project is not known gets no memory at all.** While a workspace is being resolved
+(or revalidated), or when resolving failed (the folder is gone, git failed, the checkout kept
+changing while it was read), that turn gets no block of any scope and the thread's memory tools
+are absent; the wait is bounded by the turn's deadline (two seconds for a tool call). Exclusion is
+decided only from a resolved key, so it cannot be skipped by not knowing which project a thread is
+in. A prepared block carries the identity it was read for, and the final check before the prompt
+write and before Claude's native instructions re-checks that fingerprint with the settings epoch
+and the store generation: a checkout replaced (or `HEAD` moved) in between means no block, and a
+fresh Claude session is restarted without its instructions.
+
+`memory_projects` keeps two columns from an earlier draft of this decision (`identity_kind`,
+`anchor`, migration 0002) that nothing reads or writes; they stay because a migration that already
+ran on a development database cannot be removed or edited.
 
 Rejected: the remote URL (unverified, absent for local repositories, different per fork and per
-protocol); the path (breaks across worktrees and machines); a random id stored in `.git` (a clone
-would not have it).
+protocol); the path alone (breaks across worktrees and machines, and a replacement at the path
+would inherit the old notes); a random id stored in `.git` (a clone would not have it); moving a
+folder's notes to the repository that appears there (every way to decide "the same repository"
+had another edge case; keeping keys fixed removes the class).
 
 ## ADR-085: Memory reaches a turn as framed data, before the claim, under a deadline
 
@@ -4860,7 +4881,8 @@ handed over (the prompt write, and the native session spec): memory must still b
 service's settings epoch unchanged (it moves on with any settings change) and the store's content
 generation unchanged. The generation moves on with every committed write to `memory.db` that can
 change a block (ADR-083's `WriteTx`): an edit, delete, archive, review, an agent's write, a thread
-or project switch, a re-key, retention. Nothing has to remember to invalidate: committing does it.
+or project switch, retention. Nothing has to remember to invalidate: committing does it. The block
+also carries the project identity it was read for, and its fingerprint must still hold (ADR-084).
 Injection rows and the session's dedupe set are written only after the harness took the block
 (the prompt write returned `Ok`); a refused write (`NotSent`) or a failed one leaves nothing to
 roll back, and the next prompt carries what the session never got.

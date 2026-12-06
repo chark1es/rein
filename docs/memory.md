@@ -39,17 +39,23 @@ the machine only inside a turn, as part of what the harness sends its model prov
 | Thread (`thread:<id>`) | that thread, and its subagents read-only (they change only their own) | Thread note |
 | This machine (`machine:<host>`) | threads on this machine | Personal, Experience |
 
-A project's key is `git:<root commit>` for a repository and a machine-local `path:<hash>` for a
-plain folder. A shallow clone has no root commit to go by, so it also gets a machine-local key
-(the daemon log says so). Git runs with replacement refs, grafts and inherited `GIT_DIR`-style
-variables ignored, so none of them can make a workspace look like another project. Forks share a root commit and therefore project memory; turn memory off for a
-project in Settings → Memory → Projects when that is wrong.
+A project's key is `git:<root commit>` for a repository, the same in every worktree and clone on
+every machine. Anything without a usable root (a plain folder, a repository with no commit yet, a
+shallow clone, unreadable history) gets a machine-local `path:` key bound to that folder or
+repository itself, so another checkout put at the same path is another project and never sees the
+old notes (the daemon log says when a repository got a local key). Keys never move: when a
+repository gets its first commit it becomes its `git:` project, and notes saved before stay under
+the folder on the Memory page, where you can edit or delete them. Git runs with replacement refs,
+grafts and inherited `GIT_DIR`-style variables ignored, so none of them can make a workspace look
+like another project. Forks share a root commit and therefore project memory; turn memory off for
+a project in Settings → Memory → Projects when that is wrong.
 
-A workspace's key is cached, and checked before every use without running git: if the checkout at
-that path was replaced (another repository cloned there, a folder turned into a clone), the turn or
-tool call gets no project memory (personal, thread and machine memory still work) and the path is
-resolved again. Notes on a folder's key never move to a repository that later appears there; only
-a repository's own first commit moves the notes it gathered while it had none.
+A workspace's key is cached together with what it was derived from (the folder, the repository,
+the commit `HEAD` names), checked before every use and again right before a block goes out. A new
+commit keeps the key after one quick ancestry check; a branch with unrelated history, a replaced
+checkout or a first commit resolve it again. While a workspace's project is not known (being
+resolved, or it could not be), its threads get **no** memory: no block of any scope and no memory
+tools.
 
 Thread notes of a settled thread are removed after the retention days (default 7). Optionally,
 agent notes nobody found useful and nobody changed are archived after 30, 90 or 180 days.
@@ -98,8 +104,8 @@ and the last problem. If Claude's instructions file cannot be written, Claude st
 the failure is counted, and the first prompt carries the core tier instead.
 
 A block is checked again as it goes out: if you turned memory off (in Labs, for the thread or for
-the project), or any memory changed (an edit, a delete, an archive, a review, an agent's note,
-retention) after it was read, it is not sent. Only a block the
+the project), any memory changed (an edit, a delete, an archive, a review, an agent's note,
+retention), or the checkout at the workspace changed after it was read, it is not sent. Only a block the
 harness accepted counts as sent; a refused write leaves the session free to get it next time.
 
 The thread footer shows **Memory n**: the notes the current session received. Its popover lists
@@ -181,7 +187,8 @@ memory at all.
   search and hostile queries, scope filtering before ranking, tombstones, bulk delete, paging,
   concurrent writes, ranking orderings (injection counts never raise rank), budgets, the
   renderer's escaping, secret refusal and project identity (replace refs, grafts, inherited git
-  variables, shallow clones); agent writes authorized in the transaction (a child cannot change
+  variables, shallow clones, a checkout replaced at the same path, a first commit, a branch with
+  unrelated history); agent writes authorized in the transaction (a child cannot change
   its parent's notes, a pin or delete between read and write wins, identical concurrent writes
   save one), field-level proposals that never revert a later edit, credentials in every stored
   text, and deletion removing the suggestions about a memory.
@@ -194,6 +201,9 @@ memory at all.
   memory before the handoff after a switch; turning memory off for a thread or a project; a block
   read before Labs went off is not sent; Claude's instructions-file failure is counted and the
   prompt carries the block; a refused write is not recorded; a subagent cannot change its
-  parent's notes; credentials in feedback notes and reasons are refused.
+  parent's notes; credentials in feedback notes and reasons are refused; a checkout replaced
+  between retrieval and the write sends no block; a thread whose project is not known gets no
+  memory and no tools; an excluded project cloned again at its path gets nothing while it is
+  resolved again.
 - `cargo test -p rein-daemon --test mcp_server outside_agents_read_personal_memory`: outside agents.
 - `apps/ui/src/features/memory/Memory.dom.test.tsx`: the page, detail, review, popover and settings.
