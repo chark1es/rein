@@ -46,16 +46,96 @@ pub fn default_addr() -> SocketAddr {
     SocketAddr::from(([0, 0, 0, 0], 8080))
 }
 
-/// Serves the relay until the process is stopped.
+/// Serves the relay until the process receives SIGTERM or SIGINT, then
+/// shuts down gracefully (see [`serve_until`]).
 pub async fn serve(addr: SocketAddr, state: AppState) -> std::io::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(%addr, "rein-connect listening");
+    serve_until(listener, state, stop_signal()).await
+}
+
+/// Serves the relay on `listener` until `stop` resolves, then shuts down
+/// gracefully (ADR-089):
+///
+/// 1. the listener stops accepting and new `/relay` upgrades are refused;
+/// 2. every relay WebSocket is closed with code 1012 and reason
+///    `relay_restarting`, which tells daemons and apps to reconnect within a
+///    few seconds without counting a failure;
+/// 3. the relay waits up to [`relay::DRAIN_TIMEOUT`] for sockets to finish
+///    their cleanup (presence rows, audit) and for HTTP requests in flight,
+///    then returns.
+pub async fn serve_until(
+    listener: tokio::net::TcpListener,
+    state: AppState,
+    stop: impl std::future::Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
     let _sweep = retention::spawn(state.store.clone(), state.config.clone());
-    axum::serve(
-        listener,
-        router(state).into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .await
+    let relay = state.relay.clone();
+    let (accepting, mut stop_accepting) = tokio::sync::watch::channel(false);
+    let app = router(state).into_make_service_with_connect_info::<SocketAddr>();
+    let mut server = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = stop_accepting.wait_for(|stop| *stop).await;
+            })
+            .await
+    });
+    tokio::select! {
+        result = &mut server => return flatten(result),
+        () = stop => {}
+    }
+    tracing::info!(
+        sockets = relay.open_sockets(),
+        "rein-connect stopping: closing relay sockets and draining"
+    );
+    relay.begin_shutdown();
+    let _ = accepting.send(true);
+    let drained = tokio::time::timeout(relay::DRAIN_TIMEOUT, async {
+        relay.drained().await;
+        let _ = (&mut server).await;
+    })
+    .await;
+    if drained.is_err() {
+        tracing::warn!(
+            sockets = relay.open_sockets(),
+            "rein-connect drain timed out; exiting anyway"
+        );
+        server.abort();
+    } else {
+        tracing::info!("rein-connect drained");
+    }
+    Ok(())
+}
+
+fn flatten(
+    result: std::result::Result<std::io::Result<()>, tokio::task::JoinError>,
+) -> std::io::Result<()> {
+    result.map_err(std::io::Error::other)?
+}
+
+/// Resolves on SIGTERM (what Docker and Coolify send) or SIGINT (Ctrl-C).
+pub async fn stop_signal() {
+    let interrupt = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "cannot listen for SIGTERM");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        () = interrupt => tracing::info!("SIGINT received"),
+        () = terminate => tracing::info!("SIGTERM received"),
+    }
 }
 
 #[cfg(test)]

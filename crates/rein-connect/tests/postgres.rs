@@ -527,7 +527,7 @@ async fn secrets_audit_hosts_and_device_revocation_work_through_the_store() {
 
     let machines = state
         .store
-        .machines(daemon.user.id, &std::collections::HashSet::new())
+        .machines(daemon.user.id, &std::collections::HashMap::new())
         .await
         .unwrap();
     assert!(machines.iter().any(|row| row.id == machine.id.to_string()));
@@ -1407,7 +1407,7 @@ async fn a_relay_guest_link_keeps_its_cookie_and_carries_a_large_upload() {
     let daemon = actor(&state, ConnectDeviceKind::Daemon, Some("guest-machine")).await;
     let machine = state
         .store
-        .machines(daemon.user.id, &std::collections::HashSet::new())
+        .machines(daemon.user.id, &std::collections::HashMap::new())
         .await
         .expect("machines")
         .into_iter()
@@ -3418,7 +3418,7 @@ async fn a_failed_guest_proxy_leaves_no_waiter_and_no_body() {
     let daemon = actor(&state, ConnectDeviceKind::Daemon, Some("guest-failure-a")).await;
     let machine = state
         .store
-        .machines(daemon.user.id, &std::collections::HashSet::new())
+        .machines(daemon.user.id, &std::collections::HashMap::new())
         .await
         .expect("machines")
         .into_iter()
@@ -3463,7 +3463,7 @@ async fn a_failed_guest_proxy_leaves_no_waiter_and_no_body() {
     let daemon = actor(&state, ConnectDeviceKind::Daemon, Some("guest-failure-b")).await;
     let machine = state
         .store
-        .machines(daemon.user.id, &std::collections::HashSet::new())
+        .machines(daemon.user.id, &std::collections::HashMap::new())
         .await
         .expect("machines")
         .into_iter()
@@ -3801,7 +3801,7 @@ async fn a_cancelled_page_fetch_leaves_no_waiter() {
     let daemon = actor(&state, ConnectDeviceKind::Daemon, Some("guest-page-cancel")).await;
     let machine = state
         .store
-        .machines(daemon.user.id, &std::collections::HashSet::new())
+        .machines(daemon.user.id, &std::collections::HashMap::new())
         .await
         .expect("machines")
         .into_iter()
@@ -4675,7 +4675,7 @@ async fn fill_account(state: &AppState, daemon: &Actor, phone: &Actor, marker: &
     .unwrap();
     state
         .store
-        .set_presence(daemon.device.id, user, Some(machine_id), true)
+        .set_presence(daemon.device.id, user, Some(machine_id), true, Utc::now())
         .await
         .unwrap();
     state

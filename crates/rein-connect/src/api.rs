@@ -1541,7 +1541,7 @@ async fn list_machines(
     authed: Authed,
     Query(query): Query<MachineListQuery>,
 ) -> Result<(HeaderMap, Json<Vec<MachineSummary>>)> {
-    let online: HashSet<Uuid> = state.relay.online_machines(authed.user.id).await;
+    let online = state.relay.online_machines(authed.user.id).await;
     let mut machines = state.store.machines(authed.user.id, &online).await?;
     if query.linked {
         // A device may see every machine on the account, but only the ones it
@@ -1657,21 +1657,30 @@ async fn set_host_enabled(
         )
         .await
         .ok();
-    let online = state.relay.machine_online(machine_id).await;
-    let last_seen = match machine.daemon_device_id {
-        Some(device_id) => state
-            .store
-            .device(device_id)
-            .await
-            .ok()
-            .and_then(|device| device.last_seen),
-        None => None,
+    let online_since = state.relay.machine_online_since(machine_id).await;
+    let (last_seen, last_seen_at) = match machine.daemon_device_id {
+        Some(device_id) => (
+            state
+                .store
+                .device(device_id)
+                .await
+                .ok()
+                .and_then(|device| device.last_seen),
+            state.store.presence_last_seen(device_id).await.ok().flatten(),
+        ),
+        None => (None, None),
     };
     state
         .relay
         .broadcast_presence(
             authed.user.id,
-            crate::store::presence_update(machine_id, online, last_seen),
+            crate::store::presence_update(
+                machine_id,
+                online_since.is_some(),
+                last_seen,
+                last_seen_at,
+                online_since,
+            ),
         )
         .await;
     Ok(Json(row.to_wire()))
