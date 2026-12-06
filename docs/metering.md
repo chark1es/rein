@@ -146,6 +146,38 @@ web, phone) sees the same ones. `GetUsagePrices` answers with both:
 Hidden models do not touch account limits: a provider's per-model window
 (`seven_day:<model>`) is an account fact, not a ledger row, and stays shown.
 
+### Merged models
+
+`meter_model_merges` maps model ids to the name of one "By model" row, so the
+same model reached through different routes (`claude-opus-5-5`,
+`cliproxy/claude-opus-5-5`, `opencode-go/claude-opus-5-5`) can be counted as
+one (ADR-084). `GetUsagePrices` reports them as `merged` (member id → row
+name, every member listed, the one named after the row included), and
+`SetUsageModelMerges` changes them (`admin` scope; `hello.usage_model_merges`).
+
+- **Rules.** The daemon checks a change as a whole, then saves it in one
+  transaction: ids and names are trimmed and checked like a price's model id;
+  `unknown` (turns with no model) is never merged or used as a name; a row may
+  not be named after a model that is in another row; a model that ran under a
+  row's name joins that row; a row left with fewer than two models is
+  dissolved. Renaming a row sets every member to the new name.
+- **Report.** Only a `GetUsage` with `merge_models: true` merges, and only its
+  model groups and series. Rows are mapped before anything is summed, so a
+  merged row's `tps` and `ttft_ms` are means over every member's turns, and
+  the totals are the same as unmerged. The report says which merges it applied
+  in `merged`. The Usage page is the only caller that asks; the thread usage
+  line, budgets, sync and the rest keep exact ids.
+- **Page.** A row's menu has *Merge with…* (pick models, name the row after
+  one of them or a name of your own). A merged row shows "· N models" with the
+  members in its tooltip; its menu renames, merges more, unmerges, hides every
+  member at once, and lists each member with its own custom price and *Remove
+  from this row*. Its cost opens the price editor for every model. Merging and
+  unmerging offer Undo, bound to the machine like a hide. Custom prices stay
+  per exact id, and a "custom price" marker shows when any member has one.
+  Hidden models are matched by exact id; a merged row is hidden only when
+  every member is. An older daemon sends no `merged` and the page offers no
+  merging. Account limits are never merged.
+
 ## Limits and resets
 
 A harness limit becomes a `LimitHit` with the harness, provider/account, model,

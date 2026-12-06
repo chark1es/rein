@@ -5,6 +5,17 @@ All notable changes to rein are recorded here. The format follows
 
 ## Unreleased
 
+### Added
+
+- **Merge models on the Usage page.** The same model reached through different routes
+  (`claude-opus-5-5`, `cliproxy/claude-opus-5-5`, `opencode-go/claude-opus-5-5`) can be one row
+  under By model: a row's menu has *Merge with…*, where you pick the models and name the row after
+  one of them or a name of your own. A merged row says how many models it holds and can be renamed,
+  unmerged, or have a model taken out; merging and unmerging offer Undo. Merging is only a view:
+  totals, tokens per second and first-token times stay exact, custom prices stay per model, and
+  account limits are not merged. Merges are kept on the computer, so every device connected to it
+  sees the same rows; an older daemon offers no merging (ADR-084).
+
 ### Changed
 
 - **The phone app opens on home, like T3 Code's.** It no longer asks for a daemon URL and access

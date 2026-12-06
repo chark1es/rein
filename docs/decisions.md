@@ -4871,3 +4871,42 @@ release builds behind a disclosure (it invites a pairing path that has no host a
 check); a sheet for Add a computer (no deep-link target, no back gesture); saving an unpaired
 computer as the one in use and letting the relay refuse it (the phone reported success and never
 reached host approval).
+
+## ADR-084: Merging models on the Usage page is a view, kept on the machine
+
+**Status:** Accepted
+
+The same model reaches the ledger under several ids, one per route (`claude-opus-5-5`,
+`cliproxy/claude-opus-5-5`, `opencode-go/claude-opus-5-5`), and the "By model" table listed each
+on its own. People wanted to count them as one row.
+
+- **The person picks the models.** *Merge with…* on a row chooses the models and names the row
+  after one of their ids or a name of their own. `meter_model_merges` maps every member id to its
+  row's name, a member whose id is the name included, beside `meter_hidden_models` (ADR-074); it
+  travels in `UsagePrices.merged` and changes with `SetUsageModelMerges` (admin scope), gated by
+  `hello.usage_model_merges`. Every device on that daemon sees the same rows.
+- **The daemon checks the whole set.** Ids and names are trimmed and checked like a price's model
+  id; `unknown` (turns with no model) is never merged; a row may not be named after a model that
+  is in another row (no chains); a model that ran under a row's name joins that row, since its
+  turns would land there by name anyway; a row left with fewer than two models is dissolved.
+  Renaming sets every member to the new name.
+- **The daemon merges the report, and only when asked.** `GetUsage` takes an opt-in
+  `merge_models`; with it, model groups and series count each member in its row, on the rows
+  before any sum, so a merged row's tokens per second and first-token time are means over every
+  member's turns. Only the Usage page asks. The thread usage line, sync, budget checks and every
+  other report keep exact ids, so nothing that matches a model id by name (prices, failover,
+  limits) is surprised. The report echoes the merges it applied (`UsageReport.merged`), and the
+  page labels rows from that, so a row's name and members always describe the numbers in it even
+  when the prices were read before another device changed the merges.
+- **Totals and prices do not change.** Merging is a view: the stat strip and every total are the
+  same merged or not, and custom prices stay per exact model id (a merged row's menu edits each
+  member's own). Hidden models are still filtered by exact id; a merged row is hidden only when
+  every member is, and hiding it hides every member in one change.
+- **Limits are not merged.** A provider's per-model window (`seven_day:<model>`) is a quota the
+  provider keeps for that id; adding windows together would show a limit no provider enforces.
+
+Rejected: folding ids automatically by prefix (`cliproxy/`, `opencode-go/`), which guesses wrong
+for aliases and gives no way out; summing rows in the client, which cannot rebuild a mean over
+turns from per-row means and would make the page disagree with the daemon's own report; merging
+account-limit windows (see above); merging every report by default, which would change the ids
+that prices, failover and sync rely on.
