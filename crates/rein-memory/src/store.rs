@@ -27,7 +27,7 @@ use crate::search::FtsQuery;
 
 mod authorized;
 
-pub use authorized::{Feedback, WriteAuthority, WriteOutcome};
+pub use authorized::{Feedback, Review, Reviewed, WriteAuthority, WriteOutcome};
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
@@ -211,6 +211,21 @@ impl Change {
     fn touches_content(&self) -> bool {
         self.title.is_some() || self.body.is_some()
     }
+
+    /// Whether nothing but the title and the body changes.
+    pub fn only_title_and_body(&self) -> bool {
+        self.category.is_none()
+            && self.tags.is_none()
+            && self.importance.is_none()
+            && self.priority.is_none()
+            && self.verification.is_none()
+            && self.status.is_none()
+            && self.pinned.is_none()
+            && self.proposal.is_none()
+            && self.origin.is_none()
+            && self.add_useful == 0
+            && self.add_not_useful == 0
+    }
 }
 
 /// One memory handed to a turn, before it is stored.
@@ -251,6 +266,10 @@ pub struct ProjectRow {
     pub root_commit: Option<String>,
     /// Excluded from memory.
     pub excluded: bool,
+    /// What the key was derived from (`None` for a row an older build wrote).
+    pub kind: Option<crate::project::IdentityKind>,
+    /// The repository's common dir and its file identity, for a repository.
+    pub anchor: Option<String>,
 }
 
 /// Which memories a bulk delete removes.
@@ -288,9 +307,56 @@ pub struct MemoryStore {
     /// deferred transactions that both read and then try to write deadlock
     /// into `SQLITE_BUSY`, so writers queue here instead.
     writer: std::sync::Arc<tokio::sync::Mutex<()>>,
+    /// Moves on with every committed write that can change what a prepared
+    /// memory block holds. See [`WriteTx`].
+    generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// A test's hold on the next agent write.
     #[cfg(test)]
     pause: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<authorized::WritePause>>>>,
+}
+
+/// The only way into a write: the writer lock and one SQLite transaction.
+///
+/// Every store mutation begins here ([`MemoryStore::begin_write`]) and ends
+/// in [`WriteTx::commit`], which moves the store's content generation on.
+/// A memory block prepared for a turn remembers the generation it was read
+/// under and is not sent once it moved, so a new write path cannot forget to
+/// invalidate prepared blocks: committing does it. Only writes that never
+/// change what a block holds (injection counts, read times, project rows)
+/// commit with [`WriteTx::commit_bookkeeping`], and say so where they do.
+pub(crate) struct WriteTx<'s> {
+    tx: sqlx::Transaction<'static, Sqlite>,
+    generation: &'s std::sync::atomic::AtomicU64,
+    _writer: tokio::sync::MutexGuard<'s, ()>,
+}
+
+impl WriteTx<'_> {
+    /// Commits a change to memory content, scope, status or who receives it.
+    pub(crate) async fn commit(self) -> Result<(), MemoryError> {
+        self.tx.commit().await.map_err(store_error)?;
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Commits bookkeeping that no prepared block depends on.
+    pub(crate) async fn commit_bookkeeping(self) -> Result<(), MemoryError> {
+        self.tx.commit().await.map_err(store_error)
+    }
+}
+
+impl std::ops::Deref for WriteTx<'_> {
+    type Target = sqlx::Transaction<'static, Sqlite>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.tx
+    }
+}
+
+impl std::ops::DerefMut for WriteTx<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.tx
+    }
 }
 
 pub(crate) fn ts(at: DateTime<Utc>) -> String {
@@ -508,6 +574,7 @@ impl MemoryStore {
             pool,
             path: Some(path.to_path_buf()),
             writer: std::sync::Arc::default(),
+            generation: std::sync::Arc::default(),
             #[cfg(test)]
             pause: std::sync::Arc::default(),
         })
@@ -528,6 +595,7 @@ impl MemoryStore {
             pool,
             path: None,
             writer: std::sync::Arc::default(),
+            generation: std::sync::Arc::default(),
             #[cfg(test)]
             pause: std::sync::Arc::default(),
         })
@@ -536,6 +604,23 @@ impl MemoryStore {
     /// Closes the pool.
     pub async fn close(&self) {
         self.pool.close().await;
+    }
+
+    /// Takes the writer lock and opens the write transaction.
+    pub(crate) async fn begin_write(&self) -> Result<WriteTx<'_>, MemoryError> {
+        let writer = self.writer.lock().await;
+        let tx = self.pool.begin().await.map_err(store_error)?;
+        Ok(WriteTx {
+            tx,
+            generation: &self.generation,
+            _writer: writer,
+        })
+    }
+
+    /// The content generation: it moves on with every committed write that
+    /// can change what a prepared memory block holds.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Inserts a memory and its first revision, as the person or rein.
@@ -548,10 +633,9 @@ impl MemoryStore {
         actor: &Actor,
         reason: &str,
     ) -> Result<Memory, MemoryError> {
-        let _writer = self.writer.lock().await;
-        let mut tx = self.pool.begin().await.map_err(store_error)?;
+        let mut tx = self.begin_write().await?;
         let memory = Self::insert_in(&mut tx, new, actor, reason).await?;
-        tx.commit().await.map_err(store_error)?;
+        tx.commit().await?;
         Ok(memory)
     }
 
@@ -697,10 +781,9 @@ impl MemoryStore {
         reason: &str,
         expected_revision: Option<u32>,
     ) -> Result<Memory, MemoryError> {
-        let _writer = self.writer.lock().await;
-        let mut tx = self.pool.begin().await.map_err(store_error)?;
+        let mut tx = self.begin_write().await?;
         let memory = Self::update_in(&mut tx, id, change, actor, reason, expected_revision).await?;
-        tx.commit().await.map_err(store_error)?;
+        tx.commit().await?;
         Ok(memory)
     }
 
@@ -811,40 +894,60 @@ impl MemoryStore {
     /// Deletes one memory with its evidence and revisions, and writes a
     /// tombstone, in one transaction. Returns the memory as it was.
     pub async fn delete(&self, id: &MemoryId, actor: &Actor) -> Result<Memory, MemoryError> {
-        let _writer = self.writer.lock().await;
-        let mut tx = self.pool.begin().await.map_err(store_error)?;
-        let row = sqlx::query(&format!("SELECT {COLUMNS} FROM memories m WHERE m.id = ?"))
-            .bind(id.as_str())
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(store_error)?
-            .ok_or_else(|| MemoryError::NotFound(id.clone()))?;
-        let (memory, hash) = row_to_memory(&row)?;
-        Self::delete_rows(&mut tx, &memory, &hash, actor, true).await?;
-        tx.commit().await.map_err(store_error)?;
-        Ok(memory)
+        self.delete_checked(id, actor, |_| Ok(true))
+            .await?
+            .ok_or_else(|| MemoryError::NotFound(id.clone()))
     }
 
-    /// Removes a suggestion without a trace (accepting a proposal folds it
-    /// into its target).
-    pub async fn discard(
+    /// Deletes one memory only if `check`, run on the row as it is inside the
+    /// write transaction, still says so: `Ok(false)` leaves it (`None`), an
+    /// error refuses. A background task (retention) decides on a list it read
+    /// earlier; the row may have been edited, pinned or restored since, and
+    /// this is where that is seen.
+    pub async fn delete_checked(
         &self,
         id: &MemoryId,
-        tombstone: bool,
         actor: &Actor,
-    ) -> Result<(), MemoryError> {
-        let _writer = self.writer.lock().await;
-        let mut tx = self.pool.begin().await.map_err(store_error)?;
+        check: impl FnOnce(&Memory) -> Result<bool, MemoryError>,
+    ) -> Result<Option<Memory>, MemoryError> {
+        let mut tx = self.begin_write().await?;
         let row = sqlx::query(&format!("SELECT {COLUMNS} FROM memories m WHERE m.id = ?"))
             .bind(id.as_str())
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut **tx)
             .await
             .map_err(store_error)?
             .ok_or_else(|| MemoryError::NotFound(id.clone()))?;
         let (memory, hash) = row_to_memory(&row)?;
-        Self::delete_rows(&mut tx, &memory, &hash, actor, tombstone).await?;
-        tx.commit().await.map_err(store_error)?;
-        Ok(())
+        if !check(&memory)? {
+            return Ok(None);
+        }
+        Self::delete_rows(&mut tx, &memory, &hash, actor, true).await?;
+        tx.commit().await?;
+        Ok(Some(memory))
+    }
+
+    /// Applies a change only if `check`, run on the row as it is inside the
+    /// write transaction, returns one (with the reason for the revision log).
+    /// `Ok(None)` changes nothing and returns the row as it is; an error
+    /// refuses. Every person-side flag change (pin, archive, restore) and
+    /// retention's archive decide here, against the row they change.
+    pub async fn update_checked(
+        &self,
+        id: &MemoryId,
+        actor: &Actor,
+        check: impl FnOnce(&Memory) -> Result<Option<(Change, String)>, MemoryError>,
+    ) -> Result<(Memory, bool), MemoryError> {
+        let mut tx = self.begin_write().await?;
+        let current = Self::read_in(&mut tx, id)
+            .await?
+            .ok_or_else(|| MemoryError::NotFound(id.clone()))?;
+        let Some((change, reason)) = check(&current)? else {
+            return Ok((current, false));
+        };
+        let memory =
+            Self::update_in(&mut tx, id, change, actor, &reason, Some(current.revision)).await?;
+        tx.commit().await?;
+        Ok((memory, true))
     }
 
     /// Removes one memory and everything that carries its text: evidence,
@@ -909,8 +1012,7 @@ impl MemoryStore {
         scope: &DeleteScope,
         actor: &Actor,
     ) -> Result<Vec<MemoryId>, MemoryError> {
-        let _writer = self.writer.lock().await;
-        let mut tx = self.pool.begin().await.map_err(store_error)?;
+        let mut tx = self.begin_write().await?;
         let mut builder: QueryBuilder<'_, Sqlite> =
             QueryBuilder::new(format!("SELECT {COLUMNS} FROM memories m WHERE 1"));
         match scope {
@@ -927,7 +1029,7 @@ impl MemoryStore {
         }
         let rows = builder
             .build()
-            .fetch_all(&mut *tx)
+            .fetch_all(&mut **tx)
             .await
             .map_err(store_error)?;
         let mut ids = Vec::with_capacity(rows.len());
@@ -936,7 +1038,7 @@ impl MemoryStore {
             Self::delete_rows(&mut tx, &memory, &hash, actor, true).await?;
             ids.push(memory.id);
         }
-        tx.commit().await.map_err(store_error)?;
+        tx.commit().await?;
         Ok(ids)
     }
 
@@ -1180,13 +1282,32 @@ impl MemoryStore {
     }
 
     /// Stores injection rows and counts them on their memories.
+    ///
+    /// Recording runs after the harness took the block, on its own task, so
+    /// a delete can commit in between. Each row checks, inside this write
+    /// transaction, that its memory still exists: a deleted memory keeps an
+    /// id-only audit row (no reasons, which can quote its words) and is not
+    /// counted.
     pub async fn record_injections(&self, records: &[InjectionRecord]) -> Result<(), MemoryError> {
         if records.is_empty() {
             return Ok(());
         }
-        let _writer = self.writer.lock().await;
-        let mut tx = self.pool.begin().await.map_err(store_error)?;
+        let mut tx = self.begin_write().await?;
         for record in records {
+            let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM memories WHERE id = ?")
+                .bind(record.memory_id.as_str())
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(store_error)?;
+            let reasons: Vec<&String> = if exists.is_some() {
+                record
+                    .reasons
+                    .iter()
+                    .filter(|reason| crate::secrets::detect(reason).is_none())
+                    .collect()
+            } else {
+                Vec::new()
+            };
             sqlx::query(
                 "INSERT INTO memory_injections (thread_id, session_key, memory_id, revision, tier, \
                  delivery, tokens, reason_json, turn_id, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -1198,33 +1319,26 @@ impl MemoryStore {
             .bind(record.tier.as_str())
             .bind(record.delivery.as_str())
             .bind(i64::from(record.tokens))
-            .bind(
-                serde_json::to_string(
-                    &record
-                        .reasons
-                        .iter()
-                        .filter(|reason| crate::secrets::detect(reason).is_none())
-                        .collect::<Vec<_>>(),
-                )
-                .unwrap_or_else(|_| "[]".into()),
-            )
+            .bind(serde_json::to_string(&reasons).unwrap_or_else(|_| "[]".into()))
             .bind(record.turn_id.as_ref().map(|id| id.as_str().to_owned()))
             .bind(ts(record.at))
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await
             .map_err(store_error)?;
-            sqlx::query(
-                "UPDATE memories SET injected_count = injected_count + 1, last_accessed_at = ? \
-                 WHERE id = ?",
-            )
-            .bind(ts(record.at))
-            .bind(record.memory_id.as_str())
-            .execute(&mut *tx)
-            .await
-            .map_err(store_error)?;
+            if exists.is_some() {
+                sqlx::query(
+                    "UPDATE memories SET injected_count = injected_count + 1, \
+                     last_accessed_at = ? WHERE id = ?",
+                )
+                .bind(ts(record.at))
+                .bind(record.memory_id.as_str())
+                .execute(&mut **tx)
+                .await
+                .map_err(store_error)?;
+            }
         }
-        tx.commit().await.map_err(store_error)?;
-        Ok(())
+        // Counts and read times never change what a block holds or ranks.
+        tx.commit_bookkeeping().await
     }
 
     /// Injection rows of one thread, newest first, with the memory's current
@@ -1315,17 +1429,18 @@ impl MemoryStore {
 
     /// Marks memories read now (never raises rank).
     pub async fn touch(&self, ids: &[MemoryId]) -> Result<(), MemoryError> {
-        let _writer = self.writer.lock().await;
+        let mut tx = self.begin_write().await?;
         let now = ts(Utc::now());
         for id in ids {
             sqlx::query("UPDATE memories SET last_accessed_at = ? WHERE id = ?")
                 .bind(&now)
                 .bind(id.as_str())
-                .execute(&self.pool)
+                .execute(&mut **tx)
                 .await
                 .map_err(store_error)?;
         }
-        Ok(())
+        // A read time never raises rank or changes a block.
+        tx.commit_bookkeeping().await
     }
 
     /// Whether memory is turned off for a thread.
@@ -1345,27 +1460,41 @@ impl MemoryStore {
         thread_id: &ThreadId,
         disabled: bool,
     ) -> Result<(), MemoryError> {
-        let _writer = self.writer.lock().await;
+        let mut tx = self.begin_write().await?;
         sqlx::query(
             "INSERT INTO memory_thread_settings (thread_id, disabled) VALUES (?, ?) \
              ON CONFLICT(thread_id) DO UPDATE SET disabled = excluded.disabled",
         )
         .bind(thread_id.as_str())
         .bind(i64::from(u8::from(disabled)))
-        .execute(&self.pool)
+        .execute(&mut **tx)
         .await
         .map_err(store_error)?;
-        Ok(())
+        // Who receives memory changed.
+        tx.commit().await
     }
 
     /// Records a resolved project, keeping its exclusion switch.
     pub async fn upsert_project(&self, row: &ProjectRow, host: &str) -> Result<(), MemoryError> {
-        let _writer = self.writer.lock().await;
+        let mut tx = self.begin_write().await?;
+        Self::upsert_project_in(&mut tx, row, host).await?;
+        // A project row names a project; it does not change what any
+        // block holds (the exclusion switch is kept, not written).
+        tx.commit_bookkeeping().await
+    }
+
+    async fn upsert_project_in(
+        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        row: &ProjectRow,
+        host: &str,
+    ) -> Result<(), MemoryError> {
         sqlx::query(
             "INSERT INTO memory_projects (project_key, display_name, last_path, root_commit, \
-             host, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(project_key) DO UPDATE SET \
+             host, identity_kind, anchor, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT(project_key) DO UPDATE SET \
              display_name = excluded.display_name, last_path = excluded.last_path, \
              root_commit = excluded.root_commit, host = excluded.host, \
+             identity_kind = excluded.identity_kind, anchor = excluded.anchor, \
              updated_at = excluded.updated_at",
         )
         .bind(&row.key)
@@ -1373,17 +1502,35 @@ impl MemoryStore {
         .bind(&row.last_path)
         .bind(row.root_commit.as_deref())
         .bind(host)
+        .bind(row.kind.map(crate::project::IdentityKind::as_str))
+        .bind(row.anchor.as_deref())
         .bind(ts(Utc::now()))
-        .execute(&self.pool)
+        .execute(&mut **tx)
         .await
         .map_err(store_error)?;
         Ok(())
+    }
+
+    fn project_row(row: &SqliteRow) -> ProjectRow {
+        ProjectRow {
+            key: row.get("project_key"),
+            display_name: row.get("display_name"),
+            last_path: row.get("last_path"),
+            root_commit: row.get("root_commit"),
+            excluded: row.get::<i64, _>("excluded") != 0,
+            kind: row
+                .get::<Option<String>, _>("identity_kind")
+                .as_deref()
+                .and_then(crate::project::IdentityKind::parse),
+            anchor: row.get("anchor"),
+        }
     }
 
     /// Every known project, by name.
     pub async fn projects(&self) -> Result<Vec<(ProjectRow, u32)>, MemoryError> {
         let rows = sqlx::query(
             "SELECT p.project_key, p.display_name, p.last_path, p.root_commit, p.excluded, \
+             p.identity_kind, p.anchor, \
              (SELECT COUNT(*) FROM memories m WHERE m.scope_kind = 'project' \
               AND m.scope_id = p.project_key) AS n \
              FROM memory_projects p ORDER BY p.display_name COLLATE NOCASE, p.project_key",
@@ -1395,13 +1542,7 @@ impl MemoryStore {
             .iter()
             .map(|row| {
                 (
-                    ProjectRow {
-                        key: row.get("project_key"),
-                        display_name: row.get("display_name"),
-                        last_path: row.get("last_path"),
-                        root_commit: row.get("root_commit"),
-                        excluded: row.get::<i64, _>("excluded") != 0,
-                    },
+                    Self::project_row(row),
                     u32::try_from(row.get::<i64, _>("n")).unwrap_or(0),
                 )
             })
@@ -1411,20 +1552,14 @@ impl MemoryStore {
     /// One project row.
     pub async fn project(&self, key: &str) -> Result<Option<ProjectRow>, MemoryError> {
         let row = sqlx::query(
-            "SELECT project_key, display_name, last_path, root_commit, excluded \
-             FROM memory_projects WHERE project_key = ?",
+            "SELECT project_key, display_name, last_path, root_commit, excluded, \
+             identity_kind, anchor FROM memory_projects WHERE project_key = ?",
         )
         .bind(key)
         .fetch_optional(&self.pool)
         .await
         .map_err(store_error)?;
-        Ok(row.map(|row| ProjectRow {
-            key: row.get("project_key"),
-            display_name: row.get("display_name"),
-            last_path: row.get("last_path"),
-            root_commit: row.get("root_commit"),
-            excluded: row.get::<i64, _>("excluded") != 0,
-        }))
+        Ok(row.as_ref().map(Self::project_row))
     }
 
     /// Turns memory off (or on) for a project. Returns whether it exists.
@@ -1433,76 +1568,83 @@ impl MemoryStore {
         key: &str,
         excluded: bool,
     ) -> Result<bool, MemoryError> {
-        let _writer = self.writer.lock().await;
+        let mut tx = self.begin_write().await?;
         let result = sqlx::query("UPDATE memory_projects SET excluded = ? WHERE project_key = ?")
             .bind(i64::from(u8::from(excluded)))
             .bind(key)
-            .execute(&self.pool)
+            .execute(&mut **tx)
             .await
             .map_err(store_error)?;
+        // Who receives memory changed.
+        tx.commit().await?;
         Ok(result.rows_affected() > 0)
     }
 
-    /// Moves a provisional path key's memories to the repository key its
-    /// first commit gave it. One transaction; the exclusion switch carries over.
-    pub async fn rekey_project(&self, old: &str, new: &str) -> Result<u64, MemoryError> {
-        if old == new {
+    /// Records `identity` for `path`, moving the path's provisional key to
+    /// the repository key when the first commit gave it one. One write
+    /// transaction, and the decision is made inside it against the stored
+    /// row: only a key recorded for an **unborn** repository at this path,
+    /// with the same common dir and file identity (`anchor`), is moved. A
+    /// plain folder replaced by a clone, a different repository put where an
+    /// unborn one was, or a row an older build wrote never moves notes.
+    /// Returns how many memories moved.
+    pub async fn record_project(&self, row: &ProjectRow, host: &str) -> Result<u64, MemoryError> {
+        let mut tx = self.begin_write().await?;
+        let previous = sqlx::query(
+            "SELECT project_key, display_name, last_path, root_commit, excluded, \
+             identity_kind, anchor FROM memory_projects WHERE last_path = ? \
+             ORDER BY updated_at DESC LIMIT 1",
+        )
+        .bind(&row.last_path)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(store_error)?
+        .as_ref()
+        .map(Self::project_row);
+        Self::upsert_project_in(&mut tx, row, host).await?;
+        let rekey = previous.filter(|old| {
+            row.kind == Some(crate::project::IdentityKind::Repository)
+                && old.key != row.key
+                && old.key.starts_with("path:")
+                && old.kind == Some(crate::project::IdentityKind::Unborn)
+                && old.anchor.is_some()
+                && old.anchor == row.anchor
+        });
+        let Some(old) = rekey else {
+            tx.commit_bookkeeping().await?;
             return Ok(0);
-        }
-        let _writer = self.writer.lock().await;
-        let mut tx = self.pool.begin().await.map_err(store_error)?;
+        };
         let moved = sqlx::query(
             "UPDATE memories SET scope_id = ? WHERE scope_kind = 'project' AND scope_id = ?",
         )
-        .bind(new)
-        .bind(old)
-        .execute(&mut *tx)
+        .bind(&row.key)
+        .bind(&old.key)
+        .execute(&mut **tx)
         .await
         .map_err(store_error)?
         .rows_affected();
         sqlx::query(
             "UPDATE memory_tombstones SET scope_id = ? WHERE scope_kind = 'project' AND scope_id = ?",
         )
-        .bind(new)
-        .bind(old)
-        .execute(&mut *tx)
+        .bind(&row.key)
+        .bind(&old.key)
+        .execute(&mut **tx)
         .await
         .map_err(store_error)?;
-        let excluded: Option<i64> =
-            sqlx::query_scalar("SELECT excluded FROM memory_projects WHERE project_key = ?")
-                .bind(old)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(store_error)?;
-        if let Some(excluded) = excluded {
-            sqlx::query(
-                "UPDATE memory_projects SET excluded = MAX(excluded, ?) WHERE project_key = ?",
-            )
-            .bind(excluded)
-            .bind(new)
-            .execute(&mut *tx)
+        sqlx::query("UPDATE memory_projects SET excluded = MAX(excluded, ?) WHERE project_key = ?")
+            .bind(i64::from(u8::from(old.excluded)))
+            .bind(&row.key)
+            .execute(&mut **tx)
             .await
             .map_err(store_error)?;
-            sqlx::query("DELETE FROM memory_projects WHERE project_key = ?")
-                .bind(old)
-                .execute(&mut *tx)
-                .await
-                .map_err(store_error)?;
-        }
-        tx.commit().await.map_err(store_error)?;
+        sqlx::query("DELETE FROM memory_projects WHERE project_key = ?")
+            .bind(&old.key)
+            .execute(&mut **tx)
+            .await
+            .map_err(store_error)?;
+        // Memories changed scope.
+        tx.commit().await?;
         Ok(moved)
-    }
-
-    /// The provisional key a path was last recorded under, if any.
-    pub async fn project_key_for_path(&self, path: &str) -> Result<Option<String>, MemoryError> {
-        sqlx::query_scalar(
-            "SELECT project_key FROM memory_projects WHERE last_path = ? \
-             ORDER BY updated_at DESC LIMIT 1",
-        )
-        .bind(path)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(store_error)
     }
 
     /// Thread-scope memories whose thread id is one of `threads` and that

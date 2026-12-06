@@ -8,9 +8,11 @@
 //! A check made earlier, outside this transaction, could be overtaken by a
 //! pin, an edit or a delete; one made here cannot.
 //!
-//! Accepting a suggestion is here too: it applies a proposal's changed
-//! fields only while the target is still at the revision the agent read,
-//! and consumes the suggestion in the same transaction.
+//! The person's review is here too, for the same reason: accepting,
+//! rejecting and editing a suggestion all run in one transaction that
+//! re-reads the suggestion and its target, checks the suggestion is still
+//! waiting and the target is still at the revision the agent read, and only
+//! then changes or deletes anything and consumes the suggestion.
 
 use rein_protocol::{
     HarnessKind, Memory, MemoryId, MemoryOrigin, MemoryProposal, MemoryScopeKind, MemoryStatus,
@@ -19,7 +21,7 @@ use rein_protocol::{
 
 use super::{
     Access, Actor, Change, MemoryStore, NewMemory, ScopeSet, harness_label, live_duplicate,
-    store_error, tombstoned,
+    tombstoned,
 };
 use crate::MemoryError;
 
@@ -79,6 +81,9 @@ pub enum WriteOutcome {
     Duplicate,
     /// Archived (an agent's forget of its own memory).
     Archived,
+    /// Acknowledged and not stored: an agent's "useful" or "not useful" on
+    /// personal memory, which only the person's review may change.
+    Ignored,
 }
 
 /// An agent's verdict on a memory.
@@ -218,8 +223,7 @@ impl MemoryStore {
             ));
         }
         let hash = crate::model::content_hash(&new.title, &new.body);
-        let _writer = self.writer.lock().await;
-        let mut tx = self.pool.begin().await.map_err(store_error)?;
+        let mut tx = self.begin_write().await?;
         if tombstoned(&mut tx, &hash, new.scope_kind, &new.scope_id).await? {
             return Err(deleted_by_person());
         }
@@ -234,7 +238,7 @@ impl MemoryStore {
             WriteOutcome::Saved
         };
         let memory = Self::insert_in(&mut tx, new, &authority.actor, reason).await?;
-        tx.commit().await.map_err(store_error)?;
+        tx.commit().await?;
         Ok((memory, outcome))
     }
 
@@ -252,8 +256,7 @@ impl MemoryStore {
         reason: &str,
     ) -> Result<(Memory, WriteOutcome), MemoryError> {
         self.pause_for_tests().await;
-        let _writer = self.writer.lock().await;
-        let mut tx = self.pool.begin().await.map_err(store_error)?;
+        let mut tx = self.begin_write().await?;
         let current = Self::read_in(&mut tx, id)
             .await?
             .ok_or_else(|| MemoryError::NotFound(id.clone()))?;
@@ -304,7 +307,7 @@ impl MemoryStore {
                 expires_at: None,
             };
             let memory = Self::insert_in(&mut tx, suggestion, &authority.actor, reason).await?;
-            tx.commit().await.map_err(store_error)?;
+            tx.commit().await?;
             return Ok((memory, WriteOutcome::Suggested));
         }
         if let Some(existing) =
@@ -325,7 +328,7 @@ impl MemoryStore {
             Some(read_revision),
         )
         .await?;
-        tx.commit().await.map_err(store_error)?;
+        tx.commit().await?;
         Ok((memory, WriteOutcome::Saved))
     }
 
@@ -340,8 +343,7 @@ impl MemoryStore {
         reason: &str,
     ) -> Result<(Memory, WriteOutcome), MemoryError> {
         self.pause_for_tests().await;
-        let _writer = self.writer.lock().await;
-        let mut tx = self.pool.begin().await.map_err(store_error)?;
+        let mut tx = self.begin_write().await?;
         let current = Self::read_in(&mut tx, id)
             .await?
             .ok_or_else(|| MemoryError::NotFound(id.clone()))?;
@@ -366,20 +368,66 @@ impl MemoryStore {
                 Some(read_revision),
             )
             .await?;
-            tx.commit().await.map_err(store_error)?;
+            tx.commit().await?;
             return Ok((memory, WriteOutcome::Archived));
         }
-        let title = truncate_chars(
-            &format!("Forget: {}", current.title),
+        let memory = self
+            .propose_forget(&mut tx, &current, authority, "Forget", reason)
+            .await?;
+        if let Some(memory) = memory {
+            tx.commit().await?;
+            return Ok((memory, WriteOutcome::Suggested));
+        }
+        // The same request is already waiting.
+        let existing = self
+            .forget_duplicate(&mut tx, &current, "Forget", reason)
+            .await?;
+        Ok((existing, WriteOutcome::Duplicate))
+    }
+
+    fn forget_title(current: &Memory, verb: &str) -> String {
+        truncate_chars(
+            &format!("{verb}: {}", current.title),
             rein_protocol::memory::MEMORY_TITLE_MAX_CHARS,
-        );
+        )
+    }
+
+    async fn forget_duplicate(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        current: &Memory,
+        verb: &str,
+        reason: &str,
+    ) -> Result<Memory, MemoryError> {
+        let title = Self::forget_title(current, verb);
+        let hash = crate::model::content_hash(&title, reason);
+        live_duplicate(tx, &hash, current.scope.kind, &current.scope.id, None)
+            .await?
+            .ok_or_else(|| MemoryError::Store("a duplicate vanished inside its transaction".into()))
+    }
+
+    /// Saves a request to delete `current` for the person's review, carrying
+    /// the revision the agent read. `None` when the same request is already
+    /// waiting. Refused when the person deleted the same text.
+    async fn propose_forget(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        current: &Memory,
+        authority: &WriteAuthority,
+        verb: &str,
+        reason: &str,
+    ) -> Result<Option<Memory>, MemoryError> {
+        let title = Self::forget_title(current, verb);
         let (kind, scope_id) = (current.scope.kind, current.scope.id.clone());
         let hash = crate::model::content_hash(&title, reason);
-        if tombstoned(&mut tx, &hash, kind, &scope_id).await? {
+        if tombstoned(tx, &hash, kind, &scope_id).await? {
             return Err(deleted_by_person());
         }
-        if let Some(existing) = live_duplicate(&mut tx, &hash, kind, &scope_id, None).await? {
-            return Ok((existing, WriteOutcome::Duplicate));
+        if live_duplicate(tx, &hash, kind, &scope_id, None)
+            .await?
+            .is_some()
+        {
+            return Ok(None);
         }
         let suggestion = NewMemory {
             category: current.category,
@@ -398,19 +446,27 @@ impl MemoryStore {
             proposal: Some(MemoryProposal::Forget {
                 target: current.id.clone(),
                 reason: reason.to_owned(),
+                target_revision: current.revision,
             }),
             source_harness: authority.harness(),
             source_thread_id: authority.thread_id.clone(),
             source_turn_id: None,
             expires_at: None,
         };
-        let memory = Self::insert_in(&mut tx, suggestion, &authority.actor, reason).await?;
-        tx.commit().await.map_err(store_error)?;
-        Ok((memory, WriteOutcome::Suggested))
+        Self::insert_in(tx, suggestion, &authority.actor, reason)
+            .await
+            .map(Some)
     }
 
     /// An agent's verdict. Incorrect or outdated marks the memory disputed,
     /// unless the person wrote or pinned it: then it is only counted.
+    ///
+    /// Personal memory follows the same rule as an update or a forget: an
+    /// agent never changes it on its own. Feedback there changes nothing
+    /// that ranks or describes it (no counts, no verification): "incorrect"
+    /// and "outdated" become a request to delete it for the person's review,
+    /// and "useful" or "not useful" are acknowledged and not stored
+    /// ([`WriteOutcome::Ignored`]).
     pub async fn agent_feedback(
         &self,
         id: &MemoryId,
@@ -418,16 +474,44 @@ impl MemoryStore {
         read_revision: u32,
         authority: &WriteAuthority,
         reason: &str,
-    ) -> Result<Memory, MemoryError> {
+    ) -> Result<(Memory, WriteOutcome), MemoryError> {
         self.pause_for_tests().await;
-        let _writer = self.writer.lock().await;
-        let mut tx = self.pool.begin().await.map_err(store_error)?;
+        let mut tx = self.begin_write().await?;
         let current = Self::read_in(&mut tx, id)
             .await?
             .ok_or_else(|| MemoryError::NotFound(id.clone()))?;
         authority.check(&current)?;
         if current.revision != read_revision {
             return Err(stale(&current, read_revision));
+        }
+        if current.status == MemoryStatus::Suggested {
+            return Err(waiting_for_review());
+        }
+        if authority.suggests(current.scope.kind) {
+            return match verdict {
+                Feedback::Useful | Feedback::NotUseful => Ok((current, WriteOutcome::Ignored)),
+                Feedback::Incorrect | Feedback::Outdated => {
+                    let verb = if verdict == Feedback::Incorrect {
+                        "Incorrect"
+                    } else {
+                        "Outdated"
+                    };
+                    match self
+                        .propose_forget(&mut tx, &current, authority, verb, reason)
+                        .await?
+                    {
+                        Some(memory) => {
+                            tx.commit().await?;
+                            Ok((memory, WriteOutcome::Suggested))
+                        }
+                        None => Ok((
+                            self.forget_duplicate(&mut tx, &current, verb, reason)
+                                .await?,
+                            WriteOutcome::Duplicate,
+                        )),
+                    }
+                }
+            };
         }
         let change = match verdict {
             Feedback::Useful => Change {
@@ -453,50 +537,97 @@ impl MemoryStore {
             Some(read_revision),
         )
         .await?;
-        tx.commit().await.map_err(store_error)?;
-        Ok(memory)
+        tx.commit().await?;
+        Ok((memory, WriteOutcome::Saved))
     }
 
-    /// Accepts a suggestion as the person, with their edits (cleaned) when
-    /// they changed it first. One transaction:
+    /// The person's decision on a suggestion, in one transaction that
+    /// re-reads the suggestion and its target under the writer lock:
     ///
-    /// - a new memory becomes active and verified;
-    /// - a proposed change applies only the fields the agent changed (or the
-    ///   person edited), and only while the target is still at the revision
-    ///   the agent read; otherwise nothing changes and the person is told;
-    /// - a proposed delete removes the target (and every other suggestion
-    ///   about it).
+    /// - the suggestion must still be waiting (a second client that accepted
+    ///   or rejected it first wins; this one is a conflict and nothing is
+    ///   deleted or applied);
+    /// - rejecting deletes the suggestion and tombstones its text;
+    /// - accepting a new memory makes it active and verified, with the
+    ///   person's edits;
+    /// - accepting a proposed change applies only the fields the agent
+    ///   changed (title, body), or the person's edits of those, while the
+    ///   target is still at the revision the agent read;
+    /// - accepting a proposed delete removes the target (and every other
+    ///   suggestion about it) while it is still at the revision the agent
+    ///   read.
     ///
-    /// The suggestion is consumed in the same transaction. Returns the
-    /// memory now in use, or `None` after a delete.
-    pub async fn accept_suggestion(
+    /// A target that changed or is gone is a conflict shown to the person.
+    pub async fn review_suggestion(
         &self,
         id: &MemoryId,
-        edit: Option<Change>,
+        decision: Review,
         actor: &Actor,
-    ) -> Result<Option<Memory>, MemoryError> {
-        let _writer = self.writer.lock().await;
-        let mut tx = self.pool.begin().await.map_err(store_error)?;
+    ) -> Result<Reviewed, MemoryError> {
+        self.pause_for_tests().await;
+        let mut tx = self.begin_write().await?;
         let suggestion = Self::read_in(&mut tx, id)
             .await?
             .ok_or_else(|| MemoryError::NotFound(id.clone()))?;
         if suggestion.status != MemoryStatus::Suggested {
             return Err(MemoryError::Conflict(
-                "that memory is not waiting for review".into(),
+                "that memory is not waiting for review any more; it was accepted or changed \
+                 meanwhile"
+                    .into(),
             ));
         }
         let suggestion_hash = crate::model::content_hash(&suggestion.title, &suggestion.body);
+        let target = match &suggestion.proposal {
+            Some(MemoryProposal::Update { target, .. } | MemoryProposal::Forget { target, .. }) => {
+                Some(target.clone())
+            }
+            None | Some(MemoryProposal::Create) => None,
+        };
+        let edit = match decision {
+            Review::Reject => {
+                // The same text is not proposed again in this scope.
+                Self::delete_rows(&mut tx, &suggestion, &suggestion_hash, actor, true).await?;
+                tx.commit().await?;
+                return Ok(Reviewed {
+                    memory: None,
+                    target,
+                });
+            }
+            Review::Accept(edit) => edit,
+        };
         let agent = suggestion
             .source_harness
             .map(harness_label)
             .unwrap_or("an agent");
-        let result = match suggestion.proposal.clone() {
+        let changed = |title: &str| {
+            MemoryError::Conflict(format!(
+                "“{title}” changed after {agent} proposed this, so accepting it could undo that \
+                 change. Open the memory and decide yourself, or reject the suggestion."
+            ))
+        };
+        let gone = || {
+            MemoryError::Conflict(
+                "the memory this suggestion was about no longer exists; reject the suggestion"
+                    .into(),
+            )
+        };
+        let memory = match suggestion.proposal.clone() {
             None | Some(MemoryProposal::Create) => {
                 let mut change = edit.unwrap_or_default();
                 change.status = Some(MemoryStatus::Active);
                 change.verification = Some(MemoryVerification::Verified);
                 change.proposal = Some(None);
-                Some(Self::update_in(&mut tx, id, change, actor, "accepted", None).await?)
+                Some(
+                    Self::update_in(
+                        &mut tx,
+                        id,
+                        change,
+                        actor,
+                        "accepted",
+                        Some(suggestion.revision),
+                    )
+                    .await?,
+                )
             }
             Some(MemoryProposal::Update {
                 target,
@@ -506,22 +637,21 @@ impl MemoryStore {
                 ..
             }) => {
                 let (title, body) = match edit {
-                    Some(edit) => (edit.title.or(title), edit.body.or(body)),
+                    Some(edit) => {
+                        if !edit.only_title_and_body() {
+                            return Err(MemoryError::Invalid(
+                                "a proposed change carries only a title and a body; change the \
+                                 memory's other fields on the memory itself"
+                                    .into(),
+                            ));
+                        }
+                        (edit.title.or(title), edit.body.or(body))
+                    }
                     None => (title, body),
                 };
-                let Some(current) = Self::read_in(&mut tx, &target).await? else {
-                    return Err(MemoryError::Conflict(
-                        "the memory this change was for no longer exists; reject the suggestion"
-                            .into(),
-                    ));
-                };
+                let current = Self::read_in(&mut tx, &target).await?.ok_or_else(gone)?;
                 if current.revision != target_revision {
-                    return Err(MemoryError::Conflict(format!(
-                        "“{}” changed after {agent} proposed this, so accepting it could undo \
-                         that change. Open the memory and edit it yourself, or reject the \
-                         suggestion.",
-                        current.title
-                    )));
+                    return Err(changed(&current.title));
                 }
                 if title.is_none() && body.is_none() {
                     return Err(MemoryError::Invalid(
@@ -544,19 +674,48 @@ impl MemoryStore {
                 Self::delete_rows(&mut tx, &suggestion, &suggestion_hash, actor, false).await?;
                 Some(memory)
             }
-            Some(MemoryProposal::Forget { target, .. }) => {
-                if let Some(current) = Self::read_in(&mut tx, &target).await? {
-                    let hash = crate::model::content_hash(&current.title, &current.body);
-                    // Removes this suggestion too: it is about the target.
-                    Self::delete_rows(&mut tx, &current, &hash, actor, true).await?;
+            Some(MemoryProposal::Forget {
+                target,
+                target_revision,
+                ..
+            }) => {
+                if edit.is_some() {
+                    return Err(MemoryError::Invalid(
+                        "a request to delete is accepted or rejected as it is".into(),
+                    ));
                 }
+                let current = Self::read_in(&mut tx, &target).await?.ok_or_else(gone)?;
+                if current.revision != target_revision {
+                    return Err(changed(&current.title));
+                }
+                let hash = crate::model::content_hash(&current.title, &current.body);
+                // Removes this suggestion too: it is about the target.
+                Self::delete_rows(&mut tx, &current, &hash, actor, true).await?;
                 if Self::read_in(&mut tx, id).await?.is_some() {
                     Self::delete_rows(&mut tx, &suggestion, &suggestion_hash, actor, false).await?;
                 }
                 None
             }
         };
-        tx.commit().await.map_err(store_error)?;
-        Ok(result)
+        tx.commit().await?;
+        Ok(Reviewed { memory, target })
     }
+}
+
+/// The person's decision on a suggestion.
+#[derive(Clone, Debug)]
+pub enum Review {
+    /// Accept it, with the person's edits (cleaned) when they changed it.
+    Accept(Option<Change>),
+    /// Drop it; the same text is not proposed again in that scope.
+    Reject,
+}
+
+/// What a review did.
+#[derive(Clone, Debug)]
+pub struct Reviewed {
+    /// The memory now in use (`None` after a reject or a delete).
+    pub memory: Option<Memory>,
+    /// The memory a proposed change or delete was about.
+    pub target: Option<MemoryId>,
 }

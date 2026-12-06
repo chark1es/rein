@@ -307,12 +307,16 @@ pub enum MemoryProposal {
         #[ts(optional = nullable)]
         body: Option<String>,
     },
-    /// Delete `target`.
+    /// Delete `target`, only while it is still at `target_revision`
+    /// (otherwise the person is told it changed).
     Forget {
         /// The memory the agent wants removed.
         target: MemoryId,
         /// Why.
         reason: String,
+        /// The revision of `target` the agent read.
+        #[serde(default)]
+        target_revision: u32,
     },
 }
 
@@ -719,8 +723,13 @@ pub struct MemorySettingsView {
     pub settings: MemorySettings,
     /// Projects memory has seen, with their exclusion switch.
     pub projects: Vec<MemoryProject>,
-    /// Whether this connection may change them (it holds `admin`).
+    /// Whether this connection may change settings, export memory and
+    /// delete all of it (it holds `admin`).
     pub editable: bool,
+    /// Whether this connection may write, edit, pin, archive, delete and
+    /// review memories (it holds `approve`). Older daemons did not send it.
+    #[serde(default)]
+    pub can_write: bool,
 }
 
 /// Counts and storage.

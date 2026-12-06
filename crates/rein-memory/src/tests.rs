@@ -658,6 +658,7 @@ async fn injections_are_recorded_and_counted_without_raising_rank() {
 
 #[tokio::test]
 async fn a_provisional_project_is_rekeyed_with_its_memories() {
+    use crate::project::IdentityKind;
     let (_dir, store) = file_store().await;
     let row = ProjectRow {
         key: "path:abc".into(),
@@ -665,8 +666,10 @@ async fn a_provisional_project_is_rekeyed_with_its_memories() {
         last_path: "/w/demo".into(),
         root_commit: None,
         excluded: true,
+        kind: Some(IdentityKind::Unborn),
+        anchor: Some("/w/demo/.git\01:2:3".into()),
     };
-    store.upsert_project(&row, "host").await.unwrap();
+    assert_eq!(store.record_project(&row, "host").await.unwrap(), 0);
     store.set_project_excluded("path:abc", true).await.unwrap();
     store
         .insert(
@@ -676,27 +679,103 @@ async fn a_provisional_project_is_rekeyed_with_its_memories() {
         )
         .await
         .unwrap();
-    store
-        .upsert_project(
-            &ProjectRow {
-                key: "git:root".into(),
-                root_commit: Some("root".into()),
-                excluded: false,
-                ..row.clone()
-            },
-            "host",
-        )
-        .await
-        .unwrap();
+    let before = store.generation();
     assert_eq!(
-        store.rekey_project("path:abc", "git:root").await.unwrap(),
+        store
+            .record_project(
+                &ProjectRow {
+                    key: "git:root".into(),
+                    root_commit: Some("root".into()),
+                    excluded: false,
+                    kind: Some(IdentityKind::Repository),
+                    ..row.clone()
+                },
+                "host",
+            )
+            .await
+            .unwrap(),
         1
     );
+    assert!(store.generation() > before, "a re-key invalidates blocks");
     let projects = store.projects().await.unwrap();
     assert_eq!(projects.len(), 1);
     assert_eq!(projects[0].0.key, "git:root");
     assert!(projects[0].0.excluded, "the exclusion carried over");
     assert_eq!(projects[0].1, 1);
+}
+
+#[tokio::test]
+async fn only_an_unborn_repository_with_the_same_anchor_is_rekeyed() {
+    use crate::project::IdentityKind;
+    let (_dir, store) = file_store().await;
+    let base = |key: &str, kind: IdentityKind, anchor: Option<&str>| ProjectRow {
+        key: key.into(),
+        display_name: "demo".into(),
+        last_path: "/w/demo".into(),
+        root_commit: None,
+        excluded: false,
+        kind: Some(kind),
+        anchor: anchor.map(str::to_owned),
+    };
+    let note = |key: &str| new(MemoryScopeKind::Project, key, "early note", "");
+    // A plain folder, then a clone at the same path.
+    store
+        .record_project(&base("path:folder", IdentityKind::Folder, None), "host")
+        .await
+        .unwrap();
+    store
+        .insert(note("path:folder"), &Actor::User, "")
+        .await
+        .unwrap();
+    let moved = store
+        .record_project(
+            &base(
+                "git:a",
+                IdentityKind::Repository,
+                Some("/w/demo/.git\01:1:1"),
+            ),
+            "host",
+        )
+        .await
+        .unwrap();
+    assert_eq!(moved, 0, "a folder's notes never move to a clone");
+    // An unborn repository replaced by another repository (another anchor).
+    store
+        .record_project(
+            &base(
+                "path:unborn",
+                IdentityKind::Unborn,
+                Some("/w/demo/.git\01:2:2"),
+            ),
+            "host",
+        )
+        .await
+        .unwrap();
+    store
+        .insert(note("path:unborn"), &Actor::User, "")
+        .await
+        .unwrap();
+    let moved = store
+        .record_project(
+            &base(
+                "git:b",
+                IdentityKind::Repository,
+                Some("/w/demo/.git\01:3:3"),
+            ),
+            "host",
+        )
+        .await
+        .unwrap();
+    assert_eq!(moved, 0, "another repository's first commit moves nothing");
+    let keys: Vec<String> = store
+        .projects()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(row, _)| row.key)
+        .collect();
+    assert!(keys.contains(&"path:folder".to_owned()));
+    assert!(keys.contains(&"path:unborn".to_owned()));
 }
 
 #[tokio::test]
@@ -712,7 +791,7 @@ async fn thread_settings_persist() {
 
 // ----- agent writes, authorized inside the write transaction ---------------
 
-use crate::store::{Feedback, WriteAuthority, WriteOutcome};
+use crate::store::{Feedback, Review, WriteAuthority, WriteOutcome};
 
 /// A credential-shaped string, built at runtime.
 fn fake_token() -> String {
@@ -1076,7 +1155,7 @@ async fn accepting_a_title_change_never_reverts_a_later_body_edit() {
         .await
         .unwrap();
     let accepted = store
-        .accept_suggestion(&suggestion.id, None, &Actor::User)
+        .review_suggestion(&suggestion.id, Review::Accept(None), &Actor::User)
         .await;
     assert!(
         matches!(accepted, Err(MemoryError::Conflict(_))),
@@ -1103,9 +1182,10 @@ async fn accepting_a_title_change_never_reverts_a_later_body_edit() {
         .await
         .unwrap();
     let accepted = store
-        .accept_suggestion(&suggestion.id, None, &Actor::User)
+        .review_suggestion(&suggestion.id, Review::Accept(None), &Actor::User)
         .await
         .unwrap()
+        .memory
         .unwrap();
     assert_eq!(accepted.title, "Deploys and releases");
     assert_eq!(accepted.body, "from the release branch");
@@ -1226,4 +1306,420 @@ async fn deleting_a_memory_removes_the_suggestions_about_it() {
     .await
     .unwrap();
     assert!(hits.is_empty(), "no copy of the deleted text is left");
+}
+
+/// An agent's suggestion to save a personal memory.
+async fn personal_suggestion(store: &MemoryStore, title: &str) -> rein_protocol::Memory {
+    let mut suggested = agent_note(MemoryScopeKind::Global, "global", "th_a", title);
+    suggested.status = MemoryStatus::Suggested;
+    suggested.proposal = Some(rein_protocol::MemoryProposal::Create);
+    store
+        .agent_insert(suggested, &authority("th_a", None), "")
+        .await
+        .unwrap()
+        .0
+}
+
+#[tokio::test]
+async fn a_reject_that_loses_to_an_accept_deletes_nothing() {
+    let (_dir, store) = file_store().await;
+    let suggestion = personal_suggestion(&store, "Likes tabs").await;
+    // The reject was decided on a screen showing the suggestion, and is
+    // held right before its transaction.
+    let pause = store.pause_next_agent_write();
+    let reject = {
+        let store = store.clone();
+        let id = suggestion.id.clone();
+        tokio::spawn(async move {
+            store
+                .review_suggestion(&id, Review::Reject, &Actor::User)
+                .await
+        })
+    };
+    pause.reached.notified().await;
+    // Another client accepts it first.
+    let accepted = store
+        .review_suggestion(&suggestion.id, Review::Accept(None), &Actor::User)
+        .await
+        .unwrap()
+        .memory
+        .unwrap();
+    assert_eq!(accepted.status, MemoryStatus::Active);
+    pause.resume.notify_one();
+    let rejected = reject.await.unwrap();
+    assert!(
+        matches!(rejected, Err(MemoryError::Conflict(_))),
+        "{rejected:?}"
+    );
+    let read = store
+        .get(&suggestion.id, &Access::Everything)
+        .await
+        .unwrap()
+        .expect("the accepted memory is still there");
+    assert_eq!(read.status, MemoryStatus::Active);
+    assert!(
+        !store
+            .is_tombstoned(
+                &crate::model::content_hash(&read.title, &read.body),
+                MemoryScopeKind::Global,
+                "global"
+            )
+            .await
+            .unwrap(),
+        "and its text is not tombstoned"
+    );
+}
+
+#[tokio::test]
+async fn an_accept_that_loses_to_a_reject_creates_nothing() {
+    let (_dir, store) = file_store().await;
+    let suggestion = personal_suggestion(&store, "Likes spaces").await;
+    let pause = store.pause_next_agent_write();
+    let accept = {
+        let store = store.clone();
+        let id = suggestion.id.clone();
+        tokio::spawn(async move {
+            store
+                .review_suggestion(&id, Review::Accept(None), &Actor::User)
+                .await
+        })
+    };
+    pause.reached.notified().await;
+    store
+        .review_suggestion(&suggestion.id, Review::Reject, &Actor::User)
+        .await
+        .unwrap();
+    pause.resume.notify_one();
+    let accepted = accept.await.unwrap();
+    assert!(
+        matches!(accepted, Err(MemoryError::NotFound(_))),
+        "{accepted:?}"
+    );
+    assert_eq!(store.status_counts().await.unwrap().active, 0);
+}
+
+#[tokio::test]
+async fn a_forget_proposal_never_deletes_a_memory_rewritten_since() {
+    let (_dir, store) = file_store().await;
+    let author = authority("th_a", None);
+    let mine = store
+        .insert(
+            persons(MemoryScopeKind::Project, "git:a", "Deploys", "from main"),
+            &Actor::User,
+            "",
+        )
+        .await
+        .unwrap();
+    let (suggestion, outcome) = store
+        .agent_forget(&mine.id, mine.revision, &author, "stale")
+        .await
+        .unwrap();
+    assert_eq!(outcome, WriteOutcome::Suggested);
+    match &suggestion.proposal {
+        Some(rein_protocol::MemoryProposal::Forget {
+            target_revision, ..
+        }) => assert_eq!(*target_revision, mine.revision),
+        other => panic!("{other:?}"),
+    }
+    // Held between the person's click and the transaction, while the person
+    // (in another window) rewrites the memory.
+    let pause = store.pause_next_agent_write();
+    let accept = {
+        let store = store.clone();
+        let id = suggestion.id.clone();
+        tokio::spawn(async move {
+            store
+                .review_suggestion(&id, Review::Accept(None), &Actor::User)
+                .await
+        })
+    };
+    pause.reached.notified().await;
+    store
+        .update(
+            &mine.id,
+            Change {
+                body: Some("from the release branch".into()),
+                ..Change::default()
+            },
+            &Actor::User,
+            "edited",
+            None,
+        )
+        .await
+        .unwrap();
+    pause.resume.notify_one();
+    let accepted = accept.await.unwrap();
+    assert!(
+        matches!(accepted, Err(MemoryError::Conflict(_))),
+        "{accepted:?}"
+    );
+    let read = store
+        .get(&mine.id, &Access::Everything)
+        .await
+        .unwrap()
+        .expect("the rewritten memory survives");
+    assert_eq!(read.body, "from the release branch");
+    // Still waiting for the person to decide.
+    assert!(
+        store
+            .get(&suggestion.id, &Access::Everything)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn an_unchanged_forget_proposal_deletes_its_target() {
+    let (_dir, store) = file_store().await;
+    let author = authority("th_a", None);
+    let mine = store
+        .insert(
+            persons(MemoryScopeKind::Project, "git:a", "Deploys", "from main"),
+            &Actor::User,
+            "",
+        )
+        .await
+        .unwrap();
+    let (suggestion, _) = store
+        .agent_forget(&mine.id, mine.revision, &author, "stale")
+        .await
+        .unwrap();
+    let reviewed = store
+        .review_suggestion(&suggestion.id, Review::Accept(None), &Actor::User)
+        .await
+        .unwrap();
+    assert!(reviewed.memory.is_none());
+    assert_eq!(reviewed.target, Some(mine.id.clone()));
+    assert!(
+        store
+            .get(&mine.id, &Access::Everything)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn editing_fields_a_proposed_change_does_not_carry_is_refused() {
+    let (_dir, store) = file_store().await;
+    let author = authority("th_a", None);
+    let mine = store
+        .insert(
+            persons(MemoryScopeKind::Project, "git:a", "Deploys", "from main"),
+            &Actor::User,
+            "",
+        )
+        .await
+        .unwrap();
+    let (suggestion, _) = store
+        .agent_update(&mine.id, Some("Deploys!".into()), None, 1, &author, "x")
+        .await
+        .unwrap();
+    let refused = store
+        .review_suggestion(
+            &suggestion.id,
+            Review::Accept(Some(Change {
+                category: Some(MemoryCategory::Experiential),
+                ..Change::default()
+            })),
+            &Actor::User,
+        )
+        .await;
+    assert!(
+        matches!(refused, Err(MemoryError::Invalid(_))),
+        "{refused:?}"
+    );
+    let read = store
+        .get(&mine.id, &Access::Everything)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.title, "Deploys");
+    assert_eq!(read.category, MemoryCategory::Project);
+}
+
+#[tokio::test]
+async fn agent_feedback_never_changes_personal_memory_on_its_own() {
+    let (_dir, store) = file_store().await;
+    let author = authority("th_a", None);
+    let suggestion = personal_suggestion(&store, "Prefers terse answers").await;
+    let accepted = store
+        .review_suggestion(&suggestion.id, Review::Accept(None), &Actor::User)
+        .await
+        .unwrap()
+        .memory
+        .unwrap();
+    assert!(!accepted.pinned && !accepted.origin.is_from_person());
+    for verdict in [Feedback::Useful, Feedback::NotUseful] {
+        let (memory, outcome) = store
+            .agent_feedback(&accepted.id, verdict, accepted.revision, &author, "x")
+            .await
+            .unwrap();
+        assert_eq!(outcome, WriteOutcome::Ignored);
+        assert_eq!(memory.revision, accepted.revision);
+    }
+    let (review, outcome) = store
+        .agent_feedback(
+            &accepted.id,
+            Feedback::Incorrect,
+            accepted.revision,
+            &author,
+            "they now prefer detail",
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome, WriteOutcome::Suggested);
+    assert_eq!(review.status, MemoryStatus::Suggested);
+    assert!(matches!(
+        review.proposal,
+        Some(rein_protocol::MemoryProposal::Forget { ref target, .. }) if *target == accepted.id
+    ));
+    let read = store
+        .get(&accepted.id, &Access::Everything)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.verification, MemoryVerification::Verified);
+    assert_eq!(read.useful_count, 0);
+    assert_eq!(read.not_useful_count, 0);
+    assert_eq!(read.revision, accepted.revision, "nothing about it changed");
+    // Project memory still takes feedback directly.
+    let (note, _) = store
+        .agent_insert(
+            agent_note(MemoryScopeKind::Project, "git:a", "th_a", "Run make"),
+            &author,
+            "",
+        )
+        .await
+        .unwrap();
+    let (disputed, outcome) = store
+        .agent_feedback(&note.id, Feedback::Incorrect, note.revision, &author, "x")
+        .await
+        .unwrap();
+    assert_eq!(outcome, WriteOutcome::Saved);
+    assert_eq!(disputed.verification, MemoryVerification::Disputed);
+}
+
+#[tokio::test]
+async fn an_injection_recorded_after_a_delete_keeps_no_text() {
+    let (_dir, store) = file_store().await;
+    let memory = store
+        .insert(
+            new(
+                MemoryScopeKind::Global,
+                "global",
+                "Prefers short replies",
+                "",
+            ),
+            &Actor::User,
+            "",
+        )
+        .await
+        .unwrap();
+    // The block went out; the person deletes the memory before the deferred
+    // audit runs.
+    store.delete(&memory.id, &Actor::User).await.unwrap();
+    store
+        .record_injections(&[InjectionRecord {
+            thread_id: ThreadId::new("th_a"),
+            session_key: "th_a:boot:1:0".into(),
+            memory_id: memory.id.clone(),
+            revision: 1,
+            tier: MemoryTier::Core,
+            delivery: MemoryDelivery::Prompt,
+            tokens: 12,
+            reasons: vec!["keyword: short replies".into()],
+            turn_id: None,
+            at: Utc::now(),
+        }])
+        .await
+        .unwrap();
+    let rows = store
+        .thread_injections(&ThreadId::new("th_a"), 10)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1, "the id-only audit row stays");
+    assert!(rows[0].0.reasons.is_empty(), "{rows:?}");
+    assert_eq!(rows[0].1, None);
+}
+
+#[tokio::test]
+async fn every_content_write_moves_the_generation_and_bookkeeping_does_not() {
+    let (_dir, store) = file_store().await;
+    let mut seen = store.generation();
+    let mut moved = |store: &MemoryStore, what: &str| {
+        let now = store.generation();
+        assert!(now > seen, "{what} did not move the generation");
+        seen = now;
+    };
+    let memory = store
+        .insert(
+            new(MemoryScopeKind::Global, "global", "Prefers pnpm", ""),
+            &Actor::User,
+            "",
+        )
+        .await
+        .unwrap();
+    moved(&store, "insert");
+    store
+        .update(
+            &memory.id,
+            Change {
+                pinned: Some(true),
+                ..Change::default()
+            },
+            &Actor::User,
+            "",
+            None,
+        )
+        .await
+        .unwrap();
+    moved(&store, "update");
+    store
+        .update_checked(&memory.id, &Actor::System("retention"), |_| {
+            Ok(Some((
+                Change {
+                    status: Some(MemoryStatus::Archived),
+                    ..Change::default()
+                },
+                "unused".into(),
+            )))
+        })
+        .await
+        .unwrap();
+    moved(&store, "a checked update");
+    store
+        .set_thread_disabled(&ThreadId::new("th_a"), true)
+        .await
+        .unwrap();
+    moved(&store, "a thread switch");
+    // Bookkeeping leaves prepared blocks alone.
+    let before = store.generation();
+    store.touch(std::slice::from_ref(&memory.id)).await.unwrap();
+    store
+        .record_injections(&[InjectionRecord {
+            thread_id: ThreadId::new("th_a"),
+            session_key: "k".into(),
+            memory_id: memory.id.clone(),
+            revision: 1,
+            tier: MemoryTier::Core,
+            delivery: MemoryDelivery::Prompt,
+            tokens: 1,
+            reasons: Vec::new(),
+            turn_id: None,
+            at: Utc::now(),
+        }])
+        .await
+        .unwrap();
+    assert_eq!(store.generation(), before);
+    // A checked write whose check declines changes nothing.
+    let kept = store
+        .delete_checked(&memory.id, &Actor::System("retention"), |_| Ok(false))
+        .await
+        .unwrap();
+    assert!(kept.is_none());
+    assert_eq!(store.generation(), before);
+    store.delete(&memory.id, &Actor::User).await.unwrap();
+    moved(&store, "delete");
 }
