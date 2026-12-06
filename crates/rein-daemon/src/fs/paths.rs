@@ -207,6 +207,63 @@ pub fn resolve_for_diff(root: &Path, rel: &str) -> Result<Option<PathBuf>, FsErr
     resolve_inside(root, rel, ResolveMode::Create).map(Some)
 }
 
+/// A work-tree path as the file list sees it, found without following links.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TreeEntry {
+    /// Nothing is there.
+    Absent,
+    /// A regular file, reached through real directories only.
+    File {
+        /// The file's absolute path, under `root`.
+        path: PathBuf,
+        /// Its size in bytes.
+        len: u64,
+    },
+    /// A symlink (as the leaf or any parent), a directory, or anything else
+    /// the list does not read.
+    Other,
+}
+
+/// Looks up a `/`-separated path under `root` one component at a time with
+/// `symlink_metadata`, the one way the branch and commit lists stat or read
+/// the work tree.
+///
+/// No symlink is followed in any component: a tracked directory replaced by a
+/// link to somewhere else makes every path under it `Other`, so nothing outside
+/// `root` is stat'ed or read through it. A `..`, `.` or empty component is
+/// `Other` as well.
+pub fn tree_entry(root: &Path, rel: &str) -> TreeEntry {
+    let parts: Vec<&str> = rel.split('/').collect();
+    let mut current = root.to_path_buf();
+    for (index, part) in parts.iter().enumerate() {
+        if part.is_empty() || *part == "." || *part == ".." {
+            return TreeEntry::Other;
+        }
+        current.push(part);
+        let Ok(meta) = std::fs::symlink_metadata(&current) else {
+            return TreeEntry::Absent;
+        };
+        if meta.file_type().is_symlink() {
+            return TreeEntry::Other;
+        }
+        let leaf = index + 1 == parts.len();
+        if leaf {
+            return if meta.is_file() {
+                TreeEntry::File {
+                    path: current,
+                    len: meta.len(),
+                }
+            } else {
+                TreeEntry::Other
+            };
+        }
+        if !meta.is_dir() {
+            return TreeEntry::Absent;
+        }
+    }
+    TreeEntry::Other
+}
+
 fn ensure_inside(root: &Path, candidate: &Path) -> Result<(), FsError> {
     if candidate == root || candidate.starts_with(root) {
         Ok(())

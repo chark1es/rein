@@ -127,6 +127,62 @@ until you press Send. The comments then leave the pane.
   change made while a Branch or Commits list is still loading, or the **Refresh** button pressed
   then, keeps that list's tab: the new comparison reopens the tab the read was started for, and a
   round-trip in the middle of it still reads its list once.
+- Each line shows two numbers: its line on the old side, then on the new side. A removed line has
+  only the first, an added line only the second, so the numbers never jump back across a change.
+  The hunk header's trailing label is the nearest line above the hunk that starts a declaration
+  (it begins with a letter, `_` or `$`), as git's default is.
+- **One counting rule.** Every count beside a file — a turn's change set, a Branch or Commits
+  list, an untracked file, the diff bar — follows the rule the pane draws by
+  (`crates/rein-daemon/src/fs/line_count.rs`, a port of `apps/ui/src/features/ide/diff.ts`; both
+  check `crates/rein-daemon/tests/fixtures/line_counts.json`). Lines are compared without their
+  ending: only a CR right before a newline is one, so a LF-to-CRLF conversion changes no line,
+  while a bare CR (at the end of a file, say) is text and is drawn as `␍`. Removing or adding the
+  final newline changes the last line, which is marked `No newline at end of file`. The lists
+  use git's numstat only where it provably is the pane's count: the run that counts a CR change
+  and the run that ignores it (which also hides a final-newline change) agree, and the total is
+  within the pane's edit budget for the file's size (past it the pane draws every middle line
+  removed and added). Both runs ask git for a shortest diff (`--diff-algorithm=minimal`), whatever
+  algorithm the user configured, and a file with a UTF-8 byte-order mark on either side (found
+  with one `git grep` per side; git counts the mark, the pane decodes it away) is never taken from
+  git. Every other text file is re-counted from its two sides, streamed one file
+  at a time from a single `git cat-file --batch` per listing. Every work-tree path the list stats
+  or reads is looked up one component at a time without following a symlink, so a tracked
+  directory replaced by a link never lets the list read what it points to.
+- The pane says what the lines do not show, once each, and the Changes panel uses the same words:
+  a line-ending change (`Line endings changed from LF to CRLF`, or how many lines for a mixed file
+  whose CRLF and LF lines swapped) in the body when nothing else changed and above the lines
+  otherwise; `No changes` for sides that read the same; an empty file that was added or deleted;
+  a rename that kept every line (with its line-ending change, if any); and, for a turn with no
+  pre-turn snapshot, that there is no earlier version to compare with — with no rows and no
+  counts, never drawn as an added file.
+- The counts in the diff bar are the lines of the diff on screen. A list's counts (a turn's, read
+  when the turn was listed) stand in only for a file with no text diff to count. A Branch or
+  Commits list kept after switching to Uncommitted or Turn lends nothing to that diff: its rename
+  and counts are used only while the diff on screen is the comparison the list describes.
+- Syntax colour comes from the grammar the editor uses for the file's extension. A file with no
+  grammar, or a side over 512 KiB, is shown plain.
+- A long diff mounts its first 2,000 lines, plus 20 lines either side of every commented line and
+  of the line the keyboard is on. Each stretch left out is one **Show more** row; a click mounts
+  at most 2,000 lines from the start of that stretch and nothing else, so a comment near the end
+  of a huge file never mounts everything above it. A hunk header is mounted only with its first
+  line.
+- **One identity per file.** Each comparison resolves a file once: the path it was renamed from
+  (inside the workspace, or none), and whether its earlier side exists, did not exist, or is not
+  known (`baseline`: present, absent, unavailable). The diff carries that record (`old_path`,
+  `baseline`) and the file list applies the same rename rule, so the two never disagree. A diff
+  that carries this record is believed over a list read earlier (the move may have been undone
+  since); only an older daemon's diff falls back to the list's rename. An old
+  path outside the workspace is never followed: a file moved in from elsewhere in the repository
+  is listed and shown as added, counted as a new file, and nothing outside the workspace is read.
+  In Uncommitted, a rename staged with `git mv` is followed from the working tree, or from the
+  index when the file was rewritten past git's similarity threshold after the move; the bar says
+  `was a.txt` in the reader's language, since Uncommitted has no list to show it.
+- Known limits. A Branch list compares the working tree only, so a staged rename rewritten past
+  git's similarity threshold lists as a deletion and an addition there, while the Uncommitted diff
+  of that file still follows it from the index. A listing re-counts at most 200 files, and at
+  most 32 MiB of their contents in all; past either limit a file keeps git's count with a CR
+  before the newline ignored, which can differ from the diff for a final-newline change or an
+  edit past the pane's budget.
 - Binary files and files over the 2 MiB read limit say so instead of showing mojibake, in the diff
   body only: the file list, source bar and comment actions stay usable, so another file or source
   is one click away. Both sides of `HEAD` and commit diffs are size-checked before they are read.

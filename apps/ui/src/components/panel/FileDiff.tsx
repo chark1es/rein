@@ -3,8 +3,9 @@ import { useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
-import { highlightCode } from "@/features/ide/DiffView";
-import { collapseDiff, computeDiff, type DiffRow } from "@/features/ide/diff";
+import { collapseDiff, computeDiff, type DiffLine, type DiffRow } from "@/features/ide/diff";
+import { diffBaseline, diffSummary } from "@/features/ide/diffNotes";
+import { renderTokens, useDiffTokens } from "@/features/ide/highlight";
 import type { FsDiff } from "@/gen";
 import { cn } from "@/lib/utils";
 
@@ -35,17 +36,33 @@ export function FileDiff({
   /** The phone sheet labels the file itself, so skip the sticky header. */
   bare?: boolean;
 }) {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation(["thread", "ide"]);
+  const tokens = useDiffTokens(path, diff?.before ?? null, diff?.after ?? null);
+  const lineTokens = (row: DiffLine) =>
+    row.kind === "removed"
+      ? tokens.before?.[(row.oldLine ?? 0) - 1]
+      : tokens.after?.[(row.newLine ?? 0) - 1];
+  // No earlier side to compare: no rows and no counts, only the reason.
+  const unknownBaseline = diff !== null && diffBaseline(diff) === "unavailable";
+  const flat = useMemo(
+    () => (diff && !unknownBaseline ? computeDiff(diff.before ?? "", diff.after ?? "") : []),
+    [diff, unknownBaseline],
+  );
+  // The IDE pane's words for what the lines do not show: why there are none
+  // (endings only, an empty file, nothing changed), and a line-ending change
+  // beside the hunks that are drawn.
+  const summary =
+    diff && !diff.binary && !diff.too_large ? diffSummary(diff, flat, diff.old_path ?? null) : null;
   const rows = useMemo(() => {
     if (!diff) return [];
-    const all = collapseDiff(computeDiff(diff.before ?? "", diff.after ?? ""), 4);
+    const all = collapseDiff(flat, 4);
     // The sheet previews the first hunk, cut to a few lines so the sheet's
     // footer note stays above the fold.
     return (compact ? firstHunk(all).slice(0, 5) : all).map((row, index) => ({
       key: `${row.kind}-${index}`,
       row,
     }));
-  }, [diff, compact]);
+  }, [diff, flat, compact]);
   const split = path.lastIndexOf("/");
   const directory = split >= 0 ? path.slice(0, split + 1) : "";
   const name = split >= 0 ? path.slice(split + 1) : path;
@@ -60,9 +77,11 @@ export function FileDiff({
             {name}
           </span>
           <span className="grow" />
-          <span className="q-num q-pm">
-            <span className="q-add">+{added}</span> <span className="q-del">−{removed}</span>
-          </span>
+          {unknownBaseline ? null : (
+            <span className="q-num q-pm">
+              <span className="q-add">+{added}</span> <span className="q-del">−{removed}</span>
+            </span>
+          )}
           <Tip label={t("changes.openInIde")}>
             <button
               type="button"
@@ -89,6 +108,7 @@ export function FileDiff({
           className="q-hunk"
           style={{ font: "12px/18px var(--mono)", background: "var(--bg-sunk)" }}
         >
+          {summary?.endings ? <div className="hh">{summary.endings}</div> : null}
           {rows.map(({ key, row }) =>
             row.kind === "hunk" ? (
               <div key={key} className="hh">
@@ -100,11 +120,15 @@ export function FileDiff({
                 key={key}
                 className={cn("q-ln", row.kind === "added" && "a", row.kind === "removed" && "d")}
               >
-                <span className="n">{row.newLine ?? row.oldLine ?? ""}</span>
+                <span className="n">{row.oldLine ?? ""}</span>
+                <span className="n">{row.newLine ?? ""}</span>
                 <span className="sg" aria-hidden>
                   {row.kind === "added" ? "+" : row.kind === "removed" ? "−" : " "}
                 </span>
-                <span className="q-cx">{row.text ? highlightCode(row.text) : " "}</span>
+                <span className="q-cx">
+                  {row.text ? renderTokens(row.text, lineTokens(row)) : " "}
+                  {row.noNewline ? <span className="q-nonl">{t("ide:diff.noNewline")}</span> : null}
+                </span>
               </div>
             ),
           )}
@@ -112,7 +136,10 @@ export function FileDiff({
       ) : (
         <div className="q-hunk">
           <div className="hh">
-            {diff?.note ?? t("changes.diff.collapsed", { count: added + removed })}
+            {(unknownBaseline ? t("ide:diff.noBaseline") : null) ??
+              diff?.note ??
+              summary?.empty?.join(" ") ??
+              t("changes.diff.collapsed", { count: added + removed })}
           </div>
         </div>
       )}

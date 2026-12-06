@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { FsDiff, FsDiffFiles, ThreadId } from "@/gen";
 
-import { DiffView } from "./DiffView";
+import { DiffView, LINE_PAGE } from "./DiffView";
 import { addReviewComment, listReviewComments, resetReviewComments } from "./reviewComments";
 
 const thread = "th_1" as ThreadId;
@@ -222,7 +222,7 @@ describe("diff review", () => {
       }),
     );
     expect(screen.getByRole("complementary", { name: "Changed files" })).toBeTruthy();
-    expect(screen.getByText(/Both sides are binary/)).toBeTruthy();
+    expect(screen.getByText(/binary on at least one side/)).toBeTruthy();
     expect(screen.queryByRole("region", { name: "Diff lines" })).toBeNull();
   });
 
@@ -400,5 +400,351 @@ describe("diff review", () => {
     );
     expect(screen.getByText("binary")).toBeTruthy();
     expect(screen.getByText("no counts")).toBeTruthy();
+  });
+
+  it("numbers the old and the new side in their own columns", () => {
+    render(view({ diff: { ...diff, before: "a\nb\nc\n", after: "a\nB\nc\n" } }));
+    const lines = screen.getByRole("region", { name: "Diff lines" });
+    const numbers = (name: RegExp) =>
+      Array.from(within(lines).getByRole("button", { name }).querySelectorAll(".n")).map(
+        (cell) => cell.textContent,
+      );
+    expect(numbers(/Line 2: b$/)).toEqual(["2", ""]);
+    expect(numbers(/Line 2: B$/)).toEqual(["", "2"]);
+    expect(numbers(/Line 3: c$/)).toEqual(["3", "3"]);
+  });
+
+  it("says a file has no changes instead of showing an empty pane", () => {
+    render(view({ diff: { ...diff, before: "same\n", after: "same\n" } }));
+    expect(screen.getByText("No changes: both sides read the same.")).toBeTruthy();
+    expect(screen.queryByRole("region", { name: "Diff lines" })).toBeNull();
+  });
+
+  it("says a rename kept its lines", () => {
+    render(
+      view({
+        source: "branch",
+        path: "b.txt",
+        files,
+        scopeLabel: "vs main",
+        diff: {
+          ...diff,
+          path: "b.txt",
+          against: { kind: "base", base: "main" },
+          label: "vs main",
+          before: "kept\n",
+          after: "kept\n",
+        },
+      }),
+    );
+    expect(screen.getByText("Renamed from old-b.txt with no changes to its lines.")).toBeTruthy();
+  });
+
+  it("names a line-ending change and shows only the lines that really changed", () => {
+    render(view({ diff: { ...diff, before: "a\nb\n", after: "a\r\nB\r\n" } }));
+    expect(screen.getByText(/Line endings changed from LF to CRLF/)).toBeTruthy();
+    const lines = screen.getByRole("region", { name: "Diff lines" });
+    expect(within(lines).getAllByRole("button")).toHaveLength(3);
+    expect(within(lines).getByRole("button", { name: "Line 1: a" })).toBeTruthy();
+  });
+
+  it("says once, in the body, when only the line endings changed", () => {
+    render(view({ diff: { ...diff, before: "a\nb\n", after: "a\r\nb\r\n" } }));
+    // The body explains the empty diff; the note above the lines is not repeated.
+    expect(screen.getAllByText(/Line endings changed from LF to CRLF/)).toHaveLength(1);
+    expect(screen.queryByRole("region", { name: "Diff lines" })).toBeNull();
+  });
+
+  it("does not hide a swap of line endings in a mixed file", () => {
+    render(view({ diff: { ...diff, before: "first\r\nsecond\n", after: "first\nsecond\r\n" } }));
+    expect(screen.getByText(/Line endings changed on 2 lines/)).toBeTruthy();
+    expect(screen.queryByText("No changes: both sides read the same.")).toBeNull();
+  });
+
+  it("calls a deleted empty file deleted, not unchanged", () => {
+    render(view({ diff: { ...diff, before: "", after: null } }));
+    expect(screen.getByText("An empty file was deleted.")).toBeTruthy();
+  });
+
+  it("does not lend a Branch list's rename to an Uncommitted diff", () => {
+    // The Branch list stays in state after switching sources; it describes
+    // another comparison, so its rename must not label this one.
+    render(
+      view({
+        source: "head",
+        path: "b.txt",
+        files,
+        diff: { ...diff, path: "b.txt", before: "kept\n", after: "kept\n" },
+      }),
+    );
+    expect(screen.getByText("No changes: both sides read the same.")).toBeTruthy();
+    expect(screen.queryByText(/Renamed from old-b.txt/)).toBeNull();
+    expect(screen.queryByText(/was old-b.txt/)).toBeNull();
+  });
+
+  it("marks the line that lost its final newline", () => {
+    render(view({ diff: { ...diff, before: "a\nb\n", after: "a\nb" } }));
+    expect(screen.getByText("No newline at end of file")).toBeTruthy();
+    expect(screen.getByText("+1").closest(".q-diff-bar")).toBeTruthy();
+  });
+
+  it("counts the lines on screen, not a turn list read earlier", () => {
+    render(
+      view({
+        source: "agent",
+        diff: {
+          ...diff,
+          against: { kind: "agent_turn", thread_id: thread, turn_id: "turn_1" as never },
+          label: "Turn 1",
+          before: "a\n",
+          after: "a\nb\nc\nd\n",
+        },
+        changes: {
+          thread_id: thread,
+          turn_id: "turn_1" as never,
+          complete: true,
+          note: null,
+          // The agent added one line when the turn was listed; the file has
+          // grown since, and the diff on screen shows three.
+          files: [{ path: "a.txt", added: 1, removed: 0, before_etag: null, after_etag: null }],
+        },
+      }),
+    );
+    const bar = screen.getByText("Turn 1").closest(".q-diff-bar") as HTMLElement;
+    expect(within(bar).getByText("+3")).toBeTruthy();
+  });
+
+  it("hides counts for a binary file that has none", () => {
+    render(view({ diff: { ...diff, before: null, after: null, binary: true } }));
+    expect(screen.getByText(/binary on at least one side/)).toBeTruthy();
+    const bar = screen.getByText("HEAD").closest(".q-diff-bar") as HTMLElement;
+    expect(within(bar).queryByText("+0")).toBeNull();
+  });
+
+  it("mounts a long diff a page at a time", () => {
+    const total = LINE_PAGE + 500;
+    const after = `${Array.from({ length: total }, (_, index) => `row ${index}`).join("\n")}\n`;
+    render(view({ diff: { ...diff, before: null, after } }));
+    const lines = screen.getByRole("region", { name: "Diff lines" });
+    expect(within(lines).getAllByRole("button", { name: /^Line / })).toHaveLength(LINE_PAGE);
+    fireEvent.click(screen.getByRole("button", { name: "Show more · 500 lines not shown" }));
+    expect(within(lines).getAllByRole("button", { name: /^Line / })).toHaveLength(total);
+    expect(screen.queryByRole("button", { name: /Show more/ })).toBeNull();
+  });
+
+  it("keeps a commented line mounted past the first page", () => {
+    const total = LINE_PAGE + 10;
+    const after = `${Array.from({ length: total }, (_, index) => `row ${index}`).join("\n")}\n`;
+    addReviewComment({
+      threadId: thread,
+      path: "a.txt",
+      side: "new",
+      startLine: total,
+      endLine: total,
+      lines: [],
+      text: "Far down the file.",
+      scope: "head",
+      source: "head",
+      sourceLabel: "HEAD",
+    });
+    render(view({ diff: { ...diff, before: null, after } }));
+    const lines = screen.getByRole("region", { name: "Diff lines" });
+    expect(within(lines).getByText("Far down the file.")).toBeTruthy();
+  });
+
+  it("mounts a late comment's neighbourhood, not every row above it", () => {
+    const total = 10_000;
+    const after = `${Array.from({ length: total }, (_, index) => `row ${index}`).join("\n")}\n`;
+    addReviewComment({
+      threadId: thread,
+      path: "a.txt",
+      side: "new",
+      startLine: total - 1,
+      endLine: total - 1,
+      lines: [],
+      text: "Near the end.",
+      scope: "head",
+      source: "head",
+      sourceLabel: "HEAD",
+    });
+    render(view({ diff: { ...diff, before: null, after } }));
+    const lines = screen.getByRole("region", { name: "Diff lines" });
+    expect(within(lines).getByText("Near the end.")).toBeTruthy();
+    const mounted = within(lines).getAllByRole("button", { name: /^Line / }).length;
+    expect(mounted).toBeLessThan(LINE_PAGE + 100);
+    // The stretch between the first page and the comment is one row.
+    expect(
+      within(lines).getByRole("button", {
+        name: `Show more · ${(total - 1 - 21 - LINE_PAGE).toLocaleString("en")} lines not shown`,
+      }),
+    ).toBeTruthy();
+  });
+
+  it("never ends a page on a hunk header without its lines", () => {
+    // Every change makes an 8-line hunk (3 context, removed, added, 3 context),
+    // so the first page ends exactly where a new hunk starts.
+    const before = Array.from({ length: 300 * 20 }, (_, index) => `line ${index}`);
+    const after = before.map((line, index) => (index % 20 === 10 ? `${line} changed` : line));
+    render(view({ diff: { ...diff, before: before.join("\n"), after: after.join("\n") } }));
+    const lines = screen.getByRole("region", { name: "Diff lines" });
+    const more = lines.querySelector(".q-diff-more");
+    expect(more).toBeTruthy();
+    expect(more?.previousElementSibling?.classList.contains("hh")).toBe(false);
+  });
+
+  it("names an Uncommitted rename from the diff, in the reader's language", () => {
+    render(
+      view({
+        path: "b.txt",
+        diff: { ...diff, path: "b.txt", before: "x\n", after: "x\n", old_path: "a.txt" },
+      }),
+    );
+    expect(screen.getByText(/· was a.txt/)).toBeTruthy();
+    expect(screen.getByText("Renamed from a.txt with no changes to its lines.")).toBeTruthy();
+  });
+
+  it("names a rename's line-ending conversion as well as the rename", () => {
+    render(
+      view({
+        source: "branch",
+        path: "b.txt",
+        files,
+        scopeLabel: "vs main",
+        diff: {
+          ...diff,
+          path: "b.txt",
+          against: { kind: "base", base: "main" },
+          label: "vs main",
+          before: "kept\n",
+          after: "kept\r\n",
+          old_path: "old-b.txt",
+        },
+      }),
+    );
+    expect(screen.getByText("Renamed from old-b.txt with no changes to its lines.")).toBeTruthy();
+    expect(screen.getByText(/Line endings changed from LF to CRLF/)).toBeTruthy();
+  });
+
+  it("does not call a turn's file added when its earlier version is unknown", () => {
+    render(
+      view({
+        source: "agent",
+        diff: {
+          ...diff,
+          against: { kind: "agent_turn", thread_id: thread, turn_id: "turn_1" as never },
+          label: "Turn 1",
+          before: null,
+          after: "",
+          baseline: "unavailable",
+          note: "No pre-turn snapshot for this file.",
+        },
+      }),
+    );
+    expect(
+      screen.getByText("There is no earlier version of this file to compare with."),
+    ).toBeTruthy();
+    expect(screen.queryByText("An empty file was added.")).toBeNull();
+  });
+
+  it("mounts one page per Show more click, from the gap clicked", () => {
+    const total = 10_000;
+    const after = `${Array.from({ length: total }, (_, index) => `row ${index}`).join("\n")}\n`;
+    addReviewComment({
+      threadId: thread,
+      path: "a.txt",
+      side: "new",
+      startLine: 9_000,
+      endLine: 9_000,
+      lines: [],
+      text: "Late note.",
+      scope: "head",
+      source: "head",
+      sourceLabel: "HEAD",
+    });
+    render(view({ diff: { ...diff, before: null, after } }));
+    const lines = screen.getByRole("region", { name: "Diff lines" });
+    const mounted = () => within(lines).getAllByRole("button", { name: /^Line / }).length;
+    const before = mounted();
+    const gaps = within(lines).getAllByRole("button", { name: /^Show more/ });
+    expect(gaps).toHaveLength(2);
+    // The gap below the comment's window: expanding it never mounts the
+    // stretch above the comment.
+    const below = gaps[1] as HTMLElement;
+    const belowCount = Number((below.textContent ?? "").replace(/\D/g, ""));
+    fireEvent.click(below);
+    expect(mounted()).toBe(before + belowCount);
+    expect(within(lines).getAllByRole("button", { name: /^Show more/ })).toHaveLength(1);
+    // The gap above mounts one page from its start, not the whole stretch.
+    fireEvent.click(within(lines).getByRole("button", { name: /^Show more/ }));
+    expect(mounted()).toBe(before + belowCount + LINE_PAGE);
+  });
+
+  it("draws no rows and no counts for a turn's file with no earlier version", () => {
+    render(
+      view({
+        source: "agent",
+        diff: {
+          ...diff,
+          against: { kind: "agent_turn", thread_id: thread, turn_id: "turn_1" as never },
+          label: "Turn 1",
+          before: null,
+          after: "line\n",
+          baseline: "unavailable",
+          note: "No pre-turn snapshot for this file.",
+        },
+      }),
+    );
+    expect(screen.queryByRole("region", { name: "Diff lines" })).toBeNull();
+    expect(
+      screen.getByText("There is no earlier version of this file to compare with."),
+    ).toBeTruthy();
+    const bar = screen.getByText("Turn 1").closest(".q-diff-bar") as HTMLElement;
+    expect(within(bar).queryByText("+1")).toBeNull();
+    // Said once, in the reader's language: the daemon's English note is not repeated.
+    expect(screen.queryByText("No pre-turn snapshot for this file.")).toBeNull();
+  });
+
+  it("says there is no earlier version even for an oversized file", () => {
+    render(
+      view({
+        source: "agent",
+        diff: {
+          ...diff,
+          against: { kind: "agent_turn", thread_id: thread, turn_id: "turn_1" as never },
+          label: "Turn 1",
+          before: null,
+          after: null,
+          too_large: true,
+          baseline: "unavailable",
+          note: "No pre-turn snapshot for this file.",
+        },
+      }),
+    );
+    expect(
+      screen.getAllByText("There is no earlier version of this file to compare with."),
+    ).toHaveLength(1);
+  });
+
+  it("trusts a fresh diff over a stale list's rename", () => {
+    // The list was read while b.txt was a rename of old-b.txt; the move was
+    // undone since, and the daemon now reports b.txt as added.
+    render(
+      view({
+        source: "branch",
+        path: "b.txt",
+        files,
+        scopeLabel: "vs main",
+        diff: {
+          ...diff,
+          path: "b.txt",
+          against: { kind: "base", base: "main" },
+          label: "vs main",
+          before: null,
+          after: "x\n",
+          baseline: "absent",
+        },
+      }),
+    );
+    expect(screen.queryByText(/was old-b.txt/)).toBeNull();
   });
 });

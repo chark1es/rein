@@ -1,0 +1,22 @@
+{
+  "about": "Added and removed line counts the daemon (src/fs/line_count.rs) and the review pane (apps/ui/src/features/ide/diff.ts) must both report. null is a side that does not exist.",
+  "cases": [
+    { "name": "unchanged", "before": "a\nb\n", "after": "a\nb\n", "added": 0, "removed": 0 },
+    { "name": "one line edited", "before": "a\nb\nc\n", "after": "a\nB\nc\n", "added": 1, "removed": 1 },
+    { "name": "a line appended", "before": "a\n", "after": "a\nb\n", "added": 1, "removed": 0 },
+    { "name": "a line dropped", "before": "a\nb\n", "after": "a\n", "added": 0, "removed": 1 },
+    { "name": "new file", "before": null, "after": "one\ntwo\n", "added": 2, "removed": 0 },
+    { "name": "deleted file without a final newline", "before": "one\ntwo", "after": null, "added": 0, "removed": 2 },
+    { "name": "empty file added", "before": null, "after": "", "added": 0, "removed": 0 },
+    { "name": "LF to CRLF", "before": "a\nb\nc\n", "after": "a\r\nb\r\nc\r\n", "added": 0, "removed": 0 },
+    { "name": "CRLF lines swapped in a mixed file", "before": "first\r\nsecond\n", "after": "first\nsecond\r\n", "added": 0, "removed": 0 },
+    { "name": "final newline removed", "before": "a\nb\n", "after": "a\nb", "added": 1, "removed": 1 },
+    { "name": "final newline added", "before": "x", "after": "x\n", "added": 1, "removed": 1 },
+    { "name": "final newline removed next to an edit", "before": "a\nb\n", "after": "A\nb", "added": 2, "removed": 2 },
+    { "name": "CRLF file with a real edit", "before": "a\r\nb\r\n", "after": "a\r\nB\r\n", "added": 1, "removed": 1 },
+    { "name": "bare CR at the end is text", "before": "value\r", "after": "value", "added": 1, "removed": 1 },
+    { "name": "a CR inside a line is text", "before": "a\rb\n", "after": "a\nb\n", "added": 2, "removed": 1 },
+    { "name": "unterminated CRLF tail", "before": "a\r\nb", "after": "a\nb", "added": 0, "removed": 0 },
+    { "name": "moved block", "before": "a\nb\nc\nd\n", "after": "c\nd\na\nb\n", "added": 2, "removed": 2 }
+  ]
+}

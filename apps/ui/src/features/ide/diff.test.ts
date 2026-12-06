@@ -1,6 +1,8 @@
+import { readFileSync } from "node:fs";
+
 import { describe, expect, it } from "vitest";
 
-import { collapseDiff, computeDiff, diffStats } from "./diff";
+import { collapseDiff, computeDiff, diffStats, lineEndings } from "./diff";
 
 describe("IDE unified diff", () => {
   it("keeps shared lines as context and marks the change", () => {
@@ -87,6 +89,126 @@ describe("IDE unified diff", () => {
       const { added, removed } = diffStats(lines);
       expect(added + removed).toBe(before.length + after.length - 2 * lcsLength(before, after));
     }
+  });
+});
+
+describe("line endings and the last line", () => {
+  it("compares lines without their CRLF, as the daemon counts them", () => {
+    // A Windows checkout of an LF blob: every line ends differently, none changed.
+    const lines = computeDiff("a\nb\nc\n", "a\r\nb\r\nc\r\n");
+    expect(diffStats(lines)).toEqual({ added: 0, removed: 0 });
+    expect(collapseDiff(lines)).toEqual([]);
+  });
+
+  it("shows a CRLF file's real change without the carriage returns", () => {
+    const lines = computeDiff("a\r\nb\r\nc\r\n", "a\r\nB\r\nc\r\n");
+    expect(lines.map((line) => [line.kind, line.text])).toEqual([
+      ["context", "a"],
+      ["removed", "b"],
+      ["added", "B"],
+      ["context", "c"],
+    ]);
+  });
+
+  it("flags a swap of CRLF and LF lines in a mixed file instead of hiding it", () => {
+    const lines = computeDiff("first\r\nsecond\n", "first\nsecond\r\n");
+    expect(diffStats(lines)).toEqual({ added: 0, removed: 0 });
+    expect(lines.map((line) => line.endingChanged ?? false)).toEqual([true, true]);
+    expect(computeDiff("a\r\n", "a\r\n")[0]?.endingChanged).toBeUndefined();
+  });
+
+  it("keeps a bare CR at the end of a file as text, so removing it is a change", () => {
+    const lines = computeDiff("value\r", "value");
+    expect(lines.map((line) => [line.kind, line.text])).toEqual([
+      ["removed", "value\r"],
+      ["added", "value"],
+    ]);
+  });
+
+  it("names the line ending each side uses", () => {
+    expect(lineEndings("a\nb\n")).toBe("lf");
+    expect(lineEndings("a\r\nb\r\n")).toBe("crlf");
+    expect(lineEndings("a\r\nb\n")).toBe("mixed");
+    expect(lineEndings("one line")).toBeNull();
+    expect(lineEndings("")).toBeNull();
+    expect(lineEndings(null)).toBeNull();
+  });
+
+  it("treats adding or removing the final newline as a change to the last line", () => {
+    const lines = computeDiff("a\nb\n", "a\nb");
+    expect(lines.map((line) => [line.kind, line.text, line.noNewline ?? false])).toEqual([
+      ["context", "a", false],
+      ["removed", "b", false],
+      ["added", "b", true],
+    ]);
+    // The pane is never blank for a change git reports.
+    expect(collapseDiff(lines).length).toBeGreaterThan(0);
+  });
+
+  it("marks an unchanged last line that both sides leave open", () => {
+    const lines = computeDiff("a\nb", "A\nb");
+    expect(lines.at(-1)).toMatchObject({ kind: "context", text: "b", noNewline: true });
+  });
+});
+
+describe("hunk headers", () => {
+  it("starts an empty side at zero, as git does", () => {
+    const added = collapseDiff(computeDiff("", "one\ntwo\n"));
+    expect(added[0]).toMatchObject({ oldStart: 0, oldCount: 0, newStart: 1, newCount: 2 });
+    const deleted = collapseDiff(computeDiff("one\ntwo\n", ""));
+    expect(deleted[0]).toMatchObject({ oldStart: 1, oldCount: 2, newStart: 0, newCount: 0 });
+  });
+
+  it("starts a pure insertion at the line before it", () => {
+    const before = `${numbered(20).join("\n")}\n`;
+    const after = before.replace("line 9\n", "line 9\ninserted\n");
+    const [hunk] = collapseDiff(computeDiff(before, after), 0);
+    expect(hunk).toMatchObject({ oldStart: 10, oldCount: 0, newStart: 11, newCount: 1 });
+  });
+
+  it("labels a hunk with the declaration above it, not a closing brace", () => {
+    const before = [
+      "function outer() {",
+      "  const a = 1;",
+      "  if (a) {",
+      "    run();",
+      "  }",
+      "",
+      "  return a;",
+      "}",
+    ];
+    const after = before.map((line) => (line === "  return a;" ? "  return a + 1;" : line));
+    const [hunk] = collapseDiff(computeDiff(before.join("\n"), after.join("\n")), 1);
+    expect(hunk).toMatchObject({ context: "function outer() {" });
+  });
+});
+
+describe("the counting rule shared with the daemon", () => {
+  // `crates/rein-daemon/src/fs/line_count.rs` reads the same file, so the list
+  // counts the daemon reports and the diff the pane draws cannot drift apart.
+  const fixture = JSON.parse(
+    readFileSync(
+      new URL("../../../../../crates/rein-daemon/tests/fixtures/line_counts.json", import.meta.url),
+      "utf8",
+    ),
+  ) as {
+    cases: Array<{
+      name: string;
+      before: string | null;
+      after: string | null;
+      added: number;
+      removed: number;
+    }>;
+  };
+
+  it.each(fixture.cases)("$name", ({ before, after, added, removed }) => {
+    expect(diffStats(computeDiff(before ?? "", after ?? ""))).toEqual({ added, removed });
+  });
+
+  it("falls back to every middle line past the edit budget, as the daemon does", () => {
+    const before = Array.from({ length: 3_000 }, (_, index) => `old ${index}\n`).join("");
+    const after = Array.from({ length: 3_000 }, (_, index) => `new ${index}\n`).join("");
+    expect(diffStats(computeDiff(before, after))).toEqual({ added: 3_000, removed: 3_000 });
   });
 });
 

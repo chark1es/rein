@@ -24,7 +24,8 @@ use chrono::{DateTime, Utc};
 use rein_protocol::{FsDiffCommit, FsDiffCommitList, FsDiffFile, GitFileStatus};
 
 use super::git::repository_root;
-use super::paths::{FsError, MAX_READ_BYTES};
+use super::line_count::{self, count_lines};
+use super::paths::{FsError, MAX_READ_BYTES, TreeEntry, tree_entry};
 use super::text;
 
 /// The most files one range list returns.
@@ -378,8 +379,25 @@ fn name_status(
     Ok(parsed)
 }
 
-fn num_stat(repo: &Path, range: &[&str]) -> Result<BTreeMap<String, (u32, u32, bool)>, FsError> {
-    let mut args = vec!["diff", "--numstat", "-z", "--find-renames"];
+/// `git diff --numstat`, as git counts (`ignore_cr: false`) or ignoring a CR
+/// before the newline (`ignore_cr: true`).
+fn num_stat(
+    repo: &Path,
+    range: &[&str],
+    ignore_cr: bool,
+) -> Result<BTreeMap<String, (u32, u32, bool)>, FsError> {
+    // The pane counts a shortest diff; git's own algorithm (or one the user
+    // configured, such as histogram) may not find one, so ask for it.
+    let mut args = vec![
+        "diff",
+        "--numstat",
+        "-z",
+        "--find-renames",
+        "--diff-algorithm=minimal",
+    ];
+    if ignore_cr {
+        args.push("--ignore-cr-at-eol");
+    }
     args.extend_from_slice(range);
     args.push("--");
     let out = run_git(repo, &args)?;
@@ -414,26 +432,481 @@ fn num_stat(repo: &Path, range: &[&str]) -> Result<BTreeMap<String, (u32, u32, b
     Ok(parsed)
 }
 
+/// Most files one listing re-counts from their contents. Past it a file keeps
+/// git's count (`--ignore-cr-at-eol`), which can differ from the pane's for a
+/// final-newline change or an edit past the pane's budget.
+pub const MAX_RECOUNTS: usize = 200;
+
+/// Most bytes one listing reads to re-count files, summed over both sides of
+/// every re-counted file. Past it a file keeps git's count, as past the cap.
+pub const MAX_RECOUNT_BYTES: u64 = 32 * 1024 * 1024;
+
+/// One tracked change before it is counted.
+struct Pending {
+    path: String,
+    status: GitFileStatus,
+    /// Workspace-relative old path, for a rename inside the workspace.
+    old_path: Option<String>,
+    /// The repository path of the earlier side; `None` for a file moved in
+    /// from outside the workspace, which counts as new.
+    earlier: Option<String>,
+}
+
+/// A side's size: absent (the side does not exist), known, or unknown (a path
+/// `cat-file --batch` cannot name, a symlink, an unreadable file).
+#[derive(Clone, Copy, PartialEq)]
+enum Size {
+    Absent,
+    Bytes(u64),
+    Unknown,
+}
+
+/// The tracked files a range changed, each counted as the review pane will
+/// count it (`line_count::count_lines`).
+///
+/// git's numstat is the pane's count only when it provably is: the run that
+/// counts a CR change and the run that ignores it agree (so neither a CR nor a
+/// final-newline change is involved), and the total stays within the pane's
+/// edit budget for the file's size (`line_count::within_budget`), past which
+/// the pane counts every middle line. Any other text file is re-counted from
+/// its two sides, read with one `git cat-file --batch` per listing, for at
+/// most `MAX_RECOUNTS` files; past that cap a file keeps git's count.
 fn tracked_changes(repo: &Path, range: &[&str], prefix: &str) -> Result<Vec<RawChange>, FsError> {
     let statuses = name_status(repo, range)?;
-    let stats = num_stat(repo, range)?;
-    let mut changes = Vec::new();
-    for (path, status, old_path) in statuses {
+    let exact = num_stat(repo, range, false)?;
+    let loose = num_stat(repo, range, true)?;
+    let base = range.first().copied().unwrap_or("HEAD");
+    let commit = range.get(1).copied();
+    let mut pending = Vec::new();
+    for (path, mut status, old_path) in statuses {
         if !in_scope(&path, prefix) {
             continue;
         }
-        let (added, removed, binary) = stats.get(&path).copied().unwrap_or((0, 0, false));
-        changes.push(RawChange {
-            path: workspace_relative(&path, prefix),
-            old_path: old_path.map(|old| workspace_relative(&old, prefix)),
+        // The shared rename rule: a file moved in from outside the workspace
+        // is listed as added, with no old path, and counted as a new file.
+        let (earlier, old_path) = match old_path {
+            Some(old) => match bounded_old_path(&old, prefix) {
+                Some(shown) => (Some(old), Some(shown)),
+                None => {
+                    if status == GitFileStatus::Renamed {
+                        status = GitFileStatus::Added;
+                    }
+                    (None, None)
+                }
+            },
+            None => (Some(path.clone()), None),
+        };
+        pending.push(Pending {
+            path,
             status,
-            added,
-            removed,
-            binary,
-            counts_omitted: false,
+            old_path,
+            earlier,
         });
     }
-    Ok(changes)
+
+    // One size check for every blob side in the listing.
+    let spec = |rev: &str, path: &str| (!path.contains('\n')).then(|| format!("{rev}:{path}"));
+    let before_specs: Vec<Option<String>> = pending
+        .iter()
+        .map(|item| item.earlier.as_deref().and_then(|old| spec(base, old)))
+        .collect();
+    let after_specs: Vec<Option<String>> = pending
+        .iter()
+        .map(|item| commit.and_then(|commit| spec(commit, &item.path)))
+        .collect();
+    let before_sizes = blob_sizes(repo, &before_specs);
+    let after_sizes = match commit {
+        Some(_) => blob_sizes(repo, &after_specs),
+        None => pending
+            .iter()
+            .map(|item| working_size(repo, &item.path))
+            .collect(),
+    };
+    let before_sizes: Vec<Size> = pending
+        .iter()
+        .zip(before_sizes)
+        .map(|(item, size)| {
+            if item.earlier.is_none() {
+                Size::Absent
+            } else {
+                size
+            }
+        })
+        .collect();
+
+    // git counts a byte-order mark as part of the first line; the pane decodes
+    // it away, so a file with one on either side is re-counted. Only changed
+    // files the re-count could read are checked, each counted once, within the
+    // BOM scan's own budget (larger than the re-count's: ordinary edits must
+    // not use up the scan before a BOM-only change is reached), so a listing
+    // never scans unchanged or oversized files.
+    let readable_size = |size: Size| match size {
+        Size::Absent => Some(0),
+        Size::Bytes(bytes) if bytes <= MAX_READ_BYTES => Some(bytes),
+        _ => None,
+    };
+    let mut bom_before: Vec<&str> = Vec::new();
+    let mut bom_after: Vec<&str> = Vec::new();
+    let mut checked_bytes = 0u64;
+    let mut checked_files = 0usize;
+    for (index, item) in pending.iter().enumerate() {
+        if checked_files >= MAX_BOM_SCAN_FILES {
+            break;
+        }
+        let (Some(before), Some(after)) = (
+            readable_size(before_sizes[index]),
+            readable_size(after_sizes[index]),
+        ) else {
+            continue;
+        };
+        if checked_bytes + before + after > MAX_BOM_SCAN_BYTES {
+            continue;
+        }
+        checked_bytes += before + after;
+        checked_files += 1;
+        if let Some(old) = item.earlier.as_deref()
+            && before_sizes[index] != Size::Absent
+        {
+            bom_before.push(old);
+        }
+        if after_sizes[index] != Size::Absent {
+            bom_after.push(&item.path);
+        }
+    }
+    let mut with_bom = bom_paths(repo, Some(base), &bom_before);
+    with_bom.extend(bom_paths(repo, commit, &bom_after));
+
+    // Decide which counts git already has right, and which to re-count.
+    let mut counts: Vec<Option<(u32, u32, bool)>> = Vec::with_capacity(pending.len());
+    let mut recounts: Vec<usize> = Vec::new();
+    let mut recount_bytes = 0u64;
+    for (index, item) in pending.iter().enumerate() {
+        let sizes = (before_sizes[index], after_sizes[index]);
+        let git = match (exact.get(&item.path), loose.get(&item.path)) {
+            (Some(exact), _) if exact.2 => Some(*exact),
+            (Some(exact), Some(loose))
+                if exact == loose
+                    && item.earlier.is_some()
+                    && !with_bom.contains(&item.path)
+                    && !item
+                        .earlier
+                        .as_ref()
+                        .is_some_and(|old| with_bom.contains(old)) =>
+            {
+                match sizes {
+                    (Size::Absent | Size::Bytes(_), Size::Absent | Size::Bytes(_)) => {
+                        let bytes = |size: Size| match size {
+                            Size::Bytes(bytes) => bytes,
+                            _ => 0,
+                        };
+                        let edits = u64::from(exact.0) + u64::from(exact.1);
+                        // A new or deleted file is one-sided: the pane counts its
+                        // lines without aligning, so no budget applies.
+                        let one_sided = sizes.0 == Size::Absent || sizes.1 == Size::Absent;
+                        (one_sided
+                            || line_count::within_budget(edits, bytes(sizes.0), bytes(sizes.1)))
+                        .then_some(*exact)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let readable = |size: Size| match size {
+            Size::Absent => true,
+            Size::Bytes(bytes) => bytes <= MAX_READ_BYTES,
+            Size::Unknown => false,
+        };
+        let cost = |size: Size| match size {
+            Size::Bytes(bytes) => bytes,
+            _ => 0,
+        };
+        let bytes = cost(sizes.0) + cost(sizes.1);
+        if git.is_none()
+            && readable(sizes.0)
+            && readable(sizes.1)
+            && recounts.len() < MAX_RECOUNTS
+            && recount_bytes + bytes <= MAX_RECOUNT_BYTES
+        {
+            recount_bytes += bytes;
+            recounts.push(index);
+        }
+        counts.push(git);
+    }
+
+    // One streamed `--batch` read for every blob the re-counts need, in file
+    // order, so at most one file's two sides are held at a time.
+    let mut wanted: Vec<String> = Vec::new();
+    for &index in &recounts {
+        if before_sizes[index] != Size::Absent {
+            wanted.extend(before_specs[index].clone());
+        }
+        if commit.is_some() && after_sizes[index] != Size::Absent {
+            wanted.extend(after_specs[index].clone());
+        }
+    }
+    let mut stream = BlobStream::open(repo, &wanted);
+    for &index in &recounts {
+        let item = &pending[index];
+        let mut take = |size: Size| -> Result<Option<String>, ()> {
+            if size == Size::Absent {
+                return Ok(None);
+            }
+            let bytes = stream.as_mut().and_then(BlobStream::next).ok_or(())?;
+            text::decode(&bytes)
+                .map(|decoded| Some(decoded.text))
+                .ok_or(())
+        };
+        let before = take(before_sizes[index]);
+        let after = match commit {
+            Some(_) => take(after_sizes[index]),
+            None => working_text(repo, &item.path),
+        };
+        if let (Ok(before), Ok(after)) = (before, after) {
+            let (added, removed) = count_lines(before.as_deref(), after.as_deref());
+            counts[index] = Some((added, removed, false));
+        }
+    }
+    drop(stream);
+
+    Ok(pending
+        .into_iter()
+        .zip(counts)
+        .map(|(item, counted)| {
+            // Past the cap (or for a side that cannot be read here) the count
+            // is git's with a CR before the newline ignored. A file that run
+            // leaves out has no changed lines by that measure.
+            let binary_only = exact.get(&item.path).filter(|stat| stat.2).copied();
+            let (added, removed, binary) = counted
+                .or_else(|| loose.get(&item.path).copied())
+                .or(binary_only)
+                .unwrap_or((0, 0, false));
+            RawChange {
+                path: workspace_relative(&item.path, prefix),
+                old_path: item.old_path,
+                status: item.status,
+                added,
+                removed,
+                binary,
+                counts_omitted: false,
+            }
+        })
+        .collect())
+}
+
+/// The given paths (at `rev`, or in the work tree) whose text holds a UTF-8
+/// byte-order mark. Paths are passed literally, in chunks, so a name with
+/// glob or pathspec-magic characters is never read as a pattern.
+fn bom_paths(repo: &Path, rev: Option<&str>, paths: &[&str]) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    let strip = rev.map(|rev| format!("{rev}:"));
+    for chunk in paths.chunks(BOM_PATHSPEC_CHUNK) {
+        let literal: Vec<String> = chunk
+            .iter()
+            .map(|path| format!(":(literal){path}"))
+            .collect();
+        // Anchored to a line start: a mark in the middle of a line is text the
+        // pane keeps, so only one that can open the file is a candidate.
+        let mut args = vec!["grep", "-l", "-z", "-I", "-e", "^\u{feff}"];
+        args.extend(rev);
+        args.push("--");
+        args.extend(literal.iter().map(String::as_str));
+        // `git grep` exits 1 when nothing matches; either way no file is listed.
+        let Some(out) = run_git_ok(repo, &args) else {
+            continue;
+        };
+        found.extend(
+            out.split(|byte| *byte == 0)
+                .filter(|entry| !entry.is_empty())
+                .map(|entry| {
+                    let entry = String::from_utf8_lossy(entry).into_owned();
+                    match &strip {
+                        Some(strip) => entry
+                            .strip_prefix(strip.as_str())
+                            .map(str::to_owned)
+                            .unwrap_or(entry),
+                        None => entry,
+                    }
+                }),
+        );
+    }
+    found
+}
+
+/// At most this many changed files are checked for a byte-order mark per
+/// listing, each counted once whichever sides it has.
+const MAX_BOM_SCAN_FILES: usize = 2_000;
+
+/// At most this many bytes, both sides together, are read by the byte-order
+/// mark check per listing.
+const MAX_BOM_SCAN_BYTES: u64 = 128 * 1024 * 1024;
+
+/// How many literal paths one `git grep` call for byte-order marks names.
+const BOM_PATHSPEC_CHUNK: usize = 200;
+
+/// Runs one `git cat-file` batch over `specs`, one per line.
+fn cat_file_batch(repo: &Path, mode: &str, specs: &[&str]) -> Option<Vec<u8>> {
+    use std::io::Write;
+    if specs.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["cat-file", mode])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let input: String = specs.iter().map(|spec| format!("{spec}\n")).collect();
+    let mut stdin = child.stdin.take()?;
+    // Written from another thread: git answers while it reads, and a full
+    // stdout pipe would otherwise stall both sides.
+    let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
+    let output = child.wait_with_output().ok()?;
+    let _ = writer.join();
+    output.status.success().then_some(output.stdout)
+}
+
+/// Blob sizes for `rev:path` specs, in order, from one `--batch-check`.
+fn blob_sizes(repo: &Path, specs: &[Option<String>]) -> Vec<Size> {
+    let asked: Vec<&str> = specs.iter().flatten().map(String::as_str).collect();
+    let answers = cat_file_batch(repo, "--batch-check=%(objecttype) %(objectsize)", &asked);
+    let mut lines = answers
+        .as_deref()
+        .map(|out| out.split(|byte| *byte == b'\n').collect::<Vec<_>>())
+        .unwrap_or_default()
+        .into_iter();
+    specs
+        .iter()
+        .map(|spec| {
+            if spec.is_none() {
+                return Size::Unknown;
+            }
+            let Some(line) = lines.next() else {
+                return Size::Unknown;
+            };
+            let line = String::from_utf8_lossy(line);
+            if line.ends_with(" missing") {
+                return Size::Absent;
+            }
+            match line.split_once(' ') {
+                Some(("blob", size)) => size.parse().map(Size::Bytes).unwrap_or(Size::Unknown),
+                _ => Size::Unknown,
+            }
+        })
+        .collect()
+}
+
+/// Blob contents for `rev:path` specs, read one at a time from a single
+/// `git cat-file --batch`: only the blob being counted is in memory.
+struct BlobStream {
+    child: std::process::Child,
+    reader: std::io::BufReader<std::process::ChildStdout>,
+    writer: Option<std::thread::JoinHandle<()>>,
+    broken: bool,
+}
+
+impl BlobStream {
+    fn open(repo: &Path, specs: &[String]) -> Option<Self> {
+        use std::io::Write;
+        if specs.is_empty() {
+            return None;
+        }
+        let mut child = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["cat-file", "--batch"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let mut stdin = child.stdin.take()?;
+        let stdout = child.stdout.take()?;
+        let input: String = specs.iter().map(|spec| format!("{spec}\n")).collect();
+        // Written from another thread: git answers while it reads.
+        let writer = std::thread::spawn(move || {
+            let _ = stdin.write_all(input.as_bytes());
+        });
+        Some(Self {
+            child,
+            reader: std::io::BufReader::new(stdout),
+            writer: Some(writer),
+            broken: false,
+        })
+    }
+
+    /// The next spec's bytes, or `None` when it is missing or the stream broke.
+    fn next(&mut self) -> Option<Vec<u8>> {
+        use std::io::{BufRead, Read};
+        if self.broken {
+            return None;
+        }
+        let mut header = Vec::new();
+        if self.reader.read_until(b'\n', &mut header).ok()? == 0 {
+            self.broken = true;
+            return None;
+        }
+        let header = String::from_utf8_lossy(&header).trim_end().to_owned();
+        if header.ends_with(" missing") || header.ends_with(" ambiguous") {
+            return None;
+        }
+        let Some(size) = header
+            .rsplit(' ')
+            .next()
+            .and_then(|size| size.parse::<u64>().ok())
+            .filter(|size| *size <= MAX_READ_BYTES)
+        else {
+            // An answer this reader cannot frame ends the stream.
+            self.broken = true;
+            return None;
+        };
+        let mut bytes = vec![0; size as usize];
+        let mut newline = [0u8; 1];
+        if self.reader.read_exact(&mut bytes).is_err()
+            || self.reader.read_exact(&mut newline).is_err()
+        {
+            self.broken = true;
+            return None;
+        }
+        Some(bytes)
+    }
+}
+
+impl Drop for BlobStream {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.join();
+        }
+    }
+}
+
+fn working_size(repo: &Path, path: &str) -> Size {
+    match tree_entry(repo, path) {
+        TreeEntry::Absent => Size::Absent,
+        TreeEntry::File { len, .. } => Size::Bytes(len),
+        TreeEntry::Other => Size::Unknown,
+    }
+}
+
+/// The working tree's text of one path: `Ok(None)` when it does not exist,
+/// `Err(())` when it cannot be counted here (binary, oversized, reached through
+/// a symlink).
+fn working_text(repo: &Path, path: &str) -> Result<Option<String>, ()> {
+    match tree_entry(repo, path) {
+        TreeEntry::Absent => Ok(None),
+        TreeEntry::File { path, len } if len <= MAX_READ_BYTES => {
+            let bytes = std::fs::read(&path).map_err(|_| ())?;
+            text::decode(&bytes)
+                .map(|decoded| Some(decoded.text))
+                .ok_or(())
+        }
+        _ => Err(()),
+    }
 }
 
 /// Reads NUL-separated untracked paths, stopping as soon as one more than the
@@ -524,20 +997,14 @@ fn untracked_changes(repo: &Path, prefix: &str) -> Result<(Vec<RawChange>, bool)
     let mut changes = Vec::new();
     let mut budget = MAX_UNTRACKED_BYTES;
     for path in paths {
-        let absolute = repo.join(&path);
-        // Never follow a symlink here: an untracked link can point outside the
-        // workspace, and only its existence, not its target's bytes, is ours
-        // to report. It reads as binary with no line counts.
-        let metadata = std::fs::symlink_metadata(&absolute).ok();
-        let regular = metadata
-            .as_ref()
-            .map(|meta| meta.is_file())
-            .unwrap_or(false);
-        let size = metadata.as_ref().map(|meta| meta.len()).unwrap_or(0);
-        let oversized = metadata
-            .as_ref()
-            .map(|meta| meta.len() > MAX_READ_BYTES)
-            .unwrap_or(false);
+        // Never follow a symlink, as the leaf or any parent: an untracked link
+        // can point outside the workspace, and only its existence, not its
+        // target's bytes, is ours to report. It reads as binary with no counts.
+        let (absolute, regular, size) = match tree_entry(repo, &path) {
+            TreeEntry::File { path, len } => (Some(path), true, len),
+            _ => (None, false, 0),
+        };
+        let oversized = size > MAX_READ_BYTES;
         let mut binary = false;
         let mut counts_omitted = false;
         let mut added = 0;
@@ -549,11 +1016,15 @@ fn untracked_changes(repo: &Path, prefix: &str) -> Result<(Vec<RawChange>, bool)
             // not read instead of pretending the file is empty.
             counts_omitted = true;
         } else {
-            match std::fs::read(&absolute) {
+            match absolute
+                .as_deref()
+                .map(std::fs::read)
+                .unwrap_or_else(|| Err(std::io::Error::from(std::io::ErrorKind::NotFound)))
+            {
                 Ok(bytes) => {
                     budget = budget.saturating_sub(bytes.len() as u64);
                     match text::decode(&bytes) {
-                        Some(decoded) => added = decoded.text.lines().count() as u32,
+                        Some(decoded) => added = count_lines(None, Some(&decoded.text)).0,
                         None => binary = true,
                     }
                 }
@@ -736,6 +1207,19 @@ pub fn repo_path(workspace: &Path, repo: &Path, rel: &str) -> String {
     } else {
         format!("{prefix}/{rel}")
     }
+}
+
+/// The rename rule every comparison shares, for the file list and the diff
+/// alike: a rename's old path is followed only when it lies inside the
+/// workspace (which can be a subdirectory of its repository), and is then
+/// named workspace-relative. A file moved in from outside reads as added, so
+/// neither the list nor the diff reads or names a path outside the workspace.
+pub fn bounded_rename(workspace: &Path, repo: &Path, old_repo_path: &str) -> Option<String> {
+    bounded_old_path(old_repo_path, &workspace_prefix(repo, workspace))
+}
+
+fn bounded_old_path(old_repo_path: &str, prefix: &str) -> Option<String> {
+    in_scope(old_repo_path, prefix).then(|| workspace_relative(old_repo_path, prefix))
 }
 
 /// The old path of a rename in `range`, as `git diff --name-status` sees it.

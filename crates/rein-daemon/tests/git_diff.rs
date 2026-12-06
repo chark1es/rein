@@ -8,8 +8,10 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
+use rein_daemon::fs::git_diff::{MAX_RECOUNT_BYTES, MAX_RECOUNTS};
+use rein_daemon::fs::line_count::count_lines;
 use rein_daemon::fs::{FsError, FsService, MAX_READ_BYTES};
-use rein_protocol::{DiffAgainst, GitFileStatus};
+use rein_protocol::{DiffAgainst, DiffBaseline, GitFileStatus, ThreadId, TurnId};
 
 fn run_git(dir: &std::path::Path, args: &[&str]) -> String {
     let output = Command::new("git")
@@ -210,6 +212,485 @@ fn branch_list_reports_renames_untracked_files_and_their_lines() {
         .expect("rename diff");
     assert_eq!(diff.before.as_deref(), Some("one\ntwo\nthree\n"));
     assert_eq!(diff.after.as_deref(), Some("one\ntwo\nthree\n"));
+}
+
+#[test]
+fn an_uncommitted_diff_follows_a_staged_rename_and_keeps_crlf() {
+    let repo = Repo::new("main");
+    repo.write("a.txt", "one\ntwo\nthree\n");
+    repo.write("win.txt", "alpha\r\nbeta\r\n");
+    repo.commit("initial");
+    repo.git(&["mv", "a.txt", "b.txt"]);
+    repo.write("b.txt", "one\ntwo\nthree\nfour\n");
+
+    // The moved file is compared with its old blob, not shown as all new.
+    let diff = repo
+        .service
+        .diff(repo.workspace(), "b.txt", &DiffAgainst::Head)
+        .expect("rename diff");
+    assert_eq!(diff.before.as_deref(), Some("one\ntwo\nthree\n"));
+    assert_eq!(diff.after.as_deref(), Some("one\ntwo\nthree\nfour\n"));
+    // A rename is not a new file; the note names where it came from.
+    // The rename is structured metadata the client words in its language.
+    assert_eq!(diff.old_path.as_deref(), Some("a.txt"));
+    assert_eq!(diff.baseline, Some(DiffBaseline::Present));
+    assert_eq!(diff.note, None);
+
+    // Line endings reach the client as they are; it compares lines without them.
+    repo.write("win.txt", "alpha\r\nbeta\r\ngamma\r\n");
+    let diff = repo
+        .service
+        .diff(repo.workspace(), "win.txt", &DiffAgainst::Head)
+        .expect("crlf diff");
+    assert_eq!(diff.before.as_deref(), Some("alpha\r\nbeta\r\n"));
+    assert_eq!(diff.after.as_deref(), Some("alpha\r\nbeta\r\ngamma\r\n"));
+    assert!(!diff.binary);
+
+    // A file that is new and untracked still says so.
+    repo.write("new.txt", "fresh\n");
+    let diff = repo
+        .service
+        .diff(repo.workspace(), "new.txt", &DiffAgainst::Head)
+        .expect("new file diff");
+    assert!(diff.before.is_none());
+    assert!(diff.note.is_some());
+}
+
+#[test]
+fn a_pure_staged_rename_says_where_it_came_from() {
+    let repo = Repo::new("main");
+    repo.write("a.txt", "same\n");
+    repo.commit("initial");
+    repo.git(&["mv", "a.txt", "b.txt"]);
+
+    let diff = repo
+        .service
+        .diff(repo.workspace(), "b.txt", &DiffAgainst::Head)
+        .expect("rename diff");
+    assert_eq!(diff.before.as_deref(), Some("same\n"));
+    assert_eq!(diff.after.as_deref(), Some("same\n"));
+    // The rename is structured metadata the client words in its language.
+    assert_eq!(diff.old_path.as_deref(), Some("a.txt"));
+    assert_eq!(diff.baseline, Some(DiffBaseline::Present));
+    assert_eq!(diff.note, None);
+}
+
+#[test]
+fn a_rename_into_a_sub_workspace_never_reads_the_source_outside_it() {
+    let repo = Repo::new("main");
+    repo.write("secret/keys.txt", "outside the workspace\n");
+    repo.write("app/keep.txt", "keep\n");
+    repo.commit("initial");
+    repo.git(&["mv", "secret/keys.txt", "app/moved.txt"]);
+
+    let app = repo.workspace.join("app");
+    repo.service.allow_root(&app).expect("allow sub root");
+    let app = app.to_str().expect("utf-8");
+    for against in [DiffAgainst::Head, base(Some("main"))] {
+        let diff = repo
+            .service
+            .diff(app, "moved.txt", &against)
+            .expect("diff inside the sub workspace");
+        // The source lies outside the workspace: the file reads as added.
+        assert_eq!(diff.before, None, "{against:?} leaked {:?}", diff.before);
+        assert_eq!(diff.after.as_deref(), Some("outside the workspace\n"));
+    }
+
+    // Inside the workspace a rename is still followed.
+    repo.git(&["commit", "-q", "-m", "move"]);
+    repo.git(&["mv", "app/keep.txt", "app/kept.txt"]);
+    let diff = repo
+        .service
+        .diff(app, "kept.txt", &DiffAgainst::Head)
+        .expect("inside rename");
+    assert_eq!(diff.before.as_deref(), Some("keep\n"));
+    assert_eq!(diff.old_path.as_deref(), Some("keep.txt"));
+}
+
+#[test]
+fn a_line_ending_conversion_lists_without_counted_lines() {
+    let repo = Repo::new("main");
+    repo.write("win.txt", "a\nb\nc\n");
+    repo.write("real.txt", "a\nb\n");
+    repo.commit("initial");
+    repo.git(&["checkout", "-q", "-b", "feature"]);
+    repo.write("win.txt", "a\r\nb\r\nc\r\n");
+    repo.write("real.txt", "a\r\nB\r\n");
+    repo.commit("convert");
+
+    let files = repo
+        .service
+        .diff_files(repo.workspace(), &base(Some("main")))
+        .expect("branch comparison");
+    let win = files
+        .files
+        .iter()
+        .find(|file| file.path == "win.txt")
+        .expect("listed");
+    assert_eq!((win.added, win.removed), (0, 0));
+    let real = files
+        .files
+        .iter()
+        .find(|file| file.path == "real.txt")
+        .expect("listed");
+    assert_eq!((real.added, real.removed), (1, 1));
+}
+
+#[test]
+fn an_uncommitted_diff_follows_a_staged_rename_after_a_rewrite() {
+    let repo = Repo::new("main");
+    repo.write("a.txt", "one\ntwo\nthree\n");
+    repo.commit("initial");
+    repo.git(&["mv", "a.txt", "b.txt"]);
+    // Rewritten past git's similarity threshold: the working tree alone now
+    // reads as a delete and an add, but the index still records the move.
+    repo.write("b.txt", "completely\ndifferent\ncontent\nhere\n");
+
+    let diff = repo
+        .service
+        .diff(repo.workspace(), "b.txt", &DiffAgainst::Head)
+        .expect("rename diff");
+    assert_eq!(diff.before.as_deref(), Some("one\ntwo\nthree\n"));
+    assert_eq!(diff.old_path.as_deref(), Some("a.txt"));
+    assert_eq!(diff.baseline, Some(DiffBaseline::Present));
+}
+
+#[test]
+fn the_list_and_the_diff_agree_on_a_rename_from_outside_the_workspace() {
+    let repo = Repo::new("main");
+    repo.write("other/old.txt", "one\ntwo\n");
+    repo.write("app/keep.txt", "keep\n");
+    repo.commit("initial");
+    repo.git(&["checkout", "-q", "-b", "feature"]);
+    repo.git(&["mv", "other/old.txt", "app/new.txt"]);
+    let sha = repo.commit("move in");
+
+    let app = repo.workspace.join("app");
+    repo.service.allow_root(&app).expect("allow sub root");
+    let app = app.to_str().expect("utf-8");
+    for against in [base(Some("main")), commit_against(&sha)] {
+        let files = repo.service.diff_files(app, &against).expect("list");
+        let moved = files
+            .files
+            .iter()
+            .find(|file| file.path == "new.txt")
+            .expect("listed");
+        // The same rule as the diff: added, no old path outside, counted new.
+        assert_eq!(moved.status, GitFileStatus::Added, "{against:?}");
+        assert_eq!(moved.old_path, None, "{against:?}");
+        assert_eq!((moved.added, moved.removed), (2, 0), "{against:?}");
+
+        let diff = repo.service.diff(app, "new.txt", &against).expect("diff");
+        assert_eq!(diff.before, None, "{against:?}");
+        assert_eq!(diff.old_path, None, "{against:?}");
+        assert_eq!(diff.baseline, Some(DiffBaseline::Absent), "{against:?}");
+    }
+}
+
+#[test]
+fn list_counts_follow_the_review_pane_for_the_final_newline() {
+    let repo = Repo::new("main");
+    repo.write("tail.txt", "a\nb\n");
+    repo.write("both.txt", "a\nb\n");
+    repo.commit("initial");
+    repo.git(&["checkout", "-q", "-b", "feature"]);
+    repo.write("tail.txt", "a\nb");
+    repo.write("both.txt", "a\r\nB");
+    let sha = repo.commit("tails");
+
+    for against in [base(Some("main")), commit_against(&sha)] {
+        let files = repo
+            .service
+            .diff_files(repo.workspace(), &against)
+            .expect("list");
+        let count = |name: &str| {
+            let file = files
+                .files
+                .iter()
+                .find(|file| file.path == name)
+                .expect("listed");
+            (file.added, file.removed)
+        };
+        // Dropping the final newline changes the last line, as the diff shows.
+        assert_eq!(count("tail.txt"), (1, 1), "{against:?}");
+        // A CRLF on an unchanged line is not counted; the edit and the tail are.
+        assert_eq!(count("both.txt"), (1, 1), "{against:?}");
+    }
+}
+
+#[test]
+fn a_turn_without_a_snapshot_has_an_unavailable_baseline() {
+    let repo = Repo::new("main");
+    repo.write("emptied.txt", "");
+    let diff = repo
+        .service
+        .diff(
+            repo.workspace(),
+            "emptied.txt",
+            &DiffAgainst::AgentTurn {
+                thread_id: ThreadId::new("th_1"),
+                turn_id: TurnId::new("turn_1"),
+            },
+        )
+        .expect("turn diff");
+    // Not an addition: nothing is known about the file before the turn.
+    assert_eq!(diff.before, None);
+    assert_eq!(diff.baseline, Some(DiffBaseline::Unavailable));
+    assert!(diff.note.is_some());
+}
+
+#[test]
+fn a_list_count_past_the_panes_edit_budget_is_the_panes_count() {
+    let repo = Repo::new("main");
+    let before: String = (0..6_000).map(|index| format!("line {index}\n")).collect();
+    let after: String = (0..6_000)
+        .map(|index| {
+            if index % 4 == 3 {
+                format!("changed {index}\n")
+            } else {
+                format!("line {index}\n")
+            }
+        })
+        .collect();
+    repo.write("big.txt", &before);
+    repo.commit("initial");
+    repo.git(&["checkout", "-q", "-b", "feature"]);
+    repo.write("big.txt", &after);
+    let sha = repo.commit("scatter");
+
+    // git's shortest diff is 1,500 lines each way; the pane is past its budget
+    // and draws every middle line removed and added. The list says the same.
+    let pane = count_lines(Some(&before), Some(&after));
+    assert_eq!(pane, (5_997, 5_997));
+    for against in [base(Some("main")), commit_against(&sha)] {
+        let files = repo
+            .service
+            .diff_files(repo.workspace(), &against)
+            .expect("list");
+        let big = files
+            .files
+            .iter()
+            .find(|file| file.path == "big.txt")
+            .expect("listed");
+        assert_eq!((big.added, big.removed), pane, "{against:?}");
+    }
+}
+
+#[test]
+fn recounts_stop_at_the_cap_and_keep_gits_count_past_it() {
+    let repo = Repo::new("main");
+    let total = MAX_RECOUNTS + 5;
+    for index in 0..total {
+        repo.write(&format!("f{index:04}.txt"), "a\nb\n");
+    }
+    repo.commit("initial");
+    repo.git(&["checkout", "-q", "-b", "feature"]);
+    // Each file only drops its final newline: git's two counts disagree, so
+    // every file needs a re-count, and only the first MAX_RECOUNTS get one.
+    for index in 0..total {
+        repo.write(&format!("f{index:04}.txt"), "a\nb");
+    }
+    repo.commit("tails");
+
+    let files = repo
+        .service
+        .diff_files(repo.workspace(), &base(Some("main")))
+        .expect("list");
+    assert_eq!(files.files.len(), total);
+    let recounted = files
+        .files
+        .iter()
+        .filter(|file| (file.added, file.removed) == (1, 1))
+        .count();
+    let kept = files
+        .files
+        .iter()
+        .filter(|file| (file.added, file.removed) == (0, 0))
+        .count();
+    assert_eq!(recounted, MAX_RECOUNTS);
+    assert_eq!(kept, total - MAX_RECOUNTS);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_parent_directory_is_never_read_through() {
+    let repo = Repo::new("main");
+    // Over the pane's edit budget, so the deleted file is a re-count candidate.
+    let inside: String = (0..2_500).map(|index| format!("line {index}\n")).collect();
+    repo.write("lib/x.txt", &inside);
+    repo.commit("initial");
+    repo.git(&["checkout", "-q", "-b", "feature"]);
+
+    // The tracked directory becomes a link to a directory outside the
+    // workspace holding a file of the same name.
+    let outside = repo.dir.path().join("outside");
+    fs::create_dir_all(&outside).expect("outside dir");
+    fs::write(outside.join("x.txt"), format!("{inside}secret\n")).expect("outside file");
+    fs::remove_dir_all(repo.workspace.join("lib")).expect("remove lib");
+    std::os::unix::fs::symlink(&outside, repo.workspace.join("lib")).expect("symlink");
+
+    let files = repo
+        .service
+        .diff_files(repo.workspace(), &base(Some("main")))
+        .expect("list");
+    let x = files
+        .files
+        .iter()
+        .find(|file| file.path == "lib/x.txt")
+        .expect("listed");
+    // git's count of the deletion, never a count of the file behind the link
+    // (which would read +1 −0).
+    assert_eq!((x.added, x.removed), (0, 2_500));
+}
+
+#[test]
+fn recounts_stop_at_the_byte_budget_and_keep_gits_count_past_it() {
+    let repo = Repo::new("main");
+    // Each file only drops its final newline, so each needs a re-count, and
+    // each costs both of its sides against the listing's byte budget.
+    let line = format!("{}\n", "x".repeat(1023));
+    let body = line.repeat(1_536); // 1.5 MiB
+    let total = 14;
+    for index in 0..total {
+        repo.write(&format!("big{index:02}.txt"), &body);
+    }
+    repo.commit("initial");
+    repo.git(&["checkout", "-q", "-b", "feature"]);
+    for index in 0..total {
+        repo.write(&format!("big{index:02}.txt"), &body[..body.len() - 1]);
+    }
+    repo.commit("tails");
+
+    let files = repo
+        .service
+        .diff_files(repo.workspace(), &base(Some("main")))
+        .expect("list");
+    let per_file = (2 * body.len() - 1) as u64;
+    let fit = (MAX_RECOUNT_BYTES / per_file) as usize;
+    assert!(fit < total, "the test must pass the budget");
+    let recounted = files
+        .files
+        .iter()
+        .filter(|file| (file.added, file.removed) == (1, 1))
+        .count();
+    let kept = files
+        .files
+        .iter()
+        .filter(|file| (file.added, file.removed) == (0, 0))
+        .count();
+    assert_eq!(recounted, fit);
+    assert_eq!(kept, total - fit);
+}
+
+#[test]
+fn a_byte_order_mark_alone_lists_as_no_changed_lines() {
+    let repo = Repo::new("main");
+    repo.write("bom.txt", "a\nb\n");
+    repo.commit("initial");
+    repo.git(&["checkout", "-q", "-b", "feature"]);
+    repo.write("bom.txt", "\u{feff}a\nb\n");
+    let sha = repo.commit("add a BOM");
+
+    // git counts the first line as changed; the pane decodes the BOM away and
+    // draws no change. The list follows the pane, in both scopes.
+    for against in [base(Some("main")), commit_against(&sha)] {
+        let files = repo
+            .service
+            .diff_files(repo.workspace(), &against)
+            .expect("list");
+        let bom = files
+            .files
+            .iter()
+            .find(|file| file.path == "bom.txt")
+            .expect("listed");
+        assert_eq!((bom.added, bom.removed), (0, 0), "{against:?}");
+    }
+}
+
+#[test]
+fn a_byte_order_mark_change_is_found_after_hundreds_of_ordinary_edits() {
+    // Ordinary edits must not use up the BOM check before it reaches a file
+    // whose only change is a byte-order mark.
+    let repo = Repo::new("main");
+    for index in 0..210 {
+        repo.write(&format!("a/{index:03}.txt"), "one\n");
+    }
+    repo.write("z/bom.txt", "a\nb\n");
+    repo.commit("initial");
+    repo.git(&["checkout", "-q", "-b", "feature"]);
+    for index in 0..210 {
+        repo.write(&format!("a/{index:03}.txt"), "two\n");
+    }
+    repo.write("z/bom.txt", "\u{feff}a\nb\n");
+    let sha = repo.commit("edits and a BOM");
+
+    for against in [base(Some("main")), commit_against(&sha)] {
+        let files = repo
+            .service
+            .diff_files(repo.workspace(), &against)
+            .expect("list");
+        let bom = files
+            .files
+            .iter()
+            .find(|file| file.path == "z/bom.txt")
+            .expect("listed");
+        assert_eq!((bom.added, bom.removed), (0, 0), "{against:?}");
+    }
+}
+
+#[test]
+fn a_byte_order_mark_is_found_under_a_path_with_glob_characters() {
+    // The BOM check names changed paths literally: a directory called `lib[1]`
+    // must not be read as the glob `lib1`.
+    let repo = Repo::new("main");
+    repo.write("lib[1]/bom.txt", "a\nb\n");
+    repo.commit("initial");
+    repo.git(&["checkout", "-q", "-b", "feature"]);
+    repo.write("lib[1]/bom.txt", "\u{feff}a\nb\n");
+    let sha = repo.commit("add a BOM");
+
+    for against in [base(Some("main")), commit_against(&sha)] {
+        let files = repo
+            .service
+            .diff_files(repo.workspace(), &against)
+            .expect("list");
+        let bom = files
+            .files
+            .iter()
+            .find(|file| file.path == "lib[1]/bom.txt")
+            .expect("listed");
+        assert_eq!((bom.added, bom.removed), (0, 0), "{against:?}");
+    }
+}
+
+#[test]
+fn list_counts_ignore_a_configured_diff_algorithm() {
+    let repo = Repo::new("main");
+    repo.git(&["config", "diff.algorithm", "histogram"]);
+    let before = "U\nx\nx\nx\n";
+    let after = "x\nx\nx\nU\n";
+    repo.write("moved.txt", before);
+    repo.commit("initial");
+    repo.git(&["checkout", "-q", "-b", "feature"]);
+    repo.write("moved.txt", after);
+    let sha = repo.commit("move the unique line");
+
+    // histogram anchors on the unique line and reports +3 −3; the pane counts
+    // the shortest diff, +1 −1.
+    let pane = count_lines(Some(before), Some(after));
+    assert_eq!(pane, (1, 1));
+    for against in [base(Some("main")), commit_against(&sha)] {
+        let files = repo
+            .service
+            .diff_files(repo.workspace(), &against)
+            .expect("list");
+        let moved = files
+            .files
+            .iter()
+            .find(|file| file.path == "moved.txt")
+            .expect("listed");
+        assert_eq!((moved.added, moved.removed), pane, "{against:?}");
+    }
 }
 
 #[test]

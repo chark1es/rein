@@ -2096,6 +2096,7 @@ dl.q-tool-io-in {
   font: 12px / 20px var(--mono);
   background: var(--bg-sunk);
   overflow: auto;
+  tab-size: 4;
 }
 .q-hunk .hh {
   color: var(--fg-3);
@@ -2116,6 +2117,8 @@ dl.q-tool-io-in {
 .q-ln .n {
   width: 40px;
   flex: none;
+  /* A number never wraps: past 99,999 lines the column grows instead. */
+  min-width: max-content;
   text-align: right;
   padding-right: 10px;
   color: var(--fg-3);
@@ -2184,6 +2187,36 @@ dl.q-tool-io-in {
   flex: 1;
   min-width: 0;
   border-top: 0;
+}
+/* Every row is as wide as the longest line, so an added or removed line keeps
+   its colour across the whole row when the pane scrolls sideways. */
+.q-diff-lines {
+  width: max-content;
+  min-width: 100%;
+}
+/* The review pane's two number columns: old side, then new side. */
+.q-diff-lines .q-ln .n {
+  width: 44px;
+}
+.q-diff-more {
+  padding: 8px 16px 12px;
+  font-family: var(--font-sans);
+}
+.q-diff-note {
+  margin: 0;
+  flex: none;
+  border-bottom: 1px solid var(--line);
+  color: var(--fg-3);
+  padding: 5px 16px;
+  font-size: 12px;
+}
+/* git's "\ No newline at end of file", beside the line it is about. */
+.q-nonl {
+  margin-left: 12px;
+  font-family: var(--font-sans);
+  font-size: 11px;
+  color: var(--fg-3);
+  user-select: none;
 }
 .q-diff-files {
   width: 248px;
@@ -2269,7 +2302,8 @@ dl.q-tool-io-in {
   color: var(--del-tx);
 }
 .q-review-row {
-  padding: 4px 16px 8px 56px;
+  /* Starts where the code does: two number columns and the sign. */
+  padding: 4px 16px 8px 104px;
   background: var(--bg-sunk);
 }
 .q-review-note {
@@ -6434,6 +6468,17 @@ dl.q-tool-io-in {
 /* On a phone every diff wraps its code inside the card, like the Changes
    sheet does, with room before the card's right edge. */
 @media (max-width: 639px) {
+  /* A phone wraps code instead of scrolling it sideways. */
+  .q-diff-lines {
+    width: auto;
+  }
+  .q-diff-lines .q-ln .n {
+    width: 32px;
+    padding-right: 6px;
+  }
+  .q-review-row {
+    padding-left: 16px;
+  }
   .q-ln .q-cx {
     white-space: pre-wrap;
     overflow-wrap: anywhere;
