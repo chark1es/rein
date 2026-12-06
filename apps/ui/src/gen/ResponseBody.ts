@@ -93,6 +93,7 @@ import type { ProxyProfile } from "./ProxyProfile";
 import type { ProxyTestReport } from "./ProxyTestReport";
 import type { QueuedMessage } from "./QueuedMessage";
 import type { QueuedMessageId } from "./QueuedMessageId";
+import type { RelayLinkStatus } from "./RelayLinkStatus";
 import type { Resets } from "./Resets";
 import type { ResumeSchedule } from "./ResumeSchedule";
 import type { RewindPlan } from "./RewindPlan";
@@ -868,7 +869,11 @@ options: FailoverOptions, } | { "type": "pairing_confirmations",
 /**
  * Newest first. An entry stays until the host confirms or rejects it.
  */
-confirmations: Array<PairingConfirmation>, } | { "type": "network_access", 
+confirmations: Array<PairingConfirmation>, } | { "type": "relay_status", 
+/**
+ * Where the link stands.
+ */
+status: RelayLinkStatus, } | { "type": "network_access", 
 /**
  * Whether the persisted setting is on. A bind failure leaves this
  * true and reports `error`.
