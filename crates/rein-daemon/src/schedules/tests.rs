@@ -2636,6 +2636,7 @@ fn idle_thread_meta(
         worktree: None,
         created_at: Utc::now(),
         usage: Default::default(),
+        context: None,
         resume_id: None,
         agent_fingerprint: None,
         parked: None,
@@ -3217,7 +3218,11 @@ async fn a_used_once_slot_rearms_when_its_zone_names_another_instant() {
         .clock
         .advance(chrono::Duration::minutes(12 * 60 + 31));
     fixture.service.run_due().await;
-    wait_runs(&fixture.service, &task.task_id, 1).await;
+    let first = wait_runs(&fixture.service, &task.task_id, 1).await;
+    // The first run's turn must end before the next slot, or that slot is
+    // skipped as "still working" (this test is about the slot, not the skip).
+    let first_thread = first[0].thread_id.clone().expect("first run's thread");
+    assert!(wait_idle(&fixture.manager, &first_thread).await);
     let spent = fixture.service.task(&task.task_id).await.expect("task");
     assert_eq!(
         spent.once_consumed_slot.as_deref(),

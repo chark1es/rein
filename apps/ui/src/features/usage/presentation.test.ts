@@ -15,6 +15,8 @@ import {
   blockingWindows,
   bucketLabel,
   bucketTotal,
+  contextFill,
+  contextTone,
   countdownPrecise,
   firstToken,
   limitTone,
@@ -444,5 +446,22 @@ describe("a used-up limit blocks what it covers", () => {
       weekly,
       monthly,
     ]);
+  });
+});
+
+describe("context fill", () => {
+  it("is the tokens held against the window, rounded down and capped", () => {
+    expect(contextFill(45_000, 200_000)).toEqual({ used: 45_000, window: 200_000, percent: 22 });
+    expect(contextFill(250_000, 200_000)?.percent).toBe(100);
+    expect(contextFill(12_300, null)).toEqual({ used: 12_300, window: null, percent: null });
+    expect(contextFill(null, 200_000)).toBeNull();
+    expect(contextFill(0, 200_000)).toBeNull();
+  });
+
+  it("warns from 80 % and alarms from 90 %", () => {
+    expect(contextTone(null)).toBe("");
+    expect(contextTone(79)).toBe("");
+    expect(contextTone(80)).toBe("warn");
+    expect(contextTone(90)).toBe("danger");
   });
 });

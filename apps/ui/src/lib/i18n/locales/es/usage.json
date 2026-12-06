@@ -317,7 +317,12 @@
     "rate": "{{rate}} tok/s",
     "ttft": "TTFT {{time}}",
     "active": "{{duration}} activo",
-    "context": "{{percent}} de contexto"
+    "context": "Contexto",
+    "tokensEstimated": "~{{tokens}} tokens",
+    "estimatedHint": "Incluye unos {{tokens}} tokens estimados a partir de la respuesta transmitida del turno en curso; los recuentos exactos del agente los sustituyen",
+    "contextOf": "{{used}} / {{window}}",
+    "contextHint": "Contexto usado: {{percent}} · {{used}} de {{window}} tokens",
+    "contextTokensHint": "Contexto: {{used}} tokens usados"
   },
   "resume": {
     "limitReached": "Límite de uso alcanzado",

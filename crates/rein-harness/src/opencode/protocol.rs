@@ -46,6 +46,8 @@ pub struct OpenCodeParser {
     turn_finish: Option<String>,
     turn_done: bool,
     limit_seen: bool,
+    /// Context windows from OpenCode's model catalogue, by `provider/model`.
+    windows: HashMap<String, u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -80,7 +82,14 @@ impl OpenCodeParser {
             turn_finish: None,
             turn_done: false,
             limit_seen: false,
+            windows: HashMap::new(),
         }
+    }
+
+    /// Takes the context windows OpenCode's model catalogue reports, so each
+    /// step's context reading names the window of the model that ran it.
+    pub fn set_model_windows(&mut self, windows: HashMap<String, u64>) {
+        self.windows = windows;
     }
 
     /// Feeds one SSE line or bare JSON value and returns the events it produced.
@@ -499,11 +508,30 @@ impl OpenCodeParser {
             self.turn_finish = Some(finish.to_string());
         }
         self.state = AgentState::Thinking;
-        if usage.total_tokens() == 0 && usage.cost_micros == 0 {
-            Vec::new()
-        } else {
-            vec![HarnessEvent::Usage { usage }]
+        let mut events = Vec::new();
+        // A step is one model request: its prompt and reply are what the
+        // conversation holds now. Reasoning is left out, as T3 Code does: the
+        // provider drops it from the next request's prompt.
+        let tokens = &data["tokens"];
+        let context = usage
+            .input_tokens
+            .saturating_add(u64_field(tokens, "output"));
+        if usage.total_tokens() > 0 || usage.cost_micros > 0 {
+            events.push(HarnessEvent::Usage { usage });
         }
+        if context > 0 {
+            let window = self
+                .model
+                .as_deref()
+                .and_then(|model| self.windows.get(model))
+                .copied();
+            events.push(HarnessEvent::ContextUsage {
+                used_tokens: context,
+                window,
+                source: crate::ContextSource::Request,
+            });
+        }
+        events
     }
 
     fn note_usage(&mut self, data: &Value) {
@@ -854,6 +882,27 @@ fn complete_tool_call(
     }
 }
 
+/// The context window of every model in an OpenCode `GET /api/model` reply,
+/// by `provider/model`: the input limit where a model names one, else its
+/// whole context.
+pub fn model_windows(reply: &Value) -> HashMap<String, u64> {
+    reply["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|model| {
+            let provider = model["providerID"].as_str()?;
+            let id = model["id"].as_str()?;
+            let limit = &model["limit"];
+            let window = limit["input"]
+                .as_u64()
+                .or_else(|| limit["context"].as_u64())
+                .filter(|window| *window > 0)?;
+            Some((format!("{provider}/{id}"), window))
+        })
+        .collect()
+}
+
 fn step_usage(data: &Value, duration_ms: u64) -> Usage {
     let tokens = &data["tokens"];
     // OpenCode's `input` is the uncached part only; rein's input counts cached
@@ -864,7 +913,8 @@ fn step_usage(data: &Value, duration_ms: u64) -> Usage {
         input_tokens: u64_field(tokens, "input")
             .saturating_add(cache_read)
             .saturating_add(cache_write),
-        output_tokens: u64_field(tokens, "output"),
+        // Reasoning is reported apart from the reply but billed as output.
+        output_tokens: u64_field(tokens, "output").saturating_add(u64_field(tokens, "reasoning")),
         cached_input_tokens: cache_read,
         cache_write_tokens: cache_write,
         cost_micros: cost_micros(&data["cost"]),
@@ -883,7 +933,7 @@ fn session_usage(data: &Value, duration_ms: u64) -> Usage {
         input_tokens: u64_field(tokens, "input")
             .saturating_add(cache_read)
             .saturating_add(cache_write),
-        output_tokens: u64_field(tokens, "output"),
+        output_tokens: u64_field(tokens, "output").saturating_add(u64_field(tokens, "reasoning")),
         cached_input_tokens: cache_read,
         cache_write_tokens: cache_write,
         cost_micros: cost_micros(&data["cost"]),
@@ -937,6 +987,51 @@ mod tests {
             "type": event_type,
             "data": data,
         }))
+    }
+
+    /// A direct OpenCode session (no proxy) learns each model's window from
+    /// OpenCode's own catalogue, and a step names the window of its model.
+    #[test]
+    fn a_step_names_the_window_of_the_model_that_ran_it() {
+        let windows = model_windows(&serde_json::json!({
+            "location": {"directory": "/workspace"},
+            "data": [
+                {"providerID": "opencode-go", "id": "glm-5.4", "limit": {"context": 1_000_000, "output": 131_072}},
+                {"providerID": "cliproxy", "id": "small", "limit": {"context": 200_000, "input": 160_000}},
+                {"providerID": "cliproxy", "id": "unknown", "limit": {}}
+            ]
+        }));
+        assert_eq!(windows.get("opencode-go/glm-5.4"), Some(&1_000_000));
+        // The input limit, when named, is what the prompt may fill.
+        assert_eq!(windows.get("cliproxy/small"), Some(&160_000));
+        assert!(!windows.contains_key("cliproxy/unknown"));
+
+        let mut parser = OpenCodeParser::new();
+        parser.set_model_windows(windows);
+        let push = |parser: &mut OpenCodeParser, event_type: &str, data: Value| {
+            parser.push_value(&serde_json::json!({
+                "id": "evt", "created": 1_000, "type": event_type, "data": data,
+            }))
+        };
+        push(
+            &mut parser,
+            "session.step.started",
+            serde_json::json!({"model": {"id": "glm-5.4", "providerID": "opencode-go"}}),
+        );
+        let events = push(
+            &mut parser,
+            "session.step.ended",
+            serde_json::json!({"tokens": {"input": 900, "output": 100, "reasoning": 0, "cache": {"read": 9_000, "write": 0}}}),
+        );
+        let context = events.iter().find_map(|event| match event {
+            HarnessEvent::ContextUsage {
+                used_tokens,
+                window,
+                ..
+            } => Some((*used_tokens, *window)),
+            _ => None,
+        });
+        assert_eq!(context, Some((10_000, Some(1_000_000))));
     }
 
     #[test]

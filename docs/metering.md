@@ -34,6 +34,37 @@ throttled to about one per second per running turn and carry the live counters,
 TTFT, TPS, elapsed and tool time. Ticks are ephemeral and carry no sequence
 number; the durable row is written when the turn completes.
 
+A tick's counters are the harness's own plus an estimate for text it streamed
+but has not counted yet (four UTF-8 bytes per token); `estimated_tokens` says
+how many, and the harness's count replaces the estimate as it arrives,
+at the latest with `TurnCompleted`. Its cost is a custom price when one is set,
+else the harness's running figure, else the built-in table (ADR-079).
+
+| Harness | Tokens while a turn runs | Context |
+| --- | --- | --- |
+| Claude Code | Each request, from `message_start`/`message_delta` | Latest request with a prompt count, or `compact_boundary.post_tokens`; window from the result's `modelUsage` (a model's first turn outside the proxy shows tokens only) |
+| Codex | Each request, from `thread/tokenUsage/updated` | `last.totalTokens` of `modelContextWindow` |
+| OpenCode | Each step, from `session.step.ended` | Latest step; window from OpenCode's model catalogue (`GET /api/model`) |
+| ACP agents | `usage_update` counters, when sent | `usage_update.used` of `size` |
+| Antigravity | Estimate only; the total arrives with the result | Not reported |
+
+## Context fill
+
+Each thread keeps one context reading (`ThreadMeta.context`, stored with the
+row): how much the conversation holds after the latest request that reported
+its prompt count (cached input included, plus the reply), or what a compaction
+left. A request without a prompt count never replaces it. The summary's
+`context_tokens` is that reading, so a finished thread keeps its meter across a
+daemon restart; a harness switch clears it.
+
+`context_window` resolves in order: the window the harness reported for this
+thread's model; else one the same harness reported for that model on another
+thread (learned while running, seeded from stored readings at restore); else
+the CLIProxyAPI catalogue's. `context_fill_percent` is the reading over the
+window, rounded down. It is never the thread's billed total: every request
+re-reads the conversation, so that passes the window within a few turns. Ticks
+carry the same two numbers so the meter moves while a turn runs.
+
 ## Where the numbers come from
 
 1. **Harness stream (always).** `Usage` events within a turn are merged;

@@ -2789,6 +2789,13 @@ impl HarnessSession for FakeSession {
         self.emit(HarnessEvent::Usage {
             usage: usage.clone(),
         });
+        // One request: its prompt and reply are the whole context. The window
+        // is a round figure so the context meter has something to fill.
+        self.emit(HarnessEvent::ContextUsage {
+            used_tokens: usage.total_tokens(),
+            window: Some(FAKE_CONTEXT_WINDOW),
+            source: crate::ContextSource::Request,
+        });
         // Tests opt into a limit with a prompt marker; the reset delay comes
         // from the environment so a test can keep the countdown on screen.
         if input.text.contains("[rein-limit]") {
@@ -3071,6 +3078,9 @@ pub fn test_spec() -> SessionSpec {
 
 /// Deterministic usage so the token, cost and throughput surfaces have
 /// something real to render in e2e tests.
+/// The context window the fake harness reports for every model.
+pub const FAKE_CONTEXT_WINDOW: u64 = 200_000;
+
 fn usage_for(text: &str) -> Usage {
     let output_tokens = (text.chars().count() as u64 / 4).max(8);
     Usage {
@@ -3220,6 +3230,13 @@ mod tests {
         assert!(matches!(
             events.next().await,
             Some(HarnessEvent::Usage { .. })
+        ));
+        assert!(matches!(
+            events.next().await,
+            Some(HarnessEvent::ContextUsage {
+                window: Some(FAKE_CONTEXT_WINDOW),
+                ..
+            })
         ));
         assert!(matches!(
             events.next().await,

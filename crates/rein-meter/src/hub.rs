@@ -261,12 +261,14 @@ impl MeterHub {
         let _ = self.inner.events.send(event);
     }
 
-    /// Emits a live tick for a running turn.
+    /// Emits a live tick for a running turn, with how full the thread's
+    /// context is (`context` is the used tokens and the window, when known).
     pub fn tick(
         &self,
         thread_id: &ThreadId,
         run_id: Option<String>,
         live: LiveSnapshot,
+        context: (Option<u64>, Option<u64>),
         at: DateTime<Utc>,
     ) {
         self.emit(UsageStreamEvent::UsageTick {
@@ -275,6 +277,9 @@ impl MeterHub {
             usage: live.usage,
             ttft_ms: live.ttft_ms,
             tps: live.tps,
+            estimated_tokens: live.estimated_tokens,
+            context_tokens: context.0,
+            context_window: context.1,
             elapsed_ms: live.elapsed_ms,
             tool_ms: live.tool_ms,
             at,

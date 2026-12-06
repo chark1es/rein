@@ -584,14 +584,6 @@ impl Usage {
         };
     }
 
-    /// Percent (0-100) of `window` the billed tokens fill; `None` without a
-    /// window.
-    pub fn context_fill_percent(&self, window: Option<u64>) -> Option<u8> {
-        let window = window.filter(|window| *window > 0)?;
-        let filled = u128::from(self.total_tokens()) * 100 / u128::from(window);
-        Some(u8::try_from(filled.min(100)).unwrap_or(100))
-    }
-
     /// Total tokens billed for the turn.
     pub fn total_tokens(&self) -> u64 {
         self.input_tokens.saturating_add(self.output_tokens)
@@ -857,12 +849,18 @@ pub struct ThreadSummary {
     #[serde(default)]
     #[ts(type = "number | null")]
     pub ttft_ms: Option<u64>,
-    /// Context window of the active model, when the proxy catalog reports it.
+    /// Context window of the active model, as the harness reports it, else as
+    /// the proxy catalogue does.
     #[serde(default)]
     #[ts(type = "number | null")]
     pub context_window: Option<u64>,
-    /// Share of the context window the thread has filled, 0-100, when the
-    /// window is known. Derived here so clients only format it.
+    /// Tokens the conversation holds now: the latest model request's prompt
+    /// and reply, as the harness last reported them. `None` until it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub context_tokens: Option<u64>,
+    /// Share of the context window `context_tokens` fills, 0-100, when both
+    /// are known. Derived here so clients only format it.
     #[serde(default)]
     #[ts(type = "number | null")]
     pub context_fill_percent: Option<u8>,
@@ -1265,6 +1263,18 @@ pub struct ThreadFilter {
     pub include_children: bool,
 }
 
+/// Percent (0-100) of a context `window` that `used` tokens fill, rounded
+/// down; `None` unless both are known.
+///
+/// `used` is what the conversation holds now (the latest request's prompt
+/// and reply), never the thread's billed total: every request re-reads the
+/// conversation, so the billed total passes the window within a few turns.
+pub fn context_fill_percent(used: Option<u64>, window: Option<u64>) -> Option<u8> {
+    let window = window.filter(|window| *window > 0)?;
+    let filled = u128::from(used?) * 100 / u128::from(window);
+    Some(u8::try_from(filled.min(100)).unwrap_or(100))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1288,9 +1298,10 @@ mod tests {
         usage.refresh_tps();
         // 500 tokens over 5 s of generation, not 20 s of wall time.
         assert_eq!(usage.tps, 100);
-        assert_eq!(usage.context_fill_percent(Some(4_000)), Some(50));
-        assert_eq!(usage.context_fill_percent(Some(100)), Some(100));
-        assert_eq!(usage.context_fill_percent(None), None);
+        assert_eq!(context_fill_percent(Some(2_000), Some(4_000)), Some(50));
+        assert_eq!(context_fill_percent(Some(2_000), Some(100)), Some(100));
+        assert_eq!(context_fill_percent(Some(2_000), None), None);
+        assert_eq!(context_fill_percent(None, Some(4_000)), None);
         assert_eq!(Usage::default().tps, 0);
     }
 
@@ -1409,6 +1420,7 @@ mod tests {
             usage: Usage::default(),
             ttft_ms: None,
             context_window: None,
+            context_tokens: None,
             context_fill_percent: None,
             needs_attention: false,
             pending_guest_requests: 0,

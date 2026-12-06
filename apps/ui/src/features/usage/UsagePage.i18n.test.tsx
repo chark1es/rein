@@ -110,6 +110,8 @@ const thread = {
     tps: 42,
   },
   ttft_ms: 640,
+  context_window: 200_000,
+  context_tokens: 80_000,
   context_fill_percent: 40,
 };
 
@@ -357,7 +359,8 @@ describe("the usage footer under the composer", () => {
   it("writes tokens the way the receipt does, in every language", async () => {
     render(<UsageFooter threadId="thread_1" />);
     expect(screen.getByText("12.4K tokens")).toBeTruthy();
-    expect(screen.getByText("40% context")).toBeTruthy();
+    expect(screen.getByText("Context")).toBeTruthy();
+    expect(screen.getByText("80K / 200K")).toBeTruthy();
     cleanup();
 
     await act(() => setLocalePreference("zh-CN"));
@@ -365,7 +368,8 @@ describe("the usage footer under the composer", () => {
     expect(screen.getByText("1.2万 token")).toBeTruthy();
     expect(screen.getByText("活跃 2分05秒")).toBeTruthy();
     expect(screen.getByText("TTFT 640毫秒")).toBeTruthy();
-    expect(screen.getByText("上下文 40%")).toBeTruthy();
+    expect(screen.getByText("上下文")).toBeTruthy();
+    expect(screen.getByText("8万 / 20万")).toBeTruthy();
     cleanup();
 
     await act(() => setLocalePreference("ja"));

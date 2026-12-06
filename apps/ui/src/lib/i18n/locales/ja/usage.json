@@ -299,7 +299,12 @@
     "rate": "{{rate}} tok/s",
     "ttft": "TTFT {{time}}",
     "active": "アクティブ {{duration}}",
-    "context": "コンテキスト {{percent}}"
+    "context": "コンテキスト",
+    "tokensEstimated": "約 {{tokens}} トークン",
+    "estimatedHint": "実行中のターンのストリーミング返答から推定した約 {{tokens}} トークンを含みます。エージェントが正確な数を報告すると置き換わります",
+    "contextOf": "{{used}} / {{window}}",
+    "contextHint": "コンテキスト使用率 {{percent}} · {{window}} トークン中 {{used}}",
+    "contextTokensHint": "コンテキスト：{{used}} トークン使用"
   },
   "resume": {
     "limitReached": "使用上限に達しました",

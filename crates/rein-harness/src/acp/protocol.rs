@@ -1137,6 +1137,9 @@ pub enum AcpUpdate {
     Usage {
         /// Usage counters.
         usage: AcpUsage,
+        /// How full the context is: `used` tokens of a `size` window, as the
+        /// ACP `usage_update` reports them.
+        context: Option<AcpContext>,
     },
     /// An update kind this client does not understand.
     Unknown {
@@ -1194,6 +1197,7 @@ impl AcpUpdate {
             },
             "usage_update" => Self::Usage {
                 usage: AcpUsage::from_value(update),
+                context: AcpContext::from_value(update),
             },
             other => Self::Unknown {
                 session_update: other.to_string(),
@@ -1277,6 +1281,27 @@ pub struct AcpUsage {
     pub thought_tokens: u64,
     /// Total tokens, when the agent reports one.
     pub total_tokens: u64,
+}
+
+/// The context fill an ACP `usage_update` reports.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AcpContext {
+    /// Tokens the conversation occupies.
+    pub used: u64,
+    /// The context window, when reported.
+    pub size: Option<u64>,
+}
+
+impl AcpContext {
+    /// Reads `used` and `size`; `None` when the update names no `used` count.
+    pub fn from_value(value: &Value) -> Option<Self> {
+        let used = value.get("used").and_then(Value::as_u64)?;
+        let size = value
+            .get("size")
+            .and_then(Value::as_u64)
+            .filter(|size| *size > 0);
+        Some(Self { used, size })
+    }
 }
 
 impl AcpUsage {
@@ -1586,6 +1611,29 @@ mod tests {
             AcpToolCall::summary_of(Some("Read  a.rs"), Some(&input), &[]),
             "Read a.rs"
         );
+    }
+
+    #[test]
+    fn a_usage_update_reports_how_full_the_context_is() {
+        let update = json!({"sessionUpdate": "usage_update", "used": 53_000, "size": 200_000});
+        match AcpUpdate::from_value(&update) {
+            AcpUpdate::Usage { usage, context } => {
+                assert!(usage.is_empty());
+                assert_eq!(
+                    context,
+                    Some(AcpContext {
+                        used: 53_000,
+                        size: Some(200_000)
+                    })
+                );
+            }
+            other => panic!("expected usage, got {other:?}"),
+        }
+        let counters = json!({"sessionUpdate": "usage_update", "inputTokens": 10});
+        assert!(matches!(
+            AcpUpdate::from_value(&counters),
+            AcpUpdate::Usage { context: None, .. }
+        ));
     }
 
     #[test]

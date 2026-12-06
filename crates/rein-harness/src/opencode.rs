@@ -340,6 +340,15 @@ impl Harness for OpenCodeHarness {
         }
 
         let supervisor = spawn_supervisor(child, shutting_down.clone(), events_tx.clone());
+        // Best effort, in the background: the catalogue names each model's
+        // context window, which a step's usage does not.
+        tokio::spawn(read_model_windows(
+            http.clone(),
+            base_url.clone(),
+            password.clone(),
+            spec.workspace.to_string_lossy().into_owned(),
+            parser.clone(),
+        ));
 
         Ok(Box::new(OpenCodeSession {
             kind: self.kind(),
@@ -959,6 +968,36 @@ async fn handshake(
     }
 
     Ok(())
+}
+
+/// Reads OpenCode's model catalogue for `directory` and hands the parser
+/// each model's context window. A failed read leaves the windows unknown;
+/// the daemon then falls back to what it learned or the proxy catalogue.
+async fn read_model_windows(
+    http: reqwest::Client,
+    base_url: String,
+    password: String,
+    directory: String,
+    parser: Arc<Mutex<OpenCodeParser>>,
+) {
+    let reply = http
+        .get(format!("{base_url}/api/model"))
+        .query(&[("location[directory]", directory.as_str())])
+        .basic_auth("opencode", Some(password.as_str()))
+        .timeout(REQUEST_TIMEOUT)
+        .send()
+        .await;
+    let Ok(reply) = reply else { return };
+    if !reply.status().is_success() {
+        return;
+    }
+    let Ok(value) = reply.json::<Value>().await else {
+        return;
+    };
+    let windows = protocol::model_windows(&value);
+    if !windows.is_empty() {
+        lock(&parser).set_model_windows(windows);
+    }
 }
 
 async fn wait_for_mcp(

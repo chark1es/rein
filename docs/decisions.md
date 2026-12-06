@@ -4413,3 +4413,63 @@ thread for every background command (a dev server would keep it Waiting forever)
 wake-up timer beside the scheduler (two systems that would disagree after a restart); waking the
 thread for a finished background task with a rein message (Claude already starts its own turn,
 so the thread would run twice).
+
+## ADR-079: Live turn usage and a context meter from the harness's own reports
+
+The footer under the composer read "0 tokens · — est. · — tok/s" for the whole of a Claude Code
+turn, and its context bar almost never appeared and was wrong when it did:
+
+- Claude Code streams each model request's counters (`message_start`, `message_delta`), but the
+  adapter read only the result's turn total, so the live tick carried zeros until the turn ended.
+  A running turn was also never priced: the tick's cost was the harness's own figure, which
+  Claude reports only at the end and Codex never.
+- Codex reports `last` (one request) and `total` (the session) after every request. The adapter
+  replaced its turn counters with `last` each time, so a turn with tool calls was recorded as its
+  final request only.
+- The context fill divided the thread's billed total by the window. Every request re-reads the
+  conversation, so the billed total passes the window within a few turns. And the window came
+  only from the CLIProxyAPI catalogue, so threads that do not go through the proxy had no bar.
+
+Now:
+
+- Adapters report every request as it ends: Claude per `message_start`/`message_delta` (the
+  result no longer adds its total a second time; `TurnCompleted` still carries it and replaces
+  the streamed counters), Codex by the growth of `total` (a repeated report adds nothing),
+  OpenCode per step (reasoning counted as output, as it is billed).
+- A new `HarnessEvent::ContextUsage { used_tokens, window, source }` is a snapshot of how full
+  the context is: the latest request's prompt (cached input included) plus its reply, as T3 Code
+  measures it, or what a compaction left (`source: compaction`, Claude's
+  `compact_boundary.post_tokens`). A request that names no prompt count is never a reading: a
+  Claude delta that reports output alone would read as a nearly empty conversation, so the parser
+  keeps the last usable one (and fills a missing prompt count from the assistant frame). After a
+  compaction, late frames of the request before it cannot undo the new reading.
+- The daemon keeps **one context reading per thread** (`ThreadMeta.context`: tokens, the window
+  the harness named, source, model, time). Every usable report replaces it; it is written with the
+  thread row (`context_json`), so a finished thread keeps its meter across a restart, and a
+  harness switch clears it. The summary (`context_tokens`, `context_fill_percent`) and every tick
+  read it.
+- The window resolves in order: the one the harness reported for this thread's model (Claude's
+  result `modelUsage`, Codex's `modelContextWindow`, OpenCode's model catalogue at
+  `GET /api/model`, ACP's `usage_update.size`); else one the same harness reported for the same
+  model on another thread (learned while running and seeded from the stored readings at
+  restore); else the CLIProxyAPI catalogue's. A reading's window does not carry over to another
+  model.
+- `TurnMeter::live` counts streamed text the harness has not reported yet (four UTF-8 bytes per
+  token) and the tick says how many tokens that is (`estimated_tokens`); the harness's count
+  replaces them as it arrives. The live cost is priced like the recorded turn: a custom price,
+  else the harness's running figure, else the built-in table.
+- The footer marks the total "~" only while the estimate is at least a twentieth of it (a few
+  estimated tokens on a long thread are not worth flagging), with a tooltip naming the estimated
+  count; it leaves out a stat nothing has measured yet instead of a dash, never shows the previous
+  turn's TTFT for a running one, and draws the context meter as T3 Code does: "Context", a
+  hairline that fills, "45K / 200K". Amber from 80 % marks only the hairline; red from 90 %
+  takes the numbers too.
+
+Antigravity reports usage only at the end of a turn and no context, so it gets the streamed-text
+estimate while it runs and no meter. Claude Code names its window only in the result (its
+`initialize` model list has none), so a thread on a model no thread has run yet, outside the
+proxy, shows the tokens alone until its first turn ends; every later turn and thread on that
+model has the window.
+
+Rejected: estimating context from the transcript's text (a guess the harness can answer exactly);
+a fixed table of context windows per model (it would go stale, and rein hard-codes no models).

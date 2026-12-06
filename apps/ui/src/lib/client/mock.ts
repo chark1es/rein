@@ -228,6 +228,9 @@ function usage(input: number, output: number, durationMs: number, costMicros: nu
 
 const TOTAL_USAGE: Usage = usage(3_000, 15_400, 252_000, 420_000);
 
+/** What a mock thread billed when its entry names nothing else. */
+const DEFAULT_THREAD_USAGE: Usage = usage(12_000, 3_400, 42_000, 31_000);
+
 /**
  * The ADR-056 section a mock summary sits in, worked out from its stored
  * fields the way the daemon's `section` does (Snoozed, Settled, Pinned,
@@ -553,6 +556,41 @@ function buildHistory(thread: ThreadSummary): Event[] {
   return events;
 }
 
+/** Two usage records added, as the daemon merges a finished turn into a thread. */
+function addUsage(left: Usage, right: Usage): Usage {
+  const generation = left.generation_ms + right.generation_ms;
+  const output = left.output_tokens + right.output_tokens;
+  return {
+    ...left,
+    input_tokens: left.input_tokens + right.input_tokens,
+    output_tokens: output,
+    cached_input_tokens: left.cached_input_tokens + right.cached_input_tokens,
+    cost_micros: left.cost_micros + right.cost_micros,
+    duration_ms: left.duration_ms + right.duration_ms,
+    generation_ms: generation,
+    tps: generation > 0 ? Math.round((output * 1000) / generation) : left.tps,
+  };
+}
+
+/**
+ * The context a mock thread holds: its own figure, else a share of what it
+ * billed. Every request re-reads the conversation, so the billed total is
+ * always above the context; a demo that showed less would mislead.
+ */
+function mockContextTokens(input: { usage?: Usage; contextTokens?: number }): number {
+  if (input.contextTokens !== undefined) return input.contextTokens;
+  const billed = input.usage
+    ? input.usage.input_tokens + input.usage.output_tokens
+    : DEFAULT_THREAD_USAGE.input_tokens + DEFAULT_THREAD_USAGE.output_tokens;
+  return Math.min(12_400, Math.round(billed * 0.6));
+}
+
+/** The fill the daemon derives from the tokens held and the window (ADR-079). */
+function mockContextFill(tokens: number, window: number | null): number | null {
+  if (window === null || window <= 0) return null;
+  return Math.min(100, Math.floor((tokens / window) * 100));
+}
+
 function summary(input: {
   id: string;
   host: string;
@@ -574,6 +612,8 @@ function summary(input: {
   limitResetAtMs?: number;
   ttftMs?: number;
   contextWindow?: number;
+  /** Tokens the conversation holds, for the context meter. */
+  contextTokens?: number;
 }): ThreadSummary {
   const base: ThreadSummary = {
     thread_id: input.id,
@@ -597,7 +637,7 @@ function summary(input: {
     // when the store snapshots `now` a few milliseconds before the seed.
     last_activity: iso(-input.lastActivityMs - 5_000),
     agent_state: input.state,
-    usage: input.usage ?? usage(12_000, 3_400, 42_000, 31_000),
+    usage: input.usage ?? DEFAULT_THREAD_USAGE,
     needs_attention: input.needsAttention ?? false,
     pending_guest_requests: 0,
     unread: input.unread ?? false,
@@ -606,7 +646,8 @@ function summary(input: {
     file_rewind: false,
     ttft_ms: input.ttftMs ?? 640,
     context_window: input.contextWindow ?? 200_000,
-    context_fill_percent: 6,
+    context_tokens: mockContextTokens(input),
+    context_fill_percent: mockContextFill(mockContextTokens(input), input.contextWindow ?? 200_000),
     limit:
       input.limitResetAtMs === undefined
         ? null
@@ -748,7 +789,10 @@ function buildThreads(scenario: string): Map<string, MockThread> {
       workspace: "/home/you/code/desktop",
       lastActivityMs: 3 * HOUR,
       unread: true,
-      usage: usage(64_200, 18_900, 126_000, 122_000),
+      // A long conversation, so the meter shows how it reads near the top.
+      // Each request re-read it, so it billed far more than it holds.
+      usage: usage(486_000, 24_900, 1_260_000, 1_380_000),
+      contextTokens: 158_000,
     }),
     summary({
       id: "thr_i",
@@ -4884,6 +4928,9 @@ class MockDaemon {
       usage: usage(1_200, 40, 900, 400),
       ttft_ms: 380,
       tps: null,
+      estimated_tokens: 0,
+      context_tokens: entry.summary.context_tokens ?? null,
+      context_window: entry.summary.context_window,
       elapsed_ms: 900,
       tool_ms: 0,
       at: iso(),
@@ -5453,6 +5500,10 @@ class MockDaemon {
     }
     const startedAt = Date.now();
     let offset = 0;
+    // The conversation grows by this turn's prompt and the reply so far.
+    const contextBase = (this.threads.get(threadId)?.summary.context_tokens ?? 0) + 2_400;
+    const contextWindow = this.threads.get(threadId)?.summary.context_window ?? null;
+    const contextAt = (written: number) => contextBase + Math.round(written / 3);
     const tick = () => {
       if (this.disposed) return;
       if (offset >= reply.length) {
@@ -5503,6 +5554,9 @@ class MockDaemon {
             usage: usage(8_400, 1_900, 24_000, 14_000),
             ttft_ms: 610,
             tps: 61,
+            estimated_tokens: 0,
+            context_tokens: contextAt(reply.length),
+            context_window: contextWindow,
             elapsed_ms: 24_000,
             tool_ms: 1_200,
             at: iso(),
@@ -5517,7 +5571,10 @@ class MockDaemon {
               agent_state: "done",
               unread: true,
               last_activity: iso(),
-              usage: usage(8_400, 1_900, 24_000, 14_000),
+              // The finished turn adds to what earlier turns spent.
+              usage: addUsage(finished.usage, usage(8_400, 1_900, 24_000, 14_000)),
+              context_tokens: contextAt(reply.length),
+              context_fill_percent: mockContextFill(contextAt(reply.length), contextWindow),
             };
             this.emit(threadId, { type: "thread_upserted", ...thread.summary });
             this.promoteMockQueue(threadId);
@@ -5541,6 +5598,11 @@ class MockDaemon {
         ),
         ttft_ms: 420,
         tps: elapsed > 0 ? Math.round(offset / 3 / (elapsed / 1000)) : null,
+        // Like Claude Code, the reply is counted from its text until the
+        // request ends.
+        estimated_tokens: Math.max(24, Math.round(offset / 3)),
+        context_tokens: contextAt(offset),
+        context_window: contextWindow,
         elapsed_ms: elapsed,
         tool_ms: 0,
         at: iso(),

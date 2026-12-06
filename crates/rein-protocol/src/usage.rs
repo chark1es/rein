@@ -1013,10 +1013,25 @@ pub enum UsageStreamEvent {
         /// Current turn counters.
         usage: Usage,
         /// Time to first token, when one has arrived.
-        #[ts(type = "number")]
+        #[ts(type = "number | null")]
         ttft_ms: Option<u64>,
         /// Live output tokens per generation second, excluding tool time.
         tps: Option<f64>,
+        /// Output tokens in `usage` counted from the streamed text because the
+        /// harness has not reported them yet; 0 when every count is the
+        /// harness's own. Its exact counters replace the estimate when it
+        /// reports them, at the latest when the turn ends.
+        #[serde(default)]
+        #[ts(type = "number")]
+        estimated_tokens: u64,
+        /// Tokens the conversation holds now, as last reported.
+        #[serde(default)]
+        #[ts(type = "number | null")]
+        context_tokens: Option<u64>,
+        /// The model's context window, when known.
+        #[serde(default)]
+        #[ts(type = "number | null")]
+        context_window: Option<u64>,
         /// Time since the turn started.
         #[ts(type = "number")]
         elapsed_ms: u64,

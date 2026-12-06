@@ -1235,6 +1235,73 @@ async fn fork_thread_returns_the_new_thread_with_its_lineage() {
 }
 
 #[tokio::test]
+async fn a_finished_turn_leaves_its_tokens_and_context_in_the_summary() {
+    let daemon = boot().await;
+    let host = host_id_for(&daemon).await;
+    let mut client = Client::connect(&daemon).await;
+    client.hello().await;
+    let created = create_with_host(&mut client, host, "count me", HarnessKind::ClaudeCode).await;
+    client.wait_for_turn_completed().await;
+
+    let summary = thread_summary(&mut client, &created.thread_id).await;
+    // The fake reports one request: what it billed is what the context holds.
+    assert!(summary.usage.output_tokens > 0, "{summary:?}");
+    let used = summary.usage.input_tokens + summary.usage.output_tokens;
+    assert_eq!(summary.context_tokens, Some(used));
+    assert_eq!(
+        summary.context_window,
+        Some(rein_harness::FAKE_CONTEXT_WINDOW)
+    );
+    assert_eq!(
+        summary.context_fill_percent,
+        rein_protocol::context_fill_percent(Some(used), Some(rein_harness::FAKE_CONTEXT_WINDOW))
+    );
+
+    daemon.stop().await;
+}
+
+/// The context reading is written with the row, so a finished thread keeps
+/// its meter after the daemon restarts (it used to come back empty until the
+/// next request).
+#[tokio::test]
+async fn a_finished_thread_keeps_its_context_meter_across_a_restart() {
+    let data_dir = tempfile::tempdir().expect("data");
+    let boot = || {
+        boot_at(
+            data_dir.path().to_path_buf(),
+            None,
+            ThreadManagerOptions::default(),
+            FakeHarness::new(),
+            true,
+            None,
+            None,
+        )
+    };
+    let first = boot().await;
+    let host = host_id_for(&first).await;
+    let mut client = Client::connect(&first).await;
+    client.hello().await;
+    let created = create_with_host(&mut client, host, "remember me", HarnessKind::ClaudeCode).await;
+    client.wait_for_turn_completed().await;
+    let before = thread_summary(&mut client, &created.thread_id).await;
+    assert!(before.context_tokens.is_some(), "{before:?}");
+    drop(client);
+    first.stop().await;
+
+    let second = boot().await;
+    let mut client = Client::connect(&second).await;
+    client.hello().await;
+    let after = thread_summary(&mut client, &created.thread_id).await;
+    assert_eq!(after.context_tokens, before.context_tokens);
+    assert_eq!(
+        after.context_window,
+        Some(rein_harness::FAKE_CONTEXT_WINDOW)
+    );
+    assert_eq!(after.context_fill_percent, before.context_fill_percent);
+    second.stop().await;
+}
+
+#[tokio::test]
 async fn auto_settle_settles_an_idle_thread_after_seven_days_backdated() {
     let clock = ManualClock::new();
     let options = clocked_options(

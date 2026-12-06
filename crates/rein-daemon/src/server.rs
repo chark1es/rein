@@ -3373,6 +3373,7 @@ mod tests {
             usage: rein_protocol::Usage::default(),
             ttft_ms: None,
             context_window: None,
+            context_tokens: None,
             context_fill_percent: None,
             needs_attention: false,
             pending_guest_requests: 0,

@@ -2817,21 +2817,47 @@ dl.q-tool-io-in {
 .q-usage-foot .grow {
   flex: 1;
 }
-.q-ctxbar {
-  display: inline-block;
-  width: 36px;
-  height: 4px;
+/* Context meter: label, a hairline that fills, tokens against the window. */
+.q-ctxmeter {
+  --ctx-tone: var(--fg-3);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   border-radius: 4px;
+  outline: none;
+}
+/* Amber marks only the hairline; red, near the end, takes the numbers too. */
+.q-ctxmeter[data-tone="warn"] {
+  --ctx-tone: var(--warn);
+}
+.q-ctxmeter[data-tone="danger"] {
+  --ctx-tone: var(--danger);
+  color: var(--danger);
+}
+.q-ctxmeter:focus-visible {
+  box-shadow: 0 0 0 2px var(--focus);
+}
+.q-ctxbar {
+  position: relative;
+  display: inline-block;
+  width: 40px;
+  height: 3px;
+  border-radius: 3px;
   background: var(--fill-2);
-  vertical-align: 2px;
-  margin-right: 6px;
   overflow: hidden;
 }
 .q-ctxbar i {
   display: block;
   height: 100%;
   min-width: 2px;
-  background: var(--fg-3);
+  border-radius: inherit;
+  background: var(--ctx-tone, var(--fg-3));
+  transition: width 240ms ease-out;
+}
+@media (prefers-reduced-motion: reduce) {
+  .q-ctxbar i {
+    transition: none;
+  }
 }
 
 /* Inspector */
@@ -5566,11 +5592,17 @@ dl.q-tool-io-in {
     border-radius: 12px;
     padding: 4px 10px 4px 12px;
   }
+  /* The stats read from the dock's edge, and the context meter sits on its
+     own line under them, aligned with them rather than centred. */
   .q-usage-foot {
     font-size: 12px;
-    justify-content: center;
+    justify-content: flex-start;
     flex-wrap: wrap;
+    row-gap: 4px;
     padding: 0 4px;
+  }
+  .q-usage-foot > .q-ctxmeter {
+    flex-basis: 100%;
   }
   .q-dock .q-ph-ask,
   .q-dock .q-composer,

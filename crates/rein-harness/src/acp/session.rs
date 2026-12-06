@@ -1651,14 +1651,21 @@ fn map_update(update: &AcpUpdate, shared: &Arc<Mutex<AcpShared>>) -> Vec<Harness
                 .collect();
             vec![HarnessEvent::Plan { entries }]
         }
-        AcpUpdate::Usage { usage } => {
-            if usage.is_empty() {
-                Vec::new()
-            } else {
-                vec![HarnessEvent::Usage {
+        AcpUpdate::Usage { usage, context } => {
+            let mut events = Vec::new();
+            if !usage.is_empty() {
+                events.push(HarnessEvent::Usage {
                     usage: usage_from_acp(usage, 0),
-                }]
+                });
             }
+            if let Some(context) = context {
+                events.push(HarnessEvent::ContextUsage {
+                    used_tokens: context.used,
+                    window: context.size,
+                    source: crate::ContextSource::Request,
+                });
+            }
+            events
         }
         _ => Vec::new(),
     }
