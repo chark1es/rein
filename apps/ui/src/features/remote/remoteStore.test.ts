@@ -208,7 +208,12 @@ describe("the wait for the host's approval", () => {
       user: { id: "user-1", email: null, display_name: "Dev", avatar_url: null },
       devices: [
         { id: "phone" },
-        { id: "daemon-2", kind: "daemon", machine_id: OTHER.id, noise_static_public_key: keyB64(0xcc) },
+        {
+          id: "daemon-2",
+          kind: "daemon",
+          machine_id: OTHER.id,
+          noise_static_public_key: keyB64(0xcc),
+        },
       ] as never,
     }));
     setConnectClient(client as never);

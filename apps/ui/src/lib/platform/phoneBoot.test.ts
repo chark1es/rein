@@ -224,7 +224,9 @@ describe("cold-start links on the phone", () => {
       const { lastToast } = await import("@/test/toasts");
       expect(lastToast()).toMatchObject({
         title: "No se pudo usar ese enlace",
-        description: expect.stringContaining("Este enlace de vinculación está incompleto o dañado."),
+        description: expect.stringContaining(
+          "Este enlace de vinculación está incompleto o dañado.",
+        ),
       });
     } finally {
       await setLocalePreference("en");
