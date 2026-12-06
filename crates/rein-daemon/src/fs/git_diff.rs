@@ -25,7 +25,7 @@ use rein_protocol::{FsDiffCommit, FsDiffCommitList, FsDiffFile, GitFileStatus};
 
 use super::git::repository_root;
 use super::line_count::{self, count_lines};
-use super::paths::{FsError, MAX_READ_BYTES};
+use super::paths::{FsError, MAX_READ_BYTES, TreeEntry, tree_entry};
 use super::text;
 
 /// The most files one range list returns.
@@ -429,6 +429,10 @@ fn num_stat(
 /// final-newline change or an edit past the pane's budget.
 pub const MAX_RECOUNTS: usize = 200;
 
+/// Most bytes one listing reads to re-count files, summed over both sides of
+/// every re-counted file. Past it a file keeps git's count, as past the cap.
+pub const MAX_RECOUNT_BYTES: u64 = 32 * 1024 * 1024;
+
 /// One tracked change before it is counted.
 struct Pending {
     path: String,
@@ -526,6 +530,7 @@ fn tracked_changes(repo: &Path, range: &[&str], prefix: &str) -> Result<Vec<RawC
     // Decide which counts git already has right, and which to re-count.
     let mut counts: Vec<Option<(u32, u32, bool)>> = Vec::with_capacity(pending.len());
     let mut recounts: Vec<usize> = Vec::new();
+    let mut recount_bytes = 0u64;
     for (index, item) in pending.iter().enumerate() {
         let sizes = (before_sizes[index], after_sizes[index]);
         let git = match (exact.get(&item.path), loose.get(&item.path)) {
@@ -552,14 +557,25 @@ fn tracked_changes(repo: &Path, range: &[&str], prefix: &str) -> Result<Vec<RawC
             Size::Bytes(bytes) => bytes <= MAX_READ_BYTES,
             Size::Unknown => false,
         };
-        if git.is_none() && readable(sizes.0) && readable(sizes.1) && recounts.len() < MAX_RECOUNTS
+        let cost = |size: Size| match size {
+            Size::Bytes(bytes) => bytes,
+            _ => 0,
+        };
+        let bytes = cost(sizes.0) + cost(sizes.1);
+        if git.is_none()
+            && readable(sizes.0)
+            && readable(sizes.1)
+            && recounts.len() < MAX_RECOUNTS
+            && recount_bytes + bytes <= MAX_RECOUNT_BYTES
         {
+            recount_bytes += bytes;
             recounts.push(index);
         }
         counts.push(git);
     }
 
-    // One batched read for every blob a re-count needs.
+    // One streamed `--batch` read for every blob the re-counts need, in file
+    // order, so at most one file's two sides are held at a time.
     let mut wanted: Vec<String> = Vec::new();
     for &index in &recounts {
         if before_sizes[index] != Size::Absent {
@@ -569,24 +585,21 @@ fn tracked_changes(repo: &Path, range: &[&str], prefix: &str) -> Result<Vec<RawC
             wanted.extend(after_specs[index].clone());
         }
     }
-    let mut blobs = read_blobs(repo, &wanted);
+    let mut stream = BlobStream::open(repo, &wanted);
     for &index in &recounts {
         let item = &pending[index];
-        let mut take = |size: Size, spec: &Option<String>| -> Result<Option<String>, ()> {
+        let mut take = |size: Size| -> Result<Option<String>, ()> {
             if size == Size::Absent {
                 return Ok(None);
             }
-            let bytes = spec
-                .as_ref()
-                .and_then(|spec| blobs.remove(spec))
-                .ok_or(())?;
+            let bytes = stream.as_mut().and_then(BlobStream::next).ok_or(())?;
             text::decode(&bytes)
                 .map(|decoded| Some(decoded.text))
                 .ok_or(())
         };
-        let before = take(before_sizes[index], &before_specs[index]);
+        let before = take(before_sizes[index]);
         let after = match commit {
-            Some(_) => take(after_sizes[index], &after_specs[index]),
+            Some(_) => take(after_sizes[index]),
             None => working_text(repo, &item.path),
         };
         if let (Ok(before), Ok(after)) = (before, after) {
@@ -594,6 +607,7 @@ fn tracked_changes(repo: &Path, range: &[&str], prefix: &str) -> Result<Vec<RawC
             counts[index] = Some((added, removed, false));
         }
     }
+    drop(stream);
 
     Ok(pending
         .into_iter()
@@ -675,63 +689,114 @@ fn blob_sizes(repo: &Path, specs: &[Option<String>]) -> Vec<Size> {
         .collect()
 }
 
-/// Blob contents for `rev:path` specs, from one `--batch`.
-fn read_blobs(repo: &Path, specs: &[String]) -> BTreeMap<String, Vec<u8>> {
-    let asked: Vec<&str> = specs.iter().map(String::as_str).collect();
-    let mut found = BTreeMap::new();
-    let Some(out) = cat_file_batch(repo, "--batch", &asked) else {
-        return found;
-    };
-    let mut at = 0;
-    for spec in specs {
-        let Some(end) = out[at..].iter().position(|byte| *byte == b'\n') else {
-            break;
-        };
-        let header = String::from_utf8_lossy(&out[at..at + end]).into_owned();
-        at += end + 1;
+/// Blob contents for `rev:path` specs, read one at a time from a single
+/// `git cat-file --batch`: only the blob being counted is in memory.
+struct BlobStream {
+    child: std::process::Child,
+    reader: std::io::BufReader<std::process::ChildStdout>,
+    writer: Option<std::thread::JoinHandle<()>>,
+    broken: bool,
+}
+
+impl BlobStream {
+    fn open(repo: &Path, specs: &[String]) -> Option<Self> {
+        use std::io::Write;
+        if specs.is_empty() {
+            return None;
+        }
+        let mut child = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["cat-file", "--batch"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let mut stdin = child.stdin.take()?;
+        let stdout = child.stdout.take()?;
+        let input: String = specs.iter().map(|spec| format!("{spec}\n")).collect();
+        // Written from another thread: git answers while it reads.
+        let writer = std::thread::spawn(move || {
+            let _ = stdin.write_all(input.as_bytes());
+        });
+        Some(Self {
+            child,
+            reader: std::io::BufReader::new(stdout),
+            writer: Some(writer),
+            broken: false,
+        })
+    }
+
+    /// The next spec's bytes, or `None` when it is missing or the stream broke.
+    fn next(&mut self) -> Option<Vec<u8>> {
+        use std::io::{BufRead, Read};
+        if self.broken {
+            return None;
+        }
+        let mut header = Vec::new();
+        if self.reader.read_until(b'\n', &mut header).ok()? == 0 {
+            self.broken = true;
+            return None;
+        }
+        let header = String::from_utf8_lossy(&header).trim_end().to_owned();
         if header.ends_with(" missing") || header.ends_with(" ambiguous") {
-            continue;
+            return None;
         }
         let Some(size) = header
             .rsplit(' ')
             .next()
-            .and_then(|size| size.parse::<usize>().ok())
+            .and_then(|size| size.parse::<u64>().ok())
+            .filter(|size| *size <= MAX_READ_BYTES)
         else {
-            break;
+            // An answer this reader cannot frame ends the stream.
+            self.broken = true;
+            return None;
         };
-        if at + size > out.len() {
-            break;
+        let mut bytes = vec![0; size as usize];
+        let mut newline = [0u8; 1];
+        if self.reader.read_exact(&mut bytes).is_err()
+            || self.reader.read_exact(&mut newline).is_err()
+        {
+            self.broken = true;
+            return None;
         }
-        found.insert(spec.clone(), out[at..at + size].to_vec());
-        // The content is followed by one newline.
-        at += size + 1;
+        Some(bytes)
     }
-    found
+}
+
+impl Drop for BlobStream {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.join();
+        }
+    }
 }
 
 fn working_size(repo: &Path, path: &str) -> Size {
-    match std::fs::symlink_metadata(repo.join(path)) {
-        Err(_) => Size::Absent,
-        Ok(meta) if meta.is_file() => Size::Bytes(meta.len()),
-        Ok(_) => Size::Unknown,
+    match tree_entry(repo, path) {
+        TreeEntry::Absent => Size::Absent,
+        TreeEntry::File { len, .. } => Size::Bytes(len),
+        TreeEntry::Other => Size::Unknown,
     }
 }
 
 /// The working tree's text of one path: `Ok(None)` when it does not exist,
-/// `Err(())` when it cannot be counted here (binary, oversized, a symlink).
+/// `Err(())` when it cannot be counted here (binary, oversized, reached through
+/// a symlink).
 fn working_text(repo: &Path, path: &str) -> Result<Option<String>, ()> {
-    let absolute = repo.join(path);
-    let Ok(meta) = std::fs::symlink_metadata(&absolute) else {
-        return Ok(None);
-    };
-    // A symlink is not followed out of the tree, and a large file is not read.
-    if !meta.is_file() || meta.len() > MAX_READ_BYTES {
-        return Err(());
+    match tree_entry(repo, path) {
+        TreeEntry::Absent => Ok(None),
+        TreeEntry::File { path, len } if len <= MAX_READ_BYTES => {
+            let bytes = std::fs::read(&path).map_err(|_| ())?;
+            text::decode(&bytes)
+                .map(|decoded| Some(decoded.text))
+                .ok_or(())
+        }
+        _ => Err(()),
     }
-    let bytes = std::fs::read(&absolute).map_err(|_| ())?;
-    text::decode(&bytes)
-        .map(|decoded| Some(decoded.text))
-        .ok_or(())
 }
 
 /// Reads NUL-separated untracked paths, stopping as soon as one more than the
@@ -822,20 +887,14 @@ fn untracked_changes(repo: &Path, prefix: &str) -> Result<(Vec<RawChange>, bool)
     let mut changes = Vec::new();
     let mut budget = MAX_UNTRACKED_BYTES;
     for path in paths {
-        let absolute = repo.join(&path);
-        // Never follow a symlink here: an untracked link can point outside the
-        // workspace, and only its existence, not its target's bytes, is ours
-        // to report. It reads as binary with no line counts.
-        let metadata = std::fs::symlink_metadata(&absolute).ok();
-        let regular = metadata
-            .as_ref()
-            .map(|meta| meta.is_file())
-            .unwrap_or(false);
-        let size = metadata.as_ref().map(|meta| meta.len()).unwrap_or(0);
-        let oversized = metadata
-            .as_ref()
-            .map(|meta| meta.len() > MAX_READ_BYTES)
-            .unwrap_or(false);
+        // Never follow a symlink, as the leaf or any parent: an untracked link
+        // can point outside the workspace, and only its existence, not its
+        // target's bytes, is ours to report. It reads as binary with no counts.
+        let (absolute, regular, size) = match tree_entry(repo, &path) {
+            TreeEntry::File { path, len } => (Some(path), true, len),
+            _ => (None, false, 0),
+        };
+        let oversized = size > MAX_READ_BYTES;
         let mut binary = false;
         let mut counts_omitted = false;
         let mut added = 0;
@@ -847,7 +906,11 @@ fn untracked_changes(repo: &Path, prefix: &str) -> Result<(Vec<RawChange>, bool)
             // not read instead of pretending the file is empty.
             counts_omitted = true;
         } else {
-            match std::fs::read(&absolute) {
+            match absolute
+                .as_deref()
+                .map(std::fs::read)
+                .unwrap_or_else(|| Err(std::io::Error::from(std::io::ErrorKind::NotFound)))
+            {
                 Ok(bytes) => {
                     budget = budget.saturating_sub(bytes.len() as u64);
                     match text::decode(&bytes) {

@@ -141,8 +141,10 @@ until you press Send. The comments then leave the pane.
   use git's numstat only where it provably is the pane's count: the run that counts a CR change
   and the run that ignores it (which also hides a final-newline change) agree, and the total is
   within the pane's edit budget for the file's size (past it the pane draws every middle line
-  removed and added). Every other text file is re-counted from its two sides, read with one
-  batched `git cat-file` per listing.
+  removed and added). Every other text file is re-counted from its two sides, streamed one file
+  at a time from a single `git cat-file --batch` per listing. Every work-tree path the list stats
+  or reads is looked up one component at a time without following a symlink, so a tracked
+  directory replaced by a link never lets the list read what it points to.
 - The pane says what the lines do not show, once each, and the Changes panel uses the same words:
   a line-ending change (`Line endings changed from LF to CRLF`, or how many lines for a mixed file
   whose CRLF and LF lines swapped) in the body when nothing else changed and above the lines
@@ -157,9 +159,10 @@ until you press Send. The comments then leave the pane.
 - Syntax colour comes from the grammar the editor uses for the file's extension. A file with no
   grammar, or a side over 512 KiB, is shown plain.
 - A long diff mounts its first 2,000 lines, plus 20 lines either side of every commented line and
-  of the line the keyboard is on. Each stretch left out is one **Show more** row that mounts the
-  next 2,000 lines from there, so a comment near the end of a huge file never mounts everything
-  above it. A hunk header is mounted only with its first line.
+  of the line the keyboard is on. Each stretch left out is one **Show more** row; a click mounts
+  at most 2,000 lines from the start of that stretch and nothing else, so a comment near the end
+  of a huge file never mounts everything above it. A hunk header is mounted only with its first
+  line.
 - **One identity per file.** Each comparison resolves a file once: the path it was renamed from
   (inside the workspace, or none), and whether its earlier side exists, did not exist, or is not
   known (`baseline`: present, absent, unavailable). The diff carries that record (`old_path`,
@@ -171,9 +174,10 @@ until you press Send. The comments then leave the pane.
   `was a.txt` in the reader's language, since Uncommitted has no list to show it.
 - Known limits. A Branch list compares the working tree only, so a staged rename rewritten past
   git's similarity threshold lists as a deletion and an addition there, while the Uncommitted diff
-  of that file still follows it from the index. A listing re-counts at most 200 files from their
-  contents; past that a file keeps git's count with a CR before the newline ignored, which can
-  differ from the diff for a final-newline change or an edit past the pane's budget.
+  of that file still follows it from the index. A listing re-counts at most 200 files, and at
+  most 32 MiB of their contents in all; past either limit a file keeps git's count with a CR
+  before the newline ignored, which can differ from the diff for a final-newline change or an
+  edit past the pane's budget.
 - Binary files and files over the 2 MiB read limit say so instead of showing mojibake, in the diff
   body only: the file list, source bar and comment actions stay usable, so another file or source
   is one click away. Both sides of `HEAD` and commit diffs are size-checked before they are read.

@@ -645,4 +645,37 @@ describe("diff review", () => {
     ).toBeTruthy();
     expect(screen.queryByText("An empty file was added.")).toBeNull();
   });
+
+  it("mounts one page per Show more click, from the gap clicked", () => {
+    const total = 10_000;
+    const after = `${Array.from({ length: total }, (_, index) => `row ${index}`).join("\n")}\n`;
+    addReviewComment({
+      threadId: thread,
+      path: "a.txt",
+      side: "new",
+      startLine: 9_000,
+      endLine: 9_000,
+      lines: [],
+      text: "Late note.",
+      scope: "head",
+      source: "head",
+      sourceLabel: "HEAD",
+    });
+    render(view({ diff: { ...diff, before: null, after } }));
+    const lines = screen.getByRole("region", { name: "Diff lines" });
+    const mounted = () => within(lines).getAllByRole("button", { name: /^Line / }).length;
+    const before = mounted();
+    const gaps = within(lines).getAllByRole("button", { name: /^Show more/ });
+    expect(gaps).toHaveLength(2);
+    // The gap below the comment's window: expanding it never mounts the
+    // stretch above the comment.
+    const below = gaps[1] as HTMLElement;
+    const belowCount = Number((below.textContent ?? "").replace(/\D/g, ""));
+    fireEvent.click(below);
+    expect(mounted()).toBe(before + belowCount);
+    expect(within(lines).getAllByRole("button", { name: /^Show more/ })).toHaveLength(1);
+    // The gap above mounts one page from its start, not the whole stretch.
+    fireEvent.click(within(lines).getByRole("button", { name: /^Show more/ }));
+    expect(mounted()).toBe(before + belowCount + LINE_PAGE);
+  });
 });

@@ -363,10 +363,12 @@ export function DiffView({
   const scopeKey = diffScopeKey(resolvedAgainst(diff?.against ?? null, files?.base ?? null));
   const [selection, setSelection] = useState<LineSelection | null>(null);
   const [draft, setDraft] = useState<LineSelection | null>(null);
-  // How many diff lines are in the DOM. A large new file (a lockfile, a
-  // generated bundle) is tens of thousands of rows; mounting them all at once
-  // holds the page for seconds, so they arrive a page at a time.
-  const [shownLines, setShownLines] = useState(LINE_PAGE);
+  // A large new file (a lockfile, a generated bundle) is tens of thousands of
+  // rows; mounting them all at once holds the page for seconds, so they arrive
+  // a page at a time. These are the line ranges "Show more" clicks mounted,
+  // one page per click from the start of the gap clicked; the first page is
+  // always mounted.
+  const [expanded, setExpanded] = useState<Array<[number, number]>>([]);
   const rowRefs = useRef(new Map<number, HTMLButtonElement>());
   const scopeRows = files?.files ?? [];
   const fileChange =
@@ -399,7 +401,7 @@ export function DiffView({
   useEffect(() => {
     setSelection(null);
     setDraft(null);
-    setShownLines(LINE_PAGE);
+    setExpanded([]);
   }, [diffKey]);
 
   const lineComments = useMemo(() => {
@@ -456,10 +458,10 @@ export function DiffView({
   // file mounts its neighbourhood, not everything above it; each stretch left
   // out is one "Show more" row.
   const mountedRanges = (() => {
-    const ranges: Array<[number, number]> = [[0, shownLines]];
+    const ranges: Array<[number, number]> = [[0, LINE_PAGE], ...expanded];
     const pinned = [...lineComments.byLine.keys(), selection?.focus, draft?.focus];
     for (const line of pinned) {
-      if (line === undefined || line < shownLines) continue;
+      if (line === undefined || line < LINE_PAGE) continue;
       ranges.push([Math.max(0, line - MOUNT_WINDOW), line + MOUNT_WINDOW + 1]);
     }
     ranges.sort((a, b) => a[0] - b[0]);
@@ -912,7 +914,12 @@ export function DiffView({
                       <button
                         type="button"
                         className="q-btn ghost"
-                        onClick={() => setShownLines(item.start + LINE_PAGE)}
+                        onClick={() =>
+                          setExpanded((current) => [
+                            ...current,
+                            [item.start, Math.min(item.end, item.start + LINE_PAGE)],
+                          ])
+                        }
                       >
                         {t("diff.showMore", { count: item.end - item.start })}
                       </button>

@@ -8,7 +8,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
-use rein_daemon::fs::git_diff::MAX_RECOUNTS;
+use rein_daemon::fs::git_diff::{MAX_RECOUNT_BYTES, MAX_RECOUNTS};
 use rein_daemon::fs::line_count::count_lines;
 use rein_daemon::fs::{FsError, FsService, MAX_READ_BYTES};
 use rein_protocol::{DiffAgainst, DiffBaseline, GitFileStatus, ThreadId, TurnId};
@@ -509,6 +509,77 @@ fn recounts_stop_at_the_cap_and_keep_gits_count_past_it() {
         .count();
     assert_eq!(recounted, MAX_RECOUNTS);
     assert_eq!(kept, total - MAX_RECOUNTS);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_parent_directory_is_never_read_through() {
+    let repo = Repo::new("main");
+    // Over the pane's edit budget, so the deleted file is a re-count candidate.
+    let inside: String = (0..2_500).map(|index| format!("line {index}\n")).collect();
+    repo.write("lib/x.txt", &inside);
+    repo.commit("initial");
+    repo.git(&["checkout", "-q", "-b", "feature"]);
+
+    // The tracked directory becomes a link to a directory outside the
+    // workspace holding a file of the same name.
+    let outside = repo.dir.path().join("outside");
+    fs::create_dir_all(&outside).expect("outside dir");
+    fs::write(outside.join("x.txt"), format!("{inside}secret\n")).expect("outside file");
+    fs::remove_dir_all(repo.workspace.join("lib")).expect("remove lib");
+    std::os::unix::fs::symlink(&outside, repo.workspace.join("lib")).expect("symlink");
+
+    let files = repo
+        .service
+        .diff_files(repo.workspace(), &base(Some("main")))
+        .expect("list");
+    let x = files
+        .files
+        .iter()
+        .find(|file| file.path == "lib/x.txt")
+        .expect("listed");
+    // git's count of the deletion, never a count of the file behind the link
+    // (which would read +1 −0).
+    assert_eq!((x.added, x.removed), (0, 2_500));
+}
+
+#[test]
+fn recounts_stop_at_the_byte_budget_and_keep_gits_count_past_it() {
+    let repo = Repo::new("main");
+    // Each file only drops its final newline, so each needs a re-count, and
+    // each costs both of its sides against the listing's byte budget.
+    let line = format!("{}\n", "x".repeat(1023));
+    let body = line.repeat(1_536); // 1.5 MiB
+    let total = 14;
+    for index in 0..total {
+        repo.write(&format!("big{index:02}.txt"), &body);
+    }
+    repo.commit("initial");
+    repo.git(&["checkout", "-q", "-b", "feature"]);
+    for index in 0..total {
+        repo.write(&format!("big{index:02}.txt"), &body[..body.len() - 1]);
+    }
+    repo.commit("tails");
+
+    let files = repo
+        .service
+        .diff_files(repo.workspace(), &base(Some("main")))
+        .expect("list");
+    let per_file = (2 * body.len() - 1) as u64;
+    let fit = (MAX_RECOUNT_BYTES / per_file) as usize;
+    assert!(fit < total, "the test must pass the budget");
+    let recounted = files
+        .files
+        .iter()
+        .filter(|file| (file.added, file.removed) == (1, 1))
+        .count();
+    let kept = files
+        .files
+        .iter()
+        .filter(|file| (file.added, file.removed) == (0, 0))
+        .count();
+    assert_eq!(recounted, fit);
+    assert_eq!(kept, total - fit);
 }
 
 #[test]
