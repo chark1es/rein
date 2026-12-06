@@ -230,6 +230,23 @@ describe("the price editor", () => {
     expect(options).toEqual(["b"]);
   });
 
+  it("keeps the built-in rate when a white-space spelling of the same id has none", () => {
+    mock.state.prices = {
+      ...saved,
+      overrides: {},
+      // The daemon prices the plain id; the stray spelling sorts after it.
+      models: [
+        ...saved.models.filter((entry) => entry.model === "claude-sonnet-5-5"),
+        { model: "claude-sonnet-5-5\u0085", builtin: null },
+      ],
+    };
+    render(<UsagePricesDialog open onOpenChange={() => {}} initialModel="claude-sonnet-5-5" />);
+    const input = screen.getByRole("textbox", {
+      name: "Input price for claude-sonnet-5-5",
+    }) as HTMLInputElement;
+    expect(input.placeholder).toBe("3");
+  });
+
   it("returns a model to the built-in price", async () => {
     render(<UsagePricesDialog open onOpenChange={() => {}} />);
     fireEvent.click(

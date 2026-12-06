@@ -648,6 +648,13 @@ describe("the merge dialog", () => {
     const merge = within(dialog).getByRole("button", { name: "Merge" });
     expect(merge.hasAttribute("disabled")).toBe(true);
     expect(merge.getAttribute("aria-describedby")?.split(" ")).toContain(alert.id);
+    // Touching another entry settles only that entry, not the row that went away.
+    const gpt = within(dialog).getByRole("checkbox", { name: "gpt-6" });
+    fireEvent.click(gpt);
+    fireEvent.click(gpt);
+    expect(merge.hasAttribute("disabled")).toBe(true);
+    await act(async () => fireEvent.click(merge));
+    expect(merges()).toEqual([]);
     // Another name is another merge, which may go ahead.
     fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "Opus" } });
     expect(merge.hasAttribute("disabled")).toBe(false);

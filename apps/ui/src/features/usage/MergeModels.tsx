@@ -254,7 +254,9 @@ export function MergeModelsDialog({
             : null;
 
   const toggle = (entry: MergeEntry, on: boolean) => {
-    setInvalid([]);
+    // Only this entry is settled by touching it: another changed row (the
+    // destination above all) stays flagged until it is checked again itself.
+    setInvalid((current) => current.filter((key) => key !== entry.key));
     setChecked((current) => {
       const next = new Map(current);
       if (on) next.set(entry.key, entry.members);

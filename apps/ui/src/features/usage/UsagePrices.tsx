@@ -266,10 +266,22 @@ export function UsagePricesDialog({
   }, [open, prices]);
   const saved = snapshot.current;
   const editable = prices?.editable ?? false;
-  const builtin = useMemo(
-    () => new Map((prices?.models ?? []).map((entry) => [trimModelId(entry.model), entry.builtin])),
-    [prices],
-  );
+  // Keyed by trimmed id. When a ledger spelling with stray white space and
+  // the plain id meet on one key, the plain id's entry wins (it is the one
+  // the daemon prices), and any known rate beats none.
+  const builtin = useMemo(() => {
+    const map = new Map<string, UsagePrices["models"][number]["builtin"]>();
+    const exact = new Set<string>();
+    for (const entry of prices?.models ?? []) {
+      const key = trimModelId(entry.model);
+      const plain = entry.model === key;
+      if (exact.has(key) && !plain) continue;
+      if (!plain && map.has(key) && !entry.builtin) continue;
+      map.set(key, entry.builtin);
+      if (plain) exact.add(key);
+    }
+    return map;
+  }, [prices]);
   const checks = rows.map((row) => {
     const others = new Set(
       rows
