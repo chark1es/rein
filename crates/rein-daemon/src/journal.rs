@@ -979,6 +979,31 @@ pub trait Journal: Send + Sync {
             }))
     }
 
+    /// The sequence and turn of the transcript message journaled as
+    /// `item_id`, if the thread has one.
+    ///
+    /// A resent client message id (ADR-093) asks this before appending, so
+    /// the SQL journal looks the id up through an index instead of reading the
+    /// whole thread; a journal without SQL falls back to the full read.
+    async fn message_item(
+        &self,
+        thread_id: &ThreadId,
+        item_id: &str,
+    ) -> Result<Option<(u64, TurnId)>, JournalError> {
+        Ok(self
+            .read_wire_since(thread_id, 0)
+            .await?
+            .into_iter()
+            .find_map(|entry| match entry.event {
+                Event::ItemCompleted {
+                    turn_id,
+                    item: Item::Message { item_id: id, .. },
+                    ..
+                } if id == item_id => Some((entry.seq, turn_id)),
+                _ => None,
+            }))
+    }
+
     /// The domain log for one thread, used to rebuild lifecycle state.
     async fn read_domain(&self, thread_id: &ThreadId) -> Result<Vec<ThreadEvent>, JournalError>;
 
@@ -1404,6 +1429,18 @@ impl SqliteJournal {
             "CREATE INDEX IF NOT EXISTS idx_daemon_wire_events_guest_resolution
              ON daemon_wire_events (json_extract(event_json, '$.request_id'))
              WHERE json_extract(event_json, '$.type') = 'guest_request_resolved'",
+        )
+        .execute(&self.pool)
+        .await?;
+
+        // A message sent under a client's id (ADR-093) is looked up by its item
+        // id before it is appended, so a resend after a lost answer finds the
+        // first one instead of appending it again. Only completed items carry
+        // an item id this index is asked about.
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_daemon_wire_events_item
+             ON daemon_wire_events (json_extract(event_json, '$.item.item_id'))
+             WHERE json_extract(event_json, '$.type') = 'item_completed'",
         )
         .execute(&self.pool)
         .await?;
@@ -2433,6 +2470,35 @@ impl Journal for SqliteJournal {
         .fetch_optional(&self.pool)
         .await?;
         Ok(found.is_some())
+    }
+
+    async fn message_item(
+        &self,
+        thread_id: &ThreadId,
+        item_id: &str,
+    ) -> Result<Option<(u64, TurnId)>, JournalError> {
+        // The partial expression index on the item id makes this a lookup; the
+        // type check keeps any other event that carries an `item` out of it.
+        let row = sqlx::query(
+            "SELECT seq, json_extract(event_json, '$.turn_id') AS turn_id
+             FROM daemon_wire_events
+             WHERE json_extract(event_json, '$.type') = 'item_completed'
+               AND json_extract(event_json, '$.item.item_id') = ?
+               AND thread_id = ?
+               AND json_extract(event_json, '$.item.kind') = 'message'
+             ORDER BY seq
+             LIMIT 1",
+        )
+        .bind(item_id)
+        .bind(thread_id.as_str())
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let seq: i64 = row.try_get("seq")?;
+        let turn_id: Option<String> = row.try_get("turn_id")?;
+        Ok(turn_id.map(|turn_id| (seq as u64, TurnId::new(turn_id))))
     }
 
     async fn read_domain(&self, thread_id: &ThreadId) -> Result<Vec<ThreadEvent>, JournalError> {

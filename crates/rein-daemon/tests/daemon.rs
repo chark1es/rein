@@ -680,9 +680,14 @@ async fn creates_streams_and_moves_between_active_pinned_and_settled() {
             usage_prices,
             usage_hidden_models,
             usage_model_merges,
+            client_message_ids,
             ..
         } => {
             assert_eq!(protocol_version, rein_protocol::PROTOCOL_VERSION);
+            assert!(
+                client_message_ids,
+                "this daemon deduplicates resent messages"
+            );
             assert!(account_limits, "this daemon reads account limits");
             assert!(usage_prices, "this daemon keeps custom prices");
             assert!(usage_hidden_models, "this daemon keeps hidden models");
@@ -934,6 +939,7 @@ async fn a_large_plain_replay_arrives_in_one_response() {
             attachments: Vec::new(),
             steer: false,
             turn_id: None,
+            client_message_id: None,
         })
         .await
         .expect("send");
@@ -1136,6 +1142,7 @@ async fn send_message_starts_a_new_turn_and_keeps_a_pin() {
             attachments: Vec::new(),
             steer: false,
             turn_id: None,
+            client_message_id: None,
         })
         .await
         .expect("send");
@@ -2013,6 +2020,7 @@ async fn create_and_send_report_durable_ids_and_a_non_git_workspace_is_refused_f
             attachments: Vec::new(),
             steer: false,
             turn_id: None,
+            client_message_id: None,
         })
         .await
         .expect("send message");
@@ -4122,6 +4130,7 @@ async fn send_message_acknowledges_before_a_slow_harness_write() {
             attachments: Vec::new(),
             steer: false,
             turn_id: None,
+            client_message_id: None,
         })
         .await
         .expect("send");
@@ -5279,6 +5288,7 @@ async fn a_message_appended_to_an_active_turn_replaces_the_stale_schedule() {
             attachments: Vec::new(),
             steer: false,
             turn_id: None,
+            client_message_id: None,
         })
         .await
         .expect("send message");
@@ -7477,4 +7487,155 @@ async fn custom_model_prices_are_saved_cleared_and_checked() {
             .expect("unmerge"),
     );
     assert!(unmerged.merged.is_empty(), "a row of one is dissolved");
+}
+
+/// The user rows of one thread that carry `item_id`.
+async fn user_items_named(client: &mut Client, thread_id: &ThreadId, item_id: &str) -> usize {
+    let response = client
+        .request(ClientRequest::GetThread {
+            thread_id: thread_id.clone(),
+            since_seq: 0,
+        })
+        .await
+        .expect("get thread");
+    let ResponseBody::Thread { events, .. } = response else {
+        panic!("unexpected get response: {response:?}");
+    };
+    events
+        .iter()
+        .filter(|event| {
+            matches!(
+                &event.event,
+                Event::ItemCompleted {
+                    item: Item::Message { item_id: id, role: MessageRole::User, .. },
+                    ..
+                } if id == item_id
+            )
+        })
+        .count()
+}
+
+fn send_with_id(thread_id: &ThreadId, text: &str, client_message_id: &str) -> ClientRequest {
+    ClientRequest::SendMessage {
+        thread_id: thread_id.clone(),
+        text: text.into(),
+        attachments: Vec::new(),
+        steer: false,
+        turn_id: None,
+        client_message_id: Some(client_message_id.into()),
+    }
+}
+
+/// A message resent with the same client id (a lost answer, a dropped
+/// connection) is appended once and answered with the first answer
+/// (ADR-093), on the same connection or another one.
+#[tokio::test]
+async fn a_resent_message_with_the_same_client_id_is_appended_once() {
+    let daemon = boot().await;
+    let host = host_id_for(&daemon).await;
+    let mut client = Client::connect(&daemon).await;
+    client.hello().await;
+    let summary = create_with_host(&mut client, host, "first", HarnessKind::ClaudeCode).await;
+    let thread_id = summary.thread_id.clone();
+    client.wait_for_turn_completed().await;
+
+    let first = client
+        .request(send_with_id(&thread_id, "only once", "cm-once"))
+        .await
+        .expect("send");
+    assert!(
+        matches!(first, ResponseBody::MessageAccepted { .. }),
+        "{first:?}"
+    );
+    let again = client
+        .request(send_with_id(&thread_id, "only once", "cm-once"))
+        .await
+        .expect("resend");
+    assert_eq!(again, first, "a resend gets the first answer");
+    client.wait_for_turn_completed().await;
+
+    // A second connection (the reconnect after a drop) gets the same answer.
+    let mut other = Client::connect(&daemon).await;
+    other.hello().await;
+    let third = other
+        .request(send_with_id(&thread_id, "only once", "cm-once"))
+        .await
+        .expect("resend elsewhere");
+    assert_eq!(third, first);
+    assert_eq!(
+        user_items_named(&mut other, &thread_id, "item_client_cm-once").await,
+        1,
+        "the message is in the thread exactly once"
+    );
+
+    // An id is printable and bounded, like a start id.
+    let refused = other
+        .request(send_with_id(&thread_id, "bad id", "has space"))
+        .await
+        .expect_err("a malformed id is refused");
+    assert_eq!(refused.code, ProtoErrorCode::InvalidRequest);
+    daemon.stop().await;
+}
+
+/// The daemon forgets its registry when it restarts; the thread does not. A
+/// resend after a restart finds the message by its client id and is never
+/// appended again (ADR-093).
+#[tokio::test]
+async fn a_resent_message_is_not_appended_again_after_a_restart() {
+    let data_dir = tempfile::tempdir().expect("data");
+    let boot = || {
+        boot_at(
+            data_dir.path().to_path_buf(),
+            None,
+            ThreadManagerOptions::default(),
+            FakeHarness::new(),
+            true,
+            None,
+            None,
+        )
+    };
+    let first = boot().await;
+    let host = host_id_for(&first).await;
+    let mut client = Client::connect(&first).await;
+    client.hello().await;
+    let created = create_with_host(&mut client, host, "first", HarnessKind::ClaudeCode).await;
+    let thread_id = created.thread_id.clone();
+    client.wait_for_turn_completed().await;
+    let accepted = client
+        .request(send_with_id(&thread_id, "survives", "cm-restart"))
+        .await
+        .expect("send");
+    let ResponseBody::MessageAccepted { turn_id, .. } = accepted else {
+        panic!("{accepted:?}");
+    };
+    client.wait_for_turn_completed().await;
+    drop(client);
+    first.stop().await;
+
+    let second = boot().await;
+    let mut client = Client::connect(&second).await;
+    client.hello().await;
+    let again = client
+        .request(send_with_id(&thread_id, "survives", "cm-restart"))
+        .await
+        .expect("resend after restart");
+    match again {
+        ResponseBody::MessageAccepted {
+            turn_id: again_turn,
+            queued_message_id,
+            unrecorded,
+            ..
+        } => {
+            assert_eq!(again_turn, turn_id, "answered with the turn it ran in");
+            assert_eq!(queued_message_id, None);
+            assert!(!unrecorded);
+        }
+        other => panic!("unexpected resend answer: {other:?}"),
+    }
+    assert_eq!(
+        user_items_named(&mut client, &thread_id, "item_client_cm-restart").await,
+        1,
+        "the restart did not let the resend append it again"
+    );
+    second.stop().await;
 }
