@@ -4775,8 +4775,7 @@ through `git rev-parse --git-common-dir`, so every linked worktree and every clo
 on every machine.
 
 **Everything else is machine-local and bound to what is at the path.** A plain folder, a
-repository with no commit yet, a shallow clone (its oldest commit is not its root) and a
-repository whose history git cannot read get `path:<blake3(host, canonical path, anchor)>`, where
+repository with no commit yet and a shallow clone (its oldest commit is not its root) get `path:<blake3(host, canonical path, anchor)>`, where
 the anchor is the device, inode and birth time of the folder (or of the repository's common dir).
 Another folder or repository put at the same path is therefore another project, and **no key is
 ever moved to another**: there is no re-keying, no provisional key and nothing to migrate. When a
@@ -4799,33 +4798,60 @@ so borrowing that history's root). The key is an identity, not a secret: anyone 
 a repository's history can build a workspace with its root, which is what "forks share memory"
 already means.
 
-Resolving runs `git`, so it never runs on a turn's path beyond the cache: the daemon warms a
-workspace when its harness session starts (and every known workspace at startup or when memory is
-turned on), and the first prompt either finds it cached or waits for the resolution in flight,
-inside the same 150 ms memory deadline (ADR-085).
+**rein asks git; it never reads git's files.** An earlier draft read `HEAD`, loose refs,
+`packed-refs`, `.git` pointer files and the common dir itself to check a cached identity cheaply,
+and kept missing what git handles: reftable's placeholder `HEAD`, a nearer repository created
+between the workspace and the one it was in, a `.git` file or `commondir` pointer rewritten in
+place, and synchronous reads that could overrun a turn's deadline. Every use now runs one hardened
+probe, `git rev-parse --path-format=absolute --show-toplevel --absolute-git-dir --git-common-dir
+--is-shallow-repository --verify --quiet HEAD^{commit}`, so git's own discovery and ref backends
+decide. Exit 0 with five lines is a repository at a commit; exit 1 with the first four lines and
+nothing on stderr is a repository with no commit yet; git's "not a git repository (or any of the
+parent directories)" is a plain folder; anything else (a dangling `.git` pointer, an unsafe owner,
+a corrupt or bare repository) is a failure, never a folder. The folder's file identity is read
+before and after the probe, and a folder swapped while git ran is a failure too. The probe costs
+about 1.6 ms on the development box (200 runs in a subdirectory of this repository's linked
+worktree, under load), well under the point where caching it within a turn would pay, so it is
+not cached at all.
 
-**The cache is keyed by what the key depends on.** An identity carries a fingerprint: the
-workspace's and its `.git` entry's file identities, and for a repository the common dir's file
-identity (its anchor), the commit `HEAD` names (read from the ref files and `packed-refs`, or with
-`git rev-parse` for a reftable repository) and whether it is shallow. Every use (a session start,
-a tool call, an injection) checks it. When it holds, the cached key is used. When only `HEAD`
-moved, one hardened `git merge-base --is-ancestor <cached root> <new HEAD>` keeps the key or
-resolves again (a branch with unrelated history is another project). Anything else (the checkout
-replaced, a folder turned into a repository, a first commit, a shallow clone deepened) resolves
-from scratch. A history that later merges in an older unrelated root keeps the root it was
-resolved with until it is resolved from scratch. A folder's key is also resolved again after two
-minutes, since a parent folder can become a repository without anything at the workspace
-changing.
+**Each use has a deadline, and git is killed at it.** The probe and the root walk run as tokio
+processes with kill-on-drop: the turn's 150 ms covers injection (ADR-085), the check right before
+a block is written has its own 150 ms (the turn's is usually spent by then by a session start or a
+checkpoint, and failing that check would drop every native block), and a tool call or the Memory
+page waits up to two seconds. A probe never runs under the resolver's locks: they are `std`
+mutexes taken between awaits (a guard held across the probe's await would make the future
+non-`Send`, which the daemon's async paths reject), and a test counter asserts it at runtime.
+A timeout or an error means no memory for that use, counted as an injection timeout or failure in
+Settings → Memory.
+
+**Only the root commit is cached**, keyed by (canonical common dir, `HEAD` commit, shallow), and
+computed in its own task (bounded at 60 s) so a use that stops waiting does not cancel it for the
+next. The daemon warms a workspace when its harness session starts, and every known workspace at
+startup or when memory is turned on. After a commit, if the previous `HEAD` is an ancestor of the
+new one, only the new commits are walked: every commit reachable from the new `HEAD` is reachable
+from the old one or is new, so the lowest root is the lower of the cached root and the new commits'
+lowest, exactly what a full walk returns (a test compares both across merges of unrelated
+histories). Otherwise, everything is walked. The earlier shortcut, which kept the cached root
+whenever it was an ancestor of the new `HEAD`, could miss a lower root merged in later and is
+gone. A root is read through `--git-dir <common dir>` and refused if the repository turned shallow
+meanwhile.
 
 **A use whose project is not known gets no memory at all.** While a workspace is being resolved
 (or revalidated), or when resolving failed (the folder is gone, git failed, the checkout kept
 changing while it was read), that turn gets no block of any scope and the thread's memory tools
 are absent; the wait is bounded by the turn's deadline (two seconds for a tool call). Exclusion is
 decided only from a resolved key, so it cannot be skipped by not knowing which project a thread is
-in. A prepared block carries the identity it was read for, and the final check before the prompt
-write and before Claude's native instructions re-checks that fingerprint with the settings epoch
-and the store generation: a checkout replaced (or `HEAD` moved) in between means no block, and a
-fresh Claude session is restarted without its instructions.
+in. A prepared block carries the identity it was read for, including git's answer at the time,
+and the final check before the prompt write and before Claude's native instructions probes again
+with the settings epoch and the store generation: any difference (another checkout, a nearer
+repository, `HEAD` on another commit) or a probe that cannot finish means no block, and a fresh
+Claude session is restarted without its instructions.
+
+**Rows from earlier development builds are detached once.** Builds of this branch before the
+anchor was added keyed a folder by host and path only. Those `memory_projects` rows (and their
+notes) stay; no workspace resolves to them any more, so they show on the Memory page under their
+old name until the person deletes them. Nothing is migrated: moving notes between keys is the
+class of edge case this decision removes. No released build wrote them.
 
 `memory_projects` keeps two columns from an earlier draft of this decision (`identity_kind`,
 `anchor`, migration 0002) that nothing reads or writes; they stay because a migration that already
@@ -4882,7 +4908,8 @@ service's settings epoch unchanged (it moves on with any settings change) and th
 generation unchanged. The generation moves on with every committed write to `memory.db` that can
 change a block (ADR-083's `WriteTx`): an edit, delete, archive, review, an agent's write, a thread
 or project switch, retention. Nothing has to remember to invalidate: committing does it. The block
-also carries the project identity it was read for, and its fingerprint must still hold (ADR-084).
+also carries the project identity it was read for, and git, asked again under the check's own
+150 ms, must still describe the same checkout (ADR-084).
 Injection rows and the session's dedupe set are written only after the harness took the block
 (the prompt write returned `Ok`); a refused write (`NotSent`) or a failed one leaves nothing to
 roll back, and the next prompt carries what the session never got.

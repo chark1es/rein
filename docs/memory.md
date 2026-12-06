@@ -41,7 +41,7 @@ the machine only inside a turn, as part of what the harness sends its model prov
 
 A project's key is `git:<root commit>` for a repository, the same in every worktree and clone on
 every machine. Anything without a usable root (a plain folder, a repository with no commit yet, a
-shallow clone, unreadable history) gets a machine-local `path:` key bound to that folder or
+shallow clone) gets a machine-local `path:` key bound to that folder or
 repository itself, so another checkout put at the same path is another project and never sees the
 old notes (the daemon log says when a repository got a local key). Keys never move: when a
 repository gets its first commit it becomes its `git:` project, and notes saved before stay under
@@ -50,12 +50,22 @@ grafts and inherited `GIT_DIR`-style variables ignored, so none of them can make
 like another project. Forks share a root commit and therefore project memory; turn memory off for
 a project in Settings → Memory → Projects when that is wrong.
 
-A workspace's key is cached together with what it was derived from (the folder, the repository,
-the commit `HEAD` names), checked before every use and again right before a block goes out. A new
-commit keeps the key after one quick ancestry check; a branch with unrelated history, a replaced
-checkout or a first commit resolve it again. While a workspace's project is not known (being
-resolved, or it could not be), its threads get **no** memory: no block of any scope and no memory
-tools.
+**rein asks git; it never reads git's files itself.** Every use (a prompt's block, a fresh
+Claude session's instructions, a tool call, and the check right before a block goes out) runs one
+`git rev-parse` in the workspace, which answers the top level, the git and common dirs, whether
+the repository is shallow and the commit `HEAD` names, through git's own discovery and ref formats
+(loose, packed, reftable). So a repository created between the workspace and the one it was in, a
+`.git` file pointed at another repository, or a new ref format is simply git's answer. The probe
+costs about 1.6 ms (measured on the development box) and is killed when the use's deadline
+passes. Only the root commit is cached, per repository and `HEAD`; after a commit only the new
+commits are walked. A dangling `.git` pointer, a repository git refuses (unsafe owner, corrupt), a
+bare repository as a workspace, a git that is slow or missing: no memory for that use, counted in
+Settings → Memory. While a workspace's project is not known, its threads get **no** memory: no
+block of any scope and no memory tools.
+
+Earlier development builds of this branch keyed folders by path alone; those `path:` rows stay on
+the Memory page, detached (no workspace resolves to them any more), with their notes, until you
+delete them. Released builds never had them.
 
 Thread notes of a settled thread are removed after the retention days (default 7). Optionally,
 agent notes nobody found useful and nobody changed are archived after 30, 90 or 180 days.
@@ -98,14 +108,17 @@ without memory for that turn, since its 150 ms are spent). Other harnesses get t
 of the prompt.
 
 A turn waits at most **150 ms** for memory, once: a fresh Claude conversation's instructions and
-its first prompt share the same deadline. Retrieval is keyword search only and calls no model; a
+its first prompt share the same deadline (git's probe included). The check right before a block is
+written asks git once more, under its own 150 ms, since the turn's deadline is often spent by
+then (a session start, a checkpoint); a check that cannot finish sends no block. Retrieval is keyword search only and calls no model; a
 slow or failing store means the turn goes without memory, and Settings → Memory shows the count
 and the last problem. If Claude's instructions file cannot be written, Claude starts without it,
 the failure is counted, and the first prompt carries the core tier instead.
 
 A block is checked again as it goes out: if you turned memory off (in Labs, for the thread or for
 the project), any memory changed (an edit, a delete, an archive, a review, an agent's note,
-retention), or the checkout at the workspace changed after it was read, it is not sent. Only a block the
+retention), or git describes the workspace differently from when it was read (another checkout,
+a nearer repository, `HEAD` on another commit), it is not sent. Only a block the
 harness accepted counts as sent; a refused write leaves the session free to get it next time.
 
 The thread footer shows **Memory n**: the notes the current session received. Its popover lists
@@ -186,9 +199,10 @@ memory at all.
 - `cargo test -p rein-memory`: store CRUD and revisions, migrations from empty and re-open, FTS
   search and hostile queries, scope filtering before ranking, tombstones, bulk delete, paging,
   concurrent writes, ranking orderings (injection counts never raise rank), budgets, the
-  renderer's escaping, secret refusal and project identity (replace refs, grafts, inherited git
-  variables, shallow clones, a checkout replaced at the same path, a first commit, a branch with
-  unrelated history); agent writes authorized in the transaction (a child cannot change
+  renderer's escaping, secret refusal and project identity asked of git (replace refs, grafts,
+  inherited git variables, shallow clones, reftable, a nested repository appearing, a `.git` file
+  repointed or dangling, a checkout replaced at the same path, a first commit, a branch with
+  unrelated history, the incremental root walk matching a full one); agent writes authorized in the transaction (a child cannot change
   its parent's notes, a pin or delete between read and write wins, identical concurrent writes
   save one), field-level proposals that never revert a later edit, credentials in every stored
   text, and deletion removing the suggestions about a memory.
@@ -204,6 +218,8 @@ memory at all.
   parent's notes; credentials in feedback notes and reasons are refused; a checkout replaced
   between retrieval and the write sends no block; a thread whose project is not known gets no
   memory and no tools; an excluded project cloned again at its path gets nothing while it is
-  resolved again.
+  resolved again; a hung git leaves the turn untouched and is counted. The resolver's own tests
+  (`cargo test -p rein-daemon --lib memory::scope`) kill a hung git at the deadline and check that
+  no probe runs under its locks.
 - `cargo test -p rein-daemon --test mcp_server outside_agents_read_personal_memory`: outside agents.
 - `apps/ui/src/features/memory/Memory.dom.test.tsx`: the page, detail, review, popover and settings.
