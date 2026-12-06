@@ -5238,7 +5238,6 @@ async fn machines_say_since_when_a_daemon_is_online_and_when_it_was_last_seen() 
         serde_json::from_value(machine["online_since"].clone()).expect("online_since");
     assert!(since >= before - chrono::Duration::seconds(1));
 
-    use futures::SinkExt as _;
     socket.close(None).await.unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
         while state.relay.machine_online(machine_id).await {
