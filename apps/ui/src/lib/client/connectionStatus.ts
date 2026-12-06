@@ -229,11 +229,13 @@ export function diagnoseConnection(input: ConnectionInput): ConnectionProblem | 
 /**
  * How long a problem waits before it is shown, so a blip that heals within a
  * second never flashes a banner. A relay restart is expected to heal within a
- * few seconds, so it waits longer; a problem the person must fix, or a device
- * with no network, shows at once.
+ * few seconds, so it waits longer; a problem the person must fix, a device
+ * with no network, or a client that stopped retrying shows at once.
  */
 export function problemDelayMs(problem: ConnectionProblem): number {
   if (problem.severity === "blocked" || problem.reason === "network") return 0;
+  // A client that stopped retrying will not heal on its own.
+  if (!problem.retrying) return 0;
   if (problem.reason === "approval_pending") return 0;
   if (problem.reason === "relay_restarting") return 4_000;
   return 1_000;

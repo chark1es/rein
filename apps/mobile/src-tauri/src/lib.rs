@@ -526,10 +526,10 @@ pub fn run() {
     // slept (ADR-092). A DOM event needs no Tauri JS package in the UI.
     #[cfg(any(target_os = "android", target_os = "ios"))]
     let builder = builder.on_window_event(|window, event| {
-        if matches!(event, tauri::WindowEvent::Resumed) {
-            if let Some(webview) = window.app_handle().get_webview_window(window.label()) {
-                let _ = webview.eval(APP_RESUMED_SCRIPT);
-            }
+        if matches!(event, tauri::WindowEvent::Resumed)
+            && let Some(webview) = window.app_handle().get_webview_window(window.label())
+        {
+            let _ = webview.eval(APP_RESUMED_SCRIPT);
         }
     });
 

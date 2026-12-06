@@ -3,93 +3,266 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { ProtoError } from "@/gen";
+import { remoteStore } from "@/features/remote/remoteStore";
+import type { MachineSummary, ProtoError } from "@/gen";
+import type { ConnectionSnapshot } from "@/lib/client/types";
 
 const mock = vi.hoisted(() => ({
   state: {
-    connection: { status: "offline", attempt: 0, error: null as ProtoError | null },
+    connection: {} as Record<string, unknown>,
+    noComputer: false,
+    localHostId: "host_atlas" as string | null,
+    hosts: { host_atlas: { host_id: "host_atlas", name: "atlas" } } as Record<string, unknown>,
     lastSyncAt: null as number | null,
+    ui: { layout: { sidebarOpen: true } },
   },
   reconnectNow: vi.fn(),
+  wake: vi.fn(),
+  navigate: vi.fn(),
 }));
 
 vi.mock("@/lib/store/appStore", () => ({
   useApp: (selector: (state: unknown) => unknown) => selector(mock.state),
-  getClient: () => ({ reconnectNow: mock.reconnectNow }),
+  getClient: () => ({ reconnectNow: mock.reconnectNow, wake: mock.wake }),
+  navigate: mock.navigate,
 }));
 
 import { clientProto, protoError } from "@/lib/client/errors";
 import { setLocalePreference } from "@/lib/i18n";
 import { OfflineBanner } from "./OfflineBanner";
 
+const initialRemote = remoteStore.getState();
+
+function connection(next: Partial<ConnectionSnapshot>): void {
+  mock.state.connection = {
+    status: "degraded",
+    attempt: 1,
+    transport: "encrypted",
+    lastConnectedAt: null,
+    lastEventAt: null,
+    latencyMs: null,
+    error: null,
+    // Down long enough to be past the one-second grace.
+    downSince: Date.now() - 5_000,
+    nextRetryAt: null,
+    lastClose: null,
+    ...next,
+  };
+}
+
+function machine(online: boolean, extra: Record<string, unknown> = {}): MachineSummary {
+  return {
+    id: "m_atlas",
+    name: "atlas",
+    online,
+    last_seen: null,
+    daemon_device_id: null,
+    hosts: [],
+    addresses: [],
+    ...extra,
+  } as MachineSummary;
+}
+
+function remote(next: Partial<ReturnType<typeof remoteStore.getState>> = {}): void {
+  remoteStore.setState({
+    ...initialRemote,
+    phase: "signed_in",
+    active: {
+      connectUrl: "https://connect.example",
+      machineId: "m_atlas",
+      machineName: "atlas",
+      daemonNoiseKey: "00",
+      addresses: [],
+      online: true,
+      relay: true,
+    },
+    activeMachineId: "m_atlas",
+    ...next,
+  });
+}
+
+let onLine = true;
+
 beforeEach(() => {
-  mock.state.connection = { status: "offline", attempt: 0, error: null };
+  connection({});
+  mock.state.noComputer = false;
   mock.state.lastSyncAt = null;
+  mock.state.ui.layout.sidebarOpen = true;
+  mock.reconnectNow.mockClear();
+  mock.navigate.mockClear();
+  mock.wake.mockClear();
+  onLine = true;
+  Object.defineProperty(window.navigator, "onLine", { configurable: true, get: () => onLine });
 });
 
 afterEach(async () => {
   cleanup();
+  remoteStore.setState(initialRemote);
+  vi.useRealTimers();
   await act(() => setLocalePreference("system"));
 });
 
-describe("connection banner", () => {
-  it("reads the same in English as before", () => {
-    mock.state.connection = {
-      status: "degraded",
-      attempt: 3,
-      error: clientProto("internal", "offline"),
-    };
+const text = () => screen.getByRole("status").textContent;
+
+describe("connection banner (ADR-092)", () => {
+  it("names the computer it cannot reach and retries on request", () => {
+    connection({ error: clientProto("internal", "noAnswer") });
     render(<OfflineBanner />);
-    const banner = screen.getByRole("status");
-    expect(banner.textContent).toBe("Reconnecting · attempt 3Reconnect");
-    expect(banner.getAttribute("title")).toBe(
-      "The daemon connection is offline. Start the daemon or check the network, then press Reconnect.",
-    );
-    fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+    expect(text()).toBe("Can't reach atlas · retrying");
+    fireEvent.click(screen.getByRole("button", { name: "Retry now" }));
     expect(mock.reconnectNow).toHaveBeenCalled();
   });
 
-  it("says offline with no cache, and relabels the client's error on a language switch", async () => {
-    mock.state.connection = {
-      status: "offline",
-      attempt: 0,
-      error: clientProto("internal", "notConnected"),
-    };
+  it("waits a second before showing a drop, so a blip never flashes", async () => {
+    vi.useFakeTimers();
+    connection({ downSince: Date.now() });
     render(<OfflineBanner />);
-    expect(screen.getByRole("status").textContent).toBe("Offline · no cached threadsReconnect");
+    expect(screen.queryByRole("status")).toBeNull();
+    await act(() => vi.advanceTimersByTimeAsync(900));
+    expect(screen.queryByRole("status")).toBeNull();
+    await act(() => vi.advanceTimersByTimeAsync(200));
+    expect(text()).toBe("Can't reach atlas · retrying");
+  });
 
-    await act(() => setLocalePreference("es"));
-    const banner = screen.getByRole("status");
-    expect(banner.textContent).toBe("Sin conexión · no hay hilos en cachéReconectar");
-    // The error was raised in English; the banner words its kind again.
-    expect(banner.getAttribute("title")).toBe(
-      "El daemon no está conectado. Espera a que la barra de estado indique que está en línea y vuelve a intentarlo.",
+  it("gives a relay restart a few seconds and keeps it quiet", async () => {
+    vi.useFakeTimers();
+    connection({ downSince: Date.now(), lastClose: { code: 1012, reason: "relay_restarting" } });
+    render(<OfflineBanner />);
+    await act(() => vi.advanceTimersByTimeAsync(3_000));
+    expect(screen.queryByRole("status")).toBeNull();
+    await act(() => vi.advanceTimersByTimeAsync(1_100));
+    expect(text()).toBe("Reconnecting to atlas · retrying");
+  });
+
+  it("says this device is offline at once, with no action, showing saved threads", () => {
+    onLine = false;
+    connection({ downSince: Date.now() });
+    mock.state.lastSyncAt = new Date(2026, 11, 6, 9, 41).getTime();
+    render(<OfflineBanner />);
+    expect(text()).toBe("This device is offline · showing threads from 09:41");
+    expect(screen.queryByRole("button", { name: "Retry now" })).toBeNull();
+  });
+
+  it("says the computer is offline, and since when, from rein-connect's presence", () => {
+    remote({
+      linkedMachines: [
+        machine(false, { last_seen_at: new Date(2026, 11, 6, 14, 2).toISOString() }),
+      ],
+    });
+    render(<OfflineBanner />);
+    expect(text()).toBe("atlas is offline · since 14:02 · retrying");
+  });
+
+  it("omits 'since' when the relay does not say", () => {
+    remote({ machines: [machine(false)] });
+    render(<OfflineBanner />);
+    expect(text()).toBe("atlas is offline · retrying");
+  });
+
+  it("blames rein-connect when it does not answer", () => {
+    remote({ relayReachable: false });
+    render(<OfflineBanner />);
+    expect(text()).toBe("Can't reach rein-connect · retrying");
+  });
+
+  it("asks the person to sign in again, and takes them there", () => {
+    remote({ phase: "signed_out" });
+    connection({ status: "degraded", downSince: Date.now() });
+    render(<OfflineBanner />);
+    // Blocked: no grace period, no "retrying".
+    expect(text()).toBe("Sign in again to reach atlas");
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    expect(mock.navigate).toHaveBeenCalledWith({
+      kind: "placeholder",
+      surface: "settings",
+      path: "/settings/account",
+    });
+  });
+
+  it("sends a refused device to Settings", () => {
+    connection({ status: "offline", error: clientProto("unauthorized", "unauthorized") });
+    render(<OfflineBanner />);
+    expect(text()).toBe("atlas no longer accepts this device");
+    fireEvent.click(screen.getByRole("button", { name: "Open settings" }));
+    expect(mock.navigate).toHaveBeenCalledWith({
+      kind: "placeholder",
+      surface: "settings",
+      path: "/settings/hosts",
+    });
+  });
+
+  it("opens details with steps, the hops and the facts, and copies them", async () => {
+    const writeText = vi.fn(() => Promise.resolve());
+    Object.defineProperty(window.navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    remote({ relayReachable: true });
+    connection({ error: clientProto("internal", "noAnswer"), attempt: 3 });
+    render(<OfflineBanner />);
+    const toggle = screen.getByRole("button", { name: "Details" });
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+
+    const details = screen.getByRole("region", { name: "Connection details" });
+    expect(details.textContent).toContain("Make sure atlas is awake and rein is running on it.");
+    // The path names the hop that stopped, and what was reached before it.
+    expect(details.textContent).toContain(
+      "PathThis device (reached)rein-connect (reached)atlas (stopped here)",
     );
+    expect(details.textContent).toContain("Reasonhost_unreachable");
+    expect(details.textContent).toContain("Attempts3");
+    expect(details.textContent).toContain("App version2.2.0");
 
-    await act(() => setLocalePreference("zh-CN"));
-    expect(screen.getByRole("status").getAttribute("title")).toBe(
-      "守护进程未连接。等状态栏显示在线后再试。",
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Copy details" }));
+    });
+    expect(writeText).toHaveBeenCalledWith(expect.stringContaining("Can't reach atlas"));
+    expect(writeText).toHaveBeenCalledWith(expect.stringContaining("Reason: host_unreachable"));
+    expect(screen.getByRole("button", { name: "Copied" })).toBeTruthy();
+  });
+
+  it("relabels in the active language, a daemon's own error included", async () => {
+    connection({ status: "offline", error: protoError("unauthorized", "token revoked", null) });
+    render(<OfflineBanner />);
+    await act(() => setLocalePreference("es"));
+    expect(text()).toBe("atlas ya no acepta este dispositivo");
+    await act(() => setLocalePreference("ja"));
+    expect(text()).toBe("atlas はこのデバイスを受け付けなくなりました");
+    fireEvent.click(screen.getByRole("button", { name: "詳細" }));
+    expect(screen.getByRole("region", { name: "接続の詳細" }).textContent).toContain(
+      "token revoked",
     );
   });
 
-  it("shows a daemon's own error as sent in every language", async () => {
-    mock.state.connection = {
-      status: "offline",
-      attempt: 0,
-      error: protoError("unauthorized", "token revoked", "pair again"),
-    };
-    render(<OfflineBanner />);
-    await act(() => setLocalePreference("ja"));
-    expect(screen.getByRole("status").getAttribute("title")).toBe("token revoked pair again");
-    expect(screen.getByRole("button", { name: "再接続" })).toBeTruthy();
+  it("leaves a stopped connection beside the thread list to the sidebar's notice", () => {
+    connection({ status: "offline", error: clientProto("internal", "offline") });
+    const { rerender } = render(<OfflineBanner beside="threads" />);
+    expect(screen.queryByRole("status")).toBeNull();
+    mock.state.ui.layout.sidebarOpen = false;
+    rerender(<OfflineBanner beside="threads" />);
+    expect(text()).toBe("Can't reach atlas");
   });
 
-  it("formats the attempt count for the language", async () => {
-    mock.state.connection = { status: "degraded", attempt: 1200, error: null };
+  it("says nothing while online, during a first connect, or with no computer", () => {
+    connection({ status: "online", downSince: null });
+    const { rerender } = render(<OfflineBanner />);
+    expect(screen.queryByRole("status")).toBeNull();
+    connection({ status: "connecting", attempt: 0, downSince: null });
+    rerender(<OfflineBanner />);
+    expect(screen.queryByRole("status")).toBeNull();
+    connection({ error: clientProto("internal", "noAnswer") as ProtoError });
+    mock.state.noComputer = true;
+    rerender(<OfflineBanner />);
+    expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  it("wakes the client the moment rein-connect says the computer is back", () => {
+    remote({ machines: [machine(false)] });
     render(<OfflineBanner />);
-    await act(() => setLocalePreference("es"));
-    expect(screen.getByRole("status").textContent).toBe("Reconectando · intento 1200Reconectar");
-    await act(() => setLocalePreference("ja"));
-    expect(screen.getByRole("status").textContent).toBe("再接続中 · 1,200 回目再接続");
+    expect(mock.wake).not.toHaveBeenCalled();
+    act(() => remote({ machines: [machine(true)] }));
+    expect(mock.wake).toHaveBeenCalledTimes(1);
   });
 });
