@@ -1238,9 +1238,6 @@ async function showSavedThreads(
   // is (or will be) on screen, and nothing saved may cover it.
   if (!saved || app !== client || liveHostKey !== null) return null;
   const state = getState();
-  if (state.savedData === null && state.lastSyncAt !== null && state.daemonMachineId !== null) {
-    return null;
-  }
   const threads: Record<ThreadId, ThreadSummary> = {};
   for (const summary of saved.threads) threads[summary.thread_id] = summary;
   for (const pending of state.pendingCreates) {
@@ -1402,6 +1399,9 @@ async function saveToCache(): Promise<void> {
   const logs: Array<{ threadId: ThreadId; log: ThreadLog }> = [];
   for (const [threadId, log] of Object.entries(state.logs)) {
     if (!log.loaded || log.loading || log.cached || pendingIds.has(threadId)) continue;
+    // A log left from a computer this app switched away from is not this
+    // daemon's: only threads in its own list are saved under its key.
+    if (!state.threads[threadId]) continue;
     if (savedLogRefs.get(threadId) === log) continue;
     savedLogRefs.set(threadId, log);
     logs.push({ threadId, log });

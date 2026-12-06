@@ -342,7 +342,11 @@ describe("saving a live view", () => {
     await flush();
     app.store.setState({
       ...app.getState(),
-      logs: { t1: savedLog([turn("u1"), turn("u2")], 52) },
+      logs: {
+        t1: savedLog([turn("u1"), turn("u2")], 52),
+        // Left from a computer the app switched away from: not this daemon's.
+        elsewhere: savedLog([turn("x1")], 9),
+      },
     });
     fake.cursor.seq = 52;
 
@@ -352,6 +356,7 @@ describe("saving a live view", () => {
     expect(saved?.cursor).toBe(52);
     expect(saved?.threads.map((thread) => thread.title)).toEqual(["Live one", "Live three"]);
     expect((await cache.loadLog("journal:jrn_a", "t1"))?.nextSeq).toBe(52);
+    expect(await cache.loadLog("journal:jrn_a", "elsewhere")).toBeNull();
   });
 
   it("saves nothing for a daemon without an identity", async () => {
