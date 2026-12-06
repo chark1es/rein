@@ -1065,7 +1065,14 @@ series_group_by: UsageGroupBy | null,
  * With this set, `scope_id` names a parent thread and the report adds
  * every child's turns; without it only the thread's own rows count.
  */
-include_children: boolean, } | { "type": "pairing_confirmations" } | { "type": "confirm_pairing", 
+include_children: boolean, 
+/**
+ * Count a model merged with others (`SetUsageModelMerges`) in its
+ * merged row, for model groups and series. Only the Usage page asks;
+ * every other report keeps exact model ids. An older daemon ignores
+ * it and reports exact ids.
+ */
+merge_models?: boolean, } | { "type": "pairing_confirmations" } | { "type": "confirm_pairing", 
 /**
  * Connect device id from [`Self::PairingConfirmations`].
  */
@@ -1105,7 +1112,11 @@ changes: { [key in string]?: ModelPriceOverride | null }, } | { "type": "set_hid
 /**
  * Model id to `true` to hide it or `false` to show it again.
  */
-changes: { [key in string]?: boolean }, } | { "type": "list_resets" } | { "type": "cancel_resume", 
+changes: { [key in string]?: boolean }, } | { "type": "set_usage_model_merges", 
+/**
+ * Model id to the name of the row it joins, or `None` to take it out.
+ */
+changes: { [key in string]?: string | null }, } | { "type": "list_resets" } | { "type": "cancel_resume", 
 /**
  * Thread whose schedule is cleared.
  */

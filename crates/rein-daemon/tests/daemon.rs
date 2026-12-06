@@ -3769,6 +3769,7 @@ async fn thread_usage(client: &mut Client, thread_id: &ThreadId) -> rein_protoco
             group_by: UsageGroupBy::None,
             bucket: None,
             series_group_by: None,
+            merge_models: false,
         })
         .await
         .expect("get usage")

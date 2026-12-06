@@ -442,6 +442,18 @@ impl MeterStore {
         )
         .execute(&self.pool)
         .await?;
+        // Models merged into one row of the Usage page's "By model" list: every
+        // member id to its row's name, a member whose id is the name included.
+        // Only the view reads it: totals and prices stay per exact model id.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS meter_model_merges (
+                model       TEXT PRIMARY KEY,
+                merged_into TEXT NOT NULL,
+                merged_at   TEXT NOT NULL
+            )",
+        )
+        .execute(&self.pool)
+        .await?;
 
         Ok(())
     }
@@ -593,6 +605,62 @@ impl MeterStore {
                     .execute(&mut *transaction)
                     .await?;
             }
+        }
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    /// Models merged into one row of the Usage page's model list: each member
+    /// id to its row's name.
+    pub async fn model_merges(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, String>, StoreError> {
+        let rows = sqlx::query("SELECT model, merged_into FROM meter_model_merges")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter()
+            .map(|row| {
+                Ok((
+                    row.try_get::<String, _>("model")?,
+                    row.try_get::<String, _>("merged_into")?,
+                ))
+            })
+            .collect()
+    }
+
+    /// Replaces every model merge with `merges` in one transaction. A member
+    /// that stays in the same row keeps the time it joined it.
+    pub async fn replace_model_merges(
+        &self,
+        merges: &std::collections::BTreeMap<String, String>,
+    ) -> Result<(), StoreError> {
+        let mut transaction = self.pool.begin().await?;
+        let now = Utc::now().to_rfc3339();
+        let current = sqlx::query("SELECT model FROM meter_model_merges")
+            .fetch_all(&mut *transaction)
+            .await?;
+        for row in current {
+            let model: String = row.try_get("model")?;
+            if !merges.contains_key(&model) {
+                sqlx::query("DELETE FROM meter_model_merges WHERE model = ?")
+                    .bind(&model)
+                    .execute(&mut *transaction)
+                    .await?;
+            }
+        }
+        for (model, merged_into) in merges {
+            sqlx::query(
+                "INSERT INTO meter_model_merges (model, merged_into, merged_at) VALUES (?, ?, ?)
+                 ON CONFLICT(model) DO UPDATE SET
+                     merged_into = excluded.merged_into,
+                     merged_at = excluded.merged_at
+                 WHERE meter_model_merges.merged_into != excluded.merged_into",
+            )
+            .bind(model)
+            .bind(merged_into)
+            .bind(&now)
+            .execute(&mut *transaction)
+            .await?;
         }
         transaction.commit().await?;
         Ok(())

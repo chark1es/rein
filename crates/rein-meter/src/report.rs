@@ -31,7 +31,13 @@ pub struct ReportQuery {
     pub bucket: Option<UsageBucket>,
     /// Optional grouping for the stacked series.
     pub series_group_by: Option<UsageGroupBy>,
+    /// Count each merged model in its merged row (model groups and series).
+    /// Only the Usage page asks; the hub reads the merges from the ledger.
+    pub merge_models: bool,
 }
+
+/// Merged models: each member model id to the name of its row.
+pub type ModelMerges = BTreeMap<String, String>;
 
 /// Rows that are allowed to contribute to totals.
 ///
@@ -47,8 +53,24 @@ pub fn counted_rows(rows: &[UsageRow]) -> Vec<&UsageRow> {
         .collect()
 }
 
-/// Builds a report from already-range-filtered rows.
+/// Builds a report from already-range-filtered rows, every model by its own id.
 pub fn build_report(rows: &[UsageRow], query: &ReportQuery) -> UsageReport {
+    build_merged_report(rows, query, &ModelMerges::new())
+}
+
+/// Builds a report from already-range-filtered rows; when the query asks for
+/// `merge_models`, a model in `merges` is counted in its merged row.
+///
+/// Merging happens on the rows, before any sum, so a merged row's means
+/// (`tps`, `ttft_ms`) are over every member's turns, exactly as if the turns
+/// had one model id. Totals never change.
+pub fn build_merged_report(
+    rows: &[UsageRow],
+    query: &ReportQuery,
+    merges: &ModelMerges,
+) -> UsageReport {
+    let empty = ModelMerges::new();
+    let merges = if query.merge_models { merges } else { &empty };
     let rows: Vec<&UsageRow> = rows
         .iter()
         .filter(|row| in_scope(row, query))
@@ -70,7 +92,7 @@ pub fn build_report(rows: &[UsageRow], query: &ReportQuery) -> UsageReport {
             let mut buckets: BTreeMap<String, Vec<&UsageRow>> = BTreeMap::new();
             for row in &counted {
                 buckets
-                    .entry(group_key(row, group_by))
+                    .entry(group_key(row, group_by, merges))
                     .or_default()
                     .push(row);
             }
@@ -88,7 +110,7 @@ pub fn build_report(rows: &[UsageRow], query: &ReportQuery) -> UsageReport {
         .map(|width| buckets(&counted, query, width))
         .unwrap_or_default();
     let series = match (query.bucket, query.series_group_by) {
-        (Some(width), Some(group_by)) => build_series(&counted, query, width, group_by),
+        (Some(width), Some(group_by)) => build_series(&counted, query, width, group_by, merges),
         _ => Vec::new(),
     };
 
@@ -103,6 +125,7 @@ pub fn build_report(rows: &[UsageRow], query: &ReportQuery) -> UsageReport {
         buckets,
         series,
         groups,
+        merged: merges.clone(),
     }
 }
 
@@ -142,14 +165,21 @@ fn in_range(row: &UsageRow, range: &UsageRange) -> bool {
     true
 }
 
-fn group_key(row: &UsageRow, group_by: UsageGroupBy) -> String {
+fn group_key(row: &UsageRow, group_by: UsageGroupBy, merges: &ModelMerges) -> String {
     match group_by {
         UsageGroupBy::None => String::new(),
         UsageGroupBy::Thread => row.thread_id.clone().unwrap_or_else(|| "unscoped".into()),
         UsageGroupBy::Workspace => row.workspace.clone().unwrap_or_else(|| "unscoped".into()),
         UsageGroupBy::Machine => row.machine.clone().unwrap_or_else(|| "unscoped".into()),
         UsageGroupBy::Harness => row.harness.clone().unwrap_or_else(|| "unknown".into()),
-        UsageGroupBy::Model => row.model.clone().unwrap_or_else(|| "unknown".into()),
+        UsageGroupBy::Model => match &row.model {
+            // Matched trimmed, as the merges are saved.
+            Some(model) => merges
+                .get(model.trim())
+                .cloned()
+                .unwrap_or_else(|| model.clone()),
+            None => "unknown".into(),
+        },
     }
 }
 
@@ -293,6 +323,7 @@ fn build_series(
     query: &ReportQuery,
     width: UsageBucket,
     group_by: UsageGroupBy,
+    merges: &ModelMerges,
 ) -> Vec<UsageSeries> {
     let Some((first, last)) = axis(rows, query, width) else {
         return Vec::new();
@@ -301,7 +332,7 @@ fn build_series(
     for row in rows {
         let key = match group_by {
             UsageGroupBy::None => "total".to_owned(),
-            other => group_key(row, other),
+            other => group_key(row, other, merges),
         };
         grouped.entry(key).or_default().push(row);
     }
@@ -398,6 +429,7 @@ mod tests {
             group_by,
             bucket: None,
             series_group_by: None,
+            merge_models: false,
         }
     }
 
@@ -537,5 +569,92 @@ mod tests {
         );
         assert_eq!(report.totals.ttft_ms, 200);
         assert_eq!(report.totals.tps, 20.0);
+    }
+
+    /// Three rows for two ids that merge into one row, and one that does not.
+    fn merge_rows() -> Vec<UsageRow> {
+        let mut first = row("a", "t1", 0, 1_000, 10, UsageProvenance::SelfMetered, false);
+        first.model = Some("claude-opus-5-5".into());
+        first.ttft_ms = Some(100);
+        first.tps = Some(10.0);
+        let mut second = row("b", "t1", 0, 1_000, 20, UsageProvenance::SelfMetered, false);
+        second.model = Some("cliproxy/claude-opus-5-5".into());
+        second.ttft_ms = Some(400);
+        second.tps = Some(40.0);
+        let mut third = row("c", "t2", 0, 1_000, 30, UsageProvenance::SelfMetered, false);
+        third.model = Some("cliproxy/claude-opus-5-5".into());
+        third.ttft_ms = None;
+        third.tps = Some(70.0);
+        let mut other = row("d", "t2", 0, 1_000, 5, UsageProvenance::SelfMetered, false);
+        other.model = Some("gpt-6".into());
+        other.ttft_ms = Some(900);
+        other.tps = Some(1.0);
+        vec![first, second, third, other]
+    }
+
+    fn opus_merges() -> ModelMerges {
+        ModelMerges::from([
+            ("claude-opus-5-5".to_owned(), "Opus".to_owned()),
+            ("cliproxy/claude-opus-5-5".to_owned(), "Opus".to_owned()),
+        ])
+    }
+
+    #[test]
+    fn a_merged_row_holds_exact_means_over_every_member_turn() {
+        let rows = merge_rows();
+        let mut query = query(UsageScope::Global, UsageGroupBy::Model);
+        query.bucket = Some(UsageBucket::Hour);
+        query.series_group_by = Some(UsageGroupBy::Model);
+        query.merge_models = true;
+        let report = build_merged_report(&rows, &query, &opus_merges());
+
+        let keys: Vec<&str> = report
+            .groups
+            .iter()
+            .map(|group| group.key.as_str())
+            .collect();
+        assert_eq!(keys, ["Opus", "gpt-6"]);
+        let opus = &report.groups[0].totals;
+        assert_eq!(opus.turns, 3);
+        assert_eq!(opus.output_tokens, 60);
+        // Means over the member turns, not a mean of the members' means
+        // ((10 + 40 + 70) / 3 = 40, not (10 + 55) / 2 = 32.5), and the turn
+        // without a first-token time stays out of that mean.
+        assert_eq!(opus.tps, 40.0);
+        assert_eq!(opus.ttft_ms, 250);
+        let series: Vec<&str> = report
+            .series
+            .iter()
+            .map(|series| series.key.as_str())
+            .collect();
+        assert_eq!(series, ["Opus", "gpt-6"], "series merge like the groups");
+        assert_eq!(report.series[0].points[0].totals.tps, 40.0);
+        assert_eq!(
+            report.merged,
+            opus_merges(),
+            "the report says what it merged"
+        );
+
+        // Totals are the same merged or not.
+        let mut plain = query.clone();
+        plain.merge_models = false;
+        let unmerged = build_merged_report(&rows, &plain, &opus_merges());
+        assert_eq!(unmerged.totals, report.totals);
+        assert_eq!(unmerged.groups.len(), 3);
+        assert!(
+            unmerged.merged.is_empty(),
+            "a report that did not ask merges nothing"
+        );
+    }
+
+    #[test]
+    fn merging_only_touches_model_groups() {
+        let rows = merge_rows();
+        let mut query = query(UsageScope::Global, UsageGroupBy::Harness);
+        query.merge_models = true;
+        let report = build_merged_report(&rows, &query, &opus_merges());
+        assert_eq!(report.groups.len(), 1);
+        assert_eq!(report.groups[0].key, "claude-code");
+        assert_eq!(report.groups[0].totals.turns, 4);
     }
 }

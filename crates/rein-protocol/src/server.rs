@@ -228,6 +228,15 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         usage_hidden_models: bool,
+        /// Whether the daemon answers `SetUsageModelMerges`, reports
+        /// `UsagePrices::merged` and merges a report that asks for
+        /// `merge_models`.
+        ///
+        /// Omitted (`false`) by a daemon that predates merging, for the same
+        /// reason as `account_limits`.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        usage_model_merges: bool,
     },
     /// Host list.
     Hosts {
@@ -1707,6 +1716,7 @@ mod tests {
                 thread_lifecycle,
                 account_limits,
                 usage_hidden_models,
+                usage_model_merges,
                 ..
             } => {
                 assert_eq!(daemon_machine_id, None);
@@ -1717,6 +1727,8 @@ mod tests {
                 assert!(!account_limits);
                 // ... and keeps no hidden models.
                 assert!(!usage_hidden_models);
+                // ... and merges no models.
+                assert!(!usage_model_merges);
             }
             other => panic!("unexpected body: {other:?}"),
         }

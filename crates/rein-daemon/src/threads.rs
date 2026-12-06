@@ -11431,6 +11431,7 @@ impl ThreadManager {
                 group_by: rein_protocol::UsageGroupBy::None,
                 bucket: None,
                 series_group_by: None,
+                merge_models: false,
             })
             .await
             .ok()?;

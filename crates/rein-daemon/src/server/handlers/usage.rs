@@ -42,6 +42,7 @@ pub(super) async fn handle(
             bucket,
             series_group_by,
             include_children,
+            merge_models,
         } => {
             if matches!(scope, UsageScope::Thread | UsageScope::Workspace) && scope_id.is_none() {
                 Err(ProtoError::new(
@@ -60,6 +61,7 @@ pub(super) async fn handle(
                         bucket,
                         series_group_by,
                         include_children,
+                        merge_models,
                     })
                     .await
                     .map(|report| ResponseBody::UsageReport { report })

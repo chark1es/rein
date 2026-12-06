@@ -206,7 +206,16 @@ usage_prices?: boolean,
  * Omitted (`false`) by a daemon that predates hidden models, for the
  * same reason as `account_limits`.
  */
-usage_hidden_models?: boolean, } | { "type": "hosts", 
+usage_hidden_models?: boolean, 
+/**
+ * Whether the daemon answers `SetUsageModelMerges`, reports
+ * `UsagePrices::merged` and merges a report that asks for
+ * `merge_models`.
+ *
+ * Omitted (`false`) by a daemon that predates merging, for the same
+ * reason as `account_limits`.
+ */
+usage_model_merges?: boolean, } | { "type": "hosts", 
 /**
  * Reachable hosts.
  */

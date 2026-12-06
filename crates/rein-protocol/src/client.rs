@@ -1086,6 +1086,13 @@ pub enum ClientRequest {
         /// every child's turns; without it only the thread's own rows count.
         #[serde(default)]
         include_children: bool,
+        /// Count a model merged with others (`SetUsageModelMerges`) in its
+        /// merged row, for model groups and series. Only the Usage page asks;
+        /// every other report keeps exact model ids. An older daemon ignores
+        /// it and reports exact ids.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        merge_models: bool,
     },
     /// Devices that paired through a typed code and still await a human
     /// comparing the short authentication string with the new device's screen.
@@ -1185,6 +1192,18 @@ pub enum ClientRequest {
     SetHiddenUsageModels {
         /// Model id to `true` to hide it or `false` to show it again.
         changes: std::collections::BTreeMap<String, bool>,
+    },
+    /// Merge models into one row of the Usage page's "By model" list, or take
+    /// them out again. Merging is only a view: totals and custom prices stay
+    /// per exact model id. Models not named keep their setting; a row left
+    /// with fewer than two models is dissolved. Renaming a row sets every
+    /// member to the new name.
+    ///
+    /// Answered with the saved [`crate::ResponseBody::UsagePrices`]. Only a
+    /// daemon that reports `hello.usage_model_merges` understands it.
+    SetUsageModelMerges {
+        /// Model id to the name of the row it joins, or `None` to take it out.
+        changes: std::collections::BTreeMap<String, Option<String>>,
     },
     /// List persisted auto-resume schedules and limit history.
     ListResets,
@@ -2342,6 +2361,7 @@ impl ClientRequest {
             | Self::SetAccountLimitsSettings { .. }
             | Self::SetUsagePrices { .. }
             | Self::SetHiddenUsageModels { .. }
+            | Self::SetUsageModelMerges { .. }
             | Self::AddTextGenerator { .. }
             | Self::UpdateTextGenerator { .. }
             | Self::RemoveTextGenerator { .. }

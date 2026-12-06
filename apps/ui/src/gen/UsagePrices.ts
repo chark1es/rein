@@ -11,7 +11,8 @@ export type UsagePrices = {
  */
 overrides: { [key in string]?: ModelPriceOverride }, 
 /**
- * Models that ran here, have a custom price or are hidden, sorted by id.
+ * Models that ran here, have a custom price, are hidden or are merged,
+ * sorted by id.
  */
 models: Array<UsagePriceModel>, 
 /**
@@ -22,4 +23,11 @@ editable: boolean,
  * Models hidden from the Usage page's model lists, sorted. Their turns
  * still count in every total. Empty from a daemon that predates them.
  */
-hidden?: Array<string>, };
+hidden?: Array<string>, 
+/**
+ * Models merged into one row of the Usage page's "By model" list: each
+ * member model id to its row's name (a member's own id or a name the
+ * person chose). Merging is only a view: totals and prices stay per
+ * exact model id. Absent from a daemon that predates merging.
+ */
+merged?: { [key in string]?: string }, };

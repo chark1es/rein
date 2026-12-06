@@ -25,7 +25,7 @@ pub use ledger::{MeterStore, StoreError, UsageFilter, UsageRow};
 pub use limits::{LimitHit, LimitRecord};
 pub use math::{LiveSnapshot, MeteredTurn, TurnMeter};
 pub use price::{CUSTOM_PRICE_TABLE, CostEstimate, ModelPrice, PROXY_INPUT_PER_OUTPUT, PriceTable};
-pub use report::{ReportQuery, build_report, counted_rows};
+pub use report::{ModelMerges, ReportQuery, build_merged_report, build_report, counted_rows};
 pub use schedule::{SchedulePlan, is_due, plan_resume};
 
 /// Crate name, used by skeleton tests and startup diagnostics.
