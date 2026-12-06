@@ -127,18 +127,46 @@ export type DirectPairing = {
   daemonPublic: string;
   psk: string;
   label: string | null;
+  /** The `/secure` WebSocket URL the transport dials for `endpoint`. */
+  url: string;
 };
 
+/**
+ * The `/secure` WebSocket URL for a pairing's endpoint, normalised exactly as
+ * the transport dials it (`normalizeSecureUrl`). Throws for an endpoint it
+ * could never dial: one that is not a URL, names another scheme, or has no
+ * host. The Rust decoder only checks that the endpoint is not empty.
+ */
+export function directEndpointUrl(endpoint: string): string {
+  const trimmed = endpoint.trim();
+  const scheme = /^([a-z][a-z0-9+.-]*):\/\//i.exec(trimmed)?.[1]?.toLowerCase();
+  // i18n-ignore-next-line: the decoder's own error, which the app never shows
+  const refuse = () => new Error("the pairing endpoint is not a reachable address");
+  if (scheme !== undefined && !["ws", "wss", "http", "https"].includes(scheme)) throw refuse();
+  let url: URL;
+  try {
+    url = new URL(normalizeSecureUrl(trimmed));
+  } catch {
+    throw refuse();
+  }
+  if (url.protocol !== "ws:" && url.protocol !== "wss:") throw refuse();
+  if (url.hostname === "" || url.username !== "" || url.password !== "") throw refuse();
+  return url.toString();
+}
+
 function readDirectPairing(uri: string): DirectPairing {
-  const parsed = JSON.parse(parse_pairing(uri)) as DirectPairing & { label?: string | null };
-  return { ...parsed, label: parsed.label ?? null };
+  const parsed = JSON.parse(parse_pairing(uri)) as Omit<DirectPairing, "url" | "label"> & {
+    label?: string | null;
+  };
+  return { ...parsed, label: parsed.label ?? null, url: directEndpointUrl(parsed.endpoint) };
 }
 
 /**
- * Decodes a direct pairing link with the decoder the transport uses on its
- * first handshake (`rein-transport-wasm`'s `parse_pairing`), so a link that
- * would fail there (a truncated key, a missing secret) is refused before
- * anything is stored or replaced. Throws the transport's own error.
+ * Decodes a direct pairing link as the transport does on its first
+ * handshake: the keys with `rein-transport-wasm`'s `parse_pairing`, and the
+ * endpoint with {@link directEndpointUrl}. A link that would fail there (a
+ * truncated key, a missing secret, an address that cannot be dialed) is
+ * refused before anything is stored or replaced. Throws the decoder's error.
  */
 export async function decodeDirectPairing(uri: string): Promise<DirectPairing> {
   await loadTransportWasm();

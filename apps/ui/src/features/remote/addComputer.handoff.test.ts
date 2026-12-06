@@ -47,7 +47,11 @@ import "@/lib/i18n";
 import { forgetSecret, peekSecret, rememberSecret } from "@/lib/platform/secrets";
 import { ADD_COMPUTER_ROUTE } from "@/lib/router";
 import { getState, navigate } from "@/lib/store/appStore";
-import { DIRECT_LINK as DIRECT, TRUNCATED_DIRECT_LINK } from "@/test/directPairingWasm";
+import {
+  BAD_ENDPOINT_DIRECT_LINK,
+  DIRECT_LINK as DIRECT,
+  TRUNCATED_DIRECT_LINK,
+} from "@/test/directPairingWasm";
 import { applyAddInput, watchDirectPairLinks } from "./addComputer";
 
 const PIN = JSON.stringify({ daemon: "ab".repeat(32) });
@@ -105,6 +109,21 @@ describe("a direct LAN/Tailscale pairing from Add a computer", () => {
     );
 
     // The rein-connect machine in use, the pinned daemon, and the screen.
+    expect(window.localStorage.getItem("rein.remote.active")).toBe(ACTIVE_REMOTE);
+    expect(remote.forgetMachine).not.toHaveBeenCalled();
+    expect(peekSecret("rein.secure.pairing-uri")).toBeNull();
+    expect(peekSecret("rein.secure.pin")).toBe(PIN);
+    expect(window.location.pathname).toBe("/add");
+  });
+
+  it("refuses a link whose address cannot be dialed before anything changes", async () => {
+    window.localStorage.setItem("rein.remote.active", ACTIVE_REMOTE);
+    rememberSecret("rein.secure.pin", PIN);
+
+    await expect(applyAddInput({ kind: "direct", raw: BAD_ENDPOINT_DIRECT_LINK })).rejects.toThrow(
+      "This pairing link is incomplete or damaged.",
+    );
+
     expect(window.localStorage.getItem("rein.remote.active")).toBe(ACTIVE_REMOTE);
     expect(remote.forgetMachine).not.toHaveBeenCalled();
     expect(peekSecret("rein.secure.pairing-uri")).toBeNull();

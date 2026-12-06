@@ -22,13 +22,13 @@
 
 import { isDemoMode } from "@/features/demo/demoMode";
 import { clearActiveRemote } from "@/features/remote/active";
-import { decodeDirectPairing } from "@/lib/client/secure";
+import { type DirectPairing, decodeDirectPairing } from "@/lib/client/secure";
 import { i18n } from "@/lib/i18n";
 import { isAppProtocol } from "@/lib/legacy";
 import { ADD_COMPUTER_ROUTE } from "@/lib/router";
 import { navigate, openThread, pushToast } from "@/lib/store/appStore";
 import { markDelivered, takeUndelivered } from "./deliveredLinks";
-import { parsePairingUrl as classifyPairingUrl } from "./pairingUrl";
+import { parsePairingUrl as classifyPairingUrl, LinkError, linkErrorText } from "./pairingUrl";
 import { rememberConnectPair, rememberOidcCallback } from "./pending";
 import { nativeTakePendingPushLink } from "./push";
 import { getSecret, peekSecret, prepareSecrets, rememberSecret, setSecret } from "./secrets";
@@ -56,7 +56,7 @@ const isMobileShell =
 /** Normalises what someone types or scans into a WebSocket URL. */
 export function normaliseDaemon(raw: string): string {
   let value = raw.trim();
-  if (value.length === 0) throw new Error(i18n.t("pairing:add.advanced.enterUrl"));
+  if (value.length === 0) throw new LinkError("pairing:add.advanced.enterUrl");
 
   // `10.0.2.2:47800` and `http://host:47800` are the two things people paste
   // most often; the protocol must become ws/wss, and `/ws` is the daemon route.
@@ -65,7 +65,7 @@ export function normaliseDaemon(raw: string): string {
   if (url.protocol === "http:") url.protocol = "ws:";
   if (url.protocol === "https:") url.protocol = "wss:";
   if (url.protocol !== "ws:" && url.protocol !== "wss:") {
-    throw new Error(i18n.t("pairing:add.advanced.badScheme"));
+    throw new LinkError("pairing:add.advanced.badScheme");
   }
   if (url.pathname === "" || url.pathname === "/") url.pathname = "/ws";
   return url.toString();
@@ -240,7 +240,8 @@ export async function openPendingPushTap(): Promise<void> {
 /**
  * Failures from links read before React mounted. A toast raised then would
  * be lost (the toaster is not listening yet), so they wait for
- * {@link reportLaunchLinkFailures}.
+ * {@link reportLaunchLinkFailures}, which words them: the locale may not
+ * have loaded when they happened.
  */
 const launchFailures: unknown[] = [];
 
@@ -249,23 +250,53 @@ export function reportLaunchLinkFailures(): void {
   for (const failure of launchFailures.splice(0)) linkFailed(failure);
 }
 
+declare const directLinkChecked: unique symbol;
+
+/**
+ * A direct pairing link that {@link readDirectLink} accepted. Only that
+ * function makes one, and storing a direct pairing takes one, so no path
+ * (cold or warm link, scan, paste) changes stored state with a link it did
+ * not fully check.
+ */
+export type DirectLink = {
+  readonly raw: string;
+  readonly pairing: DirectPairing;
+  readonly [directLinkChecked]: true;
+};
+
+/**
+ * The one gate for a direct `rein://pair?e=&d=&p=` link. It decodes the keys
+ * with the transport's own decoder and the endpoint exactly as the transport
+ * will dial it, and returns the checked link, or throws the worded
+ * {@link directLinkError}. Nothing is stored or replaced before it returns.
+ */
+export async function readDirectLink(raw: string): Promise<DirectLink> {
+  try {
+    const pairing = await decodeDirectPairing(raw);
+    return { raw, pairing } as DirectLink;
+  } catch {
+    throw directLinkError();
+  }
+}
+
 /**
  * Takes on a direct LAN/Tailscale pairing from a link that opened the app.
  *
- * It is decoded first, with the transport's own decoder, so a broken link
- * replaces nothing. Then it is the computer the person chose: a rein-connect
- * machine in use gives way, and the client bootstrap reads the stored URI and
+ * It goes through {@link readDirectLink} first, so a broken link replaces
+ * nothing. Then it is the computer the person chose: a rein-connect machine
+ * in use gives way, and the client bootstrap reads the stored URI and
  * selects Noise, exactly as `?pair=` does in a browser.
  */
 async function coldStartDirect(raw: string): Promise<boolean> {
+  let link: DirectLink;
   try {
-    await decodeDirectPairing(raw);
-  } catch {
-    launchFailures.push(directLinkError());
+    link = await readDirectLink(raw);
+  } catch (error) {
+    launchFailures.push(error);
     return false;
   }
   clearActiveRemote();
-  rememberSecret(DIRECT_PAIRING_KEY, raw);
+  rememberSecret(DIRECT_PAIRING_KEY, link.raw);
   return true;
 }
 
@@ -288,7 +319,7 @@ async function coldStartPairing(links: readonly string[]): Promise<Pairing | nul
 
 /** A direct link the transport's decoder refused, in words. */
 export function directLinkError(): Error {
-  return new Error(i18n.t("pairing:add.errors.badDirectLink"));
+  return new LinkError("pairing:add.errors.badDirectLink");
 }
 
 function safeAreaStyle(): void {
@@ -387,7 +418,7 @@ function linkFailed(error: unknown): void {
   pushToast({
     variant: "error",
     title: i18n.t("pairing:add.errors.linkFailed"),
-    description: error instanceof Error ? error.message : String(error),
+    description: linkErrorText(error),
   });
 }
 

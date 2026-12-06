@@ -20,10 +20,10 @@
  */
 
 import { isDemoMode } from "@/features/demo/demoMode";
-import { decodeDirectPairing, forgetDirectPairing } from "@/lib/client/secure";
+import { forgetDirectPairing } from "@/lib/client/secure";
 import { i18n } from "@/lib/i18n";
 import { isAppProtocol } from "@/lib/legacy";
-import { commitPairing, directLinkError, normaliseDaemon } from "@/lib/platform/mobile";
+import { commitPairing, normaliseDaemon, readDirectLink } from "@/lib/platform/mobile";
 import { parsePairingUrl as classifyPairingUrl } from "@/lib/platform/pairingUrl";
 import { DEV_CONNECT } from "@/lib/platform/phoneStart";
 import { setSecret } from "@/lib/platform/secrets";
@@ -108,20 +108,17 @@ function refuseInDemo(): void {
 /**
  * Stores a direct pairing and connects to it, on home.
  *
- * The link is decoded first, with the decoder the transport runs on its first
- * handshake: a truncated key or a missing secret is refused here, with the
+ * The link passes the one gate first (`readDirectLink`: the keys and the
+ * endpoint, exactly as the transport reads them): a truncated key, a missing
+ * secret or an address that cannot be dialed is refused here, with the
  * computer in use untouched. Then the person's choice wins: a rein-connect
  * machine in use gives way, and the client is rebuilt in place on the new
  * pairing (no page reload, so nothing is read again from the launch link).
  */
 export async function adoptDirectPairing(raw: string): Promise<void> {
   refuseInDemo();
-  try {
-    await decodeDirectPairing(raw);
-  } catch {
-    throw directLinkError();
-  }
-  await setSecret(DIRECT_PAIRING_KEY, raw);
+  const link = await readDirectLink(raw);
+  await setSecret(DIRECT_PAIRING_KEY, link.raw);
   // Clears the machine in use and rebuilds the client, which now reads the
   // stored pairing and selects Noise.
   forgetMachine();

@@ -25,6 +25,12 @@ export const DIRECT_LINK = `rein://pair?e=ws%3A%2F%2F192.168.1.24%3A47800&d=${"a
 /** The same link with its daemon key cut short, as a bad copy or paste leaves it. */
 export const TRUNCATED_DIRECT_LINK = `rein://pair?e=ws%3A%2F%2F192.168.1.24%3A47800&d=${"ab".repeat(20)}&p=one-time`;
 
+/**
+ * Intact keys and secret, but an address the transport could never dial:
+ * the Rust decoder only checks that the endpoint is not empty.
+ */
+export const BAD_ENDPOINT_DIRECT_LINK = `rein://pair?e=ftp%3A%2F%2F192.168.1.24%3A47800&d=${"ab".repeat(32)}&p=one-time`;
+
 export function fakeTransportWasm() {
   return {
     default: async () => undefined,

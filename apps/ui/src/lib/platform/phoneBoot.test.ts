@@ -2,7 +2,11 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { DIRECT_LINK, TRUNCATED_DIRECT_LINK } from "@/test/directPairingWasm";
+import {
+  BAD_ENDPOINT_DIRECT_LINK,
+  DIRECT_LINK,
+  TRUNCATED_DIRECT_LINK,
+} from "@/test/directPairingWasm";
 
 vi.mock("@/lib/client/wasm", () => ({ loadTransportWasm: async () => undefined }));
 vi.mock("@/gen/transport-wasm/rein_transport_wasm", async () =>
@@ -179,6 +183,36 @@ describe("cold-start links on the phone", () => {
       title: "Couldn't use that link",
       description: expect.stringContaining("This pairing link is incomplete or damaged."),
     });
+  });
+
+  it("refuses a direct link whose address cannot be dialed, keeping the machine in use", async () => {
+    window.localStorage.setItem("rein.remote.active", ACTIVE_REMOTE);
+    const { mobile } = await bootPhone([BAD_ENDPOINT_DIRECT_LINK]);
+    const { peekSecret } = await import("./secrets");
+    expect(peekSecret("rein.secure.pairing-uri")).toBeNull();
+    expect(window.localStorage.getItem("rein.remote.active")).toBe(ACTIVE_REMOTE);
+    mobile.reportLaunchLinkFailures();
+    const { lastToast } = await import("@/test/toasts");
+    expect(lastToast()).toMatchObject({
+      description: expect.stringContaining("This pairing link is incomplete or damaged."),
+    });
+  });
+
+  it("words a launch link's failure in the language loaded by the time it is shown", async () => {
+    const { mobile } = await bootPhone([TRUNCATED_DIRECT_LINK]);
+    // The catalogue for the phone's language loads after the link was read.
+    const { setLocalePreference } = await import("@/lib/i18n");
+    await setLocalePreference("es");
+    try {
+      mobile.reportLaunchLinkFailures();
+      const { lastToast } = await import("@/test/toasts");
+      expect(lastToast()).toMatchObject({
+        title: "No se pudo usar ese enlace",
+        description: expect.stringContaining("Este enlace de vinculación está incompleto o dañado."),
+      });
+    } finally {
+      await setLocalePreference("en");
+    }
   });
 
   it("says why a malformed daemon link that opened the app was not used", async () => {
