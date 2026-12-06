@@ -85,7 +85,9 @@
       "machineOff": "{{name}} は無効です。接続するには「設定 → ホストとデバイス」で有効にしてください。",
       "machineNotPaired": "このデバイスはまだ {{name}} とペアリングされていません。",
       "machineNotPairedHow": "そのマシンで {{command}} を実行し、「コンピューターを追加」で QR コードをスキャンするかコードを入力してください。",
-      "machineLinkUnknown": "このデバイスが {{name}} とペアリング済みか確認できませんでした。"
+      "machineLinkUnknown": "このデバイスが {{name}} とペアリング済みか確認できませんでした。",
+      "compareCodeFirst": "先に {{name}} とコードを照合してください",
+      "compareCodeFirstHow": "このデバイスではコードを再表示できません。{{name}} で {{command}} を実行し、「コンピューターを追加」で QR コードをスキャンするかコードを入力してください。"
     },
     "errors": {
       "noNoiseKey": "{{name}} はまだ接続用の鍵を公開していません。そのマシンで {{command}} をもう一度実行してください。"

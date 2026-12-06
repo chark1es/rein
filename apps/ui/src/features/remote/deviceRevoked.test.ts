@@ -95,6 +95,7 @@ import {
   signInWithDeviceCode,
 } from "./remoteStore";
 import { setConnectClient } from "./session";
+import { recordUnverifiedClaim } from "./unverified";
 
 function memoryStorage(): Storage {
   const map = new Map<string, string>();
@@ -272,6 +273,41 @@ describe("revoking this device", () => {
 
     expect(getRemoteState().phase).toBe("signed_out");
     expect(keys.rotations).toEqual([["mac_1"]]);
+  });
+
+  it("forgets every claim whose code was never compared: connect dropped their links", async () => {
+    remoteStore.setState({
+      ...remoteStore.getState(),
+      phase: "signed_in",
+      device: { id: "self" } as never,
+      devices: [{ id: "self" } as never],
+    });
+    recordUnverifiedClaim({
+      active: {
+        connectUrl: "https://relay.test",
+        machineId: "mac_1",
+        machineName: "atlas",
+        daemonNoiseKey: "aa".repeat(32),
+        addresses: [],
+        online: true,
+        relay: true,
+      },
+      method: "code",
+      sas: "1234 5678 9012",
+      deviceId: "self",
+      claimId: "claim-1",
+      setAside: true,
+    });
+    expect(getRemoteState().unverified.mac_1).toBeDefined();
+    setConnectClient({
+      revokeDevice: vi.fn(async () => undefined),
+      revokeSession: vi.fn(async () => undefined),
+    } as never);
+
+    expect(await revokeDevice("self")).toBe(true);
+
+    expect(getRemoteState().unverified).toEqual({});
+    expect(window.localStorage.getItem("rein.remote.unverified")).toBeNull();
   });
 
   it("keeps the key when another device is revoked", async () => {

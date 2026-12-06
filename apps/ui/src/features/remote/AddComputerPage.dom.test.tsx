@@ -49,6 +49,7 @@ import { installPopupStubs } from "@/test/popups";
 import { AddComputerPage } from "./AddComputerPage";
 import { remoteErrorText } from "./remoteError";
 import { remoteStore } from "./remoteStore";
+import { clearUnverifiedClaims, recordUnverifiedClaim } from "./unverified";
 
 const initialRemote = remoteStore.getState();
 const initialApp = getState();
@@ -87,6 +88,7 @@ function signedOut(): void {
 beforeAll(installPopupStubs);
 afterEach(() => {
   cleanup();
+  clearUnverifiedClaims();
   remoteStore.setState(initialRemote);
   appStore.setState(initialApp);
   vi.clearAllMocks();
@@ -454,6 +456,87 @@ describe("a code check left with Back (ADR-083)", () => {
     expect(remoteStore.getState().sasConfirm).toBeNull();
     expect(remoteStore.getState().user).not.toBeNull();
     expect(screen.queryByRole("heading", { name: "Finish pairing with orion" })).toBeNull();
+  });
+
+  /** A claim recorded as never compared, as a reload finds it. */
+  function recordedClaim({ setAside = false, deviceId = "phone" } = {}) {
+    recordUnverifiedClaim({
+      active: PENDING.active,
+      method: "code",
+      sas: PENDING.sas,
+      deviceId,
+      claimId: "claim-1",
+      setAside,
+    });
+    remoteStore.setState({
+      ...remoteStore.getState(),
+      connectUrl: "https://relay.example",
+      device: { id: "phone" } as never,
+    });
+  }
+
+  it("is read from the record after a reload: the note and the row say so, and the note reopens it", () => {
+    signedIn([machine("m-orion", "orion")]);
+    recordedClaim();
+    render(<AddComputerPage />);
+
+    expect(screen.getByRole("heading", { name: "Finish pairing with orion" })).toBeTruthy();
+    const row = screen.getByRole("button", { name: /orion/ });
+    expect(within(row).getByText("Code not compared yet")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Compare code" }));
+    expect(getState().ui.route).toEqual({
+      kind: "placeholder",
+      surface: "pairing",
+      path: "/pairing",
+    });
+    expect(remoteStore.getState().sasConfirm).toMatchObject({ sas: PENDING.sas, waiting: false });
+    expect(remoteStore.getState().active).toBeNull();
+  });
+
+  it("keeps the row blocked after Not now: tapping it goes to the code check, not into use", async () => {
+    signedIn([machine("m-orion", "orion")]);
+    recordedClaim();
+    appStore.setState({
+      ...getState(),
+      ui: { ...getState().ui, route: { kind: "placeholder", surface: "add", path: "/add" } },
+    });
+    render(<AddComputerPage />);
+    fireEvent.click(screen.getByRole("button", { name: "Not now" }));
+
+    expect(screen.queryByRole("heading", { name: "Finish pairing with orion" })).toBeNull();
+    const row = screen.getByRole("button", { name: /orion/ });
+    expect(within(row).getByText("Code not compared yet")).toBeTruthy();
+    expect(remoteStore.getState().unverified["m-orion"]?.setAside).toBe(true);
+
+    store.pickMachine.mockResolvedValueOnce("codeCheck");
+    await act(async () => {
+      fireEvent.click(row);
+    });
+    expect(store.pickMachine).toHaveBeenCalledWith("m-orion", { quiet: true });
+    expect(getState().ui.route).toEqual({ kind: "placeholder", surface: "add", path: "/add" });
+  });
+
+  it("offers to pair again when the claim's code cannot be shown on this phone", async () => {
+    signedIn([machine("m-orion", "orion")]);
+    recordedClaim({ deviceId: "phone-old" });
+    appStore.setState({
+      ...getState(),
+      ui: { ...getState().ui, route: { kind: "placeholder", surface: "add", path: "/add" } },
+    });
+    render(<AddComputerPage />);
+
+    expect(screen.getByRole("heading", { name: "Compare the code with orion first" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Compare code" })).toBeNull();
+    expect(screen.getAllByRole("button", { name: "Scan QR code" }).length).toBeGreaterThan(0);
+
+    fireEvent.click(screen.getByRole("button", { name: "Not now" }));
+    store.pickMachine.mockResolvedValueOnce("pairAgain");
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /orion/ }));
+    });
+    expect(screen.getByRole("heading", { name: "Compare the code with orion first" })).toBeTruthy();
+    expect(getState().ui.route).toEqual({ kind: "placeholder", surface: "add", path: "/add" });
   });
 
   it("only offers the way back once the code is confirmed and the host is deciding", () => {

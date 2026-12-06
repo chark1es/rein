@@ -99,6 +99,9 @@
       "pairFirstType": "コードを入力",
       "unconfirmedTitle": "{{name}} を確認できませんでした",
       "unconfirmedBody": "このスマートフォンが {{name}} とペアリング済みかどうか、rein-connect から応答がありませんでした。もう一度試すか、今すぐペアリングしてください。{{name}} で <code>{{command}}</code> を実行し、表示された QR コードをスキャンするかコードを入力します。",
+      "codeNotCompared": "コード未照合",
+      "pairAgainTitle": "先に {{name}} とコードを照合してください",
+      "pairAgainBody": "このスマートフォンは {{name}} とのペアリングを要求しましたが、そのコードはここで再表示できません。{{name}} で <code>{{command}}</code> を実行し、表示された QR コードをスキャンするかコードを入力して、新しいコードを照合してください。",
       "pickAs": "{{account}} としてサインイン済みです。このスマートフォンで使うコンピューターをタップしてください。"
     },
     "resume": {

@@ -37,10 +37,12 @@ import {
   pairMachine,
   pickMachine,
   refresh,
+  rejectPairingSas,
   remoteStore,
   setAsideCodeCheck,
 } from "./remoteStore";
 import { setConnectClient } from "./session";
+import { clearUnverifiedClaims } from "./unverified";
 
 const MACHINE: MachineSummary = {
   id: "machine-1",
@@ -112,9 +114,11 @@ function signedIn() {
     linkedMachines: [],
     linkedSupported: null,
     lastSyncAt: null,
+    device: { id: "phone" } as never,
     active: null,
     activeMachineId: null,
     sasConfirm: null,
+    unverified: {},
     busy: null,
     error: null,
   });
@@ -138,6 +142,8 @@ beforeEach(() => {
   host.restarts = 0;
   host.toasts = [];
   host.ready.clear();
+  // Unverified claims are durable: every test starts with none recorded.
+  clearUnverifiedClaims();
   signedIn();
 });
 
@@ -293,6 +299,71 @@ describe("a newer code check", () => {
     expect(await older).toBe(false);
     expect(getRemoteState().sasConfirm).toMatchObject({ sas: NEWER_SAS, waiting: false });
     expect(host.toasts.some((toast) => toast.title?.includes("Paired with"))).toBe(false);
+  });
+
+  it("supersedes the older check when it starts: an approval meanwhile ends without a word", async () => {
+    const client = fakeClient();
+    setConnectClient(client as never);
+    await pairByCode("ABCD-EFGH");
+    const older = confirmPairingSas();
+    await vi.advanceTimersByTimeAsync(0);
+    const { navigate } = await import("@/lib/store/appStore");
+    vi.mocked(navigate).mockClear();
+    // B's claim is held and then refused: it never produces a code.
+    let refuseB: () => void = () => {};
+    client.claimPairingCode = vi.fn(
+      () =>
+        new Promise<never>((_, reject) => {
+          refuseB = () => reject(new Error("refused"));
+        }),
+    );
+    const claimingB = pairByCode("WXYZ-WXYZ");
+
+    handshake(MACHINE.id);
+    await vi.advanceTimersByTimeAsync(2_000);
+
+    expect(await older).toBe(false);
+    expect(vi.mocked(navigate)).not.toHaveBeenCalled();
+    expect(host.toasts.some((toast) => toast.title?.includes("Paired with"))).toBe(false);
+    // The older check left the screen; nothing is left waiting forever.
+    expect(getRemoteState().sasConfirm).toBeNull();
+    refuseB();
+    await claimingB;
+    expect(getRemoteState().busy).toBeNull();
+  });
+
+  it("is not covered by an older claim that answers after it, which is still recorded", async () => {
+    const OTHER: MachineSummary = { ...MACHINE, id: "machine-2", name: "borealis" };
+    const client = fakeClient();
+    let landA: () => void = () => {};
+    client.claimPairingCode = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            landA = () =>
+              resolve({ pairing: PAIRING, machine: OTHER, daemon_noise_public_key: keyB64(0xdd) });
+          }),
+      )
+      .mockImplementationOnce(async () => ({
+        pairing: PAIRING,
+        machine: MACHINE,
+        daemon_noise_public_key: keyB64(0xbb),
+      }));
+    setConnectClient(client as never);
+
+    const claimingA = pairByCode("AAAA-AAAA");
+    client.pairingSas.mockResolvedValueOnce(NEWER_SAS);
+    await pairByCode("BBBB-BBBB");
+    landA();
+    await claimingA;
+
+    expect(getRemoteState().sasConfirm).toMatchObject({
+      sas: NEWER_SAS,
+      active: { machineId: MACHINE.id },
+    });
+    expect(getRemoteState().unverified[OTHER.id]).toBeDefined();
+    expect(getRemoteState().busy).toBeNull();
   });
 
   it("is not replaced by the older check's timeout", async () => {
@@ -734,6 +805,36 @@ describe("an approved code check's last steps", () => {
     expect(host.toasts.some((toast) => toast.title?.includes("Paired with"))).toBe(false);
   });
 
+  it("end silently when a newer claim starts during the refresh, though its answer is still on the way", async () => {
+    const { client, confirming, answerMe, navigate } = await approvedWithSlowRefresh();
+    // B's claim is held: it has no code when A's refresh finishes.
+    let landB: () => void = () => {};
+    client.claimPairingCode = vi.fn(
+      () =>
+        new Promise<Awaited<ReturnType<ReturnType<typeof fakeClient>["claimPairingCode"]>>>(
+          (resolve) => {
+            landB = () =>
+              resolve({
+                pairing: PAIRING,
+                machine: MACHINE,
+                daemon_noise_public_key: keyB64(0xcc),
+              });
+          },
+        ),
+    );
+    const claimingB = pairByCode("WXYZ-WXYZ");
+    answerMe();
+
+    expect(await confirming).toBe(false);
+    expect(navigate).not.toHaveBeenCalled();
+    expect(host.toasts.some((toast) => toast.title?.includes("Paired with"))).toBe(false);
+
+    client.pairingSas.mockResolvedValueOnce(NEWER_SAS);
+    landB();
+    await claimingB;
+    expect(getRemoteState().sasConfirm).toMatchObject({ sas: NEWER_SAS, waiting: false });
+  });
+
   it("report the pairing and go home when nothing changed", async () => {
     const { confirming, answerMe, navigate } = await approvedWithSlowRefresh();
     answerMe();
@@ -741,6 +842,227 @@ describe("an approved code check's last steps", () => {
     expect(await confirming).toBe(true);
     expect(navigate.mock.calls).toEqual([[{ kind: "inbox" }]]);
     expect(host.toasts.at(-1)?.title).toContain("Paired with atlas");
+  });
+});
+
+describe("a claim whose code was never compared", () => {
+  const CHECK_ROUTE = { kind: "placeholder", surface: "pairing", path: "/pairing" };
+
+  /** The relay lists the claim's link, as it does the moment a claim lands. */
+  function relayListsTheLink() {
+    remoteStore.setState({
+      ...getRemoteState(),
+      linkedMachines: [MACHINE],
+      linkedSupported: true,
+    });
+  }
+
+  async function navigateMock() {
+    const { navigate } = await import("@/lib/store/appStore");
+    vi.mocked(navigate).mockClear();
+    return vi.mocked(navigate);
+  }
+
+  it("blocks its computer after Not now: a published daemon key, then a pick, reopens the check", async () => {
+    const client = fakeClient();
+    setConnectClient(client as never);
+    // A QR carries the daemon key the host published.
+    await pairMachine(qrLink());
+    relayListsTheLink();
+    setAsideCodeCheck();
+    expect(getRemoteState().sasConfirm).toBeNull();
+    const navigate = await navigateMock();
+
+    expect(await pickMachine(MACHINE.id, { quiet: true })).toBe("codeCheck");
+
+    expect(getRemoteState().active).toBeNull();
+    expect(getRemoteState().activeMachineId).toBeNull();
+    expect(host.restarts).toBe(0);
+    expect(getRemoteState().sasConfirm).toMatchObject({
+      sas: PHONE_SAS,
+      method: "qr",
+      waiting: false,
+      active: { machineId: MACHINE.id, daemonNoiseKey: "aa".repeat(32) },
+    });
+    expect(navigate.mock.calls).toEqual([[CHECK_ROUTE]]);
+    expect(getRemoteState().unverified[MACHINE.id]?.setAside).toBe(false);
+  });
+
+  it("blocks its computer after Not now from every caller, for a typed code too", async () => {
+    setConnectClient(fakeClient() as never);
+    await pairByCode("ABCD-EFGH");
+    relayListsTheLink();
+    setAsideCodeCheck();
+
+    expect(await activateMachine(MACHINE.id)).toBe(false);
+    expect(await pickMachine(MACHINE.id)).toBe("codeCheck");
+    expect(getRemoteState().active).toBeNull();
+    expect(host.restarts).toBe(0);
+  });
+
+  it("is kept by Not now, and Add a computer stops offering it", async () => {
+    setConnectClient(fakeClient() as never);
+    await pairByCode("ABCD-EFGH");
+    expect(getRemoteState().unverified[MACHINE.id]).toMatchObject({
+      sas: PHONE_SAS,
+      deviceId: "phone",
+      setAside: false,
+    });
+
+    setAsideCodeCheck();
+
+    expect(getRemoteState().unverified[MACHINE.id]).toMatchObject({ setAside: true });
+  });
+
+  it("says to pair again, saving nothing, when its code cannot be shown again", async () => {
+    setConnectClient(fakeClient() as never);
+    await pairByCode("ABCD-EFGH");
+    setAsideCodeCheck();
+    relayListsTheLink();
+    // Another device key since the claim: its code would not be this one's.
+    remoteStore.setState({ ...getRemoteState(), device: { id: "phone-2" } as never });
+    const navigate = await navigateMock();
+
+    expect(await pickMachine(MACHINE.id, { quiet: true })).toBe("pairAgain");
+    expect(await pickMachine(MACHINE.id)).toBe("pairAgain");
+
+    expect(getRemoteState().active).toBeNull();
+    expect(getRemoteState().sasConfirm).toBeNull();
+    expect(host.restarts).toBe(0);
+    expect(navigate).not.toHaveBeenCalled();
+    expect(host.toasts.at(-1)?.title).toBe("Compare the code with atlas first");
+  });
+
+  it("is recorded when the claim lands, so a pick waiting on the relay cannot slip past it", async () => {
+    const client = fakeClient();
+    let land: () => void = () => {};
+    client.claimPairingCode = vi.fn(
+      () =>
+        new Promise<Awaited<ReturnType<ReturnType<typeof fakeClient>["claimPairingCode"]>>>(
+          (resolve) => {
+            land = () =>
+              resolve({
+                pairing: PAIRING,
+                machine: MACHINE,
+                daemon_noise_public_key: keyB64(0xbb),
+              });
+          },
+        ),
+    );
+    setConnectClient(client as never);
+    relayListsTheLink();
+
+    const claiming = pairByCode("ABCD-EFGH");
+    const picking = pickMachine(MACHINE.id, { quiet: true });
+    await vi.advanceTimersByTimeAsync(0);
+    land();
+
+    expect(await picking).toBe("codeCheck");
+    await claiming;
+    expect(getRemoteState().active).toBeNull();
+    expect(getRemoteState().busy).toBeNull();
+  });
+
+  it("saves nothing when a claim stays on its way too long: it may be with that computer", async () => {
+    const client = fakeClient();
+    let land: () => void = () => {};
+    client.claimPairingCode = vi.fn(
+      () =>
+        new Promise<Awaited<ReturnType<ReturnType<typeof fakeClient>["claimPairingCode"]>>>(
+          (resolve) => {
+            land = () =>
+              resolve({
+                pairing: PAIRING,
+                machine: MACHINE,
+                daemon_noise_public_key: keyB64(0xbb),
+              });
+          },
+        ),
+    );
+    setConnectClient(client as never);
+    relayListsTheLink();
+
+    const claiming = pairByCode("ABCD-EFGH");
+    const picking = pickMachine(MACHINE.id, { quiet: true });
+    await vi.advanceTimersByTimeAsync(15_000);
+
+    expect(await picking).toBe("unconfirmed");
+    expect(getRemoteState().active).toBeNull();
+    land();
+    await claiming;
+  });
+
+  it("is recorded before a QR claim is sent: an answer lost on the way keeps it, a refusal does not", async () => {
+    const lost = fakeClient();
+    lost.claimPairing = vi.fn(async () => {
+      throw new TypeError("network");
+    });
+    setConnectClient(lost as never);
+    await pairMachine(qrLink());
+    expect(getRemoteState().unverified[MACHINE.id]).toMatchObject({ sas: null });
+    relayListsTheLink();
+    expect(await pickMachine(MACHINE.id, { quiet: true })).toBe("pairAgain");
+
+    clearUnverifiedClaims();
+    const refused = fakeClient();
+    refused.claimPairing = vi.fn(async () => {
+      throw Object.assign(new Error("gone"), { code: "pairing_used", hint: null, status: 410 });
+    });
+    setConnectClient(refused as never);
+    await pairMachine(qrLink());
+    expect(getRemoteState().unverified[MACHINE.id]).toBeUndefined();
+  });
+
+  it("ends when the code is compared: They match, then the computer can be picked", async () => {
+    const client = fakeClient();
+    client.me = vi.fn(async () => ({
+      user: { id: "user-1", email: null, display_name: "Dev", avatar_url: null },
+      devices: [
+        { id: "phone" },
+        {
+          id: "daemon-1",
+          kind: "daemon",
+          machine_id: MACHINE.id,
+          noise_static_public_key: keyB64(0xbb),
+        },
+      ] as never,
+    }));
+    setConnectClient(client as never);
+    await pairByCode("ABCD-EFGH");
+    const confirming = confirmPairingSas();
+    expect(getRemoteState().unverified[MACHINE.id]).toBeUndefined();
+    await waitUntilOnline(confirming);
+
+    forgetMachine();
+    relayListsTheLink();
+    expect(await pickMachine(MACHINE.id, { quiet: true })).toBe("connected");
+  });
+
+  it("stays after a mismatch whose revoke failed: connect still links this device", async () => {
+    const client = fakeClient() as ReturnType<typeof fakeClient> & {
+      revokeDevice: () => Promise<void>;
+      revokeSession: () => Promise<void>;
+    };
+    client.revokeDevice = vi.fn(async () => {
+      throw new TypeError("network");
+    });
+    client.revokeSession = vi.fn(async () => undefined);
+    setConnectClient(client as never);
+    await pairByCode("ABCD-EFGH");
+    // Signing out asks the shell to stop phone alerts; there is none here.
+    vi.stubGlobal("window", {
+      location: { origin: "https://app.test", pathname: "/", search: "", hash: "" },
+      history: { replaceState: vi.fn() },
+      addEventListener: vi.fn(),
+    });
+
+    try {
+      await rejectPairingSas();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+
+    expect(getRemoteState().unverified[MACHINE.id]).toBeDefined();
   });
 });
 

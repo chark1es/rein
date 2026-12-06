@@ -101,6 +101,9 @@
       "pairFirstType": "Escribir código",
       "unconfirmedTitle": "No se pudo comprobar {{name}}",
       "unconfirmedBody": "rein-connect no indicó si este teléfono está vinculado con {{name}}. Vuelve a intentarlo o vincúlalo ahora: en {{name}}, ejecuta <code>{{command}}</code> y escanea el código QR o escribe el código que muestra.",
+      "codeNotCompared": "Código sin comparar",
+      "pairAgainTitle": "Primero compara el código con {{name}}",
+      "pairAgainBody": "Este teléfono reclamó una vinculación con {{name}}, pero su código no se puede volver a mostrar aquí. En {{name}}, ejecuta <code>{{command}}</code>, escanea el código QR o escribe el código que muestra y compara el código nuevo.",
       "pickAs": "Sesión iniciada como {{account}}. Toca el ordenador que debe usar este teléfono."
     },
     "resume": {

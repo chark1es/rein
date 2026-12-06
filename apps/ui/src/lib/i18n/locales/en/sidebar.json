@@ -90,7 +90,9 @@
       "machineOff": "{{name}} is disabled. Enable it in Settings → Hosts & devices to connect.",
       "machineNotPaired": "This device isn’t paired with {{name}} yet.",
       "machineNotPairedHow": "Run {{command}} on it, then scan its QR code or type its code under Add a computer.",
-      "machineLinkUnknown": "Couldn't check that this device is paired with {{name}}."
+      "machineLinkUnknown": "Couldn't check that this device is paired with {{name}}.",
+      "compareCodeFirst": "Compare the code with {{name}} first",
+      "compareCodeFirstHow": "Its code can't be shown again on this device. Run {{command}} on {{name}}, then scan its QR code or type its code under Add a computer."
     },
     "errors": {
       "noNoiseKey": "{{name}} has not published its connection key yet. Run {{command}} on it again."

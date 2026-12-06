@@ -99,6 +99,9 @@
       "pairFirstType": "输入代码",
       "unconfirmedTitle": "无法确认 {{name}}",
       "unconfirmedBody": "rein-connect 没有返回这部手机是否已与 {{name}} 配对。请重试，或现在配对：在 {{name}} 上运行 <code>{{command}}</code>，然后扫描它显示的二维码或输入它显示的代码。",
+      "codeNotCompared": "尚未核对代码",
+      "pairAgainTitle": "请先与 {{name}} 核对代码",
+      "pairAgainBody": "这部手机已认领与 {{name}} 的配对，但无法在此再次显示它的代码。在 {{name}} 上运行 <code>{{command}}</code>，然后扫描它显示的二维码或输入它显示的代码，并核对新代码。",
       "pickAs": "已用 {{account}} 登录。点按这部手机要使用的电脑。"
     },
     "resume": {
