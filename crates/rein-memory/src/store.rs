@@ -867,7 +867,11 @@ impl MemoryStore {
         .fetch_all(&mut **tx)
         .await
         .map_err(store_error)?;
-        for id in dependents.iter().map(String::as_str).chain([memory.id.as_str()]) {
+        for id in dependents
+            .iter()
+            .map(String::as_str)
+            .chain([memory.id.as_str()])
+        {
             for statement in [
                 "DELETE FROM memory_evidence WHERE memory_id = ?",
                 "DELETE FROM memory_revisions WHERE memory_id = ?",

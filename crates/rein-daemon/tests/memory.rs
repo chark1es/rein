@@ -1116,7 +1116,12 @@ async fn a_slow_or_failing_memory_store_leaves_the_turn_untouched() {
         .memory
         .delay_retrieval_for_tests(Some(Duration::from_secs(30)));
     let slow = client
-        .thread(&daemon.host, work.path(), HarnessKind::ClaudeCode, "slow store")
+        .thread(
+            &daemon.host,
+            work.path(),
+            HarnessKind::ClaudeCode,
+            "slow store",
+        )
         .await;
     assert_eq!(
         daemon.fakes.claude_prompts.get(),
@@ -1125,7 +1130,10 @@ async fn a_slow_or_failing_memory_store_leaves_the_turn_untouched() {
     assert_eq!(daemon.fakes.claude_instructions.get(), vec![None]);
     match client.memory(MemoryRequest::Stats).await.unwrap() {
         ResponseBody::MemoryStats { stats } => {
-            assert_eq!(stats.injection_timeouts, 1, "one deadline per turn: {stats:?}");
+            assert_eq!(
+                stats.injection_timeouts, 1,
+                "one deadline per turn: {stats:?}"
+            );
         }
         other => panic!("{other:?}"),
     }
@@ -1359,7 +1367,10 @@ async fn a_subagent_reads_its_parents_working_memory_but_cannot_change_it() {
         .unwrap()
         .expect("the note");
     assert_eq!(note.revision, 1, "the parent's note is untouched");
-    assert_eq!(note.verification, rein_protocol::MemoryVerification::Unverified);
+    assert_eq!(
+        note.verification,
+        rein_protocol::MemoryVerification::Unverified
+    );
     // The parent itself still can.
     let own = call(
         &url,
@@ -1445,12 +1456,14 @@ async fn an_excluded_project_gets_no_memory_block_and_no_memory_tools() {
         .await;
     assert!(daemon.fakes.codex_prompts.get()[0].contains("<rein_memory>"));
     let key = match client.memory(MemoryRequest::GetSettings).await.unwrap() {
-        ResponseBody::MemorySettings { settings } => settings
-            .projects
-            .into_iter()
-            .find(|row| row.key.starts_with("git:"))
-            .expect("the project row")
-            .key,
+        ResponseBody::MemorySettings { settings } => {
+            settings
+                .projects
+                .into_iter()
+                .find(|row| row.key.starts_with("git:"))
+                .expect("the project row")
+                .key
+        }
         other => panic!("{other:?}"),
     };
     client
@@ -1471,7 +1484,13 @@ async fn an_excluded_project_gets_no_memory_block_and_no_memory_tools() {
         tools.iter().all(|name| !name.contains("memory_")),
         "{tools:?}"
     );
-    let called = call(&daemon.mcp_url(), &token, "memory_search", json!({"query": "terse"})).await;
+    let called = call(
+        &daemon.mcp_url(),
+        &token,
+        "memory_search",
+        json!({"query": "terse"}),
+    )
+    .await;
     tool_failed(&called);
     daemon.stop().await;
 }
@@ -1537,7 +1556,11 @@ async fn a_claude_instructions_file_failure_starts_without_it_and_counts() {
     assert_eq!(daemon.fakes.claude_instructions.get(), vec![None]);
     // The session did not get the core tier, so the first prompt carries it.
     let sent = daemon.fakes.claude_prompts.get();
-    assert!(sent[0].contains("[core] Prefers terse answers"), "{}", sent[0]);
+    assert!(
+        sent[0].contains("[core] Prefers terse answers"),
+        "{}",
+        sent[0]
+    );
     assert!(sent[0].ends_with("\n\ngo"));
     match client.memory(MemoryRequest::Stats).await.unwrap() {
         ResponseBody::MemoryStats { stats } => {

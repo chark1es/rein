@@ -820,9 +820,8 @@ impl MemoryService {
         // before it.
         self.bump_epoch();
         let mut ids = vec![id.clone()];
-        if let Some(
-            MemoryProposal::Update { target, .. } | MemoryProposal::Forget { target, .. },
-        ) = &suggestion.proposal
+        if let Some(MemoryProposal::Update { target, .. } | MemoryProposal::Forget { target, .. }) =
+            &suggestion.proposal
         {
             ids.push(target.clone());
         }
@@ -1383,8 +1382,7 @@ impl MemoryService {
                     details,
                     tags: clean.tags,
                     origin: MemoryOrigin::AgentProposed,
-                    proposal: (status == MemoryStatus::Suggested)
-                        .then_some(MemoryProposal::Create),
+                    proposal: (status == MemoryStatus::Suggested).then_some(MemoryProposal::Create),
                     status,
                     verification: MemoryVerification::Unverified,
                     importance: 3,
@@ -1478,14 +1476,7 @@ impl MemoryService {
         let reason = truncate_chars(reason.trim(), 280);
         let (memory, outcome) = self
             .store
-            .agent_update(
-                id,
-                title,
-                body,
-                revision,
-                &context.authority(),
-                &reason,
-            )
+            .agent_update(id, title, body, revision, &context.authority(), &reason)
             .await?;
         if outcome != WriteOutcome::Duplicate {
             self.emit(

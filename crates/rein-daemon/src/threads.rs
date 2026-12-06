@@ -14263,8 +14263,11 @@ impl Inner {
         // own retrieval gets only what is left of the same deadline.
         let session_memory = match (session_memory_request, self.memory.get()) {
             (Some(request), Some(source)) => {
-                match tokio::time::timeout_at(turn.memory_deadline(), source.session_context(request))
-                    .await
+                match tokio::time::timeout_at(
+                    turn.memory_deadline(),
+                    source.session_context(request),
+                )
+                .await
                 {
                     // Re-checked as the block is handed over: memory turned
                     // off (or a thread or project excluded) while it was
@@ -14311,9 +14314,7 @@ impl Inner {
                     if started.session_instructions_applied() {
                         source.delivered(prepared, None);
                     } else {
-                        source.note_failure(
-                            "the harness started without its memory instructions",
-                        );
+                        source.note_failure("the harness started without its memory instructions");
                     }
                 }
                 started

@@ -775,7 +775,12 @@ async fn a_child_reads_its_parents_working_memory_but_cannot_change_it() {
     let child = authority("th_child", Some("th_parent"));
     let (note, _) = store
         .agent_insert(
-            agent_note(MemoryScopeKind::Thread, "th_parent", "th_parent", "Parser plan"),
+            agent_note(
+                MemoryScopeKind::Thread,
+                "th_parent",
+                "th_parent",
+                "Parser plan",
+            ),
             &parent,
             "",
         )
@@ -793,11 +798,17 @@ async fn a_child_reads_its_parents_working_memory_but_cannot_change_it() {
             "x",
         )
         .await;
-    assert!(matches!(update, Err(MemoryError::Forbidden(_))), "{update:?}");
+    assert!(
+        matches!(update, Err(MemoryError::Forbidden(_))),
+        "{update:?}"
+    );
     let forget = store
         .agent_forget(&note.id, note.revision, &child, "x")
         .await;
-    assert!(matches!(forget, Err(MemoryError::Forbidden(_))), "{forget:?}");
+    assert!(
+        matches!(forget, Err(MemoryError::Forbidden(_))),
+        "{forget:?}"
+    );
     let feedback = store
         .agent_feedback(&note.id, Feedback::Incorrect, note.revision, &child, "x")
         .await;
@@ -813,7 +824,10 @@ async fn a_child_reads_its_parents_working_memory_but_cannot_change_it() {
             "",
         )
         .await;
-    assert!(matches!(insert, Err(MemoryError::Forbidden(_))), "{insert:?}");
+    assert!(
+        matches!(insert, Err(MemoryError::Forbidden(_))),
+        "{insert:?}"
+    );
     let after = store
         .get(&note.id, &Access::Everything)
         .await
@@ -825,7 +839,10 @@ async fn a_child_reads_its_parents_working_memory_but_cannot_change_it() {
     let missing = store
         .agent_update(&note.id, Some("x".into()), None, 1, &stranger, "x")
         .await;
-    assert!(matches!(missing, Err(MemoryError::NotFound(_))), "{missing:?}");
+    assert!(
+        matches!(missing, Err(MemoryError::NotFound(_))),
+        "{missing:?}"
+    );
 }
 
 #[tokio::test]
@@ -868,7 +885,10 @@ async fn a_pin_between_an_agents_read_and_its_write_is_never_overwritten() {
         .unwrap();
     pause.resume.notify_one();
     let outcome = pending.await.unwrap();
-    assert!(matches!(outcome, Err(MemoryError::Conflict(_))), "{outcome:?}");
+    assert!(
+        matches!(outcome, Err(MemoryError::Conflict(_))),
+        "{outcome:?}"
+    );
     let pinned = store
         .get(&note.id, &Access::Everything)
         .await
@@ -908,7 +928,12 @@ async fn a_delete_during_a_pending_remember_is_not_undone() {
     let author = authority("th_a", None);
     let existing = store
         .insert(
-            new(MemoryScopeKind::Project, "git:a", "Use the staging db", "body"),
+            new(
+                MemoryScopeKind::Project,
+                "git:a",
+                "Use the staging db",
+                "body",
+            ),
             &Actor::User,
             "",
         )
@@ -923,7 +948,12 @@ async fn a_delete_during_a_pending_remember_is_not_undone() {
         async move {
             store
                 .agent_insert(
-                    agent_note(MemoryScopeKind::Project, "git:a", "th_a", "Use the staging db"),
+                    agent_note(
+                        MemoryScopeKind::Project,
+                        "git:a",
+                        "th_a",
+                        "Use the staging db",
+                    ),
                     &author,
                     "",
                 )
@@ -934,7 +964,10 @@ async fn a_delete_during_a_pending_remember_is_not_undone() {
     store.delete(&existing.id, &Actor::User).await.unwrap();
     pause.resume.notify_one();
     let outcome = pending.await.unwrap();
-    assert!(matches!(outcome, Err(MemoryError::Forbidden(_))), "{outcome:?}");
+    assert!(
+        matches!(outcome, Err(MemoryError::Forbidden(_))),
+        "{outcome:?}"
+    );
     assert_eq!(store.status_counts().await.unwrap().active, 0);
 }
 
@@ -979,14 +1012,14 @@ async fn personal_memory_from_an_agent_is_only_ever_a_suggestion() {
             "",
         )
         .await;
-    assert!(matches!(active, Err(MemoryError::Forbidden(_))), "{active:?}");
+    assert!(
+        matches!(active, Err(MemoryError::Forbidden(_))),
+        "{active:?}"
+    );
     let mut suggested = agent_note(MemoryScopeKind::Global, "global", "th_a", "Likes tabs");
     suggested.status = MemoryStatus::Suggested;
     suggested.proposal = Some(rein_protocol::MemoryProposal::Create);
-    let (_, outcome) = store
-        .agent_insert(suggested, &author, "")
-        .await
-        .unwrap();
+    let (_, outcome) = store.agent_insert(suggested, &author, "").await.unwrap();
     assert_eq!(outcome, WriteOutcome::Suggested);
 }
 
@@ -1108,7 +1141,10 @@ async fn credentials_are_refused_in_every_stored_text() {
             &format!("feedback: useful. it needed {token}"),
         )
         .await;
-    assert!(matches!(feedback, Err(MemoryError::Secret(_))), "{feedback:?}");
+    assert!(
+        matches!(feedback, Err(MemoryError::Secret(_))),
+        "{feedback:?}"
+    );
     let update = store
         .agent_update(
             &note.id,

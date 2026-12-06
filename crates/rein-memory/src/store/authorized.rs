@@ -524,7 +524,9 @@ impl MemoryStore {
                     )));
                 }
                 if title.is_none() && body.is_none() {
-                    return Err(MemoryError::Invalid("this suggestion changes nothing".into()));
+                    return Err(MemoryError::Invalid(
+                        "this suggestion changes nothing".into(),
+                    ));
                 }
                 let memory = Self::update_in(
                     &mut tx,
@@ -549,8 +551,7 @@ impl MemoryStore {
                     Self::delete_rows(&mut tx, &current, &hash, actor, true).await?;
                 }
                 if Self::read_in(&mut tx, id).await?.is_some() {
-                    Self::delete_rows(&mut tx, &suggestion, &suggestion_hash, actor, false)
-                        .await?;
+                    Self::delete_rows(&mut tx, &suggestion, &suggestion_hash, actor, false).await?;
                 }
                 None
             }

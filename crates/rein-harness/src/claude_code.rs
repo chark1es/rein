@@ -1239,10 +1239,7 @@ fn mode_for_runtime(runtime_mode: RuntimeMode) -> &'static str {
 
 /// The session's instructions file, or `None` (logged) when it could not be
 /// written: the session then starts without memory instead of failing.
-fn prepare_session_instructions(
-    text: &str,
-    dir: Option<&Path>,
-) -> Option<tempfile::NamedTempFile> {
+fn prepare_session_instructions(text: &str, dir: Option<&Path>) -> Option<tempfile::NamedTempFile> {
     match write_session_instructions(text, dir) {
         Ok(file) => Some(file),
         Err(error) => {
@@ -1266,11 +1263,10 @@ fn write_session_instructions(
         Some(dir) => builder.tempfile_in(dir),
         None => builder.tempfile(),
     };
-    let mut file = created
-        .map_err(|error| HarnessError::Spawn {
-            harness: HarnessKind::ClaudeCode,
-            message: format!("failed to create the session instructions file: {error}"),
-        })?;
+    let mut file = created.map_err(|error| HarnessError::Spawn {
+        harness: HarnessKind::ClaudeCode,
+        message: format!("failed to create the session instructions file: {error}"),
+    })?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1637,9 +1633,15 @@ mod tests {
     #[test]
     fn an_instructions_file_that_cannot_be_written_starts_without_memory() {
         let missing = tempfile::tempdir().unwrap().path().join("gone");
-        assert!(prepare_session_instructions("<rein_memory>x</rein_memory>", Some(&missing)).is_none());
+        assert!(
+            prepare_session_instructions("<rein_memory>x</rein_memory>", Some(&missing)).is_none()
+        );
         let session_args = session_args(&spec(Path::new("/tmp")), None, None);
-        assert!(!session_args.iter().any(|arg| arg.starts_with("--append-system-prompt")));
+        assert!(
+            !session_args
+                .iter()
+                .any(|arg| arg.starts_with("--append-system-prompt"))
+        );
     }
 
     #[test]

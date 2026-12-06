@@ -421,7 +421,10 @@ mod tests {
             );
         }
         assert!(envs.contains(&("GIT_NO_REPLACE_OBJECTS".to_owned(), Some("1".to_owned()))));
-        assert!(envs.iter().any(|(key, value)| key == "GIT_GRAFT_FILE" && value.is_some()));
+        assert!(
+            envs.iter()
+                .any(|(key, value)| key == "GIT_GRAFT_FILE" && value.is_some())
+        );
         let args: Vec<_> = command.get_args().collect();
         assert_eq!(args[0], "--no-replace-objects");
     }

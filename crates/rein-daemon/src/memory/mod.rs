@@ -13,8 +13,8 @@ pub mod tools;
 pub use inject::{
     MEMORY_DEADLINE, MemoryContextRequest, MemoryContextSource, PreparedEntry, PreparedMemory,
 };
-pub use scope::ProjectResolver;
 pub use rein_memory::store::WriteOutcome;
+pub use scope::ProjectResolver;
 pub use service::{
     AGENT_WRITES_PER_HOUR, AgentContext, DB_FILE, MemoryEvent, MemoryService, OutsideContext,
     memory_off, proto,
