@@ -4700,7 +4700,18 @@ one agent: **rein remembers, the agent only receives**.
   index kept by triggers (keyed on an `INTEGER PRIMARY KEY` alias so a `VACUUM` cannot desync it),
   revisions, evidence, tombstones, injections, per-thread switches and projects. Writers queue on
   one async lock in the store: two deferred SQLite transactions that both read before writing
-  deadlock into `SQLITE_BUSY`, and memory writes are rare.
+  deadlock into `SQLITE_BUSY`, and memory writes are rare. The lock and the transaction come
+  together as one `WriteTx`, the only way into a write; its `commit` moves the store's content
+  generation (ADR-085), so a write path cannot change memory without invalidating prepared
+  blocks. Only bookkeeping that no block depends on (injection counts, read times, project rows)
+  commits with `commit_bookkeeping`, named where it does.
+- **Decide inside the transaction.** Every write a person, an agent or a background task causes
+  reads the row it changes inside its own write transaction and decides there: agent writes
+  (ADR-086), the person's review (accept, reject, edit-and-accept), pin, archive, restore and edit
+  (`update_checked`), retention's deletes and archives (`delete_checked` / `update_checked`, which
+  re-run the candidate's predicate on the row as it is then), and the deferred injection audit
+  (an id that no longer exists gets an id-only row with no reasons and no count). A check made
+  earlier, outside it, decides nothing.
 - **Every change is a revision; a delete is a tombstone.** A change bumps `revision` and stores a
   full snapshot with the actor and reason in the same transaction. A delete removes the row (and
   its FTS row by trigger), its evidence and its revisions, every pending suggestion that proposes
@@ -4764,7 +4775,12 @@ through `git rev-parse --git-common-dir`, so every linked worktree and every clo
 on every machine. A folder that is not a repository gets `path:<blake3(host, canonical path)>`,
 which is machine-local and never synced. A repository with no commit yet gets a provisional path
 key; once the first commit exists the next resolution moves that project's memories and
-tombstones to the repository key in one transaction and keeps its exclusion switch.
+tombstones to the repository key in one transaction and keeps its exclusion switch. That move is
+decided inside the transaction against the stored row, which records what its key was derived
+from (`identity_kind`: folder, unborn, repository, local repository) and, for a repository, an
+`anchor` (the git common dir with its device, inode and birth time): only a path key recorded for
+an **unborn** repository with the same anchor moves. A plain folder replaced by a clone, or one
+unborn repository replaced by another, never moves notes.
 
 Forks share a root commit and therefore share project memory. That is usually right (a fork is
 the same codebase); Settings → Memory → Projects turns memory off per project when it is not.
@@ -4783,8 +4799,18 @@ already means.
 Resolving runs `git`, so it never runs on a turn's path beyond the cache: the daemon warms a
 workspace when its harness session starts (and every known workspace at startup or when memory is
 turned on), and the first prompt either finds it cached or waits for the resolution already in
-flight, inside the same 150 ms memory deadline (ADR-085). Path and provisional keys are
-re-checked after two minutes; a repository key never changes.
+flight, inside the same 150 ms memory deadline (ADR-085).
+
+**A cached identity is revalidated on every use, without git.** It carries a fingerprint of what it
+was derived from, taken before git ran: the workspace folder's and its `.git` entry's file identity
+(device, inode, birth time), the common dir's, and for an unborn repository whether `HEAD`'s branch
+exists yet (read from the ref files). A session start, a tool call and an injection each check it
+(a few `stat` calls); if it no longer holds or cannot be read, that use gets **no** project
+(personal, thread and machine memory still work) and the path is resolved again off the turn's
+path. A checkout replaced at the same path by an unrelated repository therefore never receives
+the previous repository's memory, and an unborn repository's first commit is noticed on the next
+use instead of after a timer. A folder's path key is also re-resolved after two minutes, since a
+parent folder can become a repository without anything at the workspace changing.
 
 Rejected: the remote URL (unverified, absent for local repositories, different per fork and per
 protocol); the path (breaks across worktrees and machines); a random id stored in `.git` (a clone
@@ -4830,13 +4856,25 @@ in Settings → Memory. A block read for one session generation is dropped if th
 another.
 
 **Checked where it is used, recorded once it landed.** A block is re-checked at the moment it is
-handed over (the prompt write, and the native session spec): memory must still be on and the
-service's settings epoch unchanged. The epoch moves on when Labs or automatic retrieval changes,
-a thread or project is turned off, or a memory is deleted, archived or a suggestion accepted, so
-a block read before any of those is not sent. Injection rows and the session's dedupe set are
-written only after the harness took the block (the write returned `Ok`, or the session started
-with its instructions); a refused write (`NotSent`) or a failed one leaves nothing to roll back,
-and the next prompt carries what the session never got. An adapter that could not hand its
+handed over (the prompt write, and the native session spec): memory must still be on, the
+service's settings epoch unchanged (it moves on with any settings change) and the store's content
+generation unchanged. The generation moves on with every committed write to `memory.db` that can
+change a block (ADR-083's `WriteTx`): an edit, delete, archive, review, an agent's write, a thread
+or project switch, a re-key, retention. Nothing has to remember to invalidate: committing does it.
+Injection rows and the session's dedupe set are written only after the harness took the block
+(the prompt write returned `Ok`); a refused write (`NotSent`) or a failed one leaves nothing to
+roll back, and the next prompt carries what the session never got.
+
+**Native instructions are checked before the first request.** Claude sends its appended system
+prompt with the conversation's first request, which the first prompt's write triggers. So a fresh
+session's native block is held on the thread record until then, its entries kept out of that
+prompt's own block, and re-checked right before the write under the session lock. If it went
+stale (Labs off, the thread or project excluded, any memory change), nothing is written: the
+session, which has not made a request, is detached and shut down, any conversation id it reported
+is forgotten (there is no conversation, and resuming one would bring the instructions back), the
+next start goes without native memory, and the claimed prompt is put back and delivered on that
+fresh session with its own freshly checked block. The native block is recorded as delivered only
+after that first write returned `Ok`. An adapter that could not hand its
 instructions over (Claude's 0600 file could not be written) starts without them, reports
 `session_instructions_applied() == false`, and the daemon counts a failed injection and lets the
 first prompt carry the core tier.
@@ -4887,7 +4925,19 @@ agent read (every read tool returns it); a changed revision is a conflict and no
   the suggestion's text so the same proposal cannot come back.
 - An agent archives only memories its own thread saved; deleting is the person's.
 - `memory_feedback` counts useful and not-useful votes; `incorrect`/`outdated` marks an agent's
-  memory disputed (Needs review), and only counts a vote on the person's own.
+  memory disputed (Needs review), and only counts a vote on the person's own. Personal memory is
+  the person's in every way, so feedback there changes nothing that describes or ranks it (no
+  vote, no dispute): `incorrect`/`outdated` becomes a `forget` suggestion (with the revision read)
+  for the person's review, and `useful`/`not_useful` is acknowledged as `ignored`. The rule sits
+  in the same store function as update and forget, so the three agree.
+- `forget` suggestions carry the `target_revision` the agent read, like `update` ones: accepting
+  deletes the target only while it is still at that revision.
+- **The person's review is one transaction too.** Accept, reject and edit-and-accept go through
+  `review_suggestion`, which re-reads the suggestion and its target under the writer lock: a
+  suggestion another client already decided is a conflict (a stale reject can no longer delete
+  the memory a concurrent accept just made active), and a changed or missing target is a conflict.
+  Nothing is deleted or applied on a conflict. Editing a proposed change before accepting it may
+  change only its title and body (the fields accepting applies); the UI offers only those.
 - A tombstoned content hash is refused, an identical live memory is returned instead of a
   duplicate, credentials are refused, and each thread may write 30 times an hour.
 
@@ -4895,6 +4945,11 @@ agent read (every read tool returns it); a changed revision is a conflict and no
 `memory_context` over personal memory plus one registered project they name by `project_id` (they
 can already list projects and read threads, so this is no escalation), and `memory_remember`,
 which needs a supervised or full-access grant and always lands as a suggestion.
+
+**Devices.** The person's memory edits need `approve`, settings, export and delete-all `admin`
+(ADR-083). `MemorySettingsView` reports both: `editable` (admin) and `can_write` (approve), so a
+device paired with the default view + approve gets every content control, and only Settings →
+Memory is read-only for it; a view-only device gets none.
 
 Rejected: letting agents name scope ids (a prompt injection could aim a write at another
 project); letting agents edit the person's memories directly and relying on revisions to undo

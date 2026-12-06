@@ -45,6 +45,12 @@ plain folder. A shallow clone has no root commit to go by, so it also gets a mac
 variables ignored, so none of them can make a workspace look like another project. Forks share a root commit and therefore project memory; turn memory off for a
 project in Settings → Memory → Projects when that is wrong.
 
+A workspace's key is cached, and checked before every use without running git: if the checkout at
+that path was replaced (another repository cloned there, a folder turned into a clone), the turn or
+tool call gets no project memory (personal, thread and machine memory still work) and the path is
+resolved again. Notes on a folder's key never move to a repository that later appears there; only
+a repository's own first commit moves the notes it gathered while it had none.
+
 Thread notes of a settled thread are removed after the retention days (default 7). Optionally,
 agent notes nobody found useful and nobody changed are archived after 30, 90 or 180 days.
 
@@ -78,8 +84,11 @@ Why does the auth test fail on CI?
 ```
 
 Claude Code takes the core tier as its appended system prompt instead
-(`--append-system-prompt-file`, a `0600` temp file), on a fresh conversation only. Other harnesses
-get the block in front of the prompt.
+(`--append-system-prompt-file`, a `0600` temp file), on a fresh conversation only. Those
+instructions go to the provider with the first prompt, so they are checked again right before that
+prompt is written: if memory was turned off (or anything they were read under changed) since the
+session started, Claude is restarted without them and the prompt goes to the new session. Other
+harnesses get the block in front of the prompt.
 
 A turn waits at most **150 ms** for memory, once: a fresh Claude conversation's instructions and
 its first prompt share the same deadline. Retrieval is keyword search only and calls no model; a
@@ -88,7 +97,8 @@ and the last problem. If Claude's instructions file cannot be written, Claude st
 the failure is counted, and the first prompt carries the core tier instead.
 
 A block is checked again as it goes out: if you turned memory off (in Labs, for the thread or for
-the project) or deleted or archived a memory after it was read, it is not sent. Only a block the
+the project), or any memory changed (an edit, a delete, an archive, a review, an agent's note,
+retention) after it was read, it is not sent. Only a block the
 harness accepted counts as sent; a refused write leaves the session free to get it next time.
 
 The thread footer shows **Memory n**: the notes the current session received. Its popover lists
@@ -107,11 +117,16 @@ not touched, and no agent can save the same note again in that scope.
 A suggestion shows what the agent proposes (a new note, a change to one of yours, or forgetting
 one) and its reason, with Accept, Edit and Reject. A proposed change holds only the fields the
 agent changed and the version it read: if you edited the memory since, accepting says so and
-changes nothing, so it can never undo your edit. Deleting a memory also removes the suggestions
-about it.
+changes nothing, so it can never undo your edit. The same holds for a request to forget one of
+yours: if you changed it since the agent read it, accepting says so and deletes nothing. If two of
+your devices decide the same suggestion at once, the first decision stands and the second is told
+so. Editing a proposed change before accepting it offers only its title and body, the fields
+accepting applies. Deleting a memory also removes the suggestions about it.
 
-A device paired with view access sees memory but no Edit, Pin, Archive, Delete, review or
-thread-switch controls.
+A device paired to view and approve (the default) writes, edits, pins, archives, deletes and
+reviews memories and turns memory off for a thread; settings, project exclusion, export and
+delete-all need admin, and Settings → Memory shows them read-only otherwise. A device paired with
+view access only sees memory without any of those controls.
 
 ## Tools for agents
 
@@ -126,7 +141,7 @@ switch is on, and memory is not off for the thread or its project:
 | `memory_remember` | Save a note: `title`, `body`, `scope` (`project`, `thread`, `machine`, `personal`), optional `category`, `tags`, `details`. Personal notes become suggestions. |
 | `memory_update` | Change a note with a `reason` and the `revision` it read. Your own, pinned or personal notes are not changed; you get a suggestion. |
 | `memory_forget` | Archive a note this thread saved (with the `revision` it read); anything else becomes a request for you to delete it. |
-| `memory_feedback` | `useful`, `not_useful`, `incorrect` or `outdated`, with the `revision` it read and an optional `note`. |
+| `memory_feedback` | `useful`, `not_useful`, `incorrect` or `outdated`, with the `revision` it read and an optional `note`. On personal memory nothing changes without you: `incorrect`/`outdated` sends you a request to delete it, and `useful`/`not_useful` is not recorded. |
 | `memory_context` | The block rein would send for a `query`, within `budget_tokens` ≤ 4,000. |
 
 A tool takes a scope *word* and the daemon maps it to the caller's own project, thread or
