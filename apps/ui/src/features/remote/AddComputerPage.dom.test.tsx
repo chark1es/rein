@@ -386,6 +386,23 @@ describe("Add a computer (ADR-083)", () => {
     expect(within(row).getByText("In use")).toBeTruthy();
     expect(row.querySelector(".q-dot.on")).not.toBeNull();
   });
+
+  it("calls the computer in use in use, even when the cached linked list lacks it", () => {
+    const atlas = machine("m-atlas", "atlas");
+    signedIn([atlas], []);
+    remoteStore.setState({ ...remoteStore.getState(), activeMachineId: "m-atlas" });
+    appStore.setState({
+      ...getState(),
+      noComputer: false,
+      connection: { ...getState().connection, status: "online" },
+    });
+    render(<AddComputerPage />);
+    const row = screen.getByRole("button", { name: /atlas/ });
+    expect(within(row).getByText("In use")).toBeTruthy();
+    expect(within(row).queryByText("Not paired with this phone")).toBeNull();
+    // Nothing to do with it here, so no way into the pairing note either.
+    expect((row as HTMLButtonElement).disabled).toBe(true);
+  });
 });
 
 describe("a code check left with Back (ADR-083)", () => {

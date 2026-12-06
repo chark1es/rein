@@ -415,8 +415,12 @@ function MachineRow({
   const activeId = useRemote((state) => state.activeMachineId);
   const busy = useRemote((state) => state.busy);
   // The relay only opens a session to a computer this device is linked to.
-  // An unknown link is checked again when tapped, never assumed.
-  const paired = useRemote((state) => machineLink(state, machine.id) !== "unlinked");
+  // An unknown link is checked again when tapped, never assumed. The computer
+  // in use was confirmed linked when it was picked, so a cached linked list
+  // that lacks it (not re-read yet) does not call it unpaired.
+  const paired = useRemote(
+    (state) => state.activeMachineId === machine.id || machineLink(state, machine.id) !== "unlinked",
+  );
   const connection = useApp((state) => state.connection.status);
   const noComputer = useApp((state) => state.noComputer);
   const now = useNow();
