@@ -817,7 +817,14 @@ editable?: boolean, } | { "type": "usage_prices",
 /**
  * Prices and the models they can apply to.
  */
-prices: UsagePrices, } | { "type": "usage_model_merges", 
+prices: UsagePrices, 
+/**
+ * In the answer to `SetHiddenUsageModels`: the models whose setting
+ * that change actually changed (one already hidden is not), so an
+ * Undo reverses only those. Absent from every other answer and from
+ * a daemon that predates it.
+ */
+changed?: Array<string>, } | { "type": "usage_model_merges", 
 /**
  * Prices, hidden models and merges as saved.
  */

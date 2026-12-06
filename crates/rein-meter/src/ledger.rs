@@ -582,15 +582,17 @@ impl MeterStore {
             .collect()
     }
 
-    /// Hides (`true`) or shows (`false`) models in one transaction.
+    /// Hides (`true`) or shows (`false`) models in one transaction. Returns
+    /// the models whose setting actually changed (one already hidden is not).
     pub async fn set_hidden_models(
         &self,
         changes: &std::collections::BTreeMap<String, bool>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<std::collections::BTreeSet<String>, StoreError> {
         let mut transaction = self.pool.begin().await?;
         let now = Utc::now().to_rfc3339();
+        let mut changed = std::collections::BTreeSet::new();
         for (model, hidden) in changes {
-            if *hidden {
+            let result = if *hidden {
                 sqlx::query(
                     "INSERT INTO meter_hidden_models (model, hidden_at) VALUES (?, ?)
                      ON CONFLICT(model) DO NOTHING",
@@ -598,16 +600,19 @@ impl MeterStore {
                 .bind(model)
                 .bind(&now)
                 .execute(&mut *transaction)
-                .await?;
+                .await?
             } else {
                 sqlx::query("DELETE FROM meter_hidden_models WHERE model = ?")
                     .bind(model)
                     .execute(&mut *transaction)
-                    .await?;
+                    .await?
+            };
+            if result.rows_affected() > 0 {
+                changed.insert(model.clone());
             }
         }
         transaction.commit().await?;
-        Ok(())
+        Ok(changed)
     }
 
     /// Models merged into one row of the Usage page's model list: each member

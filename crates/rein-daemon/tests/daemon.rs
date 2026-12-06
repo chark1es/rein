@@ -7298,7 +7298,7 @@ async fn custom_model_prices_are_saved_cleared_and_checked() {
     let mut client = Client::connect(&daemon).await;
     client.hello().await;
     let prices = |response| match response {
-        ResponseBody::UsagePrices { prices } => prices,
+        ResponseBody::UsagePrices { prices, .. } => prices,
         other => panic!("unexpected usage prices response: {other:?}"),
     };
 
@@ -7361,6 +7361,19 @@ async fn custom_model_prices_are_saved_cleared_and_checked() {
             .expect("hide a model"),
     );
     assert!(hidden.hidden.contains("team/model-x"));
+    // Hiding it again changes nothing, and the answer says so.
+    let mut again = std::collections::BTreeMap::new();
+    again.insert("team/model-x".to_owned(), true);
+    match client
+        .request(ClientRequest::SetHiddenUsageModels { changes: again })
+        .await
+        .expect("hide again")
+    {
+        ResponseBody::UsagePrices { changed, .. } => {
+            assert_eq!(changed, Some(Vec::new()), "nothing new was hidden");
+        }
+        other => panic!("unexpected hide response: {other:?}"),
+    }
     let reread = prices(
         client
             .request(ClientRequest::GetUsagePrices)
@@ -7391,7 +7404,7 @@ async fn custom_model_prices_are_saved_cleared_and_checked() {
         client
             .request(ClientRequest::SetUsageModelMerges {
                 changes: merge,
-                expected: std::collections::BTreeMap::new(),
+                seen_rows: None,
             })
             .await
             .expect("merge models"),
@@ -7428,29 +7441,29 @@ async fn custom_model_prices_are_saved_cleared_and_checked() {
     let refused = client
         .request(ClientRequest::SetUsageModelMerges {
             changes: chain,
-            expected: std::collections::BTreeMap::new(),
+            seen_rows: None,
         })
         .await
         .expect_err("a row named after another row's member is refused");
     assert_eq!(refused.code, ProtoErrorCode::InvalidRequest);
     let mut unmerge = std::collections::BTreeMap::new();
     unmerge.insert("proxy/model-x".to_owned(), None);
-    // An Undo that expects a row the model has left saves nothing.
+    // A change built from a row that holds other members now saves nothing.
     let mut stale = std::collections::BTreeMap::new();
-    stale.insert("proxy/model-x".to_owned(), Some("Elsewhere".to_owned()));
+    stale.insert("Model X".to_owned(), vec!["proxy/model-x".to_owned()]);
     let conditional = client
         .request(ClientRequest::SetUsageModelMerges {
             changes: unmerge.clone(),
-            expected: stale,
+            seen_rows: Some(stale),
         })
         .await
-        .expect_err("a stale condition is refused");
-    assert_eq!(conditional.code, ProtoErrorCode::InvalidRequest);
+        .expect_err("a stale row is refused");
+    assert_eq!(conditional.code, ProtoErrorCode::Conflict);
     let (unmerged, _) = merges(
         client
             .request(ClientRequest::SetUsageModelMerges {
                 changes: unmerge,
-                expected: std::collections::BTreeMap::new(),
+                seen_rows: None,
             })
             .await
             .expect("unmerge"),

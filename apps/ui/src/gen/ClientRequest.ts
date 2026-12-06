@@ -1118,11 +1118,15 @@ changes: { [key in string]?: boolean }, } | { "type": "set_usage_model_merges",
  */
 changes: { [key in string]?: string | null }, 
 /**
- * Only if each named model is still in this row (`None`: in no
- * row); otherwise nothing is saved. An Undo sends what its change
- * left, so it never overwrites a later change made elsewhere.
+ * The rows this change was built from: each row's name to the
+ * members the sender saw in it (empty: no such row). With it the
+ * daemon saves nothing, and answers with a conflict, when any of
+ * those rows holds other members now, when a named model is in a row
+ * not listed here, or when the change would move a model it does not
+ * name (other than one joining or leaving the row named after it).
+ * The Usage page sends it with every change, an Undo included.
  */
-expected?: { [key in string]?: string | null }, } | { "type": "list_resets" } | { "type": "cancel_resume", 
+seen_rows?: { [key in string]?: Array<string> }, } | { "type": "list_resets" } | { "type": "cancel_resume", 
 /**
  * Thread whose schedule is cleared.
  */

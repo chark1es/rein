@@ -1195,10 +1195,10 @@ mod tests {
         .expect("set");
         assert_eq!(set.required_scope(), crate::connect::PairScope::Admin);
         match set {
-            crate::ClientRequest::SetUsageModelMerges { changes, expected } => {
+            crate::ClientRequest::SetUsageModelMerges { changes, seen_rows } => {
                 assert_eq!(changes.get("a"), Some(&Some("group".to_owned())));
                 assert_eq!(changes.get("b"), Some(&None));
-                assert!(expected.is_empty(), "a plain change has no condition");
+                assert!(seen_rows.is_none(), "a plain change has no condition");
             }
             other => panic!("unexpected request: {other:?}"),
         }
@@ -1214,6 +1214,18 @@ mod tests {
                 merge_models: false,
                 ..
             }
+        ));
+    }
+
+    #[test]
+    fn a_hide_answer_from_an_older_daemon_names_no_changes() {
+        let body: crate::ResponseBody = serde_json::from_str(
+            r#"{"type":"usage_prices","prices":{"overrides":{},"models":[],"editable":true}}"#,
+        )
+        .expect("answer");
+        assert!(matches!(
+            body,
+            crate::ResponseBody::UsagePrices { changed: None, .. }
         ));
     }
 

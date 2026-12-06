@@ -687,6 +687,18 @@ pub enum ManagerError {
     Internal(String),
 }
 
+/// A refused price, hidden-model or merge save as the wire says it.
+fn price_error(error: rein_meter::PriceError) -> ManagerError {
+    match error {
+        rein_meter::PriceError::Invalid(message) => ManagerError::InvalidRequest(message),
+        rein_meter::PriceError::Changed(message) => ManagerError::Refused {
+            message,
+            hint: Some("Check the rows again and try once more".into()),
+        },
+        rein_meter::PriceError::Store(error) => ManagerError::Internal(error.to_string()),
+    }
+}
+
 impl ManagerError {
     /// Converts to the wire error, preserving a user-facing hint.
     pub fn into_proto(self) -> ProtoError {
@@ -11313,32 +11325,27 @@ impl ThreadManager {
         // One save and its thread update at a time: a later save cannot land
         // between this one's update and the clearing of its pending marker.
         let _repricing = meter.repricing().await;
-        let prices = meter
-            .set_usage_prices(changes)
-            .await
-            .map_err(|error| match error {
-                rein_meter::PriceError::Invalid(message) => ManagerError::InvalidRequest(message),
-                rein_meter::PriceError::Store(error) => ManagerError::Internal(error.to_string()),
-            })?;
+        let prices = meter.set_usage_prices(changes).await.map_err(price_error)?;
         self.reprice_thread_costs(&meter, &models).await;
         Ok(prices)
     }
 
     /// Hides models from the Usage page's model lists or shows them again.
+    /// Also returns the models whose setting actually changed.
     pub async fn set_hidden_usage_models(
         &self,
         changes: std::collections::BTreeMap<String, bool>,
-    ) -> Result<rein_protocol::UsagePrices, ManagerError> {
+    ) -> Result<
+        (
+            rein_protocol::UsagePrices,
+            std::collections::BTreeSet<String>,
+        ),
+        ManagerError,
+    > {
         let meter = self
             .meter()
             .ok_or_else(|| ManagerError::Unsupported("metering is not enabled".into()))?;
-        meter
-            .set_hidden_models(changes)
-            .await
-            .map_err(|error| match error {
-                rein_meter::PriceError::Invalid(message) => ManagerError::InvalidRequest(message),
-                rein_meter::PriceError::Store(error) => ManagerError::Internal(error.to_string()),
-            })
+        meter.set_hidden_models(changes).await.map_err(price_error)
     }
 
     /// Merges models into one row of the Usage page's model list or takes
@@ -11346,18 +11353,15 @@ impl ThreadManager {
     pub async fn set_usage_model_merges(
         &self,
         changes: std::collections::BTreeMap<String, Option<String>>,
-        expected: std::collections::BTreeMap<String, Option<String>>,
+        seen_rows: Option<rein_meter::SeenRows>,
     ) -> Result<(rein_protocol::UsagePrices, rein_meter::MergeDelta), ManagerError> {
         let meter = self
             .meter()
             .ok_or_else(|| ManagerError::Unsupported("metering is not enabled".into()))?;
         meter
-            .set_model_merges(changes, expected)
+            .set_model_merges(changes, seen_rows)
             .await
-            .map_err(|error| match error {
-                rein_meter::PriceError::Invalid(message) => ManagerError::InvalidRequest(message),
-                rein_meter::PriceError::Store(error) => ManagerError::Internal(error.to_string()),
-            })
+            .map_err(price_error)
     }
 
     /// Finishes a thread-cost update a stopped daemon left half done.

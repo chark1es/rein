@@ -74,7 +74,15 @@ pub enum PriceError {
     /// The ledger could not save them.
     #[error(transparent)]
     Store(#[from] StoreError),
+    /// A row the change was built from changed since (another device);
+    /// nothing was saved.
+    #[error("{0}")]
+    Changed(String),
 }
+
+/// Rows a merge change was built from: each row's name to the members the
+/// sender saw in it (empty: no such row).
+pub type SeenRows = BTreeMap<String, Vec<String>>;
 
 /// A model id as a price or a hidden model names it: trimmed, not blank and
 /// not longer than [`MAX_PRICE_MODEL_LEN`].
@@ -186,6 +194,65 @@ pub fn effective_merges(
 /// What a merge change did to each model whose row it changed.
 pub type MergeDelta = BTreeMap<String, ModelMergeChange>;
 
+/// The members of `row` in `merges`, sorted.
+fn row_members(merges: &ModelMerges, row: &str) -> Vec<String> {
+    merges
+        .iter()
+        .filter(|(_, name)| name.as_str() == row)
+        .map(|(model, _)| model.clone())
+        .collect()
+}
+
+/// Refuses a change built from rows that changed since it was built.
+///
+/// - every row in `seen` must hold exactly the members the sender saw (an
+///   empty list: no such row);
+/// - every named model now in a row must be in one of those rows, so a model
+///   the sender saw on its own has not been merged elsewhere meanwhile;
+/// - the change may move only the models it names, besides a model joining
+///   or leaving the row named after it (the rules do that by themselves), so
+///   it never dissolves or empties a row through a member it did not see.
+pub fn check_seen_rows(
+    current: &ModelMerges,
+    next: &ModelMerges,
+    named: &std::collections::BTreeSet<String>,
+    seen: &SeenRows,
+) -> Result<(), PriceError> {
+    let changed = |row: &str| {
+        PriceError::Changed(format!(
+            "the row {row} changed on another device since; nothing was changed"
+        ))
+    };
+    for (row, members) in seen {
+        let row = row.trim();
+        let mut members: Vec<String> = members
+            .iter()
+            .map(|model| model.trim().to_owned())
+            .collect();
+        members.sort();
+        members.dedup();
+        if row_members(current, row) != members {
+            return Err(changed(row));
+        }
+    }
+    let rows: std::collections::BTreeSet<&str> = seen.keys().map(|row| row.trim()).collect();
+    for model in named {
+        if let Some(row) = current.get(model)
+            && !rows.contains(row.as_str())
+        {
+            return Err(changed(row));
+        }
+    }
+    for (model, change) in merge_delta(current, next) {
+        let own = |row: &Option<String>| row.as_deref() == Some(model.as_str());
+        if !named.contains(&model) && !own(&change.before) && !own(&change.after) {
+            let row = change.before.or(change.after).unwrap_or(model);
+            return Err(changed(&row));
+        }
+    }
+    Ok(())
+}
+
 /// Every model whose row differs between `before` and `after`.
 fn merge_delta(before: &ModelMerges, after: &ModelMerges) -> MergeDelta {
     let mut delta = MergeDelta::new();
@@ -295,28 +362,28 @@ impl MeterHub {
     /// set is checked against the saved merges (see [`plan_model_merges`])
     /// before anything is saved. Totals and prices are not affected.
     ///
-    /// `expected` makes the change conditional, as an Undo is: each named
-    /// model must still be in that row (`None`: in no row), or nothing is
-    /// saved. Returns the saved settings and what changed for each model,
-    /// rows dissolved or joined by the rules included, both read under the
-    /// same lock as the save, so the change can be undone exactly.
+    /// `seen` makes the change conditional on the rows it was built from
+    /// (see [`check_seen_rows`]); a change built from rows another device
+    /// changed since saves nothing. Returns the saved settings and what
+    /// changed for each model, rows dissolved or joined by the rules
+    /// included, both read under the same lock as the save, so the change
+    /// can be undone exactly.
     pub async fn set_model_merges(
         &self,
         changes: BTreeMap<String, Option<String>>,
-        expected: BTreeMap<String, Option<String>>,
+        seen: Option<SeenRows>,
     ) -> Result<(UsagePrices, MergeDelta), PriceError> {
         let saving = self.inner.saving.lock().await;
         let ran = self.ran_models().await?;
         let current = effective_merges(&self.inner.store.model_merges().await?, &ran);
-        for (model, row) in &expected {
-            let model = model.trim();
-            if current.get(model).map(String::as_str) != row.as_deref().map(str::trim) {
-                return Err(PriceError::Invalid(format!(
-                    "{model} has moved to another row since; nothing was changed"
-                )));
-            }
-        }
+        let named: std::collections::BTreeSet<String> = changes
+            .keys()
+            .map(|model| model.trim().to_owned())
+            .collect();
         let next = plan_model_merges(&current, changes, &ran)?;
+        if let Some(seen) = &seen {
+            check_seen_rows(&current, &next, &named, seen)?;
+        }
         self.inner.store.replace_model_merges(&next).await?;
         let delta = merge_delta(&current, &next);
         let prices = self.usage_prices(true).await?;
@@ -339,19 +406,23 @@ impl MeterHub {
 
     /// Hides models from the Usage page's model lists or shows them again;
     /// models not named keep their setting. Totals are not affected.
+    ///
+    /// Returns the saved settings and the models whose setting actually
+    /// changed (one already hidden is not), read under the save lock, so an
+    /// Undo shows only what this change hid.
     pub async fn set_hidden_models(
         &self,
         changes: BTreeMap<String, bool>,
-    ) -> Result<UsagePrices, PriceError> {
+    ) -> Result<(UsagePrices, std::collections::BTreeSet<String>), PriceError> {
         let mut clean = BTreeMap::new();
         for (model, hidden) in changes {
             clean.insert(check_model_id(&model)?, hidden);
         }
         let saving = self.inner.saving.lock().await;
-        self.inner.store.set_hidden_models(&clean).await?;
+        let changed = self.inner.store.set_hidden_models(&clean).await?;
         let prices = self.usage_prices(true).await?;
         drop(saving);
-        Ok(prices)
+        Ok((prices, changed))
     }
 
     /// Sets or clears custom prices; models not named keep theirs.
@@ -1171,7 +1242,8 @@ mod tests {
         let mut hide = BTreeMap::new();
         hide.insert(" team/model-x ".to_owned(), true);
         hide.insert("never-ran".to_owned(), true);
-        let saved = hub.set_hidden_models(hide).await.expect("hide");
+        let (saved, changed) = hub.set_hidden_models(hide).await.expect("hide");
+        assert_eq!(changed.len(), 2, "both were hidden by this change");
         assert_eq!(
             saved.hidden.iter().map(String::as_str).collect::<Vec<_>>(),
             ["never-ran", "team/model-x"],
@@ -1191,7 +1263,7 @@ mod tests {
         let reopened = MeterHub::open(&path).await.expect("reopen");
         let mut show = BTreeMap::new();
         show.insert("team/model-x".to_owned(), false);
-        let shown = reopened.set_hidden_models(show).await.expect("show");
+        let (shown, _) = reopened.set_hidden_models(show).await.expect("show");
         assert_eq!(
             shown.hidden.into_iter().collect::<Vec<_>>(),
             ["never-ran"],
@@ -1204,6 +1276,24 @@ mod tests {
             reopened.set_hidden_models(blank).await,
             Err(PriceError::Invalid(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn a_hide_says_which_models_it_actually_hid() {
+        let hub = MeterHub::in_memory().await.expect("hub");
+        // Another device already hid `a`.
+        hub.set_hidden_models(BTreeMap::from([("a".to_owned(), true)]))
+            .await
+            .expect("hide a");
+        let (prices, changed) = hub
+            .set_hidden_models(BTreeMap::from([
+                ("a".to_owned(), true),
+                ("b".to_owned(), true),
+            ]))
+            .await
+            .expect("hide the row");
+        assert_eq!(changed.into_iter().collect::<Vec<_>>(), ["b"]);
+        assert_eq!(prices.hidden.len(), 2);
     }
 
     fn merge(pairs: &[(&str, Option<&str>)]) -> BTreeMap<String, Option<String>> {
@@ -1355,20 +1445,52 @@ mod tests {
         }
     }
 
+    /// The Undo of a change, as the page builds it: every model back to its
+    /// old row, on condition every row it touches still holds what the
+    /// change left in it.
+    fn undo_of(
+        delta: &MergeDelta,
+        after: &ModelMerges,
+    ) -> (BTreeMap<String, Option<String>>, Option<SeenRows>) {
+        let changes = delta
+            .iter()
+            .map(|(model, change)| (model.clone(), change.before.clone()))
+            .collect();
+        let seen = delta
+            .values()
+            .flat_map(|change| [change.before.clone(), change.after.clone()])
+            .flatten()
+            .map(|row| {
+                let members = row_members(after, &row);
+                (row, members)
+            })
+            .collect();
+        (changes, Some(seen))
+    }
+
+    fn seen(rows: &[(&str, &[&str])]) -> Option<SeenRows> {
+        Some(
+            rows.iter()
+                .map(|(row, members)| {
+                    (
+                        (*row).to_owned(),
+                        members.iter().map(|model| (*model).to_owned()).collect(),
+                    )
+                })
+                .collect(),
+        )
+    }
+
     #[tokio::test]
-    async fn a_change_reports_exactly_what_it_did_and_its_undo_is_conditional() {
+    async fn a_change_reports_exactly_what_it_did_and_its_undo_leaves_other_rows() {
         let hub = MeterHub::in_memory().await.expect("hub");
         record_model(&hub, "r1", "a", 1.0).await;
         // Another device's row, which this change must not touch.
-        let (_, _) = hub
-            .set_model_merges(
-                merge(&[("c", Some("C")), ("d", Some("C"))]),
-                BTreeMap::new(),
-            )
+        hub.set_model_merges(merge(&[("c", Some("C")), ("d", Some("C"))]), None)
             .await
             .expect("other row");
-        let (_, delta) = hub
-            .set_model_merges(merge(&[("b", Some("a"))]), BTreeMap::new())
+        let (after, delta) = hub
+            .set_model_merges(merge(&[("b", Some("a"))]), seen(&[("a", &[])]))
             .await
             .expect("merge");
         // The namesake joined by the rules is part of what changed.
@@ -1379,33 +1501,8 @@ mod tests {
                 ("b".to_owned(), change(None, Some("a"))),
             ])
         );
-
-        // Undo is the inverse, on condition the models are still where the
-        // change left them; it leaves the other row alone.
-        let undo: BTreeMap<String, Option<String>> = delta
-            .iter()
-            .map(|(model, change)| (model.clone(), change.before.clone()))
-            .collect();
-        let expected: BTreeMap<String, Option<String>> = delta
-            .iter()
-            .map(|(model, change)| (model.clone(), change.after.clone()))
-            .collect();
-
-        // Meanwhile b moved to another row elsewhere: the Undo saves nothing.
-        hub.set_model_merges(merge(&[("b", Some("C"))]), BTreeMap::new())
-            .await
-            .expect("moved");
-        assert!(matches!(
-            hub.set_model_merges(undo.clone(), expected.clone()).await,
-            Err(PriceError::Invalid(_))
-        ));
-        let (prices, _) = hub
-            .set_model_merges(merge(&[("b", Some("a"))]), BTreeMap::new())
-            .await
-            .expect("back");
-        assert_eq!(prices.merged.get("b").map(String::as_str), Some("a"));
-
-        let (undone, _) = hub.set_model_merges(undo, expected).await.expect("undo");
+        let (undo, condition) = undo_of(&delta, &after.merged);
+        let (undone, _) = hub.set_model_merges(undo, condition).await.expect("undo");
         assert_eq!(
             undone.merged,
             ModelMerges::from([
@@ -1414,6 +1511,85 @@ mod tests {
             ]),
             "only what the change did is undone"
         );
+    }
+
+    #[tokio::test]
+    async fn an_undo_never_drops_a_member_another_device_added() {
+        let hub = MeterHub::in_memory().await.expect("hub");
+        let (after, delta) = hub
+            .set_model_merges(
+                merge(&[("a", Some("X")), ("b", Some("X"))]),
+                seen(&[("X", &[])]),
+            )
+            .await
+            .expect("A merges a and b");
+        let (undo, condition) = undo_of(&delta, &after.merged);
+        // B adds c to the row while A's Undo is on offer.
+        hub.set_model_merges(merge(&[("c", Some("X"))]), seen(&[("X", &["a", "b"])]))
+            .await
+            .expect("B adds c");
+        assert!(matches!(
+            hub.set_model_merges(undo, condition).await,
+            Err(PriceError::Changed(_))
+        ));
+        let prices = hub.usage_prices(true).await.expect("prices");
+        assert_eq!(
+            prices.merged.len(),
+            3,
+            "c stays in the row; nothing was saved"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_change_built_from_rows_that_changed_saves_nothing() {
+        let hub = MeterHub::in_memory().await.expect("hub");
+        hub.set_model_merges(merge(&[("a", Some("X")), ("b", Some("X"))]), None)
+            .await
+            .expect("row");
+        hub.set_model_merges(merge(&[("c", Some("X"))]), None)
+            .await
+            .expect("another device adds c");
+
+        // A rename built from the two members the sender saw.
+        let stale = hub
+            .set_model_merges(
+                merge(&[("a", Some("Y")), ("b", Some("Y"))]),
+                seen(&[("X", &["a", "b"]), ("Y", &[])]),
+            )
+            .await;
+        assert!(matches!(stale, Err(PriceError::Changed(_))));
+
+        // A model the sender saw on its own was merged elsewhere meanwhile.
+        hub.set_model_merges(merge(&[("d", Some("Z")), ("e", Some("Z"))]), None)
+            .await
+            .expect("other row");
+        let moved = hub
+            .set_model_merges(
+                merge(&[("d", Some("W")), ("f", Some("W"))]),
+                seen(&[("W", &[])]),
+            )
+            .await;
+        assert!(matches!(moved, Err(PriceError::Changed(_))));
+
+        // Built from what is there, the same rename goes through.
+        let (renamed, _) = hub
+            .set_model_merges(
+                merge(&[("a", Some("Y")), ("b", Some("Y")), ("c", Some("Y"))]),
+                seen(&[("X", &["a", "b", "c"]), ("Y", &[])]),
+            )
+            .await
+            .expect("rename");
+        assert_eq!(renamed.merged.get("c").map(String::as_str), Some("Y"));
+
+        // A change that would empty a row through a member it did not name
+        // is refused too: removing a and b from Y would dissolve c's row.
+        hub.set_model_merges(merge(&[("a", None)]), None)
+            .await
+            .expect("a leaves");
+        let dissolve = hub
+            .set_model_merges(merge(&[("b", None)]), seen(&[("Y", &["b", "c"])]))
+            .await;
+        assert!(matches!(dissolve, Err(PriceError::Changed(_))));
     }
 
     #[tokio::test]
@@ -1426,7 +1602,7 @@ mod tests {
                 ("cliproxy/opus", Some("opus")),
                 ("opencode/opus", Some("opus")),
             ]),
-            BTreeMap::new(),
+            None,
         )
         .await
         .expect("merge");
@@ -1457,7 +1633,7 @@ mod tests {
         let (left, _) = hub
             .set_model_merges(
                 merge(&[("cliproxy/opus", None), ("opencode/opus", None)]),
-                BTreeMap::new(),
+                None,
             )
             .await
             .expect("unmerge");
@@ -1477,7 +1653,7 @@ mod tests {
         }
 
         let (saved, _) = hub
-            .set_model_merges(merge(&[("cliproxy/opus", Some("opus"))]), BTreeMap::new())
+            .set_model_merges(merge(&[("cliproxy/opus", Some("opus"))]), None)
             .await
             .expect("merge");
         assert_eq!(
@@ -1525,7 +1701,7 @@ mod tests {
         let prices = reopened.usage_prices(true).await.expect("prices");
         assert_eq!(prices.merged.len(), 2, "merges are kept across a restart");
         let (unmerged, _) = reopened
-            .set_model_merges(merge(&[("cliproxy/opus", None)]), BTreeMap::new())
+            .set_model_merges(merge(&[("cliproxy/opus", None)]), None)
             .await
             .expect("unmerge");
         assert!(

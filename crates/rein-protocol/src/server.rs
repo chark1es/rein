@@ -880,6 +880,13 @@ pub enum ResponseBody {
     UsagePrices {
         /// Prices and the models they can apply to.
         prices: crate::usage::UsagePrices,
+        /// In the answer to `SetHiddenUsageModels`: the models whose setting
+        /// that change actually changed (one already hidden is not), so an
+        /// Undo reverses only those. Absent from every other answer and from
+        /// a daemon that predates it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, as = "Option<Vec<String>>")]
+        changed: Option<Vec<String>>,
     },
     /// The answer to `SetUsageModelMerges`: the saved settings and what the
     /// change did to each model whose row it changed, read in the same step
