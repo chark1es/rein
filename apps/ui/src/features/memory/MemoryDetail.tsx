@@ -32,6 +32,7 @@ import {
   setMemoryPinned,
   updateMemory,
   useMemory,
+  useMemoryEditable,
 } from "./store";
 
 /** One memory, pushed in the main area in place of the list. */
@@ -103,7 +104,8 @@ function Actions({ memory }: { memory: Memory }) {
   const pending = useMemory((state) => state.pending);
   const [editing, setEditing] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
-  if (memory.status === "suggested") return null;
+  const editable = useMemoryEditable();
+  if (memory.status === "suggested" || !editable) return null;
   const busy = (kind: string) => Boolean(pending[`${memory.id}:${kind}`]);
   const archived = memory.status === "archived" || memory.status === "superseded";
   const run = (action: () => Promise<void>) => {
@@ -221,6 +223,7 @@ function Suggestion({ memory }: { memory: Memory }) {
       : null,
   );
   const [editing, setEditing] = useState(false);
+  const editable = useMemoryEditable();
   const proposal = memory.proposal;
   useEffect(() => {
     if (proposal && proposal.kind !== "create") {
@@ -258,7 +261,8 @@ function Suggestion({ memory }: { memory: Memory }) {
           <span>{target.body || target.title}</span>
         </div>
       ) : null}
-      <div className="acts">
+      {editable ? null : <p className="rsn">{t("detail.readOnly")}</p>}
+      <div className="acts" hidden={!editable}>
         <Button variant="secondary" disabled={pending} onClick={() => decide("reject")}>
           {t("suggestion.reject")}
         </Button>
@@ -288,10 +292,12 @@ function Suggestion({ memory }: { memory: Memory }) {
 function Disputed({ memory }: { memory: Memory }) {
   const { t } = useTranslation("memory");
   const pending = useMemory((state) => Boolean(state.pending[`${memory.id}:update`]));
+  const editable = useMemoryEditable();
   return (
     <div className="q-banner q-mem-disputed">
       <span className="msg">{t("detail.disputed")}</span>
       <Button
+        hidden={!editable}
         variant="ghost"
         disabled={pending}
         onClick={() =>

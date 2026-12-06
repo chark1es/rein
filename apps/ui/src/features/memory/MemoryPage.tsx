@@ -39,6 +39,7 @@ import {
   setMemoryQuery,
   setMemoryView,
   useMemory,
+  useMemoryEditable,
 } from "./store";
 
 /** The path of one memory's detail. */
@@ -111,7 +112,9 @@ function MemoryList() {
   const isPhone = useIsPhone();
   const view = useMemory((state) => state.view);
   const listLoaded = useMemory((state) => state.listLoaded);
+  const editable = useMemoryEditable();
   const [editorOpen, setEditorOpen] = useState(false);
+  const onCreate = editable ? () => setEditorOpen(true) : undefined;
 
   useEffect(() => {
     void loadMemories();
@@ -125,9 +128,11 @@ function MemoryList() {
         <PhoneLargeTitle
           title={t("title")}
           actions={
-            <PhoneNavButton label={t("new")} onClick={() => setEditorOpen(true)}>
-              <PlusIcon className="q-icon s22" strokeWidth={1.5} aria-hidden />
-            </PhoneNavButton>
+            editable ? (
+              <PhoneNavButton label={t("new")} onClick={() => setEditorOpen(true)}>
+                <PlusIcon className="q-icon s22" strokeWidth={1.5} aria-hidden />
+              </PhoneNavButton>
+            ) : null
           }
         />
         <div className="q-ph-body">
@@ -139,7 +144,7 @@ function MemoryList() {
           </div>
           <ReviewNote />
           <div className="q-ph-group">
-            <Rows loading={!listLoaded} view={view} onCreate={() => setEditorOpen(true)} />
+            <Rows loading={!listLoaded} view={view} onCreate={onCreate} />
           </div>
         </div>
         {editor}
@@ -155,16 +160,18 @@ function MemoryList() {
         <SearchField />
         <ScopeFilter />
         <CategoryFilter />
-        <Button variant="secondary" onClick={() => setEditorOpen(true)}>
-          <PlusIcon strokeWidth={1.5} aria-hidden />
-          {t("new")}
-        </Button>
+        {editable ? (
+          <Button variant="secondary" onClick={() => setEditorOpen(true)}>
+            <PlusIcon strokeWidth={1.5} aria-hidden />
+            {t("new")}
+          </Button>
+        ) : null}
       </header>
       <div className="q-page">
         <div className="q-mem-wrap">
           <ViewSwitch />
           <ReviewNote />
-          <Rows loading={!listLoaded} view={view} onCreate={() => setEditorOpen(true)} />
+          <Rows loading={!listLoaded} view={view} onCreate={onCreate} />
         </div>
       </div>
       {editor}
@@ -353,7 +360,8 @@ function Rows({
 }: {
   loading: boolean;
   view: MemoryView;
-  onCreate: () => void;
+  /** Absent on a device that cannot change memory. */
+  onCreate: (() => void) | undefined;
 }) {
   const { t } = useTranslation("memory");
   const memories = useMemory((state) => state.memories);
@@ -380,7 +388,7 @@ function Rows({
       <div className="q-empty q-mem-empty">
         <h3>{query ? t("empty.search", { query }) : t(`empty.${view}.title`)}</h3>
         {query ? null : <p>{t(`empty.${view}.body`)}</p>}
-        {!query && view === "active" ? (
+        {!query && view === "active" && onCreate ? (
           <Button variant="secondary" onClick={onCreate}>
             <PlusIcon strokeWidth={1.5} aria-hidden />
             {t("new")}

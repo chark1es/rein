@@ -125,6 +125,15 @@ export function useMemoryOn(): boolean {
   );
 }
 
+/**
+ * Whether this device may change memory. A device paired with view access
+ * reads memory but the daemon refuses its changes, so write controls are not
+ * shown to it at all.
+ */
+export function useMemoryEditable(): boolean {
+  return useMemory((value) => value.settings?.editable === true);
+}
+
 /** Test seam: answer memory requests without a socket. */
 let requester: ((request: MemoryRequest) => Promise<ResponseBody>) | null = null;
 

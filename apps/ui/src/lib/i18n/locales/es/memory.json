@@ -165,7 +165,8 @@
     "noBody": "Sin nota, solo el título.",
     "tags": "Etiquetas",
     "disputed": "Un agente marcó esta memoria como errónea o desactualizada. Se sigue enviando, con menos prioridad.",
-    "markVerified": "Marcar como verificada"
+    "markVerified": "Marcar como verificada",
+    "readOnly": "Este dispositivo puede ver la memoria, pero no cambiarla."
   },
   "actions": {
     "pin": "Fijar",

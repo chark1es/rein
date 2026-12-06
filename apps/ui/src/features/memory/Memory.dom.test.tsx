@@ -244,6 +244,54 @@ describe("the thread's memory popover", () => {
   });
 });
 
+describe("a device that can only read memory", () => {
+  async function readOnly(): Promise<void> {
+    await turnOn();
+    backend.editable = false;
+    await act(async () => {
+      await loadMemorySettings();
+    });
+  }
+
+  it("lists memory without a way to write one", async () => {
+    await readOnly();
+    render(<MemoryPage path="/memory" />);
+    await screen.findByRole("list", { name: "In use" });
+    expect(screen.queryByRole("button", { name: "New memory" })).toBeNull();
+  });
+
+  it("shows a memory without pin, archive, delete or edit", async () => {
+    await readOnly();
+    render(<MemoryPage path="/memory/mem_05" />);
+    await screen.findByRole("heading", { name: /Relay reconnects/ });
+    for (const name of ["Pin", "Archive", "Delete", "Edit"]) {
+      expect(screen.queryByRole("button", { name })).toBeNull();
+    }
+  });
+
+  it("shows a suggestion without accept or reject, and says why", async () => {
+    await readOnly();
+    render(<MemoryPage path="/memory/mem_08" />);
+    const card = await screen.findByRole("region", { name: "Waiting for you" });
+    expect(within(card).queryByRole("button", { name: "Accept" })).toBeNull();
+    expect(within(card).queryByRole("button", { name: "Reject" })).toBeNull();
+    expect(card.textContent).toContain("This device can read memory but not change it.");
+  });
+
+  it("shows the thread's switch without letting it change", async () => {
+    await readOnly();
+    render(<ThreadMemoryPanel threadId="thr_a" />);
+    await act(async () => {
+      const { loadThreadMemory } = await import("./store");
+      await loadThreadMemory("thr_a");
+    });
+    const toggle = screen.getByRole("switch", { name: "Use memory in this thread" });
+    expect(toggle.hasAttribute("disabled") || toggle.getAttribute("aria-disabled") === "true").toBe(
+      true,
+    );
+  });
+});
+
 describe("Settings → Memory and Labs", () => {
   it("turns memory on from Labs and says what off means", async () => {
     render(<MemoryLabsGroup />);

@@ -161,7 +161,8 @@
     "noBody": "No note, only the title.",
     "tags": "Tags",
     "disputed": "An agent reported this memory as wrong or outdated. It is still sent, ranked lower.",
-    "markVerified": "Mark as verified"
+    "markVerified": "Mark as verified",
+    "readOnly": "This device can read memory but not change it."
   },
   "actions": {
     "pin": "Pin",

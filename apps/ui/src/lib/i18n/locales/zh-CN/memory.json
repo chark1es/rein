@@ -157,7 +157,8 @@
     "noBody": "没有笔记，只有标题。",
     "tags": "标签",
     "disputed": "智能体报告这条记忆有误或已过时。它仍会被发送，但排序更靠后。",
-    "markVerified": "标为已核实"
+    "markVerified": "标为已核实",
+    "readOnly": "此设备可以查看记忆，但不能修改。"
   },
   "actions": {
     "pin": "置顶",

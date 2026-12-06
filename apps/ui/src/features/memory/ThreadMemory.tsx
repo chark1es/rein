@@ -10,7 +10,13 @@ import { formatNumber } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { reasonLabel } from "./labels";
 import { openMemory } from "./MemoryPage";
-import { loadThreadMemory, setThreadMemoryDisabled, useMemory, useMemoryOn } from "./store";
+import {
+  loadThreadMemory,
+  setThreadMemoryDisabled,
+  useMemory,
+  useMemoryEditable,
+  useMemoryOn,
+} from "./store";
 
 /**
  * The thread's quiet memory indicator under the composer: how many memories
@@ -59,6 +65,7 @@ export function ThreadMemoryPanel({ threadId }: { threadId: string }) {
   const view = useMemory((state) => state.threads[threadId] ?? null);
   const error = useMemory((state) => state.threadErrors[threadId] ?? null);
   const pending = useMemory((state) => Boolean(state.pending[`thread:${threadId}`]));
+  const editable = useMemoryEditable();
 
   if (!view) {
     return error ? (
@@ -76,7 +83,7 @@ export function ThreadMemoryPanel({ threadId }: { threadId: string }) {
         <span className="ttl">{t("thread.title")}</span>
         <Switch
           checked={!view.disabled}
-          disabled={pending}
+          disabled={pending || !editable}
           aria-label={t("thread.use")}
           onCheckedChange={() => void setThreadMemoryDisabled(threadId, !view.disabled)}
         />

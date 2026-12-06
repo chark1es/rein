@@ -238,6 +238,8 @@ function seeds(): Memory[] {
  * daemon starts: Settings → Labs → Memory turns it on.
  */
 export class MockMemory {
+  /** Whether this device may change memory (a view-access device may not). */
+  editable = true;
   private settings: MemorySettings = {
     enabled: false,
     automatic_retrieval: true,
@@ -295,7 +297,11 @@ export class MockMemory {
   private settingsView(): ResponseBody {
     return {
       type: "memory_settings",
-      settings: { settings: { ...this.settings }, projects: this.counted(), editable: true },
+      settings: {
+        settings: { ...this.settings },
+        projects: this.counted(),
+        editable: this.editable,
+      },
     };
   }
 
