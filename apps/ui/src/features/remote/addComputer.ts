@@ -16,12 +16,17 @@
  * `readAddInput` only classifies; `applyAddInput` acts on the result.
  */
 
+import { isDemoMode } from "@/features/demo/demoMode";
 import { clearActiveRemote } from "@/features/remote/active";
+import { forgetDirectPairing } from "@/lib/client/secure";
+import { i18n } from "@/lib/i18n";
 import { isAppProtocol } from "@/lib/legacy";
 import { commitPairing, normaliseDaemon } from "@/lib/platform/mobile";
 import { parsePairingUrl as classifyPairingUrl } from "@/lib/platform/pairingUrl";
 import { DEV_CONNECT } from "@/lib/platform/phoneStart";
 import { setSecret } from "@/lib/platform/secrets";
+import { replaceRoute } from "@/lib/router";
+import { navigate } from "@/lib/store/appStore";
 import { formatShortCode, isCompleteShortCode } from "./pairingScopes";
 import { forgetMachine, pairByCode, pairMachine } from "./remoteStore";
 
@@ -73,8 +78,35 @@ export function readAddInput(raw: string, devConnect = DEV_CONNECT): AddInput {
   return { kind: "invalid", reason: /^[a-z]+:\/\//i.test(text) ? "notPairingLink" : "notCode" };
 }
 
+/** The page reload a new transport needs. A seam for tests (jsdom cannot reload). */
+export const page = {
+  reload(): void {
+    window.location.reload();
+  },
+};
+
 /**
- * Stores a direct pairing and restarts on it.
+ * Leaves Add a computer for home, replacing its history entry: home's
+ * connection line shows the new computer coming up, and Back does not return
+ * to a screen whose job is done. A reload after this starts on home too.
+ */
+export function handOffHome(): void {
+  replaceRoute({ kind: "inbox" });
+  navigate({ kind: "inbox" }, { replace: true });
+}
+
+/**
+ * Demo mode (ADR-069) keeps nothing: its storage is put back when it ends,
+ * but a pairing lives in the Keychain or Keystore, which the demo does not
+ * snapshot. So the demo refuses to write one rather than leak it into the
+ * real session.
+ */
+function refuseInDemo(): void {
+  if (isDemoMode()) throw new Error(i18n.t("shell:demo.unavailable"));
+}
+
+/**
+ * Stores a direct pairing and restarts on it, on home.
  *
  * The person chose this computer, so a rein-connect machine in use gives way;
  * the transport is picked when the page starts, so the page reloads. The
@@ -82,16 +114,37 @@ export function readAddInput(raw: string, devConnect = DEV_CONNECT): AddInput {
  * this page's memory cache.
  */
 export async function adoptDirectPairing(raw: string): Promise<void> {
+  refuseInDemo();
   clearActiveRemote();
   await setSecret(DIRECT_PAIRING_KEY, raw);
-  window.location.reload();
+  replaceRoute({ kind: "inbox" });
+  page.reload();
+}
+
+/**
+ * Stores a daemon URL and access token (debug builds) and restarts on it, on
+ * home. Every other computer gives way: a rein-connect machine in use, and a
+ * direct pairing, which boot would otherwise still prefer (a pinned daemon
+ * selects the encrypted transport).
+ */
+export async function adoptDaemon(daemon: string, token: string): Promise<void> {
+  refuseInDemo();
+  const pairing = { daemon: normaliseDaemon(daemon), token };
+  await forgetDirectPairing();
+  // That rebuilds the client; the commit then reloads if the address or token
+  // changed, from home.
+  forgetMachine();
+  replaceRoute({ kind: "inbox" });
+  await commitPairing(pairing);
+  // Nothing changed, so nothing reloads: go home on this page.
+  handOffHome();
 }
 
 /**
  * Acts on a classified value. A rein-connect link or code ends on the code
  * check (`/pairing`) or an error in the remote store; a direct pairing and a
- * daemon URL restart the app on that computer. Throws a worded error for a
- * daemon URL that does not parse.
+ * daemon URL restart the app on home with that computer. Throws a worded
+ * error for a daemon URL that does not parse, or a pairing in demo mode.
  */
 export async function applyAddInput(input: AddInput): Promise<void> {
   switch (input.kind) {
@@ -104,14 +157,9 @@ export async function applyAddInput(input: AddInput): Promise<void> {
     case "direct":
       await adoptDirectPairing(input.raw);
       return;
-    case "daemon": {
-      const pairing = { daemon: normaliseDaemon(input.daemon), token: input.token };
-      // A rein-connect machine in use gives way first (that rebuilds the
-      // client); the commit then reloads if the address or token changed.
-      forgetMachine();
-      await commitPairing(pairing);
+    case "daemon":
+      await adoptDaemon(input.daemon, input.token);
       return;
-    }
     default:
       return;
   }

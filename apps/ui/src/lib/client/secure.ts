@@ -5,7 +5,13 @@ import {
   generate_identity,
   parse_pairing,
 } from "@/gen/transport-wasm/rein_transport_wasm";
-import { forgetSecret, getSecret, peekSecret, setSecret } from "@/lib/platform/secrets";
+import {
+  deleteSecret,
+  forgetSecret,
+  getSecret,
+  peekSecret,
+  setSecret,
+} from "@/lib/platform/secrets";
 
 import { type ClientErrorSource, clientProto, clientSource, ReinRequestError } from "./errors";
 import type { Transport, TransportContext, TransportFactory, TransportHandlers } from "./types";
@@ -118,6 +124,18 @@ export function createSecureTransportFactory(
 /** Whether this browser has ever pinned a daemon, so boot can choose Noise. */
 export function hasStoredSecurity(): boolean {
   return Boolean(peekSecret(PIN_KEY) ?? peekSecret(PENDING_KEY));
+}
+
+/**
+ * Forgets the direct daemon this device paired with: its pinned key, a
+ * pairing still waiting for its first handshake, the resume token and the
+ * pairing URI. Boot then stops choosing Noise for it. The device's own
+ * identity key stays, so a later pairing reuses it.
+ */
+export async function forgetDirectPairing(): Promise<void> {
+  for (const key of [PIN_KEY, PENDING_KEY, SESSION_KEY, PAIRING_URI_KEY]) {
+    await deleteSecret(key);
+  }
 }
 
 export class SecureTransport implements Transport {

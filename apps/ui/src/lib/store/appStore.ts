@@ -466,8 +466,14 @@ export { dismissToast, promiseToast, pushToast, type ToastVariant } from "@/lib/
 // UI actions
 // ---------------------------------------------------------------------------
 
-export function navigate(route: Route, options: { keepNewThread?: boolean } = {}): void {
-  pushRoute(route);
+export function navigate(
+  route: Route,
+  options: { keepNewThread?: boolean; replace?: boolean } = {},
+): void {
+  // `replace` rewrites the current history entry, so Back does not return to
+  // a screen that has finished its job (Add a computer once a computer is set).
+  if (options.replace) replaceRoute(route);
+  else pushRoute(route);
   const state = getState();
   // Thread links keep whichever view is open; every other destination is a
   // page, so it only makes sense on the Thread side of the shell.
@@ -1048,6 +1054,12 @@ export function startConnection(): void {
     // transport is chosen at client construction, so rebuild it.
     window.addEventListener("rein-direct-pair", () => {
       restartConnection();
+      // Opened while Add a computer was up: that screen's job is done, and
+      // home's connection line shows the computer coming up.
+      const route = getState().ui.route;
+      if (route.kind === "placeholder" && route.surface === "add") {
+        navigate({ kind: "inbox" }, { replace: true });
+      }
     });
   }
 
