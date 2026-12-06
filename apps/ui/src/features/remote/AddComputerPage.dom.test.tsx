@@ -420,6 +420,7 @@ describe("a code check left with Back (ADR-083)", () => {
     },
     method: "code" as const,
     waiting: false,
+    attempt: 1,
   };
 
   it("stays on Add a computer and offers the way back, instead of pushing forward again", async () => {

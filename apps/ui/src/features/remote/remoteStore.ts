@@ -196,7 +196,21 @@ export type SasConfirm = {
    * not admitted it yet. The page stays here until the transport comes online.
    */
   waiting: boolean;
+  /**
+   * Which code check this is. Every claim starts a new one; the wait for the
+   * host's approval only touches the state while its attempt is still the
+   * one shown, so a check that a newer one replaced ends without a word.
+   */
+  attempt: number;
 };
+
+let codeCheckAttempts = 0;
+
+/** A new code check, not yet confirmed, with its own attempt. */
+function newCodeCheck(check: Omit<SasConfirm, "waiting" | "attempt">): SasConfirm {
+  codeCheckAttempts += 1;
+  return { ...check, waiting: false, attempt: codeCheckAttempts };
+}
 
 const PENDING_LOGIN_KEY = "rein.remote.pending-login";
 export const DEFAULT_CONNECT_URL = "https://rein.spwnd.dev";
@@ -1789,13 +1803,12 @@ export async function pairMachine(raw: string): Promise<boolean> {
       relay: true,
     };
     patch({
-      sasConfirm: {
+      sasConfirm: newCodeCheck({
         sas: "1234 5678 9012",
         machineName: payload.machineId,
         active,
         method: "qr",
-        waiting: false,
-      },
+      }),
     });
     openCodeCheck();
     return false;
@@ -1840,7 +1853,7 @@ export async function pairMachine(raw: string): Promise<boolean> {
     // pinned, not from anything connect could have substituted.
     const sas = await client.pairingSas(payload.daemonNoiseKey);
     patch({
-      sasConfirm: { sas, machineName: machine.name, active, method: "qr", waiting: false },
+      sasConfirm: newCodeCheck({ sas, machineName: machine.name, active, method: "qr" }),
       busy: null,
     });
     openCodeCheck();
@@ -1915,13 +1928,12 @@ export async function pairByCode(code: string): Promise<boolean> {
       relay: true,
     };
     patch({
-      sasConfirm: {
+      sasConfirm: newCodeCheck({
         sas: "1234 5678 9012",
         machineName: machine.name,
         active,
         method: "code",
-        waiting: false,
-      },
+      }),
     });
     openCodeCheck();
     return false;
@@ -1947,7 +1959,7 @@ export async function pairByCode(code: string): Promise<boolean> {
     };
     const sas = await client.pairingSas(daemonNoiseKey);
     patch({
-      sasConfirm: { sas, machineName: machine.name, active, method: "code", waiting: false },
+      sasConfirm: newCodeCheck({ sas, machineName: machine.name, active, method: "code" }),
       busy: null,
     });
     openCodeCheck();
@@ -1967,10 +1979,16 @@ export async function pairByCode(code: string): Promise<boolean> {
  * paired before the host actually approved it. Another machine coming online
  * meanwhile (the person went Back and picked one) is not this approval: the
  * wait ends without a word, and the code check with it.
+ *
+ * The wait belongs to this code check's attempt. Its success, timeout and
+ * withdrawal only touch the state while that attempt is still the one shown:
+ * a newer check (Back, then another claim) is never cleared, replaced or
+ * reported as paired by an older one, which ends without a word.
  */
 export async function confirmPairingSas(): Promise<boolean> {
   const pending = remoteStore.getState().sasConfirm;
   if (!pending || pending.waiting) return false;
+  const isCurrent = () => remoteStore.getState().sasConfirm?.attempt === pending.attempt;
   if (mockFixtures) {
     writeActiveRemote(pending.active);
     patch({
@@ -1992,10 +2010,11 @@ export async function confirmPairingSas(): Promise<boolean> {
     sasConfirm: waiting,
     error: null,
   });
-  const outcome = await waitForHostApproval(pending.active.machineId);
+  const outcome = await waitForHostApproval(pending.active.machineId, isCurrent);
+  // A newer code check replaced this one: it is the person's now.
+  if (!isCurrent()) return false;
   if (outcome === "abandoned") {
-    // Only this attempt's check is withdrawn; a newer one stays.
-    if (remoteStore.getState().sasConfirm === waiting) patch({ sasConfirm: null });
+    patch({ sasConfirm: null });
     return false;
   }
   if (outcome === "timedOut") {
@@ -2024,13 +2043,17 @@ type ApprovalOutcome = "approved" | "timedOut" | "abandoned";
  * `machineId`: the transport pins that machine's key, so no other machine
  * can complete it. A status of online is not enough, since it may belong to
  * a connection the person chose afterwards. The wait is abandoned as soon as
- * a different machine (or none) is in use.
+ * a different machine (or none) is in use, or its code check is no longer
+ * the current one (`isCurrent`).
  *
  * A reconnect that fails because the device is still pending is normal here:
  * restart it on the next attempt instead of giving up.
  */
-async function waitForHostApproval(machineId: string): Promise<ApprovalOutcome> {
-  const stillChosen = () => remoteStore.getState().activeMachineId === machineId;
+async function waitForHostApproval(
+  machineId: string,
+  isCurrent: () => boolean,
+): Promise<ApprovalOutcome> {
+  const stillChosen = () => isCurrent() && remoteStore.getState().activeMachineId === machineId;
   let reached = false;
   const stop = onConnectionReady((ready) => {
     if (!stillChosen() || ready.machineId !== machineId) return;

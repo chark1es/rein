@@ -263,6 +263,46 @@ describe("the wait for the host's approval", () => {
   });
 });
 
+describe("a newer code check", () => {
+  const NEWER_SAS = "9999 8888 7777";
+
+  /** Confirms code check A, then claims B while A waits for the host. */
+  async function supersede() {
+    const client = fakeClient();
+    setConnectClient(client as never);
+    expect(await pairByCode("ABCD-EFGH")).toBe(false);
+    const older = confirmPairingSas();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(getRemoteState().sasConfirm?.waiting).toBe(true);
+
+    // Back from the code check, then another code is typed.
+    client.pairingSas.mockResolvedValueOnce(NEWER_SAS);
+    expect(await pairByCode("WXYZ-WXYZ")).toBe(false);
+    expect(getRemoteState().sasConfirm).toMatchObject({ sas: NEWER_SAS, waiting: false });
+    // Wrapped: an async function returning the promise would wait for it.
+    return { older };
+  }
+
+  it("is not cleared by the older check's approval, which ends without a word", async () => {
+    const { older } = await supersede();
+    handshake(MACHINE.id);
+    await vi.advanceTimersByTimeAsync(2_000);
+
+    expect(await older).toBe(false);
+    expect(getRemoteState().sasConfirm).toMatchObject({ sas: NEWER_SAS, waiting: false });
+    expect(host.toasts.some((toast) => toast.title?.includes("Paired with"))).toBe(false);
+  });
+
+  it("is not replaced by the older check's timeout", async () => {
+    const { older } = await supersede();
+    await vi.advanceTimersByTimeAsync(5 * 60_000 + 2_000);
+
+    expect(await older).toBe(false);
+    expect(getRemoteState().sasConfirm).toMatchObject({ sas: NEWER_SAS, waiting: false });
+    expect(getRemoteState().error).toBeNull();
+  });
+});
+
 describe("typed-code pairing", () => {
   it("shows the SAS from the claimed daemon key and does not activate", async () => {
     const client = fakeClient();

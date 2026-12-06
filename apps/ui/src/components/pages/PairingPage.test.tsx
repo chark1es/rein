@@ -28,6 +28,7 @@ function sasState(waiting: boolean) {
       machineName: "atlas",
       method: "qr",
       waiting,
+      attempt: 1,
       active: {
         connectUrl: "https://relay.test",
         machineId: "machine-atlas",
