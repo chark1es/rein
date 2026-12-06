@@ -23,8 +23,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rein_protocol::{
-    GitChangeSet, GitCommitResult, GitOperation, GitPushResult, GitPushTarget, GitTarget,
-    GitThreadStatus, ProtoError, ProtoErrorCode, ThreadId,
+    ForgeRepoRef, GitChangeSet, GitCommitResult, GitOperation, GitPrBase, GitPushResult,
+    GitPushTarget, GitTarget, GitThreadStatus, ProtoError, ProtoErrorCode, ThreadId,
 };
 
 use crate::threads::ThreadManager;
@@ -434,13 +434,18 @@ fn commit_changes_blocking(
 }
 
 /// Builds the model input for a pull request's title and body.
+///
+/// With the forge host table, a fork's branch is compared against the main
+/// project's copy of `base` (the push target's `pr_base` remote), which is
+/// where its pull request merges.
 pub async fn pull_request_input(
     manager: &Arc<ThreadManager>,
     thread_id: &ThreadId,
     base: Option<String>,
+    hosts: Option<rein_forge::ForgeHosts>,
 ) -> Result<PullRequestInput, GitActionError> {
     let workspace = workspace(manager, thread_id).await?;
-    blocking(move || pull_request_input_blocking(&workspace, base.as_deref())).await
+    blocking(move || pull_request_input_with(&workspace, base.as_deref(), hosts.as_ref())).await
 }
 
 /// Pushes a branch before a pull request when the remote needs it.
@@ -705,6 +710,7 @@ pub(crate) fn push_target_blocking(workspace: &Path, branch: &str) -> Option<Git
         behind,
         default_branch,
         ahead_of_default,
+        pr_base: None,
     })
 }
 
@@ -726,6 +732,142 @@ pub(crate) fn resolve_push_repo(
         .and_then(detect)
         .or_else(|| configured_push_url(workspace, &target.remote).and_then(detect))
         .map(|remote| remote.repo);
+    target.pr_base = target
+        .repo
+        .as_ref()
+        .filter(|repo| repo.forge.opens_pr_from_fork())
+        .and_then(|repo| resolve_pr_base(workspace, target, repo, hosts));
+}
+
+/// The main project a fork's pull request targets, when the push repository
+/// is a fork of it.
+///
+/// The candidates, in order: the push remote itself (a remote that fetches
+/// the parent and pushes to the fork through `pushurl`), the branch's
+/// configured remote (`branch.<name>.remote`), and a remote named
+/// `upstream`. Each is read by its fetch URL (`remote get-url`, so
+/// `insteadOf` applies, falling back to the configured `url` when a rewrite
+/// leaves no forge address), and the first that names a different
+/// repository on the push repository's forge and host is the base. Without
+/// one the request opens on the push repository, as for any other branch.
+///
+/// Nothing asks the forge whether the repository really is a fork: the
+/// status is read without the network, and a request into an unrelated
+/// repository is refused by the forge itself with its own message.
+fn resolve_pr_base(
+    workspace: &Path,
+    target: &GitPushTarget,
+    push_repo: &ForgeRepoRef,
+    hosts: &rein_forge::ForgeHosts,
+) -> Option<GitPrBase> {
+    let remotes = remote_names(workspace);
+    let branch_remote = git_opt(
+        workspace,
+        &[
+            "config",
+            "--get",
+            &format!("branch.{}.remote", target.branch),
+        ],
+        STATUS_TIMEOUT,
+    )
+    .map(|value| value.trim().to_owned())
+    .filter(|remote| !remote.is_empty() && remote != ".");
+    let mut candidates: Vec<String> = vec![target.remote.clone()];
+    candidates.extend(branch_remote);
+    candidates.push("upstream".to_owned());
+    let mut seen = Vec::new();
+    for remote in candidates {
+        if seen.contains(&remote) || !remotes.contains(&remote) || validate_remote(&remote).is_err()
+        {
+            continue;
+        }
+        seen.push(remote.clone());
+        let detect = |url: String| rein_forge::detect_remote(&remote, &url, hosts);
+        let Some(repo) = fetch_url(workspace, &remote)
+            .and_then(detect)
+            .or_else(|| configured_fetch_url(workspace, &remote).and_then(detect))
+            .map(|remote| remote.repo)
+        else {
+            continue;
+        };
+        if !same_forge(&repo, push_repo) || same_repo(&repo, push_repo) {
+            continue;
+        }
+        let default_branch = remote_default_branch(workspace, &remote);
+        let ahead_of_default = default_branch
+            .as_deref()
+            // On the push remote, `<remote>/<branch>` is also where the
+            // branch itself lands, so the count would be against itself.
+            .filter(|base| remote != target.remote || *base != target.branch)
+            .map(|base| format!("refs/remotes/{remote}/{base}"))
+            .filter(|reference| ref_exists(workspace, reference))
+            .and_then(|reference| {
+                git_opt(
+                    workspace,
+                    &["rev-list", "--count", &format!("{reference}..HEAD")],
+                    STATUS_TIMEOUT,
+                )
+                .and_then(|value| value.trim().parse().ok())
+            });
+        return Some(GitPrBase {
+            remote,
+            repo,
+            default_branch,
+            ahead_of_default,
+        });
+    }
+    None
+}
+
+/// Whether two repositories are on the same forge instance.
+fn same_forge(a: &ForgeRepoRef, b: &ForgeRepoRef) -> bool {
+    a.forge == b.forge
+        && a.base_url
+            .trim_end_matches('/')
+            .eq_ignore_ascii_case(b.base_url.trim_end_matches('/'))
+}
+
+/// Whether two references name the same repository. Owners and names compare
+/// without case, as the forges that open requests from forks treat them, so
+/// a URL that differs only in case is not mistaken for a fork.
+pub(crate) fn same_repo(a: &ForgeRepoRef, b: &ForgeRepoRef) -> bool {
+    same_forge(a, b)
+        && a.owner.eq_ignore_ascii_case(&b.owner)
+        && a.repo.eq_ignore_ascii_case(&b.repo)
+}
+
+/// The workspace's remote names.
+fn remote_names(workspace: &Path) -> Vec<String> {
+    git_opt(workspace, &["remote"], STATUS_TIMEOUT)
+        .map(|value| {
+            value
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// A remote's fetch URL as git resolves it (`insteadOf` applied), unredacted.
+fn fetch_url(workspace: &Path, remote: &str) -> Option<String> {
+    validate_remote(remote).ok()?;
+    git_opt(workspace, &["remote", "get-url", remote], STATUS_TIMEOUT)
+        .and_then(|value| value.lines().next().map(|line| line.trim().to_owned()))
+        .filter(|value| !value.is_empty())
+}
+
+/// The fetch URL as configured, before any rewrite: `remote.<name>.url`.
+fn configured_fetch_url(workspace: &Path, remote: &str) -> Option<String> {
+    validate_remote(remote).ok()?;
+    git_opt(
+        workspace,
+        &["config", "--get", &format!("remote.{remote}.url")],
+        STATUS_TIMEOUT,
+    )
+    .map(|value| value.trim().to_owned())
+    .filter(|value| !value.is_empty())
 }
 
 /// The push URL as configured, before any rewrite: `remote.<name>.pushurl`,
@@ -1006,16 +1148,7 @@ fn refuse_in_progress(status: &GitThreadStatus, action: &str) -> Result<(), GitA
 /// remote has no choice to make. `push.default` and other push configuration
 /// are never consulted: rein names both the remote and the ref.
 fn push_remote(workspace: &Path, branch: &str) -> Result<String, GitActionError> {
-    let remotes: Vec<String> = git_opt(workspace, &["remote"], STATUS_TIMEOUT)
-        .map(|value| {
-            value
-                .lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .map(ToOwned::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
+    let remotes = remote_names(workspace);
     if remotes.iter().any(|remote| remote == "origin") {
         return Ok("origin".to_owned());
     }
@@ -1765,9 +1898,20 @@ fn commit_input_blocking(
 }
 
 /// Builds the pull request input, blocking.
+#[cfg(test)]
 fn pull_request_input_blocking(
     workspace: &Path,
     base: Option<&str>,
+) -> Result<PullRequestInput, GitActionError> {
+    pull_request_input_with(workspace, base, None)
+}
+
+/// [`pull_request_input_blocking`], comparing a fork's branch against the
+/// main project's remote when `hosts` can name it.
+fn pull_request_input_with(
+    workspace: &Path,
+    base: Option<&str>,
+    hosts: Option<&rein_forge::ForgeHosts>,
 ) -> Result<PullRequestInput, GitActionError> {
     let base = match base.map(str::trim).filter(|base| !base.is_empty()) {
         Some(base) => base.to_owned(),
@@ -1790,7 +1934,15 @@ fn pull_request_input_blocking(
     .map(|value| value.trim().to_owned())
     .filter(|value| !value.is_empty())
     .and_then(|branch| push_target_blocking(workspace, &branch))
-    .map(|target| target.remote);
+    .map(|mut target| {
+        if let Some(hosts) = hosts {
+            resolve_push_repo(workspace, &mut target, hosts);
+        }
+        target
+            .pr_base
+            .map(|pr_base| pr_base.remote)
+            .unwrap_or(target.remote)
+    });
     let reference = base_reference(workspace, &base, remote.as_deref()).ok_or_else(|| {
         GitActionError::InvalidRequest(format!(
             "the workspace has no branch {base} to compare against"

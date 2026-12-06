@@ -146,7 +146,8 @@ impl Forge for GitLabClient {
         match filter {
             ForgePrFilter::Open => {}
             ForgePrFilter::Mine => query.push(("scope", "created_by_me".to_owned())),
-            ForgePrFilter::ByBranch { branch } => {
+            ForgePrFilter::ByBranch { branch, owner } => {
+                crate::common::refuse_fork_head(repo, None, owner.as_deref())?;
                 query.push(("source_branch", branch.clone()));
             }
             ForgePrFilter::ReviewRequested => {
@@ -460,6 +461,7 @@ impl Forge for GitLabClient {
         budget: std::time::Duration,
     ) -> Result<ForgePullRequest> {
         validate_repo(repo)?;
+        crate::common::refuse_fork_head(repo, request.head_repo.as_ref(), None)?;
         if request.head.trim().is_empty() || request.base.trim().is_empty() {
             return Err(ForgeError::InvalidRequest(
                 "opening an MR needs a source and a target branch".into(),

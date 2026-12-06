@@ -440,7 +440,8 @@ impl Forge for BitbucketClient {
                 // who was asked even if the server's filter is lenient.
                 query.push(("fields", "+values.reviewers".to_owned()));
             }
-            ForgePrFilter::ByBranch { branch } => {
+            ForgePrFilter::ByBranch { branch, owner } => {
+                crate::common::refuse_fork_head(repo, None, owner.as_deref())?;
                 query.push(("q", format!("source.branch.name = {}", quote(branch))));
             }
         }
@@ -633,6 +634,7 @@ impl Forge for BitbucketClient {
         budget: std::time::Duration,
     ) -> Result<ForgePullRequest> {
         validate_repo(repo)?;
+        crate::common::refuse_fork_head(repo, request.head_repo.as_ref(), None)?;
         if request.head.trim().is_empty() || request.base.trim().is_empty() {
             return Err(ForgeError::InvalidRequest(
                 "opening a pull request needs a source and a destination branch".into(),

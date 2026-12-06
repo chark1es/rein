@@ -338,11 +338,16 @@ impl Forge for GitHubClient {
                 ),
                 false,
             ),
-            ForgePrFilter::ByBranch { branch } => (
+            ForgePrFilter::ByBranch { branch, owner } => (
                 format!(
                     "{}/pulls?state=open&per_page=50&page={page}&head={}",
                     self.repo_url(repo),
-                    urlencode(&format!("{}:{branch}", repo.owner))
+                    // A request from a fork has its head in the fork owner's
+                    // namespace (`alice:feature`); GitHub filters on that.
+                    urlencode(&format!(
+                        "{}:{branch}",
+                        owner.as_deref().unwrap_or(&repo.owner)
+                    ))
                 ),
                 false,
             ),
@@ -611,6 +616,7 @@ impl Forge for GitHubClient {
                 "opening a PR needs a head and a base branch".into(),
             ));
         }
+        let head = crate::common::fork_head(repo, &request.head, request.head_repo.as_ref())?;
         let url = format!("{}/pulls", self.repo_url(repo));
         let value = self
             .http
@@ -619,7 +625,7 @@ impl Forge for GitHubClient {
                 &json!({
                     "title": request.title,
                     "body": request.body,
-                    "head": request.head,
+                    "head": head,
                     "base": request.base,
                     "draft": request.draft,
                 }),

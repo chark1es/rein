@@ -1843,6 +1843,7 @@ fn a_pinned_target_matches_until_the_branch_or_push_remote_moves() {
         branch: "feature".into(),
         push_remote: Some("origin".into()),
         push_url: None,
+        base_repo: None,
     };
     check_target(repo.path(), &pinned, "pushed").expect("the workspace matches");
 
@@ -1856,6 +1857,7 @@ fn a_pinned_target_matches_until_the_branch_or_push_remote_moves() {
         branch: "feature".into(),
         push_remote: Some("work".into()),
         push_url: None,
+        base_repo: None,
     };
     check_target(repo.path(), &work, "pushed").expect("work is the push remote");
     repo.git(&["config", "branch.feature.remote", "mirror"]);
@@ -1986,6 +1988,7 @@ fn a_remote_that_fetches_the_parent_and_pushes_to_a_fork_names_the_fork() {
         branch: "feature".into(),
         push_remote: Some("origin".into()),
         push_url: Some(target.url),
+        base_repo: None,
     };
     check_target(repo.path(), &pinned, "pushed").expect("unchanged");
     repo.git(&[
@@ -2176,6 +2179,7 @@ fn a_commit_only_pin_ignores_the_remote() {
         branch: "feature".into(),
         push_remote: None,
         push_url: None,
+        base_repo: None,
     };
     repo.git(&["remote", "remove", "origin"]);
     check_target(repo.path(), &pinned, "committed").expect("a commit needs no remote");

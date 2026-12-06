@@ -216,7 +216,13 @@ async fn run(
                     fallback: false,
                 });
             }
-            let input = git_actions::pull_request_input(&state.manager, &thread_id, base).await?;
+            let input = git_actions::pull_request_input(
+                &state.manager,
+                &thread_id,
+                base,
+                Some(state.forge.hosts()),
+            )
+            .await?;
             let generated = if enabled {
                 let harness = thread_harness(state, &thread_id).await?;
                 match state

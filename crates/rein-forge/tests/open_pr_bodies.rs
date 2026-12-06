@@ -8,9 +8,9 @@
 use rein_forge::{
     AzureDevOpsClient, BitbucketClient, Forge, GitHubClient, GitLabClient, GiteaClient,
 };
-use rein_protocol::{ForgeKind, ForgeNewPr, ForgeRepoRef};
+use rein_protocol::{ForgeKind, ForgeNewPr, ForgePrFilter, ForgeRepoRef};
 use serde_json::json;
-use wiremock::matchers::{body_json, method, path};
+use wiremock::matchers::{body_json, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn repo(forge: ForgeKind, base_url: &str) -> ForgeRepoRef {
@@ -29,6 +29,7 @@ fn request(draft: bool) -> ForgeNewPr {
         head: "feature/widget".into(),
         base: "main".into(),
         draft,
+        head_repo: None,
     }
 }
 
@@ -294,4 +295,181 @@ async fn azure_sends_an_isdraft_boolean() {
         let pr = client.open_pr(&repo, &request(draft)).await.unwrap();
         assert_eq!(pr.summary.number, 42);
     }
+}
+
+fn fork_of(forge: ForgeKind, base_url: &str) -> ForgeRepoRef {
+    ForgeRepoRef {
+        forge,
+        base_url: base_url.to_owned(),
+        owner: "alice".into(),
+        repo: "widget".into(),
+    }
+}
+
+/// A request from a fork opens on the main project with the head in the
+/// fork owner's namespace, as GitHub's own "compare across forks" does.
+#[tokio::test]
+async fn github_opens_a_request_from_a_fork_with_an_owner_qualified_head() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v3/repos/acme/widget/pulls"))
+        .and(body_json(json!({
+            "title": "Fix the widget",
+            "body": "Fixes the widget.",
+            "head": "alice:feature/widget",
+            "base": "main",
+            "draft": false,
+        })))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "number": 42,
+            "title": "Fix the widget",
+            "state": "open",
+            "draft": false,
+            "user": {"login": "alice"},
+            "head": {"ref": "feature/widget", "sha": "abc123"},
+            "base": {"ref": "main", "sha": "def456"},
+            "updated_at": "2024-05-01T12:00:00Z",
+            "html_url": "https://github.com/acme/widget/pull/42",
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let client = GitHubClient::new(&server.uri(), "token", 120).unwrap();
+    let mut fork_request = request(false);
+    fork_request.head_repo = Some(fork_of(ForgeKind::GitHub, &server.uri()));
+    let pr = client
+        .open_pr(&repo(ForgeKind::GitHub, &server.uri()), &fork_request)
+        .await
+        .unwrap();
+    assert_eq!(pr.summary.number, 42);
+
+    // A head repository on another host is refused before anything is sent.
+    let mut elsewhere = request(false);
+    elsewhere.head_repo = Some(fork_of(ForgeKind::GitHub, "https://ghe.example.invalid"));
+    let error = client
+        .open_pr(&repo(ForgeKind::GitHub, &server.uri()), &elsewhere)
+        .await
+        .expect_err("another forge");
+    assert!(error.to_string().contains("another forge"), "{error}");
+}
+
+/// Gitea takes the same `owner:branch` head.
+#[tokio::test]
+async fn gitea_opens_a_request_from_a_fork_with_an_owner_qualified_head() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/repos/acme/widget/pulls"))
+        .and(body_json(json!({
+            "title": "Fix the widget",
+            "body": "Fixes the widget.",
+            "head": "alice:feature/widget",
+            "base": "main",
+        })))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "number": 42,
+            "title": "Fix the widget",
+            "state": "open",
+            "user": {"login": "alice"},
+            "head": {"ref": "feature/widget", "sha": "abc123"},
+            "base": {"ref": "main", "sha": "def456"},
+            "updated_at": "2024-05-01T12:00:00Z",
+            "html_url": "https://gitea.example/acme/widget/pulls/42",
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let client = GiteaClient::new(ForgeKind::Gitea, &server.uri(), "token", 120).unwrap();
+    let mut fork_request = request(false);
+    fork_request.head_repo = Some(fork_of(ForgeKind::Gitea, &server.uri()));
+    let pr = client
+        .open_pr(&repo(ForgeKind::Gitea, &server.uri()), &fork_request)
+        .await
+        .unwrap();
+    assert_eq!(pr.summary.number, 42);
+}
+
+/// GitLab names the source project differently; rein refuses rather than
+/// opening the request on the wrong project, and sends nothing.
+#[tokio::test]
+async fn gitlab_refuses_a_request_from_another_repository() {
+    let server = MockServer::start().await;
+    let client = GitLabClient::new(&server.uri(), "token", 120).unwrap();
+    let mut fork_request = request(false);
+    fork_request.head_repo = Some(fork_of(ForgeKind::GitLab, &server.uri()));
+    let error = client
+        .open_pr(&repo(ForgeKind::GitLab, &server.uri()), &fork_request)
+        .await
+        .expect_err("refused");
+    assert!(error.to_string().contains("another repository"), "{error}");
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+/// The open request for a fork's branch is looked up on the main project with
+/// the fork owner's head (`alice:feature/widget`), so a same-named branch in
+/// the main project is never mistaken for it.
+#[tokio::test]
+async fn github_looks_up_a_forks_branch_by_its_owner_qualified_head() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/repos/acme/widget/pulls"))
+        .and(query_param("head", "alice:feature/widget"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let client = GitHubClient::new(&server.uri(), "token", 120).unwrap();
+    let page = client
+        .list_prs(
+            &repo(ForgeKind::GitHub, &server.uri()),
+            &ForgePrFilter::ByBranch {
+                branch: "feature/widget".into(),
+                owner: Some("alice".into()),
+            },
+            1,
+        )
+        .await
+        .unwrap();
+    assert!(page.prs.is_empty());
+}
+
+/// Gitea has no head filter: a page is read and filtered by branch and, for a
+/// fork, by the head repository's owner.
+#[tokio::test]
+async fn gitea_filters_a_forks_branch_by_the_head_repository_owner() {
+    let server = MockServer::start().await;
+    let pr = |number: u32, owner: &str| {
+        json!({
+            "number": number,
+            "title": "Fix the widget",
+            "state": "open",
+            "user": {"login": owner},
+            "head": {"ref": "feature/widget", "sha": "abc123", "repo": {"owner": {"login": owner}, "full_name": format!("{owner}/widget")}},
+            "base": {"ref": "main", "sha": "def456"},
+            "updated_at": "2024-05-01T12:00:00Z",
+            "html_url": format!("https://gitea.example/acme/widget/pulls/{number}"),
+        })
+    };
+    Mock::given(method("GET"))
+        .and(path("/api/v1/repos/acme/widget/pulls"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!([pr(1, "acme"), pr(2, "alice")])),
+        )
+        .mount(&server)
+        .await;
+    let client = GiteaClient::new(ForgeKind::Gitea, &server.uri(), "token", 120).unwrap();
+    let page = client
+        .list_prs(
+            &repo(ForgeKind::Gitea, &server.uri()),
+            &ForgePrFilter::ByBranch {
+                branch: "feature/widget".into(),
+                owner: Some("alice".into()),
+            },
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        page.prs.iter().map(|pr| pr.number).collect::<Vec<_>>(),
+        vec![2]
+    );
 }

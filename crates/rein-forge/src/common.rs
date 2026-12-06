@@ -80,6 +80,62 @@ fn validate_segment(segment: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether `head_repo` names a repository other than `repo`, the one the
+/// request opens on.
+fn is_other_repo(repo: &ForgeRepoRef, head_repo: Option<&ForgeRepoRef>) -> bool {
+    head_repo.is_some_and(|head| head != repo)
+}
+
+/// The `head` a create request sends on GitHub, Gitea and Forgejo: the branch,
+/// or `owner:branch` when it lives in another repository on the same forge (a
+/// fork). A head repository on another forge or host is refused: no forge
+/// opens a request across instances.
+pub fn fork_head(
+    repo: &ForgeRepoRef,
+    branch: &str,
+    head_repo: Option<&ForgeRepoRef>,
+) -> Result<String> {
+    let Some(head) = head_repo.filter(|head| is_other_repo(repo, Some(head))) else {
+        return Ok(branch.to_owned());
+    };
+    if head.forge != repo.forge
+        || head.base_url.trim_end_matches('/') != repo.base_url.trim_end_matches('/')
+    {
+        return Err(ForgeError::InvalidRequest(format!(
+            "{} is on another forge than {}; a pull request opens only within one forge",
+            head.full_name(),
+            repo.full_name()
+        )));
+    }
+    validate_repo(head)?;
+    if head.owner.contains(':') {
+        return Err(ForgeError::InvalidRequest(format!(
+            "invalid owner {:?}",
+            head.owner
+        )));
+    }
+    Ok(format!("{}:{branch}", head.owner))
+}
+
+/// Refuses a request from another repository on a forge rein does not open
+/// cross-repository requests on (GitLab, Bitbucket Cloud, Azure DevOps). The
+/// daemon never resolves a fork base there, so this only stops a client that
+/// asks anyway from silently opening the request on the wrong repository.
+pub fn refuse_fork_head(
+    repo: &ForgeRepoRef,
+    head_repo: Option<&ForgeRepoRef>,
+    head_owner: Option<&str>,
+) -> Result<()> {
+    let other_owner = head_owner.is_some_and(|owner| owner != repo.owner);
+    if is_other_repo(repo, head_repo) || other_owner {
+        return Err(ForgeError::InvalidRequest(format!(
+            "{} does not open pull requests from another repository here; open it on the forge",
+            repo.forge.display_name()
+        )));
+    }
+    Ok(())
+}
+
 /// Percent-encodes one GitLab project path segment (`owner/repo` becomes
 /// `owner%2Frepo`).
 pub fn encode_project_path(repo: &ForgeRepoRef) -> String {

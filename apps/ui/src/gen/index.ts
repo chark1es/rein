@@ -133,6 +133,7 @@ export type * from "./GitChangeSet";
 export type * from "./GitCommitResult";
 export type * from "./GitFileStatus";
 export type * from "./GitOperation";
+export type * from "./GitPrBase";
 export type * from "./GitPushResult";
 export type * from "./GitPushTarget";
 export type * from "./GitTarget";
