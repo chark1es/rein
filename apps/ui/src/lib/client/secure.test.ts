@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
   createSecureTransportFactory,
+  directEndpointUrl,
   ensureDeviceIdentity,
   kindForEndpoint,
   normalizeSecureUrl,
@@ -67,6 +68,32 @@ const here = dirname(fileURLToPath(import.meta.url));
 /** apps/ui/src/lib/client -> repository root. */
 const repo = resolve(here, "../../../../..");
 const read = (relative: string): string => readFileSync(resolve(repo, relative), "utf8");
+
+describe("a direct pairing's endpoint", () => {
+  it("is the URL the transport dials, for every shape `reind pair --direct` writes", () => {
+    expect(directEndpointUrl("192.168.1.20:47800")).toBe("ws://192.168.1.20:47800/secure");
+    expect(directEndpointUrl(" ws://192.168.1.20:47800 ")).toBe("ws://192.168.1.20:47800/secure");
+    expect(directEndpointUrl("https://atlas.tail1234.ts.net")).toBe(
+      "wss://atlas.tail1234.ts.net/secure",
+    );
+    expect(directEndpointUrl("[fd00::1]:47800")).toBe("ws://[fd00::1]:47800/secure");
+  });
+
+  it("is refused when the transport could never dial it", () => {
+    for (const endpoint of [
+      "",
+      "ftp://192.168.1.20:47800",
+      "[::1",
+      "ws://",
+      "me:pw@host:1",
+      // A WebSocket URL cannot carry a fragment, not even an empty one.
+      "ws://192.168.1.20:47800/secure#notes",
+      "192.168.1.20:47800#",
+    ]) {
+      expect(() => directEndpointUrl(endpoint), endpoint).toThrow();
+    }
+  });
+});
 
 describe("candidate URLs", () => {
   it("turns a bare LAN or mDNS host into a cleartext secure endpoint", () => {

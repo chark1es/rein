@@ -27,6 +27,7 @@ import type {
   MachineSummary,
   PairingInfo,
   PairScope,
+  ProviderInfo,
 } from "@/gen";
 import { MOCK_ALLOWED, readBootConfig } from "@/lib/client/config";
 import { rotateDeviceIdentity } from "@/lib/client/secure";
@@ -52,12 +53,14 @@ import { listenOnShell } from "@/lib/platform/tauri";
 import {
   getState as getAppState,
   navigate,
+  onConnectionReady,
   pushToast,
   restartConnection,
 } from "@/lib/store/appStore";
 import {
   type ActiveRemote,
   clearActiveRemote,
+  onActiveRemoteChange,
   pathsFor,
   readActiveRemote,
   writeActiveRemote,
@@ -70,6 +73,7 @@ import {
   deviceRegistration,
   isDeviceRevoked,
   type LinkedMachines,
+  listProviders,
   normalizeTokens,
   onDeviceRevoked,
   pollDeviceGrant,
@@ -95,6 +99,15 @@ import {
   onMachineRefused,
   resetSwitchGate,
 } from "./switchGate";
+import {
+  addVerified,
+  clearVerified,
+  isVerified,
+  onVerifiedChange,
+  seedVerified,
+  type VerifiedMachines,
+  verifiedMachines,
+} from "./verified";
 
 // A request that learns this device was revoked from elsewhere ends up here,
 // whichever call made it. Only the current client counts: a request still in
@@ -166,6 +179,23 @@ export type RemoteState = {
   pairing: PairingOffer | null;
   /** A typed-code pairing awaiting the person's check of the code on the host. */
   sasConfirm: SasConfirm | null;
+  /**
+   * The code checks this page load showed and nobody finished, by computer:
+   * what reopening one needs after Back or "Not now" (`returnToCodeCheck`).
+   * Only a resume aid: what blocks a computer is its absence from `verified`.
+   */
+  codeChecks: Readonly<Record<string, CodeCheckRecord>>;
+  /**
+   * The computers whose code this device compared (`verified.ts`), or null
+   * while that allowlist was never begun on this device. A pick saves or
+   * dials only a computer in it.
+   */
+  verified: VerifiedMachines | null;
+  /**
+   * A rein-connect pairing link opened while signed out. It is kept so the
+   * claim can go on once the person signs in (Add a computer offers it).
+   */
+  resumePairing: string | null;
   busy: RemoteBusy | null;
   /** A kind, worded by the component that shows it (`remoteErrorText`). */
   error: RemoteError | null;
@@ -188,7 +218,49 @@ export type SasConfirm = {
    * not admitted it yet. The page stays here until the transport comes online.
    */
   waiting: boolean;
+  /**
+   * Which code check this is: the attempt of the claim (or reopening) that
+   * made it. Every claim takes a new attempt the moment it starts, before it
+   * awaits anything (`beginAttempt`), so a check is superseded as soon as a
+   * newer claim begins, not when that claim finishes. Its wait for the host
+   * and the steps after the approval end without a word once it is.
+   */
+  attempt: number;
 };
+
+/** A code check that was shown, kept so it can be opened again. */
+export type CodeCheckRecord = {
+  active: ActiveRemote;
+  method: "qr" | "code";
+  sas: string;
+  /** The device that claimed; the code is only valid for its key. */
+  deviceId: string | null;
+  /** "Not now": Add a computer stops offering it. */
+  setAside: boolean;
+};
+
+/** The newest attempt; the check whose attempt this is may still act. */
+let codeCheckAttempts = 0;
+
+/**
+ * Starts an attempt. Called synchronously at the start of every claim (QR,
+ * code, link) and of every reopened check, before any await, so an older
+ * check stops counting from that moment.
+ */
+function beginAttempt(): number {
+  codeCheckAttempts += 1;
+  return codeCheckAttempts;
+}
+
+/** Whether `attempt` is still the newest one. */
+function isLatestAttempt(attempt: number): boolean {
+  return codeCheckAttempts === attempt;
+}
+
+/** A new code check, not yet confirmed, belonging to `attempt`. */
+function newCodeCheck(check: Omit<SasConfirm, "waiting" | "attempt">, attempt: number): SasConfirm {
+  return { ...check, waiting: false, attempt };
+}
 
 const PENDING_LOGIN_KEY = "rein.remote.pending-login";
 export const DEFAULT_CONNECT_URL = "https://rein.spwnd.dev";
@@ -245,6 +317,9 @@ function createInitialState(): RemoteState {
     login: null,
     pairing: null,
     sasConfirm: null,
+    codeChecks: {},
+    verified: verifiedMachines(),
+    resumePairing: null,
     busy: null,
     error: null,
     lastSyncAt: null,
@@ -274,6 +349,25 @@ function createStore(initial: RemoteState): Store {
 }
 
 export const remoteStore = createStore(createInitialState());
+
+// The machine in use has one record (`active.ts`). This store was made from
+// it when the app loaded, which is before the platform layer boots, and boot
+// may still change it (a cold-start direct link puts its pairing in place of
+// the machine). Every write after that, from boot or a hand-off, lands here
+// too, so no screen keeps a machine the transport no longer dials.
+onActiveRemoteChange((active) => {
+  const state = remoteStore.getState();
+  const activeMachineId = active?.machineId ?? null;
+  if (state.active === active && state.activeMachineId === activeMachineId) return;
+  remoteStore.setState({ ...state, active, activeMachineId });
+});
+
+// The allowlist has one record too (`verified.ts`); every write lands here.
+onVerifiedChange((verified) => {
+  const state = remoteStore.getState();
+  if (state.verified === verified) return;
+  remoteStore.setState({ ...state, verified });
+});
 
 // Connect's switches reach the daemon's host list as soon as the machine list
 // changes here: this device's own toggle, or a re-read after one made
@@ -395,6 +489,36 @@ function mockMachines(scenario = "default"): MachineSummary[] {
     : all;
 }
 
+/**
+ * Which mock account the dev build shows, for screenshots of the phone's Add a
+ * computer screen: `?account=signed-out`, `one` (a single computer) or `three`,
+ * none of them in use. Without the parameter, the usual mock account.
+ */
+function mockAccount(): "signed-out" | "one" | "three" | null {
+  if (typeof window === "undefined") return null;
+  const value = new URLSearchParams(window.location.search).get("account");
+  return value === "signed-out" || value === "one" || value === "three" ? value : null;
+}
+
+/**
+ * The relay's sign-in providers. The dev mock account answers with one
+ * provider and asks no relay; everything else asks the relay.
+ */
+export function connectProviders(connectUrl: string): Promise<ProviderInfo[]> {
+  if (mockFixtures) {
+    return Promise.resolve([
+      {
+        id: "mock",
+        display_name: "OrbitID",
+        issuer: "https://id.example.com",
+        device_grant: true,
+        redirect_uris: [],
+      },
+    ]);
+  }
+  return listProviders(connectUrl);
+}
+
 function mockDevice(id: string, name: string, kind: ConnectDevice["kind"]): ConnectDevice {
   return {
     id,
@@ -456,6 +580,11 @@ export function initializeRemote(): void {
   }
   if (MOCK_ALLOWED && config.mock) {
     mockFixtures = true;
+    const account = mockAccount();
+    if (account === "signed-out") {
+      patch({ phase: "signed_out", connectUrl: mockConnectUrl() });
+      return;
+    }
     const user: ConnectUser = {
       id: "mock-user",
       email: "dev@example.com",
@@ -473,17 +602,22 @@ export function initializeRemote(): void {
         mockDevice("mock-web", "rein web", "web"),
         mockDevice("mock-phone", "iPhone 16 Pro", "mobile"),
       ],
-      machines: mockMachines(config.scenario),
-      linkedMachines: mockMachines(config.scenario),
+      machines: mockMachines(account === "one" ? "empty" : config.scenario),
+      // The three-computer account has one this phone was never paired with,
+      // so the Add a computer screen shows how that reads.
+      linkedMachines: mockMachines(account === "one" ? "empty" : config.scenario).filter(
+        (machine) => account !== "three" || machine.id !== "mock-machine-orion",
+      ),
       linkedSupported: true,
       pairings: [],
-      activeMachineId: readActiveRemote()?.machineId ?? MOCK_MACHINE_ID,
+      // A phone picking its first computer has none in use yet.
+      activeMachineId: account === null ? (readActiveRemote()?.machineId ?? MOCK_MACHINE_ID) : null,
       lastSyncAt: Date.now(),
     });
     noteMachines(remoteStore.getState().machines);
     // Mock mode mirrors a phone that just opened a pairing link, so the
     // confirmation screen (scopes, expiry, claim) is reachable in a browser.
-    pendingPairingRaw = `rein://pair?c=${mockConnectUrl()}&m=mock-machine-orion&k=bW9jay1ub2lzZQ&p=view,approve&e=${Math.floor(
+    pendingPairingRaw = `rein://pair?c=${mockConnectUrl()}&m=mock-machine-orion&k=bW9jay1ub2lzZS1rZXktZm9yLWRlbW8tcGFpcmluZyE&p=view,approve&e=${Math.floor(
       (Date.now() + 10 * 60_000) / 1_000,
     )}`;
     return;
@@ -673,6 +807,9 @@ function forgetRevokedDevice(): Promise<void> {
   forgetting ??= (async () => {
     // Read before sign-out forgets the active machine.
     const machineIds = knownMachineIds();
+    // Connect dropped every link this device held with its registration; a
+    // new registration compares its codes again.
+    clearVerified();
     // Rotate before signing out: once the store says signed out the person
     // can start a sign-in, and that must already use the new key.
     await replaceDeviceKey(machineIds);
@@ -856,6 +993,8 @@ export async function refresh(): Promise<boolean> {
       error: null,
     });
     if (fresh) leaveSwitchedOffMachine();
+    // A device that never began its allowlist begins it now (`verified.ts`).
+    void ensureVerifiedBegun(client).catch(() => undefined);
     return true;
   } catch (error) {
     // Same as above: a session that already ended has no error to show.
@@ -1459,8 +1598,218 @@ function activeFor(
   };
 }
 
-/** Connects to a machine discovered through `/v1/machines`. */
-export async function activateMachine(machineId: string): Promise<boolean> {
+/**
+ * Whether this device may open a session to a machine on its account.
+ *
+ * The account lists every machine, but rein-connect only opens a session to a
+ * machine this device is linked to (`machine_forbidden`, "this device is not
+ * paired with the machine"); the daemon's allowlist refuses an unknown key
+ * over the LAN or Tailscale too. A link comes from a claimed pairing (QR or
+ * code), made the moment it is claimed, so it is no proof the code was
+ * compared: only the allowlist is (`machineVerified`). `unknown` when the
+ * relay's linked list has not been read, or the relay is too old to filter.
+ */
+export function machineLink(
+  state: Pick<RemoteState, "linkedMachines" | "linkedSupported">,
+  machineId: string,
+): "linked" | "unlinked" | "unknown" {
+  if (state.linkedSupported !== true) return "unknown";
+  return state.linkedMachines.some((machine) => machine.id === machineId) ? "linked" : "unlinked";
+}
+
+/**
+ * What picking a machine came to.
+ *
+ * - `connected`: it is the machine in use now, and the client is dialing it.
+ * - `unpaired`: this device is not paired with it (rein-connect lists no link,
+ *   or does not say), so nothing was saved; the way in is a pairing made on it.
+ * - `unconfirmed`: this device's allowlist could not be begun (the relay did
+ *   not answer), so nothing was saved; the person can retry, or pair.
+ * - `codeCheck`: a code check with it is still open, so the pick went back
+ *   to that check (`returnToCodeCheck`) instead.
+ * - `pairAgain`: this device is linked to it but never compared its code
+ *   (or not for the key it publishes now), so nothing was saved; the way in
+ *   is a new pairing.
+ * - `failed`: anything else (switched off, gone, a failed save); a toast says
+ *   which.
+ */
+export type MachinePick =
+  | "connected"
+  | "unpaired"
+  | "unconfirmed"
+  | "codeCheck"
+  | "pairAgain"
+  | "failed";
+
+/**
+ * The code check a pick of `machineId` goes back to, or null.
+ *
+ * - `shown`: the code check on screen (or the one waiting for the host's
+ *   approval) is this machine's.
+ * - `resumable`: this page load showed a code check with it that nobody
+ *   finished (Back, "Not now"), for this device's key on this relay.
+ *
+ * While this is not null, picking the machine reopens the check. When it is
+ * null, the allowlist (`verified.ts`) alone decides: a computer whose code
+ * was never compared is blocked whether or not anything was kept here.
+ */
+export type PendingCodeCheck =
+  | { kind: "shown"; check: SasConfirm }
+  | { kind: "resumable"; record: CodeCheckRecord };
+
+export function pendingCodeCheckFor(
+  state: Pick<RemoteState, "sasConfirm" | "codeChecks" | "device" | "connectUrl">,
+  machineId: string,
+): PendingCodeCheck | null {
+  const shown = state.sasConfirm;
+  if (shown && shown.active.machineId === machineId) return { kind: "shown", check: shown };
+  const record = state.codeChecks[machineId];
+  if (!record || !recordResumable(state, record)) return null;
+  return { kind: "resumable", record };
+}
+
+/** Whether a kept check's code is still this device's, on this relay. */
+function recordResumable(
+  state: Pick<RemoteState, "device" | "connectUrl">,
+  record: CodeCheckRecord,
+): boolean {
+  return (
+    record.deviceId !== null &&
+    state.device?.id === record.deviceId &&
+    sameConnectUrl(record.active.connectUrl, state.connectUrl)
+  );
+}
+
+function sameConnectUrl(a: string, b: string): boolean {
+  return a.replace(/\/+$/, "") === b.replace(/\/+$/, "");
+}
+
+/**
+ * Whether the allowlist lets this device use `machineId`, as far as the
+ * screens can tell: `unknown` while it was never begun (the pick begins it).
+ * The pick also checks the daemon key; this only reads the id.
+ */
+export function machineVerified(
+  state: Pick<RemoteState, "verified" | "device">,
+  machineId: string,
+): "yes" | "no" | "unknown" {
+  if (state.verified === null) return "unknown";
+  const device = state.device?.id;
+  if (!device || state.verified.deviceId !== device) return "no";
+  return machineId in state.verified.machines ? "yes" : "no";
+}
+
+/**
+ * Sends a pick of `machineId` back to its open code check, if it has one:
+ * the one on screen or one this page load kept. A check reopened is a new
+ * attempt, so a newer claim that began since (and maybe failed) no longer
+ * outranks it, and its "They match" counts. Nothing here saves or dials.
+ */
+export function returnToCodeCheck(machineId: string): "codeCheck" | null {
+  const state = remoteStore.getState();
+  const pending = pendingCodeCheckFor(state, machineId);
+  if (!pending) return null;
+  if (pending.kind === "resumable") {
+    const { record } = pending;
+    patch({
+      sasConfirm: newCodeCheck(
+        {
+          sas: record.sas,
+          machineName: record.active.machineName,
+          active: record.active,
+          method: record.method,
+        },
+        beginAttempt(),
+      ),
+      codeChecks: { ...state.codeChecks, [machineId]: { ...record, setAside: false } },
+    });
+  } else if (!pending.check.waiting) {
+    patch({ sasConfirm: { ...pending.check, attempt: beginAttempt() } });
+  }
+  openCodeCheck();
+  return "codeCheck";
+}
+
+/** Says a machine's code has to be compared first, and how (a new pairing). */
+function compareFirstToast(name: string): void {
+  pushToast({
+    variant: "error",
+    title: i18n.t("sidebar:hosts.toasts.compareCodeFirst", { name }),
+    description: i18n.t("sidebar:hosts.toasts.compareCodeFirstHow", {
+      name,
+      command: "reind pair",
+    }),
+  });
+}
+
+/** The daemon key rein-connect publishes for a machine, or null. */
+function publishedKey(devices: ConnectDevice[], machineId: string): string | null {
+  const key = devices.find(
+    (device) => device.kind === "daemon" && device.machine_id === machineId,
+  )?.noise_static_public_key;
+  if (!key) return null;
+  try {
+    return base64UrlToHex(key);
+  } catch {
+    return null;
+  }
+}
+
+/** The one read that begins the allowlist, shared by everyone waiting on it. */
+let beginning: Promise<void> | null = null;
+
+/**
+ * Begins this device's allowlist if it never was (`verified.ts`). Rejects,
+ * leaving it unbegun, when the relay does not answer or the session ends
+ * meanwhile; nothing may be claimed or picked then.
+ *
+ * On a device that ran an older version, the computers it is already linked
+ * to were paired under the old flows, so they are seeded. Every claim waits
+ * for this before it sends anything (`pairMachine`, `pairByCode`), so the
+ * linked list read here was asked for before any claim of this version
+ * existed and cannot carry one. A relay too old to filter its list seeds
+ * only the computer in use. The demo begins nothing.
+ */
+function ensureVerifiedBegun(client: ConnectClient): Promise<void> {
+  if (mockFixtures || verifiedMachines() !== null) return Promise.resolve();
+  beginning ??= (async () => {
+    const [linked, me] = await Promise.all([client.linkedMachines(), client.me()]);
+    if (verifiedMachines() !== null) return;
+    if (currentConnectClient() !== client) throw new RemoteFailure({ kind: "deviceRemoved" });
+    const machines: Record<string, string> = {};
+    if (linked.supported) {
+      for (const machine of linked.machines) {
+        const key = publishedKey(me.devices, machine.id);
+        if (key) machines[machine.id] = key;
+      }
+    }
+    const active = readActiveRemote();
+    if (active && sameConnectUrl(active.connectUrl, client.connectUrl)) {
+      machines[active.machineId] = active.daemonNoiseKey;
+    }
+    seedVerified(client.device.id, machines);
+  })().finally(() => {
+    beginning = null;
+  });
+  return beginning;
+}
+
+/**
+ * Picks a machine discovered through `/v1/machines` and, only when this
+ * device compared its code for the daemon key rein-connect publishes now
+ * (`verified.ts`), saves it as the machine in use and dials it.
+ *
+ * `quiet` leaves the not-paired, not-confirmed and pair-again outcomes to the
+ * caller, which shows its own way into pairing (Add a computer); every other
+ * caller gets a toast that names the way.
+ */
+export async function pickMachine(
+  machineId: string,
+  { quiet = false }: { quiet?: boolean } = {},
+): Promise<MachinePick> {
+  // Every way of picking a machine comes through here, so an open code check
+  // with it always wins over an ordinary selection.
+  if (returnToCodeCheck(machineId)) return "codeCheck";
   const known = remoteStore.getState().machines.find((candidate) => candidate.id === machineId);
   if (known && !machineEnabled(known)) {
     // Connect refuses the session too; saying so here names the way back.
@@ -1468,26 +1817,69 @@ export async function activateMachine(machineId: string): Promise<boolean> {
       variant: "error",
       title: i18n.t("sidebar:hosts.toasts.machineOff", { name: known.name }),
     });
-    return false;
+    return "failed";
   }
   if (mockFixtures) {
+    // The mock relay has no allowlist to keep: its linked list stands.
+    const link = known ? machineLink(remoteStore.getState(), machineId) : "linked";
+    if (known && link === "unlinked") {
+      if (!quiet) notPairedToast(known.name);
+      return "unpaired";
+    }
+    if (link === "unknown") return "unconfirmed";
     patch({ activeMachineId: machineId });
-    return true;
+    return "connected";
   }
   const client = await loadConnectClient();
   const machine = remoteStore.getState().machines.find((candidate) => candidate.id === machineId);
   if (!client || !machine) {
     pushToast({ variant: "error", title: i18n.t("sidebar:hosts.toasts.machineGone") });
-    return false;
+    return "failed";
+  }
+  if (machineLink(remoteStore.getState(), machineId) === "unlinked") {
+    // The relay would refuse the session; the way in is a pairing made on it.
+    if (!quiet) notPairedToast(machine.name);
+    return "unpaired";
   }
   patch({ busy: { kind: "connecting", machineId, machineName: machine.name } });
+  const begun = await ensureVerifiedBegun(client).then(
+    () => true,
+    () => false,
+  );
+  if (!begun) {
+    patch({ busy: null });
+    if (!quiet) {
+      pushToast({
+        variant: "error",
+        title: i18n.t("sidebar:hosts.toasts.machineLinkUnknown", { name: machine.name }),
+        description: i18n.t("sidebar:hosts.toasts.machineNotPairedHow", { command: "reind pair" }),
+      });
+    }
+    return "unconfirmed";
+  }
   try {
     const me = await client.me();
     const active = activeFor(client.connectUrl, machine, me.devices);
+    // A check opened while this waited is the person's now.
+    if (returnToCodeCheck(machineId)) {
+      patch({ busy: null });
+      return "codeCheck";
+    }
+    if (!isVerified(verifiedMachines(), client.device.id, machineId, active.daemonNoiseKey)) {
+      // Linked or not (the relay may not have said), this device never
+      // compared its code: the way in is a new pairing either way.
+      patch({ busy: null });
+      const linked = machineLink(remoteStore.getState(), machineId) === "linked";
+      if (!quiet) {
+        if (linked) compareFirstToast(machine.name);
+        else notPairedToast(machine.name);
+      }
+      return linked ? "pairAgain" : "unpaired";
+    }
     writeActiveRemote(active);
     patch({ active, activeMachineId: machineId, busy: null, error: null });
     restartConnection();
-    return true;
+    return "connected";
   } catch (error) {
     patch({ busy: null, error: describe(error) });
     pushToast({
@@ -1495,8 +1887,25 @@ export async function activateMachine(machineId: string): Promise<boolean> {
       title: i18n.t("sidebar:hosts.toasts.selectFailed"),
       description: remoteErrorText(describe(error)),
     });
-    return false;
+    return "failed";
   }
+}
+
+function notPairedToast(name: string): void {
+  pushToast({
+    variant: "error",
+    title: i18n.t("sidebar:hosts.toasts.machineNotPaired", { name }),
+    description: i18n.t("sidebar:hosts.toasts.machineNotPairedHow", { command: "reind pair" }),
+  });
+}
+
+/**
+ * Connects to a machine discovered through `/v1/machines`; true once it is in
+ * use. A machine with an open code check opens that check instead, and one
+ * whose code this device never compared is not used; both resolve false.
+ */
+export async function activateMachine(machineId: string): Promise<boolean> {
+  return (await pickMachine(machineId)) === "connected";
 }
 
 /** Stops using the remote machine and returns to whatever local session exists. */
@@ -1509,6 +1918,46 @@ export function forgetMachine(): void {
 // ---------------------------------------------------------------------------
 // Pairing
 // ---------------------------------------------------------------------------
+
+/** The code check, where a claimed pairing is compared and confirmed. */
+const CODE_CHECK_ROUTE = { kind: "placeholder", surface: "pairing", path: "/pairing" } as const;
+
+/**
+ * Opens the code check once, when a claim has produced a code to compare.
+ *
+ * This is the only way into it: the claim navigates, the screens do not
+ * redirect on their own when a code is pending. So Back from the code check
+ * stays where it lands (the pending code waits, and Add a computer offers to
+ * go back to it) instead of being pushed forward again.
+ */
+export function openCodeCheck(): void {
+  const route = getAppState().ui.route;
+  if (route.kind === "placeholder" && route.surface === "pairing") return;
+  navigate(CODE_CHECK_ROUTE);
+}
+
+/**
+ * Sets aside a code check that has not been confirmed ("Not now"). Nothing
+ * was pinned, saved or allowed before "They match", so its computer stays
+ * out of the allowlist (`verified.ts`) and cannot be used; the check is kept
+ * for this page load so a pick can reopen it, but Add a computer stops
+ * offering it. A check already waiting for the host's approval is kept: its
+ * computer is saved and dialing.
+ *
+ * `machineId` sets aside a kept check that is not on screen.
+ */
+export function setAsideCodeCheck(machineId?: string): void {
+  const { sasConfirm: pending, codeChecks } = remoteStore.getState();
+  const target = machineId ?? pending?.active.machineId;
+  if (pending && pending.active.machineId === target) {
+    if (pending.waiting) return;
+    patch({ sasConfirm: null });
+  }
+  const record = target ? codeChecks[target] : undefined;
+  if (target && record && !record.setAside) {
+    patch({ codeChecks: { ...codeChecks, [target]: { ...record, setAside: true } } });
+  }
+}
 
 export type ConnectPairingPayload = {
   connectUrl: string;
@@ -1529,7 +1978,24 @@ export function pendingPairing(): { raw: string; payload: ConnectPairingPayload 
   return payload ? { raw: pendingPairingRaw, payload } : null;
 }
 
-/** Parses `rein://pair?c=...&m=...&k=...&s=...&e=...`. */
+/** A daemon's X25519 Noise key: 32 bytes, 64 hex digits. */
+const NOISE_KEY_HEX = /^[0-9a-f]{64}$/;
+
+/** The daemon key in a pairing QR, or null when it is not a whole key. */
+function pairingNoiseKey(key: string): string | null {
+  try {
+    const hex = base64UrlToHex(key);
+    return NOISE_KEY_HEX.test(hex) ? hex : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Parses `rein://pair?c=...&m=...&k=...&s=...&e=...`, the one decoder for a
+ * rein-connect pairing link. A link it returns null for is never claimed: a
+ * truncated daemon key would only produce a code that cannot match.
+ */
 export function parseConnectPairing(raw: string): ConnectPairingPayload | null {
   let url: URL;
   try {
@@ -1542,11 +2008,13 @@ export function parseConnectPairing(raw: string): ConnectPairingPayload | null {
   const machineId = url.searchParams.get("m");
   const key = url.searchParams.get("k");
   const expires = Number(url.searchParams.get("e") ?? "0");
-  if (!connectUrl || !machineId || !key) return null;
+  if (!connectUrl || !machineId || !key || !/^https?:\/\//i.test(connectUrl)) return null;
+  const daemonNoiseKey = pairingNoiseKey(key);
+  if (!daemonNoiseKey) return null;
   return {
     connectUrl,
     machineId,
-    daemonNoiseKey: base64UrlToHex(key),
+    daemonNoiseKey,
     expiresAt: expires * 1_000,
     scopes: orderedScopes((url.searchParams.get("p") ?? "").split(",").filter(isPairScope)),
     raw,
@@ -1561,12 +2029,12 @@ export function parseConnectPairing(raw: string): ConnectPairingPayload | null {
  * screen targets the right relay.
  */
 export async function pairMachine(raw: string): Promise<boolean> {
-  pendingPairingRaw = raw;
   const payload = parseConnectPairing(raw);
   if (!payload) {
     patch({ error: { kind: "notPairingLink" } });
     return false;
   }
+  pendingPairingRaw = raw;
   if (payload.expiresAt > 0 && payload.expiresAt < Date.now()) {
     patch({ error: { kind: "pairingExpired" } });
     return false;
@@ -1578,6 +2046,7 @@ export async function pairMachine(raw: string): Promise<boolean> {
     return false;
   }
   if (mockFixtures) {
+    const attempt = beginAttempt();
     const active: ActiveRemote = {
       connectUrl: payload.connectUrl,
       machineId: payload.machineId,
@@ -1587,15 +2056,7 @@ export async function pairMachine(raw: string): Promise<boolean> {
       online: true,
       relay: true,
     };
-    patch({
-      sasConfirm: {
-        sas: "1234 5678 9012",
-        machineName: payload.machineId,
-        active,
-        method: "qr",
-        waiting: false,
-      },
-    });
+    claimed({ active, method: "qr", sas: "1234 5678 9012", attempt });
     return false;
   }
 
@@ -1605,9 +2066,11 @@ export async function pairMachine(raw: string): Promise<boolean> {
       connectUrl: payload.connectUrl,
       phase: "signed_out",
       error: { kind: "signInToScan" },
+      resumePairing: raw,
     });
     return false;
   }
+  if (state.resumePairing !== null) patch({ resumePairing: null });
   if (payload.connectUrl.replace(/\/+$/, "") !== state.connectUrl.replace(/\/+$/, "")) {
     patch({
       error: { kind: "otherConnect", params: { url: payload.connectUrl } },
@@ -1615,13 +2078,18 @@ export async function pairMachine(raw: string): Promise<boolean> {
     return false;
   }
 
+  // The claim starts here: any older code check stops counting now, not
+  // when this one produces its code.
+  const attempt = beginAttempt();
   const client = await loadConnectClient();
   if (!client) return false;
-  patch({ busy: { kind: "claimingPairing" }, error: null });
+  const done = claimBusy();
   try {
-    const claimed = await client.claimPairing(raw, defaultDeviceName());
-    const machine = claimed.machine;
-    // The daemon's key in the QR is authoritative for the first handshake.
+    // Nothing is claimed before the allowlist is begun (`ensureVerifiedBegun`):
+    // its seed must never see a link this claim made.
+    await ensureVerifiedBegun(client);
+    const answer = await client.claimPairing(raw, defaultDeviceName());
+    const machine = answer.machine;
     const active: ActiveRemote = {
       connectUrl: client.connectUrl,
       machineId: machine.id,
@@ -1635,21 +2103,74 @@ export async function pairMachine(raw: string): Promise<boolean> {
     // pending until a person compares the code. Derive it from the key the QR
     // pinned, not from anything connect could have substituted.
     const sas = await client.pairingSas(payload.daemonNoiseKey);
-    patch({
-      sasConfirm: { sas, machineName: machine.name, active, method: "qr", waiting: false },
-      busy: null,
-    });
-    navigate({ kind: "placeholder", surface: "pairing", path: "/pairing" });
+    claimed({ active, method: "qr", sas, attempt, deviceId: client.device.id });
     return false;
   } catch (error) {
-    patch({ busy: null, error: describe(error) });
+    if (!isLatestAttempt(attempt)) return false;
+    patch({ error: describe(error) });
     pushToast({
       variant: "error",
       title: i18n.t("pairing:errors.claimFailed"),
       description: remoteErrorText(describe(error)),
     });
     return false;
+  } finally {
+    done();
   }
+}
+
+let claimsBusy = 0;
+
+/**
+ * Shows the claim's spinner until every claim begun has ended, so a claim
+ * that a newer one superseded neither leaves it spinning nor stops the newer
+ * one's. Returns the end of this claim.
+ */
+function claimBusy(): () => void {
+  claimsBusy += 1;
+  patch({ busy: { kind: "claimingPairing" }, error: null });
+  let ended = false;
+  return () => {
+    if (ended) return;
+    ended = true;
+    claimsBusy -= 1;
+    if (claimsBusy === 0 && remoteStore.getState().busy?.kind === "claimingPairing") {
+      patch({ busy: null });
+    }
+  };
+}
+
+/**
+ * A claim produced its code. The check is kept for this page load whatever
+ * happens next, so a pick can reopen it; it opens now only while the claim's
+ * attempt is the newest, so a claim that a newer one superseded never covers
+ * that one's check. Nothing is allowed until "They match".
+ */
+function claimed({
+  active,
+  method,
+  sas,
+  attempt,
+  deviceId = remoteStore.getState().device?.id ?? null,
+}: {
+  active: ActiveRemote;
+  method: "qr" | "code";
+  sas: string;
+  attempt: number;
+  deviceId?: string | null;
+}): void {
+  const { codeChecks } = remoteStore.getState();
+  patch({
+    codeChecks: {
+      ...codeChecks,
+      [active.machineId]: { active, method, sas, deviceId, setAside: false },
+    },
+  });
+  if (!isLatestAttempt(attempt)) return;
+  patch({
+    sasConfirm: newCodeCheck({ sas, machineName: active.machineName, active, method }, attempt),
+  });
+  openCodeCheck();
 }
 
 /**
@@ -1694,9 +2215,12 @@ export async function createPairing(
  * authentication string: nothing is pinned or connected until the person
  * confirms it matches the host's screen (`confirmPairingSas`). Resolves true
  * only when the pairing is complete, which for a typed code is never the case
- * here; the page watches `sasConfirm`.
+ * here; the claim opens the code check (`openCodeCheck`).
  */
 export async function pairByCode(code: string): Promise<boolean> {
+  // The claim starts here: any older code check stops counting now, not
+  // when this one produces its code.
+  const attempt = beginAttempt();
   if (mockFixtures) {
     const machines = remoteStore.getState().machines;
     const machine = machines[0] ?? mockMachines()[0];
@@ -1710,15 +2234,7 @@ export async function pairByCode(code: string): Promise<boolean> {
       online: machine.online,
       relay: true,
     };
-    patch({
-      sasConfirm: {
-        sas: "1234 5678 9012",
-        machineName: machine.name,
-        active,
-        method: "code",
-        waiting: false,
-      },
-    });
+    claimed({ active, method: "code", sas: "1234 5678 9012", attempt });
     return false;
   }
   const client = await loadConnectClient();
@@ -1726,11 +2242,14 @@ export async function pairByCode(code: string): Promise<boolean> {
     patch({ error: { kind: "signInToType" } });
     return false;
   }
-  patch({ busy: { kind: "claimingPairing" }, error: null });
+  const done = claimBusy();
   try {
-    const claimed = await client.claimPairingCode(code, defaultDeviceName());
-    const machine = claimed.machine;
-    const daemonNoiseKey = base64UrlToHex(claimed.daemon_noise_public_key);
+    // Nothing is claimed before the allowlist is begun (`ensureVerifiedBegun`):
+    // its seed must never see a link this claim made.
+    await ensureVerifiedBegun(client);
+    const answer = await client.claimPairingCode(code, defaultDeviceName());
+    const machine = answer.machine;
+    const daemonNoiseKey = base64UrlToHex(answer.daemon_noise_public_key);
     const active: ActiveRemote = {
       connectUrl: client.connectUrl,
       machineId: machine.id,
@@ -1741,14 +2260,14 @@ export async function pairByCode(code: string): Promise<boolean> {
       relay: true,
     };
     const sas = await client.pairingSas(daemonNoiseKey);
-    patch({
-      sasConfirm: { sas, machineName: machine.name, active, method: "code", waiting: false },
-      busy: null,
-    });
+    claimed({ active, method: "code", sas, attempt, deviceId: client.device.id });
     return false;
   } catch (error) {
-    patch({ busy: null, error: describe(error) });
+    if (!isLatestAttempt(attempt)) return false;
+    patch({ error: describe(error) });
     return false;
+  } finally {
+    done();
   }
 }
 
@@ -1756,13 +2275,59 @@ export async function pairByCode(code: string): Promise<boolean> {
  * The person confirmed the code matches: pin the daemon key and connect.
  *
  * The host still has to admit this device. We wait here, showing the pending
- * state, until the transport comes online; a timeout leaves the screen in
- * place with an explanation and a retry, so nothing is reported as paired
- * before the host actually approved it.
+ * state, until a handshake with this machine completes; a timeout leaves the
+ * screen in place with an explanation and a retry, so nothing is reported as
+ * paired before the host actually approved it. Another machine coming online
+ * meanwhile (the person went Back and picked one) is not this approval: the
+ * wait ends without a word, and the code check with it.
+ *
+ * The wait belongs to this code check's attempt. Its success, timeout and
+ * withdrawal only touch the state while that attempt is still the one shown:
+ * a newer check (Back, then another claim) is never cleared, replaced or
+ * reported as paired by an older one, which ends without a word.
+ *
+ * Once approved, the check is cleared and the rest of the success (the
+ * refresh, the toast, the way home) belongs to that same attempt and that
+ * computer: `stillCurrent()` is asked right before every side effect after an
+ * await, and a newer check or another computer in use ends it silently.
+ *
+ * A newer claim supersedes this attempt the moment it starts
+ * (`beginAttempt`), before its request has an answer: from then on this
+ * check only takes itself off the screen and ends without a word, whatever
+ * the host said.
+ *
+ * "They match" counts only for the newest attempt: a check that a newer
+ * claim superseded ends here quietly, before anything is saved (a pick
+ * reopens it under a fresh attempt). For the newest one it is the code
+ * compared, so its computer goes on the allowlist (`verified.ts`) for the
+ * daemon key the code was derived from, before anything else is saved.
  */
 export async function confirmPairingSas(): Promise<boolean> {
   const pending = remoteStore.getState().sasConfirm;
   if (!pending || pending.waiting) return false;
+  if (!isLatestAttempt(pending.attempt)) {
+    patch({ sasConfirm: null });
+    return false;
+  }
+  // This check is the one on screen.
+  const isShown = () => remoteStore.getState().sasConfirm?.attempt === pending.attempt;
+  let approved = false;
+  const stillCurrent = () => {
+    const state = remoteStore.getState();
+    // No newer claim started, and this check is still shown (or, once
+    // approved, cleared by this attempt and not replaced).
+    const ours =
+      isLatestAttempt(pending.attempt) &&
+      (approved ? state.sasConfirm === null : state.sasConfirm?.attempt === pending.attempt);
+    return ours && state.activeMachineId === pending.active.machineId;
+  };
+  const { device, codeChecks } = remoteStore.getState();
+  // The demo must leave nothing behind that would outlive it (ADR-069).
+  if (!mockFixtures && device) {
+    addVerified(device.id, pending.active.machineId, pending.active.daemonNoiseKey);
+  }
+  const { [pending.active.machineId]: _finished, ...openChecks } = codeChecks;
+  patch({ codeChecks: openChecks });
   if (mockFixtures) {
     writeActiveRemote(pending.active);
     patch({
@@ -1774,61 +2339,104 @@ export async function confirmPairingSas(): Promise<boolean> {
       variant: "success",
       title: i18n.t("pairing:toasts.paired", { name: pending.machineName }),
     });
+    navigate({ kind: "inbox" });
     return true;
   }
   writeActiveRemote(pending.active);
+  const waiting = { ...pending, waiting: true };
   patch({
     active: pending.active,
     activeMachineId: pending.active.machineId,
-    sasConfirm: { ...pending, waiting: true },
+    sasConfirm: waiting,
     error: null,
   });
-  restartConnection();
-  const approved = await waitForHostApproval();
-  if (!approved) {
+  const outcome = await waitForHostApproval(pending.active.machineId, isShown);
+  // A newer code check replaced this one: it is the person's now.
+  if (!isShown()) return false;
+  if (!isLatestAttempt(pending.attempt)) {
+    // A newer claim began and has no code yet: this check is over, quietly.
+    patch({ sasConfirm: null });
+    return false;
+  }
+  if (outcome === "abandoned") {
+    patch({ sasConfirm: null });
+    return false;
+  }
+  if (outcome === "timedOut") {
     patch({
       sasConfirm: { ...pending, waiting: false },
       error: { kind: "notApproved", params: { name: pending.machineName } },
     });
     return false;
   }
+  if (!stillCurrent()) return false;
+  approved = true;
   patch({ sasConfirm: null });
   await refresh();
+  if (!stillCurrent()) return false;
   pushToast({
     variant: "success",
     title: i18n.t("pairing:toasts.paired", { name: pending.machineName }),
   });
+  navigate({ kind: "inbox" });
   return true;
 }
 
 const HOST_APPROVAL_TIMEOUT_MS = 5 * 60_000;
 const HOST_APPROVAL_RETRY_MS = 2_000;
 
+type ApprovalOutcome = "approved" | "timedOut" | "abandoned";
+
 /**
- * Waits for the host's admission to show up as a live connection.
+ * Waits for the host's admission to show up as a completed handshake with
+ * `machineId`: the transport pins that machine's key, so no other machine
+ * can complete it. A status of online is not enough, since it may belong to
+ * a connection the person chose afterwards. The wait is abandoned as soon as
+ * a different machine (or none) is in use, or its code check is no longer
+ * the current one (`isCurrent`).
  *
  * A reconnect that fails because the device is still pending is normal here:
  * restart it on the next attempt instead of giving up.
  */
-async function waitForHostApproval(): Promise<boolean> {
-  const deadline = Date.now() + HOST_APPROVAL_TIMEOUT_MS;
-  while (Date.now() < deadline) {
-    const status = getAppState().connection.status;
-    if (status === "online" || status === "degraded") return true;
-    if (status === "offline") restartConnection();
-    await new Promise((resolve) => setTimeout(resolve, HOST_APPROVAL_RETRY_MS));
+async function waitForHostApproval(
+  machineId: string,
+  isCurrent: () => boolean,
+): Promise<ApprovalOutcome> {
+  const stillChosen = () => isCurrent() && remoteStore.getState().activeMachineId === machineId;
+  let reached = false;
+  const stop = onConnectionReady((ready) => {
+    if (!stillChosen() || ready.machineId !== machineId) return;
+    // The daemon names its own machine when it knows it; it must agree.
+    if (ready.daemonMachineId !== null && ready.daemonMachineId !== machineId) return;
+    reached = true;
+  });
+  try {
+    restartConnection();
+    const deadline = Date.now() + HOST_APPROVAL_TIMEOUT_MS;
+    while (Date.now() < deadline) {
+      if (!stillChosen()) return "abandoned";
+      if (reached) return "approved";
+      if (getAppState().connection.status === "offline") restartConnection();
+      await new Promise((resolve) => setTimeout(resolve, HOST_APPROVAL_RETRY_MS));
+    }
+    return stillChosen() && reached ? "approved" : stillChosen() ? "timedOut" : "abandoned";
+  } finally {
+    stop();
   }
-  return false;
 }
 
 /**
  * The codes differ, so something between this device and the host changed a
  * key. Nothing was pinned. Revoke this device's registration so the pairing
  * cannot be used, and sign out.
+ *
+ * The computer never reaches the allowlist (`verified.ts`), so it stays
+ * blocked even when the revoke fails and connect still links this device.
  */
 export async function rejectPairingSas(): Promise<void> {
   if (mockFixtures) {
-    patch({ sasConfirm: null, error: { kind: "codesDiffer" } });
+    // A real mismatch revokes this device, and every check with it.
+    patch({ sasConfirm: null, codeChecks: {}, error: { kind: "codesDiffer" } });
     return;
   }
   const client = await loadConnectClient();
@@ -1855,6 +2463,24 @@ export async function rejectPairingSas(): Promise<void> {
   patch({
     error: { kind: "codesDiffer" },
   });
+}
+
+/**
+ * Goes on with the pairing link opened before sign-in: the claim screen
+ * (`/pairing`) shows its computer and permissions, then the code check.
+ */
+export function continuePairing(): void {
+  const raw = remoteStore.getState().resumePairing;
+  if (!raw) return;
+  pendingPairingRaw = raw;
+  patch({ resumePairing: null, error: null });
+  navigate(CODE_CHECK_ROUTE);
+}
+
+/** Drops the pairing link opened before sign-in. */
+export function dropResumePairing(): void {
+  if (pendingPairingRaw === remoteStore.getState().resumePairing) pendingPairingRaw = null;
+  patch({ resumePairing: null });
 }
 
 export function dismissPairing(): void {

@@ -95,6 +95,7 @@ import {
   signInWithDeviceCode,
 } from "./remoteStore";
 import { setConnectClient } from "./session";
+import { addVerified, verifiedMachines } from "./verified";
 
 function memoryStorage(): Storage {
   const map = new Map<string, string>();
@@ -272,6 +273,30 @@ describe("revoking this device", () => {
 
     expect(getRemoteState().phase).toBe("signed_out");
     expect(keys.rotations).toEqual([["mac_1"]]);
+  });
+
+  it("empties the allowlist, still begun: connect dropped every link", async () => {
+    remoteStore.setState({
+      ...remoteStore.getState(),
+      phase: "signed_in",
+      device: { id: "self" } as never,
+      devices: [{ id: "self" } as never],
+    });
+    addVerified("self", "mac_1", "aa".repeat(32));
+    expect(getRemoteState().verified?.machines.mac_1).toBe("aa".repeat(32));
+    setConnectClient({
+      revokeDevice: vi.fn(async () => undefined),
+      revokeSession: vi.fn(async () => undefined),
+    } as never);
+
+    expect(await revokeDevice("self")).toBe(true);
+
+    expect(getRemoteState().verified).toEqual({ deviceId: null, machines: {} });
+    expect(verifiedMachines()).toEqual({ deviceId: null, machines: {} });
+    expect(JSON.parse(window.localStorage.getItem("rein.remote.verified") ?? "null")).toEqual({
+      deviceId: null,
+      machines: {},
+    });
   });
 
   it("keeps the key when another device is revoked", async () => {

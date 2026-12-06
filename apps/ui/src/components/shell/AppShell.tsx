@@ -4,6 +4,7 @@ import { CommandPalette } from "@/components/dialogs/CommandPalette";
 import { NewThreadDialog } from "@/components/dialogs/NewThreadDialog";
 import { ShortcutsDialog } from "@/components/dialogs/ShortcutsDialog";
 import { CustomSnoozeDialog } from "@/components/inbox/CustomSnoozeDialog";
+import { NoComputer } from "@/components/inbox/NoComputer";
 import { PhoneInbox } from "@/components/inbox/PhoneInbox";
 import { ThreadArrangementSheet } from "@/components/inbox/ThreadArrangementSheet";
 import { UnpinConfirmDialog } from "@/components/inbox/UnpinConfirmDialog";
@@ -31,6 +32,7 @@ import { NewThreadView } from "@/features/newThread/NewThreadView";
 import { PreviewPanel } from "@/features/preview/PreviewPanel";
 import { AddProjectDialog } from "@/features/projects/AddProjectDialog";
 import { loadProjects } from "@/features/projects/store";
+import { AddComputerPage } from "@/features/remote/AddComputerPage";
 import { AppUpdateRestartDialog } from "@/features/updates/SidebarUpdatePill";
 import { UsagePage } from "@/features/usage/UsagePage";
 import { useIsPhone } from "@/hooks/use-media-query";
@@ -67,6 +69,8 @@ function Surface({ surface, path }: { surface: string; path: string }) {
       return <SettingsPage section={path.split("/")[2] ?? "hosts"} />;
     case "pairing":
       return <PairingPage />;
+    case "add":
+      return <AddComputerPage />;
     default:
       return <InboxDetailEmpty />;
   }
@@ -119,6 +123,7 @@ function ShellLayout() {
   /** The new-thread draft takes the main view, like T3 Code's draft chat. */
   const drafting = useApp((state) => state.ui.newThreadOpen);
   const isPhone = useIsPhone();
+  const noComputer = useApp((state) => state.noComputer);
   // The relay can hand this daemon a shared call at any time, so the approval
   // stream must run before the owner visits the MCP screen.
   useEffect(() => {
@@ -131,7 +136,9 @@ function ShellLayout() {
     if (localHostId) void loadProjects();
   }, [localHostId]);
   const isThread = route.kind === "thread";
-  const pairing = route.kind === "placeholder" && route.surface === "pairing";
+  // Pushed screens with their own back button: no tab bar under them.
+  const pairing =
+    route.kind === "placeholder" && (route.surface === "pairing" || route.surface === "add");
   const surface =
     route.kind === "hosts" ? (
       <SettingsPage section="hosts" />
@@ -214,6 +221,12 @@ function ShellLayout() {
     <ThreadPane threadId={route.threadId} />
   ) : surface ? (
     surface
+  ) : noComputer ? (
+    // A phone app wider than the phone breakpoint (rotated, or a tablet) has
+    // nothing to connect to either: the same empty state, not a blank pane.
+    <main className="q-main">
+      <NoComputer />
+    </main>
   ) : (
     <InboxDetailEmpty />
   );

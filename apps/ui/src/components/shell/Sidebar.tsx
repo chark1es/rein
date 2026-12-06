@@ -61,12 +61,7 @@ import {
 } from "@/features/projects/SidebarProjects";
 import { loadProjects, sidebarProjects, useProjects } from "@/features/projects/store";
 import { UseThisMachineButton } from "@/features/remote/LocalMachineAction";
-import {
-  activateMachine,
-  forgetMachine,
-  shellKind,
-  useRemote,
-} from "@/features/remote/remoteStore";
+import { forgetMachine, pickMachine, shellKind, useRemote } from "@/features/remote/remoteStore";
 import { loadSkills, useSkills } from "@/features/skills/store";
 import { useThreadSettings } from "@/features/threads/settings";
 import { SidebarUpdatePill } from "@/features/updates/SidebarUpdatePill";
@@ -396,8 +391,9 @@ function HostsMenuContent({
                 onSelect={(event) => {
                   if (row.machineId) {
                     event.preventDefault();
-                    void activateMachine(row.machineId).then((ok) => {
-                      if (ok) onClose();
+                    void pickMachine(row.machineId).then((outcome) => {
+                      // In use now, or back on its unfinished code check.
+                      if (outcome === "connected" || outcome === "codeCheck") onClose();
                     });
                     return;
                   }
@@ -485,7 +481,8 @@ function SidebarFooter({
 }) {
   const { t } = useTranslation("sidebar");
   const [popoverOpen, setPopoverOpen] = useState(false);
-  const hostLine = hostStatus({ loading, offline, rows });
+  const noComputer = useApp((state) => state.noComputer);
+  const hostLine = hostStatus({ loading, offline, rows, noComputer });
 
   return (
     <div className="q-side-ft">
@@ -618,6 +615,8 @@ function ThreadsSidebar() {
   const selectedId = useApp((state) => state.ui.selectedThreadId);
   const layout = useApp((state) => state.ui.layout);
   const connection = useApp((state) => state.connection);
+  // A phone with no computer is not offline (ADR-083).
+  const noComputer = useApp((state) => state.noComputer);
   const state = useApp((s) => s);
   const settings = useThreadSettings();
   // Advances the moment a snooze wakes, so the thread leaves Snoozed on time.
@@ -688,16 +687,19 @@ function ThreadsSidebar() {
               <PanelLeftCloseIcon className="q-icon" strokeWidth={1.5} aria-hidden />
             </button>
           </Tip>
-          <Tip label={t("newThread")} command="thread.new">
-            <button
-              type="button"
-              className="q-ibtn"
-              aria-label={t("newThread")}
-              onClick={() => openNewThread()}
-            >
-              <SquarePenIcon className="q-icon" strokeWidth={1.5} aria-hidden />
-            </button>
-          </Tip>
+          {/* A new thread needs a computer to run on (ADR-083). */}
+          {noComputer ? null : (
+            <Tip label={t("newThread")} command="thread.new">
+              <button
+                type="button"
+                className="q-ibtn"
+                aria-label={t("newThread")}
+                onClick={() => openNewThread()}
+              >
+                <SquarePenIcon className="q-icon" strokeWidth={1.5} aria-hidden />
+              </button>
+            </Tip>
+          )}
         </div>
         <button
           type="button"
@@ -710,7 +712,7 @@ function ThreadsSidebar() {
         </button>
       </div>
 
-      {connection.status === "offline" && !error ? (
+      {connection.status === "offline" && !error && !noComputer ? (
         <OfflineNotice
           connection={connection}
           remoteName={stored?.machineName ?? null}
@@ -743,7 +745,10 @@ function ThreadsSidebar() {
       ) : null}
 
       <div className="q-side-list q-scroll">
-        {loading && Object.keys(threads).length === 0 ? (
+        {noComputer ? // The main pane says "No computer connected" and offers Add a computer,
+        // and the footer names the state; projects and threads live on a
+        // computer, so there is nothing to list or add here yet.
+        null : loading && Object.keys(threads).length === 0 ? (
           <FilterGroupSkeleton />
         ) : allEmpty ? (
           <div className="q-empty q-side-empty">
@@ -1080,6 +1085,7 @@ export function SidebarReveal({ variant = "header" }: { variant?: "header" | "ra
   const { t } = useTranslation("sidebar");
   const layout = useApp((state) => state.ui.layout);
   const needsYou = useNeedsYouCount();
+  const noComputer = useApp((state) => state.noComputer);
   const shown = !layout.sidebarOpen;
   // Layout effect: the rail must give way before the first paint, or a
   // header's button and the rail's would both flash on screen.
@@ -1104,16 +1110,18 @@ export function SidebarReveal({ variant = "header" }: { variant?: "header" | "ra
           {needsYou > 0 ? <span className="q-pip" aria-hidden="true" /> : null}
         </button>
       </Tip>
-      <Tip label={t("newThread")} command="thread.new" side={side}>
-        <button
-          type="button"
-          className="q-ibtn"
-          aria-label={t("newThread")}
-          onClick={() => openNewThread()}
-        >
-          <SquarePenIcon className="q-icon" strokeWidth={1.5} aria-hidden />
-        </button>
-      </Tip>
+      {noComputer ? null : (
+        <Tip label={t("newThread")} command="thread.new" side={side}>
+          <button
+            type="button"
+            className="q-ibtn"
+            aria-label={t("newThread")}
+            onClick={() => openNewThread()}
+          >
+            <SquarePenIcon className="q-icon" strokeWidth={1.5} aria-hidden />
+          </button>
+        </Tip>
+      )}
       {rail ? null : <span className="q-vsep" />}
     </div>
   );

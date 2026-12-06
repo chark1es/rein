@@ -15,6 +15,24 @@
 import { i18n } from "@/lib/i18n";
 import { isAppProtocol } from "@/lib/legacy";
 
+/**
+ * A link that cannot be used, with its words as a function: the message is
+ * worded now, and {@link linkErrorText} words it again later, so a link read
+ * before the locale loaded is reported once it has, in the person's language.
+ */
+export class LinkError extends Error {
+  constructor(readonly words: () => string) {
+    super(words());
+    this.name = "LinkError";
+  }
+}
+
+/** The words for a link failure, in the language loaded now. */
+export function linkErrorText(error: unknown): string {
+  if (error instanceof LinkError) return error.words();
+  return error instanceof Error ? error.message : String(error);
+}
+
 export type PairingTarget =
   | { kind: "connect"; raw: string }
   | { kind: "direct"; raw: string }
@@ -78,7 +96,7 @@ export function parsePairingUrl(raw: string): PairingTarget | null {
   const daemon = url.searchParams.get("daemon");
   const token = url.searchParams.get("token");
   if (!daemon || !token) {
-    throw new Error(i18n.t("pairing:errors.missingDaemonOrToken"));
+    throw new LinkError(() => i18n.t("pairing:errors.missingDaemonOrToken"));
   }
   return { kind: "daemon", daemon, token };
 }

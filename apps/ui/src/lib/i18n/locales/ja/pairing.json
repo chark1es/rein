@@ -72,21 +72,83 @@
     "lastSeen": "最終確認：{{when}}",
     "note": "在席状況はドットと単語で示されます。WSL ディストリビューションはそれ自体が 1 つのホストなので、Windows ホストをペアリングしてもディストリビューションへのアクセスは付与されません。"
   },
-  "phoneShell": {
-    "title": "このスマートフォンを接続",
-    "intro": "すでに動かしているデーモンを rein に指定します。トークンは `{{command}}` が表示するものです。平文ではなく Android Keystore に保存されます。",
-    "daemonUrl": "デーモンの URL",
-    "accessToken": "アクセストークン",
-    "tokenPlaceholder": "64 文字の 16 進トークン",
-    "connect": "接続",
-    "scan": "QR をスキャン",
-    "hint": "エミュレーター用ビルド：`{{script}}` を実行すると、デーモンを起動し、`{{reverse}}` を設定して、この URL とトークンを渡します。ホストに表示されたペアリングリンクや直接接続用の QR を貼り付けることもできます。",
-    "saving": "ペアリングを保存しています…",
-    "connecting": "接続しています…",
-    "openingCamera": "カメラを開いています…",
-    "typeInstead": "URL とトークンを入力することもできます。",
-    "enterUrl": "デーモンの URL を入力してください。",
-    "badScheme": "デーモンの URL は ws:// または wss:// にしてください（http/https も使えます）。",
-    "useConnect": "rein-connect サーバーを使う"
+  "add": {
+    "errors": {
+      "linkFailed": "そのリンクは使用できませんでした",
+      "notPairingLink": "rein のペアリングリンクまたはコードではありません。",
+      "notCode": "コードは ABCD-EFGH のような 8 文字の英数字です。",
+      "daemonLinkDevOnly": "デーモンのリンクはデバッグビルドでのみ使えます。rein-connect か reind pair --direct のリンクを使ってください。",
+      "signInForCode": "コードを使うには、上で rein-connect にサインインしてください。",
+      "badDirectLink": "このペアリングリンクは不完全か破損しています。コンピューターで reind pair --direct をもう一度実行し、新しいリンクをスキャンまたはコピーしてください。"
+    },
+    "back": "戻る",
+    "title": "コンピューターを追加",
+    "connect": {
+      "heading": "rein-connect",
+      "loading": "rein-connect を確認中",
+      "signInTitle": "rein-connect にサインイン",
+      "signInBody": "ネットワークの設定なしで、どこからでもコンピューターに接続できます。",
+      "server": "サーバー",
+      "change": "変更",
+      "inUse": "使用中",
+      "notPaired": "このスマートフォンとペアリングされていません",
+      "pairFirstTitle": "先に {{name}} とペアリングしてください",
+      "pairFirstBody": "{{name}} で <code>{{command}}</code> を実行し、表示された QR コードをスキャンするかコードを入力してください。コードを照合すると、{{name}} がこのスマートフォンを承認します。",
+      "pairFirstClose": "閉じる",
+      "pairFirstScan": "QR コードをスキャン",
+      "pairFirstType": "コードを入力",
+      "unconfirmedTitle": "{{name}} を確認できませんでした",
+      "unconfirmedBody": "このスマートフォンが {{name}} とペアリング済みかどうか、rein-connect から応答がありませんでした。もう一度試すか、今すぐペアリングしてください。{{name}} で <code>{{command}}</code> を実行し、表示された QR コードをスキャンするかコードを入力します。",
+      "codeNotCompared": "コード未照合",
+      "pairAgainTitle": "先に {{name}} とコードを照合してください",
+      "pairAgainBody": "このスマートフォンは {{name}} にリンクされていますが、ここで {{name}} のコードを照合したことがないか、その後 {{name}} の鍵が変わりました。{{name}} で <code>{{command}}</code> を実行し、表示された QR コードをスキャンするかコードを入力して、コードを照合してください。",
+      "pickAs": "{{account}} としてサインイン済みです。このスマートフォンで使うコンピューターをタップしてください。"
+    },
+    "resume": {
+      "title": "ペアリングを完了",
+      "titleNamed": "{{name}} とのペアリングを完了",
+      "body": "サインインの前にペアリングリンクを開きました。続行してリンクを使い、コードを照合してください。",
+      "continue": "続行",
+      "dismiss": "後で",
+      "signedOut": "開いたリンクでペアリングを完了するには、サインインしてください。リンクはそれまで保持されます。"
+    },
+    "check": {
+      "title": "{{name}} とのペアリングを完了",
+      "body": "{{name}} に表示されたコードと照合すると完了します。それまでは何も保存されません。",
+      "waitingTitle": "{{name}} を待っています",
+      "waitingBody": "コードを確認しました。{{name}} の「設定 → デバイス」で、このスマートフォンを承認する必要があります。",
+      "open": "コードを照合",
+      "setAside": "後で"
+    },
+    "scan": {
+      "heading": "QR コード",
+      "action": "QR コードをスキャン",
+      "hint": "<code>{{command}}</code> またはコンピューターのホスト設定に表示されます",
+      "unavailable": "スキャンにはスマートフォンアプリが必要です。代わりに下にリンクを貼り付けてください。",
+      "deniedTitle": "カメラへのアクセスが必要です",
+      "deniedBody": "rein のカメラへのアクセスがオフになっています。設定で許可してからスキャンするか、下にリンクを貼り付けてください。",
+      "openSettings": "設定を開く",
+      "aim": "ペアリング用の QR コードにカメラを向けてください。"
+    },
+    "paste": {
+      "heading": "リンクまたはコード",
+      "label": "ペアリングリンクまたはコード",
+      "placeholder": "rein://… または ABCD-EFGH",
+      "submit": "追加",
+      "help": "コードを使うには rein-connect へのサインインが必要です。アカウントがない場合は、同じネットワークまたは tailnet 上のコンピューターで <code>{{command}}</code> を実行し、表示されたリンクをスキャンするか貼り付けてください。",
+      "routes": "rein-connect にサインインしたコンピューターには、可能なら直接または Tailscale 経由で、できない場合はリレー経由で接続します。"
+    },
+    "advanced": {
+      "title": "URL で接続",
+      "tag": "デバッグビルド",
+      "hint": "エミュレーター用ビルドは <code>{{script}}</code> を実行します。デーモンを起動し、<code>{{reverse}}</code> を設定して、この URL とトークンでアプリを開きます。",
+      "daemonUrl": "デーモンの URL",
+      "accessToken": "アクセストークン",
+      "tokenPlaceholder": "64 文字の 16 進トークン",
+      "connect": "接続",
+      "saving": "ペアリングを保存しています…",
+      "enterUrl": "デーモンの URL を入力してください。",
+      "badScheme": "デーモンの URL は ws:// または wss:// にしてください（http/https も使えます）。"
+    }
   }
 }

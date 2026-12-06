@@ -18,7 +18,11 @@ const SURFACES: Record<string, string> = {
   issues: "issues",
   settings: "settings",
   pairing: "pairing",
+  add: "add",
 };
+
+/** The Add a computer screen (ADR-083): rein-connect, a QR, or a link or code. */
+export const ADD_COMPUTER_ROUTE: Route = { kind: "placeholder", surface: "add", path: "/add" };
 
 export function parseRoute(pathname: string): Route {
   const path = pathname.replace(/\/+$/, "") || "/";

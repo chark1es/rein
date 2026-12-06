@@ -6,6 +6,7 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo } from "react";
 import { useTranslation } from "react-i18next";
+import { NoComputer } from "@/components/inbox/NoComputer";
 import { ThreadRows, ThreadSections } from "@/components/inbox/ThreadSections";
 import { PhoneLargeTitle } from "@/components/shell/PhoneNav";
 import { LoadingState } from "@/components/ui/skeleton";
@@ -15,13 +16,48 @@ import {
   sidebarProjects,
   useProjects,
 } from "@/features/projects/store";
+import { useRemote } from "@/features/remote/remoteStore";
 import { useThreadSettings } from "@/features/threads/settings";
 import { useInboxNow } from "@/hooks/use-now";
 import { monogram } from "@/lib/grouping";
 import { formatNumber } from "@/lib/i18n";
 import { inboxForState, needsAttention, routeThreadId, shelfRows } from "@/lib/inbox";
-import { openNewThread, toggleProject, useApp } from "@/lib/store/appStore";
+import { getClient, openNewThread, toggleProject, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
+
+/**
+ * One quiet line under the title while the connection is not up, as T3's
+ * header reads "Reconnecting to {name}". It reads the client's own status;
+ * the first handshake also shows skeleton rows below it.
+ */
+function HomeStatus() {
+  const { t } = useTranslation(["sidebar", "shell"]);
+  const status = useApp((state) => state.connection.status);
+  const machine = useRemote((state) => state.active?.machineName ?? null);
+  const host = useApp((state) =>
+    state.localHostId ? (state.hosts[state.localHostId]?.name ?? null) : null,
+  );
+  if (status === "online") return null;
+  const name = machine ?? host;
+  const key =
+    status === "connecting" ? "connecting" : status === "degraded" ? "reconnecting" : "unreachable";
+  return (
+    <p className="q-ph-sub q-home-status" role="status">
+      <span className="q-home-status-text">
+        {name ? t(`homeStatus.${key}`, { name }) : t(`homeStatus.${key}Unnamed`)}
+      </span>
+      {status === "offline" ? (
+        <button
+          type="button"
+          className="q-btn ghost q-inline-end q-home-status-act"
+          onClick={() => getClient().reconnectNow()}
+        >
+          {t("shell:offline.reconnect")}
+        </button>
+      ) : null}
+    </p>
+  );
+}
 
 /**
  * Phone inbox: the same sections as the desktop sidebar (T3's Pinned,
@@ -34,6 +70,7 @@ import { cn } from "@/lib/utils";
 export function PhoneInbox() {
   const { t, i18n } = useTranslation(["sidebar", "common"]);
   const state = useApp((s) => s);
+  const noComputer = state.noComputer;
   const settings = useThreadSettings();
   // Advances the moment a snooze wakes, so the thread leaves Snoozed on time.
   const now = useInboxNow(Object.values(state.threads));
@@ -83,18 +120,24 @@ export function PhoneInbox() {
       <PhoneLargeTitle
         title={t("inbox")}
         actions={
-          <button
-            type="button"
-            className="navbtn"
-            aria-label={t("newThread")}
-            onClick={() => openNewThread()}
-          >
-            <SquarePenIcon className="q-icon s22" strokeWidth={1.5} aria-hidden />
-          </button>
+          noComputer ? null : (
+            <button
+              type="button"
+              className="navbtn"
+              aria-label={t("newThread")}
+              onClick={() => openNewThread()}
+            >
+              <SquarePenIcon className="q-icon s22" strokeWidth={1.5} aria-hidden />
+            </button>
+          )
         }
-      />
+      >
+        {noComputer ? null : <HomeStatus />}
+      </PhoneLargeTitle>
       <div className="q-ph-body">
-        {loading && Object.keys(state.threads).length === 0 ? (
+        {noComputer ? (
+          <NoComputer />
+        ) : loading && Object.keys(state.threads).length === 0 ? (
           <LoadingState label={t("loadingThreads")} bodyClassName="q-ph-pg">
             {[68, 52, 76, 60].map((width) => (
               <div key={width} className="q-row">

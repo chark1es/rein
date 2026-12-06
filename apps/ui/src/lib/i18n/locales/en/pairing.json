@@ -51,7 +51,7 @@
     "waitingHost": "Waiting for host…"
   },
   "errors": {
-    "notPairingLink": "That QR code is not an rein pairing link.",
+    "notPairingLink": "That QR code is not a rein pairing link.",
     "expired": "That pairing code has expired. Generate a new one on the host.",
     "signInToScan": "Sign in to rein-connect first, then scan the pairing code again.",
     "signInToType": "Sign in to rein-connect first, then enter the code again.",
@@ -73,21 +73,83 @@
     "lastSeen": "last seen {{when}}",
     "note": "Presence is a dot plus a word. A WSL distribution is its own host, so pairing the Windows host does not grant the distribution."
   },
-  "phoneShell": {
-    "title": "Connect this phone",
-    "intro": "Point rein at the daemon you already run. The token is the one `{{command}}` prints; it is stored in the Android Keystore, not in plain text.",
-    "daemonUrl": "Daemon URL",
-    "accessToken": "Access token",
-    "tokenPlaceholder": "64-character hex token",
-    "connect": "Connect",
-    "scan": "Scan QR",
-    "hint": "Emulator build: run `{{script}}`, which starts the daemon, wires `{{reverse}}` and passes this URL and token. Or paste the pairing link / direct QR shown on the host.",
-    "saving": "Saving the pairing…",
-    "connecting": "Connecting…",
-    "openingCamera": "Opening the camera…",
-    "typeInstead": "You can still type the URL and token.",
-    "enterUrl": "Enter a daemon URL.",
-    "badScheme": "The daemon URL must be ws:// or wss:// (http/https also work).",
-    "useConnect": "Use a rein-connect server"
+  "add": {
+    "errors": {
+      "linkFailed": "Couldn't use that link",
+      "notPairingLink": "That isn't a rein pairing link or code.",
+      "notCode": "Codes have 8 letters and numbers, like ABCD-EFGH.",
+      "daemonLinkDevOnly": "Daemon links work only in debug builds. Use rein-connect or a link from reind pair --direct.",
+      "signInForCode": "Sign in to rein-connect above to use a code.",
+      "badDirectLink": "This pairing link is incomplete or damaged. Run reind pair --direct on the computer again and scan or copy the new link."
+    },
+    "back": "Back",
+    "title": "Add a computer",
+    "connect": {
+      "heading": "rein-connect",
+      "loading": "Checking rein-connect",
+      "signInTitle": "Sign in to rein-connect",
+      "signInBody": "Reach your computers from anywhere, with no network setup.",
+      "server": "Server",
+      "change": "Change",
+      "inUse": "In use",
+      "notPaired": "Not paired with this phone",
+      "pairFirstTitle": "Pair with {{name}} first",
+      "pairFirstBody": "On {{name}}, run <code>{{command}}</code>, then scan the QR code or type the code it shows. {{name}} approves this phone once you compare a code.",
+      "pairFirstClose": "Close",
+      "pairFirstScan": "Scan QR code",
+      "pairFirstType": "Type code",
+      "unconfirmedTitle": "Couldn't check {{name}}",
+      "unconfirmedBody": "rein-connect didn't say whether this phone is paired with {{name}}. Try again, or pair now: on {{name}}, run <code>{{command}}</code>, then scan the QR code or type the code it shows.",
+      "codeNotCompared": "Code not compared yet",
+      "pairAgainTitle": "Compare the code with {{name}} first",
+      "pairAgainBody": "This phone is linked to {{name}}, but it never compared {{name}}'s code here, or {{name}} has a new key since. On {{name}}, run <code>{{command}}</code>, then scan the QR code or type the code it shows, and compare the code.",
+      "pickAs": "Signed in as {{account}}. Tap the computer this phone should use."
+    },
+    "resume": {
+      "title": "Finish pairing",
+      "titleNamed": "Finish pairing with {{name}}",
+      "body": "You opened a pairing link before signing in. Continue to claim it and compare its code.",
+      "continue": "Continue",
+      "dismiss": "Not now",
+      "signedOut": "Sign in to finish pairing with the link you opened. It is kept until then."
+    },
+    "check": {
+      "title": "Finish pairing with {{name}}",
+      "body": "Compare the code with the one {{name}} shows to finish. Nothing is saved until you do.",
+      "waitingTitle": "Waiting for {{name}}",
+      "waitingBody": "You confirmed the code. {{name}} still has to approve this phone under Settings → Devices.",
+      "open": "Compare code",
+      "setAside": "Not now"
+    },
+    "scan": {
+      "heading": "QR code",
+      "action": "Scan a QR code",
+      "hint": "From <code>{{command}}</code> or a computer's Hosts settings",
+      "unavailable": "Scanning needs the phone app. Paste the link below instead.",
+      "deniedTitle": "Camera access needed",
+      "deniedBody": "Camera access is off for rein. Allow it in Settings to scan, or paste the link below.",
+      "openSettings": "Open Settings",
+      "aim": "Point the camera at the pairing QR code."
+    },
+    "paste": {
+      "heading": "Link or code",
+      "label": "Pairing link or code",
+      "placeholder": "rein://… or ABCD-EFGH",
+      "submit": "Add",
+      "help": "Codes need rein-connect sign-in. Without an account, run <code>{{command}}</code> on a computer on your network or tailnet, then scan or paste its link.",
+      "routes": "rein reaches a computer signed in to rein-connect directly or over Tailscale when it can, and through the relay when it can't."
+    },
+    "advanced": {
+      "title": "Connect by URL",
+      "tag": "Debug builds",
+      "hint": "The emulator build runs <code>{{script}}</code>, which starts a daemon, wires <code>{{reverse}}</code> and opens the app with this URL and token.",
+      "daemonUrl": "Daemon URL",
+      "accessToken": "Access token",
+      "tokenPlaceholder": "64-character hex token",
+      "connect": "Connect",
+      "saving": "Saving the pairing…",
+      "enterUrl": "Enter a daemon URL.",
+      "badScheme": "The daemon URL must be ws:// or wss:// (http/https also work)."
+    }
   }
 }

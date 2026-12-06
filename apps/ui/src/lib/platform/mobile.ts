@@ -1,33 +1,42 @@
 /**
  * Mobile platform adapter.
  *
- * This is the only place the shared React bundle knows it is running inside the
- * Tauri mobile shell. It exists because the UI is a pure view over the daemon
- * (ADR-001) and has no pairing screen of its own: the phone still needs a way
- * to learn `ws(s)://daemon/ws` plus the access token before the app can connect.
+ * The shared React bundle's link to the Tauri mobile shell, run before React
+ * mounts. It draws nothing: the phone opens on its thread list, and a phone
+ * with no computer shows "No computer connected" there, with the Add a
+ * computer screen behind it (ADR-083).
  *
  * Responsibilities, all Android/iOS-only and inert in a browser or on desktop:
  *
- * - read a pairing from a cold-start deep link (`rein://connect?daemon=&token=`),
- *   a warm deep link, the Android Keystore, or the form below;
+ * - read a pairing from a cold-start deep link (`rein://connect?daemon=&token=`,
+ *   a direct `rein://pair?e=&d=&p=` or a rein-connect `rein://pair?c=&m=`), a
+ *   warm deep link, or the Android Keystore, acting on each launch link once
+ *   however often the page reloads or the process restarts
+ *   (`deliveredLinks.ts`); a warm link is always acted on;
  * - persist it through the platform secret store (Android Keystore / iOS
  *   Keychain behind `secret_*`), never `localStorage` (ADR-016, ADR-038);
  * - put only the non-secret `?daemon=` on the URL; the token stays in the
  *   secret store and an in-memory cache that `lib/client/config.ts` reads;
- * - scan a pairing QR with the barcode-scanner plugin;
+ * - open the thread a tapped alert names, cold or warm;
  * - make `env(safe-area-inset-*)` available by forcing `viewport-fit=cover`.
- *
- * The visual content of this overlay is intentionally plain: Phase 3 is the
- * shell, build pipeline and native integrations. A later UI pass replaces it.
  */
 
 import { isDemoMode } from "@/features/demo/demoMode";
+import { clearActiveRemote, readActiveRemote } from "@/features/remote/active";
+import {
+  type DirectPairing,
+  decodeDirectPairing,
+  forgetDirectPairing,
+  hasStoredSecurity,
+} from "@/lib/client/secure";
 import { i18n } from "@/lib/i18n";
-import { joinSentences } from "@/lib/i18n/sentences";
 import { isAppProtocol } from "@/lib/legacy";
-import { navigate, openThread } from "@/lib/store/appStore";
-import { parsePairingUrl as classifyPairingUrl, isDirectPairingUrl } from "./pairingUrl";
+import { ADD_COMPUTER_ROUTE } from "@/lib/router";
+import { navigate, openThread, pushToast } from "@/lib/store/appStore";
+import { markDelivered, takeUndelivered } from "./deliveredLinks";
+import { parsePairingUrl as classifyPairingUrl, LinkError, linkErrorText } from "./pairingUrl";
 import { rememberConnectPair, rememberOidcCallback } from "./pending";
+import { DEV_CONNECT } from "./phoneStart";
 import { nativeTakePendingPushLink } from "./push";
 import { getSecret, peekSecret, prepareSecrets, rememberSecret, setSecret } from "./secrets";
 
@@ -40,17 +49,6 @@ type TauriInternals = {
 };
 
 type Pairing = { daemon: string; token: string };
-
-type ScanResult = { content: string };
-
-/** Tauri mobile plugins reject with `{ message }` objects, not `Error`s. */
-function describeError(error: unknown): string {
-  if (error instanceof Error) return error.message;
-  if (typeof error === "object" && error !== null && "message" in error) {
-    return String((error as { message: unknown }).message);
-  }
-  return String(error);
-}
 
 function tauri(): TauriInternals | null {
   const candidate = (window as unknown as { __TAURI_INTERNALS__?: TauriInternals })
@@ -65,7 +63,7 @@ const isMobileShell =
 /** Normalises what someone types or scans into a WebSocket URL. */
 export function normaliseDaemon(raw: string): string {
   let value = raw.trim();
-  if (value.length === 0) throw new Error(i18n.t("pairing:phoneShell.enterUrl"));
+  if (value.length === 0) throw new LinkError(() => i18n.t("pairing:add.advanced.enterUrl"));
 
   // `10.0.2.2:47800` and `http://host:47800` are the two things people paste
   // most often; the protocol must become ws/wss, and `/ws` is the daemon route.
@@ -74,7 +72,7 @@ export function normaliseDaemon(raw: string): string {
   if (url.protocol === "http:") url.protocol = "ws:";
   if (url.protocol === "https:") url.protocol = "wss:";
   if (url.protocol !== "ws:" && url.protocol !== "wss:") {
-    throw new Error(i18n.t("pairing:phoneShell.badScheme"));
+    throw new LinkError(() => i18n.t("pairing:add.advanced.badScheme"));
   }
   if (url.pathname === "" || url.pathname === "/") url.pathname = "/ws";
   return url.toString();
@@ -102,8 +100,15 @@ function openThreadLink(threadId: string): void {
   window.setTimeout(() => openThread(threadId), 0);
 }
 
+/**
+ * What a pairing link asks of this adapter: commit a daemon URL and token, or
+ * take on a direct pairing. Sign-in callbacks and rein-connect pairings are
+ * handed to the remote store here, and come back as null.
+ */
+type LinkAction = { kind: "daemon"; pairing: Pairing } | { kind: "direct"; raw: string };
+
 /** Parses `rein://connect|pair?...`, returning null for links the app consumes. */
-export function parsePairingUrl(raw: string): Pairing | null {
+function readPairingLink(raw: string): LinkAction | null {
   const parsed = classifyPairingUrl(raw);
   if (!parsed) return null;
 
@@ -116,23 +121,24 @@ export function parsePairingUrl(raw: string): Pairing | null {
   }
 
   // A connect pairing QR names the relay, machine and daemon Noise key; the
-  // remote feature claims it. It carries no daemon token.
+  // remote feature claims it. It carries no daemon token. The Add a computer
+  // screen is where its outcome shows: a sign-in it needs, or an error; a
+  // claim that works moves on to the code check.
   if (parsed.kind === "connect") {
     rememberConnectPair(parsed.raw);
+    navigate(ADD_COMPUTER_ROUTE);
     window.dispatchEvent(new CustomEvent("rein-connect-pair", { detail: parsed.raw }));
     return null;
   }
 
-  // A direct QR carries a one-time PSK and a LAN/tailnet endpoint instead of a
-  // token. The client bootstrap reads this key and selects Noise, exactly as
-  // `?pair=` does in a browser; the daemon burns the secret on first use.
-  if (parsed.kind === "direct") {
-    rememberSecret(DIRECT_PAIRING_KEY, parsed.raw);
-    window.dispatchEvent(new CustomEvent("rein-direct-pair", { detail: parsed.raw }));
-    return null;
-  }
+  // A direct QR carries a one-time PSK and a LAN/tailnet endpoint instead of
+  // a token; it is decoded before anything is stored.
+  if (parsed.kind === "direct") return { kind: "direct", raw: parsed.raw };
 
-  return { daemon: normaliseDaemon(parsed.daemon), token: parsed.token };
+  return {
+    kind: "daemon",
+    pairing: { daemon: normaliseDaemon(parsed.daemon), token: parsed.token },
+  };
 }
 
 function currentQueryPairing(): Pairing | null {
@@ -165,13 +171,17 @@ async function readStoredPairing(): Promise<Pairing | null> {
 
 /**
  * Persists a pairing everywhere the app needs it, reloading only when the URL
- * or the token actually changed.
+ * or the token actually changed, or when `reload` says another computer gave
+ * way to it.
  *
  * The daemon URL is a non-secret address and stays in the query string so a
  * reload boots against the right host. The token is written to the platform
  * secret store and never to `localStorage` or the URL.
  */
-export async function commitPairing(pairing: Pairing): Promise<void> {
+export async function commitPairing(
+  pairing: Pairing,
+  { reload = false }: { reload?: boolean } = {},
+): Promise<void> {
   const tokenChanged = peekSecret(TOKEN_KEY) !== pairing.token;
   const url = new URL(window.location.href);
   const daemonChanged = url.searchParams.get("daemon") !== pairing.daemon;
@@ -188,26 +198,74 @@ export async function commitPairing(pairing: Pairing): Promise<void> {
     // A locked-down webview has nothing to clean.
   }
 
-  if (!tokenChanged && !daemonChanged) return;
+  if (!tokenChanged && !daemonChanged && !reload) return;
 
   url.searchParams.set("daemon", pairing.daemon);
   url.searchParams.delete("token");
   window.location.replace(url.toString());
 }
 
-async function coldStartThread(): Promise<void> {
-  if (!internals) return;
+/**
+ * Whether acting on a link changes stored state, so a new process must not
+ * replay it either. Opening a thread changes nothing: the next alert for the
+ * same thread, tapped after the app was closed, has to open it again.
+ */
+function isDurableLink(raw: string): boolean {
+  return parseThreadUrl(raw) === null;
+}
+
+/**
+ * Stores the daemon a `rein://connect?daemon=&token=` link names.
+ *
+ * In a debug build (the emulator script's launch, `DEV_CONNECT`) it is the
+ * computer in use from now on, like the debug URL form: every other computer
+ * gives way, a stored direct pairing (which boot would otherwise still prefer,
+ * a pinned daemon selecting the encrypted transport) and a rein-connect
+ * machine. A release build keeps ADR-083's rule: a computer in use keeps
+ * precedence, so a link another app opens cannot quietly move a connected
+ * phone; the daemon is stored and takes over once that computer is gone.
+ */
+async function adoptDaemonLink(pairing: Pairing): Promise<void> {
+  if (!DEV_CONNECT) {
+    await commitPairing(pairing);
+    return;
+  }
+  const gaveWay =
+    readActiveRemote() !== null || hasStoredSecurity() || peekSecret(DIRECT_PAIRING_KEY) !== null;
+  await forgetDirectPairing();
+  clearActiveRemote();
+  await commitPairing(pairing, { reload: gaveWay });
+}
+
+/**
+ * The `rein://` links that opened this activity and were not acted on yet,
+ * read once per page load. The plugin keeps answering with the launching link
+ * for the activity's whole life, and Android hands a process restored from
+ * Recents the same intent, so a reload or a restart would otherwise act on it
+ * again: see `deliveredLinks.ts`.
+ */
+async function launchLinks(): Promise<string[]> {
+  if (!internals) return [];
   try {
-    const urls = await internals.invoke<string[]>("deep_link_current");
-    for (const raw of urls) {
-      const thread = parseThreadUrl(raw);
-      if (thread) {
-        openThreadLink(thread);
-        return;
-      }
-    }
+    const urls = await internals.invoke<unknown>("deep_link_current");
+    if (!Array.isArray(urls)) return [];
+    return takeUndelivered(
+      urls.filter((url): url is string => typeof url === "string"),
+      isDurableLink,
+    );
   } catch {
-    // Older shells may not expose the command; taps still work while warm.
+    // Older shells may not expose the command; taps and Add a computer still work.
+    return [];
+  }
+}
+
+function coldStartThread(links: readonly string[]): void {
+  for (const raw of links) {
+    const thread = parseThreadUrl(raw);
+    if (thread) {
+      openThreadLink(thread);
+      return;
+    }
   }
 }
 
@@ -226,22 +284,89 @@ export async function openPendingPushTap(): Promise<void> {
   if (thread) openThreadLink(thread);
 }
 
-async function coldStartPairing(): Promise<Pairing | null> {
-  if (!internals) return null;
+/**
+ * Failures from links read before React mounted. A toast raised then would
+ * be lost (the toaster is not listening yet), so they wait for
+ * {@link reportLaunchLinkFailures}, which words them: the locale may not
+ * have loaded when they happened.
+ */
+const launchFailures: unknown[] = [];
+
+/** Says why a cold-start link could not be used, once the app can show it. */
+export function reportLaunchLinkFailures(): void {
+  for (const failure of launchFailures.splice(0)) linkFailed(failure);
+}
+
+declare const directLinkChecked: unique symbol;
+
+/**
+ * A direct pairing link that {@link readDirectLink} accepted. Only that
+ * function makes one, and storing a direct pairing takes one, so no path
+ * (cold or warm link, scan, paste) changes stored state with a link it did
+ * not fully check.
+ */
+export type DirectLink = {
+  readonly raw: string;
+  readonly pairing: DirectPairing;
+  readonly [directLinkChecked]: true;
+};
+
+/**
+ * The one gate for a direct `rein://pair?e=&d=&p=` link. It decodes the keys
+ * with the transport's own decoder and the endpoint exactly as the transport
+ * will dial it, and returns the checked link, or throws the worded
+ * {@link directLinkError}. Nothing is stored or replaced before it returns.
+ */
+export async function readDirectLink(raw: string): Promise<DirectLink> {
   try {
-    const urls = await internals.invoke<string[]>("deep_link_current");
-    for (const raw of urls) {
-      try {
-        const pairing = parsePairingUrl(raw);
-        if (pairing) return pairing;
-      } catch {
-        // Keep looking: one malformed URL should not hide a good one.
-      }
-    }
+    const pairing = await decodeDirectPairing(raw);
+    return { raw, pairing } as DirectLink;
   } catch {
-    // Older shells may not expose the command; the form still works.
+    throw directLinkError();
+  }
+}
+
+/**
+ * Takes on a direct LAN/Tailscale pairing from a link that opened the app.
+ *
+ * It goes through {@link readDirectLink} first, so a broken link replaces
+ * nothing. Then it is the computer the person chose: a rein-connect machine
+ * in use gives way, and the client bootstrap reads the stored URI and
+ * selects Noise, exactly as `?pair=` does in a browser.
+ */
+async function coldStartDirect(raw: string): Promise<boolean> {
+  let link: DirectLink;
+  try {
+    link = await readDirectLink(raw);
+  } catch (error) {
+    launchFailures.push(error);
+    return false;
+  }
+  clearActiveRemote();
+  rememberSecret(DIRECT_PAIRING_KEY, link.raw);
+  return true;
+}
+
+/** The first pairing among the launch links; a broken one is reported, not hidden. */
+async function coldStartPairing(links: readonly string[]): Promise<Pairing | null> {
+  for (const raw of links) {
+    let action: LinkAction | null;
+    try {
+      action = readPairingLink(raw);
+    } catch (error) {
+      // Keep looking: one malformed URL should not hide a good one.
+      launchFailures.push(error);
+      continue;
+    }
+    if (action?.kind === "daemon") return action.pairing;
+    if (action?.kind === "direct" && (await coldStartDirect(action.raw))) return null;
   }
   return null;
+}
+
+/** A direct link the transport's decoder refused, in words. */
+export function directLinkError(): Error {
+  return new LinkError(() => i18n.t("pairing:add.errors.badDirectLink"));
 }
 
 function safeAreaStyle(): void {
@@ -253,10 +378,10 @@ function safeAreaStyle(): void {
 
   const style = document.createElement("style");
   style.dataset.rein = "mobile-safe-area";
-  // The pairing overlay follows the system light/dark preference because the
-  // Android status bar icons follow it too (MainActivity enables edge-to-edge
-  // with the platform default styles). Keeping the two in sync means the clock
-  // never disappears into the overlay background.
+  // The page behind the app follows the system light/dark preference because
+  // the Android status bar icons follow it too (MainActivity enables
+  // edge-to-edge with the platform default styles), so the clock never
+  // disappears into the background before the theme applies.
   // i18n-ignore-next-line: the CSS of a <style> element, not words
   style.textContent = `
     :root {
@@ -264,30 +389,12 @@ function safeAreaStyle(): void {
       --rein-safe-area-right: env(safe-area-inset-right, 0px);
       --rein-safe-area-bottom: env(safe-area-inset-bottom, 0px);
       --rein-safe-area-left: env(safe-area-inset-left, 0px);
-      --rein-pair-bg: #0d1017;
-      --rein-pair-fg: #f3f5f9;
-      --rein-pair-muted: #98a2b3;
-      --rein-pair-faint: #667085;
-      --rein-pair-field-bg: #141a23;
-      --rein-pair-field-border: #2b3442;
-      --rein-pair-accent: #7ee0b8;
-      --rein-pair-accent-fg: #07110c;
-      --rein-pair-error: #ff9b9b;
-      --rein-page-bg: #0d1017;
+      --rein-page-bg: oklch(0.19 0.004 260);
       color-scheme: light dark;
     }
     @media (prefers-color-scheme: light) {
       :root {
-        --rein-pair-bg: #f7f6f2;
-        --rein-pair-fg: #171a1f;
-        --rein-pair-muted: #5b6472;
-        --rein-pair-faint: #7a8493;
-        --rein-pair-field-bg: #ffffff;
-        --rein-pair-field-border: #d5d7d3;
-        --rein-pair-accent: #b45309;
-        --rein-pair-accent-fg: #ffffff;
-        --rein-pair-error: #b42318;
-        --rein-page-bg: #f7f6f2;
+        --rein-page-bg: oklch(0.995 0.0015 260);
       }
     }
     html, body { background: var(--rein-page-bg); }
@@ -305,271 +412,39 @@ function safeAreaStyle(): void {
   document.head.append(style);
 }
 
-function el<K extends keyof HTMLElementTagNameMap>(
-  tag: K,
-  text?: string,
-  style?: string,
-): HTMLElementTagNameMap[K] {
-  const node = document.createElement(tag);
-  if (text !== undefined) node.textContent = text;
-  if (style !== undefined) node.setAttribute("style", style);
-  return node;
-}
-
-/** Draws the first-launch connect form; exported so a test can word-check it. */
-export function renderConnect(initialMessage?: string): void {
-  if (document.getElementById("rein-connect")) return;
-
-  const overlay = el(
-    "div",
-    undefined,
-    [
-      "position:fixed",
-      "inset:0",
-      "z-index:2147483647",
-      "display:flex",
-      "flex-direction:column",
-      "gap:18px",
-      "box-sizing:border-box",
-      "padding:calc(env(safe-area-inset-top, 0px) + 32px) 22px calc(env(safe-area-inset-bottom, 0px) + 22px) 22px",
-      "background:var(--rein-pair-bg)",
-      "color:var(--rein-pair-fg)",
-      "font:15px/1.45 system-ui, -apple-system, sans-serif",
-      "overflow:auto",
-    ].join(";"),
-  );
-  overlay.id = "rein-connect";
-
-  const mark = el(
-    "div",
-    "rein",
-    "font:600 13px/1 ui-monospace, monospace;letter-spacing:.28em;color:var(--rein-pair-accent);text-transform:lowercase",
-  );
-  const title = el(
-    "h1",
-    i18n.t("pairing:phoneShell.title"),
-    "margin:0;font:600 30px/1.1 system-ui, sans-serif;letter-spacing:-.03em",
-  );
-  const intro = el(
-    "p",
-    i18n.t("pairing:phoneShell.intro", { command: "reind token" }),
-    "margin:0;color:var(--rein-pair-muted);max-width:34rem",
-  );
-
-  const form = el("form", undefined, "display:flex;flex-direction:column;gap:12px;max-width:34rem");
-  const daemonLabel = el(
-    "label",
-    i18n.t("pairing:phoneShell.daemonUrl"),
-    "display:flex;flex-direction:column;gap:6px;font-weight:600;font-size:13px;color:var(--rein-pair-muted)",
-  );
-  const daemonInput = el(
-    "input",
-    undefined,
-    "box-sizing:border-box;width:100%;padding:12px 14px;border-radius:10px;border:1px solid var(--rein-pair-field-border);background:var(--rein-pair-field-bg);color:var(--rein-pair-fg);font:14px/1.2 ui-monospace, monospace",
-  );
-  daemonInput.type = "text";
-  daemonInput.inputMode = "url";
-  daemonInput.autocapitalize = "off";
-  daemonInput.autocomplete = "off";
-  daemonInput.spellcheck = false;
-  daemonInput.placeholder = "ws://127.0.0.1:47800/ws";
-  daemonInput.value = "ws://127.0.0.1:47800/ws";
-  daemonLabel.append(daemonInput);
-
-  const tokenLabel = el(
-    "label",
-    i18n.t("pairing:phoneShell.accessToken"),
-    "display:flex;flex-direction:column;gap:6px;font-weight:600;font-size:13px;color:var(--rein-pair-muted)",
-  );
-  const tokenInput = el(
-    "input",
-    undefined,
-    "box-sizing:border-box;width:100%;padding:12px 14px;border-radius:10px;border:1px solid var(--rein-pair-field-border);background:var(--rein-pair-field-bg);color:var(--rein-pair-fg);font:14px/1.2 ui-monospace, monospace",
-  );
-  tokenInput.type = "password";
-  tokenInput.autocapitalize = "off";
-  tokenInput.autocomplete = "off";
-  tokenInput.spellcheck = false;
-  tokenInput.placeholder = i18n.t("pairing:phoneShell.tokenPlaceholder");
-  tokenLabel.append(tokenInput);
-
-  const actions = el("div", undefined, "display:flex;gap:10px;flex-wrap:wrap;align-items:center");
-  const connect = el(
-    "button",
-    i18n.t("pairing:phoneShell.connect"),
-    "appearance:none;border:0;border-radius:10px;padding:12px 18px;background:var(--rein-pair-accent);color:var(--rein-pair-accent-fg);font:650 14px/1 system-ui, sans-serif;cursor:pointer",
-  );
-  connect.type = "submit";
-  const scan = el(
-    "button",
-    i18n.t("pairing:phoneShell.scan"),
-    "appearance:none;border:1px solid var(--rein-pair-field-border);border-radius:10px;padding:12px 18px;background:var(--rein-pair-field-bg);color:var(--rein-pair-fg);font:650 14px/1 system-ui, sans-serif;cursor:pointer",
-  );
-  scan.type = "button";
-  actions.append(connect, scan);
-
-  const status = el(
-    "p",
-    initialMessage ?? "",
-    "margin:0;min-height:1.4em;color:var(--rein-pair-muted);font-size:13px;white-space:pre-wrap",
-  );
-
-  const hint = el(
-    "p",
-    i18n.t("pairing:phoneShell.hint", {
-      script: "scripts/mobile-android.sh run",
-      reverse: "adb reverse tcp:47800 tcp:47800",
-    }),
-    "margin:0;color:var(--rein-pair-faint);font-size:12px;max-width:34rem",
-  );
-
-  // No computer to point at yet: sign in through a rein-connect server
-  // instead. Its relay field is also where `demo.example.com` starts the demo
-  // (ADR-069), so an app reviewer gets there from this first screen.
-  const useConnect = el(
-    "button",
-    i18n.t("pairing:phoneShell.useConnect"),
-    "appearance:none;align-self:flex-start;border:0;padding:4px 0;background:none;color:var(--rein-pair-accent);font:600 14px/1.3 system-ui, sans-serif;text-decoration:underline;text-underline-offset:3px;cursor:pointer",
-  );
-  useConnect.type = "button";
-  useConnect.addEventListener("click", () => {
-    overlay.remove();
-    navigate({ kind: "placeholder", surface: "settings", path: "/settings/account" });
-  });
-
-  form.append(daemonLabel, tokenLabel, actions, status);
-  overlay.append(mark, title, intro, form, useConnect, hint);
-  document.body.append(overlay);
-  tokenInput.focus({ preventScroll: true });
-
-  let busy = false;
-  const setStatus = (message: string, error = false): void => {
-    status.textContent = message;
-    status.style.color = error ? "var(--rein-pair-error, #ff9b9b)" : "var(--rein-pair-muted)";
-  };
-
-  const apply = async (pairing: Pairing): Promise<void> => {
-    setStatus(i18n.t("pairing:phoneShell.saving"));
-    await commitPairing(pairing);
-    setStatus(i18n.t("pairing:phoneShell.connecting"));
-  };
-
-  form.addEventListener("submit", (event) => {
-    event.preventDefault();
-    if (busy) return;
-    busy = true;
-    void (async () => {
-      const raw = daemonInput.value.trim();
-      // The same field accepts a pasted pairing link. A direct QR is stored for
-      // the client bootstrap; a connect link is handed to the app behind this
-      // overlay, which is then unnecessary.
-      try {
-        if (/^rein:\/\//i.test(raw)) {
-          if (isDirectPairingUrl(raw)) {
-            setStatus(i18n.t("pairing:phoneShell.saving"));
-            // Await the backend write: the reload starts a new page whose
-            // synchronous boot read would not see this page's memory cache.
-            await setSecret(DIRECT_PAIRING_KEY, raw);
-            window.location.reload();
-            return;
-          }
-          parsePairingUrl(raw);
-          overlay.remove();
-          return;
-        }
-        await apply({
-          daemon: normaliseDaemon(raw),
-          token: tokenInput.value.trim(),
-        });
-      } catch (error) {
-        setStatus(error instanceof Error ? error.message : String(error), true);
-      } finally {
-        busy = false;
-      }
-    })();
-  });
-
-  scan.addEventListener("click", () => {
-    if (!internals || busy) return;
-    busy = true;
-    setStatus(i18n.t("pairing:phoneShell.openingCamera"));
-    void (async () => {
-      try {
-        // The barcode plugin checks instead of requesting, so the camera prompt
-        // has to come from the core permission command first.
-        await internals.invoke("plugin:barcode-scanner|request_permissions");
-        const result = await internals.invoke<ScanResult>("plugin:barcode-scanner|scan", {
-          windowed: true,
-          formats: ["QR_CODE"],
-        });
-        const scanned = result.content.trim();
-        // A direct QR carries a one-time PSK and an endpoint, not a token, so
-        // it goes to the same secret store `?pair=` uses and the page reloads.
-        if (isDirectPairingUrl(scanned)) {
-          setStatus(i18n.t("pairing:phoneShell.saving"));
-          await setSecret(DIRECT_PAIRING_KEY, scanned);
-          window.location.reload();
-          return;
-        }
-        const pairing = parsePairingUrl(scanned);
-        if (pairing) {
-          await apply(pairing);
-          return;
-        }
-        // A connect/OIDC link was handed to the app behind this overlay.
-        if (/^rein:\/\//i.test(scanned)) {
-          overlay.remove();
-          return;
-        }
-        throw new Error(i18n.t("pairing:errors.notPairingLink"));
-      } catch (error) {
-        setStatus(
-          joinSentences([describeError(error), i18n.t("pairing:phoneShell.typeInstead")]),
-          true,
-        );
-      } finally {
-        busy = false;
-      }
-    })();
-  });
-}
-
-async function boot(languageReady: Promise<unknown>): Promise<void> {
+async function boot(): Promise<void> {
   safeAreaStyle();
-  // A tapped alert that cold-started the app names a thread; pair first only
-  // when there is no stored daemon to open it on. `watchDeepLinks` ran first,
-  // so the link this reads is handled like any other tap.
-  await coldStartThread();
+  // The links that opened the app, each acted on once, across reloads and
+  // restored processes (`deliveredLinks.ts`).
+  const links = await launchLinks();
+  // A tapped alert that cold-started the app names a thread; `watchDeepLinks`
+  // ran first, so the link this reads is handled like any other tap.
+  coldStartThread(links);
   await openPendingPushTap();
 
-  // Demo mode (ADR-069) runs on sample data: no pairing is read, stored or
-  // asked for, so nothing from it can reach the real session.
+  // Demo mode (ADR-069) runs on sample data: no pairing is read or stored, so
+  // nothing from it can reach the real session.
   if (isDemoMode()) return;
 
   // 1. A warm link or a cold-start intent wins over stored state: the person
   //    just chose to pair with a specific daemon.
-  const linked = (await coldStartPairing()) ?? currentQueryPairing();
+  const linked = (await coldStartPairing(links)) ?? currentQueryPairing();
   if (linked) {
-    await commitPairing(linked);
+    await adoptDaemonLink(linked);
     return;
   }
 
-  // 2. A direct QR has no daemon token: `parsePairingUrl` stored the pairing
-  //    URI, and the client bootstrap consumes it. Keep the connect form out of
-  //    the way while the Noise transport pairs.
+  // 2. A direct QR has no daemon token: `coldStartDirect` stored the pairing
+  //    URI, and the client bootstrap consumes it.
   if (peekSecret(DIRECT_PAIRING_KEY)) return;
 
-  // 3. Nothing in the URL: reuse the Keystore pairing without a UI detour.
+  // 3. Nothing in the URL: reuse the Keystore pairing.
   const stored = await readStoredPairing();
-  if (stored) {
-    await commitPairing(stored);
-    return;
-  }
+  if (stored) await commitPairing(stored);
 
-  // 4. First launch on this device. The form is drawn once, outside React,
-  //    so it waits for the saved language's catalogue before it is worded.
-  await languageReady;
-  renderConnect();
+  // Otherwise the app opens on home. A rein-connect machine reconnects there
+  // on its own; with nothing at all, home says "No computer connected" and
+  // offers Add a computer (ADR-083). No screen is drawn in front of React.
 }
 
 /**
@@ -578,23 +453,34 @@ async function boot(languageReady: Promise<unknown>): Promise<void> {
  * Every shell loads its secret store first: `readBootConfig()` is synchronous
  * and needs the daemon token from the cache. On a mobile shell this also
  * consumes a cold-start pairing/deep link and repaints the safe-area CSS.
- * `languageReady` settles once the saved language's catalogue is loaded; the
- * first-launch connect form waits for it, because it is drawn outside React
- * and never re-renders on a language change.
  */
-export async function preparePlatform(
-  languageReady: Promise<unknown> = Promise.resolve(),
-): Promise<void> {
+export async function preparePlatform(): Promise<void> {
   await prepareSecrets();
   if (!isMobileShell) return;
   watchDeepLinks();
-  await boot(languageReady);
+  await boot();
+}
+
+/** A link that could not be used says why; the app behind it carries on. */
+function linkFailed(error: unknown): void {
+  pushToast({
+    variant: "error",
+    title: i18n.t("pairing:add.errors.linkFailed"),
+    description: linkErrorText(error),
+  });
 }
 
 function watchDeepLinks(): void {
   window.addEventListener("rein-deep-link", (event) => {
     const detail = (event as CustomEvent<unknown>).detail;
     if (!Array.isArray(detail)) return;
+    // A warm link is a delivery the person just made, so it is always acted
+    // on, even one seen before. The plugin now answers `getCurrent` with it
+    // too; recorded here, the next start does not act on it again.
+    markDelivered(
+      detail.filter((raw): raw is string => typeof raw === "string"),
+      isDurableLink,
+    );
     for (const raw of detail) {
       if (typeof raw !== "string") continue;
       try {
@@ -605,21 +491,21 @@ function watchDeepLinks(): void {
         }
         // The demo stores no pairing; leaving it is the way to pair for real.
         if (isDemoMode()) continue;
-        const pairing = parsePairingUrl(raw);
-        if (pairing) {
-          void commitPairing(pairing).catch((error: unknown) => {
-            renderConnect(error instanceof Error ? error.message : String(error));
-          });
+        // Sign-in callbacks and rein-connect links are handed to the remote
+        // store inside `readPairingLink`. A direct pairing goes to Add a
+        // computer's hand-off, which decodes it before anything changes; a
+        // daemon URL and token are committed here.
+        const action = readPairingLink(raw);
+        if (action?.kind === "direct") {
+          window.dispatchEvent(new CustomEvent("rein-direct-pair", { detail: action.raw }));
           return;
         }
-        // A direct pairing URI is already stored; the app behind the first-run
-        // form can connect without it.
-        if (peekSecret(DIRECT_PAIRING_KEY)) {
-          document.getElementById("rein-connect")?.remove();
+        if (action?.kind === "daemon") {
+          void adoptDaemonLink(action.pairing).catch(linkFailed);
           return;
         }
       } catch (error) {
-        renderConnect(error instanceof Error ? error.message : String(error));
+        linkFailed(error);
         return;
       }
     }

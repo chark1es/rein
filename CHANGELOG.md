@@ -5,6 +5,15 @@ All notable changes to rein are recorded here. The format follows
 
 ## Unreleased
 
+### Changed
+
+- **The phone app opens on home, like T3 Code's.** It no longer asks for a daemon URL and access
+  token on every launch: a phone with a rein-connect computer reconnects in place, and one with
+  nothing set up says **No computer connected** with **Add a computer**. That screen puts
+  rein-connect first (pick a computer; none is picked for you), then a QR code, then a pasted link
+  or typed code. The daemon URL form is now in debug builds only, under **Connect by URL**
+  (ADR-083). Demo mode starts from Add a computer → Server → `demo.example.com`.
+
 ### Fixed
 
 - **Tool calls look like T3 Code's.** A running call no longer uses the agent's thinking orb: its

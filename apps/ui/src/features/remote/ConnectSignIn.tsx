@@ -17,11 +17,11 @@ import type { ProviderInfo } from "@/gen";
 import { useNow } from "@/hooks/use-now";
 import { rememberNeighbours } from "@/lib/focus";
 import { i18n } from "@/lib/i18n";
-import { listProviders } from "./connect";
 import { QrCode } from "./QrCode";
 import { remoteErrorText } from "./remoteError";
 import {
   cancelLogin,
+  connectProviders,
   DEFAULT_CONNECT_URL,
   type DeviceCodeLogin,
   type RemoteBusy,
@@ -31,7 +31,7 @@ import {
   useRemote,
 } from "./remoteStore";
 
-function relayHost(url: string): string {
+export function relayHost(url: string): string {
   try {
     return new URL(url).host;
   } catch {
@@ -46,30 +46,24 @@ export function busyText(busy: RemoteBusy): string {
     : i18n.t(`settings:connect.busy.${busy.kind}`);
 }
 
-function providerLabel(provider: ProviderInfo): string {
+export function providerLabel(provider: ProviderInfo): string {
   return provider.display_name || provider.id;
 }
 
 /**
- * Connect sign-in: choose a deployment, then use OIDC or a device code.
- *
- * The browser redirect and the apps' `rein://callback` deep link both
- * resolve back into `remoteStore`, so this form never handles a token.
+ * The relay's sign-in providers, probed when the relay changes and again on
+ * `retry`. An unreachable relay leaves the list empty with its error.
  */
-export function ConnectSignIn() {
-  const { t } = useTranslation(["settings", "common"]);
-  const phase = useRemote((state) => state.phase);
-  const connectUrl = useRemote((state) => state.connectUrl);
-  const busy = useRemote((state) => state.busy);
-  const error = useRemote((state) => state.error);
-  const login = useRemote((state) => state.login);
-  const [draftUrl, setDraftUrl] = useState(connectUrl);
+export function useConnectProviders(connectUrl: string): {
+  providers: ProviderInfo[];
+  providersError: string | null;
+  probing: boolean;
+  retry: () => void;
+} {
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
   const [providersError, setProvidersError] = useState<string | null>(null);
   const [probing, setProbing] = useState(false);
   const [attempt, setAttempt] = useState(0);
-
-  useEffect(() => setDraftUrl(connectUrl), [connectUrl]);
 
   // `attempt` is not read in the effect: bumping it re-probes on Retry.
   // biome-ignore lint/correctness/useExhaustiveDependencies: attempt only re-runs the probe
@@ -77,7 +71,7 @@ export function ConnectSignIn() {
     let cancelled = false;
     setProbing(true);
     setProvidersError(null);
-    listProviders(connectUrl)
+    connectProviders(connectUrl)
       .then((list) => {
         if (!cancelled) setProviders(list);
       })
@@ -94,6 +88,27 @@ export function ConnectSignIn() {
       cancelled = true;
     };
   }, [connectUrl, attempt]);
+
+  return { providers, providersError, probing, retry: () => setAttempt((count) => count + 1) };
+}
+
+/**
+ * Connect sign-in: choose a deployment, then use OIDC or a device code.
+ *
+ * The browser redirect and the apps' `rein://callback` deep link both
+ * resolve back into `remoteStore`, so this form never handles a token.
+ */
+export function ConnectSignIn() {
+  const { t } = useTranslation(["settings", "common"]);
+  const phase = useRemote((state) => state.phase);
+  const connectUrl = useRemote((state) => state.connectUrl);
+  const busy = useRemote((state) => state.busy);
+  const error = useRemote((state) => state.error);
+  const login = useRemote((state) => state.login);
+  const [draftUrl, setDraftUrl] = useState(connectUrl);
+  const { providers, providersError, probing, retry } = useConnectProviders(connectUrl);
+
+  useEffect(() => setDraftUrl(connectUrl), [connectUrl]);
 
   const primary = providers[0];
   const signingIn = phase === "signing_in" || busy !== null;
@@ -156,12 +171,7 @@ export function ConnectSignIn() {
                   </CollapsiblePanel>
                 </Collapsible>
               </div>
-              <button
-                type="button"
-                className="q-btn secondary"
-                disabled={probing}
-                onClick={() => setAttempt((count) => count + 1)}
-              >
+              <button type="button" className="q-btn secondary" disabled={probing} onClick={retry}>
                 {probing ? t("connect.retrying") : t("common:retry")}
               </button>
             </div>
@@ -257,7 +267,13 @@ function ExpiryCountdown({ expiresAt }: { expiresAt: number }) {
  * what the app is waiting for. The QR opens the provider's approval page with
  * the code filled in, so a phone that is already signed in approves in a tap.
  */
-function DeviceCodePanel({ login, busy }: { login: DeviceCodeLogin; busy: RemoteBusy | null }) {
+export function DeviceCodePanel({
+  login,
+  busy,
+}: {
+  login: DeviceCodeLogin;
+  busy: RemoteBusy | null;
+}) {
   const { t } = useTranslation(["settings", "common"]);
   const [copied, setCopied] = useState(false);
   const approvalUrl = login.verificationUriComplete ?? login.verificationUri;

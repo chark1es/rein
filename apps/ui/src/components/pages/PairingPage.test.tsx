@@ -1,12 +1,13 @@
 // @vitest-environment jsdom
 
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/lib/store/appStore", () => ({ navigate: vi.fn() }));
 
 import { pairMachine, remoteStore } from "@/features/remote/remoteStore";
 import { i18n, setLocalePreference } from "@/lib/i18n";
+import { navigate } from "@/lib/store/appStore";
 
 import { PairingPage } from "./PairingPage";
 
@@ -27,6 +28,7 @@ function sasState(waiting: boolean) {
       machineName: "atlas",
       method: "qr",
       waiting,
+      attempt: 1,
       active: {
         connectUrl: "https://relay.test",
         machineId: "machine-atlas",
@@ -39,6 +41,29 @@ function sasState(waiting: boolean) {
     },
   });
 }
+
+describe("Back from the code check (ADR-083)", () => {
+  it("leaves without deciding anything: the code stays pending and nothing is revoked", () => {
+    sasState(false);
+    const pending = remoteStore.getState().sasConfirm;
+    // Opened by a link, with nothing behind it in this page's history.
+    window.history.replaceState(null, "", "/pairing");
+    render(<PairingPage />);
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    expect(navigate).toHaveBeenCalledWith(
+      { kind: "placeholder", surface: "add", path: "/add" },
+      { replace: true },
+    );
+    expect(remoteStore.getState().sasConfirm).toBe(pending);
+    expect(remoteStore.getState().error).toBeNull();
+  });
+
+  it("is there while the host decides too", () => {
+    sasState(true);
+    render(<PairingPage />);
+    expect(screen.getByRole("button", { name: "Back" })).toBeTruthy();
+  });
+});
 
 describe("Pairing page", () => {
   it("reads the same in English as before", () => {
@@ -77,7 +102,7 @@ describe("Pairing page", () => {
     // Signed out, so the claim stops at once and keeps the link for the page.
     await act(async () => {
       await pairMachine(
-        `rein://pair?c=https://relay.test&m=atlas&k=bW9jay1ub2lzZQ&p=view,terminal&e=${expires}`,
+        `rein://pair?c=https://relay.test&m=atlas&k=bW9jay1ub2lzZS1rZXktZm9yLWRlbW8tcGFpcmluZyE&p=view,terminal&e=${expires}`,
       );
     });
     render(<PairingPage />);
@@ -104,7 +129,7 @@ describe("Pairing page", () => {
     // Signed out, so the claim stops at once with an error for the page.
     await act(async () => {
       await pairMachine(
-        `rein://pair?c=https://relay.test&m=atlas&k=bW9jay1ub2lzZQ&p=view&e=${expires}`,
+        `rein://pair?c=https://relay.test&m=atlas&k=bW9jay1ub2lzZS1rZXktZm9yLWRlbW8tcGFpcmluZyE&p=view&e=${expires}`,
       );
     });
     // The store keeps the kind, not the words of the language that was active.

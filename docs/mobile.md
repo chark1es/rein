@@ -13,17 +13,28 @@ cannot do on its own:
 | Android back button | `MainActivity` maps back onto WebView history, which the React router already owns |
 | Edge-to-edge | `enableEdgeToEdge()` + `windowLayoutInDisplayCutoutMode=shortEdges` + `viewport-fit=cover`; the UI can read `env(safe-area-inset-*)` (also exposed as `--rein-safe-area-*`) |
 | Cleartext dev traffic | Noise end-to-end encryption with the daemon key pinned; the release network security config and iOS ATS allow ws:// to LAN, `.local`, MagicDNS and CGNAT/Tailscale candidates (see below) |
-| Pairing screen | `apps/ui/src/lib/platform/mobile.ts`, the only mobile branch in the shared UI |
+| First run | Home's **No computer connected** state and the **Add a computer** screen (`apps/ui/src/features/remote/AddComputerPage.tsx`); `apps/ui/src/lib/platform/mobile.ts` consumes deep links and secrets before React mounts (ADR-083) |
 
 Notifications are not sent by the mobile build yet. Settings → Notifications says so instead of
 showing switches that would do nothing; the desktop app and the browser send them through the
 Tauri notification plugin and the Web Notification API. Wiring the same choices to Android and
 iOS needs the notification plugin and its platform permission flow, which is a later pass.
 
-The pairing screen is a small DOM overlay rather than a React route because the UI is a pure view
-over the daemon and its first screen assumes it already knows where the daemon is. The adapter
-runs before React and only activates inside a Tauri mobile WebView (`__TAURI_INTERNALS__` plus a
-mobile user-agent), so desktop and browser builds are unchanged.
+The phone opens on its thread list every time, the way T3 Code's app does (ADR-083). There is no
+setup screen in front of it:
+
+- A phone with a rein-connect computer in use, a direct LAN/Tailscale pairing or a stored daemon
+  pairing goes straight to home. The transport reconnects on its own, and one quiet line under the
+  title says what it is doing: "Connecting to atlas", "Reconnecting to atlas", or "Can't reach
+  atlas" with **Reconnect**.
+- A phone with none of them shows **No computer connected** on home, one sentence and **Add a
+  computer**. No socket is opened, and nothing calls it offline or an error.
+
+`apps/ui/src/lib/platform/phoneStart.ts` makes that decision from the boot configuration, and
+`apps/ui/src/lib/platform/mobile.ts` runs before React to consume deep links and load the secret
+store. Both only act inside a Tauri mobile WebView (`__TAURI_INTERNALS__` plus a mobile
+user-agent), so desktop and browser builds are unchanged. In development, `?shell=phone` makes a
+browser stand in for the phone app.
 
 ## Why the Android build runs in WSL
 
@@ -148,39 +159,129 @@ test instead of quietly breaking direct mobile access.
 
 ## Pairing
 
-The app needs two values: a WebSocket URL and the daemon's 256-bit access token
-(`reind token`). They can arrive through any of these paths:
+**Add a computer** (home's empty state, or Settings → Hosts → **Add a computer**) offers three
+ways in, in this order, as T3 Code's Add environment screen does. Tailscale is not a separate
+choice: a computer is reached over its LAN or tailnet address whenever it can be.
+
+1. **rein-connect.** Sign in (the provider opens in the system browser and returns through
+   `rein://callback`, as on the desktop app), then tap the computer this phone should use. The
+   account's computers are listed with their status, and none is picked for you, even when there
+   is only one. A computer signed in to rein-connect is reached directly or over Tailscale when it
+   can be and through the relay otherwise (`direct < tailscale < relay`, see `transport.md`). The
+   **Server** row changes the relay before sign-in. A computer on the account that this phone was
+   never paired with reads **Not paired with this phone**: rein-connect only opens sessions to
+   paired devices. Tapping it says how to pair: run `reind pair` on that computer, then scan its
+   QR code or type its code (steps 2 and 3), compare the code, and approve the phone on the
+   computer. If rein-connect cannot say whether this phone is paired with a computer, nothing is
+   saved: the screen reads **Couldn't check {name}** and offers the same pairing steps and
+   **Retry**. The computer in use reads **In use** in green only while it is connected. If you
+   opened a pairing link before signing in, it is kept, and after sign-in this section offers
+   **Continue**; a sign-in that fails meanwhile still says why.
+2. **Scan a QR code.** Accepts the QR a computer shows under Settings → Hosts → **Pair through
+   relay** (`rein://pair?c=&m=`, which needs rein-connect sign-in and ends on the code check), the
+   QR `reind pair --direct` prints for a LAN or tailnet computer (`rein://pair?e=&d=&p=`, no account
+   needed), and in debug builds a daemon-token link. The camera opens behind a frame with a
+   **Cancel** button; cancelling just closes it. If the camera permission was refused (on Android,
+   the first **Don't allow** as well as a lasting one), the screen says so and offers **Open
+   Settings**.
+3. **Paste a link or type a code.** One field: a `rein://` link is handled like a scan, and the
+   8-character code under a rein-connect QR (`ABCD-EFGH`) is claimed with your rein-connect
+   session, so it asks you to sign in first when you have not.
+
+Every link and code is decoded in full before anything changes: a rein-connect QR whose daemon
+key is cut short, or a direct link whose keys the transport's own decoder (`parse_pairing`)
+refuses or whose address it could never dial, is reported and leaves the computer in use, any
+pairing and any token as they were. A direct link has one gate, `readDirectLink` in
+`lib/platform/mobile.ts`, for cold and warm links, scans and pastes alike, and storing a direct
+pairing takes only the value it returns.
+
+A claim opens the code check (`/pairing`) once. Its **Back** only leaves: the code stays pending,
+nothing is revoked, and Add a computer shows **Finish pairing with {name}** with **Compare code**
+and **Not now** (nothing is saved or revoked, and the computer stays unusable; see below). Once
+you confirm the code, the computer is saved and waits for the host's approval; Back still leaves,
+and the note reads **Waiting for {name}**. Only a completed handshake with that computer ends the
+wait: if you pick another computer meanwhile, it ends quietly, and nothing is reported as paired.
+
+Claiming a pairing links the phone on the relay before the code is compared, so the phone
+keeps its own list of the computers whose code it compared (`rein.remote.verified`, with each
+daemon's key; no secrets) and uses a rein-connect computer only when it is on that list with the
+key it publishes now. **They match** adds the computer; revoking the phone empties the list. Any
+other computer (a claim still on its way or whose answer was lost, one set aside with **Not
+now**, a retried QR, a host that changed its key) is not used: picking it from any list reopens
+its code check when this session still has it open, and otherwise says to compare the code first
+and offers to pair again. Its row on Add a computer reads **Code not compared yet**, and **Not
+now** only hides the reminder note. Open checks last until the app reloads or restarts; the list
+lasts. The first time a phone runs this version it starts the list from the computers it was
+already linked to, so pairings made with earlier versions keep working; a pairing started before
+that list exists waits for it. The demo never writes the list.
+Starting another pairing ends the previous check at once: an approval that lands afterwards says
+nothing and leaves you where you are, and **They match** on that older check saves nothing until
+you open it again.
+
+Once a computer is set, the app goes back to home, where the line under the title shows it
+connecting. Picking a computer and a direct pairing rebuild the client in place, with no page
+reload. In demo mode, direct pairings and **Connect by URL** are refused: the demo keeps
+nothing, and pairings live in the Keychain or Keystore.
+
+**Connect by URL** (a daemon URL plus the token `reind token` prints) appears under the same
+screen only in debug builds: `bun run dev`, and the debug APKs `scripts/mobile-android.sh build`
+makes with `VITE_REIN_DEV_CONNECT=1`. Release builds never show it and refuse a daemon link
+pasted or scanned there.
+
+The emulator workflow still launches with a deep link, which every build accepts:
 
 ```text
-rein://connect?daemon=ws%3A%2F%2F127.0.0.1%3A47800%2Fws&token=<token>
-rein://pair?daemon=...&token=...
+rein://connect?daemon=ws%3A%2F%2F127.0.0.1%3A47800%2Fws&token=<token>&launch=<time>
 ```
+
+The script adds a `launch` value the app ignores, so each run's link is new (see below).
 
 - Cold start: `am start -a android.intent.action.VIEW -d 'rein://connect?…' dev.spwnd.rein` (what
   the script does).
 - Warm start: the deep-link plugin delivers the URL; the shell forwards it to the WebView as a
-  `rein-deep-link` DOM event.
-- Typed or scanned in the pairing screen.
+  `rein-deep-link` DOM event. A link that cannot be used is reported in a toast, cold or warm
+  (a cold-start failure waits until the app is up to show it).
 - Reused from the Android Keystore on later launches.
+
+Each launch link is acted on once. The plugin keeps answering `getCurrent` with the launching
+link (and on Android with each newer one) for as long as the activity lives, and a reload, such as
+leaving demo mode, does not end it; nor does Android killing the process, since reopening the app
+from Recents recreates the activity from the intent that first opened it. So boot passes the links
+it reads from the shell through `lib/platform/deliveredLinks.ts`, which drops the ones already
+delivered. It keeps fingerprints, never links (they carry secrets, ADR-038), the newest 20: links
+that change stored state (pairings, sign-in callbacks) in `localStorage`, which outlives the
+process, and thread links in `sessionStorage`, so a reload does not reopen a thread but a later
+alert for the same thread, tapped after the app was closed, still does. A reload or a restored
+process therefore never retries a burned direct-pairing secret or puts back a computer the person
+has since replaced. A link delivered while the app runs (`rein-deep-link`) is a fresh choice: it is
+always acted on, even one seen before, and recorded so the next start does not act on it again.
+
+In a release build, a computer in use (a rein-connect machine or a direct pairing) keeps
+precedence over a daemon link, so a link another app opens cannot move the phone. The daemon is
+stored and is used only once the phone has neither: disconnecting a rein-connect machine lets it
+through, but a stored direct pairing keeps precedence, and a release build has no way to forget
+one, so there the link stays unused. In a debug build the link is the
+emulator script's launch, so like **Connect by URL** it replaces both.
 
 The token is not kept in the URL: the adapter writes it to the platform secret store (Android
 Keystore / iOS Keychain behind `secret_*`) and rewrites the URL with only the non-secret
 `?daemon=`. A `?token=` bootstrap value is consumed on boot and stripped from the address bar;
 legacy `localStorage` copies are migrated and deleted (ADR-041). OIDC callbacks are registered
-under the same scheme and forwarded to the remote store; the app always signs in with
-`rein://callback`, as the desktop app does. Sign-in opens the provider in the system browser through the opener plugin, so the
-webview keeps the app bundle and the deep link returns the authorization code.
+under the same scheme and forwarded to the remote store. A direct pairing link is kept in the
+secret store until the Noise transport pairs and pins the daemon key.
 
 ### QR format
 
-A pairing QR is just the deep link, for example:
+A pairing QR is the deep link itself. The three shapes:
 
 ```text
-rein://connect?daemon=ws%3A%2F%2F10.0.2.2%3A47800%2Fws&token=<token>
+rein://pair?c=<relay>&m=<machine>&k=<daemon key>&p=<scopes>&e=<expiry>   rein-connect
+rein://pair?e=<endpoint>&d=<daemon key>&p=<one-time secret>                direct (reind pair --direct)
+rein://connect?daemon=<ws url>&token=<token>                              daemon (debug builds only)
 ```
 
-The scanner accepts QR codes only and repopulates the same form, so a scanned link is never
-trusted differently from a typed one.
+The scanner accepts QR codes only and hands the text to the same parser as the paste field, so a
+scanned link is never trusted differently from a typed one.
 
 ## Demo mode (app review)
 
@@ -191,9 +292,9 @@ registration.
 
 To enter it from a fresh install:
 
-1. On **Connect this phone**, tap **Use a rein-connect server**. The **Account & relay**
-   settings page opens.
-2. In the **Relay** field, replace the URL with `demo.example.com` and tap **Use**.
+1. On home (**No computer connected**), tap **Add a computer**.
+2. Under **rein-connect**, tap **Change** on the **Server** row, replace the URL with
+   `demo.example.com` and tap **Use**.
 
 The app restarts signed in as **Demo reviewer** (`demo@example.com`) with one online computer
 (`atlas`), one project (`demo-app`) and five sample threads. Sending a message gets a streamed
@@ -203,7 +304,7 @@ names that relay, or `?connect=demo.example.com` in a browser, starts the demo t
 
 A **Demo mode** strip stays at the top of every screen. **Exit demo** (or **Sign out** in
 Settings → Account & relay) restarts the app where it was before: the relay URL that was in
-the field, and the first-run **Connect this phone** screen on a fresh install. Entering the
+the field, and home's **No computer connected** on a fresh install. Entering the
 demo saves a copy of the app's local storage, and leaving it puts that copy back, so drafts,
 layout and anything else the demo wrote are gone. The demo never reads or writes the secret
 store. Device notifications say "Not available in demo mode." and their switch is off;

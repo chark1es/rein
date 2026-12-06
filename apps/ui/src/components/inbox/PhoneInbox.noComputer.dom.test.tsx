@@ -1,0 +1,77 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, beforeAll, describe, expect, it } from "vitest";
+
+import { getState, store } from "@/lib/store/appStore";
+import { installPopupStubs } from "@/test/popups";
+import { PhoneInbox } from "./PhoneInbox";
+
+const initial = getState();
+
+beforeAll(installPopupStubs);
+afterEach(() => {
+  cleanup();
+  store.setState(initial);
+});
+
+describe("the phone home with no computer (ADR-083)", () => {
+  it("is an empty state with one way forward, not an error", () => {
+    store.setState({
+      ...getState(),
+      noComputer: true,
+      loadingThreads: false,
+      connection: { ...getState().connection, status: "offline" },
+      ui: { ...getState().ui, route: { kind: "inbox" } },
+    });
+    render(<PhoneInbox />);
+
+    expect(screen.getByRole("heading", { name: "No computer connected" })).toBeTruthy();
+    expect(
+      screen.getByText(
+        "Add a computer to see its threads here and start new ones from this phone.",
+      ),
+    ).toBeTruthy();
+    // Not paired is not offline: no status line, no Reconnect, no alert.
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Reconnect" })).toBeNull();
+    // Nothing to start a thread on yet.
+    expect(screen.queryByRole("button", { name: "New thread" })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Add a computer" }));
+    expect(getState().ui.route).toEqual({ kind: "placeholder", surface: "add", path: "/add" });
+  });
+
+  it("says which computer it is reconnecting to once one is set", () => {
+    store.setState({
+      ...getState(),
+      noComputer: false,
+      loadingThreads: false,
+      localHostId: "host_atlas",
+      hosts: {
+        host_atlas: {
+          host_id: "host_atlas",
+          name: "atlas",
+        } as ReturnType<typeof getState>["hosts"][string],
+      },
+      connection: { ...getState().connection, status: "degraded", attempt: 2 },
+      ui: { ...getState().ui, route: { kind: "inbox" } },
+    });
+    render(<PhoneInbox />);
+    expect(screen.getByRole("status").textContent).toBe("Reconnecting to atlas");
+    expect(screen.queryByRole("heading", { name: "No computer connected" })).toBeNull();
+  });
+
+  it("offers Reconnect once the client stopped retrying", () => {
+    store.setState({
+      ...getState(),
+      noComputer: false,
+      loadingThreads: false,
+      connection: { ...getState().connection, status: "offline" },
+      ui: { ...getState().ui, route: { kind: "inbox" } },
+    });
+    render(<PhoneInbox />);
+    expect(screen.getByRole("status").textContent).toContain("Can't reach your computer");
+    expect(screen.getByRole("button", { name: "Reconnect" })).toBeTruthy();
+  });
+});
