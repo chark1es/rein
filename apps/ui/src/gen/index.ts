@@ -241,6 +241,7 @@ export type * from "./MemoryThreadView";
 export type * from "./MemoryTier";
 export type * from "./MemoryVerification";
 export type * from "./MessageRole";
+export type * from "./ModelMergeChange";
 export type * from "./ModelPriceOverride";
 export type * from "./OutsideAgentLevel";
 export type * from "./OutsideAgentSettings";

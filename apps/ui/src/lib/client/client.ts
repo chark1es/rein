@@ -53,8 +53,12 @@ const USAGE_HIDDEN_MODEL_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set(
   "set_hidden_usage_models",
 ]);
 
-/** Requests only a daemon that reports `hello.memory` understands (ADR-084). */
+/** Requests only a daemon that reports `hello.memory` understands (ADR-085). */
 const MEMORY_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set(["memory"]);
+/** Requests only a daemon that reports `hello.usage_model_merges` understands. */
+const USAGE_MODEL_MERGE_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set([
+  "set_usage_model_merges",
+]);
 
 type ResponseOfRest<T extends ClientRequest["type"]> = T extends "hello" | "list_harness_models"
   ? Extract<ResponseBody, { type: T extends "hello" ? "hello" : "harness_models" }>
@@ -447,6 +451,8 @@ export type ResponseOf<T extends ClientRequest["type"]> = T extends "memory"
                   ? Extract<ResponseBody, { type: "account_limits_settings" }>
                   : T extends "get_usage_prices" | "set_usage_prices" | "set_hidden_usage_models"
                     ? Extract<ResponseBody, { type: "usage_prices" }>
+                    : T extends "set_usage_model_merges"
+                      ? Extract<ResponseBody, { type: "usage_model_merges" }>
                     : T extends "get_agent_alert_settings" | "set_agent_alert_settings"
                       ? Extract<ResponseBody, { type: "agent_alert_settings" }>
                       : T extends "get_thread_lifecycle_settings" | "set_thread_lifecycle_settings"
@@ -653,6 +659,8 @@ export class ReinClient {
   private usageHiddenModelsSupported = false;
   /** Whether the daemon speaks the memory protocol (`hello.memory`). */
   private memorySupported = false;
+  /** Whether the daemon merges usage models (`hello.usage_model_merges`). */
+  private usageModelMergesSupported = false;
   private snapshot: ConnectionSnapshot;
   private readonly transportFactory: (context: {
     url: string;
@@ -815,6 +823,8 @@ export class ReinClient {
     }
     if (MEMORY_REQUESTS.has(body.type) && !this.memorySupported) {
       throw new ReinRequestError(clientProto("unsupported", "memoryUnsupported"));
+    if (USAGE_MODEL_MERGE_REQUESTS.has(body.type) && !this.usageModelMergesSupported) {
+      throw new ReinRequestError(clientProto("unsupported", "usageModelMergesUnsupported"));
     }
     try {
       return await this.dispatch(body, { timeoutMs: Math.max(1, deadline - Date.now()) });
@@ -996,6 +1006,7 @@ export class ReinClient {
       this.usagePricesSupported = hello.usage_prices ?? false;
       this.usageHiddenModelsSupported = hello.usage_hidden_models ?? false;
       this.memorySupported = hello.memory ?? false;
+      this.usageModelMergesSupported = hello.usage_model_merges ?? false;
 
       const reconnected = this.everReady;
       this.everReady = true;

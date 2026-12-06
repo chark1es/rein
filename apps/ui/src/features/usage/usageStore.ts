@@ -7,6 +7,7 @@ import type {
   FailoverOptions,
   LimitStatus,
   LimitsReport,
+  ModelMergeChange,
   ModelPriceOverride,
   ProtoError,
   Resets,
@@ -21,6 +22,7 @@ import type {
 } from "@/gen";
 import { clientSource, toProtoError } from "@/lib/client/errors";
 import { onAccountLimitsFrame, onProxyFrame, onUsageFrame } from "@/lib/client/frames";
+import { trimModelId } from "@/lib/model-id";
 import {
   applyLimitObservation,
   applyResumeSchedule,
@@ -66,6 +68,11 @@ export type UsageQuery = {
 export type UsageState = {
   query: UsageQuery;
   report: UsageReport | null;
+  /**
+   * The client the report on screen was read through. Row actions are bound
+   * to it, so a change offered from one machine's rows never reaches another.
+   */
+  reportGeneration: number;
   reportLoading: boolean;
   reportError: ProtoError | null;
   limits: LimitsReport | null;
@@ -145,6 +152,7 @@ function initialState(): UsageState {
       metric: "tokens",
     },
     report: null,
+    reportGeneration: 0,
     reportLoading: false,
     reportError: null,
     limits: null,
@@ -198,6 +206,12 @@ let hiddenSeq = 0;
 let hiddenApplied = 0;
 /** Which hide or show last set each model's pending value. */
 const hiddenOwner = new Map<string, number>();
+/** Moves on with every merge change sent. */
+let mergeSeq = 0;
+/** The newest merge change whose answer is on screen. */
+let mergeApplied = 0;
+/** Merge changes sent and not yet answered. */
+let mergesInFlight = 0;
 /**
  * Work tied to the client that started it (an Undo offered for its hide);
  * each runs once when that client is replaced, and is then forgotten.
@@ -254,7 +268,14 @@ function forgetAccountLimits(): void {
   savesInFlight = 0;
   configRevision = 0;
   reconnectedSinceReport = false;
+  // The Activity report describes the machine left behind: its rows (and
+  // the actions they offer) go, and a read still in flight is dropped.
+  reportRequest += 1;
+  reportAgainAfterLoad = false;
   patch({
+    report: null,
+    reportLoading: false,
+    reportError: null,
     accountLimits: null,
     accountLimitsLoading: false,
     accountLimitsError: null,
@@ -274,9 +295,12 @@ function forgetAccountLimits(): void {
   });
   hiddenOwner.clear();
   hiddenApplied = hiddenSeq;
+  mergeApplied = mergeSeq;
+  mergesInFlight = 0;
   const replaced = [...clientReplaced];
   clientReplaced.clear();
   for (const listener of replaced) listener();
+  if (usagePagesOpen > 0 && state.query.view === "activity") void loadUsage();
 }
 
 /** How many Usage pages are on screen; a proxy edit re-reads the Limits view only while one is. */
@@ -451,6 +475,7 @@ export async function loadUsage(options: { quiet?: boolean } = {}): Promise<void
   // its loading state like any first load.
   const quiet = options.quiet === true && state.report !== null;
   const request = ++reportRequest;
+  const generation = clientGeneration;
   if (!quiet) patch({ reportLoading: true, reportError: null });
   const query = state.query;
   try {
@@ -463,16 +488,27 @@ export async function loadUsage(options: { quiet?: boolean } = {}): Promise<void
       bucket: bucketFor(query.range),
       series_group_by: query.groupBy,
       include_children: query.scope === "thread",
+      // Models merged into one row are counted there by the daemon, so a
+      // merged row's means are over every member's turns. Totals never change.
+      merge_models: query.groupBy === "model",
     });
-    if (response.type !== "usage_report" || request !== reportRequest) return;
+    if (
+      response.type !== "usage_report" ||
+      request !== reportRequest ||
+      generation !== clientGeneration
+    ) {
+      return;
+    }
     patch({
       report: response.report,
+      reportGeneration: generation,
       reportLoading: false,
       reportError: null,
       lastLoadedAt: Date.now(),
     });
+    rereadStaleMerges(response.report);
   } catch (error) {
-    if (request !== reportRequest) return;
+    if (request !== reportRequest || generation !== clientGeneration) return;
     // A background read that fails leaves the report on screen as it was.
     if (!quiet) patch({ reportLoading: false, reportError: toProtoError(error) });
   }
@@ -480,6 +516,29 @@ export async function loadUsage(options: { quiet?: boolean } = {}): Promise<void
     reportAgainAfterLoad = false;
     void loadUsage({ quiet: true });
   }
+}
+
+/**
+ * A merged report whose merges differ from the ones the prices carried was
+ * changed since they were read (another device, or a namesake first running):
+ * read the prices again, so the merge dialog and the hidden list match the
+ * rows on screen.
+ */
+function rereadStaleMerges(report: UsageReport): void {
+  const known = state.prices?.merged;
+  if (report.group_by !== "model" || known === undefined) return;
+  if (state.pricesLoading || mergesInFlight > 0) return;
+  if (sameMerges(report.merged, known)) return;
+  void loadPrices();
+}
+
+function sameMerges(a: ModelMerges | undefined, b: ModelMerges | undefined): boolean {
+  const left = Object.entries(a ?? {}).filter(([, row]) => row !== undefined);
+  const right = b ?? {};
+  return (
+    left.length === Object.values(right).filter((row) => row !== undefined).length &&
+    left.every(([model, row]) => Object.hasOwn(right, model) && right[model] === row)
+  );
 }
 
 export async function loadLimits(options: { quiet?: boolean } = {}): Promise<void> {
@@ -509,7 +568,7 @@ export async function loadLimits(options: { quiet?: boolean } = {}): Promise<voi
 export async function loadPrices(): Promise<void> {
   const generation = clientGeneration;
   const request = ++pricesRequest;
-  const hidden = hiddenSeq;
+  const started = settingsMark();
   patch({ pricesLoading: true, pricesError: null });
   try {
     const response = await getClient().request({ type: "get_usage_prices" });
@@ -521,7 +580,7 @@ export async function loadPrices(): Promise<void> {
       return;
     }
     patch({
-      prices: keepNewerHidden(response.prices, hidden),
+      prices: keepNewerSettings(response.prices, started),
       pricesLoading: false,
       pricesUnsupported: false,
     });
@@ -547,7 +606,7 @@ export async function savePrices(
   const generation = clientGeneration;
   // A read still in flight began before this save; its answer is older.
   const request = ++pricesRequest;
-  const hidden = hiddenSeq;
+  const started = settingsMark();
   // Saving stays shown until the last of overlapping saves answers.
   savesInFlight += 1;
   patch({ pricesSaving: true, pricesError: null, pricesLoading: false });
@@ -564,7 +623,9 @@ export async function savePrices(
       settle();
       return false;
     }
-    settle(request === pricesRequest ? { prices: keepNewerHidden(response.prices, hidden) } : {});
+    settle(
+      request === pricesRequest ? { prices: keepNewerSettings(response.prices, started) } : {},
+    );
     void loadUsage({ quiet: true });
     return true;
   } catch (error) {
@@ -573,16 +634,29 @@ export async function savePrices(
   }
 }
 
+/** Where the hide and merge changes stood when a prices read or save began. */
+type SettingsMark = { hidden: number; merges: number };
+
+function settingsMark(): SettingsMark {
+  return { hidden: hiddenSeq, merges: mergeSeq };
+}
+
 /**
- * Prices read or saved by a request that began before a hide or show did
- * (`startedAt` is the hide count then): their hidden list may predate that
- * change, so the one on screen is kept.
+ * Prices read or saved by a request that began before a hide, show or merge
+ * change did, or answered while one was on its way: their hidden list or
+ * merges may predate that change, so the ones on screen are kept.
  */
-function keepNewerHidden(prices: UsagePrices, startedAt: number): UsagePrices {
-  if (startedAt === hiddenSeq && hiddenOwner.size === 0) return prices;
-  const current = state.prices?.hidden;
-  if (current === undefined || prices.hidden === undefined) return prices;
-  return { ...prices, hidden: current };
+function keepNewerSettings(prices: UsagePrices, started: SettingsMark): UsagePrices {
+  let next = prices;
+  if (started.hidden !== hiddenSeq || hiddenOwner.size > 0) {
+    const current = state.prices?.hidden;
+    if (current !== undefined && next.hidden !== undefined) next = { ...next, hidden: current };
+  }
+  if (started.merges !== mergeSeq || mergesInFlight > 0) {
+    const current = state.prices?.merged;
+    if (current !== undefined && next.merged !== undefined) next = { ...next, merged: current };
+  }
+  return next;
 }
 
 /**
@@ -595,10 +669,10 @@ export function hiddenModels(
 ): ReadonlySet<string> {
   // Ids trimmed, as the daemon saves them: a ledger id with stray spaces
   // still matches its hidden entry (custom prices match the same way).
-  const hidden = new Set((prices?.hidden ?? []).map((model) => model.trim()));
+  const hidden = new Set((prices?.hidden ?? []).map((model) => trimModelId(model)));
   for (const [model, hide] of Object.entries(pending)) {
-    if (hide) hidden.add(model.trim());
-    else hidden.delete(model.trim());
+    if (hide) hidden.add(trimModelId(model));
+    else hidden.delete(trimModelId(model));
   }
   return hidden;
 }
@@ -627,8 +701,31 @@ export async function setModelsHidden(
      * its hide was saved through, so it never changes another machine.
      */
     generation?: number;
+    /**
+     * Undoing a hide: its `mark`. The daemon shows nothing unless every model
+     * is still hidden by that hide (none shown or hidden again since).
+     */
+    hiddenBy?: string;
+    /**
+     * Hiding a merged row: the row as it was seen; the daemon hides nothing
+     * if its members changed since (see `setModelMerges`).
+     */
+    seenRows?: SeenRows;
   } = {},
-): Promise<{ ok: true; generation: number } | { ok: false; error: ProtoError | null }> {
+): Promise<
+  | {
+      ok: true;
+      generation: number;
+      /**
+       * The models whose setting this change actually changed, as the daemon
+       * said; `undefined` from a daemon that does not say.
+       */
+      changed: string[] | undefined;
+      /** This hide's mark, which its Undo names; `undefined` from an older daemon. */
+      mark: string | undefined;
+    }
+  | { ok: false; error: ProtoError | null; changedSince?: boolean }
+> {
   if (options.generation !== undefined && options.generation !== clientGeneration) {
     return { ok: false, error: null };
   }
@@ -655,18 +752,203 @@ export async function setModelsHidden(
     patch(next);
   };
   try {
-    const response = await getClient().request({ type: "set_hidden_usage_models", changes });
+    const response = await getClient().request({
+      type: "set_hidden_usage_models",
+      changes,
+      ...(options.hiddenBy === undefined ? {} : { hidden_by: options.hiddenBy }),
+      ...(options.seenRows === undefined ? {} : { seen_rows: options.seenRows }),
+    });
     if (generation !== clientGeneration || response.type !== "usage_prices") {
       settle();
       return { ok: false, error: null };
     }
     settle(response.prices);
-    return { ok: true, generation };
+    return { ok: true, generation, changed: response.changed, mark: response.mark };
   } catch (error) {
     settle();
     if (generation !== clientGeneration) return { ok: false, error: null };
-    return { ok: false, error: toProtoError(error) };
+    const proto = toProtoError(error);
+    // Shown or hidden again since, or a merged row whose members changed:
+    // read the settings and rows again, so what is on screen is what is there.
+    const changedSince = proto.code === "conflict";
+    if (changedSince) {
+      void loadUsage({ quiet: true });
+      void loadPrices();
+    }
+    return { ok: false, error: proto, changedSince };
   }
+}
+
+/** Merged models: each member model id to its row's name. */
+export type ModelMerges = Readonly<Partial<Record<string, string>>>;
+
+/**
+ * The rows models are merged into, by name, each with its member ids sorted.
+ * Only rows of two or more count; the daemon dissolves anything smaller.
+ */
+export function mergedRows(merged: ModelMerges | undefined): ReadonlyMap<string, string[]> {
+  const rows = new Map<string, string[]>();
+  for (const [model, row] of Object.entries(merged ?? {})) {
+    if (row === undefined) continue;
+    const members = rows.get(row) ?? [];
+    members.push(model);
+    rows.set(row, members);
+  }
+  for (const [row, members] of rows) {
+    if (members.length < 2) rows.delete(row);
+    else members.sort();
+  }
+  return rows;
+}
+
+/**
+ * Whether a "By model" row is hidden. A merged row (with `members`) is hidden
+ * only when every member is; any other row when its own id is.
+ */
+export function isRowHidden(
+  key: string,
+  members: readonly string[] | undefined,
+  hidden: ReadonlySet<string>,
+): boolean {
+  if (members && members.length > 1)
+    return members.every((model) => hidden.has(trimModelId(model)));
+  return hidden.has(trimModelId(key));
+}
+
+/**
+ * Whether this daemon can merge models: it reports `merged` with its prices.
+ * An older daemon omits it, and the page does not offer merging.
+ */
+export function canMergeModels(prices: UsagePrices | null): boolean {
+  return prices !== null && prices.merged !== undefined && prices.editable;
+}
+
+/** What a merge change did, model by model, as the daemon answered it. */
+export type MergeDelta = Readonly<Partial<Record<string, ModelMergeChange>>>;
+
+/**
+ * Merges models into one "By model" row (`model → row name`) or takes them
+ * out (`model → null`). The daemon checks the whole set and answers with
+ * exactly what changed; on success the report is read again, since the
+ * daemon merges it. Totals and prices never change. `expected` makes the
+ * change conditional, as an Undo is (see `mergeInverse`).
+ */
+export async function setModelMerges(
+  changes: Record<string, string | null>,
+  options: {
+    /** Only through this client; once it is replaced nothing is sent (see `setModelsHidden`). */
+    generation?: number;
+    /**
+     * The rows the change was built from, each with the members seen in it
+     * (`seenRows`); the daemon saves nothing if any of them changed since.
+     */
+    seenRows?: SeenRows;
+  } = {},
+): Promise<
+  | { ok: true; generation: number; changed: MergeDelta; merged: Record<string, string> }
+  | { ok: false; error: ProtoError | null; changedSince?: boolean }
+> {
+  if (options.generation !== undefined && options.generation !== clientGeneration) {
+    return { ok: false, error: null };
+  }
+  const generation = clientGeneration;
+  const seq = ++mergeSeq;
+  mergesInFlight += 1;
+  const settle = () => {
+    if (generation === clientGeneration) mergesInFlight = Math.max(0, mergesInFlight - 1);
+  };
+  try {
+    const response = await getClient().request({
+      type: "set_usage_model_merges",
+      changes,
+      ...(options.seenRows ? { seen_rows: options.seenRows } : {}),
+    });
+    settle();
+    if (generation !== clientGeneration || response.type !== "usage_model_merges") {
+      return { ok: false, error: null };
+    }
+    // An older answer never replaces a newer one's merges.
+    if (seq > mergeApplied && state.prices) {
+      mergeApplied = seq;
+      patch({ prices: { ...state.prices, merged: response.prices.merged ?? {} } });
+    }
+    void loadUsage({ quiet: true });
+    return {
+      ok: true,
+      generation,
+      changed: response.changed,
+      merged: definedMerges(response.prices.merged),
+    };
+  } catch (error) {
+    settle();
+    if (generation !== clientGeneration) return { ok: false, error: null };
+    const proto = toProtoError(error);
+    // A row the change was built from changed since it was shown: read the
+    // rows and merges again, so the next try starts from what is there.
+    const changedSince = proto.code === "conflict";
+    if (changedSince) {
+      void loadUsage({ quiet: true });
+      void loadPrices();
+    }
+    return { ok: false, error: proto, changedSince };
+  }
+}
+
+/** The rows a merge change was built from: each row's name to the members seen in it. */
+export type SeenRows = Record<string, string[]>;
+
+/**
+ * The members of `row` in `merged`, trimmed and sorted, as the daemon
+ * compares them (empty when there is no such row).
+ */
+export function rowMembers(merged: ModelMerges | undefined, row: string): string[] {
+  const name = trimModelId(row);
+  return Object.entries(merged ?? {})
+    .filter(([, value]) => value !== undefined && trimModelId(value) === name)
+    .map(([model]) => trimModelId(model))
+    .sort();
+}
+
+/** `rows`, each with the members `merged` shows in it: the condition a change carries. */
+export function seenRows(merged: ModelMerges | undefined, rows: Iterable<string>): SeenRows {
+  return Object.fromEntries(
+    [...new Set([...rows].map((row) => trimModelId(row)))].map((row) => [
+      row,
+      rowMembers(merged, row),
+    ]),
+  );
+}
+
+function definedMerges(merged: ModelMerges | undefined): Record<string, string> {
+  // Own entries, so a model named "__proto__" is a key like any other.
+  return Object.fromEntries(
+    Object.entries(merged ?? {}).flatMap(([model, row]) =>
+      row === undefined ? [] : [[model, row] as const],
+    ),
+  );
+}
+
+/**
+ * The change that undoes `changed`: every model it moved goes back to its
+ * old row, on condition every row it touched still holds what the change
+ * left in it (`after`, the merges the daemon answered with). An Undo never
+ * overwrites, empties or dissolves a row that changed since it was shown.
+ */
+export function mergeInverse(
+  changed: MergeDelta,
+  after: ModelMerges,
+): { changes: Record<string, string | null>; seenRows: SeenRows } {
+  // Own entries, so a model named "__proto__" is a key like any other.
+  const moved = Object.entries(changed).flatMap(([model, change]) =>
+    change === undefined ? [] : [[model, change] as const],
+  );
+  const rows = moved.flatMap(([, change]) =>
+    [change.before, change.after].filter((row): row is string => row !== null),
+  );
+  return {
+    changes: Object.fromEntries(moved.map(([model, change]) => [model, change.before])),
+    seenRows: seenRows(after, rows),
+  };
 }
 
 export async function loadResets(): Promise<void> {
@@ -1099,6 +1381,8 @@ export function resetUsageStoreForTests(): void {
   savesInFlight = 0;
   hiddenOwner.clear();
   hiddenApplied = hiddenSeq;
+  mergeApplied = mergeSeq;
+  mergesInFlight = 0;
   clientReplaced.clear();
   configRevision = 0;
   reconnectedSinceReport = false;

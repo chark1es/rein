@@ -1,4 +1,4 @@
-//! Memory requests and the transient change stream (ADR-084).
+//! Memory requests and the transient change stream (ADR-085).
 //!
 //! While Settings → Labs → Memory is off, only the settings, stats, export and
 //! delete-all requests are answered; everything else is the "memory is off"

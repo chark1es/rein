@@ -1,4 +1,4 @@
-//! Cross-harness memory in the daemon (ADR-084 to ADR-087).
+//! Cross-harness memory in the daemon (ADR-085 to ADR-088).
 //!
 //! `rein-memory` is the store; this module decides who may see and change
 //! what, hands memory to turns, exposes the memory tools and keeps the

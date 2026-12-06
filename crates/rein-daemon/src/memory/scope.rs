@@ -1,4 +1,4 @@
-//! Project identity for one use, asked of git each time (ADR-085).
+//! Project identity for one use, asked of git each time (ADR-086).
 //!
 //! Every use (a prompt's block, a fresh session's instructions, a tool call,
 //! the check right before a block is sent) runs one hardened

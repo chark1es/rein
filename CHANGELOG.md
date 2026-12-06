@@ -16,7 +16,15 @@ All notable changes to rein are recorded here. The format follows
   you, and changes to notes you wrote or pinned, wait for your review. A Memory page lists, searches
   and edits every note with its history, the thread footer shows what a turn received and why, and
   Settings → Memory holds budgets, per-project switches, retention, export and delete-all. Notes
-  that look like credentials are refused (ADR-084 to ADR-087, docs/memory.md).
+  that look like credentials are refused (ADR-085 to ADR-088, docs/memory.md).
+- **Merge models on the Usage page.** The same model reached through different routes
+  (`claude-opus-5-5`, `cliproxy/claude-opus-5-5`, `opencode-go/claude-opus-5-5`) can be one row
+  under By model: a row's menu has *Merge with…*, where you pick the models and name the row after
+  one of them or a name of your own. A merged row says how many models it holds and can be renamed,
+  unmerged, or have a model taken out; all of these, merging included, offer Undo. Merging is only a view:
+  totals, tokens per second and first-token times stay exact, custom prices stay per model, and
+  account limits are not merged. Merges are kept on the computer, so every device connected to it
+  sees the same rows; an older daemon offers no merging (ADR-084).
 
 ### Changed
 
@@ -28,6 +36,10 @@ All notable changes to rein are recorded here. The format follows
   (ADR-083). Demo mode starts from Add a computer → Server → `demo.example.com`.
 
 ### Fixed
+
+- **Undoing a hide on the Usage page leaves alone what another device changed since.** If a model
+  you hid was shown or hidden again elsewhere before you pressed Undo, the Undo does nothing and
+  says so, instead of showing a model someone else just hid (ADR-084).
 
 - **Tool calls look like T3 Code's.** A running call no longer uses the agent's thinking orb: its
   words carry a quiet sweep instead (under reduced motion they sit still and say "running"), and finished calls drop the check

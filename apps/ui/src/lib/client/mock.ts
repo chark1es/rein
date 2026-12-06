@@ -94,6 +94,7 @@ import type {
   UsageTotals,
   WorktreeSettings,
 } from "@/gen";
+import { sameIds, trimModelId } from "@/lib/model-id";
 import { decodeBinaryFrame, encodeBinaryFrame, BinaryKind as TerminalBinaryKind } from "./binary";
 import { MockForge } from "./mockForge";
 import { MockMemory } from "./mockMemory";
@@ -2141,6 +2142,11 @@ class MockDaemon {
   private accountLimitsInterval: AccountLimitsInterval = "five_minutes";
   private usagePriceOverrides: Record<string, ModelPriceOverride> = {};
   private usageHiddenModels = new Set<string>();
+  /** Each hidden model's mark: the hide that last named it (as the daemon keeps it). */
+  private usageHiddenMarks = new Map<string, string>();
+  private usageHideCount = 0;
+  /** Merged usage models: each member id to its row's name, as the daemon keeps them. */
+  private usageModelMerges = new Map<string, string>();
   /** Bumped on every re-arm, so only the latest background read pushes. */
   private accountLimitsPush = 0;
   private accountLimitsPushArmed = false;
@@ -2517,6 +2523,7 @@ class MockDaemon {
           usage_prices: true,
           usage_hidden_models: true,
           memory: true,
+          usage_model_merges: true,
         });
         return;
       case "list_hosts":
@@ -3533,7 +3540,7 @@ class MockDaemon {
         // A Map, so a model named "__proto__" is a key like any other.
         const next = new Map(Object.entries(this.usagePriceOverrides));
         for (const [model, price] of Object.entries(body.changes)) {
-          const id = model.trim();
+          const id = trimModelId(model);
           if (!id) {
             this.err(frame.id, "invalid_request", "a custom price needs a model id", null);
             return;
@@ -3547,17 +3554,103 @@ class MockDaemon {
       }
       case "set_hidden_usage_models": {
         const next = new Set(this.usageHiddenModels);
+        const entries: Array<[string, boolean]> = [];
         for (const [model, hidden] of Object.entries(body.changes)) {
-          const id = model.trim();
+          const id = trimModelId(model);
           if (!id) {
             this.err(frame.id, "invalid_request", "a model setting needs a model id", null);
             return;
           }
-          if (hidden) next.add(id);
-          else next.delete(id);
+          entries.push([id, Boolean(hidden)]);
+        }
+        // Like the daemon: a merged row whose members changed since, or an
+        // Undo of a hide that is no longer the last word on a model, saves
+        // nothing.
+        if (body.seen_rows) {
+          const current = effectiveModelMerges(this.usageModelMerges, this.ranModels());
+          const stale = checkSeenRows(
+            current,
+            entries.map(([id]) => id),
+            body.seen_rows,
+          );
+          if (stale) {
+            this.err(frame.id, "conflict", stale, "Check the rows again and try once more");
+            return;
+          }
+        }
+        if (body.hidden_by !== undefined) {
+          if (entries.some(([, hidden]) => hidden)) {
+            this.err(frame.id, "invalid_request", "an Undo of a hide only shows models", null);
+            return;
+          }
+          const moved = entries.find(([id]) => this.usageHiddenMarks.get(id) !== body.hidden_by);
+          if (moved) {
+            this.err(
+              frame.id,
+              "conflict",
+              `${moved[0]} was shown or hidden again since it was hidden; nothing was changed`,
+              "Check the rows again and try once more",
+            );
+            return;
+          }
+        }
+        this.usageHideCount += 1;
+        const mark = `hide_${this.usageHideCount}`;
+        // Like the daemon, the answer names what this change actually changed.
+        const changed: string[] = [];
+        for (const [id, hidden] of entries) {
+          if (next.has(id) !== hidden) changed.push(id);
+          if (hidden) {
+            next.add(id);
+            this.usageHiddenMarks.set(id, mark);
+          } else {
+            next.delete(id);
+            this.usageHiddenMarks.delete(id);
+          }
         }
         this.usageHiddenModels = next;
-        this.ok(frame.id, { type: "usage_prices", prices: this.usagePrices() });
+        this.ok(frame.id, {
+          type: "usage_prices",
+          prices: this.usagePrices(),
+          changed: [...new Set(changed)].sort(),
+          ...(entries.some(([, hidden]) => hidden) ? { mark } : {}),
+        });
+        return;
+      }
+      case "set_usage_model_merges": {
+        const ran = this.ranModels();
+        const current = effectiveModelMerges(this.usageModelMerges, ran);
+        const named = Object.keys(body.changes);
+        // Like the daemon: a stale view is told so before any rule.
+        const stale = body.seen_rows ? checkSeenRows(current, named, body.seen_rows) : null;
+        if (stale) {
+          this.err(frame.id, "conflict", stale, "Check the rows again and try once more");
+          return;
+        }
+        const planned = planModelMerges(current, body.changes, ran);
+        if (typeof planned === "string") {
+          this.err(frame.id, "invalid_request", planned, null);
+          return;
+        }
+        const strayed = body.seen_rows ? checkPlanMovesOnlyNamed(current, planned, named) : null;
+        if (strayed) {
+          this.err(frame.id, "conflict", strayed, "Check the rows again and try once more");
+          return;
+        }
+        this.usageModelMerges = planned;
+        // Own entries, so a model named "__proto__" is a key like any other.
+        const changed = Object.fromEntries(
+          [...new Set([...current.keys(), ...planned.keys()])].flatMap((model) => {
+            const before = current.get(model) ?? null;
+            const after = planned.get(model) ?? null;
+            return before === after ? [] : [[model, { before, after }] as const];
+          }),
+        );
+        this.ok(frame.id, {
+          type: "usage_model_merges",
+          prices: this.usagePrices(),
+          changed,
+        });
         return;
       }
       case "get_account_limits_settings":
@@ -4994,6 +5087,9 @@ class MockDaemon {
     const models = new Set<string>(Object.keys(this.usagePriceOverrides));
     for (const thread of this.threads.values()) models.add(thread.summary.model);
     for (const model of this.usageHiddenModels) models.add(model);
+    const ran = this.ranModels();
+    const merged = effectiveModelMerges(this.usageModelMerges, ran);
+    for (const model of merged.keys()) models.add(model);
     return {
       overrides: { ...this.usagePriceOverrides },
       models: [...models].sort().map((model) => ({
@@ -5006,10 +5102,18 @@ class MockDaemon {
               cache_write_per_million: 3_750_000,
             }
           : null,
+        // Like the daemon: only a model with turns ran.
+        ...(ran.has(trimModelId(model)) ? { ran: true } : {}),
       })),
       editable: true,
       hidden: [...this.usageHiddenModels].sort(),
+      merged: Object.fromEntries(merged),
     };
+  }
+
+  /** Every model a demo thread ran on, trimmed, as the merge rules match them. */
+  private ranModels(): Set<string> {
+    return new Set([...this.threads.values()].map((entry) => trimModelId(entry.summary.model)));
   }
 
   private usageReport(body: Extract<ClientRequest, { type: "get_usage" }>): UsageReport {
@@ -5024,13 +5128,16 @@ class MockDaemon {
       (_, index) => lastStart - (count - 1 - index) * span,
     );
 
+    const merge = body.merge_models === true;
+    const merges = effectiveModelMerges(this.usageModelMerges, this.ranModels());
     const keyOf = (thread: ThreadSummary, grouping: UsageGroupBy): string => {
       switch (grouping) {
         case "harness":
           // The daemon's ledger keys a harness by its slug ("claude-code").
           return thread.harness.replaceAll("_", "-");
         case "model":
-          return thread.model;
+          // Merged in the report, like the daemon, only when asked.
+          return merge ? (merges.get(trimModelId(thread.model)) ?? thread.model) : thread.model;
         case "machine":
           return thread.host;
         case "workspace":
@@ -5109,6 +5216,7 @@ class MockDaemon {
       buckets,
       series,
       groups: grouped,
+      ...(merge && merges.size > 0 ? { merged: Object.fromEntries(merges) } : {}),
     };
   }
 
@@ -6721,3 +6829,127 @@ export function createMockTransport(scenario: string, attempt = 0): Transport {
 }
 
 export type { TurnStatus };
+
+/**
+ * The daemon's merge rules (rein-meter `plan_model_merges`), so the demo
+ * behaves like a real machine: ids and names trimmed and not blank,
+ * `unknown` never merged, no chains, a model that ran under a row's name
+ * joins it, and a row of fewer than two is dissolved. Returns the new
+ * merges, or why they were refused.
+ */
+/** The longest model id or row name the daemon keeps, in code points. */
+const MAX_MODEL_ID = 256;
+
+/**
+ * The merges as the daemon reports them: the saved ones, plus each model
+ * that ran whose id is a row's name and that is in no other row.
+ */
+export function effectiveModelMerges(
+  saved: ReadonlyMap<string, string>,
+  ran: ReadonlySet<string>,
+): Map<string, string> {
+  const merges = new Map(saved);
+  for (const name of new Set(saved.values())) {
+    if (!saved.has(name) && ran.has(name)) merges.set(name, name);
+  }
+  return merges;
+}
+
+/** The daemon's refusal of a change built from rows that changed since they were shown. */
+function changedSince(row: string): string {
+  return `the row ${row} changed since it was shown; nothing was changed`;
+}
+
+/**
+ * The daemon's condition on a merge change, checked before the change itself
+ * (rein-meter `check_seen_rows`): why it would refuse a change built from
+ * rows that changed since they were shown, or null.
+ */
+export function checkSeenRows(
+  current: ReadonlyMap<string, string>,
+  named: readonly string[],
+  seen: Partial<Record<string, string[]>>,
+): string | null {
+  const membersOf = (row: string) =>
+    [...current]
+      .filter(([, name]) => name === row)
+      .map(([model]) => model)
+      .sort();
+  for (const [rawRow, members] of Object.entries(seen)) {
+    const row = trimModelId(rawRow);
+    const want = [...new Set((members ?? []).map((model) => trimModelId(model)))].sort();
+    // Entry by entry: an id may hold a newline.
+    if (!sameIds(membersOf(row), want)) return changedSince(row);
+  }
+  const rows = new Set(Object.keys(seen).map((row) => trimModelId(row)));
+  for (const model of new Set(named.map((id) => trimModelId(id)))) {
+    const row = current.get(model);
+    if (row !== undefined && !rows.has(row)) return changedSince(row);
+  }
+  return null;
+}
+
+/**
+ * The daemon's check after planning a conditional change (rein-meter
+ * `check_plan_moves_only_named`): it may move only the models it names,
+ * besides a row's namesake leaving as its row dissolves.
+ */
+export function checkPlanMovesOnlyNamed(
+  current: ReadonlyMap<string, string>,
+  next: ReadonlyMap<string, string>,
+  named: readonly string[],
+): string | null {
+  const ids = new Set(named.map((id) => trimModelId(id)));
+  for (const model of new Set([...current.keys(), ...next.keys()])) {
+    const before = current.get(model);
+    const after = next.get(model);
+    if (before === after || ids.has(model)) continue;
+    if (before === model && after === undefined) continue;
+    return changedSince(before ?? after ?? model);
+  }
+  return null;
+}
+
+/** Why an id or row name would be refused, as the daemon words it, or null. */
+function modelIdProblem(id: string): string | null {
+  if (!id) return "a model setting needs a model id";
+  if ([...id].length > MAX_MODEL_ID) {
+    return `a model id can be at most ${MAX_MODEL_ID} characters`;
+  }
+  if (id === "unknown") return "turns with no model cannot be merged";
+  return null;
+}
+
+export function planModelMerges(
+  current: ReadonlyMap<string, string>,
+  changes: Partial<Record<string, string | null>>,
+  ran: ReadonlySet<string>,
+): Map<string, string> | string {
+  const next = new Map(current);
+  for (const [rawModel, rawRow] of Object.entries(changes)) {
+    const model = trimModelId(rawModel);
+    const modelProblem = modelIdProblem(model);
+    if (modelProblem) return modelProblem;
+    if (rawRow === null || rawRow === undefined) {
+      next.delete(model);
+      continue;
+    }
+    const row = trimModelId(rawRow);
+    const rowProblem = modelIdProblem(row);
+    if (rowProblem) return rowProblem;
+    next.set(model, row);
+  }
+  for (const name of new Set(next.values())) {
+    const own = next.get(name);
+    if (own !== undefined && own !== name) {
+      return `${name} is already merged into ${own}; take it out of that row first`;
+    }
+    if (own === undefined && ran.has(name)) next.set(name, name);
+  }
+  const sizes = new Map<string, number>();
+  for (const row of next.values()) sizes.set(row, (sizes.get(row) ?? 0) + 1);
+  for (const [model, row] of next) {
+    if ((sizes.get(row) ?? 0) < 2) next.delete(model);
+  }
+  return next;
+}

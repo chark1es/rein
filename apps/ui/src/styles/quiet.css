@@ -3612,6 +3612,67 @@ dl.q-tool-io-in {
   outline: 2px solid var(--ring);
   outline-offset: 1px;
 }
+/* A merged row: its name, then how many models it holds, a step quieter. */
+.q-usage-count {
+  flex: none;
+  font-size: 11px;
+  color: var(--fg-3);
+  white-space: nowrap;
+}
+/* The merge dialog: a short, scrolling list of models to tick, then the
+   row's name. Rows are plain lines, not cards. */
+.q-merge-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  max-height: 248px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+}
+.q-merge-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 32px;
+  padding: 0 4px;
+  border-radius: 4px;
+  cursor: default;
+}
+.q-merge-item:hover {
+  background: var(--hover);
+}
+.q-merge-id {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+}
+.q-merge-count {
+  flex: none;
+  font-size: 11px;
+}
+.q-merge-empty {
+  padding: 8px 4px;
+  font-size: 12px;
+}
+.q-merge-name {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.q-merge-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--fg-2);
+}
+@media (max-width: 720px) {
+  .q-merge-item {
+    min-height: 44px;
+  }
+}
 /* On a phone each group is a card: the name and its share on top, then
    tokens, cost and runs, each under its column name. */
 @media (max-width: 720px) {

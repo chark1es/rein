@@ -679,12 +679,14 @@ async fn creates_streams_and_moves_between_active_pinned_and_settled() {
             account_limits,
             usage_prices,
             usage_hidden_models,
+            usage_model_merges,
             ..
         } => {
             assert_eq!(protocol_version, rein_protocol::PROTOCOL_VERSION);
             assert!(account_limits, "this daemon reads account limits");
             assert!(usage_prices, "this daemon keeps custom prices");
             assert!(usage_hidden_models, "this daemon keeps hidden models");
+            assert!(usage_model_merges, "this daemon merges models");
             assert!(hosts[0].online);
             assert_eq!(hosts[0].host_id, host);
             // The fake harness stands in for Claude Code. The host lists only
@@ -3769,6 +3771,7 @@ async fn thread_usage(client: &mut Client, thread_id: &ThreadId) -> rein_protoco
             group_by: UsageGroupBy::None,
             bucket: None,
             series_group_by: None,
+            merge_models: false,
         })
         .await
         .expect("get usage")
@@ -7295,7 +7298,7 @@ async fn custom_model_prices_are_saved_cleared_and_checked() {
     let mut client = Client::connect(&daemon).await;
     client.hello().await;
     let prices = |response| match response {
-        ResponseBody::UsagePrices { prices } => prices,
+        ResponseBody::UsagePrices { prices, .. } => prices,
         other => panic!("unexpected usage prices response: {other:?}"),
     };
 
@@ -7349,15 +7352,28 @@ async fn custom_model_prices_are_saved_cleared_and_checked() {
     );
     assert!(cleared.overrides.is_empty());
 
-    let mut hide = std::collections::BTreeMap::new();
-    hide.insert("team/model-x".to_owned(), true);
-    let hidden = prices(
-        client
-            .request(ClientRequest::SetHiddenUsageModels { changes: hide })
-            .await
-            .expect("hide a model"),
-    );
+    let hide_answer = |response| match response {
+        ResponseBody::UsagePrices {
+            prices,
+            changed,
+            mark,
+        } => (prices, changed, mark),
+        other => panic!("unexpected hide response: {other:?}"),
+    };
+    let hide_x = || ClientRequest::SetHiddenUsageModels {
+        changes: std::collections::BTreeMap::from([("team/model-x".to_owned(), true)]),
+        hidden_by: None,
+        seen_rows: None,
+    };
+    let (hidden, _, first_mark) =
+        hide_answer(client.request(hide_x()).await.expect("hide a model"));
     assert!(hidden.hidden.contains("team/model-x"));
+    let first_mark = first_mark.expect("a hide answers with its mark");
+    // Hiding it again changes nothing, and the answer says so; it is now the
+    // hide an Undo must name.
+    let (_, changed, second_mark) =
+        hide_answer(client.request(hide_x()).await.expect("hide again"));
+    assert_eq!(changed, Some(Vec::new()), "nothing new was hidden");
     let reread = prices(
         client
             .request(ClientRequest::GetUsagePrices)
@@ -7365,13 +7381,100 @@ async fn custom_model_prices_are_saved_cleared_and_checked() {
             .expect("get prices"),
     );
     assert!(reread.hidden.contains("team/model-x"), "hiding is saved");
-    let mut show = std::collections::BTreeMap::new();
-    show.insert("team/model-x".to_owned(), false);
-    let shown = prices(
+    let undo = |mark: String| ClientRequest::SetHiddenUsageModels {
+        changes: std::collections::BTreeMap::from([("team/model-x".to_owned(), false)]),
+        hidden_by: Some(mark),
+        seen_rows: None,
+    };
+    let stale = client
+        .request(undo(first_mark))
+        .await
+        .expect_err("the first hide's Undo is stale");
+    assert_eq!(stale.code, rein_protocol::ProtoErrorCode::Conflict);
+    let (shown, _, _) = hide_answer(
         client
-            .request(ClientRequest::SetHiddenUsageModels { changes: show })
+            .request(undo(second_mark.expect("mark")))
             .await
-            .expect("show a model"),
+            .expect("the last hide's Undo shows it"),
     );
     assert!(shown.hidden.is_empty());
+
+    // Merging: two models into one named row, saved and read back, then a
+    // refused chain and an unmerge that dissolves the row.
+    let merges = |response| match response {
+        ResponseBody::UsageModelMerges { prices, changed } => (prices, changed),
+        other => panic!("unexpected merge response: {other:?}"),
+    };
+    let mut merge = std::collections::BTreeMap::new();
+    merge.insert("team/model-x".to_owned(), Some("Model X".to_owned()));
+    merge.insert("proxy/model-x".to_owned(), Some("Model X".to_owned()));
+    let (merged, changed) = merges(
+        client
+            .request(ClientRequest::SetUsageModelMerges {
+                changes: merge,
+                seen_rows: None,
+            })
+            .await
+            .expect("merge models"),
+    );
+    assert_eq!(changed.len(), 2, "the answer says what changed");
+    assert_eq!(
+        changed
+            .get("proxy/model-x")
+            .and_then(|change| change.after.as_deref()),
+        Some("Model X")
+    );
+    assert_eq!(
+        merged.merged.get("proxy/model-x").map(String::as_str),
+        Some("Model X")
+    );
+    assert_eq!(merged.merged.len(), 2);
+    assert!(
+        merged
+            .models
+            .iter()
+            .any(|model| model.model == "proxy/model-x"),
+        "a merged model is listed so it can be taken out again"
+    );
+    let reread = prices(
+        client
+            .request(ClientRequest::GetUsagePrices)
+            .await
+            .expect("get prices"),
+    );
+    assert_eq!(reread.merged, merged.merged, "merges are saved");
+    let mut chain = std::collections::BTreeMap::new();
+    chain.insert("other".to_owned(), Some("team/model-x".to_owned()));
+    chain.insert("another".to_owned(), Some("team/model-x".to_owned()));
+    let refused = client
+        .request(ClientRequest::SetUsageModelMerges {
+            changes: chain,
+            seen_rows: None,
+        })
+        .await
+        .expect_err("a row named after another row's member is refused");
+    assert_eq!(refused.code, ProtoErrorCode::InvalidRequest);
+    let mut unmerge = std::collections::BTreeMap::new();
+    unmerge.insert("proxy/model-x".to_owned(), None);
+    // A change built from a row that holds other members now saves nothing.
+    let mut stale = std::collections::BTreeMap::new();
+    stale.insert("Model X".to_owned(), vec!["proxy/model-x".to_owned()]);
+    let conditional = client
+        .request(ClientRequest::SetUsageModelMerges {
+            changes: unmerge.clone(),
+            seen_rows: Some(stale),
+        })
+        .await
+        .expect_err("a stale row is refused");
+    assert_eq!(conditional.code, ProtoErrorCode::Conflict);
+    let (unmerged, _) = merges(
+        client
+            .request(ClientRequest::SetUsageModelMerges {
+                changes: unmerge,
+                seen_rows: None,
+            })
+            .await
+            .expect("unmerge"),
+    );
+    assert!(unmerged.merged.is_empty(), "a row of one is dissolved");
 }

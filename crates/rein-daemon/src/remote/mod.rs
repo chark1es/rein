@@ -238,6 +238,27 @@ mod tests {
     }
 
     #[test]
+    fn only_an_admin_device_merges_usage_models() {
+        let devices = DeviceRegistry::in_memory();
+        devices
+            .insert_scoped("phone", [1u8; KEY_LEN], vec![PairScope::View])
+            .expect("persist");
+        devices
+            .insert_scoped("desk", [2u8; KEY_LEN], PairScope::ALL.to_vec())
+            .expect("persist");
+        let merge = ClientRequest::SetUsageModelMerges {
+            changes: std::collections::BTreeMap::from([("a".to_owned(), Some("b".to_owned()))]),
+            seen_rows: None,
+        };
+        let viewer = SessionOrigin::secure([1u8; KEY_LEN]);
+        let denied = authorize_scopes(&devices, &viewer, &merge).unwrap_err();
+        assert_eq!(denied.code, ProtoErrorCode::Forbidden);
+        assert!(denied.message.contains("admin"), "{}", denied.message);
+        let admin = SessionOrigin::secure([2u8; KEY_LEN]);
+        assert!(authorize_scopes(&devices, &admin, &merge).is_ok());
+    }
+
+    #[test]
     fn granted_scopes_pass_and_others_stay_blocked() {
         let devices = DeviceRegistry::in_memory();
         devices

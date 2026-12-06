@@ -687,6 +687,18 @@ pub enum ManagerError {
     Internal(String),
 }
 
+/// A refused price, hidden-model or merge save as the wire says it.
+fn price_error(error: rein_meter::PriceError) -> ManagerError {
+    match error {
+        rein_meter::PriceError::Invalid(message) => ManagerError::InvalidRequest(message),
+        rein_meter::PriceError::Changed(message) => ManagerError::Refused {
+            message,
+            hint: Some("Check the rows again and try once more".into()),
+        },
+        rein_meter::PriceError::Store(error) => ManagerError::Internal(error.to_string()),
+    }
+}
+
 impl ManagerError {
     /// Converts to the wire error, preserving a user-facing hint.
     pub fn into_proto(self) -> ProtoError {
@@ -844,7 +856,7 @@ struct Inner {
     meter: std::sync::OnceLock<Arc<MeterHub>>,
     /// Title generation, installed once by the daemon assembly.
     text_generation: std::sync::OnceLock<Arc<dyn TextGeneration>>,
-    /// Memory for turns (ADR-086), installed once by the daemon assembly.
+    /// Memory for turns (ADR-087), installed once by the daemon assembly.
     memory: std::sync::OnceLock<Arc<dyn crate::memory::MemoryContextSource>>,
     /// Names this daemon run in memory session keys, so a session after a
     /// restart is never mistaken for one that already had its core memories.
@@ -1392,10 +1404,10 @@ struct ThreadRecord {
     session_gen: u64,
     /// Bumped when the harness compacts the conversation: what memory a
     /// session received before is gone from its context, so memory session
-    /// keys change and the core tier is sent again (ADR-086).
+    /// keys change and the core tier is sent again (ADR-087).
     memory_epoch: u64,
     /// The memory block the live session took as native session
-    /// instructions (ADR-086), until its first prompt is written. It is
+    /// instructions (ADR-087), until its first prompt is written. It is
     /// re-checked right before that write: memory turned off, or anything it
     /// was read under changed, means the session is replaced by one started
     /// without it before any request reaches the provider. It is recorded as
@@ -1928,7 +1940,7 @@ struct TurnDispatch {
     /// appends the block twice. Its accepted prompt is what clears the thread's
     /// durable `handoff_pending` flag.
     handoff_applied: AtomicBool,
-    /// The one memory deadline this turn has (ADR-086), set by whichever
+    /// The one memory deadline this turn has (ADR-087), set by whichever
     /// retrieval runs first: a fresh session's native instructions or the
     /// prompt's block. The other uses what is left of it, never a new one.
     ///
@@ -4970,7 +4982,7 @@ impl ThreadManager {
         let _ = self.inner.text_generation.set(service);
     }
 
-    /// Attaches memory for turns (ADR-086).
+    /// Attaches memory for turns (ADR-087).
     ///
     /// Called once during daemon assembly. Without one, prompts go out
     /// exactly as they were sent.
@@ -11415,32 +11427,42 @@ impl ThreadManager {
         // One save and its thread update at a time: a later save cannot land
         // between this one's update and the clearing of its pending marker.
         let _repricing = meter.repricing().await;
-        let prices = meter
-            .set_usage_prices(changes)
-            .await
-            .map_err(|error| match error {
-                rein_meter::PriceError::Invalid(message) => ManagerError::InvalidRequest(message),
-                rein_meter::PriceError::Store(error) => ManagerError::Internal(error.to_string()),
-            })?;
+        let prices = meter.set_usage_prices(changes).await.map_err(price_error)?;
         self.reprice_thread_costs(&meter, &models).await;
         Ok(prices)
     }
 
     /// Hides models from the Usage page's model lists or shows them again.
+    /// Also returns the models whose setting actually changed.
     pub async fn set_hidden_usage_models(
         &self,
         changes: std::collections::BTreeMap<String, bool>,
-    ) -> Result<rein_protocol::UsagePrices, ManagerError> {
+        hidden_by: Option<String>,
+        seen_rows: Option<rein_meter::SeenRows>,
+    ) -> Result<rein_meter::HiddenSave, ManagerError> {
         let meter = self
             .meter()
             .ok_or_else(|| ManagerError::Unsupported("metering is not enabled".into()))?;
         meter
-            .set_hidden_models(changes)
+            .set_hidden_models(changes, hidden_by, seen_rows)
             .await
-            .map_err(|error| match error {
-                rein_meter::PriceError::Invalid(message) => ManagerError::InvalidRequest(message),
-                rein_meter::PriceError::Store(error) => ManagerError::Internal(error.to_string()),
-            })
+            .map_err(price_error)
+    }
+
+    /// Merges models into one row of the Usage page's model list or takes
+    /// them out again.
+    pub async fn set_usage_model_merges(
+        &self,
+        changes: std::collections::BTreeMap<String, Option<String>>,
+        seen_rows: Option<rein_meter::SeenRows>,
+    ) -> Result<(rein_protocol::UsagePrices, rein_meter::MergeDelta), ManagerError> {
+        let meter = self
+            .meter()
+            .ok_or_else(|| ManagerError::Unsupported("metering is not enabled".into()))?;
+        meter
+            .set_model_merges(changes, seen_rows)
+            .await
+            .map_err(price_error)
     }
 
     /// Finishes a thread-cost update a stopped daemon left half done.
@@ -11533,6 +11555,7 @@ impl ThreadManager {
                 group_by: rein_protocol::UsageGroupBy::None,
                 bucket: None,
                 series_group_by: None,
+                merge_models: false,
             })
             .await
             .ok()?;
@@ -14227,7 +14250,7 @@ impl Inner {
                 },
             };
             // A fresh conversation on a harness with its own session
-            // instructions takes the core memories there (ADR-086). A resumed
+            // instructions takes the core memories there (ADR-087). A resumed
             // one does not: Claude Code keeps the system prompt its
             // conversation started with (`--system-prompt-snapshot`), so the
             // block goes with the prompt instead.
@@ -16367,7 +16390,7 @@ impl Inner {
     }
 
     /// Replaces a fresh session whose native memory instructions went stale
-    /// before its first prompt (ADR-086).
+    /// before its first prompt (ADR-087).
     ///
     /// Nothing has reached the provider: the session was started with the
     /// instructions and has not been sent a request. It is detached and shut

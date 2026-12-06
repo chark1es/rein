@@ -101,6 +101,14 @@ const {
   setModelsHidden,
   canHideModels,
   hiddenModels,
+  canMergeModels,
+  isRowHidden,
+  mergedRows,
+  mergeInverse,
+  rowMembers,
+  seenRows,
+  setGroupBy,
+  setModelMerges,
   resumeNow,
   setAutoResumePolicy,
   setView,
@@ -657,6 +665,28 @@ describe("switching machines", () => {
     return { ...accountLimits(label), checked_at: checkedAt };
   }
 
+  it("drops the old machine's Activity report and any answer still on its way", async () => {
+    request.mockResolvedValueOnce({ type: "usage_report", report: report({ group_by: "model" }) });
+    await loadUsage();
+    const first = getUsageState().reportGeneration;
+    expect(getUsageState().report).not.toBeNull();
+    // A read through the old client is still in flight when the switch lands.
+    let answerOld: (value: unknown) => void = () => undefined;
+    request.mockImplementationOnce(() => new Promise((resolve) => (answerOld = resolve)));
+    const reading = loadUsage();
+    switchClient("b");
+    // Its rows (and the actions they offer) are gone at once.
+    expect(getUsageState().report).toBeNull();
+    answerOld({ type: "usage_report", report: report({ group_by: "model" }) });
+    await reading;
+    expect(getUsageState().report).toBeNull();
+    // A read through the new client is taken, bound to it.
+    request.mockResolvedValueOnce({ type: "usage_report", report: report() });
+    await loadUsage();
+    expect(getUsageState().report).not.toBeNull();
+    expect(getUsageState().reportGeneration).toBeGreaterThan(first);
+  });
+
   it("forgets the old machine's report, freshness, capability and settings", async () => {
     request.mockResolvedValueOnce({
       type: "account_limits",
@@ -1157,6 +1187,208 @@ describe("hidden models", () => {
     expect(canHideModels(prices())).toBe(false);
     expect(canHideModels(prices([]))).toBe(true);
     expect(canHideModels({ ...prices([]), editable: false })).toBe(false);
+  });
+});
+
+describe("merged models", () => {
+  beforeEach(() => {
+    request.mockReset();
+    resetUsageStoreForTests();
+  });
+
+  const prices = (merged?: Record<string, string>, hidden: string[] = []) => ({
+    overrides: {},
+    models: [],
+    editable: true,
+    hidden,
+    ...(merged ? { merged } : {}),
+  });
+  const held = () => {
+    const answers: Array<{ resolve: (value: unknown) => void; reject: (error: unknown) => void }> =
+      [];
+    request.mockImplementation(
+      () => new Promise((resolve, reject) => answers.push({ resolve, reject })),
+    );
+    return answers;
+  };
+
+  it("asks for a merged report only when split by model", async () => {
+    request.mockResolvedValue({ type: "usage_report", report: report() });
+    await loadUsage();
+    expect(request).toHaveBeenLastCalledWith(expect.objectContaining({ merge_models: false }));
+    setGroupBy("model");
+    await vi.waitFor(() =>
+      expect(request).toHaveBeenLastCalledWith(
+        expect.objectContaining({ group_by: "model", merge_models: true }),
+      ),
+    );
+  });
+
+  it("reads rows of two or more, with their members sorted", () => {
+    const rows = mergedRows({ b: "Opus", a: "Opus", lone: "Solo", "gpt-6": "gpt-6", x: "gpt-6" });
+    expect([...rows]).toEqual([
+      ["Opus", ["a", "b"]],
+      ["gpt-6", ["gpt-6", "x"]],
+    ]);
+    expect(mergedRows(undefined).size).toBe(0);
+  });
+
+  it("hides a merged row only when every model in it is hidden", () => {
+    const members = ["a", "b"];
+    expect(isRowHidden("Opus", members, new Set(["a"]))).toBe(false);
+    expect(isRowHidden("Opus", members, new Set(["a", "b"]))).toBe(true);
+    // Hiding the row's name alone hides nothing: it is not a model here.
+    expect(isRowHidden("Opus", members, new Set(["Opus"]))).toBe(false);
+    expect(isRowHidden(" a ", undefined, new Set(["a"]))).toBe(true);
+  });
+
+  it("undoes exactly what a change did, on condition every row it touched is as it left it", () => {
+    // p came from row X (which still holds q and r) into a's new row.
+    expect(
+      mergeInverse(
+        {
+          p: { before: "X", after: "a" },
+          a: { before: null, after: "a" },
+        },
+        { p: "a", a: "a", q: "X", r: "X" },
+      ),
+    ).toEqual({
+      changes: { p: "X", a: null },
+      seenRows: { X: ["q", "r"], a: ["a", "p"] },
+    });
+    expect(mergeInverse({}, {})).toEqual({ changes: {}, seenRows: {} });
+  });
+
+  it("reads a row's members as the daemon compares them", () => {
+    const merged = { " b ": "X", a: "X", c: "Y" };
+    expect(rowMembers(merged, " X ")).toEqual(["a", "b"]);
+    expect(rowMembers(merged, "Z")).toEqual([]);
+    expect(seenRows(merged, ["X", " X", "Z"])).toEqual({ X: ["a", "b"], Z: [] });
+  });
+
+  it("saves merges, reads the report again and returns what changed", async () => {
+    request.mockResolvedValueOnce({ type: "usage_prices", prices: prices({}) });
+    await loadPrices();
+    const changed = { a: { before: null, after: "a" }, b: { before: null, after: "a" } };
+    request.mockResolvedValueOnce({
+      type: "usage_model_merges",
+      prices: prices({ a: "a", b: "a" }),
+      changed,
+    });
+    request.mockResolvedValue({ type: "usage_report", report: report() });
+    const result = await setModelMerges({ a: "a", b: "a" });
+    expect(result).toEqual({
+      ok: true,
+      generation: expect.any(Number),
+      changed,
+      merged: { a: "a", b: "a" },
+    });
+    expect(request).toHaveBeenCalledWith({
+      type: "set_usage_model_merges",
+      changes: { a: "a", b: "a" },
+    });
+    expect(getUsageState().prices?.merged).toEqual({ a: "a", b: "a" });
+    await vi.waitFor(() =>
+      expect(request).toHaveBeenLastCalledWith(expect.objectContaining({ type: "get_usage" })),
+    );
+  });
+
+  it("sends the rows a change was built from with it", async () => {
+    request.mockResolvedValueOnce({
+      type: "usage_model_merges",
+      prices: prices({}),
+      changed: {},
+    });
+    request.mockResolvedValue({ type: "usage_report", report: report() });
+    await setModelMerges({ a: null }, { seenRows: { Opus: ["a", "b"] } });
+    expect(request).toHaveBeenCalledWith({
+      type: "set_usage_model_merges",
+      changes: { a: null },
+      seen_rows: { Opus: ["a", "b"] },
+    });
+  });
+
+  it("reads the rows again when a row changed on another device", async () => {
+    request.mockResolvedValueOnce({ type: "usage_prices", prices: prices({}) });
+    await loadPrices();
+    request.mockReset();
+    request.mockImplementation(async (body: { type: string }) => {
+      if (body.type === "set_usage_model_merges") {
+        throw new ReinRequestError({
+          code: "conflict",
+          message: "the row X changed since it was shown; nothing was changed",
+          hint: null,
+        });
+      }
+      return body.type === "get_usage"
+        ? { type: "usage_report", report: report() }
+        : { type: "usage_prices", prices: prices({}) };
+    });
+    const result = await setModelMerges({ a: null }, { seenRows: { X: ["a", "b"] } });
+    expect(result).toMatchObject({ ok: false, changedSince: true });
+    const asked = request.mock.calls.map(([body]) => body.type);
+    expect(asked).toContain("get_usage");
+    expect(asked).toContain("get_usage_prices");
+  });
+
+  it("reads the prices again when the report's merges were changed elsewhere", async () => {
+    request.mockResolvedValueOnce({ type: "usage_prices", prices: prices({}) });
+    await loadPrices();
+    setGroupBy("model");
+    request.mockReset();
+    request.mockImplementation(async (body: { type: string }) =>
+      body.type === "get_usage"
+        ? {
+            type: "usage_report",
+            report: report({ group_by: "model", merged: { a: "Opus", b: "Opus" } }),
+          }
+        : { type: "usage_prices", prices: prices({ a: "Opus", b: "Opus" }) },
+    );
+    await loadUsage();
+    await vi.waitFor(() =>
+      expect(getUsageState().prices?.merged).toEqual({ a: "Opus", b: "Opus" }),
+    );
+    const reads = () =>
+      request.mock.calls.filter(([body]) => body.type === "get_usage_prices").length;
+    expect(reads()).toBe(1);
+    // Once they agree, a report read asks for nothing more.
+    await loadUsage();
+    expect(reads()).toBe(1);
+  });
+
+  it("keeps the newer merges when a prices read that began earlier answers late", async () => {
+    request.mockResolvedValueOnce({ type: "usage_prices", prices: prices({}) });
+    await loadPrices();
+    const answers = held();
+    const reading = loadPrices();
+    const merging = setModelMerges({ a: "a", b: "a" });
+    answers[1]?.resolve({
+      type: "usage_model_merges",
+      prices: prices({ a: "a", b: "a" }),
+      changed: {},
+    });
+    await merging;
+    answers[0]?.resolve({ type: "usage_prices", prices: prices({}, ["z"]) });
+    await reading;
+    expect(getUsageState().prices?.merged).toEqual({ a: "a", b: "a" });
+    // The rest of the read is taken.
+    expect(getUsageState().prices?.hidden).toEqual(["z"]);
+  });
+
+  it("returns the daemon's refusal and leaves the merges as they were", async () => {
+    request.mockResolvedValueOnce({ type: "usage_prices", prices: prices({ a: "X", b: "X" }) });
+    await loadPrices();
+    request.mockRejectedValueOnce(new Error("a is already merged into X"));
+    const result = await setModelMerges({ c: "a", d: "a" });
+    expect(result.ok).toBe(false);
+    expect(getUsageState().prices?.merged).toEqual({ a: "X", b: "X" });
+  });
+
+  it("offers merging only on a daemon that merges, to a device that may change it", () => {
+    expect(canMergeModels(null)).toBe(false);
+    expect(canMergeModels(prices())).toBe(false);
+    expect(canMergeModels(prices({}))).toBe(true);
+    expect(canMergeModels({ ...prices({}), editable: false })).toBe(false);
   });
 });
 

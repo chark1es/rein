@@ -357,6 +357,57 @@ describe("ReinClient", () => {
     current.client.stop();
   });
 
+  it("refuses merging models at once when the daemon predates it", async () => {
+    const helloWith = (extra: Partial<Extract<ResponseBody, { type: "hello" }>>) =>
+      harness(
+        () =>
+          new FakeTransport((frame, reply) => {
+            if (frame.body.type === "hello") {
+              reply({
+                type: "hello",
+                protocol_version: 1,
+                server_version: "test",
+                device_id: "dev_test",
+                daemon_machine_id: null,
+                local_host: "host_test",
+                hosts: [],
+                daemon_timezone: "Europe/Berlin",
+                usage_prices: true,
+                usage_hidden_models: true,
+                ...extra,
+              });
+              return true;
+            }
+            if (frame.body.type !== "set_usage_model_merges") return false;
+            reply({
+              type: "usage_model_merges",
+              prices: { overrides: {}, models: [], editable: true, merged: {} },
+              changed: {},
+            });
+            return true;
+          }),
+        { requestTimeoutMs: 60_000 },
+      );
+    const merge = { type: "set_usage_model_merges", changes: { a: "b" } } as const;
+
+    // Hidden models but no merges: refused without asking the daemon.
+    const older = helloWith({});
+    older.client.start();
+    const error = await older.client.request(merge).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(ReinRequestError);
+    expect(clientSource((error as ReinRequestError).proto)?.kind).toBe(
+      "usageModelMergesUnsupported",
+    );
+    const sent = older.transports[0]?.sent ?? [];
+    expect(sent.map((frame) => frame.body.type)).not.toContain("set_usage_model_merges");
+    older.client.stop();
+
+    const current = helloWith({ usage_model_merges: true });
+    current.client.start();
+    expect((await current.client.request(merge)).type).toBe("usage_model_merges");
+    current.client.stop();
+  });
+
   it("correlates responses by frame id regardless of arrival order", async () => {
     const pending: Array<{ reply: Reply }> = [];
     const { client, transports } = harness(

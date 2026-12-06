@@ -4872,8 +4872,101 @@ check); a sheet for Add a computer (no deep-link target, no back gesture); savin
 computer as the one in use and letting the relay refuse it (the phone reported success and never
 reached host approval).
 
+## ADR-084: Merging models on the Usage page is a view, kept on the machine
 
-## ADR-084: Memory is a daemon store with daemon-decided scopes
+**Status:** Accepted
+
+The same model reaches the ledger under several ids, one per route (`claude-opus-5-5`,
+`cliproxy/claude-opus-5-5`, `opencode-go/claude-opus-5-5`), and the "By model" table listed each
+on its own. People wanted to count them as one row.
+
+- **The person picks the models.** *Merge with…* on a row chooses the models and names the row
+  after one of their ids or a name of their own. `meter_model_merges` maps every member id to its
+  row's name, a member whose id is the name included, beside `meter_hidden_models` (ADR-074); it
+  travels in `UsagePrices.merged` and changes with `SetUsageModelMerges` (admin scope), gated by
+  `hello.usage_model_merges`. Every device on that daemon sees the same rows. A model that ran
+  under a row's name and is in no other row is reported as a member even when it first ran after
+  the row was named: its turns land in the row by name, so the count, the member list, hiding and
+  the custom-price marker must see it too.
+- **The daemon checks the whole set.** Ids and names are trimmed and checked like a price's model
+  id; `unknown` (turns with no model) is never merged; a row may not be named after a model that
+  is in another row (no chains); a model that ran under a row's name joins that row, since its
+  turns would land there by name anyway; a row left with fewer than two models is dissolved.
+  Renaming sets every member to the new name.
+- **Every change is conditional on the rows it was built from.** The page sends, with every
+  merge, rename, unmerge, removal and Undo, `seen_rows`: every existing row the change is built
+  from (each merged row picked, the row renamed or taken apart, the rows an Undo puts back), with
+  the members it showed, and the row it lands in (its members as shown, or seen absent). Under
+  the save lock the
+  daemon saves nothing, and answers with a conflict, if any of those rows holds other members now
+  (namesakes included) or if a named model is in a row not listed; these are checked before any
+  rule, so a stale view is told so rather than given a rule error about rows it never saw. After
+  planning, the change may move only the models it names, besides a row's namesake leaving as its
+  row dissolves: a namesake that would join (one that started running since) is refused, so an
+  Undo does exactly its recorded inverse, and the page names a namesake it means to join. So no
+  change can empty, split or dissolve a row through a member it did not see. The page then reads
+  the rows again and says "This row changed since it was shown" (the change may come from this
+  machine, a namesake running for the first time). Per-model conditions were rejected: an Undo
+  that checked only its own models still dissolved a row another device had added to.
+  Unconditional requests (older clients) keep the plain rules, namesake join included.
+- **The dialog sends only what the person saw.** Each checked entry is pinned to the members it
+  had when it was checked; if a later report changes or removes it, even filtered out of view, it
+  is unchecked and named ("X changed; check it again"). A merge into a row that already exists
+  waits until that row is checked ("Check X to merge into it"), and a new destination is sent as
+  seen absent, so `seen_rows` holds only pinned memberships and observed absences, never a later
+  report's. Merge is offered only when a picked model would end up in another row ("Nothing to
+  change" otherwise), and a rename onto a name another row already has is refused in favour of
+  Merge with…. Ids are trimmed with the daemon's own rule (Unicode White_Space, which keeps
+  U+FEFF and strips U+0085, unlike JavaScript's `trim()`), in the merge dialog and the price
+  editor alike, and every id-keyed map is built from own entries, so a model or row named
+  `__proto__` is a key like any other. A merge or hide save takes the ledger's write lock when it
+  begins (`BEGIN IMMEDIATE`), so a turn recorded on another connection between its read and its
+  writes waits instead of making the save fail with "database is locked".
+- **Undo is exactly what the change did.** The answer (`UsageModelMerges`) carries, for every
+  model whose row changed, its row before and after, computed and read under the same lock as the
+  save, rules' side effects included. Undo sends the inverse, conditional on every row it touches
+  holding what the change left there. Diffing the page's own copy of the merges was rejected: that
+  copy can be older than the daemon's, and its Undo erased rows another device had made. A hide
+  answers the same way: `UsagePrices` in the answer to `SetHiddenUsageModels` carries `changed`,
+  the models that change actually hid or showed, and its Undo reverses only those, so a model
+  another device had hidden stays hidden. It is conditional too: every hide stamps each model it
+  names, one already hidden included, with a fresh `mark` kept in `meter_hidden_models` and
+  returned in the answer; the Undo sends it back (`hidden_by`) and the daemon shows nothing once
+  any of its models carries another mark or none (shown or hidden again since, by any device).
+  Comparing the hidden flag alone was rejected: a model shown and hidden again on another device
+  looks unchanged, and the Undo would show what that device just hid. A rename offers Undo like
+  a merge, from the same recorded change.
+- **The daemon merges the report, and only when asked.** `GetUsage` takes an opt-in
+  `merge_models`; with it, model groups and series count each member in its row, on the rows
+  before any sum, so a merged row's tokens per second and first-token time are means over every
+  member's turns. Only the Usage page asks. The thread usage line, sync, budget checks and every
+  other report keep exact ids, so nothing that matches a model id by name (prices, failover,
+  limits) is surprised. The report echoes the merges it applied (`UsageReport.merged`), and the
+  page labels rows, builds the merge dialog and takes every action's model ids from that one map,
+  so a row's name and members always describe the numbers in it. Ids are compared trimmed, as the
+  daemon keeps them, so one model never appears twice in the dialog. A report whose merges differ
+  from the prices' (another device changed them) makes the page read the prices again, and a merge
+  or rename dialog whose row changed while it was open closes and says so. Row actions are
+  bound to the client their report came through: switching machines drops the report, ignores a
+  read still on its way, and sends nothing a stale row offered.
+- **Totals and prices do not change.** Merging is a view: the stat strip and every total are the
+  same merged or not, and custom prices stay per exact model id (a merged row's menu edits each
+  member's own). Hidden models are still filtered by exact id; a merged row is hidden only when
+  every member is, and hiding it names every member in one change (the page's hidden list may be
+  stale), conditional on the row as it was seen (`seen_rows` on `SetHiddenUsageModels`, checked
+  like a merge's), so a member added since never leaves the row showing; its Undo shows only the
+  models the daemon says that change hid.
+- **Limits are not merged.** A provider's per-model window (`seven_day:<model>`) is a quota the
+  provider keeps for that id; adding windows together would show a limit no provider enforces.
+
+Rejected: folding ids automatically by prefix (`cliproxy/`, `opencode-go/`), which guesses wrong
+for aliases and gives no way out; summing rows in the client, which cannot rebuild a mean over
+turns from per-row means and would make the page disagree with the daemon's own report; merging
+account-limit windows (see above); merging every report by default, which would change the ids
+that prices, failover and sync rely on.
+
+
+## ADR-085: Memory is a daemon store with daemon-decided scopes
 
 **Status:** Accepted (Phase 1; behind Settings → Labs → Memory, off by default)
 
@@ -4890,12 +4983,12 @@ one agent: **rein remembers, the agent only receives**.
   one async lock in the store: two deferred SQLite transactions that both read before writing
   deadlock into `SQLITE_BUSY`, and memory writes are rare. The lock and the transaction come
   together as one `WriteTx`, the only way into a write; its `commit` moves the store's content
-  generation (ADR-086), so a write path cannot change memory without invalidating prepared
+  generation (ADR-087), so a write path cannot change memory without invalidating prepared
   blocks. Only bookkeeping that no block depends on (injection counts, read times, project rows)
   commits with `commit_bookkeeping`, named where it does.
 - **Decide inside the transaction.** Every write a person, an agent or a background task causes
   reads the row it changes inside its own write transaction and decides there: agent writes
-  (ADR-087), the person's review (accept, reject, edit-and-accept), pin, archive, restore and edit
+  (ADR-088), the person's review (accept, reject, edit-and-accept), pin, archive, restore and edit
   (`update_checked`), retention's deletes and archives (`delete_checked` / `update_checked`, which
   re-run the candidate's predicate on the row as it is then), and the deferred injection audit
   (an id that no longer exists gets an id-only row with no reasons and no count). A check made
@@ -4951,7 +5044,7 @@ per-harness, travel with the code to everyone who clones it and cannot hold pers
 machine notes; a table in the thread journal (a large FTS index would sit on the hot write path);
 filtering scopes after ranking (a busy project would crowd out the caller's own memories).
 
-## ADR-085: A project is its repository's root commit
+## ADR-086: A project is its repository's root commit
 
 **Status:** Accepted
 
@@ -5013,7 +5106,7 @@ worktree, under load), well under the point where caching it within a turn would
 not cached at all.
 
 **Each use has a deadline, and git is killed at it.** The probe and the root walk run as tokio
-processes with kill-on-drop: the turn's 150 ms covers injection (ADR-086), the check right before
+processes with kill-on-drop: the turn's 150 ms covers injection (ADR-087), the check right before
 a block is written has its own 150 ms (the turn's is usually spent by then by a session start or a
 checkpoint, and failing that check would drop every native block), and a tool call or the Memory
 page waits up to two seconds. A probe never runs under the resolver's locks: they are `std`
@@ -5061,7 +5154,7 @@ would inherit the old notes); a random id stored in `.git` (a clone would not ha
 folder's notes to the repository that appears there (every way to decide "the same repository"
 had another edge case; keeping keys fixed removes the class).
 
-## ADR-086: Memory reaches a turn as framed data, before the claim, under a deadline
+## ADR-087: Memory reaches a turn as framed data, before the claim, under a deadline
 
 **Status:** Accepted
 
@@ -5104,10 +5197,10 @@ another.
 handed over (the prompt write, and the native session spec): memory must still be on, the
 service's settings epoch unchanged (it moves on with any settings change) and the store's content
 generation unchanged. The generation moves on with every committed write to `memory.db` that can
-change a block (ADR-084's `WriteTx`): an edit, delete, archive, review, an agent's write, a thread
+change a block (ADR-085's `WriteTx`): an edit, delete, archive, review, an agent's write, a thread
 or project switch, retention. Nothing has to remember to invalidate: committing does it. The block
 also carries the project identity it was read for, and git, asked again under the check's own
-150 ms, must still describe the same checkout (ADR-085).
+150 ms, must still describe the same checkout (ADR-086).
 Injection rows and the session's dedupe set are written only after the harness took the block
 (the prompt write returned `Ok`); a refused write (`NotSent`) or a failed one leaves nothing to
 roll back, and the next prompt carries what the session never got.
@@ -5145,7 +5238,7 @@ every tool, not just the session); putting the block in the journaled message (t
 would no longer be the person's words and a switch would hand memory over as if they had typed
 it); waiting for retrieval without a bound.
 
-## ADR-087: Memory tools act for the caller's own scopes; agents propose, the person decides
+## ADR-088: Memory tools act for the caller's own scopes; agents propose, the person decides
 
 **Status:** Accepted
 
@@ -5200,7 +5293,7 @@ can already list projects and read threads, so this is no escalation), and `memo
 which needs a supervised or full-access grant and always lands as a suggestion.
 
 **Devices.** The person's memory edits need `approve`, settings, export and delete-all `admin`
-(ADR-084). `MemorySettingsView` reports both: `editable` (admin) and `can_write` (approve), so a
+(ADR-085). `MemorySettingsView` reports both: `editable` (admin) and `can_write` (approve), so a
 device paired with the default view + approve gets every content control, and only Settings →
 Memory is read-only for it; a view-only device gets none.
 

@@ -182,6 +182,10 @@
       "message": "Este daemon no puede ocultar modelos.",
       "hint": "Actualiza rein en esa máquina para ocultar modelos en Uso."
     },
+    "usageModelMergesUnsupported": {
+      "message": "Este daemon no puede combinar modelos.",
+      "hint": "Actualiza rein en esa máquina para combinar modelos en Uso."
+    },
     "requestTimeout": {
       "message": "El daemon no respondió a `{{request}}` en {{seconds, number}} s.",
       "hint": "Puede que el daemon esté ocupado. Vuelve a intentarlo o revisa la conexión en la barra de estado."

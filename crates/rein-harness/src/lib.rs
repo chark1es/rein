@@ -202,7 +202,7 @@ pub struct SessionSpec {
     /// its own system prompt, when it has such a channel
     /// ([`HarnessCapabilities::session_instructions`]).
     ///
-    /// rein's memory block (ADR-086) is the only writer. It is untrusted data
+    /// rein's memory block (ADR-087) is the only writer. It is untrusted data
     /// framed as such, never a command, and an adapter must not put it in
     /// argv: Claude Code reads it from a `0600` temp file. An adapter without
     /// the channel ignores it; the daemon then sends the block with the first
@@ -929,7 +929,7 @@ pub struct HarnessCapabilities {
     /// running, without starting a new turn.
     pub steer: bool,
     /// The adapter delivers [`SessionSpec::session_instructions`] through the
-    /// harness's own session instructions (ADR-086).
+    /// harness's own session instructions (ADR-087).
     pub session_instructions: bool,
 }
 

@@ -228,7 +228,7 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         usage_hidden_models: bool,
-        /// Whether the daemon answers `Memory` requests (ADR-084).
+        /// Whether the daemon answers `Memory` requests (ADR-085).
         ///
         /// This says the daemon speaks the memory protocol, not that memory is
         /// on: `MemoryRequest::GetSettings` reports the Labs switch. Omitted
@@ -237,6 +237,15 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         memory: bool,
+        /// Whether the daemon answers `SetUsageModelMerges`, reports
+        /// `UsagePrices::merged` and merges a report that asks for
+        /// `merge_models`.
+        ///
+        /// Omitted (`false`) by a daemon that predates merging, for the same
+        /// reason as `account_limits`.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        usage_model_merges: bool,
     },
     /// Host list.
     Hosts {
@@ -880,6 +889,29 @@ pub enum ResponseBody {
     UsagePrices {
         /// Prices and the models they can apply to.
         prices: crate::usage::UsagePrices,
+        /// In the answer to `SetHiddenUsageModels`: the models whose setting
+        /// that change actually changed (one already hidden is not), so an
+        /// Undo reverses only those. Absent from every other answer and from
+        /// a daemon that predates it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, as = "Option<Vec<String>>")]
+        changed: Option<Vec<String>>,
+        /// In the answer to `SetHiddenUsageModels` that hid a model: this
+        /// hide's mark, which an Undo sends back as `hidden_by`. Absent from
+        /// every other answer and from a daemon that predates it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, as = "Option<String>")]
+        mark: Option<String>,
+    },
+    /// The answer to `SetUsageModelMerges`: the saved settings and what the
+    /// change did to each model whose row it changed, read in the same step
+    /// as the save.
+    UsageModelMerges {
+        /// Prices, hidden models and merges as saved.
+        prices: crate::usage::UsagePrices,
+        /// Each model whose row changed (rows dissolved or joined by the
+        /// daemon's rules included), with its row before and after.
+        changed: std::collections::BTreeMap<String, crate::usage::ModelMergeChange>,
     },
     /// Persisted schedules and limit history.
     Resets {
@@ -1554,7 +1586,7 @@ pub enum Event {
     /// carrying the session, its RTT, and that the session is encrypted. Like
     /// [`Event::FsChanged`], it is transient and carries no durable sequence.
     TransportStatus(crate::transport::TransportStatus),
-    /// Memories changed or were handed to a turn (ADR-084).
+    /// Memories changed or were handed to a turn (ADR-085).
     ///
     /// Transient, on [`crate::Topic::Memory`]: a client that reconnects reads
     /// the current state with `MemoryRequest::List` or `MemoryRequest::Thread`.
@@ -1772,6 +1804,7 @@ mod tests {
                 account_limits,
                 usage_hidden_models,
                 memory,
+                usage_model_merges,
                 ..
             } => {
                 assert_eq!(daemon_machine_id, None);
@@ -1784,6 +1817,8 @@ mod tests {
                 assert!(!usage_hidden_models);
                 // ... and has no memory store.
                 assert!(!memory);
+                // ... and merges no models.
+                assert!(!usage_model_merges);
             }
             other => panic!("unexpected body: {other:?}"),
         }

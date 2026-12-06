@@ -1070,7 +1070,14 @@ series_group_by: UsageGroupBy | null,
  * With this set, `scope_id` names a parent thread and the report adds
  * every child's turns; without it only the thread's own rows count.
  */
-include_children: boolean, } | { "type": "pairing_confirmations" } | { "type": "confirm_pairing", 
+include_children: boolean, 
+/**
+ * Count a model merged with others (`SetUsageModelMerges`) in its
+ * merged row, for model groups and series. Only the Usage page asks;
+ * every other report keeps exact model ids. An older daemon ignores
+ * it and reports exact ids.
+ */
+merge_models?: boolean, } | { "type": "pairing_confirmations" } | { "type": "confirm_pairing", 
 /**
  * Connect device id from [`Self::PairingConfirmations`].
  */
@@ -1110,7 +1117,38 @@ changes: { [key in string]?: ModelPriceOverride | null }, } | { "type": "set_hid
 /**
  * Model id to `true` to hide it or `false` to show it again.
  */
-changes: { [key in string]?: boolean }, } | { "type": "list_resets" } | { "type": "cancel_resume", 
+changes: { [key in string]?: boolean }, 
+/**
+ * Undoing a hide: the `mark` its answer gave. Every model named must
+ * be shown (`false`) and still be hidden by that hide; when one was
+ * shown or hidden again since (by any device), nothing is saved and
+ * the answer is a conflict. An older daemon ignores it.
+ */
+hidden_by?: string, 
+/**
+ * The merged rows this change was chosen from, as for
+ * `SetUsageModelMerges`: each row's name to the members the sender
+ * saw in it. When one holds other members now, or a named model is
+ * in a row not listed, nothing is saved and the answer is a
+ * conflict. The Usage page sends it when it hides a merged row.
+ */
+seen_rows?: { [key in string]?: Array<string> }, } | { "type": "set_usage_model_merges", 
+/**
+ * Model id to the name of the row it joins, or `None` to take it out.
+ */
+changes: { [key in string]?: string | null }, 
+/**
+ * The rows this change was built from: each row's name to the
+ * members the sender saw in it (empty: no such row). With it the
+ * daemon saves nothing, and answers with a conflict, when any of
+ * those rows holds other members now or a named model is in a row
+ * not listed here (both checked before any rule), or when the
+ * planned change would move a model it does not name. The only
+ * model that may move unnamed is a row's namesake leaving as its row
+ * dissolves; a namesake that would join the row must be named.
+ * The Usage page sends it with every change, an Undo included.
+ */
+seen_rows?: { [key in string]?: Array<string> }, } | { "type": "list_resets" } | { "type": "cancel_resume", 
 /**
  * Thread whose schedule is cleared.
  */

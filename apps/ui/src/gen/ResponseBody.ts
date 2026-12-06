@@ -76,6 +76,7 @@ import type { MemoryRevision } from "./MemoryRevision";
 import type { MemorySettingsView } from "./MemorySettingsView";
 import type { MemoryStats } from "./MemoryStats";
 import type { MemoryThreadView } from "./MemoryThreadView";
+import type { ModelMergeChange } from "./ModelMergeChange";
 import type { OutsideAgentSettings } from "./OutsideAgentSettings";
 import type { OutsideAgentSignIn } from "./OutsideAgentSignIn";
 import type { OutsideAgentView } from "./OutsideAgentView";
@@ -216,14 +217,23 @@ usage_prices?: boolean,
  */
 usage_hidden_models?: boolean, 
 /**
- * Whether the daemon answers `Memory` requests (ADR-084).
+ * Whether the daemon answers `Memory` requests (ADR-085).
  *
  * This says the daemon speaks the memory protocol, not that memory is
  * on: `MemoryRequest::GetSettings` reports the Labs switch. Omitted
  * (`false`) by a daemon that predates memory, for the same reason as
  * `account_limits`.
  */
-memory?: boolean, } | { "type": "hosts", 
+memory?: boolean, 
+/**
+ * Whether the daemon answers `SetUsageModelMerges`, reports
+ * `UsagePrices::merged` and merges a report that asks for
+ * `merge_models`.
+ *
+ * Omitted (`false`) by a daemon that predates merging, for the same
+ * reason as `account_limits`.
+ */
+usage_model_merges?: boolean, } | { "type": "hosts", 
 /**
  * Reachable hosts.
  */
@@ -824,7 +834,29 @@ editable?: boolean, } | { "type": "usage_prices",
 /**
  * Prices and the models they can apply to.
  */
-prices: UsagePrices, } | { "type": "resets", 
+prices: UsagePrices, 
+/**
+ * In the answer to `SetHiddenUsageModels`: the models whose setting
+ * that change actually changed (one already hidden is not), so an
+ * Undo reverses only those. Absent from every other answer and from
+ * a daemon that predates it.
+ */
+changed?: Array<string>, 
+/**
+ * In the answer to `SetHiddenUsageModels` that hid a model: this
+ * hide's mark, which an Undo sends back as `hidden_by`. Absent from
+ * every other answer and from a daemon that predates it.
+ */
+mark?: string, } | { "type": "usage_model_merges", 
+/**
+ * Prices, hidden models and merges as saved.
+ */
+prices: UsagePrices, 
+/**
+ * Each model whose row changed (rows dissolved or joined by the
+ * daemon's rules included), with its row before and after.
+ */
+changed: { [key in string]?: ModelMergeChange }, } | { "type": "resets", 
 /**
  * Schedules and history.
  */

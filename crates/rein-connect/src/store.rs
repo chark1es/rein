@@ -2654,6 +2654,7 @@ impl Store {
             buckets,
             series: Vec::new(),
             groups,
+            merged: std::collections::BTreeMap::new(),
         })
     }
 }
