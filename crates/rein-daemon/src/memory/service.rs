@@ -121,6 +121,10 @@ pub struct MemoryService {
     worker: Mutex<Option<JoinHandle<()>>>,
     closed: AtomicBool,
     wake: Notify,
+    /// Test hook: retrieval sleeps this long first. Production never sets it.
+    test_delay: Mutex<Option<Duration>>,
+    /// Test hook: retrieval fails. Production never sets it.
+    test_fail: AtomicBool,
 }
 
 /// The "memory is off" refusal.
@@ -188,6 +192,8 @@ impl MemoryService {
             worker: Mutex::new(None),
             closed: AtomicBool::new(false),
             wake: Notify::new(),
+            test_delay: Mutex::new(None),
+            test_fail: AtomicBool::new(false),
         })
     }
 
@@ -195,6 +201,22 @@ impl MemoryService {
     #[doc(hidden)]
     pub fn store(&self) -> &MemoryStore {
         &self.store
+    }
+
+    /// Makes every retrieval for a turn wait `delay` first (tests prove the
+    /// turn's deadline).
+    #[doc(hidden)]
+    pub fn delay_retrieval_for_tests(&self, delay: Option<Duration>) {
+        *self
+            .test_delay
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = delay;
+    }
+
+    /// Makes every retrieval for a turn fail (tests prove the turn goes on).
+    #[doc(hidden)]
+    pub fn fail_retrieval_for_tests(&self, fail: bool) {
+        self.test_fail.store(fail, Ordering::SeqCst);
     }
 
     /// Change events.
@@ -1736,6 +1758,16 @@ impl MemoryService {
         let settings = self.settings.get();
         if !settings.enabled || !settings.automatic_retrieval {
             return Ok(None);
+        }
+        let delay = *self
+            .test_delay
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
+        if self.test_fail.load(Ordering::SeqCst) {
+            return Err(MemoryError::Store("retrieval failed (test hook)".into()));
         }
         let Some(context) = self.agent_context(&request.thread_id).await? else {
             return Ok(None);

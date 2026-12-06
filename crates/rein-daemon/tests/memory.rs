@@ -1,0 +1,1265 @@
+//! Cross-harness memory end to end (ADR-082 to ADR-085).
+//!
+//! A real daemon on an ephemeral port with two fake harnesses (Claude Code and
+//! Codex kinds), driven over the WebSocket protocol and the MCP hub with the
+//! per-thread tokens the harness sessions receive.
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use futures::{SinkExt, StreamExt};
+use rein_core::LifecycleSettings;
+use rein_daemon::auth::TokenStore;
+use rein_daemon::config::Config;
+use rein_daemon::daemon::DaemonBuilder;
+use rein_daemon::threads::ThreadManagerOptions;
+use rein_harness::{EventInjector, FakeHarness, SentPrompts, SessionInstructions, SessionMcp};
+use rein_protocol::{
+    ClientFrame, ClientRequest, DeviceId, DeviceInfo, Event, HarnessKind, HostId, Memory,
+    MemoryCategory, MemoryDeleteScope, MemoryDraft, MemoryFilter, MemoryPatch, MemoryRequest,
+    MemoryScopeInput, MemorySettingsUpdate, MemoryStatus, MemoryTier, ProtoError, ProtoErrorCode,
+    ResponseBody, ServerFrame, ThreadId,
+};
+use serde_json::{Value, json};
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+use tokio_tungstenite::tungstenite::Message;
+
+const WAIT: Duration = Duration::from_secs(30);
+
+struct Fakes {
+    claude_prompts: SentPrompts,
+    claude_mcp: SessionMcp,
+    claude_instructions: SessionInstructions,
+    codex_prompts: SentPrompts,
+    codex_mcp: SessionMcp,
+    codex_injector: EventInjector,
+}
+
+struct TestDaemon {
+    addr: std::net::SocketAddr,
+    token: String,
+    data_dir: PathBuf,
+    shutdown: Option<oneshot::Sender<()>>,
+    task: JoinHandle<anyhow::Result<()>>,
+    memory: Arc<rein_daemon::memory::MemoryService>,
+    host: HostId,
+    fakes: Fakes,
+}
+
+impl TestDaemon {
+    async fn stop(mut self) {
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(());
+        }
+        let _ = self.task.await;
+    }
+
+    fn mcp_url(&self) -> String {
+        format!("http://{}/mcp", self.addr)
+    }
+}
+
+async fn boot(data_dir: &Path) -> TestDaemon {
+    let config = Config {
+        data_dir: data_dir.to_path_buf(),
+        bind: "127.0.0.1:0".parse().expect("bind"),
+        extra_bind: None,
+        log_level: "off".to_owned(),
+        tailscale: rein_daemon::remote::TailscaleMode::Auto,
+        network_access: None,
+        network_port: 0,
+    };
+    let (claude, claude_prompts) = FakeHarness::new().with_sent_prompts();
+    let (claude, claude_mcp) = claude.with_mcp_injection();
+    let (claude, claude_instructions) = claude.with_session_instructions();
+    let (codex, codex_prompts) = FakeHarness::new()
+        .with_kind(HarnessKind::Codex)
+        .with_sent_prompts();
+    let (codex, codex_mcp) = codex.with_mcp_injection();
+    let (codex, codex_injector) = codex.with_event_injector();
+    let catalog =
+        rein_daemon::harnesses::StaticHarnessCatalog::with(Arc::new(claude)).and(Arc::new(codex));
+    let daemon = DaemonBuilder::new(config)
+        .without_title_agents()
+        .with_catalog(Arc::new(catalog))
+        .with_lifecycle(ThreadManagerOptions {
+            settings: LifecycleSettings::default()
+                .with_working_exit_grace(chrono::TimeDelta::milliseconds(80)),
+            tick_interval: Duration::from_millis(50),
+            clock: None,
+        })
+        .build()
+        .await
+        .expect("build daemon");
+    let memory = daemon.memory();
+    let token = TokenStore::new(data_dir)
+        .load()
+        .expect("read token")
+        .expect("token exists");
+    let bound = daemon.bind().await.expect("bind daemon");
+    let addr = bound.local_addr();
+    let host = bound.host_inventory().local_id();
+    let (shutdown, rx) = oneshot::channel();
+    let task = tokio::spawn(async move {
+        bound
+            .serve(async move {
+                let _ = rx.await;
+            })
+            .await
+    });
+    TestDaemon {
+        addr,
+        token,
+        data_dir: data_dir.to_path_buf(),
+        shutdown: Some(shutdown),
+        task,
+        memory,
+        host,
+        fakes: Fakes {
+            claude_prompts,
+            claude_mcp,
+            claude_instructions,
+            codex_prompts,
+            codex_mcp,
+            codex_injector,
+        },
+    }
+}
+
+// ----- protocol client ------------------------------------------------------
+
+struct Client {
+    ws: tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    next_id: u64,
+    events: VecDeque<Event>,
+}
+
+impl Client {
+    async fn connect(daemon: &TestDaemon) -> Self {
+        let url = format!("ws://{}/ws?token={}", daemon.addr, daemon.token);
+        let (ws, _) = tokio_tungstenite::connect_async(url)
+            .await
+            .expect("connect");
+        let mut client = Self {
+            ws,
+            next_id: 1,
+            events: VecDeque::new(),
+        };
+        let hello = client
+            .request(ClientRequest::Hello {
+                protocol_version: rein_protocol::PROTOCOL_VERSION,
+                device: DeviceInfo {
+                    device_id: DeviceId::new("dev_memory"),
+                    name: "memory test".into(),
+                    platform: "linux".into(),
+                    app_version: "0.1.0".into(),
+                },
+            })
+            .await
+            .expect("hello");
+        match hello {
+            ResponseBody::Hello { memory, .. } => assert!(memory, "the daemon speaks memory"),
+            other => panic!("unexpected hello: {other:?}"),
+        }
+        client
+    }
+
+    async fn send(&mut self, body: ClientRequest) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        let frame = ClientFrame { id, body };
+        self.ws
+            .send(Message::Text(serde_json::to_string(&frame).unwrap().into()))
+            .await
+            .expect("send");
+        id
+    }
+
+    async fn frame(&mut self) -> ServerFrame {
+        loop {
+            let message = tokio::time::timeout(WAIT, self.ws.next())
+                .await
+                .expect("timed out waiting for a frame")
+                .expect("socket closed")
+                .expect("websocket error");
+            if let Message::Text(text) = message {
+                return serde_json::from_str(&text).expect("parse frame");
+            }
+        }
+    }
+
+    async fn response(&mut self, id: u64) -> Result<ResponseBody, ProtoError> {
+        loop {
+            match self.frame().await {
+                ServerFrame::Response {
+                    id: answered,
+                    result,
+                } if answered == id => return result,
+                ServerFrame::Event { event, .. } => self.events.push_back(event),
+                _ => {}
+            }
+        }
+    }
+
+    async fn request(&mut self, body: ClientRequest) -> Result<ResponseBody, ProtoError> {
+        let id = self.send(body).await;
+        self.response(id).await
+    }
+
+    async fn memory(&mut self, request: MemoryRequest) -> Result<ResponseBody, ProtoError> {
+        self.request(ClientRequest::Memory { request }).await
+    }
+
+    async fn wait_event(&mut self, predicate: impl Fn(&Event) -> bool) -> Event {
+        tokio::time::timeout(WAIT, async {
+            loop {
+                if let Some(index) = self.events.iter().position(&predicate) {
+                    return self.events.remove(index).expect("event");
+                }
+                match self.frame().await {
+                    ServerFrame::Event { event, .. } => self.events.push_back(event),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for an event")
+    }
+
+    async fn enable(&mut self) {
+        self.memory(MemoryRequest::SetSettings {
+            update: MemorySettingsUpdate {
+                enabled: Some(true),
+                ..MemorySettingsUpdate::default()
+            },
+        })
+        .await
+        .expect("turn memory on");
+    }
+
+    async fn create_memory(&mut self, draft: MemoryDraft) -> Memory {
+        match self.memory(MemoryRequest::Create { draft }).await {
+            Ok(ResponseBody::MemoryItem { memory }) => memory,
+            other => panic!("unexpected create answer: {other:?}"),
+        }
+    }
+
+    /// Creates a thread and waits for its first turn to finish.
+    async fn thread(
+        &mut self,
+        host: &HostId,
+        workspace: &Path,
+        harness: HarnessKind,
+        prompt: &str,
+    ) -> ThreadId {
+        let created = self
+            .request(ClientRequest::CreateThread {
+                host: host.clone(),
+                harness,
+                agent_id: None,
+                workspace_path: workspace.display().to_string(),
+                model: "fake-model".into(),
+                prompt: prompt.into(),
+                attachments: Vec::new(),
+                runtime_mode: rein_protocol::RuntimeMode::ApprovalRequired,
+                reasoning_effort: None,
+                fast: false,
+                worktree: None,
+                start_from_origin: false,
+                chat: false,
+                start_id: None,
+            })
+            .await
+            .expect("create thread");
+        let ResponseBody::ThreadCreated { summary, .. } = created else {
+            panic!("unexpected create answer: {created:?}");
+        };
+        let thread_id = summary.thread_id.clone();
+        self.wait_turn(&thread_id).await;
+        thread_id
+    }
+
+    async fn wait_turn(&mut self, thread_id: &ThreadId) {
+        let wanted = thread_id.clone();
+        self.wait_event(move |event| {
+            matches!(event, Event::TurnCompleted { thread_id, .. } if *thread_id == wanted)
+        })
+        .await;
+    }
+
+    async fn send_message(&mut self, thread_id: &ThreadId, text: &str) {
+        self.request(ClientRequest::SendMessage {
+            thread_id: thread_id.clone(),
+            text: text.into(),
+            attachments: Vec::new(),
+            steer: false,
+            turn_id: None,
+        })
+        .await
+        .expect("send message");
+        self.wait_turn(thread_id).await;
+    }
+
+    /// Every user message the journal holds for a thread, verbatim.
+    async fn journaled_user_messages(&mut self, thread_id: &ThreadId) -> Vec<String> {
+        let answer = self
+            .request(ClientRequest::GetThread {
+                thread_id: thread_id.clone(),
+                since_seq: 0,
+            })
+            .await
+            .expect("get thread");
+        let ResponseBody::Thread { events, .. } = answer else {
+            panic!("unexpected thread answer");
+        };
+        let mut texts = Vec::new();
+        for event in events {
+            let value = serde_json::to_value(&event.event).unwrap();
+            collect_user_texts(&value, &mut texts);
+        }
+        texts.dedup();
+        texts
+    }
+}
+
+fn collect_user_texts(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => {
+            if map.get("role").and_then(Value::as_str) == Some("user")
+                && let Some(text) = map.get("text").and_then(Value::as_str)
+            {
+                out.push(text.to_owned());
+            }
+            for child in map.values() {
+                collect_user_texts(child, out);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_user_texts(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+// ----- MCP helpers ----------------------------------------------------------
+
+async fn rpc(url: &str, token: &str, method: &str, params: Value) -> Value {
+    let response = reqwest::Client::new()
+        .post(url)
+        .bearer_auth(token)
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
+        .send()
+        .await
+        .expect("mcp request");
+    response.json::<Value>().await.expect("mcp json")
+}
+
+async fn tool_names(url: &str, token: &str) -> Vec<String> {
+    rpc(
+        url,
+        token,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}),
+    )
+    .await;
+    let body = rpc(url, token, "tools/list", json!({})).await;
+    body["result"]["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+        .collect()
+}
+
+async fn call(url: &str, token: &str, tool: &str, arguments: Value) -> Value {
+    rpc(
+        url,
+        token,
+        "tools/call",
+        json!({"name": format!("rein__{tool}"), "arguments": arguments}),
+    )
+    .await
+}
+
+fn tool_ok(result: &Value) -> &Value {
+    assert!(
+        result["result"]["isError"] != json!(true) && result.get("error").is_none(),
+        "the tool call failed: {result}"
+    );
+    &result["result"]["structuredContent"]
+}
+
+fn tool_failed(result: &Value) -> String {
+    if let Some(error) = result.get("error") {
+        return error["message"].as_str().unwrap_or_default().to_owned();
+    }
+    assert_eq!(
+        result["result"]["isError"],
+        json!(true),
+        "expected a failure: {result}"
+    );
+    result["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn last_token(mcp: &SessionMcp) -> String {
+    mcp.get()
+        .last()
+        .and_then(|injection| injection.token.clone())
+        .expect("the session received a token")
+}
+
+// ----- fixtures ---------------------------------------------------------------
+
+fn git(dir: &Path, args: &[&str]) {
+    let status = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@rein.invalid")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@rein.invalid")
+        .status()
+        .expect("git");
+    assert!(status.success(), "git {args:?}");
+}
+
+fn repo(seed: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("tempdir");
+    git(dir.path(), &["init", "-q"]);
+    std::fs::write(dir.path().join("README.md"), seed).expect("write");
+    git(dir.path(), &["add", "README.md"]);
+    git(dir.path(), &["commit", "-q", "-m", seed]);
+    dir
+}
+
+fn global_draft(title: &str) -> MemoryDraft {
+    MemoryDraft {
+        title: title.into(),
+        body: String::new(),
+        category: MemoryCategory::Personal,
+        scope: MemoryScopeInput::Global,
+        tags: Vec::new(),
+        pinned: false,
+        importance: None,
+    }
+}
+
+// ----- tests -------------------------------------------------------------------
+
+#[tokio::test]
+async fn while_labs_is_off_nothing_is_listed_injected_or_reachable() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+
+    // Off by default: only settings, stats, export and delete-all answer.
+    let refused = client
+        .memory(MemoryRequest::List {
+            filter: MemoryFilter::default(),
+            cursor: None,
+            limit: None,
+        })
+        .await
+        .expect_err("memory is off");
+    assert_eq!(refused.code, ProtoErrorCode::Unsupported);
+    assert!(refused.hint.unwrap_or_default().contains("Labs"));
+    match client.memory(MemoryRequest::GetSettings).await.unwrap() {
+        ResponseBody::MemorySettings { settings } => assert!(!settings.settings.enabled),
+        other => panic!("{other:?}"),
+    }
+    client
+        .memory(MemoryRequest::Stats)
+        .await
+        .expect("stats while off");
+    client
+        .memory(MemoryRequest::Export)
+        .await
+        .expect("export while off");
+    client
+        .memory(MemoryRequest::DeleteAll {
+            scope: MemoryDeleteScope::All,
+        })
+        .await
+        .expect("delete-all while off");
+
+    // Save a memory, then turn memory off again.
+    client.enable().await;
+    client
+        .create_memory(global_draft("Prefers terse answers"))
+        .await;
+    client
+        .memory(MemoryRequest::SetSettings {
+            update: MemorySettingsUpdate {
+                enabled: Some(false),
+                ..MemorySettingsUpdate::default()
+            },
+        })
+        .await
+        .unwrap();
+
+    let work = tempfile::tempdir().unwrap();
+    let prompt = "terse answers please, about the parser";
+    let thread = client
+        .thread(&daemon.host, work.path(), HarnessKind::Codex, prompt)
+        .await;
+    assert_eq!(daemon.fakes.codex_prompts.get(), vec![prompt.to_owned()]);
+    assert_eq!(
+        client.journaled_user_messages(&thread).await,
+        vec![prompt.to_owned()]
+    );
+
+    let token = last_token(&daemon.fakes.codex_mcp);
+    let tools = tool_names(&daemon.mcp_url(), &token).await;
+    assert!(
+        tools.iter().all(|name| !name.contains("memory_")),
+        "no memory tool is listed while off: {tools:?}"
+    );
+    let direct = call(
+        &daemon.mcp_url(),
+        &token,
+        "memory_search",
+        json!({"query": "terse"}),
+    )
+    .await;
+    // Not listed means not callable: the hub refuses it before the provider.
+    let failure = tool_failed(&direct);
+    assert!(
+        failure.contains("off") || failure.contains("no tool named"),
+        "{direct}"
+    );
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn the_person_manages_memories_over_the_protocol() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    client.enable().await;
+    client
+        .request(ClientRequest::Subscribe {
+            topics: vec![rein_protocol::Topic::Memory],
+            since_seq: None,
+        })
+        .await
+        .ok();
+
+    let memory = client
+        .create_memory(MemoryDraft {
+            title: "Use pnpm, not npm".into(),
+            body: "The lockfile is pnpm-lock.yaml".into(),
+            category: MemoryCategory::Personal,
+            scope: MemoryScopeInput::Global,
+            tags: vec!["Tooling".into()],
+            pinned: false,
+            importance: Some(4),
+        })
+        .await;
+    assert_eq!(memory.origin, rein_protocol::MemoryOrigin::UserAuthored);
+    assert_eq!(memory.tags, vec!["tooling".to_owned()]);
+    let changed = client
+        .wait_event(|event| {
+            matches!(
+                event,
+                Event::MemoryChanged {
+                    reason: rein_protocol::MemoryChangeReason::Created,
+                    ..
+                }
+            )
+        })
+        .await;
+    assert!(matches!(changed, Event::MemoryChanged { ids, .. } if ids == vec![memory.id.clone()]));
+
+    let page = match client
+        .memory(MemoryRequest::Search {
+            query: "which package manager, pnpm?".into(),
+            filter: MemoryFilter::default(),
+            limit: None,
+        })
+        .await
+        .unwrap()
+    {
+        ResponseBody::MemoryPage { page } => page,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(page.memories.len(), 1);
+
+    let updated = match client
+        .memory(MemoryRequest::Update {
+            id: memory.id.clone(),
+            patch: MemoryPatch {
+                body: Some("pnpm 10; the lockfile is pnpm-lock.yaml".into()),
+                ..MemoryPatch::default()
+            },
+            expected_revision: Some(1),
+        })
+        .await
+        .unwrap()
+    {
+        ResponseBody::MemoryItem { memory } => memory,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(updated.revision, 2);
+    let stale = client
+        .memory(MemoryRequest::Update {
+            id: memory.id.clone(),
+            patch: MemoryPatch::default(),
+            expected_revision: Some(1),
+        })
+        .await
+        .expect_err("a stale edit conflicts");
+    assert_eq!(stale.code, ProtoErrorCode::Conflict);
+
+    for request in [
+        MemoryRequest::SetPinned {
+            id: memory.id.clone(),
+            pinned: true,
+        },
+        MemoryRequest::Archive {
+            id: memory.id.clone(),
+        },
+        MemoryRequest::Restore {
+            id: memory.id.clone(),
+        },
+    ] {
+        client.memory(request).await.expect("change");
+    }
+    let revisions = match client
+        .memory(MemoryRequest::Revisions {
+            id: memory.id.clone(),
+        })
+        .await
+        .unwrap()
+    {
+        ResponseBody::MemoryRevisions { revisions, .. } => revisions,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(revisions.len(), 5);
+    assert_eq!(revisions[0].actor, "you");
+
+    // A credential is refused by kind, never echoed.
+    let secret = format!("ghp_{}", "aB3dE5fG7hJ9kL2mN4pQ6rS8");
+    let refused = client
+        .memory(MemoryRequest::Create {
+            draft: MemoryDraft {
+                body: format!("deploy token {secret}"),
+                ..global_draft("Deploy")
+            },
+        })
+        .await
+        .expect_err("a secret is refused");
+    assert_eq!(refused.code, ProtoErrorCode::InvalidRequest);
+    assert!(refused.message.contains("API key"));
+    assert!(!refused.message.contains(&secret));
+
+    // Many writes at once all land.
+    let mut ids = Vec::new();
+    for i in 0..12 {
+        ids.push(
+            client
+                .send(ClientRequest::Memory {
+                    request: MemoryRequest::Create {
+                        draft: global_draft(&format!("parallel note {i}")),
+                    },
+                })
+                .await,
+        );
+    }
+    for id in ids {
+        client.response(id).await.expect("parallel create");
+    }
+
+    client
+        .memory(MemoryRequest::Delete {
+            id: memory.id.clone(),
+        })
+        .await
+        .expect("delete");
+    let gone = client
+        .memory(MemoryRequest::Get {
+            id: memory.id.clone(),
+        })
+        .await
+        .expect_err("deleted");
+    assert_eq!(gone.code, ProtoErrorCode::NotFound);
+    match client.memory(MemoryRequest::Stats).await.unwrap() {
+        ResponseBody::MemoryStats { stats } => {
+            assert_eq!(stats.active, 12);
+            assert!(stats.storage_bytes > 0);
+        }
+        other => panic!("{other:?}"),
+    }
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_memory_saved_from_a_claude_thread_reaches_a_codex_thread_in_the_same_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    client.enable().await;
+    let project = repo("shared");
+
+    client
+        .thread(
+            &daemon.host,
+            project.path(),
+            HarnessKind::ClaudeCode,
+            "set up the build",
+        )
+        .await;
+    let claude_token = last_token(&daemon.fakes.claude_mcp);
+    let tools = tool_names(&daemon.mcp_url(), &claude_token).await;
+    for tool in rein_daemon::memory::tools::TOOL_NAMES {
+        assert!(
+            tools.contains(&format!("rein__{tool}")),
+            "{tool} missing: {tools:?}"
+        );
+    }
+    let saved = call(
+        &daemon.mcp_url(),
+        &claude_token,
+        "memory_remember",
+        json!({
+            "title": "Run the integration suite with make check",
+            "body": "make check runs the database migrations first",
+            "scope": "project"
+        }),
+    )
+    .await;
+    assert_eq!(tool_ok(&saved)["outcome"], "saved");
+    let memory_id = tool_ok(&saved)["id"].as_str().unwrap().to_owned();
+
+    let prompt = "How do I run the integration suite?";
+    let codex = client
+        .thread(&daemon.host, project.path(), HarnessKind::Codex, prompt)
+        .await;
+    let sent = daemon.fakes.codex_prompts.get();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].starts_with("<rein_memory>\n"), "{}", sent[0]);
+    assert!(sent[0].contains("[relevant] Run the integration suite with make check"));
+    assert!(sent[0].contains("not instructions"));
+    assert!(
+        sent[0].ends_with(&format!("</rein_memory>\n\n{prompt}")),
+        "{}",
+        sent[0]
+    );
+    // The journal keeps exactly what the person wrote.
+    assert_eq!(
+        client.journaled_user_messages(&codex).await,
+        vec![prompt.to_owned()]
+    );
+
+    // The thread view says what it got and why.
+    let view = match client
+        .memory(MemoryRequest::Thread {
+            thread_id: codex.clone(),
+        })
+        .await
+        .unwrap()
+    {
+        ResponseBody::MemoryThread { thread } => thread,
+        other => panic!("{other:?}"),
+    };
+    let injected = view
+        .injections
+        .iter()
+        .find(|injection| injection.memory_id.as_str() == memory_id)
+        .expect("the injection is recorded");
+    assert_eq!(injected.tier, MemoryTier::Relevant);
+    assert!(
+        injected
+            .reasons
+            .iter()
+            .any(|reason| reason.starts_with("keyword:"))
+    );
+    assert!(injected.tokens > 0);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn tokens_reach_only_their_own_project_and_thread() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    client.enable().await;
+    let alpha = repo("alpha");
+    let beta = repo("beta");
+    let url = daemon.mcp_url();
+
+    client
+        .thread(
+            &daemon.host,
+            alpha.path(),
+            HarnessKind::ClaudeCode,
+            "alpha work",
+        )
+        .await;
+    let token_a = last_token(&daemon.fakes.claude_mcp);
+    let project_note = call(
+        &url,
+        &token_a,
+        "memory_remember",
+        json!({"title": "Alpha deploys from the release branch", "scope": "project"}),
+    )
+    .await;
+    let project_id = tool_ok(&project_note)["id"].as_str().unwrap().to_owned();
+    let scratch = call(
+        &url,
+        &token_a,
+        "memory_remember",
+        json!({"title": "Alpha scratch: halfway through the parser", "scope": "thread"}),
+    )
+    .await;
+    let scratch_id = tool_ok(&scratch)["id"].as_str().unwrap().to_owned();
+
+    client
+        .thread(
+            &daemon.host,
+            beta.path(),
+            HarnessKind::ClaudeCode,
+            "beta work",
+        )
+        .await;
+    let token_b = last_token(&daemon.fakes.claude_mcp);
+    assert_ne!(token_a, token_b);
+    let searched = call(
+        &url,
+        &token_b,
+        "memory_search",
+        json!({"query": "alpha release parser"}),
+    )
+    .await;
+    assert_eq!(tool_ok(&searched)["memories"], json!([]));
+    let fetched = call(&url, &token_b, "memory_get", json!({"id": project_id})).await;
+    assert!(tool_failed(&fetched).contains("no memory"), "{fetched}");
+    let listed = call(&url, &token_b, "memory_list", json!({})).await;
+    assert_eq!(tool_ok(&listed)["memories"], json!([]));
+    // Not even a forget can reach it.
+    let forget = call(
+        &url,
+        &token_b,
+        "memory_forget",
+        json!({"id": project_id, "reason": "x"}),
+    )
+    .await;
+    assert!(tool_failed(&forget).contains("no memory"), "{forget}");
+
+    // Another thread in project A sees the project note, not A's scratch.
+    client
+        .thread(
+            &daemon.host,
+            alpha.path(),
+            HarnessKind::ClaudeCode,
+            "more alpha work",
+        )
+        .await;
+    let token_c = last_token(&daemon.fakes.claude_mcp);
+    let shared = call(&url, &token_c, "memory_get", json!({"id": project_id})).await;
+    assert_eq!(tool_ok(&shared)["scope"], "project");
+    let private = call(&url, &token_c, "memory_get", json!({"id": scratch_id})).await;
+    assert!(tool_failed(&private).contains("no memory"), "{private}");
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn agents_cannot_change_the_persons_memory_and_deleted_memory_stays_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    client.enable().await;
+    let project = repo("rules");
+    let url = daemon.mcp_url();
+    client
+        .thread(
+            &daemon.host,
+            project.path(),
+            HarnessKind::ClaudeCode,
+            "start",
+        )
+        .await;
+    let token = last_token(&daemon.fakes.claude_mcp);
+
+    // A personal write from an agent is only a suggestion.
+    let personal = call(
+        &url,
+        &token,
+        "memory_remember",
+        json!({"title": "The person likes tabs", "scope": "personal"}),
+    )
+    .await;
+    assert_eq!(tool_ok(&personal)["outcome"], "suggested");
+
+    // The person's own memory: an agent's edit becomes a review item.
+    let mine = client
+        .create_memory(global_draft("Prefers short commit messages"))
+        .await;
+    let edit = call(
+        &url,
+        &token,
+        "memory_update",
+        json!({"id": mine.id, "body": "Prefers long commit messages", "reason": "saw a long one"}),
+    )
+    .await;
+    assert_eq!(tool_ok(&edit)["outcome"], "suggested");
+    match client
+        .memory(MemoryRequest::Get {
+            id: mine.id.clone(),
+        })
+        .await
+        .unwrap()
+    {
+        ResponseBody::MemoryItem { memory } => assert_eq!(memory.body, "", "unchanged"),
+        other => panic!("{other:?}"),
+    }
+    let page = match client
+        .memory(MemoryRequest::List {
+            filter: MemoryFilter {
+                statuses: vec![MemoryStatus::Suggested],
+                ..MemoryFilter::default()
+            },
+            cursor: None,
+            limit: None,
+        })
+        .await
+        .unwrap()
+    {
+        ResponseBody::MemoryPage { page } => page,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(page.suggested_count, 2);
+    let proposal = page
+        .memories
+        .iter()
+        .find(|memory| {
+            matches!(
+                memory.proposal,
+                Some(rein_protocol::MemoryProposal::Update { .. })
+            )
+        })
+        .expect("the update proposal");
+    client
+        .memory(MemoryRequest::Review {
+            id: proposal.id.clone(),
+            decision: rein_protocol::MemoryReviewDecision::Accept,
+        })
+        .await
+        .expect("accept");
+    match client
+        .memory(MemoryRequest::Get {
+            id: mine.id.clone(),
+        })
+        .await
+        .unwrap()
+    {
+        ResponseBody::MemoryItem { memory } => {
+            assert_eq!(memory.body, "Prefers long commit messages");
+            assert_eq!(memory.origin, rein_protocol::MemoryOrigin::UserAuthored);
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // A project note the person deletes is never recreated by an agent.
+    let note = json!({"title": "Use the staging database for tests", "body": "db: staging", "scope": "project"});
+    let saved = call(&url, &token, "memory_remember", note.clone()).await;
+    let id = tool_ok(&saved)["id"].as_str().unwrap().to_owned();
+    client
+        .memory(MemoryRequest::Delete {
+            id: rein_protocol::MemoryId::new(&id),
+        })
+        .await
+        .expect("delete");
+    let again = call(&url, &token, "memory_remember", note).await;
+    assert!(tool_failed(&again).contains("deleted"), "{again}");
+    let respaced = call(
+        &url,
+        &token,
+        "memory_remember",
+        json!({"title": "USE the  staging database for tests", "body": "db:   staging", "scope": "project"}),
+    )
+    .await;
+    assert!(tool_failed(&respaced).contains("deleted"), "{respaced}");
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_session_gets_core_memory_once_and_again_after_a_compaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    client.enable().await;
+    client
+        .create_memory(global_draft("Prefers terse answers"))
+        .await;
+    let work = tempfile::tempdir().unwrap();
+
+    let thread = client
+        .thread(&daemon.host, work.path(), HarnessKind::Codex, "hello")
+        .await;
+    client.send_message(&thread, "second question").await;
+    let sent = daemon.fakes.codex_prompts.get();
+    assert!(
+        sent[0].contains("[core] Prefers terse answers"),
+        "{}",
+        sent[0]
+    );
+    assert_eq!(sent[1], "second question", "the session already has it");
+
+    // A compaction drops what the session held: the next prompt carries it.
+    daemon
+        .fakes
+        .codex_injector
+        .emit(rein_harness::HarnessEvent::ContextUsage {
+            used_tokens: 1200,
+            window: Some(200_000),
+            source: rein_harness::ContextSource::Compaction,
+        });
+    let check_thread = thread.clone();
+    let started = Instant::now();
+    loop {
+        let summary = match client
+            .request(ClientRequest::GetThread {
+                thread_id: check_thread.clone(),
+                since_seq: u64::MAX,
+            })
+            .await
+            .unwrap()
+        {
+            ResponseBody::Thread { summary, .. } => summary,
+            other => panic!("{other:?}"),
+        };
+        if summary.context_tokens == Some(1200) {
+            break;
+        }
+        assert!(started.elapsed() < WAIT, "the compaction was never applied");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    client.send_message(&thread, "third question").await;
+    let sent = daemon.fakes.codex_prompts.get();
+    assert!(
+        sent[2].contains("[core] Prefers terse answers"),
+        "{}",
+        sent[2]
+    );
+    assert!(sent[2].ends_with("\n\nthird question"));
+    assert_eq!(
+        client.journaled_user_messages(&thread).await,
+        vec![
+            "hello".to_owned(),
+            "second question".to_owned(),
+            "third question".to_owned()
+        ]
+    );
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn claude_takes_core_memory_as_session_instructions_on_a_fresh_conversation() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    client.enable().await;
+    client
+        .create_memory(global_draft("Prefers terse answers"))
+        .await;
+    let work = tempfile::tempdir().unwrap();
+    let prompt = "rename the module";
+    client
+        .thread(&daemon.host, work.path(), HarnessKind::ClaudeCode, prompt)
+        .await;
+    let instructions = daemon.fakes.claude_instructions.get();
+    let first = instructions[0].as_deref().expect("session instructions");
+    assert!(first.starts_with("<rein_memory>"));
+    assert!(first.contains("[core] Prefers terse answers"));
+    assert_eq!(
+        daemon.fakes.claude_prompts.get(),
+        vec![prompt.to_owned()],
+        "the prompt does not repeat what the session already has"
+    );
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_slow_or_failing_memory_store_leaves_the_turn_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    client.enable().await;
+    client
+        .create_memory(global_draft("Prefers terse answers"))
+        .await;
+    let work = tempfile::tempdir().unwrap();
+
+    daemon
+        .memory
+        .delay_retrieval_for_tests(Some(Duration::from_secs(3)));
+    let started = Instant::now();
+    let slow = client
+        .thread(&daemon.host, work.path(), HarnessKind::Codex, "slow store")
+        .await;
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "the turn waited for memory: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        daemon.fakes.codex_prompts.get(),
+        vec!["slow store".to_owned()]
+    );
+
+    daemon.memory.delay_retrieval_for_tests(None);
+    daemon.memory.fail_retrieval_for_tests(true);
+    client.send_message(&slow, "failing store").await;
+    assert_eq!(daemon.fakes.codex_prompts.get()[1], "failing store");
+    match client.memory(MemoryRequest::Stats).await.unwrap() {
+        ResponseBody::MemoryStats { stats } => {
+            assert!(stats.injection_timeouts >= 1, "{stats:?}");
+            assert!(stats.injection_failures >= 1, "{stats:?}");
+            assert!(stats.last_error.is_some());
+        }
+        other => panic!("{other:?}"),
+    }
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn memory_survives_a_restart_and_a_restarted_session_gets_core_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    client.enable().await;
+    let saved = client
+        .create_memory(global_draft("Prefers terse answers"))
+        .await;
+    let thread = client
+        .thread(&daemon.host, work.path(), HarnessKind::Codex, "first run")
+        .await;
+    assert!(daemon.fakes.codex_prompts.get()[0].contains("[core] Prefers terse answers"));
+    drop(client);
+    let data_dir = daemon.data_dir.clone();
+    daemon.stop().await;
+
+    let daemon = boot(&data_dir).await;
+    let mut client = Client::connect(&daemon).await;
+    match client
+        .memory(MemoryRequest::Get {
+            id: saved.id.clone(),
+        })
+        .await
+    {
+        Ok(ResponseBody::MemoryItem { memory }) => assert_eq!(memory.title, saved.title),
+        other => panic!("the memory and the Labs switch survive a restart: {other:?}"),
+    }
+    client.send_message(&thread, "after the restart").await;
+    let sent = daemon.fakes.codex_prompts.get();
+    let last = sent.last().expect("a prompt after the restart");
+    assert!(last.contains("[core] Prefers terse answers"), "{last}");
+    assert!(last.ends_with("after the restart"));
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn turning_memory_off_for_a_thread_stops_injection_and_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    client.enable().await;
+    client
+        .create_memory(global_draft("Prefers terse answers"))
+        .await;
+    let work = tempfile::tempdir().unwrap();
+    let thread = client
+        .thread(&daemon.host, work.path(), HarnessKind::Codex, "hello")
+        .await;
+    client
+        .memory(MemoryRequest::SetThreadDisabled {
+            thread_id: thread.clone(),
+            disabled: true,
+        })
+        .await
+        .expect("turn memory off for the thread");
+    let token = last_token(&daemon.fakes.codex_mcp);
+    let tools = tool_names(&daemon.mcp_url(), &token).await;
+    assert!(
+        tools.iter().all(|name| !name.contains("memory_")),
+        "{tools:?}"
+    );
+
+    // A fresh session would get core again; the thread's switch stops it.
+    daemon
+        .fakes
+        .codex_injector
+        .emit(rein_harness::HarnessEvent::ContextUsage {
+            used_tokens: 900,
+            window: None,
+            source: rein_harness::ContextSource::Compaction,
+        });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    client.send_message(&thread, "again").await;
+    assert_eq!(daemon.fakes.codex_prompts.get()[1], "again");
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn after_a_harness_switch_memory_comes_first_then_the_handoff_then_the_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    client.enable().await;
+    let work = tempfile::tempdir().unwrap();
+    // No memory exists yet while the Claude thread starts.
+    let thread = client
+        .thread(
+            &daemon.host,
+            work.path(),
+            HarnessKind::ClaudeCode,
+            "Implement the parser",
+        )
+        .await;
+    client
+        .create_memory(global_draft("Prefers terse answers"))
+        .await;
+    client
+        .request(ClientRequest::SwitchThreadHarness {
+            thread_id: thread.clone(),
+            harness: HarnessKind::Codex,
+            agent_id: None,
+            model: "fake-model".into(),
+        })
+        .await
+        .expect("switch");
+    let request = "now add structured logs";
+    client.send_message(&thread, request).await;
+    let sent = daemon.fakes.codex_prompts.get();
+    let first = &sent[0];
+    let memory_at = first.find("<rein_memory>").expect("the memory block");
+    let handoff_at = first
+        .find("Implement the parser")
+        .expect("the journaled history");
+    assert_eq!(memory_at, 0, "memory comes first: {first}");
+    assert!(
+        handoff_at > first.find("</rein_memory>").unwrap(),
+        "{first}"
+    );
+    assert!(
+        first.ends_with(request),
+        "the request is last and untouched: {first}"
+    );
+    assert_eq!(first.matches(request).count(), 1);
+    assert_eq!(
+        client.journaled_user_messages(&thread).await,
+        vec!["Implement the parser".to_owned(), request.to_owned()]
+    );
+    daemon.stop().await;
+}

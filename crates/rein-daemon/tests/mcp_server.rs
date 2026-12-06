@@ -37,6 +37,7 @@ struct TestDaemon {
     mcp: SessionMcp,
     settings: rein_harness::SessionSettings,
     schedules: Arc<rein_daemon::schedules::ScheduleService>,
+    memory: Arc<rein_daemon::memory::MemoryService>,
     shutdown: Option<oneshot::Sender<()>>,
     task: JoinHandle<anyhow::Result<()>>,
 }
@@ -141,6 +142,7 @@ async fn boot_on(
     let subagents = daemon.subagents();
     let mcp_service = daemon.mcp();
     let schedules = daemon.schedules();
+    let memory = daemon.memory();
     let bound: BoundDaemon = daemon.bind().await.expect("bind daemon");
     let addr = bound.local_addr();
     let addrs = bound.addrs().to_vec();
@@ -179,6 +181,7 @@ async fn boot_on(
         mcp,
         settings,
         schedules,
+        memory,
         shutdown: Some(shutdown),
         task,
     }
@@ -5273,5 +5276,135 @@ async fn a_provider_turn_never_settles_a_send_that_raced_it() {
     )
     .await;
     assert!(after.active_turn_id.is_none());
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn outside_agents_read_personal_memory_and_only_suggest_new_memories() {
+    let daemon = boot(None).await;
+    let client = http();
+    let redirect = "http://localhost:1455/callback";
+    let (_, registered) = register(&client, &daemon.base(), redirect).await;
+    let client_id = registered["client_id"].as_str().expect("client id");
+    let read_token = begin_and_approve(
+        &daemon,
+        &client,
+        &daemon.base(),
+        client_id,
+        redirect,
+        "read_only",
+    )
+    .await;
+
+    // Memory is a Labs feature: off, an outside agent sees none of it.
+    let tools = list_tools(&client, &daemon.outside_url(), &read_token).await;
+    assert!(
+        tools.iter().all(|tool| !tool.starts_with("memory_")),
+        "{tools:?}"
+    );
+    let off = call_tool(
+        &client,
+        &daemon.outside_url(),
+        &read_token,
+        "memory_search",
+        json!({"query": "pnpm"}),
+    )
+    .await;
+    assert!(off.get("error").is_some(), "{off}");
+
+    daemon
+        .memory
+        .set_settings(rein_protocol::MemorySettingsUpdate {
+            enabled: Some(true),
+            ..rein_protocol::MemorySettingsUpdate::default()
+        })
+        .await
+        .expect("turn memory on");
+    daemon
+        .memory
+        .create(rein_protocol::MemoryDraft {
+            title: "Prefers pnpm over npm".into(),
+            body: String::new(),
+            category: rein_protocol::MemoryCategory::Personal,
+            scope: rein_protocol::MemoryScopeInput::Global,
+            tags: Vec::new(),
+            pinned: false,
+            importance: None,
+        })
+        .await
+        .expect("a personal memory");
+
+    let tools = list_tools(&client, &daemon.outside_url(), &read_token).await;
+    for tool in [
+        "memory_search",
+        "memory_get",
+        "memory_list",
+        "memory_context",
+    ] {
+        assert!(tools.contains(&tool.to_owned()), "{tool}: {tools:?}");
+    }
+    assert!(!tools.contains(&"memory_remember".to_owned()));
+    let found = call_tool(
+        &client,
+        &daemon.outside_url(),
+        &read_token,
+        "memory_search",
+        json!({"query": "which package manager, pnpm"}),
+    )
+    .await;
+    assert_eq!(
+        found["result"]["structuredContent"]["memories"][0]["title"], "Prefers pnpm over npm",
+        "{found}"
+    );
+    let refused = call_tool(
+        &client,
+        &daemon.outside_url(),
+        &read_token,
+        "memory_remember",
+        json!({"title": "Likes tabs"}),
+    )
+    .await;
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("read-only"),
+        "{refused}"
+    );
+
+    let write_token = begin_and_approve(
+        &daemon,
+        &client,
+        &daemon.base(),
+        client_id,
+        redirect,
+        "supervised",
+    )
+    .await;
+    let suggested = call_tool(
+        &client,
+        &daemon.outside_url(),
+        &write_token,
+        "memory_remember",
+        json!({"title": "Likes tabs in Makefiles"}),
+    )
+    .await;
+    assert_eq!(
+        suggested["result"]["structuredContent"]["outcome"], "suggested",
+        "{suggested}"
+    );
+    // A suggestion is never handed to agents until the person accepts it.
+    let searched = call_tool(
+        &client,
+        &daemon.outside_url(),
+        &write_token,
+        "memory_search",
+        json!({"query": "tabs makefiles"}),
+    )
+    .await;
+    assert_eq!(
+        searched["result"]["structuredContent"]["memories"],
+        json!([])
+    );
     daemon.stop().await;
 }
