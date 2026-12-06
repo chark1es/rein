@@ -58,9 +58,12 @@ the repository is shallow and the commit `HEAD` names, through git's own discove
 `.git` file pointed at another repository, or a new ref format is simply git's answer. The probe
 costs about 1.6 ms (measured on the development box) and is killed when the use's deadline
 passes. Only the root commit is cached, per repository and `HEAD`; after a commit only the new
-commits are walked. A dangling `.git` pointer, a repository git refuses (unsafe owner, corrupt), a
-bare repository as a workspace, a git that is slow or missing: no memory for that use, counted in
-Settings → Memory. While a workspace's project is not known, its threads get **no** memory: no
+commits are walked. Git's answer is read byte for byte (a path ending in a space is that path),
+and a repository counts as having no commit yet only when git confirms `HEAD`'s branch does not
+exist (git 2.43 or newer; older git leaves such a repository without memory until its first
+commit). A dangling `.git` pointer, a repository git refuses (unsafe owner, corrupt), a branch
+pointing at a commit that is missing, a bare repository as a workspace, a git or file system that
+is slow, or a missing git: no memory for that use, counted in Settings → Memory. While a workspace's project is not known, its threads get **no** memory: no
 block of any scope and no memory tools.
 
 Earlier development builds of this branch keyed folders by path alone; those `path:` rows stay on
@@ -102,15 +105,16 @@ Why does the auth test fail on CI?
 Claude Code takes the core tier as its appended system prompt instead
 (`--append-system-prompt-file`, a `0600` temp file), on a fresh conversation only. Those
 instructions go to the provider with the first prompt, so they are checked again right before that
-prompt is written: if memory was turned off (or anything they were read under changed) since the
-session started, Claude is restarted without them and the prompt goes to the new session (usually
+prompt is written, together with the prompt's own block: if memory was turned off (or anything
+either was read under changed) since the session started, Claude is restarted without them and the prompt goes to the new session (usually
 without memory for that turn, since its 150 ms are spent). Other harnesses get the block in front
 of the prompt.
 
 A turn waits at most **150 ms** for memory, once: a fresh Claude conversation's instructions and
 its first prompt share the same deadline (git's probe included). The check right before a block is
 written asks git once more, under its own 150 ms, since the turn's deadline is often spent by
-then (a session start, a checkpoint); a check that cannot finish sends no block. Retrieval is keyword search only and calls no model; a
+then (a session start, a checkpoint); a check that cannot finish sends no block and is counted
+apart from retrieval timeouts. Retrieval is keyword search only and calls no model; a
 slow or failing store means the turn goes without memory, and Settings → Memory shows the count
 and the last problem. If Claude's instructions file cannot be written, Claude starts without it,
 the failure is counted, and the first prompt carries the core tier instead.

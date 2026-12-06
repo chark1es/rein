@@ -4993,11 +4993,21 @@ between the workspace and the one it was in, a `.git` file or `commondir` pointe
 place, and synchronous reads that could overrun a turn's deadline. Every use now runs one hardened
 probe, `git rev-parse --path-format=absolute --show-toplevel --absolute-git-dir --git-common-dir
 --is-shallow-repository --verify --quiet HEAD^{commit}`, so git's own discovery and ref backends
-decide. Exit 0 with five lines is a repository at a commit; exit 1 with the first four lines and
-nothing on stderr is a repository with no commit yet; git's "not a git repository (or any of the
-parent directories)" is a plain folder; anything else (a dangling `.git` pointer, an unsafe owner,
-a corrupt or bare repository) is a failure, never a folder. The folder's file identity is read
-before and after the probe, and a folder swapped while git ran is a failure too. The probe costs
+decide. The answer is read byte for byte: split on `\n` only, nothing trimmed (one trailing `\r`
+is dropped on Windows only), paths built from their bytes, and a line count that is off (a path
+containing a line end) is a failure; `rev-parse` has no `-z`. Exit 0 with five lines is a
+repository at a commit. Exit 1 with the first four lines and nothing on stderr only says `HEAD`
+names no commit, which a ref pointing at a missing object also says, so "no commit yet" needs
+proof under the same deadline: `git symbolic-ref -q HEAD` names a `refs/...` ref and `git
+show-ref --exists` answers 2 ("does not exist"). A missing commit, an unreadable ref or a detached
+`HEAD` that does not resolve is a failure (no memory), never a fresh folder key that would skip
+the project's exclusion; git before 2.43 has no `--exists`, so there an unborn repository gets no
+memory until its first commit. Git's "not a git repository (or any of the parent directories)" is
+a plain folder; anything else (a dangling `.git` pointer, an unsafe owner, a corrupt or bare
+repository) is a failure, never a folder. The folder's file identity is read before and after the
+probe, and a folder swapped while git ran is a failure too. Those reads and the canonicalizing of
+git's paths run on blocking threads (`spawn_blocking`), so a stalled network mount holds a
+blocking thread, not a worker, and the use's deadline still fires (a timeout). The probe costs
 about 1.6 ms on the development box (200 runs in a subdirectory of this repository's linked
 worktree, under load), well under the point where caching it within a turn would pay, so it is
 not cached at all.
@@ -5009,8 +5019,8 @@ checkpoint, and failing that check would drop every native block), and a tool ca
 page waits up to two seconds. A probe never runs under the resolver's locks: they are `std`
 mutexes taken between awaits (a guard held across the probe's await would make the future
 non-`Send`, which the daemon's async paths reject), and a test counter asserts it at runtime.
-A timeout or an error means no memory for that use, counted as an injection timeout or failure in
-Settings → Memory.
+A timeout or an error means no memory for that use, counted in Settings → Memory: a pre-send
+check's timeout as `check_timeouts`, any other as `injection_timeouts`, an error as a failure.
 
 **Only the root commit is cached**, keyed by (canonical common dir, `HEAD` commit, shallow), and
 computed in its own task (bounded at 60 s) so a use that stops waiting does not cancel it for the
@@ -5105,8 +5115,11 @@ roll back, and the next prompt carries what the session never got.
 **Native instructions are checked before the first request.** Claude sends its appended system
 prompt with the conversation's first request, which the first prompt's write triggers. So a fresh
 session's native block is held on the thread record until then, its entries kept out of that
-prompt's own block, and re-checked right before the write under the session lock. If it went
-stale (Labs off, the thread or project excluded, any memory change), nothing is written: the
+prompt's own block, and re-checked right before the write under the session lock, together with
+the prompt's block as one decision: both are checked, then the settings epoch and store generation
+are read again in memory with no await before the write. If either went stale (Labs off, the
+thread or project excluded, any memory change, including during the second check's git probe),
+nothing is written: the
 session, which has not made a request, is detached and shut down, any conversation id it reported
 is forgotten (there is no conversation, and resuming one would bring the instructions back), the
 next start goes without native memory, and the claimed prompt is put back and delivered on that
