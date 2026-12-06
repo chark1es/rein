@@ -101,7 +101,7 @@ export type AttachmentDrafts = {
 
 /**
  * Trays by key. In memory they survive navigation and reconnects with their
- * uploads still running; storage carries them across a reload (ADR-072).
+ * uploads still running; storage carries them across a reload (ADR-075).
  */
 const draftsByThread = new Map<string, DraftTask[]>();
 /** Keys this session already read from storage; memory is the truth after that. */

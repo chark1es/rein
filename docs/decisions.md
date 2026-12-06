@@ -4062,7 +4062,6 @@ hid); excluding hidden models from totals or offering it as a toggle (two meanin
 one page); hiding account-limit windows named after a model (those are account facts, not
 ledger rows).
 
-
 ## ADR-075: Composer attachments are kept with the draft; a send is a snapshot of tray items
 
 **Status:** Accepted

@@ -543,14 +543,14 @@ export function NewThreadView() {
   useAttachShortcut(attachments.openPicker, open && !offline && Boolean(boundHost));
 
   // Leaving the draft (Back, navigating, Escape) keeps its attachments, like
-  // its text: they come back with the draft, even after a reload (ADR-072).
+  // its text: they come back with the draft, even after a reload (ADR-075).
   // Only a finished start or a removal empties a tray.
 
   // The start screen chose this draft's project for its host. When the
   // daemon's host changes under it (not a host the person picked), that
   // folder means nothing there: close, and the start screen picks again from
   // that host's own projects. The draft's attachments stay saved under the old
-  // host, like its text, and come back when it is opened there (ADR-072).
+  // host, like its text, and come back when it is opened there (ADR-075).
   useEffect(() => {
     if (!open || !preset?.auto || hostChosen.current) return;
     if (boundHost === "" || boundHost === preset.host) return;

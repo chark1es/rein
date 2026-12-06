@@ -2,7 +2,7 @@ import { DRAFT_MAX_AGE_MS, type DraftStorage, isLocalThreadId } from "@/lib/draf
 
 /**
  * Composer attachments kept on this device, beside the draft text, so a tray
- * survives a reload or restart (ADR-072).
+ * survives a reload or restart (ADR-075).
  *
  * A file the daemon has committed is stored as its blob reference only: after
  * a reload it is sent by id, never uploaded again. A file still uploading (or
