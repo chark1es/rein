@@ -274,5 +274,18 @@
     "title": "Chats",
     "new": "Nuevo chat",
     "newLabel": "Empezar un chat nuevo"
+  },
+  "noComputer": {
+    "title": "Ningún ordenador conectado",
+    "body": "Añade un ordenador para ver aquí sus hilos y empezar otros nuevos desde este teléfono.",
+    "add": "Añadir un ordenador"
+  },
+  "homeStatus": {
+    "connecting": "Conectando con {{name}}",
+    "connectingUnnamed": "Conectando con tu ordenador",
+    "reconnecting": "Reconectando con {{name}}",
+    "reconnectingUnnamed": "Reconectando con tu ordenador",
+    "unreachable": "No se puede acceder a {{name}}",
+    "unreachableUnnamed": "No se puede acceder a tu ordenador"
   }
 }

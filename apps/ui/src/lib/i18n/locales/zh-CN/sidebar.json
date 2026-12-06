@@ -256,5 +256,18 @@
     "title": "聊天",
     "new": "新聊天",
     "newLabel": "开始新的聊天"
+  },
+  "noComputer": {
+    "title": "未连接电脑",
+    "body": "添加一台电脑，即可在这里查看它的对话，并在这部手机上开始新对话。",
+    "add": "添加电脑"
+  },
+  "homeStatus": {
+    "connecting": "正在连接 {{name}}",
+    "connectingUnnamed": "正在连接你的电脑",
+    "reconnecting": "正在重新连接 {{name}}",
+    "reconnectingUnnamed": "正在重新连接你的电脑",
+    "unreachable": "无法访问 {{name}}",
+    "unreachableUnnamed": "无法访问你的电脑"
   }
 }

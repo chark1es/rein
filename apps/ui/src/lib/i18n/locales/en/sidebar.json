@@ -265,5 +265,18 @@
     "title": "Chats",
     "new": "New chat",
     "newLabel": "Start a new chat"
+  },
+  "noComputer": {
+    "title": "No computer connected",
+    "body": "Add a computer to see its threads here and start new ones from this phone.",
+    "add": "Add a computer"
+  },
+  "homeStatus": {
+    "connecting": "Connecting to {{name}}",
+    "connectingUnnamed": "Connecting to your computer",
+    "reconnecting": "Reconnecting to {{name}}",
+    "reconnectingUnnamed": "Reconnecting to your computer",
+    "unreachable": "Can't reach {{name}}",
+    "unreachableUnnamed": "Can't reach your computer"
   }
 }

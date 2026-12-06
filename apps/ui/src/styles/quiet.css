@@ -6220,6 +6220,79 @@ dl.q-tool-io-in {
   margin-bottom: 10px;
 }
 
+/* A phone action at full touch height: the one step a screen offers
+   (Add a computer, Sign in). Same radius as the phone's small buttons. */
+.q-ph .q-btn.lg {
+  height: 44px;
+  border-radius: 8px;
+  padding: 0 16px;
+  font-size: 15px;
+  justify-content: center;
+}
+
+/* Phone home with no computer (ADR-083). The empty state is the first run,
+   so it takes the middle of the screen, a little above centre. */
+.q-home-empty {
+  min-height: 100%;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 24px 32px 12vh;
+  text-align: center;
+}
+.q-home-empty-ic {
+  width: 44px;
+  height: 44px;
+  display: grid;
+  place-items: center;
+  margin-bottom: 14px;
+  border-radius: 12px;
+  background: var(--bg-side);
+  box-shadow: inset 0 0 0 1px var(--line);
+  color: var(--fg-2);
+}
+.q-home-empty-title {
+  margin: 0;
+  font-size: 17px;
+  line-height: 24px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--fg);
+}
+.q-home-empty-body {
+  margin: 6px 0 0;
+  max-width: 30ch;
+  font-size: 15px;
+  line-height: 22px;
+  color: var(--fg-2);
+  text-wrap: balance;
+}
+.q-home-empty-act {
+  margin-top: 22px;
+  min-width: 200px;
+}
+/* "Reconnecting to atlas": the line under the large title, with Reconnect
+   at its end once the client stopped retrying. */
+.q-home-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 18px;
+}
+.q-home-status-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.q-btn.q-home-status-act {
+  height: 22px;
+  font-size: 13px;
+  color: var(--accent-tx);
+}
+
 /* ── Layout v2: main header view cluster, right panel, IDE ──────────────── */
 .q-th-head.bare {
   padding-left: 12px;

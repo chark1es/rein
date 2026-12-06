@@ -256,5 +256,18 @@
     "title": "チャット",
     "new": "新しいチャット",
     "newLabel": "新しいチャットを開始"
+  },
+  "noComputer": {
+    "title": "接続中のコンピューターはありません",
+    "body": "コンピューターを追加すると、そのスレッドをここで確認でき、このスマートフォンから新しいスレッドを始められます。",
+    "add": "コンピューターを追加"
+  },
+  "homeStatus": {
+    "connecting": "{{name}} に接続中",
+    "connectingUnnamed": "コンピューターに接続中",
+    "reconnecting": "{{name}} に再接続中",
+    "reconnectingUnnamed": "コンピューターに再接続中",
+    "unreachable": "{{name}} に接続できません",
+    "unreachableUnnamed": "コンピューターに接続できません"
   }
 }
