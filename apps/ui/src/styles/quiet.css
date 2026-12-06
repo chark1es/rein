@@ -5250,6 +5250,49 @@ dl.q-tool-io-in {
 .q-li.q-li-off .t {
   color: var(--fg-2);
 }
+/* Skills list: one line of name and version, one truncated line of
+   description, and the harness picker at the end. */
+.q-skill-row {
+  gap: 10px;
+}
+.q-skill-desc {
+  font-size: 12px;
+  color: var(--fg-2);
+  margin-top: 1px;
+}
+.q-skill-harnesses {
+  flex: none;
+  max-width: 14rem;
+  gap: 4px;
+  color: var(--fg-2);
+  font-weight: 400;
+}
+.q-skill-harnesses[data-open] {
+  background: var(--fill);
+  color: var(--fg);
+}
+/* A copy that differs from rein's version: the one mark of colour on the
+   row; the menu names the harness and both versions. */
+.q-skill-drift {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--warn-dot);
+  flex: none;
+}
+/* The managed-mode switch sits as a single settings row above the list. */
+.q-skill-mode {
+  border-top: 1px solid var(--line);
+}
+.q-skill-mode-t {
+  font-weight: 500;
+}
+.q-skill-mode-s {
+  font-size: 12px;
+  color: var(--fg-2);
+  margin-top: 2px;
+  max-width: 48rem;
+}
 .q-pair-scope .sub {
   display: block;
   font-size: 12px;

@@ -17,9 +17,12 @@ import type {
   SkillConflict,
   SkillConflictResolution,
   SkillDiff,
+  SkillDisabledAction,
   SkillImportCandidate,
   SkillImportPreview,
   SkillInventory,
+  SkillManagedChoice,
+  SkillManagedPreview,
   SkillSource,
   SkillSummary,
   SkillSyncStatus,
@@ -116,6 +119,28 @@ export function skillsHost(): HostId | null {
   return getState().localHostId;
 }
 
+/**
+ * Fills the fields a daemon from before managed mode (ADR-076) leaves out, so
+ * the page can read them without guarding each one.
+ */
+function normalise(inventory: SkillInventory): SkillInventory {
+  return {
+    ...inventory,
+    sync: inventory.sync ?? null,
+    managed: inventory.managed ?? false,
+    managed_labs: inventory.managed_labs ?? false,
+    disabled: (inventory.disabled ?? []).map((entry) => ({
+      ...entry,
+      imported_as: entry.imported_as ?? null,
+      original_incomplete: entry.original_incomplete ?? false,
+    })),
+    harnesses: inventory.harnesses.map((entry) => ({
+      ...entry,
+      also_reads: entry.also_reads ?? [],
+    })),
+  };
+}
+
 function fail(action: SkillsAction, error: unknown): ProtoError {
   const proto = toProtoError(error);
   set({ loading: false, refreshing: false, previewing: false, error: proto, errorAction: action });
@@ -168,7 +193,10 @@ export async function loadSkills(options: { force?: boolean } = {}): Promise<voi
       throw new Error(`The daemon answered \`${inventory.type}\`, not the skill inventory.`);
     }
     set({
-      inventory: inventory.inventory,
+      inventory: normalise(inventory.inventory),
+      // The daemon reports its live sign-in state with the inventory, so the
+      // banner is right before anyone presses Sync now.
+      sync: state.syncing ? state.sync : (inventory.inventory.sync ?? state.sync),
       conflicts: conflicts.type === "skill_conflicts" ? conflicts.conflicts : [],
       loading: false,
       refreshing: false,
@@ -410,6 +438,138 @@ export async function commitSkillImport(
     pushToast({
       title: i18n.t("shell:skills.importFailed"),
       description: joinSentences([proto.message, proto.hint ?? i18n.t("shell:skills.rescan")]),
+      variant: "error",
+    });
+    return false;
+  }
+}
+
+/** Lists the skill folders rein does not manage yet; writes nothing. */
+export async function previewManagedSkills(): Promise<SkillManagedPreview | null> {
+  const host = skillsHost();
+  if (!host) return null;
+  try {
+    const response = await send({ type: "skills_managed_preview", host });
+    if (response.type !== "skills_managed_preview") {
+      // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
+      throw new Error(`The daemon answered \`${response.type}\`, not a managed preview.`);
+    }
+    return response.preview;
+  } catch (error) {
+    const proto = toProtoError(error);
+    pushToast({
+      title: i18n.t("shell:skills.scanFailed"),
+      description: joinSentences([
+        proto.message,
+        proto.hint ?? i18n.t("shell:skills.checkDirectories"),
+      ]),
+      variant: "error",
+    });
+    return null;
+  }
+}
+
+/**
+ * Turns managed mode on (with one explicit choice per reviewed folder) or
+ * off. A folder without a valid choice is set aside, never deleted. A failed
+ * turn-on leaves the mode off; the reload shows anything already set aside.
+ */
+export async function setSkillsManaged(input: {
+  enabled: boolean;
+  choices?: SkillManagedChoice[];
+}): Promise<boolean> {
+  const host = skillsHost();
+  if (!host) return false;
+  try {
+    const response = await send({
+      type: "skills_set_managed",
+      host,
+      enabled: input.enabled,
+      choices: input.choices ?? [],
+    });
+    if (response.type !== "skills") {
+      // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
+      throw new Error(`The daemon answered \`${response.type}\`, not the skill inventory.`);
+    }
+    set({ inventory: normalise(response.inventory), checkedAt: Date.now() });
+    if (!input.enabled && response.inventory.disabled.length > 0) {
+      pushToast({
+        title: i18n.t("shell:skills.restoreKept", {
+          count: response.inventory.disabled.length,
+        }),
+        description: i18n.t("shell:skills.restoreKeptBody"),
+      });
+    }
+    return true;
+  } catch (error) {
+    const proto = toProtoError(error);
+    pushToast({
+      title: i18n.t(input.enabled ? "shell:skills.manageFailed" : "shell:skills.unmanageFailed"),
+      description: joinSentences([proto.message, proto.hint]),
+      variant: "error",
+    });
+    await loadSkills({ force: true });
+    return false;
+  }
+}
+
+/**
+ * Settings → Labs → Manage skill folders with rein. Off also turns managed
+ * mode off; the daemon puts set-aside folders back.
+ */
+export async function setManagedSkillsLabs(enabled: boolean): Promise<boolean> {
+  const host = skillsHost();
+  if (!host) return false;
+  set({ pending: { ...state.pending, labs: true } });
+  try {
+    const response = await send({ type: "skills_set_managed_labs", host, enabled });
+    if (response.type !== "skills") {
+      // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
+      throw new Error(`The daemon answered \`${response.type}\`, not the skill inventory.`);
+    }
+    set({ inventory: normalise(response.inventory), checkedAt: Date.now() });
+    return true;
+  } catch (error) {
+    const proto = toProtoError(error);
+    pushToast({
+      title: i18n.t(enabled ? "shell:skills.manageFailed" : "shell:skills.unmanageFailed"),
+      description: joinSentences([proto.message, proto.hint]),
+      variant: "error",
+    });
+    return false;
+  } finally {
+    const pending = { ...state.pending };
+    delete pending.labs;
+    set({ pending });
+  }
+}
+
+/** Restores, imports or deletes one skill rein moved aside. */
+export async function actOnDisabledSkill(
+  entryId: string,
+  action: SkillDisabledAction,
+): Promise<boolean> {
+  const host = skillsHost();
+  if (!host) return false;
+  const name = state.inventory?.disabled.find((entry) => entry.id === entryId)?.name ?? entryId;
+  try {
+    const response = await send({
+      type: "skills_disabled_action",
+      host,
+      entry_id: entryId,
+      action,
+    });
+    if (response.type !== "skills") {
+      // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
+      throw new Error(`The daemon answered \`${response.type}\`, not the skill inventory.`);
+    }
+    set({ inventory: normalise(response.inventory), checkedAt: Date.now() });
+    return true;
+  } catch (error) {
+    const proto = toProtoError(error);
+    pushToast({
+      title: i18n.t(`shell:skills.disabledFailed.${action}`, { name }),
+      description: joinSentences([proto.message, proto.hint]),
       variant: "error",
     });
     return false;

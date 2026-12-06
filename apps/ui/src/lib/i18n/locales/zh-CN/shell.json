@@ -112,7 +112,16 @@
     "syncFailed": "无法同步技能。",
     "localStillWork": "本地技能仍可使用。",
     "compareFailed": "无法比较这些版本。",
-    "pickVersions": "请选择注册表中仍有的两个版本。"
+    "pickVersions": "请选择注册表中仍有的两个版本。",
+    "restoreKept_other": "{{count, number}} 个技能仍在一旁",
+    "restoreKeptBody": "原位置已有同名文件夹。请在“已移到一旁”中恢复或删除它们。",
+    "manageFailed": "无法开启技能管理。",
+    "unmanageFailed": "无法关闭技能管理。",
+    "disabledFailed": {
+      "restore": "无法恢复 {{name}}。",
+      "import": "无法导入 {{name}}。",
+      "delete": "无法删除 {{name}}。"
+    }
   },
   "guest": {
     "settingsFailed": "无法更改访客链接",

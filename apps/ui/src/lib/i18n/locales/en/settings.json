@@ -1298,7 +1298,11 @@
     "sidebar": "Sidebar",
     "groupByProject": "Group threads by project",
     "groupByProjectHint": "Put active threads in a folder for each project. Pinned stays above the folders, and Snoozed and Settled stay below them. The Working section is off in this mode.",
-    "groupByProjectNote": "This device only. Off by default, so the sidebar is one list."
+    "groupByProjectNote": "This device only. Off by default, so the sidebar is one list.",
+    "skills": "Skills",
+    "managedSkills": "Manage skill folders with rein",
+    "managedSkillsHint": "Each harness sees exactly the skills selected on the Skills page; folders rein does not manage are moved aside, not deleted. Off by default while it is still being hardened.",
+    "managedSkillsOffNote": "Turning this off also turns managed skill folders off and puts the folders rein moved aside back. Installing, updating and removing skills works either way."
   },
   "access": {
     "title": "Sharing & access",

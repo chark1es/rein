@@ -33,6 +33,15 @@ pub trait SkillSyncApi: Send + Sync {
 
     /// Reads entries changed since a cursor.
     async fn pull(&self, request: SkillSyncPull) -> Result<SkillSyncPullResponse, SkillError>;
+
+    /// Whether a rein-connect session exists right now.
+    ///
+    /// Asked before every sync and on every status check rather than once at
+    /// startup: `reind login` and `reind logout` run in another process while
+    /// the daemon keeps serving, and the screen must follow them.
+    fn signed_in(&self) -> bool {
+        true
+    }
 }
 
 /// What one sync did.

@@ -1,8 +1,11 @@
+import type { TFunction } from "i18next";
 import {
   BlocksIcon,
   CheckCircle2Icon,
+  ChevronDownIcon,
   ChevronRightIcon,
   DownloadIcon,
+  LogInIcon,
   PlusIcon,
   RotateCwIcon,
   TriangleAlertIcon,
@@ -15,16 +18,24 @@ import { ChipSelect } from "@/components/common/ChipSelect";
 import { LibraryErrorBanner } from "@/components/pages/LibraryErrorBanner";
 import { PhoneLargeTitle, PhoneNavButton } from "@/components/shell/PhoneNav";
 import { Button } from "@/components/ui/button";
-import { Switch } from "@/components/ui/switch";
+import { Menu, MenuCheckboxItem, MenuContent, MenuGroup, MenuTrigger } from "@/components/ui/menu";
 import { TruncatedText } from "@/components/ui/tooltip";
-import type { HarnessKind, SkillConflict, SkillInstallState, SkillSummary } from "@/gen";
+import type {
+  HarnessKind,
+  SkillConflict,
+  SkillHarnessAvailability,
+  SkillInstallState,
+  SkillSummary,
+} from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { useNow } from "@/hooks/use-now";
 import { HARNESS_LABELS } from "@/lib/entities";
-import { formatRelativeTime } from "@/lib/i18n";
+import { formatList, formatRelativeTime } from "@/lib/i18n";
 import { useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
-import { SkillAddDialog, SkillDetailsDialog, SkillImportDialog, sourceLabel } from "./SkillDialogs";
+import { useRemote } from "../remote/remoteStore";
+import { DisabledSkills, ManagedMode } from "./ManagedSkills";
+import { SkillAddDialog, SkillDetailsDialog, SkillImportDialog } from "./SkillDialogs";
 import {
   ensureSkillEvents,
   isUnmanagedCandidate,
@@ -38,27 +49,22 @@ import {
 
 const ALL_HARNESSES: HarnessKind[] = ["claude_code", "codex", "opencode", "antigravity"];
 
-/** Product names, shortened so four fit across a phone row. */
-const SHORT_HARNESS: Record<HarnessKind, string> = {
-  claude_code: "Claude",
-  codex: "Codex",
-  opencode: "OpenCode",
-  antigravity: "Anti",
-  acp: "ACP",
-};
-
-function shortVersion(version: string | null): string {
+export function shortVersion(version: string | null): string {
   return version ? version.slice(0, 6) : "—";
 }
 
 function SyncBanner() {
-  const sync = useSkills((state) => state.sync);
+  const reported = useSkills((state) => state.sync);
   const syncing = useSkills((state) => state.syncing);
   const connection = useApp((state) => state.connection.status);
   const now = useNow();
   const { t } = useTranslation(["library", "common"]);
 
   const offline = connection === "offline";
+  // Offline comes first: with the app's connection down the daemon's
+  // sign-in state is stale, and reconnecting is the thing to do.
+  if (!syncing && !offline && reported?.state === "signed_out") return <SignedOutBanner />;
+  const sync = offline && reported?.state === "signed_out" ? null : reported;
   const label = syncing
     ? t("skills.sync.syncing")
     : !sync
@@ -121,6 +127,37 @@ function SyncBanner() {
       >
         {syncing ? t("skills.sync.syncing") : t("skills.sync.syncNow")}
       </Button>
+    </div>
+  );
+}
+
+/**
+ * Skill sync runs on the computer, under the daemon's own rein-connect
+ * session; the app's sign-in does not carry over. When the app is signed in
+ * and the daemon is not, the banner says exactly that instead of repeating
+ * "not signed in" to someone who is.
+ */
+function SignedOutBanner() {
+  const { t } = useTranslation(["library", "common"]);
+  const appSignedIn = useRemote((state) => state.user !== null);
+  const connectUrl = useRemote((state) => state.connectUrl);
+  return (
+    <div className={cn("q-banner", "wrap")} style={{ margin: "0 0 18px" }} role="status">
+      <span className="ic q-faint">
+        <LogInIcon className="q-icon s14" aria-hidden />
+      </span>
+      <span className="grow">
+        <b>{t("skills.sync.signedOut")}</b> ·{" "}
+        {appSignedIn ? t("skills.sync.signedOutApp") : t("skills.sync.signedOutDaemon")}{" "}
+        <span className="q-faint">
+          <Trans
+            t={t}
+            i18nKey="skills.sync.signedOutHint"
+            values={{ command: `reind login --connect ${connectUrl}` }}
+            components={{ code: <span className="q-mono" /> }}
+          />
+        </span>
+      </span>
     </div>
   );
 }
@@ -191,62 +228,132 @@ function Conflicts({ conflicts }: { conflicts: SkillConflict[] }) {
   );
 }
 
-function HarnessMatrix({ skill, isPhone }: { skill: SkillSummary; isPhone: boolean }) {
+/** The harnesses a skill is selected for, as one short phrase. */
+function harnessSummary(skill: SkillSummary, t: TFunction<["library", "common"]>): string {
+  const available = skill.installs.filter((install) => ALL_HARNESSES.includes(install.harness));
+  const enabled = available.filter((install) => install.enabled);
+  if (enabled.length === 0) return t("skills.row.harnessesNone");
+  if (enabled.length === available.length) return t("skills.row.harnessesAll");
+  if (enabled.length <= 2) {
+    return formatList(
+      enabled.map((install) => HARNESS_LABELS[install.harness]),
+      "unit",
+      "short",
+    );
+  }
+  return t("skills.row.harnessesCount", { count: enabled.length });
+}
+
+/** A copy that is behind the registry, or selected but missing. */
+function drifted(skill: SkillSummary, install: SkillInstallState): boolean {
+  if (!install.enabled) return false;
+  return !install.installed || (install.version !== null && install.version !== skill.version);
+}
+
+/**
+ * One menu replaces the four switches: a check per harness, with the copy's
+ * version at the end of the row. A copy that differs from the registry is the
+ * only thing that takes colour, and only inside the menu and as one small mark
+ * on the trigger.
+ */
+/** Which harnesses read another harness's skill folder (OpenCode reads Claude Code's). */
+const NO_AVAILABILITY: SkillHarnessAvailability[] = [];
+
+function HarnessPicker({ skill }: { skill: SkillSummary }) {
   const pending = useSkills((state) => state.pending);
+  const availability = useSkills((state) => state.inventory?.harnesses ?? NO_AVAILABILITY);
   const { t } = useTranslation(["library", "common"]);
   const installs = new Map<HarnessKind, SkillInstallState>(
     skill.installs.map((install) => [install.harness, install]),
   );
+  const drift = skill.installs.some((install) => drifted(skill, install));
   return (
-    // On a phone the toggles wrap under the row and start on its text column
-    // (the 26px icon plus the row's 12px gap).
-    <div
-      className={cn(
-        isPhone
-          ? "mt-2 flex w-full justify-between gap-2 ps-9.5"
-          : "flex shrink-0 items-start gap-4",
-      )}
-      style={isPhone ? undefined : { minWidth: 244 }}
-    >
-      {ALL_HARNESSES.map((harness) => {
-        const install = installs.get(harness);
-        const enabled = install?.enabled ?? false;
-        const failed = enabled && !install?.installed;
-        return (
-          <div className="flex min-w-0 flex-col items-center gap-1" key={harness}>
-            <Switch
-              checked={enabled}
-              disabled={!install || Boolean(pending[`${skill.id}:${harness}`])}
-              aria-label={t("skills.row.toggle", {
-                skill: skill.name,
-                harness: HARNESS_LABELS[harness],
-              })}
-              title={
-                !install
-                  ? t("skills.row.noDirectory", { harness: HARNESS_LABELS[harness] })
-                  : t("skills.row.version", {
-                      harness: HARNESS_LABELS[harness],
-                      version: install.version ?? t("skills.row.notInstalled"),
-                    })
-              }
-              onCheckedChange={() => {
-                if (!install) return;
-                void setSkillEnabled(skill.id, harness, !enabled);
-              }}
-            />
-            <span className="text-xs whitespace-nowrap text-[var(--fg-3)]">
-              {isPhone ? SHORT_HARNESS[harness] : HARNESS_LABELS[harness]}
-            </span>
-            <span
-              className={cn("q-mono text-xs", failed ? "q-warn" : "text-[var(--fg-3)]")}
-              title={failed ? t("skills.row.missingCopy") : undefined}
-            >
-              {shortVersion(install?.version ?? null)}
-            </span>
-          </div>
-        );
-      })}
-    </div>
+    <Menu>
+      <MenuTrigger
+        className="q-btn ghost q-skill-harnesses"
+        aria-label={t("skills.row.harnessesFor", {
+          skill: skill.name,
+          harnesses: harnessSummary(skill, t),
+        })}
+      >
+        {drift ? (
+          <span
+            className="q-skill-drift"
+            title={t("skills.row.driftTitle")}
+            role="img"
+            aria-label={t("skills.row.driftTitle")}
+          />
+        ) : null}
+        <span className="truncate">{harnessSummary(skill, t)}</span>
+        <ChevronDownIcon className="q-icon s14 q-faint" aria-hidden />
+      </MenuTrigger>
+      <MenuContent align="end" className="w-64">
+        <MenuGroup aria-label={t("skills.row.harnessesFor", { skill: skill.name, harnesses: "" })}>
+          {ALL_HARNESSES.map((harness) => {
+            const install = installs.get(harness);
+            const enabled = install?.enabled ?? false;
+            const off = !install;
+            const late = install ? drifted(skill, install) : false;
+            // Not selected here, but this harness also reads the folder of
+            // one that is: the agent still sees the skill.
+            const via = enabled
+              ? undefined
+              : availability
+                  .find((entry) => entry.harness === harness)
+                  ?.also_reads.find((other) => installs.get(other)?.enabled);
+            const trailing = via
+              ? t("skills.row.via", { harness: HARNESS_LABELS[via] })
+              : off
+                ? t("skills.row.noFolder")
+                : install.enabled && !install.installed
+                  ? t("skills.row.missing")
+                  : install.version
+                    ? shortVersion(install.version)
+                    : null;
+            return (
+              <MenuCheckboxItem
+                key={harness}
+                value={harness}
+                checked={enabled}
+                disabled={off || Boolean(pending[`${skill.id}:${harness}`])}
+                onCheckedChange={() => {
+                  if (install) void setSkillEnabled(skill.id, harness, !enabled);
+                }}
+              >
+                <span
+                  className="flex min-w-0 items-center justify-between gap-3"
+                  title={
+                    via
+                      ? t("skills.row.viaTitle", {
+                          harness: HARNESS_LABELS[harness],
+                          other: HARNESS_LABELS[via],
+                        })
+                      : off
+                        ? t("skills.row.noDirectory", { harness: HARNESS_LABELS[harness] })
+                        : late
+                          ? t("skills.row.driftFor", {
+                              harness: HARNESS_LABELS[harness],
+                              version: install.installed
+                                ? shortVersion(install.version)
+                                : t("skills.row.notInstalled"),
+                              current: shortVersion(skill.version),
+                            })
+                          : undefined
+                  }
+                >
+                  <span className="truncate">{HARNESS_LABELS[harness]}</span>
+                  {trailing ? (
+                    <span className={cn("text-xs", !via && "q-mono", late ? "q-warn" : "q-faint")}>
+                      {trailing}
+                    </span>
+                  ) : null}
+                </span>
+              </MenuCheckboxItem>
+            );
+          })}
+        </MenuGroup>
+      </MenuContent>
+    </Menu>
   );
 }
 
@@ -260,38 +367,24 @@ function SkillRow({
   onOpen: () => void;
 }) {
   const { t } = useTranslation(["library", "common"]);
-  const installed = skill.installs.filter((install) => install.installed).length;
   return (
-    <div className="q-li" style={{ flexWrap: isPhone ? "wrap" : undefined }}>
-      <span
-        className="grid place-items-center rounded-md bg-[var(--fill)]"
-        style={{ width: 26, height: 26, color: "var(--fg-2)" }}
-      >
-        <BlocksIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-      </span>
+    <div className="q-li q-skill-row">
       <button type="button" className="grow min-w-0 text-left" onClick={onOpen}>
-        <div className="t flex flex-wrap items-center gap-2">
-          {skill.name}
-          <span className="q-badge q-mono" style={{ fontWeight: 400 }}>
-            v{shortVersion(skill.version)}
-          </span>
+        <div className="t flex min-w-0 items-center gap-2">
+          <span className="truncate">{skill.name}</span>
+          <span className="q-mono text-xs q-faint shrink-0">v{shortVersion(skill.version)}</span>
           {skill.conflicts > 0 ? (
-            <span className="q-badge warn">
+            <span className="q-badge warn shrink-0">
               <TriangleAlertIcon className="q-icon s14" aria-hidden />{" "}
               {t("skills.row.conflicts", { count: skill.conflicts })}
             </span>
           ) : null}
         </div>
-        <div className="s">{skill.description}</div>
-        <TruncatedText className="q-faint mt-1 text-xs">
-          {t("skills.row.installs", {
-            installed,
-            count: skill.installs.length,
-            source: sourceLabel(skill.source),
-          })}
-        </TruncatedText>
+        {skill.description ? (
+          <TruncatedText className="q-skill-desc">{skill.description}</TruncatedText>
+        ) : null}
       </button>
-      <HarnessMatrix skill={skill} isPhone={isPhone} />
+      <HarnessPicker skill={skill} />
       {isPhone ? null : <ChevronRightIcon className="q-icon s14 q-faint q-li-chev" aria-hidden />}
     </div>
   );
@@ -405,7 +498,7 @@ export function SkillsPage() {
 
             <SyncBanner />
 
-            {unmanaged.length > 0 && !foundDismissed ? (
+            {unmanaged.length > 0 && !foundDismissed && !inventory?.managed ? (
               <div className="q-banner" style={{ margin: "0 0 18px" }} role="status">
                 <span className="ic">
                   <BlocksIcon className="q-icon s14" aria-hidden />
@@ -435,6 +528,9 @@ export function SkillsPage() {
               style={{ margin: "0 0 18px" }}
               onRetry={() => void loadSkills({ force: true })}
             />
+
+            {/* Managed mode is a Labs feature (ADR-076); off, the page has none of it. */}
+            {inventory?.managed_labs ? <ManagedMode /> : null}
 
             <Conflicts conflicts={conflicts} />
 
@@ -472,6 +568,8 @@ export function SkillsPage() {
                 </div>
               )}
             </div>
+
+            <DisabledSkills />
 
             {inventory && inventory.harnesses.length > 0 ? (
               <div className="q-sec">

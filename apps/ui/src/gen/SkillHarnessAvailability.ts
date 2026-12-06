@@ -20,4 +20,9 @@ user_root: string | null,
 /**
  * Project-scope skill directory, when the harness has one.
  */
-project_root: string | null, };
+project_root: string | null, 
+/**
+ * Harnesses whose user skill folder this one also reads: a skill
+ * selected for them is visible to this harness too.
+ */
+also_reads: Array<HarnessKind>, };

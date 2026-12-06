@@ -3,4 +3,4 @@
 /**
  * Overall sync state.
  */
-export type SkillSyncState = "idle" | "syncing" | "synced" | "blocked" | "offline";
+export type SkillSyncState = "idle" | "syncing" | "synced" | "blocked" | "offline" | "signed_out";

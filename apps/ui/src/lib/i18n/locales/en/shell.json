@@ -112,7 +112,17 @@
     "syncFailed": "Couldn't sync skills.",
     "localStillWork": "Local skills still work.",
     "compareFailed": "Couldn't compare those versions.",
-    "pickVersions": "Pick two versions the registry still has."
+    "pickVersions": "Pick two versions the registry still has.",
+    "restoreKept_one": "{{count, number}} skill stayed aside",
+    "restoreKept_other": "{{count, number}} skills stayed aside",
+    "restoreKeptBody": "A folder with the same name is already there. Restore or delete them under Moved aside.",
+    "manageFailed": "Couldn't turn on managed skills.",
+    "unmanageFailed": "Couldn't turn off managed skills.",
+    "disabledFailed": {
+      "restore": "Couldn't restore {{name}}.",
+      "import": "Couldn't bring in {{name}}.",
+      "delete": "Couldn't delete {{name}}."
+    }
   },
   "guest": {
     "settingsFailed": "Guest links could not be changed",

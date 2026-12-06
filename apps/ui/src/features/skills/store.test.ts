@@ -5,6 +5,7 @@ import { protoError, ReinRequestError } from "@/lib/client/errors";
 import { getState, store } from "@/lib/store/appStore";
 import { lastToast } from "@/test/toasts";
 import {
+  actOnDisabledSkill,
   addSkill,
   applySkillEvent,
   getSkillsState,
@@ -12,7 +13,9 @@ import {
   removeSkill,
   resetSkillsStore,
   resolveSkillConflict,
+  setManagedSkillsLabs,
   setSkillEnabled,
+  setSkillsManaged,
   setSkillsRequesterForTests,
 } from "./store";
 
@@ -59,14 +62,20 @@ function inventory(skills: SkillSummary[] = [skill()]): SkillInventory {
         detected: true,
         user_root: "/home/atlas/.claude/skills",
         project_root: ".claude/skills",
+        also_reads: [],
       },
       {
         harness: "codex",
         detected: true,
         user_root: "/home/atlas/.codex/skills",
         project_root: ".codex/skills",
+        also_reads: [],
       },
     ],
+    sync: null,
+    managed: false,
+    managed_labs: false,
+    disabled: [],
   };
 }
 
@@ -276,5 +285,148 @@ describe("Skills store", () => {
 
     expect(getSkillsState().sync?.state).toBe("offline");
     expect(getSkillsState().sync?.hint).toContain("retry");
+  });
+
+  it("takes the daemon's live sign-in state from the inventory", async () => {
+    setSkillsRequesterForTests((request) =>
+      request.type === "skills_list"
+        ? ok({
+            type: "skills",
+            inventory: {
+              ...inventory(),
+              sync: {
+                state: "signed_out",
+                last_sync: null,
+                pushed: 0,
+                pulled: 0,
+                conflicts: 0,
+                etag: null,
+                message: null,
+                hint: null,
+              },
+            },
+          })
+        : ok({ type: "skill_conflicts", conflicts: [] }),
+    );
+
+    await loadSkills();
+
+    expect(getSkillsState().sync?.state).toBe("signed_out");
+  });
+
+  it("turns managed mode on with one explicit choice per folder", async () => {
+    const sent: unknown[] = [];
+    setSkillsRequesterForTests((request) => {
+      sent.push(request);
+      return ok({ type: "skills", inventory: { ...inventory(), managed: true } });
+    });
+
+    const choices = [
+      { id: "mf_a", action: "import" as const },
+      { id: "mf_b", action: "remove" as const },
+    ];
+    expect(await setSkillsManaged({ enabled: true, choices })).toBe(true);
+
+    expect(sent).toEqual([{ type: "skills_set_managed", host: "atlas", enabled: true, choices }]);
+    expect(getSkillsState().inventory?.managed).toBe(true);
+  });
+
+  it("fills fields an older daemon leaves out", async () => {
+    const old = inventory() as unknown as Record<string, unknown>;
+    delete old.managed;
+    delete old.disabled;
+    delete old.sync;
+    old.harnesses = (old.harnesses as Array<Record<string, unknown>>).map(
+      ({ also_reads: _drop, ...rest }) => rest,
+    );
+    setSkillsRequesterForTests((request) =>
+      request.type === "skills_list"
+        ? ok({ type: "skills", inventory: old as never })
+        : ok({ type: "skill_conflicts", conflicts: [] }),
+    );
+
+    await loadSkills();
+
+    const loaded = getSkillsState().inventory;
+    expect(loaded?.managed).toBe(false);
+    expect(loaded?.disabled).toEqual([]);
+    expect(loaded?.harnesses.every((entry) => Array.isArray(entry.also_reads))).toBe(true);
+  });
+
+  it("says how many skills stayed aside when the mode goes off", async () => {
+    setSkillsRequesterForTests(() =>
+      ok({
+        type: "skills",
+        inventory: {
+          ...inventory(),
+          disabled: [
+            {
+              id: "sd_1",
+              name: "lint",
+              description: "",
+              harnesses: ["claude_code"],
+              original_path: "/home/atlas/.claude/skills/lint",
+              link: false,
+              disabled_at: "2026-12-05T10:00:00.000Z",
+              imported_as: null,
+              original_incomplete: false,
+            },
+          ],
+        },
+      }),
+    );
+
+    expect(await setSkillsManaged({ enabled: false })).toBe(true);
+    expect(lastToast()?.title).toBe("1 skill stayed aside");
+  });
+
+  it("names the skill a disabled-skill action failed for", async () => {
+    setSkillsRequesterForTests((request) =>
+      request.type === "skills_list"
+        ? ok({
+            type: "skills",
+            inventory: {
+              ...inventory(),
+              disabled: [
+                {
+                  id: "sd_1",
+                  name: "lint",
+                  description: "",
+                  harnesses: ["claude_code"],
+                  original_path: "/home/atlas/.claude/skills/lint",
+                  link: false,
+                  disabled_at: "2026-12-05T10:00:00.000Z",
+                  imported_as: null,
+                  original_incomplete: false,
+                },
+              ],
+            },
+          })
+        : request.type === "skills_disabled_action"
+          ? Promise.reject(
+              new ReinRequestError(
+                protoError("conflict", "lint cannot go back", "Bring it into rein"),
+              ),
+            )
+          : ok({ type: "skill_conflicts", conflicts: [] }),
+    );
+    await loadSkills();
+
+    expect(await actOnDisabledSkill("sd_1", "restore")).toBe(false);
+    expect(lastToast()?.title).toBe("Couldn't restore lint.");
+  });
+
+  it("turns the managed-skills Labs switch on through the daemon", async () => {
+    const sent: unknown[] = [];
+    setSkillsRequesterForTests((request) => {
+      sent.push(request);
+      return ok({ type: "skills", inventory: { ...inventory(), managed_labs: true } });
+    });
+
+    expect(await setManagedSkillsLabs(true)).toBe(true);
+
+    expect(sent).toEqual([{ type: "skills_set_managed_labs", host: "atlas", enabled: true }]);
+    expect(getSkillsState().inventory?.managed_labs).toBe(true);
+    expect(getSkillsState().pending.labs).toBeUndefined();
   });
 });

@@ -36,6 +36,8 @@ import type { RuntimeMode } from "./RuntimeMode";
 import type { ScheduleDraft } from "./ScheduleDraft";
 import type { ScheduleTaskId } from "./ScheduleTaskId";
 import type { SkillConflictResolution } from "./SkillConflictResolution";
+import type { SkillDisabledAction } from "./SkillDisabledAction";
+import type { SkillManagedChoice } from "./SkillManagedChoice";
 import type { SkillSource } from "./SkillSource";
 import type { SubagentRequest } from "./SubagentRequest";
 import type { TerminalId } from "./TerminalId";
@@ -890,7 +892,43 @@ conflict_id: string,
 /**
  * How to settle it.
  */
-resolution: SkillConflictResolution, } | { "type": "skills_sync_now" } | { "type": "skills_diff", 
+resolution: SkillConflictResolution, } | { "type": "skills_sync_now" } | { "type": "skills_managed_preview", 
+/**
+ * Host whose harness directories to scan.
+ */
+host: HostId, } | { "type": "skills_set_managed", 
+/**
+ * Host that owns the harness directories.
+ */
+host: HostId, 
+/**
+ * The new mode.
+ */
+enabled: boolean, 
+/**
+ * Per-folder choices from [`ResponseBody::SkillsManagedPreview`].
+ */
+choices: Array<SkillManagedChoice>, } | { "type": "skills_set_managed_labs", 
+/**
+ * Host that owns the harness directories.
+ */
+host: HostId, 
+/**
+ * Whether the Labs switch is on.
+ */
+enabled: boolean, } | { "type": "skills_disabled_action", 
+/**
+ * Host that owns the harness directories.
+ */
+host: HostId, 
+/**
+ * [`crate::skills::SkillDisabledEntry::id`].
+ */
+entry_id: string, 
+/**
+ * What to do.
+ */
+action: SkillDisabledAction, } | { "type": "skills_diff", 
 /**
  * Host that owns the registry.
  */

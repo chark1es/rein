@@ -897,6 +897,45 @@ pub enum ClientRequest {
     },
     /// Push local changes to connect and apply remote changes.
     SkillsSyncNow,
+    /// List the skill folders rein does not manage, for the managed-mode
+    /// review (ADR-076). Reads only.
+    SkillsManagedPreview {
+        /// Host whose harness directories to scan.
+        host: HostId,
+    },
+    /// Turn managed mode on or off (ADR-076).
+    ///
+    /// On: each reviewed folder gets its choice, and any folder without a
+    /// valid choice (including one that changed since the review, whose id
+    /// no longer matches) is set aside. The mode is recorded only after every
+    /// folder is handled. Off: set-aside folders go back where they were.
+    SkillsSetManaged {
+        /// Host that owns the harness directories.
+        host: HostId,
+        /// The new mode.
+        enabled: bool,
+        /// Per-folder choices from [`ResponseBody::SkillsManagedPreview`].
+        #[serde(default)]
+        choices: Vec<crate::skills::SkillManagedChoice>,
+    },
+    /// Turn the Labs switch for managed skills on or off for this machine.
+    /// Off also turns managed mode off, putting set-aside folders back.
+    /// Answered with the new [`ResponseBody::Skills`] inventory.
+    SkillsSetManagedLabs {
+        /// Host that owns the harness directories.
+        host: HostId,
+        /// Whether the Labs switch is on.
+        enabled: bool,
+    },
+    /// Restore, import or delete one skill rein moved aside.
+    SkillsDisabledAction {
+        /// Host that owns the harness directories.
+        host: HostId,
+        /// [`crate::skills::SkillDisabledEntry::id`].
+        entry_id: String,
+        /// What to do.
+        action: crate::skills::SkillDisabledAction,
+    },
     /// Compare two versions of one skill.
     SkillsDiff {
         /// Host that owns the registry.
@@ -2206,6 +2245,10 @@ impl ClientRequest {
             | Self::SkillsImportCommit { .. }
             | Self::SkillsResolveConflict { .. }
             | Self::SkillsSyncNow
+            | Self::SkillsManagedPreview { .. }
+            | Self::SkillsSetManaged { .. }
+            | Self::SkillsSetManagedLabs { .. }
+            | Self::SkillsDisabledAction { .. }
             | Self::AddProxyProfile { .. }
             | Self::UpdateProxyProfile { .. }
             | Self::RemoveProxyProfile { .. }

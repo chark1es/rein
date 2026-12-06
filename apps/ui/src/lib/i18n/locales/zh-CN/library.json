@@ -161,7 +161,11 @@
       "offlineDetail": "本地技能仍可使用；守护进程上线后会恢复同步。",
       "idleDetail": "运行一次同步，发布本地更改并拉取共享注册表。",
       "conflicts_other": "有 {{count, number}} 个冲突需要处理。",
-      "syncNow": "立即同步"
+      "syncNow": "立即同步",
+      "signedOut": "未登录",
+      "signedOutApp": "此应用已登录，但技能通过这台电脑的守护进程同步，而它尚未登录。",
+      "signedOutDaemon": "这台电脑尚未登录 rein-connect。",
+      "signedOutHint": "在这台电脑上运行 <code>{{command}}</code>。技能仍可在本机安装；登录后此页面会自动更新。"
     },
     "found": {
       "one": "{{name}} 在 harness 文件夹中，但不由 rein 管理。",
@@ -191,12 +195,18 @@
     },
     "row": {
       "conflicts_other": "{{count, number}} 个冲突",
-      "installs_other": "已用于 {{installed, number}}/{{count, number}} 个 harness · {{source}}",
-      "toggle": "{{harness}} 的 {{skill}}",
       "noDirectory": "{{harness}} 在这台主机上没有技能目录",
-      "version": "{{harness}} · {{version}}",
       "notInstalled": "未安装",
-      "missingCopy": "已在注册表中启用，但未找到托管副本"
+      "harnessesAll": "所有 harness",
+      "harnessesNone": "未用于任何 harness",
+      "harnessesCount_other": "{{count, number}} 个 harness",
+      "harnessesFor": "{{skill}} 的 harness：{{harnesses}}",
+      "driftTitle": "有 harness 的版本不同",
+      "driftFor": "{{harness}} 是 {{version}}；rein 中是 {{current}}",
+      "noFolder": "无文件夹",
+      "missing": "缺失",
+      "via": "通过 {{harness}}",
+      "viaTitle": "{{harness}} 也会读取 {{other}} 的技能文件夹，所以能看到这个技能。"
     },
     "directories": {
       "title": "Harness 目录",
@@ -204,6 +214,55 @@
       "noUserRoot": "没有用户技能目录",
       "detected": "已检测到",
       "notInstalled": "未安装"
+    },
+    "managed": {
+      "title": "由 rein 管理技能文件夹",
+      "body": "每个 harness 只会看到这里选中的技能。rein 不管理的文件夹会被移到一旁，而不是删除。",
+      "offTitle": "停止管理技能文件夹？",
+      "offBody_other": "rein 移到一旁的 {{count, number}} 个技能会回到原来的文件夹。这里选中的技能保持安装。",
+      "offBodyNone": "这里选中的技能保持安装，harness 中的新文件夹不再被处理。",
+      "offConfirm": "停止管理"
+    },
+    "review": {
+      "title": "让 rein 管理技能文件夹",
+      "description": "之后每个 harness 只会看到在 rein 中选中的技能。请为每个尚未由 rein 管理的文件夹选择处理方式。",
+      "scanning": "正在扫描 harness 文件夹…",
+      "none": "所有技能文件夹都已由 rein 管理。",
+      "failed": "无法扫描 harness 文件夹。",
+      "import": "导入",
+      "disable": "移到一旁",
+      "remove": "删除",
+      "choiceFor": "如何处理 {{name}}",
+      "conflict": "rein 中有同名的不同版本；要导入它，请使用冲突视图。",
+      "link": "链接的文件夹：只移动链接",
+      "summaryImport_other": "导入 {{count, number}} 个",
+      "summaryDisable_other": "移到一旁 {{count, number}} 个",
+      "summaryRemove_other": "删除 {{count, number}} 个",
+      "confirm": "开启",
+      "working": "正在应用…",
+      "deleteTitle_other": "删除 {{count, number}} 个技能文件夹？",
+      "deleteBody": "{{names}} 将从磁盘删除，无法恢复。链接的文件夹只会删除链接。",
+      "deleteConfirm": "删除并开启",
+      "keep": "保留",
+      "useReins": "使用 rein 的副本",
+      "clash": "另一个文件夹中有同名的不同版本；两个都导入会产生需要处理的冲突。",
+      "inRegistry": "与 rein 中的版本相同：保持原样。",
+      "inRegistryElsewhere": "与 rein 中的版本相同，但位于其他文件夹或链接后：rein 会安装自己的副本，并把这个移到一旁。",
+      "summaryKeep_other": "保留 {{count, number}} 个"
+    },
+    "disabled": {
+      "title": "已移到一旁",
+      "aside": "harness 看不到这些技能。可以恢复，或导入 rein。",
+      "asideManaged": "在 rein 管理文件夹期间，harness 看不到这些技能。",
+      "import": "导入",
+      "restore": "恢复",
+      "delete": "删除 {{name}}",
+      "deleteTitle": "删除 {{name}}？",
+      "deleteBody": "这会删除原位于 {{path}} 的文件夹，无法撤销。",
+      "deleteLinkBody": "这会删除原位于 {{path}} 的链接，它指向的文件夹会保留。",
+      "deleteConfirm": "删除",
+      "imported": "已作为 {{name}} 导入 rein。原件会保留，直到你删除它。",
+      "incomplete": "这里的副本是完整的，但无法从 {{path}} 完全删除原件。"
     }
   }
 }

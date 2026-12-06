@@ -358,7 +358,11 @@ export function SkillImportDialog({ open, onClose }: { open: boolean; onClose: (
   const [preview, setPreview] = useState<SkillImportPreview | null>(null);
   const [selected, setSelected] = useState<Record<string, boolean>>({});
   const { t } = useTranslation(["dialogs", "common"]);
-  const [manage, setManage] = useState(true);
+  const [manageChoice, setManage] = useState(true);
+  // In managed mode an unmarked folder is set aside by the next sweep, so
+  // the daemon always takes imported folders over; the switch would lie.
+  const managedMode = useSkills((state) => state.inventory?.managed ?? false);
+  const manage = managedMode || manageChoice;
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<ImportProblem | null>(null);
 
@@ -439,21 +443,25 @@ export function SkillImportDialog({ open, onClose }: { open: boolean; onClose: (
           <DialogDescription>{t("skills.import.description")}</DialogDescription>
         </DialogHeader>
         <DialogBody>
-          <label className="q-skill-manage">
-            <input
-              type="checkbox"
-              className="sr-only"
-              checked={manage}
-              onChange={(event) => setManage(event.target.checked)}
-            />
-            <span className={cn("q-check", manage && "on")} aria-hidden>
-              {manage ? <CheckIcon className="q-icon s14" strokeWidth={2} /> : null}
-            </span>
-            <span>
-              <span className="q-skill-manage-t">{t("skills.import.manageTitle")}</span>
-              <span className="q-skill-manage-s">{t("skills.import.manageBody")}</span>
-            </span>
-          </label>
+          {managedMode ? (
+            <p className="q-muted text-xs">{t("skills.import.manageForced")}</p>
+          ) : (
+            <label className="q-skill-manage">
+              <input
+                type="checkbox"
+                className="sr-only"
+                checked={manage}
+                onChange={(event) => setManage(event.target.checked)}
+              />
+              <span className={cn("q-check", manage && "on")} aria-hidden>
+                {manage ? <CheckIcon className="q-icon s14" strokeWidth={2} /> : null}
+              </span>
+              <span>
+                <span className="q-skill-manage-t">{t("skills.import.manageTitle")}</span>
+                <span className="q-skill-manage-s">{t("skills.import.manageBody")}</span>
+              </span>
+            </label>
+          )}
 
           <div className="q-sec-h">
             <h2>{t("skills.import.found")}</h2>

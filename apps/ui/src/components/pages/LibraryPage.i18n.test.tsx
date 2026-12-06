@@ -192,7 +192,7 @@ describe("the library pages in other languages", () => {
     ).toBeTruthy();
   });
 
-  it("renders the Skills page in Japanese, including the skill's source in its row", async () => {
+  it("renders the compact Skills page in Japanese", async () => {
     setSkillsRequesterForTests((request) =>
       request.type === "skills_list"
         ? Promise.resolve({ type: "skills", inventory })
@@ -204,10 +204,95 @@ describe("the library pages in other languages", () => {
     render(<SkillsPage />);
     const text = screen.getByRole("main", { name: "スキル" }).textContent ?? "";
     expect(text).toContain("インストール済みのスキル");
-    expect(text).toContain("harness 1 件中 1 件 · Codex からインポート");
+    expect(text).toContain("すべての harness");
     expect(text).toContain("競合 2 件");
     expect(text).toContain("Review a diff before it lands.");
-    expect(text).not.toMatch(/Installed skills|harnesses|Imported from|conflicts|Sync now/);
+    // Managed mode is a Labs feature and the switch is off by default.
+    expect(text).not.toContain("スキルフォルダーを rein で管理");
+    expect(text).not.toMatch(/Installed skills|harnesses|Manage skill folders|conflicts|Sync now/);
+  });
+
+  it("offers managed skill folders only once the Labs switch is on", async () => {
+    setSkillsRequesterForTests((request) =>
+      request.type === "skills_list"
+        ? Promise.resolve({
+            type: "skills",
+            inventory: { ...(inventory as object), managed_labs: true } as never,
+          })
+        : Promise.resolve({ type: "skill_conflicts", conflicts: [] }),
+    );
+    await loadSkills();
+    await act(() => setLocalePreference("ja"));
+
+    render(<SkillsPage />);
+    const text = screen.getByRole("main", { name: "スキル" }).textContent ?? "";
+    expect(text).toContain("スキルフォルダーを rein で管理");
+  });
+
+  it("tells a signed-in app that the computer's daemon is the one to sign in, in Spanish", async () => {
+    setSkillsRequesterForTests((request) =>
+      request.type === "skills_list"
+        ? Promise.resolve({
+            type: "skills",
+            inventory: {
+              ...(inventory as object),
+              sync: {
+                state: "signed_out",
+                last_sync: null,
+                pushed: 0,
+                pulled: 0,
+                conflicts: 0,
+                etag: null,
+                message: "this computer is not signed in to rein-connect",
+                hint: null,
+              },
+              managed: false,
+              disabled: [],
+            } as never,
+          })
+        : Promise.resolve({ type: "skill_conflicts", conflicts: [] }),
+    );
+    await loadSkills();
+    await act(() => setLocalePreference("es"));
+
+    render(<SkillsPage />);
+    const text = screen.getByText("Sin sesión").closest(".q-banner")?.textContent ?? "";
+    expect(text).toContain("Sin sesión");
+    expect(text).toContain("reind login --connect");
+    expect(text).not.toContain("not signed in");
+  });
+
+  it("shows the offline banner, not the signed-out one, while the app is offline", async () => {
+    setSkillsRequesterForTests((request) =>
+      request.type === "skills_list"
+        ? Promise.resolve({
+            type: "skills",
+            inventory: {
+              ...(inventory as object),
+              sync: {
+                state: "signed_out",
+                last_sync: null,
+                pushed: 0,
+                pulled: 0,
+                conflicts: 0,
+                etag: null,
+                message: null,
+                hint: null,
+              },
+            } as never,
+          })
+        : Promise.resolve({ type: "skill_conflicts", conflicts: [] }),
+    );
+    await loadSkills();
+    mock.app.connection = { status: "offline" };
+    try {
+      render(<SkillsPage />);
+      const text = screen.getByRole("main", { name: "Skills" }).textContent ?? "";
+      expect(text).toContain("Local skills keep working; sync resumes when the daemon is online.");
+      expect(text).not.toContain("Not signed in");
+    } finally {
+      mock.app.connection = { status: "online" };
+    }
   });
 
   it("asks for a shared tool approval in Spanish", async () => {

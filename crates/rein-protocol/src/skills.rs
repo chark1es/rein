@@ -124,6 +124,10 @@ pub struct SkillHarnessAvailability {
     pub user_root: Option<String>,
     /// Project-scope skill directory, when the harness has one.
     pub project_root: Option<String>,
+    /// Harnesses whose user skill folder this one also reads: a skill
+    /// selected for them is visible to this harness too.
+    #[serde(default)]
+    pub also_reads: Vec<HarnessKind>,
 }
 
 /// One skill row in the inventory.
@@ -158,6 +162,141 @@ pub struct SkillInventory {
     pub skills: Vec<SkillSummary>,
     /// Harness directories and detection state.
     pub harnesses: Vec<SkillHarnessAvailability>,
+    /// The daemon's current sync status, so a client opening the screen sees
+    /// whether this computer is signed in to rein-connect without running a
+    /// sync. `None` from a daemon that predates the field.
+    #[serde(default)]
+    pub sync: Option<SkillSyncStatus>,
+    /// Whether rein manages the harness skill directories on this machine:
+    /// each harness sees exactly the skills selected for it (ADR-076).
+    /// Always false while [`Self::managed_labs`] is off.
+    #[serde(default)]
+    pub managed: bool,
+    /// Whether Settings → Labs → **Manage skill folders with rein** is on for
+    /// this machine. Off by default; while it is off the daemon offers no
+    /// managed mode, runs no sweep and refuses `SkillsSetManaged`.
+    #[serde(default)]
+    pub managed_labs: bool,
+    /// Skills rein moved out of a harness directory. They can be restored,
+    /// brought into rein or deleted.
+    #[serde(default)]
+    pub disabled: Vec<SkillDisabledEntry>,
+}
+
+/// A skill folder rein moved out of a harness directory (ADR-076).
+///
+/// The files are kept under the daemon's data directory, so disabling is
+/// reversible; only [`SkillDisabledAction::Delete`] removes them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SkillDisabledEntry {
+    /// Stable id for [`SkillDisabledAction`] requests.
+    pub id: String,
+    /// Frontmatter name, or the folder name when `SKILL.md` was unreadable.
+    pub name: String,
+    /// Frontmatter description.
+    pub description: String,
+    /// Harnesses that read the folder it came from.
+    pub harnesses: Vec<HarnessKind>,
+    /// Where it was; a restore puts it back here.
+    pub original_path: String,
+    /// Whether it was a symbolic link (only the link was moved).
+    pub link: bool,
+    /// When rein moved it.
+    pub disabled_at: DateTime<Utc>,
+    /// The registry name it was brought in as. The original stays set aside
+    /// until it is deleted.
+    #[serde(default)]
+    pub imported_as: Option<String>,
+    /// The copy is complete, but rein could not fully remove the original:
+    /// what is left of it is still at `original_path`.
+    #[serde(default)]
+    pub original_incomplete: bool,
+}
+
+/// What to do with one disabled skill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillDisabledAction {
+    /// Move it back where it was. Refused while managed mode is on.
+    Restore,
+    /// Add it to the registry and install it for the harnesses it came from.
+    Import,
+    /// Delete the files for good.
+    Delete,
+}
+
+/// How a skill rein does not manage relates to the registry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillForeignKind {
+    /// No registry skill has this name: it can be brought into rein.
+    New,
+    /// The registry has this exact version: rein takes the folder over.
+    InRegistry,
+    /// The registry has a different version under this name.
+    Conflict,
+}
+
+/// A skill folder in a harness directory that rein does not manage.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SkillForeignEntry {
+    /// Review id covering the path and its tree digest (everything in the
+    /// folder, `.git`, dotfiles and links included, links not followed), so a
+    /// choice never applies to a folder that changed after the review.
+    pub id: String,
+    /// Frontmatter name, or the folder name when `SKILL.md` was unreadable.
+    pub name: String,
+    /// Frontmatter description.
+    pub description: String,
+    /// Content version, when the folder could be read.
+    pub version: Option<String>,
+    /// Absolute folder path.
+    pub path: String,
+    /// Harnesses that read this folder.
+    pub harnesses: Vec<HarnessKind>,
+    /// Whether the folder is a symbolic link.
+    pub link: bool,
+    /// How it relates to the registry.
+    pub kind: SkillForeignKind,
+    /// For [`SkillForeignKind::InRegistry`]: rein can keep this folder as it
+    /// is. When false (another folder name, or a link), keeping the skill
+    /// means setting this folder aside and installing rein's own copy.
+    #[serde(default)]
+    pub in_place: bool,
+    /// Another folder in the review has a different version under the same
+    /// name; bringing in both makes a conflict to settle.
+    #[serde(default)]
+    pub clash: bool,
+}
+
+/// What turning managed mode on does with one folder in the review.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillManagedAction {
+    /// Add it to the registry ([`SkillForeignKind::New`] only).
+    Import,
+    /// Keep the skill the registry already has ([`SkillForeignKind::InRegistry`]).
+    Keep,
+    /// Set the folder aside, reversibly. The default for anything not chosen.
+    Disable,
+    /// Delete the folder, only if it is still exactly what was reviewed.
+    Remove,
+}
+
+/// One per-folder choice from the managed-mode review.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SkillManagedChoice {
+    /// [`SkillForeignEntry::id`].
+    pub id: String,
+    /// What to do.
+    pub action: SkillManagedAction,
+}
+
+/// What turning managed mode on would do to the harness directories.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SkillManagedPreview {
+    /// Every skill folder rein does not manage yet, sorted by name.
+    pub foreign: Vec<SkillForeignEntry>,
 }
 
 /// A skill plus its full manifest.
@@ -295,8 +434,11 @@ pub enum SkillSyncState {
     Synced,
     /// The last sync was refused by the secret scanner.
     Blocked,
-    /// Connect was not reachable or the daemon is signed out.
+    /// Connect was not reachable.
     Offline,
+    /// This computer's daemon has no rein-connect session, so nothing syncs.
+    /// Signing in to the app does not sign the daemon in.
+    SignedOut,
 }
 
 /// Result of the latest sync, also emitted as a transient event.

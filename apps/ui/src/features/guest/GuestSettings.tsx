@@ -3,8 +3,10 @@ import { useTranslation } from "react-i18next";
 import { Switch } from "@/components/ui/switch";
 import { GroupByProjectSetting } from "@/features/threads/ThreadSettings";
 import { errorWords } from "@/lib/client/errors";
+import { useApp } from "@/lib/store/appStore";
 import { loadOutsideAgentSettings, setOutsideAgentEnabled, useAccess } from "../access/store";
 import { loadRewindSettings, setRewindFilesEnabled, useRewindSettings } from "../rewind/settings";
+import { loadSkills, setManagedSkillsLabs, useSkills } from "../skills/store";
 import { guestErrorText, loadGuestSettings, setGuestLinksEnabled, useGuest } from "./guestStore";
 
 /**
@@ -27,11 +29,25 @@ export function GuestSettingsForm() {
     error: rewindError,
   } = useRewindSettings();
 
+  const skillsLabs = useSkills((state) =>
+    state.inventory ? state.inventory.managed_labs === true : null,
+  );
+  const skillsLabsSaving = useSkills((state) => Boolean(state.pending.labs));
+  const skillsError = useSkills((state) => (state.inventory ? null : state.error));
+  const localHost = useApp((state) => state.localHostId);
+
   useEffect(() => {
     void loadGuestSettings();
     void loadOutsideAgentSettings();
     void loadRewindSettings();
   }, []);
+
+  // The skills switch lives in the daemon's skill registry, which answers
+  // only once the daemon has reported its host; a deep link can mount this
+  // page before that.
+  useEffect(() => {
+    if (localHost) void loadSkills();
+  }, [localHost]);
 
   return (
     <div className="q-form">
@@ -60,6 +76,29 @@ export function GuestSettingsForm() {
           </p>
         ) : null}
         <p className="q-field-note">{t("labs.rewindOffNote")}</p>
+      </div>
+      <div className="q-group">
+        <h2>{t("labs.skills")}</h2>
+        <div className="q-field">
+          <div className="lab">
+            <div className="t">{t("labs.managedSkills")}</div>
+            <div className="s">{t("labs.managedSkillsHint")}</div>
+          </div>
+          <div className="ctl">
+            <Switch
+              checked={skillsLabs === true}
+              aria-label={t("labs.managedSkills")}
+              disabled={skillsLabs === null || skillsLabsSaving}
+              onCheckedChange={() => void setManagedSkillsLabs(skillsLabs !== true)}
+            />
+          </div>
+        </div>
+        {skillsError ? (
+          <p className="q-danger mt-2 mx-0 mb-0 text-xs" role="alert">
+            {errorWords(skillsError).message}
+          </p>
+        ) : null}
+        <p className="q-field-note">{t("labs.managedSkillsOffNote")}</p>
       </div>
       <div className="q-group">
         <h2>{t("labs.sharing")}</h2>

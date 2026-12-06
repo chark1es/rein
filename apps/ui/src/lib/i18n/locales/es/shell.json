@@ -112,7 +112,18 @@
     "syncFailed": "No se pudieron sincronizar las skills.",
     "localStillWork": "Las skills locales siguen funcionando.",
     "compareFailed": "No se pudieron comparar esas versiones.",
-    "pickVersions": "Elige dos versiones que el registro aún tenga."
+    "pickVersions": "Elige dos versiones que el registro aún tenga.",
+    "restoreKept_one": "{{count, number}} skill sigue apartada",
+    "restoreKept_many": "{{count, number}} skills siguen apartadas",
+    "restoreKept_other": "{{count, number}} skills siguen apartadas",
+    "restoreKeptBody": "Ya hay una carpeta con el mismo nombre. Restáuralas o bórralas en Apartadas.",
+    "manageFailed": "No se pudo activar la gestión de skills.",
+    "unmanageFailed": "No se pudo desactivar la gestión de skills.",
+    "disabledFailed": {
+      "restore": "No se pudo restaurar {{name}}.",
+      "import": "No se pudo traer {{name}}.",
+      "delete": "No se pudo borrar {{name}}."
+    }
   },
   "guest": {
     "settingsFailed": "No se pudieron cambiar los enlaces de invitado",

@@ -4147,3 +4147,113 @@ sent files by blob id (two chips can share one); dropping removed chips from a s
 payload (its start id must replay the same request); syncing trays between tabs live (the text
 adopts another tab's edit, attachments do not: a tray opened in two tabs keeps each tab's own
 until a reload, and both uploads land on the same blob).
+
+## ADR-076: Managed skills: rein decides what each harness sees, and moves the rest aside
+
+**Status:** Accepted
+
+The person asked for rein to "completely override" their skills: whatever they select in rein is
+what the agent gets, and a skill they do not bring over can be disabled or removed. Until now
+rein only added marked copies beside whatever else lived in a harness's skill folder (ADR-034),
+so the agent saw rein's skills plus everything else.
+
+### One rule for removing files
+
+Every path that could remove a folder in a harness's skill directory follows one rule
+(`crates/rein-skills/src/managed.rs`):
+
+1. **rein deletes only what it can rebuild.** A managed copy whose files are exactly a stored
+   registry version (`install::is_pristine`: same paths, sizes and digests, plus rein's marker,
+   nothing else) may be deleted. Anything else, including an adopted folder that later gained a
+   `.git`, is never deleted in place: deselecting, upgrading or removing the skill takes rein's
+   marker off and sets the folder aside.
+2. **Setting aside is a byte-for-byte move.** `Stash::put` writes its record, then renames the
+   folder into `<data_dir>/skills/disabled/<id>/`. Across filesystems it copies the tree (links
+   as links, dotfiles and `.git` included), compares a digest of both trees, and only then removes
+   the source. Once the copy is verified it and its record are never discarded: if removing the
+   source fails part-way, the entry says so and the sweep leaves the leftovers alone.
+3. **There is one delete, and it verifies first.** `Stash::delete_verified` removes a set-aside
+   tree only while its digest is the one recorded when it was moved. A delete chosen in the
+   turn-on review goes through `quarantine_delete`: move aside, compare with the digest of the
+   folder the user reviewed, and delete only on a match. The review id covers the path and that
+   digest (links not followed), so a folder that changed after the review, even by a link or a
+   `.git` the bundle version cannot see, is kept.
+4. **rein never writes through a link.** Markers are never written into, and copies never
+   installed over, a symbolic link; a link is moved or deleted as a link. A `.rein-managed`
+   entry that is itself a link is never read as a marker or written through; markers are written
+   to a new file that cannot already exist and renamed into place.
+5. **A delete is checked where it happens.** Before deleting a managed copy (an upgrade, a
+   deselect, a removal) rein renames it to a hidden sibling, so the harness no longer sees it,
+   checks it there, and deletes it only if it is still exactly the stored version; otherwise it
+   goes back and is set aside. Compared with deleting the folder outright, the only window left
+   is a process that already holds the folder open writing into the hidden sibling during the
+   check.
+
+Bringing a set-aside skill into rein installs managed copies from its bundle but keeps the
+original (which may hold files the bundle leaves out) until the user deletes it.
+
+### Labs only, for now
+
+Managed mode ships behind **Settings → Labs → Manage skill folders with rein**, off by default
+(`managed_labs` in `skill_state`, per machine, like the other Labs switches). While it is off the
+Skills page shows no managed-mode controls, the daemon runs no sweep, refuses
+`SkillsManagedPreview` and `SkillsSetManaged`, and reports `managed: false` even if a mode was
+left on. Turning the switch off turns the mode off and puts set-aside folders back; turning it
+on also clears a mode left from before, so the review is the only way into managed mode. Both
+the switch and `SkillsSetManaged` read and write it under the same lock as the sweep.
+
+Why: two review rounds found races that only managed mode exposes, because only it moves folders
+the user owns on a timer: a cross-filesystem move or restore racing the harness at the last
+moment, Find Existing reporting success for a folder the sweep then sets aside, a selected skill
+whose `SKILL.md` was renamed vanishing while the inventory says installed, and the sweep hashing
+every file every 15 seconds. They are listed in `docs/skills.md` under "Managed mode: follow-ups"
+and must be closed before the switch leaves Labs. The compact page, the sign-in fix and the
+removal rule above ship without it, and the removal rule applies with Labs off too.
+
+### The mode
+
+Managed mode is a per-machine setting (`managed_mode` in the registry's `skill_state`; it does
+not sync). When it is on, each harness's **user** skill folder holds exactly the skills selected
+for that harness on this machine.
+
+- **Turning it on is reviewed, folder by folder.** `SkillsManagedPreview` lists every folder rein
+  does not manage: `new` (Bring in, Move aside, Delete; Bring in is the default), `in_registry`
+  (the exact version rein has: Keep, Move aside, Delete; `in_place` says whether Keep leaves the
+  folder as it is or installs rein's copy and sets this one aside) and `conflict` (Move aside,
+  Delete). Two new folders with one name and different versions are flagged (`clash`).
+  `SkillsSetManaged` carries one explicit choice per folder. Set-asides and deletes run first,
+  then imports (each classified against the registry when it is committed, so the same skill in
+  two folders imports once and a second version becomes a conflict to settle), then keeps, then
+  the ordinary sweep, which sets aside anything without a valid choice. The mode is recorded only
+  after all of that succeeds; on an error it stays off and anything already set aside is listed.
+- **It stays true afterwards.** The daemon sweeps every 15 seconds, reading the mode under the
+  same lock it holds for the moves, so a turn-off can never land between the check and the moves.
+  A folder that appears later is set aside, a selected skill whose copy went missing is
+  reinstalled, and rein's own copy of a skill nothing here selects is dropped under rule 1.
+  Imports always take the folder over while the mode is on.
+- **Turning it off restores.** Every set-aside folder goes back where it was, unless something
+  now occupies that path or it was brought into rein; those stay listed. Skills selected in rein
+  stay installed as ordinary managed copies.
+
+Hidden folders (Codex's `.system`) and project-scope folders are never touched. OpenCode also
+reads Claude Code's user skill folder (`SkillHarnessAvailability::also_reads`), so the harness
+menu shows a skill selected for Claude Code as visible to OpenCode "via Claude Code".
+
+### Sign-in for skill sync
+
+The daemon decided once, at startup, whether skill sync had a rein-connect session, and `reind
+login` runs in a separate process, so signing in after the daemon started (what the banner's own
+hint said to do) kept reporting "not signed in" until a restart. Skills now always hold the
+connect client, which re-reads the stored session before each sync and on every status check. A
+new session also re-reads the proof key, because a login after connect revoked the device
+rotates it first. The inventory carries the current status, the sweep publishes a change within
+15 seconds, and a `signed_out` state lets the UI say that the app's own sign-in does not sign the
+computer's daemon in. Only skill sync picks a later `reind login` up: the relay connection and
+peer tasks are still started once at daemon start and need a restart.
+
+Rejected: renaming folders in place to a hidden name (each harness's scanning rules for hidden or
+nested folders differ and are not all verified); deleting on a bundle-version match (the version
+ignores `.git` and links, so it cannot prove what a delete removes); deleting an imported
+original (the bundle is not the whole folder); pointing harnesses at a rein folder through their
+config (not every harness has a setting); a filesystem watcher for the sweep (four roots, some
+missing, on three platforms, for a check that costs a directory listing).

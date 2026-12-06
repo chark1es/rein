@@ -174,6 +174,33 @@ impl ProofKey {
             .clone()
     }
 
+    /// Re-reads the stored key, picking up a rotation another process made
+    /// (`reind login` replaces a revoked key before signing in again).
+    /// Returns whether the key changed; a missing or unreadable file keeps
+    /// the key in memory.
+    fn reload(&self) -> bool {
+        let Some(path) = &self.path else {
+            return false;
+        };
+        let stored = match FileKeyStore::new(path).load() {
+            Ok(Some(identity)) => identity,
+            Ok(None) => return false,
+            Err(error) => {
+                tracing::debug!(%error, "could not re-read the connect identity");
+                return false;
+            }
+        };
+        let mut current = self
+            .identity
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if current.public().signing_public == stored.public().signing_public {
+            return false;
+        }
+        *current = stored;
+        true
+    }
+
     /// Replaces the key with a new one.
     ///
     /// The new key is written beside the old file and renamed over it, so a
@@ -276,6 +303,42 @@ impl ConnectClient {
     /// Whether the daemon has a stored session.
     pub fn is_logged_in(&self) -> bool {
         self.credentials().is_some()
+    }
+
+    /// Re-reads the stored session, picking up a `reind login` or `reind
+    /// logout` that ran in another process after this client was built.
+    /// Returns whether the session changed. An unreadable file keeps the
+    /// session this client already has.
+    pub fn reload_credentials(&self) -> bool {
+        let stored = match Credentials::load(&self.data_dir) {
+            Ok(stored) => stored,
+            Err(error) => {
+                tracing::debug!(%error, "could not re-read the connect session");
+                return false;
+            }
+        };
+        let mut current = self
+            .credentials
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *current == stored {
+            return false;
+        }
+        // A new session from `reind login` may come with a new proof key: a
+        // login after connect revoked this device rotates the key first, and
+        // signing with the old one would be refused.
+        if stored.is_some() {
+            self.proof_key.reload();
+        }
+        if let Some(credentials) = &stored {
+            *self
+                .connect_url
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                Some(credentials.connect_url.clone());
+        }
+        *current = stored;
+        true
     }
 
     /// The machine id, when signed in as a daemon.
@@ -967,6 +1030,11 @@ impl rein_skills::SkillSyncApi for ConnectClient {
             .await
             .map_err(|error| rein_skills::SkillError::Sync(error.to_string()))
     }
+
+    fn signed_in(&self) -> bool {
+        self.reload_credentials();
+        self.is_logged_in()
+    }
 }
 
 async fn decode<T: DeserializeOwned>(response: reqwest::Response, what: &str) -> Result<T> {
@@ -1027,6 +1095,87 @@ mod tests {
                 .unwrap();
         assert!(!client.is_logged_in());
         assert!(client.machine_id().is_none());
+    }
+
+    // Regression: skill sync read the session once, when the daemon started.
+    // `reind login` runs in another process, so a sign-in after startup kept
+    // the Skills screen saying the daemon was not signed in.
+    #[test]
+    fn skill_sync_sees_a_session_stored_by_another_process() {
+        use rein_skills::SkillSyncApi as _;
+        let dir = tempfile::tempdir().unwrap();
+        let identity = DeviceIdentity::generate().unwrap();
+        let daemon =
+            ConnectClient::new(dir.path(), identity.clone(), ProofKey::ephemeral(identity))
+                .unwrap();
+        assert!(!daemon.signed_in());
+
+        // What `reind login` writes from its own process.
+        let token = |label: &str| format!("{label}-{}", uuid::Uuid::now_v7().simple());
+        Credentials {
+            connect_url: "https://connect.example.com".into(),
+            user_id: "user-1".into(),
+            device_id: "device-1".into(),
+            machine_id: "machine-1".into(),
+            access_token: token("access"),
+            refresh_token: token("refresh"),
+            expires_at: Utc::now().timestamp() + 600,
+            token_type: "Bearer".into(),
+        }
+        .save(dir.path())
+        .unwrap();
+        assert!(daemon.signed_in());
+        assert_eq!(daemon.machine_id().as_deref(), Some("machine-1"));
+        assert_eq!(
+            daemon.public_base_url().as_deref(),
+            Some("https://connect.example.com")
+        );
+
+        // And what `reind logout` removes.
+        Credentials::remove(dir.path()).unwrap();
+        assert!(!daemon.signed_in());
+    }
+
+    // P1 (#7): after connect revoked this device, `reind login` (another
+    // process) rotates the proof key and stores a new session. The running
+    // daemon must sign with the new key, not just see the new session.
+    #[test]
+    fn a_relogin_after_revocation_switches_to_the_rotated_proof_key() {
+        use rein_skills::SkillSyncApi as _;
+        let dir = tempfile::tempdir().unwrap();
+        let transport = dir.path().join("transport.key");
+        let proof_path = dir.path().join("connect.key");
+        let identity = DeviceIdentity::generate().unwrap();
+        FileKeyStore::new(&transport).store(&identity).unwrap();
+        let daemon = ConnectClient::new(
+            dir.path(),
+            identity.clone(),
+            ProofKey::load(&proof_path, &transport).unwrap(),
+        )
+        .unwrap();
+        let old_key = daemon.proof_public_key();
+
+        // The CLI's own client, as `reind login` builds it.
+        let cli = ProofKey::load(&proof_path, &transport).unwrap();
+        cli.rotate().unwrap();
+        let rotated = cli.current().public().signing_public;
+        assert_ne!(rotated, old_key);
+        let token = |label: &str| format!("{label}-{}", uuid::Uuid::now_v7().simple());
+        Credentials {
+            connect_url: "https://connect.example.com".into(),
+            user_id: "user-1".into(),
+            device_id: "device-2".into(),
+            machine_id: "machine-1".into(),
+            access_token: token("access"),
+            refresh_token: token("refresh"),
+            expires_at: Utc::now().timestamp() + 600,
+            token_type: "Bearer".into(),
+        }
+        .save(dir.path())
+        .unwrap();
+
+        assert!(daemon.signed_in());
+        assert_eq!(daemon.proof_public_key(), rotated);
     }
 
     fn stored(path: &Path) -> DeviceIdentity {

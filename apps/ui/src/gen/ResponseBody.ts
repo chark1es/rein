@@ -96,6 +96,7 @@ import type { SkillDetail } from "./SkillDetail";
 import type { SkillDiff } from "./SkillDiff";
 import type { SkillImportPreview } from "./SkillImportPreview";
 import type { SkillInventory } from "./SkillInventory";
+import type { SkillManagedPreview } from "./SkillManagedPreview";
 import type { SkillSummary } from "./SkillSummary";
 import type { SkillSyncStatus } from "./SkillSyncStatus";
 import type { SkippedWorktree } from "./SkippedWorktree";
@@ -444,7 +445,11 @@ conflicts: Array<SkillConflict>, } | { "type": "skills_import_preview",
 /**
  * Candidates and conflict counts.
  */
-preview: SkillImportPreview, } | { "type": "skill_diff", 
+preview: SkillImportPreview, } | { "type": "skills_managed_preview", 
+/**
+ * Folders rein does not manage yet.
+ */
+preview: SkillManagedPreview, } | { "type": "skill_diff", 
 /**
  * Changed files.
  */

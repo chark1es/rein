@@ -169,7 +169,11 @@
       "idleDetail": "Run a cycle to publish local changes and pull the shared registry.",
       "conflicts_one": "{{count, number}} conflict to settle.",
       "conflicts_other": "{{count, number}} conflicts to settle.",
-      "syncNow": "Sync now"
+      "syncNow": "Sync now",
+      "signedOut": "Not signed in",
+      "signedOutApp": "This app is signed in, but skills sync from this computer's daemon, which isn't.",
+      "signedOutDaemon": "This computer isn't signed in to rein-connect.",
+      "signedOutHint": "Run <code>{{command}}</code> on the computer. Skills still install here; this page updates when it signs in."
     },
     "found": {
       "one": "{{name}} is in a harness folder but not managed by rein.",
@@ -201,13 +205,19 @@
     "row": {
       "conflicts_one": "{{count, number}} conflict",
       "conflicts_other": "{{count, number}} conflicts",
-      "installs_one": "{{installed, number}} of {{count, number}} harness · {{source}}",
-      "installs_other": "{{installed, number}} of {{count, number}} harnesses · {{source}}",
-      "toggle": "{{skill}} for {{harness}}",
       "noDirectory": "{{harness}} has no skill directory on this host",
-      "version": "{{harness}} · {{version}}",
       "notInstalled": "not installed",
-      "missingCopy": "Enabled in the registry but no managed copy was found"
+      "harnessesAll": "All harnesses",
+      "harnessesNone": "No harnesses",
+      "harnessesCount_one": "{{count, number}} harness",
+      "harnessesCount_other": "{{count, number}} harnesses",
+      "harnessesFor": "Harnesses for {{skill}}: {{harnesses}}",
+      "driftTitle": "A harness has a different version",
+      "driftFor": "{{harness}} has {{version}}; rein has {{current}}",
+      "noFolder": "No folder",
+      "missing": "missing",
+      "via": "via {{harness}}",
+      "viaTitle": "{{harness}} also reads {{other}}'s skill folder, so it sees this skill."
     },
     "directories": {
       "title": "Harness directories",
@@ -215,6 +225,61 @@
       "noUserRoot": "No user skill directory",
       "detected": "Detected",
       "notInstalled": "Not installed"
+    },
+    "managed": {
+      "title": "Manage skill folders with rein",
+      "body": "Each harness sees exactly the skills selected here. Folders rein doesn't manage are moved aside, not deleted.",
+      "offTitle": "Stop managing skill folders?",
+      "offBody_one": "The {{count, number}} skill rein moved aside goes back to its folder. Skills selected here stay installed.",
+      "offBody_other": "The {{count, number}} skills rein moved aside go back to their folders. Skills selected here stay installed.",
+      "offBodyNone": "Skills selected here stay installed, and new folders in your harnesses are left alone.",
+      "offConfirm": "Stop managing"
+    },
+    "review": {
+      "title": "Let rein manage skill folders",
+      "description": "Afterwards each harness sees only the skills selected in rein. Choose what happens to each folder rein doesn't manage yet.",
+      "scanning": "Scanning harness folders…",
+      "none": "Every skill folder is already managed by rein.",
+      "failed": "The harness folders couldn't be scanned.",
+      "import": "Bring in",
+      "disable": "Move aside",
+      "remove": "Delete",
+      "choiceFor": "What to do with {{name}}",
+      "conflict": "rein has a different version under this name; bringing it in needs the conflict view.",
+      "link": "Linked folder: only the link moves",
+      "summaryImport_one": "{{count, number}} brought in",
+      "summaryImport_other": "{{count, number}} brought in",
+      "summaryDisable_one": "{{count, number}} moved aside",
+      "summaryDisable_other": "{{count, number}} moved aside",
+      "summaryRemove_one": "{{count, number}} deleted",
+      "summaryRemove_other": "{{count, number}} deleted",
+      "confirm": "Turn on",
+      "working": "Applying…",
+      "deleteTitle_one": "Delete {{count, number}} skill folder?",
+      "deleteTitle_other": "Delete {{count, number}} skill folders?",
+      "deleteBody": "{{names}} will be deleted from disk and can't be restored. A linked folder loses only its link.",
+      "deleteConfirm": "Delete and turn on",
+      "keep": "Keep",
+      "useReins": "Use rein's copy",
+      "clash": "Another folder has a different version under this name; bringing in both makes a conflict to settle.",
+      "inRegistry": "Same version as in rein: kept as it is.",
+      "inRegistryElsewhere": "Same version as in rein, but in another folder or behind a link: rein installs its own copy and sets this one aside.",
+      "summaryKeep_one": "{{count, number}} kept",
+      "summaryKeep_other": "{{count, number}} kept"
+    },
+    "disabled": {
+      "title": "Moved aside",
+      "aside": "Harnesses don't see these. Restore one or bring it into rein.",
+      "asideManaged": "Harnesses don't see these while rein manages the folders.",
+      "import": "Bring in",
+      "restore": "Restore",
+      "delete": "Delete {{name}}",
+      "deleteTitle": "Delete {{name}}?",
+      "deleteBody": "This deletes the folder that was at {{path}}. It can't be undone.",
+      "deleteLinkBody": "This removes the link that was at {{path}}. The folder it pointed to is kept.",
+      "deleteConfirm": "Delete",
+      "imported": "In rein as {{name}}. This original is kept until you delete it.",
+      "incomplete": "The copy here is complete, but part of the original could not be removed from {{path}}."
     }
   }
 }

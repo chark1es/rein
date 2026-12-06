@@ -1320,7 +1320,11 @@
     "sidebar": "Barra lateral",
     "groupByProject": "Agrupar hilos por proyecto",
     "groupByProjectHint": "Coloca los hilos activos en una carpeta por proyecto. «Fijados» queda encima de las carpetas y «Pospuestos» y «Resueltos» debajo. En este modo no hay sección «En curso».",
-    "groupByProjectNote": "Solo en este dispositivo. Desactivado por defecto, así la barra lateral es una sola lista."
+    "groupByProjectNote": "Solo en este dispositivo. Desactivado por defecto, así la barra lateral es una sola lista.",
+    "skills": "Skills",
+    "managedSkills": "Gestionar las carpetas de skills con rein",
+    "managedSkillsHint": "Cada harness ve exactamente las skills elegidas en la página Skills; las carpetas que rein no gestiona se apartan, no se borran. Desactivado por defecto mientras se termina de pulir.",
+    "managedSkillsOffNote": "Desactivarlo también deja de gestionar las carpetas de skills y devuelve a su sitio las que rein apartó. Instalar, actualizar y quitar skills funciona igual en ambos casos."
   },
   "access": {
     "title": "Compartir y acceso",

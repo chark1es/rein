@@ -7,14 +7,17 @@ const { request } = vi.hoisted(() => ({ request: vi.fn() }));
 
 vi.mock("@/lib/store/appStore", () => ({
   getClient: () => ({ request }),
+  getState: () => ({ localHostId: "atlas" }),
   pushToast: vi.fn(),
-  useApp: (selector: (state: unknown) => unknown) => selector({ connection: { status: "online" } }),
+  useApp: (selector: (state: unknown) => unknown) =>
+    selector({ connection: { status: "online" }, localHostId: "atlas" }),
 }));
 
 import { clientProto, ReinRequestError } from "@/lib/client/errors";
 import { setLocalePreference } from "@/lib/i18n";
 import { resetAccessStore } from "../access/store";
 import { resetRewindSettingsForTests } from "../rewind/settings";
+import { resetSkillsStore } from "../skills/store";
 import { GuestSettingsForm } from "./GuestSettings";
 import { resetGuestStoreForTests } from "./guestStore";
 
@@ -22,6 +25,7 @@ beforeEach(() => {
   resetGuestStoreForTests();
   resetAccessStore();
   resetRewindSettingsForTests();
+  resetSkillsStore();
   request.mockReset();
   request.mockImplementation(
     (body: { type: string; enabled?: boolean; request?: { type: string; enabled?: boolean } }) => {
@@ -33,6 +37,22 @@ beforeEach(() => {
           type: "rewind_settings",
           settings: { files_enabled: body.enabled === true },
         });
+      }
+      if (body.type === "skills_list" || body.type === "skills_set_managed_labs") {
+        return Promise.resolve({
+          type: "skills",
+          inventory: {
+            skills: [],
+            harnesses: [],
+            sync: null,
+            managed: false,
+            managed_labs: body.type === "skills_set_managed_labs" && body.enabled === true,
+            disabled: [],
+          },
+        });
+      }
+      if (body.type === "skills_conflicts") {
+        return Promise.resolve({ type: "skill_conflicts", conflicts: [] });
       }
       if (body.type !== "mcp") throw new Error(`unexpected request ${body.type}`);
       switch (body.request?.type) {
@@ -59,6 +79,42 @@ afterEach(async () => {
 });
 
 describe("Settings → Labs", () => {
+  it("says why the managed-skills switch is unavailable when the skills load fails", async () => {
+    const fallback = request.getMockImplementation();
+    request.mockImplementation((body: { type: string }) =>
+      body.type === "skills_list"
+        ? Promise.reject(new ReinRequestError(clientProto("internal", "noHost")))
+        : fallback?.(body),
+    );
+    render(<GuestSettingsForm />);
+    const alerts = await screen.findAllByRole("alert");
+    expect(alerts.length).toBeGreaterThan(0);
+    expect(
+      (screen.getByRole("switch", { name: "Manage skill folders with rein" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+  });
+
+  it("keeps managed skill folders off by default and turns them on from the switch", async () => {
+    render(<GuestSettingsForm />);
+    const name = "Manage skill folders with rein";
+    await waitFor(() =>
+      expect((screen.getByRole("switch", { name }) as HTMLButtonElement).disabled).toBe(false),
+    );
+    const toggle = screen.getByRole("switch", { name });
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+
+    fireEvent.click(toggle);
+    await waitFor(() =>
+      expect(screen.getByRole("switch", { name }).getAttribute("aria-checked")).toBe("true"),
+    );
+    expect(request).toHaveBeenCalledWith({
+      type: "skills_set_managed_labs",
+      host: "atlas",
+      enabled: true,
+    });
+  });
+
   it("keeps outside agents off by default and turns them on from the switch", async () => {
     render(<GuestSettingsForm />);
     const toggle = (await screen.findByRole("switch", {
