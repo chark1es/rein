@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   BAD_ENDPOINT_DIRECT_LINK,
   DIRECT_LINK,
+  FRAGMENT_DIRECT_LINK,
   TRUNCATED_DIRECT_LINK,
 } from "@/test/directPairingWasm";
 
@@ -212,6 +213,14 @@ describe("cold-start links on the phone", () => {
     expect(lastToast()).toMatchObject({
       description: expect.stringContaining("This pairing link is incomplete or damaged."),
     });
+  });
+
+  it("refuses a direct link whose address has a fragment, keeping the machine in use", async () => {
+    window.localStorage.setItem("rein.remote.active", ACTIVE_REMOTE);
+    await bootPhone([FRAGMENT_DIRECT_LINK]);
+    const { peekSecret } = await import("./secrets");
+    expect(peekSecret("rein.secure.pairing-uri")).toBeNull();
+    expect(window.localStorage.getItem("rein.remote.active")).toBe(ACTIVE_REMOTE);
   });
 
   it("words a launch link's failure in the language loaded by the time it is shown", async () => {

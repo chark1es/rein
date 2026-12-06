@@ -31,6 +31,12 @@ export const TRUNCATED_DIRECT_LINK = `rein://pair?e=ws%3A%2F%2F192.168.1.24%3A47
  */
 export const BAD_ENDPOINT_DIRECT_LINK = `rein://pair?e=ftp%3A%2F%2F192.168.1.24%3A47800&d=${"ab".repeat(32)}&p=one-time`;
 
+/**
+ * A dialable address with a fragment (`#notes`): a WebSocket URL cannot
+ * carry one, so the transport would refuse it on the first dial.
+ */
+export const FRAGMENT_DIRECT_LINK = `rein://pair?e=${encodeURIComponent("ws://192.168.1.24:47800/secure#notes")}&d=${"ab".repeat(32)}&p=one-time`;
+
 export function fakeTransportWasm() {
   return {
     default: async () => undefined,

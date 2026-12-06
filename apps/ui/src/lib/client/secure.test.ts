@@ -80,7 +80,16 @@ describe("a direct pairing's endpoint", () => {
   });
 
   it("is refused when the transport could never dial it", () => {
-    for (const endpoint of ["", "ftp://192.168.1.20:47800", "[::1", "ws://", "me:pw@host:1"]) {
+    for (const endpoint of [
+      "",
+      "ftp://192.168.1.20:47800",
+      "[::1",
+      "ws://",
+      "me:pw@host:1",
+      // A WebSocket URL cannot carry a fragment, not even an empty one.
+      "ws://192.168.1.20:47800/secure#notes",
+      "192.168.1.20:47800#",
+    ]) {
       expect(() => directEndpointUrl(endpoint), endpoint).toThrow();
     }
   });

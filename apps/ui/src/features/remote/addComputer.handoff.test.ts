@@ -50,6 +50,7 @@ import { getState, navigate } from "@/lib/store/appStore";
 import {
   BAD_ENDPOINT_DIRECT_LINK,
   DIRECT_LINK as DIRECT,
+  FRAGMENT_DIRECT_LINK,
   TRUNCATED_DIRECT_LINK,
 } from "@/test/directPairingWasm";
 import { applyAddInput, watchDirectPairLinks } from "./addComputer";
@@ -116,11 +117,14 @@ describe("a direct LAN/Tailscale pairing from Add a computer", () => {
     expect(window.location.pathname).toBe("/add");
   });
 
-  it("refuses a link whose address cannot be dialed before anything changes", async () => {
+  it.each([
+    ["names another scheme", BAD_ENDPOINT_DIRECT_LINK],
+    ["has a fragment", FRAGMENT_DIRECT_LINK],
+  ])("refuses a link whose address %s before anything changes", async (_why, link) => {
     window.localStorage.setItem("rein.remote.active", ACTIVE_REMOTE);
     rememberSecret("rein.secure.pin", PIN);
 
-    await expect(applyAddInput({ kind: "direct", raw: BAD_ENDPOINT_DIRECT_LINK })).rejects.toThrow(
+    await expect(applyAddInput({ kind: "direct", raw: link })).rejects.toThrow(
       "This pairing link is incomplete or damaged.",
     );
 

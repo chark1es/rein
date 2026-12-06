@@ -134,8 +134,10 @@ export type DirectPairing = {
 /**
  * The `/secure` WebSocket URL for a pairing's endpoint, normalised exactly as
  * the transport dials it (`normalizeSecureUrl`). Throws for an endpoint it
- * could never dial: one that is not a URL, names another scheme, or has no
- * host. The Rust decoder only checks that the endpoint is not empty.
+ * could never dial: one that is not a URL, names another scheme, has no host,
+ * carries credentials, or has a fragment (a WebSocket URL cannot have one,
+ * not even an empty `#`). The Rust decoder only checks that the endpoint is
+ * not empty.
  */
 export function directEndpointUrl(endpoint: string): string {
   const trimmed = endpoint.trim();
@@ -151,6 +153,8 @@ export function directEndpointUrl(endpoint: string): string {
   }
   if (url.protocol !== "ws:" && url.protocol !== "wss:") throw refuse();
   if (url.hostname === "" || url.username !== "" || url.password !== "") throw refuse();
+  // `hash` is empty for a bare `#`, which still names a fragment.
+  if (url.href.includes("#")) throw refuse();
   return url.toString();
 }
 
