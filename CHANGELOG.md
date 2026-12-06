@@ -28,6 +28,16 @@ All notable changes to rein are recorded here. The format follows
 
 ### Changed
 
+- **The computer's link to rein-connect recovers by itself.** The daemon now notices a dead relay
+  socket within 30 seconds (a laptop that slept, a network that dropped it) and reconnects, with
+  jittered backoff and a quick return after a relay restart. A slow device no longer ends other
+  sessions, and the relay's backpressure errors no longer cut a session. `reind login` and
+  `reind logout` take effect without restarting the daemon, a refused sign-in stops the retries
+  until you sign in again, phone alerts raised while the link was down are sent when it comes back
+  (the latest per thread, up to 10 minutes old), and a network change reaches rein-connect within
+  seconds. Settings → Remote shows the link in one row: connected since when, reconnecting and
+  why, or how to sign in (ADR-090).
+
 - **The phone app opens on home, like T3 Code's.** It no longer asks for a daemon URL and access
   token on every launch: a phone with a rein-connect computer reconnects in place, and one with
   nothing set up says **No computer connected** with **Add a computer**. That screen puts
