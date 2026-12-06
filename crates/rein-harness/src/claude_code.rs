@@ -248,13 +248,13 @@ impl Harness for ClaudeCodeHarness {
             .transpose()?;
         // rein's memory block rides the CLI's appended system prompt. It is
         // read from a 0600 file that lives as long as the session, never from
-        // argv, where `ps` could read it.
+        // argv, where `ps` could read it. Memory is optional: a file that
+        // cannot be written starts Claude without it, and the session says so.
         let instructions = spec
             .session_instructions
             .as_deref()
             .filter(|text| !text.trim().is_empty())
-            .map(write_session_instructions)
-            .transpose()?;
+            .and_then(|text| prepare_session_instructions(text, None));
 
         let mut command = std::process::Command::new(&install.path);
         command
@@ -357,7 +357,7 @@ impl Harness for ClaudeCodeHarness {
             stderr: stderr_ring,
             shared,
             mcp_config,
-            _instructions: instructions,
+            instructions,
             first_attachments: spec.attachments,
             first_send: true,
             closed: false,
@@ -386,7 +386,7 @@ pub struct ClaudeCodeSession {
     mcp_config: Option<tempfile::NamedTempFile>,
     /// The appended system prompt rein wrote for this session, kept until the
     /// session ends so the CLI can read it whenever it renders the prompt.
-    _instructions: Option<tempfile::NamedTempFile>,
+    instructions: Option<tempfile::NamedTempFile>,
     first_attachments: Vec<AttachmentRef>,
     first_send: bool,
     closed: bool,
@@ -655,6 +655,10 @@ impl ClaudeCodeSession {
 
 #[async_trait]
 impl HarnessSession for ClaudeCodeSession {
+    fn session_instructions_applied(&self) -> bool {
+        self.instructions.is_some()
+    }
+
     fn kind(&self) -> HarnessKind {
         self.kind
     }
@@ -1233,14 +1237,36 @@ fn mode_for_runtime(runtime_mode: RuntimeMode) -> &'static str {
     }
 }
 
-/// Writes the session's appended system prompt to a `0600` temp file.
-fn write_session_instructions(text: &str) -> Result<tempfile::NamedTempFile, HarnessError> {
+/// The session's instructions file, or `None` (logged) when it could not be
+/// written: the session then starts without memory instead of failing.
+fn prepare_session_instructions(
+    text: &str,
+    dir: Option<&Path>,
+) -> Option<tempfile::NamedTempFile> {
+    match write_session_instructions(text, dir) {
+        Ok(file) => Some(file),
+        Err(error) => {
+            tracing::warn!(%error, "Claude Code starts without rein's memory instructions");
+            None
+        }
+    }
+}
+
+/// Writes the session's appended system prompt to a `0600` temp file, in
+/// `dir` or the system temp folder.
+fn write_session_instructions(
+    text: &str,
+    dir: Option<&Path>,
+) -> Result<tempfile::NamedTempFile, HarnessError> {
     use std::io::Write as _;
 
-    let mut file = tempfile::Builder::new()
-        .prefix("rein-claude-instructions-")
-        .suffix(".md")
-        .tempfile()
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("rein-claude-instructions-").suffix(".md");
+    let created = match dir {
+        Some(dir) => builder.tempfile_in(dir),
+        None => builder.tempfile(),
+    };
+    let mut file = created
         .map_err(|error| HarnessError::Spawn {
             harness: HarnessKind::ClaudeCode,
             message: format!("failed to create the session instructions file: {error}"),
@@ -1609,9 +1635,17 @@ mod tests {
     }
 
     #[test]
+    fn an_instructions_file_that_cannot_be_written_starts_without_memory() {
+        let missing = tempfile::tempdir().unwrap().path().join("gone");
+        assert!(prepare_session_instructions("<rein_memory>x</rein_memory>", Some(&missing)).is_none());
+        let session_args = session_args(&spec(Path::new("/tmp")), None, None);
+        assert!(!session_args.iter().any(|arg| arg.starts_with("--append-system-prompt")));
+    }
+
+    #[test]
     fn session_instructions_go_through_a_private_file_not_argv() {
         let text = "<rein_memory>\nUse pnpm\n</rein_memory>";
-        let file = write_session_instructions(text).expect("file");
+        let file = write_session_instructions(text, None).expect("file");
         assert_eq!(std::fs::read_to_string(file.path()).unwrap(), text);
         #[cfg(unix)]
         {
@@ -1876,7 +1910,7 @@ done
             stderr: StderrRing::new(),
             shared: Arc::new(Mutex::new(SharedState::new())),
             mcp_config: None,
-            _instructions: None,
+            instructions: None,
             first_attachments: Vec::new(),
             first_send: false,
             closed: false,

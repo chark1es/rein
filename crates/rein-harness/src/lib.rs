@@ -735,6 +735,17 @@ pub trait HarnessSession: Send {
         self.send(input).await
     }
 
+    /// Whether this session's harness received
+    /// [`SessionSpec::session_instructions`].
+    ///
+    /// An adapter that could not hand them over (Claude Code's instructions
+    /// file could not be written) starts anyway and answers `false`, so the
+    /// daemon counts a failed injection and sends the block with the first
+    /// prompt instead. Adapters without the channel keep the default.
+    fn session_instructions_applied(&self) -> bool {
+        false
+    }
+
     /// What the prompt just accepted means to the provider's own history.
     ///
     /// The daemon records this beside the turn so a later rewind can name the
