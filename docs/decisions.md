@@ -3877,7 +3877,8 @@ Demo mode reuses both. The switch is the rein-connect URL: typing `demo.example.
 relay field (with or without `https://`, any case, trailing slashes) enters it.
 `example.com` is reserved by IANA (RFC 2606), so no real relay can have that name, and the
 relay field is reachable without an account: the phone's first-run **Connect this phone**
-screen gained a **Use a rein-connect server** link to Settings → Account & relay. The same
+screen gained a **Use a rein-connect server** link to Settings → Account & relay (superseded by
+ADR-083: the field is now the **Server** row of Add a computer, reached from home). The same
 switch works in the desktop app and the browser. Detection lives in
 `apps/ui/src/features/demo/demoMode.ts` (`isDemoConnectUrl`); `setConnectUrl`, a `rein://pair`
 link naming that relay and a `?connect=` boot link all route to it, and none of them ever
@@ -3898,8 +3899,8 @@ probes the URL.
   action on the persistent **Demo mode** strip, or Sign out) marks it, restarts, and the next
   start puts the copy back exactly, dropping everything the demo wrote. Doing both at start-up
   means the page being left has already flushed its own writes. Demo mode never touches the
-  secret store, and the phone's first-run screen skips every stored or linked pairing while it
-  is on. The relay URL in the field before the demo comes back once after it.
+  secret store, and the phone's start skips every stored or linked pairing while it is on
+  (ADR-083 removed the first-run screen this sentence named). The relay URL in the field before the demo comes back once after it.
 
 Rejected: a "Try the demo" button (the owner wanted the switch to be the relay URL, which is
 easy to describe in review notes and invisible to everyone else); a hidden gesture (hard to
@@ -4684,8 +4685,195 @@ Rejected: choosing the base from local remotes alone (round one of this change: 
 status stays offline; the answer is cached per repository for the session); keeping `origin`
 first for pushes (it publishes to the main project when git would push to the fork).
 
+## ADR-083: The phone opens on home; Add a computer follows T3 Code, rein-connect first
 
-## ADR-083: Memory is a daemon store with daemon-decided scopes
+**Status:** Accepted. Supersedes the phone's first-run **Connect this phone** overlay
+(`renderConnect` in `apps/ui/src/lib/platform/mobile.ts`) and the parts of ADR-069 that reached
+the relay field through it.
+
+The phone app drew a DOM overlay asking for a daemon URL (pre-filled `ws://127.0.0.1:47800/ws`)
+and an access token on every cold start unless a daemon-token or direct pairing was stored. It
+never looked for a rein-connect machine, so a phone that used only rein-connect saw the form on
+every launch, above a React app that `readBootConfig` had already pointed at the relay. The
+overlay existed because the UI's first screen assumed a daemon; T3 Code's phone app shows that
+the first screen can simply be home.
+
+- **Always home.** `preparePlatform` draws nothing. `lib/platform/phoneStart.ts` reads the boot
+  configuration: demo or the dev mock, then a rein-connect machine in use (`readActiveRemote`),
+  then a direct LAN/Tailscale pairing waiting or pinned, then a daemon token. With none of them on
+  the phone (`needsComputer`), the app store marks `noComputer`, stops the client without dialing
+  the loopback default, and home shows **No computer connected**, one sentence and **Add a
+  computer**. Not being paired is never an error: the offline banner stays hidden and Settings →
+  Hosts reads "No computer connected" in muted text, not a red Offline. Desktop and the browser
+  are unchanged; they always have a daemon. A phone app wider than the phone breakpoint (rotated,
+  or a tablet) gets the same empty state in the wide layout's main pane, and its sidebar footer
+  reads No computer (the short form fits its rail) instead of Offline and Reconnect, with no New
+  thread button and no Add a project prompt (both need a computer).
+- **Reconnecting is one quiet line.** Under home's title, from the client's own
+  `ConnectionSnapshot`: "Connecting to atlas", "Reconnecting to atlas", or "Can't reach atlas"
+  with Reconnect once retries stop, as T3's header reads "Reconnecting to {name}". The name is the
+  rein-connect machine's or the daemon's host name. There is no second status system.
+- **Add a computer** is a route (`/add`, `features/remote/AddComputerPage.tsx`), opened from
+  home's empty state and from Settings → Hosts, where the phone's **Add a computer** replaces
+  the desktop's Add host hint. A route rather than a sheet, so a cold-start link can land on it
+  and the system back gesture leaves it. Its order is T3's, with the managed relay first:
+  1. **rein-connect.** Signed out: a sign-in that reuses `signIn` and `signInWithDeviceCode`, with
+     a **Server** row that still changes the relay, so `demo.example.com` starts the demo from a
+     fresh install. Signed in: the account's computers with their status. **Nothing is picked for
+     the person, not even the only computer** (the owner's decision; T3 does the same): a tap
+     calls `pickMachine` (what `activateMachine` wraps), and a claimed QR or typed code goes on
+     to the existing code check (`/pairing`, ADR-030). The computer in use reads **In use** in
+     green only while the client is connected.
+     **Only a computer this device is paired with can be picked.** rein-connect lists every
+     machine on the account but opens a session only to one the device is linked to
+     (`machine_forbidden`, "this device is not paired with the machine"), and the daemon's
+     allowlist refuses an unknown key over the LAN or Tailscale too; the relay does not provision
+     a link on pick. So the list reads `/v1/machines?linked=true` (`machineLink`): an unlinked
+     computer says **Not paired with this phone**, and tapping it explains how to pair (run
+     `reind pair` on it, then scan its QR code or type its code) with **Scan QR code** and **Type
+     code** going into the steps below, which end on the code check and the host's approval.
+     `pickMachine` refuses an unlinked machine for every caller. When the linked list has not
+     been read, the pick asks rein-connect again before saving anything; if that fails too,
+     nothing is saved and Add a computer reads **Couldn't check {name}** with the pairing steps
+     and Retry (other callers get a toast). Only a relay too old to filter (`supported: false`)
+     leaves the decision to the relay. An offline computer that is paired can be picked:
+     presence can lag, and it may answer on its LAN or tailnet address.
+  2. **Scan a QR code.** A connect QR (`rein://pair?c=&m=`), a direct QR from
+     `reind pair --direct` (`rein://pair?e=&d=&p=`), and in debug builds a daemon-token link. The
+     scanner runs windowed: the plugin puts the camera behind the webview, the page goes
+     see-through (`q-scanning` on `<html>`), and the screen draws an aiming frame and a **Cancel**
+     button over it that calls the plugin's `cancel`. Full-screen mode put the camera above the
+     page, with no way out on iOS. Cancelling is not an error. A refused camera says how to allow
+     it and offers Open Settings; on Android that includes the first **Don't allow**
+     (`prompt-with-rationale`), not only a lasting `denied`.
+  3. **Paste a link or type a code.** One field: a `rein://` link routes like a scan; an
+     8-character code uses `pairByCode`, which needs rein-connect sign-in, and says so when signed
+     out. The helper text says a LAN or tailnet computer works without an account through
+     `reind pair --direct`, and that a computer signed in to rein-connect is reached directly or
+     over Tailscale when it can be and through the relay otherwise (`direct < tailscale < relay`,
+     ADR-009). Tailscale is not a separate choice.
+- **Every hand-off lands on home.** A direct pairing, the debug URL form and a computer picked
+  from the list replace Add a computer's history entry with home, where the connection line
+  shows the computer coming up; a rein-connect QR or code goes through the code check and then
+  home. A pick and a direct pairing rebuild the client in place (`restartConnection`), and every
+  restart decides `noComputer` again, so home moves between the empty state and a computer's
+  threads with no page reload. A rein-connect link opened while signed out is kept: after
+  sign-in, Add a computer offers **Continue** into the claim screen instead of asking for a new
+  scan, and a sign-in that fails meanwhile still says why.
+- **Decoded before anything changes.** A pasted, scanned or opened link is decoded in full
+  before the computer in use, a pairing or a token is touched. A direct link has one gate,
+  `readDirectLink`: its keys through `rein-transport-wasm`'s `parse_pairing` (the decoder the
+  transport's first handshake uses) and its endpoint through `directEndpointUrl`, normalised
+  exactly as the transport dials it and refused when it could never be dialed (the Rust decoder
+  only checks that it is not empty). Storing a direct pairing takes only the checked value the
+  gate returns, so cold and warm links, scans and pastes cannot skip it. A rein-connect link with `parseConnectPairing`, which now also requires
+  a whole 32-byte daemon key (a truncated one could only produce a code that cannot match, and
+  "They differ" revokes the device).
+- **The code check is entered once and left freely.** The claim opens it (`openCodeCheck`); no
+  screen redirects there because a code is pending. Its **Back** only leaves, and Add a computer
+  offers **Compare code**, plus **Not now** before the code is confirmed (nothing is pinned until
+  then, so setting it aside saves and revokes nothing, and its computer stays off the allowlist,
+  below). The wait
+  for the host's approval after "They match" belongs to that pairing: it ends only on a completed
+  handshake from a client built for that machine (its transport pins the machine's key, and a
+  daemon that names its machine must name this one). An online status is not enough, since it
+  may belong to a computer picked after Back; picking another computer ends the wait quietly.
+- **A computer is used only once this device compared its code: an allowlist.** Claiming
+  links this device on the relay at once, so the linked list is no proof the code was compared.
+  `rein.remote.verified` (`verified.ts`, beside the active-machine record; no secrets) holds, for
+  one device identity (the rein-connect device id), each computer whose code this device
+  compared and the daemon key the code was derived from. `pickMachine` (every caller, including
+  `activateMachine`) saves or dials a rein-connect computer only when it is there with the key
+  rein-connect publishes now; anything else is simply absent: a claim on its way, an answer lost
+  on the way back, "Not now", a retry of a single-use QR, a typed code, a daemon that changed its
+  key, a device identity that changed. Such a pick reopens a code check this page load showed
+  (when one is open for it), or saves nothing and offers a new pairing. "They match" adds the
+  computer; this device being revoked (a mismatch that revoked it, or a revocation from
+  elsewhere) empties the set but keeps it begun. The demo never writes it (ADR-069).
+  - *Migration.* A device that never had the set (it ran an earlier version, or is a fresh
+    install) begins it once, from the computers it is linked to then (with the keys their daemons
+    publish) plus the computer in use, and marks it begun; it is never seeded again. Links made
+    under the old flows stay usable that way. Every claim waits for that seed before it is sent,
+    so the linked list it reads was asked for before any claim of this version existed; when the
+    seed cannot be read, nothing is claimed or picked. A relay too old to filter its list seeds
+    only the computer in use. Every write re-reads storage first, and a `storage` event from
+    another tab of the same origin replaces this tab's copy, so a tab that read "never begun"
+    before another tab began the set (and claimed a computer) does not seed over it. Accepted: a
+    webview that refuses storage begins the set again on the next start, as it also forgets the
+    computer in use.
+  - *Considered instead:* recording each claim not yet compared (round 6). That is a blocklist:
+    every path that fails to write or keep the record (a retry overwriting it, a typed claim
+    whose answer is lost before anything is written, a reconciliation that runs late) is a
+    computer used without its code compared, and it needed a bounded wait for claims in flight.
+    The allowlist needs none of that: a missing record means "blocked".
+  - *Resuming a check.* Only the code checks shown in this page load are kept (`codeChecks`, in
+    memory), so Back and "Not now" can reopen them, and Add a computer's "Finish pairing with"
+    note offers them until "Not now" (its Compare code reopens through `returnToCodeCheck`, as a
+    fresh attempt, like a pick); a reload or restart drops them, and the computer stays
+    blocked and is paired again. A failed retry never replaces a kept check.
+- **A code check is superseded when the newer claim starts.** Every claim (QR, code, link) takes
+  a new attempt synchronously, before any await, and so does a reopened check, so a check
+  reopened after a newer claim failed counts again. "They match" checks first that its attempt
+  is the newest; a superseded check takes itself off the screen and saves nothing (no allowlist
+  entry, no computer in use). From then on the older check's wait and every step after its
+  approval (the refresh, the toast, the way home) end without a word; an older claim answering
+  late is still kept but never covers the newer check.
+- **Launch links are consumed once, across reloads and restarts.** The deep-link plugin answers
+  `getCurrent` with the launching link, and on Android with each newer intent's, for the
+  activity's whole life; a page reload (leaving demo mode, a new daemon address) would act on it
+  again, and so would a process Android killed and recreated from Recents with its original
+  intent, retrying a burned one-time secret or replacing the computer the person chose since.
+  Boot reads the shell's links once and `lib/platform/deliveredLinks.ts` drops those already
+  delivered. It keeps fingerprints only (no secret, ADR-038), the newest 20: those of links that
+  change stored state (pairings, sign-in callbacks) in `localStorage`, which outlives the
+  process, and those of thread links in `sessionStorage`, because opening a thread changes
+  nothing and the next alert for the same thread, tapped after the app was closed, must open it.
+  The filter applies only to the shell's launch state: a link delivered while the app runs
+  (`rein-deep-link`) is a fresh, deliberate delivery, always acted on and then recorded. The
+  emulator script makes each run's link new with an ignored `launch` value. Considered instead:
+  only restarting the client in place, which removes this screen's reloads but not the demo's
+  or the system's; a `sessionStorage` record, which the first version used and which a process
+  restart loses; and a native take-once command in the shell, which would work as well but
+  moves the rule out of the boot path the UI tests cover into code only device builds run.
+- **Demo mode writes no pairing.** The demo puts its `localStorage` back when it ends (ADR-069),
+  but pairings live in the Keychain or Keystore, so a direct pairing or daemon URL entered in the
+  demo is refused ("Not available in demo mode") before anything is written.
+- **The daemon URL and token form is for debug builds only**, under **Connect by URL** on the
+  same screen. `DEV_CONNECT` is `import.meta.env.DEV || VITE_REIN_DEV_CONNECT === "1"`, both
+  build-time constants: `bun run dev` and the debug APKs `scripts/mobile-android.sh build` makes
+  (it sets the variable) keep it, and a release `vite build` drops it. A daemon link pasted or
+  scanned in a release build is refused with a reason. Submitting the form forgets a stored
+  direct pairing and a rein-connect machine in use, because boot prefers either over a token.
+- **The `rein://connect?daemon=&token=` deep link stays accepted in release builds.** It is how
+  `scripts/mobile-android.sh run` launches the app, and refusing it would break that workflow and
+  every link already printed for a phone. The link only carries a daemon address and a token the
+  person already has; nothing on the phone is sent anywhere by it, and in a release build a
+  computer in use (a rein-connect machine or a direct pairing) keeps precedence over it, so a
+  link opened by another app cannot quietly move a connected phone. The daemon is stored and is
+  used only once the phone has neither: disconnecting a rein-connect machine lets it through, but
+  a stored direct pairing keeps precedence, and a release build has no way to forget one, so
+  there the link stays unused. In a debug build (`DEV_CONNECT`) the link is the emulator script's
+  launch and replaces both, like the URL form; otherwise the script would stay on a stored
+  direct pairing without a word. A malformed link is a toast, not a
+  screen; one that opened the app is reported once the app is up, since a toast raised before
+  the toaster mounts is lost. A direct link opened cold or warm is the person's choice, like one
+  scanned on Add a computer: it is decoded first, then replaces a rein-connect machine in use.
+- **`mobile.ts` keeps** cold-start and warm deep links (a connect link now opens Add a computer,
+  where its outcome shows), the platform secret store, the safe-area CSS, cold-start thread links
+  and push taps.
+- **Development.** `?shell=phone` makes a dev browser stand in for the phone app, and the mock
+  account takes `?account=signed-out|one|three`; release builds ignore both.
+
+Rejected: a setup wizard in front of home (T3 has none, and it hid the app from returning
+users); selecting the only machine automatically (the owner wants a deliberate pick, as in T3);
+Tailscale as its own option (it is a route, not a kind of computer); keeping the daemon form in
+release builds behind a disclosure (it invites a pairing path that has no host approval or code
+check); a sheet for Add a computer (no deep-link target, no back gesture); saving an unpaired
+computer as the one in use and letting the relay refuse it (the phone reported success and never
+reached host approval).
+
+
+## ADR-084: Memory is a daemon store with daemon-decided scopes
 
 **Status:** Accepted (Phase 1; behind Settings → Labs → Memory, off by default)
 
@@ -4702,12 +4890,12 @@ one agent: **rein remembers, the agent only receives**.
   one async lock in the store: two deferred SQLite transactions that both read before writing
   deadlock into `SQLITE_BUSY`, and memory writes are rare. The lock and the transaction come
   together as one `WriteTx`, the only way into a write; its `commit` moves the store's content
-  generation (ADR-085), so a write path cannot change memory without invalidating prepared
+  generation (ADR-086), so a write path cannot change memory without invalidating prepared
   blocks. Only bookkeeping that no block depends on (injection counts, read times, project rows)
   commits with `commit_bookkeeping`, named where it does.
 - **Decide inside the transaction.** Every write a person, an agent or a background task causes
   reads the row it changes inside its own write transaction and decides there: agent writes
-  (ADR-086), the person's review (accept, reject, edit-and-accept), pin, archive, restore and edit
+  (ADR-087), the person's review (accept, reject, edit-and-accept), pin, archive, restore and edit
   (`update_checked`), retention's deletes and archives (`delete_checked` / `update_checked`, which
   re-run the candidate's predicate on the row as it is then), and the deferred injection audit
   (an id that no longer exists gets an id-only row with no reasons and no count). A check made
@@ -4763,7 +4951,7 @@ per-harness, travel with the code to everyone who clones it and cannot hold pers
 machine notes; a table in the thread journal (a large FTS index would sit on the hot write path);
 filtering scopes after ranking (a busy project would crowd out the caller's own memories).
 
-## ADR-084: A project is its repository's root commit
+## ADR-085: A project is its repository's root commit
 
 **Status:** Accepted
 
@@ -4815,7 +5003,7 @@ worktree, under load), well under the point where caching it within a turn would
 not cached at all.
 
 **Each use has a deadline, and git is killed at it.** The probe and the root walk run as tokio
-processes with kill-on-drop: the turn's 150 ms covers injection (ADR-085), the check right before
+processes with kill-on-drop: the turn's 150 ms covers injection (ADR-086), the check right before
 a block is written has its own 150 ms (the turn's is usually spent by then by a session start or a
 checkpoint, and failing that check would drop every native block), and a tool call or the Memory
 page waits up to two seconds. A probe never runs under the resolver's locks: they are `std`
@@ -4863,7 +5051,7 @@ would inherit the old notes); a random id stored in `.git` (a clone would not ha
 folder's notes to the repository that appears there (every way to decide "the same repository"
 had another edge case; keeping keys fixed removes the class).
 
-## ADR-085: Memory reaches a turn as framed data, before the claim, under a deadline
+## ADR-086: Memory reaches a turn as framed data, before the claim, under a deadline
 
 **Status:** Accepted
 
@@ -4906,10 +5094,10 @@ another.
 handed over (the prompt write, and the native session spec): memory must still be on, the
 service's settings epoch unchanged (it moves on with any settings change) and the store's content
 generation unchanged. The generation moves on with every committed write to `memory.db` that can
-change a block (ADR-083's `WriteTx`): an edit, delete, archive, review, an agent's write, a thread
+change a block (ADR-084's `WriteTx`): an edit, delete, archive, review, an agent's write, a thread
 or project switch, retention. Nothing has to remember to invalidate: committing does it. The block
 also carries the project identity it was read for, and git, asked again under the check's own
-150 ms, must still describe the same checkout (ADR-084).
+150 ms, must still describe the same checkout (ADR-085).
 Injection rows and the session's dedupe set are written only after the harness took the block
 (the prompt write returned `Ok`); a refused write (`NotSent`) or a failed one leaves nothing to
 roll back, and the next prompt carries what the session never got.
@@ -4944,7 +5132,7 @@ every tool, not just the session); putting the block in the journaled message (t
 would no longer be the person's words and a switch would hand memory over as if they had typed
 it); waiting for retrieval without a bound.
 
-## ADR-086: Memory tools act for the caller's own scopes; agents propose, the person decides
+## ADR-087: Memory tools act for the caller's own scopes; agents propose, the person decides
 
 **Status:** Accepted
 
@@ -4999,7 +5187,7 @@ can already list projects and read threads, so this is no escalation), and `memo
 which needs a supervised or full-access grant and always lands as a suggestion.
 
 **Devices.** The person's memory edits need `approve`, settings, export and delete-all `admin`
-(ADR-083). `MemorySettingsView` reports both: `editable` (admin) and `can_write` (approve), so a
+(ADR-084). `MemorySettingsView` reports both: `editable` (admin) and `can_write` (approve), so a
 device paired with the default view + approve gets every content control, and only Settings →
 Memory is read-only for it; a view-only device gets none.
 

@@ -53,7 +53,7 @@ const USAGE_HIDDEN_MODEL_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set(
   "set_hidden_usage_models",
 ]);
 
-/** Requests only a daemon that reports `hello.memory` understands (ADR-083). */
+/** Requests only a daemon that reports `hello.memory` understands (ADR-084). */
 const MEMORY_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set(["memory"]);
 
 type ResponseOfRest<T extends ClientRequest["type"]> = T extends "hello" | "list_harness_models"

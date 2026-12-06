@@ -12,10 +12,14 @@ export function OfflineBanner({ inline = false }: { inline?: boolean }) {
   const attempt = useApp((state) => state.connection.attempt);
   const error = useApp((state) => state.connection.error);
   const lastSyncAt = useApp((state) => state.lastSyncAt);
+  const noComputer = useApp((state) => state.noComputer);
   const { t } = useTranslation("shell");
 
   // The first handshake is represented by the skeleton screens, not a banner.
   if (status === "online" || status === "connecting") return null;
+  // A phone with no computer is not offline: home says so and offers Add a
+  // computer (ADR-083).
+  if (noComputer) return null;
 
   const cached = lastSyncAt !== null ? absoluteTime(new Date(lastSyncAt).toISOString()) : null;
   // A client-written error is worded again in the active language.

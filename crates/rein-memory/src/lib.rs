@@ -1,4 +1,4 @@
-//! rein's cross-harness memory store (ADR-083).
+//! rein's cross-harness memory store (ADR-084).
 //!
 //! A pure library: SQLite storage with FTS5 search, the ranking formula, token
 //! budgets, the `<rein_memory>` renderer, secret refusal and project identity.

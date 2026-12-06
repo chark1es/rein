@@ -228,7 +228,7 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         usage_hidden_models: bool,
-        /// Whether the daemon answers `Memory` requests (ADR-083).
+        /// Whether the daemon answers `Memory` requests (ADR-084).
         ///
         /// This says the daemon speaks the memory protocol, not that memory is
         /// on: `MemoryRequest::GetSettings` reports the Labs switch. Omitted
@@ -1554,7 +1554,7 @@ pub enum Event {
     /// carrying the session, its RTT, and that the session is encrypted. Like
     /// [`Event::FsChanged`], it is transient and carries no durable sequence.
     TransportStatus(crate::transport::TransportStatus),
-    /// Memories changed or were handed to a turn (ADR-083).
+    /// Memories changed or were handed to a turn (ADR-084).
     ///
     /// Transient, on [`crate::Topic::Memory`]: a client that reconnects reads
     /// the current state with `MemoryRequest::List` or `MemoryRequest::Thread`.

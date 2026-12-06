@@ -216,7 +216,7 @@ usage_prices?: boolean,
  */
 usage_hidden_models?: boolean, 
 /**
- * Whether the daemon answers `Memory` requests (ADR-083).
+ * Whether the daemon answers `Memory` requests (ADR-084).
  *
  * This says the daemon speaks the memory protocol, not that memory is
  * on: `MemoryRequest::GetSettings` reports the Labs switch. Omitted

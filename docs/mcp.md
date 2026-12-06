@@ -222,7 +222,7 @@ The thread-scoped PR tools and `thread_status` are the `AgentToolsProvider` in
 `_get`, `_list`, `_remember`, `_update`, `_forget`, `_feedback`, `_context`) are the
 `MemoryToolsProvider` in `crates/rein-daemon/src/memory/tools.rs`, listed only while Settings →
 Labs → Memory is on, the harness's rein-tools switch is on and memory is not off for the thread or
-its project ([memory.md](memory.md), ADR-086). Outside agents use the same `/mcp` route with
+its project ([memory.md](memory.md), ADR-087). Outside agents use the same `/mcp` route with
 an OAuth token and a smaller tool set; see [outside-agents.md](outside-agents.md).
 
 ### Waiting tools

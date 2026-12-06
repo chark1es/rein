@@ -1,0 +1,191 @@
+/**
+ * What the Add a computer screen does with a scanned QR or pasted text
+ * (ADR-083).
+ *
+ * One field takes every shape a computer can hand this phone:
+ *
+ * - `rein://pair?c=&m=` — a rein-connect pairing (`remoteStore.pairMachine`);
+ * - `rein://pair?e=&d=&p=` — a direct LAN/Tailscale pairing from
+ *   `reind pair --direct`, which needs no account;
+ * - `ABCD-EFGH` — the 8-character code shown under a rein-connect QR
+ *   (`remoteStore.pairByCode`, which needs rein-connect sign-in);
+ * - `rein://connect?daemon=&token=` — a daemon URL and access token, accepted
+ *   from this screen in debug builds only. Release builds still take it as a
+ *   deep link, which is how `scripts/mobile-android.sh run` launches.
+ *
+ * `readAddInput` classifies, with the decoders the pairing itself uses for
+ * the shapes it can check without the network; `applyAddInput` acts on the
+ * result. Nothing stored (the computer in use, a direct pairing, a token)
+ * changes until the value has been fully decoded.
+ */
+
+import { isDemoMode } from "@/features/demo/demoMode";
+import { forgetDirectPairing } from "@/lib/client/secure";
+import { i18n } from "@/lib/i18n";
+import { isAppProtocol } from "@/lib/legacy";
+import { commitPairing, normaliseDaemon, readDirectLink } from "@/lib/platform/mobile";
+import { parsePairingUrl as classifyPairingUrl } from "@/lib/platform/pairingUrl";
+import { DEV_CONNECT } from "@/lib/platform/phoneStart";
+import { setSecret } from "@/lib/platform/secrets";
+import { replaceRoute } from "@/lib/router";
+import { navigate, pushToast } from "@/lib/store/appStore";
+import { formatShortCode, isCompleteShortCode } from "./pairingScopes";
+import { forgetMachine, pairByCode, pairMachine, parseConnectPairing } from "./remoteStore";
+
+const DIRECT_PAIRING_KEY = "rein.secure.pairing-uri";
+
+export type AddInput =
+  | { kind: "empty" }
+  | { kind: "code"; code: string }
+  | { kind: "connect"; raw: string }
+  | { kind: "direct"; raw: string }
+  | { kind: "daemon"; daemon: string; token: string }
+  | {
+      kind: "invalid";
+      /** Words live in `pairing:add.errors.*`. */
+      reason: "notPairingLink" | "daemonLinkDevOnly" | "missingDaemonOrToken" | "notCode";
+    };
+
+function looksLikeLink(text: string): boolean {
+  const scheme = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(text)?.[1];
+  return scheme !== undefined && isAppProtocol(`${scheme}:`);
+}
+
+/** Classifies one scanned or pasted value. */
+export function readAddInput(raw: string, devConnect = DEV_CONNECT): AddInput {
+  const text = raw.trim();
+  if (text.length === 0) return { kind: "empty" };
+
+  if (looksLikeLink(text)) {
+    let target: ReturnType<typeof classifyPairingUrl>;
+    try {
+      target = classifyPairingUrl(text);
+    } catch {
+      // A daemon link that lost its token on the way.
+      return { kind: "invalid", reason: "missingDaemonOrToken" };
+    }
+    if (!target || target.kind === "oidc") return { kind: "invalid", reason: "notPairingLink" };
+    if (target.kind === "connect") {
+      // The claim's own decoder: a link it would refuse is refused here.
+      return parseConnectPairing(target.raw)
+        ? { kind: "connect", raw: target.raw }
+        : { kind: "invalid", reason: "notPairingLink" };
+    }
+    if (target.kind === "direct") return { kind: "direct", raw: target.raw };
+    return devConnect
+      ? { kind: "daemon", daemon: target.daemon, token: target.token }
+      : { kind: "invalid", reason: "daemonLinkDevOnly" };
+  }
+
+  // Anything else is read as the typed code; spaces and a missing hyphen are
+  // forgiven, the server does the real validation.
+  if (/^[0-9A-Za-z\s-]+$/.test(text) && isCompleteShortCode(text)) {
+    return { kind: "code", code: formatShortCode(text) };
+  }
+  return { kind: "invalid", reason: /^[a-z]+:\/\//i.test(text) ? "notPairingLink" : "notCode" };
+}
+
+/**
+ * Leaves Add a computer for home, replacing its history entry: home's
+ * connection line shows the new computer coming up, and Back does not return
+ * to a screen whose job is done. A reload after this starts on home too.
+ */
+export function handOffHome(): void {
+  replaceRoute({ kind: "inbox" });
+  navigate({ kind: "inbox" }, { replace: true });
+}
+
+/**
+ * Demo mode (ADR-069) keeps nothing: its storage is put back when it ends,
+ * but a pairing lives in the Keychain or Keystore, which the demo does not
+ * snapshot. So the demo refuses to write one rather than leak it into the
+ * real session.
+ */
+function refuseInDemo(): void {
+  if (isDemoMode()) throw new Error(i18n.t("shell:demo.unavailable"));
+}
+
+/**
+ * Stores a direct pairing and connects to it, on home.
+ *
+ * The link passes the one gate first (`readDirectLink`: the keys and the
+ * endpoint, exactly as the transport reads them): a truncated key, a missing
+ * secret or an address that cannot be dialed is refused here, with the
+ * computer in use untouched. Then the person's choice wins: a rein-connect
+ * machine in use gives way, and the client is rebuilt in place on the new
+ * pairing (no page reload, so nothing is read again from the launch link).
+ */
+export async function adoptDirectPairing(raw: string): Promise<void> {
+  refuseInDemo();
+  const link = await readDirectLink(raw);
+  await setSecret(DIRECT_PAIRING_KEY, link.raw);
+  // Clears the machine in use and rebuilds the client, which now reads the
+  // stored pairing and selects Noise.
+  forgetMachine();
+  handOffHome();
+}
+
+/**
+ * A direct pairing link opened while the app runs (`rein-deep-link`) comes
+ * through the same hand-off as one scanned on Add a computer, and says why
+ * when it cannot be used. Returns the unsubscribe.
+ */
+export function watchDirectPairLinks(): () => void {
+  const onLink = (event: Event) => {
+    const raw = (event as CustomEvent<unknown>).detail;
+    if (typeof raw !== "string") return;
+    void adoptDirectPairing(raw).catch((error: unknown) => {
+      pushToast({
+        variant: "error",
+        title: i18n.t("pairing:add.errors.linkFailed"),
+        description: error instanceof Error ? error.message : String(error),
+      });
+    });
+  };
+  window.addEventListener("rein-direct-pair", onLink);
+  return () => window.removeEventListener("rein-direct-pair", onLink);
+}
+
+/**
+ * Stores a daemon URL and access token (debug builds) and restarts on it, on
+ * home. Every other computer gives way: a rein-connect machine in use, and a
+ * direct pairing, which boot would otherwise still prefer (a pinned daemon
+ * selects the encrypted transport).
+ */
+export async function adoptDaemon(daemon: string, token: string): Promise<void> {
+  refuseInDemo();
+  const pairing = { daemon: normaliseDaemon(daemon), token };
+  await forgetDirectPairing();
+  // That rebuilds the client; the commit then reloads if the address or token
+  // changed, from home.
+  forgetMachine();
+  replaceRoute({ kind: "inbox" });
+  await commitPairing(pairing);
+  // Nothing changed, so nothing reloads: go home on this page.
+  handOffHome();
+}
+
+/**
+ * Acts on a classified value. A rein-connect link or code ends on the code
+ * check (`/pairing`) or an error in the remote store; a direct pairing and a
+ * daemon URL restart the app on home with that computer. Throws a worded
+ * error for a daemon URL that does not parse, or a pairing in demo mode.
+ */
+export async function applyAddInput(input: AddInput): Promise<void> {
+  switch (input.kind) {
+    case "connect":
+      await pairMachine(input.raw);
+      return;
+    case "code":
+      await pairByCode(input.code);
+      return;
+    case "direct":
+      await adoptDirectPairing(input.raw);
+      return;
+    case "daemon":
+      await adoptDaemon(input.daemon, input.token);
+      return;
+    default:
+      return;
+  }
+}

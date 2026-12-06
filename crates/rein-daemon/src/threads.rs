@@ -844,7 +844,7 @@ struct Inner {
     meter: std::sync::OnceLock<Arc<MeterHub>>,
     /// Title generation, installed once by the daemon assembly.
     text_generation: std::sync::OnceLock<Arc<dyn TextGeneration>>,
-    /// Memory for turns (ADR-085), installed once by the daemon assembly.
+    /// Memory for turns (ADR-086), installed once by the daemon assembly.
     memory: std::sync::OnceLock<Arc<dyn crate::memory::MemoryContextSource>>,
     /// Names this daemon run in memory session keys, so a session after a
     /// restart is never mistaken for one that already had its core memories.
@@ -1392,10 +1392,10 @@ struct ThreadRecord {
     session_gen: u64,
     /// Bumped when the harness compacts the conversation: what memory a
     /// session received before is gone from its context, so memory session
-    /// keys change and the core tier is sent again (ADR-085).
+    /// keys change and the core tier is sent again (ADR-086).
     memory_epoch: u64,
     /// The memory block the live session took as native session
-    /// instructions (ADR-085), until its first prompt is written. It is
+    /// instructions (ADR-086), until its first prompt is written. It is
     /// re-checked right before that write: memory turned off, or anything it
     /// was read under changed, means the session is replaced by one started
     /// without it before any request reaches the provider. It is recorded as
@@ -1928,7 +1928,7 @@ struct TurnDispatch {
     /// appends the block twice. Its accepted prompt is what clears the thread's
     /// durable `handoff_pending` flag.
     handoff_applied: AtomicBool,
-    /// The one memory deadline this turn has (ADR-085), set by whichever
+    /// The one memory deadline this turn has (ADR-086), set by whichever
     /// retrieval runs first: a fresh session's native instructions or the
     /// prompt's block. The other uses what is left of it, never a new one.
     ///
@@ -4970,7 +4970,7 @@ impl ThreadManager {
         let _ = self.inner.text_generation.set(service);
     }
 
-    /// Attaches memory for turns (ADR-085).
+    /// Attaches memory for turns (ADR-086).
     ///
     /// Called once during daemon assembly. Without one, prompts go out
     /// exactly as they were sent.
@@ -14227,7 +14227,7 @@ impl Inner {
                 },
             };
             // A fresh conversation on a harness with its own session
-            // instructions takes the core memories there (ADR-085). A resumed
+            // instructions takes the core memories there (ADR-086). A resumed
             // one does not: Claude Code keeps the system prompt its
             // conversation started with (`--system-prompt-snapshot`), so the
             // block goes with the prompt instead.
@@ -16357,7 +16357,7 @@ impl Inner {
     }
 
     /// Replaces a fresh session whose native memory instructions went stale
-    /// before its first prompt (ADR-085).
+    /// before its first prompt (ADR-086).
     ///
     /// Nothing has reached the provider: the session was started with the
     /// instructions and has not been sent a request. It is detached and shut

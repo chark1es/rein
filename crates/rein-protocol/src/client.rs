@@ -829,7 +829,7 @@ pub enum ClientRequest {
         /// Operation to perform.
         request: crate::mcp::McpRequest,
     },
-    /// One memory operation (ADR-083).
+    /// One memory operation (ADR-084).
     ///
     /// Memory grows over five phases, so its requests ride one envelope like
     /// [`Self::Mcp`] instead of adding top-level variants for each.

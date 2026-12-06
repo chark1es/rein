@@ -1,4 +1,4 @@
-//! The seam between turns and memory (ADR-085).
+//! The seam between turns and memory (ADR-086).
 //!
 //! The thread manager asks a [`MemoryContextSource`] for a block right before a
 //! prompt is claimed for delivery, and (for a harness with native session

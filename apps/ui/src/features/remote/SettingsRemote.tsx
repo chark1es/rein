@@ -32,6 +32,8 @@ import { harnessLabel, machineSeed } from "@/lib/entities";
 import { rememberNeighbours } from "@/lib/focus";
 import { hostEnabled, machineEnabled, mainHost } from "@/lib/host-switch";
 import { formatList, formatNumber, formatRelativeTime, i18n } from "@/lib/i18n";
+import { isPhoneApp } from "@/lib/platform/phoneStart";
+import { ADD_COMPUTER_ROUTE } from "@/lib/router";
 import { getClient, navigate, pushToast, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 
@@ -331,7 +333,7 @@ export function MachineRows({
  * opens it with the pairing code showing.
  */
 export function LiveHostsForm({ pairing: pairFirst = false }: { pairing?: boolean }) {
-  const { t } = useTranslation(["settings", "common"]);
+  const { t } = useTranslation(["settings", "common", "sidebar"]);
   const hosts = useApp((state) => state.hosts);
   const connection = useApp((state) => state.connection);
   const phase = useRemote((state) => state.phase);
@@ -343,6 +345,8 @@ export function LiveHostsForm({ pairing: pairFirst = false }: { pairing?: boolea
   const connectUrl = useRemote((state) => state.connectUrl);
   const error = useRemote((state) => state.error);
   const mobile = shellKind() === "mobile";
+  const phoneApp = isPhoneApp();
+  const noComputer = useApp((state) => state.noComputer);
   const now = useNow();
   const rows = useMemo(
     () =>
@@ -370,15 +374,19 @@ export function LiveHostsForm({ pairing: pairFirst = false }: { pairing?: boolea
           type="button"
           className="q-btn secondary"
           onClick={() =>
-            pushToast({
-              variant: "info",
-              title: t("hosts.addHostToast"),
-              description: t("hosts.addHostToastHint"),
-            })
+            // The phone adds a computer to use (ADR-083); a computer adds a
+            // host by signing that machine in to the relay.
+            phoneApp
+              ? navigate(ADD_COMPUTER_ROUTE)
+              : pushToast({
+                  variant: "info",
+                  title: t("hosts.addHostToast"),
+                  description: t("hosts.addHostToastHint"),
+                })
           }
         >
           <PlusIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-          {t("hosts.addHost")}
+          {phoneApp ? t("sidebar:noComputer.add") : t("hosts.addHost")}
         </button>
         <button
           type="button"
@@ -601,7 +609,10 @@ export function LiveHostsForm({ pairing: pairFirst = false }: { pairing?: boolea
             <div className="s">{t("hosts.transportHint")}</div>
           </div>
           <div className="ctl">
-            {connection.status === "online" ? (
+            {noComputer ? (
+              // Nothing to connect to is not a failure (ADR-083).
+              <span className="q-muted">{t("sidebar:noComputer.title")}</span>
+            ) : connection.status === "online" ? (
               <Health tone="on">
                 {pathLabel(connection.transport)} · {latencyText(connection.latencyMs)} ·{" "}
                 {t("hosts.encrypted")}

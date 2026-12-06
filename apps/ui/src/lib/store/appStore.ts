@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react";
 import { isPlacementMove, noteManualPlacement } from "@/features/notifications/placement";
+import { readActiveRemote } from "@/features/remote/active";
 import { leftAloneList } from "@/features/rewind/left-alone";
 import { getThreadSettings } from "@/features/threads/settings";
 import type {
@@ -37,6 +38,7 @@ import { i18n } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
 import { isLegacySummary, isSettled, partitionThreads, withDrop } from "@/lib/inbox";
 import { topOfRunOrderKey } from "@/lib/orderKey";
+import { needsComputer } from "@/lib/platform/phoneStart";
 import { pushRoute, type Route, readRoute, replaceRoute, routePath } from "@/lib/router";
 import { applyTerminalTheme } from "@/lib/terminalTheme";
 import {
@@ -228,6 +230,12 @@ export type ThreadQueue = {
 export type AppState = {
   connection: ConnectionSnapshot;
   /**
+   * The phone has nothing to connect to: no rein-connect machine, direct
+   * pairing or daemon token (ADR-083). Home shows "No computer connected"
+   * instead of a connection state, and no socket is opened.
+   */
+  noComputer: boolean;
+  /**
    * The hosts to offer: the daemon's list with Connect's switches applied
    * (ADR-057), so a host switched off anywhere drops out of every picker at
    * once. Written only through `withConnectSwitches`.
@@ -319,6 +327,7 @@ function createInitialState(): AppState {
       latencyMs: null,
       error: null,
     },
+    noComputer: false,
     hosts: {},
     daemonHosts: [],
     hostSwitches: {},
@@ -458,8 +467,14 @@ export { dismissToast, promiseToast, pushToast, type ToastVariant } from "@/lib/
 // UI actions
 // ---------------------------------------------------------------------------
 
-export function navigate(route: Route, options: { keepNewThread?: boolean } = {}): void {
-  pushRoute(route);
+export function navigate(
+  route: Route,
+  options: { keepNewThread?: boolean; replace?: boolean } = {},
+): void {
+  // `replace` rewrites the current history entry, so Back does not return to
+  // a screen that has finished its job (Add a computer once a computer is set).
+  if (options.replace) replaceRoute(route);
+  else pushRoute(route);
   const state = getState();
   // Thread links keep whichever view is open; every other destination is a
   // page, so it only makes sense on the Thread side of the shell.
@@ -886,6 +901,30 @@ export function restartConnection(): void {
   startConnection();
 }
 
+/**
+ * Starts the client on whatever the configuration now names, or stops it
+ * when there is nothing (ADR-083). Boot and every restart decide the same
+ * way, so a computer picked, paired or forgotten after boot moves home
+ * between "No computer connected" and its threads with no page reload.
+ */
+function startOrPark(app: ReinClient): void {
+  const noComputer = needsComputer(readBootConfig());
+  const state = getState();
+  if (state.noComputer !== noComputer || noComputer) {
+    // A computer that just appeared has sent no threads yet: home shows them
+    // loading until its first list, not "No projects yet".
+    setState({ ...state, noComputer, loadingThreads: !noComputer });
+  }
+  // A phone with no computer opens on the empty home; dialing the loopback
+  // default would only fail and be shown as offline. The client is stopped
+  // instead, so a request made meanwhile fails at once rather than waiting.
+  if (noComputer) {
+    app.stop();
+    return;
+  }
+  app.start();
+}
+
 const eventQueue: EventEnvelope[] = [];
 const appEventListeners = new Set<(event: EventEnvelope) => void>();
 let flushScheduled = false;
@@ -959,10 +998,38 @@ export function noticeRewindFallback(envelope: EventEnvelope): void {
   });
 }
 
+/**
+ * A completed handshake, and the rein-connect machine it reached: the one the
+ * client was built for (its transport pins that machine's key), or null for a
+ * direct pairing, a daemon URL, or a client whose machine was replaced before
+ * it answered. `daemonMachineId` is what the daemon itself reported.
+ */
+export type ConnectionReady = { machineId: string | null; daemonMachineId: string | null };
+
+const readyListeners = new Set<(ready: ConnectionReady) => void>();
+
+/**
+ * Notifies on each completed handshake of the current client. A client that
+ * was replaced never reports, so a listener only hears the connection the
+ * configuration now names.
+ */
+export function onConnectionReady(listener: (ready: ConnectionReady) => void): () => void {
+  readyListeners.add(listener);
+  return () => readyListeners.delete(listener);
+}
+
+/** The rein-connect machine in use, if the configuration names one. */
+function activeMachineId(): string | null {
+  return readBootConfig().remote ? (readActiveRemote()?.machineId ?? null) : null;
+}
+
 export function startConnection(): void {
   if (started) return;
   started = true;
   const app = getClient();
+  // The machine this client dials. The transport reads the active machine on
+  // each attempt, so a handshake counts for it only while it is still active.
+  const target = activeMachineId();
 
   app.onStatus((connection) => {
     setState({ ...getState(), connection });
@@ -989,6 +1056,12 @@ export function startConnection(): void {
       daemonMachineId: info.daemonMachineId,
       connection: { ...state.connection, error: null },
     });
+    if (app === client) {
+      const reached = target !== null && activeMachineId() === target ? target : null;
+      for (const listener of [...readyListeners]) {
+        listener({ machineId: reached, daemonMachineId: info.daemonMachineId });
+      }
+    }
     // Queue rows are keyed by the daemon's revision counter, which starts over
     // with a new daemon: a reconnect refetches them from scratch.
     setState({ ...getState(), queues: {} });
@@ -1036,16 +1109,11 @@ export function startConnection(): void {
     media.addEventListener("change", () => {
       if (getState().ui.theme === "system") applyTheme("system");
     });
-    // A warm direct-pairing deep link stored its URI in the secret store; the
-    // transport is chosen at client construction, so rebuild it.
-    window.addEventListener("rein-direct-pair", () => {
-      restartConnection();
-    });
   }
 
   applyTheme(getState().ui.theme);
   applyTerminalTheme();
-  app.start();
+  startOrPark(app);
 }
 
 // ---------------------------------------------------------------------------

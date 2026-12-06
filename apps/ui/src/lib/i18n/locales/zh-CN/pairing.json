@@ -72,21 +72,83 @@
     "lastSeen": "最后在线：{{when}}",
     "note": "在线状态由一个圆点加一个词表示。WSL 发行版是独立的主机，因此配对 Windows 主机不会授予该发行版的访问权限。"
   },
-  "phoneShell": {
-    "title": "连接此手机",
-    "intro": "让 rein 指向你已在运行的守护进程。token 就是 `{{command}}` 打印出的那个；它保存在 Android Keystore 中，不以明文存储。",
-    "daemonUrl": "守护进程 URL",
-    "accessToken": "访问 token",
-    "tokenPlaceholder": "64 位十六进制 token",
-    "connect": "连接",
-    "scan": "扫描二维码",
-    "hint": "模拟器构建：运行 `{{script}}`，它会启动守护进程、设置 `{{reverse}}`，并传入这个 URL 和 token。也可以粘贴主机上显示的配对链接或直连二维码。",
-    "saving": "正在保存配对…",
-    "connecting": "正在连接…",
-    "openingCamera": "正在打开相机…",
-    "typeInstead": "你仍然可以手动输入 URL 和 token。",
-    "enterUrl": "请输入守护进程 URL。",
-    "badScheme": "守护进程 URL 必须是 ws:// 或 wss://（http/https 也可以）。",
-    "useConnect": "使用 rein-connect 服务器"
+  "add": {
+    "errors": {
+      "linkFailed": "无法使用该链接",
+      "notPairingLink": "这不是 rein 配对链接或配对码。",
+      "notCode": "配对码由 8 个字母和数字组成，例如 ABCD-EFGH。",
+      "daemonLinkDevOnly": "守护进程链接仅适用于调试构建。请使用 rein-connect 或 reind pair --direct 生成的链接。",
+      "signInForCode": "请先在上方登录 rein-connect，再使用配对码。",
+      "badDirectLink": "该配对链接不完整或已损坏。请在电脑上重新运行 reind pair --direct，然后扫描或复制新的链接。"
+    },
+    "back": "返回",
+    "title": "添加电脑",
+    "connect": {
+      "heading": "rein-connect",
+      "loading": "正在检查 rein-connect",
+      "signInTitle": "登录 rein-connect",
+      "signInBody": "随时随地访问你的电脑，无需任何网络设置。",
+      "server": "服务器",
+      "change": "更改",
+      "inUse": "使用中",
+      "notPaired": "未与这部手机配对",
+      "pairFirstTitle": "请先与 {{name}} 配对",
+      "pairFirstBody": "在 {{name}} 上运行 <code>{{command}}</code>，然后扫描它显示的二维码或输入它显示的代码。你核对代码后，{{name}} 会批准这部手机。",
+      "pairFirstClose": "关闭",
+      "pairFirstScan": "扫描二维码",
+      "pairFirstType": "输入代码",
+      "unconfirmedTitle": "无法确认 {{name}}",
+      "unconfirmedBody": "rein-connect 没有返回这部手机是否已与 {{name}} 配对。请重试，或现在配对：在 {{name}} 上运行 <code>{{command}}</code>，然后扫描它显示的二维码或输入它显示的代码。",
+      "codeNotCompared": "尚未核对代码",
+      "pairAgainTitle": "请先与 {{name}} 核对代码",
+      "pairAgainBody": "这部手机已与 {{name}} 关联，但从未在此核对过 {{name}} 的代码，或者 {{name}} 之后换了新密钥。在 {{name}} 上运行 <code>{{command}}</code>，然后扫描它显示的二维码或输入它显示的代码，并核对代码。",
+      "pickAs": "已用 {{account}} 登录。点按这部手机要使用的电脑。"
+    },
+    "resume": {
+      "title": "完成配对",
+      "titleNamed": "完成与 {{name}} 的配对",
+      "body": "你在登录前打开了一个配对链接。继续即可认领它并核对代码。",
+      "continue": "继续",
+      "dismiss": "以后再说",
+      "signedOut": "登录后即可用你打开的链接完成配对。在此之前，该链接会一直保留。"
+    },
+    "check": {
+      "title": "完成与 {{name}} 的配对",
+      "body": "将代码与 {{name}} 上显示的代码核对即可完成。在此之前不会保存任何内容。",
+      "waitingTitle": "正在等待 {{name}}",
+      "waitingBody": "你已确认代码。{{name}} 仍需在“设置 → 设备”中批准这部手机。",
+      "open": "核对代码",
+      "setAside": "以后再说"
+    },
+    "scan": {
+      "heading": "二维码",
+      "action": "扫描二维码",
+      "hint": "来自 <code>{{command}}</code> 或电脑上的主机设置",
+      "unavailable": "扫描需要手机应用。请改为在下方粘贴链接。",
+      "deniedTitle": "需要相机权限",
+      "deniedBody": "rein 的相机权限已关闭。请在“设置”中允许后再扫描，或在下方粘贴链接。",
+      "openSettings": "打开设置",
+      "aim": "将相机对准配对二维码。"
+    },
+    "paste": {
+      "heading": "链接或配对码",
+      "label": "配对链接或配对码",
+      "placeholder": "rein://… 或 ABCD-EFGH",
+      "submit": "添加",
+      "help": "配对码需要登录 rein-connect。没有账户时，请在你网络或 tailnet 中的电脑上运行 <code>{{command}}</code>，然后扫描或粘贴它显示的链接。",
+      "routes": "对于已登录 rein-connect 的电脑，rein 会尽可能直接或通过 Tailscale 连接，否则通过中继连接。"
+    },
+    "advanced": {
+      "title": "通过 URL 连接",
+      "tag": "调试构建",
+      "hint": "模拟器构建会运行 <code>{{script}}</code>：它启动守护进程、设置 <code>{{reverse}}</code>，并用这个 URL 和 token 打开应用。",
+      "daemonUrl": "守护进程 URL",
+      "accessToken": "访问 token",
+      "tokenPlaceholder": "64 位十六进制 token",
+      "connect": "连接",
+      "saving": "正在保存配对…",
+      "enterUrl": "请输入守护进程 URL。",
+      "badScheme": "守护进程 URL 必须是 ws:// 或 wss://（http/https 也可以）。"
+    }
   }
 }

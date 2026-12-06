@@ -1,4 +1,4 @@
-//! Stable project identity (ADR-084).
+//! Stable project identity (ADR-085).
 //!
 //! A repository is keyed by its root commit, `git:<sha>`, so every worktree
 //! and clone of it, on every machine, has the same key. Everything else (a

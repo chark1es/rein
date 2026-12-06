@@ -93,7 +93,12 @@
       "machineGone": "Esa máquina ya no está disponible.",
       "selectFailed": "No se pudo seleccionar esa máquina.",
       "switchedOff": "{{name}} está desactivado, así que rein se desconectó de él.",
-      "machineOff": "{{name}} está desactivado. Actívalo en Ajustes → Hosts y dispositivos para conectarte."
+      "machineOff": "{{name}} está desactivado. Actívalo en Ajustes → Hosts y dispositivos para conectarte.",
+      "machineNotPaired": "Este dispositivo aún no está vinculado con {{name}}.",
+      "machineNotPairedHow": "Ejecuta {{command}} en él y escanea su código QR o escribe su código en Añadir un ordenador.",
+      "machineLinkUnknown": "No se pudo comprobar que este dispositivo esté vinculado con {{name}}.",
+      "compareCodeFirst": "Primero compara el código con {{name}}",
+      "compareCodeFirstHow": "Este dispositivo nunca comparó su código, o {{name}} tiene una clave nueva desde entonces. Ejecuta {{command}} en {{name}} y escanea su código QR o escribe su código en Añadir un ordenador."
     },
     "errors": {
       "noNoiseKey": "{{name}} aún no ha publicado su clave de conexión. Vuelve a ejecutar {{command}} en esa máquina."
@@ -275,5 +280,19 @@
     "title": "Chats",
     "new": "Nuevo chat",
     "newLabel": "Empezar un chat nuevo"
+  },
+  "noComputer": {
+    "title": "Ningún ordenador conectado",
+    "footer": "Sin ordenador",
+    "body": "Añade un ordenador para ver aquí sus hilos y empezar otros nuevos desde este teléfono.",
+    "add": "Añadir un ordenador"
+  },
+  "homeStatus": {
+    "connecting": "Conectando con {{name}}",
+    "connectingUnnamed": "Conectando con tu ordenador",
+    "reconnecting": "Reconectando con {{name}}",
+    "reconnectingUnnamed": "Reconectando con tu ordenador",
+    "unreachable": "No se puede acceder a {{name}}",
+    "unreachableUnnamed": "No se puede acceder a tu ordenador"
   }
 }

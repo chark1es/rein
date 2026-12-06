@@ -1,4 +1,4 @@
-//! Cross-harness memory (ADR-083 to ADR-086).
+//! Cross-harness memory (ADR-084 to ADR-087).
 //!
 //! rein remembers, not the agent: the daemon keeps short notes about the
 //! person, their projects and what worked, and hands the relevant ones to

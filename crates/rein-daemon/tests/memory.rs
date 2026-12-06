@@ -1,4 +1,4 @@
-//! Cross-harness memory end to end (ADR-083 to ADR-086).
+//! Cross-harness memory end to end (ADR-084 to ADR-087).
 //!
 //! A real daemon on an ephemeral port with two fake harnesses (Claude Code and
 //! Codex kinds), driven over the WebSocket protocol and the MCP hub with the

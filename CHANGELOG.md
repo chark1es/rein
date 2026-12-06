@@ -16,7 +16,16 @@ All notable changes to rein are recorded here. The format follows
   you, and changes to notes you wrote or pinned, wait for your review. A Memory page lists, searches
   and edits every note with its history, the thread footer shows what a turn received and why, and
   Settings → Memory holds budgets, per-project switches, retention, export and delete-all. Notes
-  that look like credentials are refused (ADR-083 to ADR-086, docs/memory.md).
+  that look like credentials are refused (ADR-084 to ADR-087, docs/memory.md).
+
+### Changed
+
+- **The phone app opens on home, like T3 Code's.** It no longer asks for a daemon URL and access
+  token on every launch: a phone with a rein-connect computer reconnects in place, and one with
+  nothing set up says **No computer connected** with **Add a computer**. That screen puts
+  rein-connect first (pick a computer; none is picked for you), then a QR code, then a pasted link
+  or typed code. The daemon URL form is now in debug builds only, under **Connect by URL**
+  (ADR-083). Demo mode starts from Add a computer → Server → `demo.example.com`.
 
 ### Fixed
 

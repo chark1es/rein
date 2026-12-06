@@ -1,4 +1,4 @@
-//! The memory tools (ADR-086).
+//! The memory tools (ADR-087).
 //!
 //! Agents rein runs reach them as `rein__memory_*` through the hub, with the
 //! session token's thread as their only identity: a tool takes a scope *word*

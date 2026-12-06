@@ -5,7 +5,13 @@ import {
   generate_identity,
   parse_pairing,
 } from "@/gen/transport-wasm/rein_transport_wasm";
-import { forgetSecret, getSecret, peekSecret, setSecret } from "@/lib/platform/secrets";
+import {
+  deleteSecret,
+  forgetSecret,
+  getSecret,
+  peekSecret,
+  setSecret,
+} from "@/lib/platform/secrets";
 
 import { type ClientErrorSource, clientProto, clientSource, ReinRequestError } from "./errors";
 import type { Transport, TransportContext, TransportFactory, TransportHandlers } from "./types";
@@ -115,9 +121,77 @@ export function createSecureTransportFactory(
   return (context: TransportContext) => new SecureTransport(context, options);
 }
 
+/** What a direct `rein://pair?e=&d=&p=` link holds, as the transport reads it. */
+export type DirectPairing = {
+  endpoint: string;
+  daemonPublic: string;
+  psk: string;
+  label: string | null;
+  /** The `/secure` WebSocket URL the transport dials for `endpoint`. */
+  url: string;
+};
+
+/**
+ * The `/secure` WebSocket URL for a pairing's endpoint, normalised exactly as
+ * the transport dials it (`normalizeSecureUrl`). Throws for an endpoint it
+ * could never dial: one that is not a URL, names another scheme, has no host,
+ * carries credentials, or has a fragment (a WebSocket URL cannot have one,
+ * not even an empty `#`). The Rust decoder only checks that the endpoint is
+ * not empty.
+ */
+export function directEndpointUrl(endpoint: string): string {
+  const trimmed = endpoint.trim();
+  const scheme = /^([a-z][a-z0-9+.-]*):\/\//i.exec(trimmed)?.[1]?.toLowerCase();
+  // i18n-ignore-next-line: the decoder's own error, which the app never shows
+  const refuse = () => new Error("the pairing endpoint is not a reachable address");
+  if (scheme !== undefined && !["ws", "wss", "http", "https"].includes(scheme)) throw refuse();
+  let url: URL;
+  try {
+    url = new URL(normalizeSecureUrl(trimmed));
+  } catch {
+    throw refuse();
+  }
+  if (url.protocol !== "ws:" && url.protocol !== "wss:") throw refuse();
+  if (url.hostname === "" || url.username !== "" || url.password !== "") throw refuse();
+  // `hash` is empty for a bare `#`, which still names a fragment.
+  if (url.href.includes("#")) throw refuse();
+  return url.toString();
+}
+
+function readDirectPairing(uri: string): DirectPairing {
+  const parsed = JSON.parse(parse_pairing(uri)) as Omit<DirectPairing, "url" | "label"> & {
+    label?: string | null;
+  };
+  return { ...parsed, label: parsed.label ?? null, url: directEndpointUrl(parsed.endpoint) };
+}
+
+/**
+ * Decodes a direct pairing link as the transport does on its first
+ * handshake: the keys with `rein-transport-wasm`'s `parse_pairing`, and the
+ * endpoint with {@link directEndpointUrl}. A link that would fail there (a
+ * truncated key, a missing secret, an address that cannot be dialed) is
+ * refused before anything is stored or replaced. Throws the decoder's error.
+ */
+export async function decodeDirectPairing(uri: string): Promise<DirectPairing> {
+  await loadTransportWasm();
+  return readDirectPairing(uri);
+}
+
 /** Whether this browser has ever pinned a daemon, so boot can choose Noise. */
 export function hasStoredSecurity(): boolean {
   return Boolean(peekSecret(PIN_KEY) ?? peekSecret(PENDING_KEY));
+}
+
+/**
+ * Forgets the direct daemon this device paired with: its pinned key, a
+ * pairing still waiting for its first handshake, the resume token and the
+ * pairing URI. Boot then stops choosing Noise for it. The device's own
+ * identity key stays, so a later pairing reuses it.
+ */
+export async function forgetDirectPairing(): Promise<void> {
+  for (const key of [PIN_KEY, PENDING_KEY, SESSION_KEY, PAIRING_URI_KEY]) {
+    await deleteSecret(key);
+  }
 }
 
 export class SecureTransport implements Transport {
@@ -281,12 +355,7 @@ export class SecureTransport implements Transport {
 
     if (this.options.pairing) {
       try {
-        const parsed = JSON.parse(parse_pairing(this.options.pairing)) as {
-          endpoint: string;
-          daemonPublic: string;
-          psk: string;
-          label?: string | null;
-        };
+        const parsed = readDirectPairing(this.options.pairing);
         const fresh: PendingPairing = {
           endpoint: parsed.endpoint,
           daemonPublic: parsed.daemonPublic,
