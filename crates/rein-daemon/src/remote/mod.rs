@@ -248,6 +248,7 @@ mod tests {
             .expect("persist");
         let merge = ClientRequest::SetUsageModelMerges {
             changes: std::collections::BTreeMap::from([("a".to_owned(), Some("b".to_owned()))]),
+            expected: std::collections::BTreeMap::new(),
         };
         let viewer = SessionOrigin::secure([1u8; KEY_LEN]);
         let denied = authorize_scopes(&devices, &viewer, &merge).unwrap_err();

@@ -11346,12 +11346,13 @@ impl ThreadManager {
     pub async fn set_usage_model_merges(
         &self,
         changes: std::collections::BTreeMap<String, Option<String>>,
-    ) -> Result<rein_protocol::UsagePrices, ManagerError> {
+        expected: std::collections::BTreeMap<String, Option<String>>,
+    ) -> Result<(rein_protocol::UsagePrices, rein_meter::MergeDelta), ManagerError> {
         let meter = self
             .meter()
             .ok_or_else(|| ManagerError::Unsupported("metering is not enabled".into()))?;
         meter
-            .set_model_merges(changes)
+            .set_model_merges(changes, expected)
             .await
             .map_err(|error| match error {
                 rein_meter::PriceError::Invalid(message) => ManagerError::InvalidRequest(message),

@@ -149,12 +149,12 @@ pub(super) async fn handle(
             .await
             .map(|prices| ResponseBody::UsagePrices { prices })
             .map_err(crate::threads::ManagerError::into_proto),
-        ClientRequest::SetUsageModelMerges { changes } => conn
+        ClientRequest::SetUsageModelMerges { changes, expected } => conn
             .state
             .manager
-            .set_usage_model_merges(changes)
+            .set_usage_model_merges(changes, expected)
             .await
-            .map(|prices| ResponseBody::UsagePrices { prices })
+            .map(|(prices, changed)| ResponseBody::UsageModelMerges { prices, changed })
             .map_err(crate::threads::ManagerError::into_proto),
         other => Err(crate::server::not_implemented(&other)),
     }

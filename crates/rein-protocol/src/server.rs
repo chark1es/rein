@@ -881,6 +881,16 @@ pub enum ResponseBody {
         /// Prices and the models they can apply to.
         prices: crate::usage::UsagePrices,
     },
+    /// The answer to `SetUsageModelMerges`: the saved settings and what the
+    /// change did to each model whose row it changed, read in the same step
+    /// as the save.
+    UsageModelMerges {
+        /// Prices, hidden models and merges as saved.
+        prices: crate::usage::UsagePrices,
+        /// Each model whose row changed (rows dissolved or joined by the
+        /// daemon's rules included), with its row before and after.
+        changed: std::collections::BTreeMap<String, crate::usage::ModelMergeChange>,
+    },
     /// Persisted schedules and limit history.
     Resets {
         /// Schedules and history.

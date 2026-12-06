@@ -1116,7 +1116,13 @@ changes: { [key in string]?: boolean }, } | { "type": "set_usage_model_merges",
 /**
  * Model id to the name of the row it joins, or `None` to take it out.
  */
-changes: { [key in string]?: string | null }, } | { "type": "list_resets" } | { "type": "cancel_resume", 
+changes: { [key in string]?: string | null }, 
+/**
+ * Only if each named model is still in this row (`None`: in no
+ * row); otherwise nothing is saved. An Undo sends what its change
+ * left, so it never overwrites a later change made elsewhere.
+ */
+expected?: { [key in string]?: string | null }, } | { "type": "list_resets" } | { "type": "cancel_resume", 
 /**
  * Thread whose schedule is cleared.
  */

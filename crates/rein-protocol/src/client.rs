@@ -1199,11 +1199,21 @@ pub enum ClientRequest {
     /// with fewer than two models is dissolved. Renaming a row sets every
     /// member to the new name.
     ///
-    /// Answered with the saved [`crate::ResponseBody::UsagePrices`]. Only a
+    /// Answered with [`crate::ResponseBody::UsageModelMerges`]: the saved
+    /// settings and exactly what changed, so the change can be undone. Only a
     /// daemon that reports `hello.usage_model_merges` understands it.
     SetUsageModelMerges {
         /// Model id to the name of the row it joins, or `None` to take it out.
         changes: std::collections::BTreeMap<String, Option<String>>,
+        /// Only if each named model is still in this row (`None`: in no
+        /// row); otherwise nothing is saved. An Undo sends what its change
+        /// left, so it never overwrites a later change made elsewhere.
+        #[serde(default)]
+        #[ts(
+            optional,
+            as = "Option<std::collections::BTreeMap<String, Option<String>>>"
+        )]
+        expected: std::collections::BTreeMap<String, Option<String>>,
     },
     /// List persisted auto-resume schedules and limit history.
     ListResets,

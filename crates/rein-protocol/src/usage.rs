@@ -616,6 +616,15 @@ pub struct UsagePrices {
     pub merged: std::collections::BTreeMap<String, String>,
 }
 
+/// What one merge change did to one model's row.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ModelMergeChange {
+    /// The row it was counted in before, or `None` when it was in none.
+    pub before: Option<String>,
+    /// The row it is counted in now, or `None` when it is in none.
+    pub after: Option<String>,
+}
+
 /// This machine's account-limit settings.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct AccountLimitsSettings {
@@ -1186,9 +1195,10 @@ mod tests {
         .expect("set");
         assert_eq!(set.required_scope(), crate::connect::PairScope::Admin);
         match set {
-            crate::ClientRequest::SetUsageModelMerges { changes } => {
+            crate::ClientRequest::SetUsageModelMerges { changes, expected } => {
                 assert_eq!(changes.get("a"), Some(&Some("group".to_owned())));
                 assert_eq!(changes.get("b"), Some(&None));
+                assert!(expected.is_empty(), "a plain change has no condition");
             }
             other => panic!("unexpected request: {other:?}"),
         }

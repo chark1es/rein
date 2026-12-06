@@ -68,6 +68,7 @@ import type { McpServerView } from "./McpServerView";
 import type { McpShareApproval } from "./McpShareApproval";
 import type { McpTestCallResult } from "./McpTestCallResult";
 import type { McpToolInfo } from "./McpToolInfo";
+import type { ModelMergeChange } from "./ModelMergeChange";
 import type { OutsideAgentSettings } from "./OutsideAgentSettings";
 import type { OutsideAgentSignIn } from "./OutsideAgentSignIn";
 import type { OutsideAgentView } from "./OutsideAgentView";
@@ -816,7 +817,16 @@ editable?: boolean, } | { "type": "usage_prices",
 /**
  * Prices and the models they can apply to.
  */
-prices: UsagePrices, } | { "type": "resets", 
+prices: UsagePrices, } | { "type": "usage_model_merges", 
+/**
+ * Prices, hidden models and merges as saved.
+ */
+prices: UsagePrices, 
+/**
+ * Each model whose row changed (rows dissolved or joined by the
+ * daemon's rules included), with its row before and after.
+ */
+changed: { [key in string]?: ModelMergeChange }, } | { "type": "resets", 
 /**
  * Schedules and history.
  */

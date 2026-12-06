@@ -7380,14 +7380,28 @@ async fn custom_model_prices_are_saved_cleared_and_checked() {
 
     // Merging: two models into one named row, saved and read back, then a
     // refused chain and an unmerge that dissolves the row.
+    let merges = |response| match response {
+        ResponseBody::UsageModelMerges { prices, changed } => (prices, changed),
+        other => panic!("unexpected merge response: {other:?}"),
+    };
     let mut merge = std::collections::BTreeMap::new();
     merge.insert("team/model-x".to_owned(), Some("Model X".to_owned()));
     merge.insert("proxy/model-x".to_owned(), Some("Model X".to_owned()));
-    let merged = prices(
+    let (merged, changed) = merges(
         client
-            .request(ClientRequest::SetUsageModelMerges { changes: merge })
+            .request(ClientRequest::SetUsageModelMerges {
+                changes: merge,
+                expected: std::collections::BTreeMap::new(),
+            })
             .await
             .expect("merge models"),
+    );
+    assert_eq!(changed.len(), 2, "the answer says what changed");
+    assert_eq!(
+        changed
+            .get("proxy/model-x")
+            .and_then(|change| change.after.as_deref()),
+        Some("Model X")
     );
     assert_eq!(
         merged.merged.get("proxy/model-x").map(String::as_str),
@@ -7412,15 +7426,32 @@ async fn custom_model_prices_are_saved_cleared_and_checked() {
     chain.insert("other".to_owned(), Some("team/model-x".to_owned()));
     chain.insert("another".to_owned(), Some("team/model-x".to_owned()));
     let refused = client
-        .request(ClientRequest::SetUsageModelMerges { changes: chain })
+        .request(ClientRequest::SetUsageModelMerges {
+            changes: chain,
+            expected: std::collections::BTreeMap::new(),
+        })
         .await
         .expect_err("a row named after another row's member is refused");
     assert_eq!(refused.code, ProtoErrorCode::InvalidRequest);
     let mut unmerge = std::collections::BTreeMap::new();
     unmerge.insert("proxy/model-x".to_owned(), None);
-    let unmerged = prices(
+    // An Undo that expects a row the model has left saves nothing.
+    let mut stale = std::collections::BTreeMap::new();
+    stale.insert("proxy/model-x".to_owned(), Some("Elsewhere".to_owned()));
+    let conditional = client
+        .request(ClientRequest::SetUsageModelMerges {
+            changes: unmerge.clone(),
+            expected: stale,
+        })
+        .await
+        .expect_err("a stale condition is refused");
+    assert_eq!(conditional.code, ProtoErrorCode::InvalidRequest);
+    let (unmerged, _) = merges(
         client
-            .request(ClientRequest::SetUsageModelMerges { changes: unmerge })
+            .request(ClientRequest::SetUsageModelMerges {
+                changes: unmerge,
+                expected: std::collections::BTreeMap::new(),
+            })
             .await
             .expect("unmerge"),
     );

@@ -20,7 +20,10 @@ mod price;
 mod report;
 mod schedule;
 
-pub use hub::{MAX_PRICE_MODEL_LEN, MAX_PRICE_PER_MILLION, MeterHub, PriceError, TurnContext};
+pub use hub::{
+    MAX_PRICE_MODEL_LEN, MAX_PRICE_PER_MILLION, MergeDelta, MeterHub, PriceError, TurnContext,
+    effective_merges,
+};
 pub use ledger::{MeterStore, StoreError, UsageFilter, UsageRow};
 pub use limits::{LimitHit, LimitRecord};
 pub use math::{LiveSnapshot, MeteredTurn, TurnMeter};
