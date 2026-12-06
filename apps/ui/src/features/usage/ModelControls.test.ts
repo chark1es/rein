@@ -214,7 +214,7 @@ describe("Undo for a merge", () => {
     clients.a.request.mockRejectedValueOnce(
       new ReinRequestError({
         code: "conflict",
-        message: "the row Opus changed on another device since; nothing was changed",
+        message: "the row Opus changed since it was shown; nothing was changed",
         hint: null,
       }),
     );
@@ -223,7 +223,7 @@ describe("Undo for a merge", () => {
       expect(toasts.pushed.map((toast) => toast.title)).toContain("Couldn't undo the change"),
     );
     expect(toasts.pushed.at(-1)).toMatchObject({
-      description: "This row changed on another device; check it and try again.",
+      description: "This row changed since it was shown; check it and try again.",
     });
   });
 

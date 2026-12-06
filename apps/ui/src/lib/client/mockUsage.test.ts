@@ -1,8 +1,15 @@
 import { describe, expect, it, vi } from "vitest";
 
 import type { UsagePrices, UsageReport } from "@/gen";
+import { trimModelId } from "@/lib/model-id";
 
-import { checkSeenRows, createMockTransport, effectiveModelMerges, planModelMerges } from "./mock";
+import {
+  checkPlanMovesOnlyNamed,
+  checkSeenRows,
+  createMockTransport,
+  effectiveModelMerges,
+  planModelMerges,
+} from "./mock";
 
 /** Sends one request to the demo daemon and returns its `Ok` body. */
 function harness() {
@@ -78,7 +85,7 @@ describe("merging models in the demo daemon", () => {
 
   it("refuses a change built from rows that changed, like the daemon", () => {
     const plan = (current: Map<string, string>, changes: Record<string, string | null>) => {
-      const next = planModelMerges(current, changes, new Set());
+      const next = planModelMerges(current, changes, new Set(["X"]));
       if (typeof next === "string") throw new Error(next);
       return next;
     };
@@ -88,19 +95,36 @@ describe("merging models in the demo daemon", () => {
       ["b", "X"],
       ["c", "X"],
     ]);
-    const undo = { a: null, b: null };
-    expect(checkSeenRows(now, plan(now, undo), Object.keys(undo), { X: ["a", "b"] })).toMatch(
-      /changed on another device/,
-    );
+    expect(checkSeenRows(now, ["a", "b"], { X: ["a", "b"] })).toMatch(/changed since it was shown/);
     // Built from what is there, the change goes through.
-    const rename = { a: "Y", b: "Y", c: "Y" };
-    expect(
-      checkSeenRows(now, plan(now, rename), Object.keys(rename), { X: ["a", "b", "c"], Y: [] }),
-    ).toBeNull();
-    // A model seen on its own that is in a row now is refused.
-    const lone = { c: "W", d: "W" };
-    expect(checkSeenRows(now, plan(now, lone), Object.keys(lone), { W: [] })).toMatch(
-      /changed on another device/,
+    expect(checkSeenRows(now, ["a", "b", "c"], { X: ["a", "b", "c"], Y: [] })).toBeNull();
+    // A model seen on its own that is in a row now is refused, before any
+    // rule: b is a row's name elsewhere, but the stale view comes first.
+    const elsewhere = new Map([
+      ["b", "b"],
+      ["c", "b"],
+    ]);
+    expect(checkSeenRows(elsewhere, ["a", "b"], { X: [] })).toMatch(/changed since it was shown/);
+    // An Undo whose plan would pull in a namesake that started running is
+    // refused; one that only moves what it names goes through.
+    const none = new Map<string, string>();
+    const undo = { a: "X", b: "X" };
+    expect(checkPlanMovesOnlyNamed(none, plan(none, undo), Object.keys(undo))).toMatch(
+      /changed since it was shown/,
+    );
+    const named = { a: "X", b: "X", X: "X" };
+    expect(checkPlanMovesOnlyNamed(none, plan(none, named), Object.keys(named))).toBeNull();
+  });
+
+  it("trims ids exactly as the daemon does", () => {
+    // U+FEFF is part of an id to the daemon; U+0085 is white space to it.
+    expect(trimModelId("\uFEFFa")).toBe("\uFEFFa");
+    expect(trimModelId("\u0085a\u3000")).toBe("a");
+    expect(planModelMerges(new Map(), { "\uFEFFa": "R", a: "R" }, new Set())).toEqual(
+      new Map([
+        ["\uFEFFa", "R"],
+        ["a", "R"],
+      ]),
     );
   });
 

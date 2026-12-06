@@ -16,10 +16,10 @@ import { Input } from "@/components/ui/input";
 import type { ProtoError } from "@/gen";
 import { errorWords } from "@/lib/client/errors";
 import { formatList, i18n } from "@/lib/i18n";
+import { trimModelId } from "@/lib/model-id";
 import { pushToast } from "@/lib/toast";
-
 import { changeMerges } from "./ModelControls";
-import { type ModelMerges, mergedRows, rowMembers, seenRows } from "./usageStore";
+import { type ModelMerges, mergedRows, rowMembers, type SeenRows } from "./usageStore";
 
 /** One choice in the merge list: a model on its own, or a row already merged. */
 export type MergeEntry = { key: string; name: string; members: string[] };
@@ -48,8 +48,8 @@ export function mergeEntries(
   }));
   // Ids as the daemon keeps them, trimmed: " a " and "a" are one model.
   const own = targetKey(target);
-  const singles = new Set(models.map((model) => model.trim()));
-  if (own.startsWith("model:")) singles.add(target.row.trim());
+  const singles = new Set(models.map((model) => trimModelId(model)));
+  if (own.startsWith("model:")) singles.add(trimModelId(target.row));
   for (const model of singles) {
     if (!model || inRow.has(model) || rows.has(model) || model === "unknown") continue;
     entries.push({ key: `model:${model}`, name: model, members: [model] });
@@ -57,8 +57,20 @@ export function mergeEntries(
   return entries.sort((a, b) => a.name.localeCompare(b.name));
 }
 
+/** An entry's name from its key (`row:Opus`, `model:gpt-6`). */
+function entryName(key: string): string {
+  return key.slice(key.indexOf(":") + 1);
+}
+
+/** The members of the dialog's own row, trimmed and sorted, as its entry lists them. */
+function targetMembers(target: MergeTarget): string[] {
+  return target.members && target.members.length > 1
+    ? target.members.map((model) => trimModelId(model)).sort()
+    : [trimModelId(target.row)];
+}
+
 function targetKey(target: MergeTarget): string {
-  const row = target.row.trim();
+  const row = trimModelId(target.row);
   return target.members && target.members.length > 1 ? `row:${row}` : `model:${row}`;
 }
 
@@ -71,7 +83,7 @@ function targetShape(merged: ModelMerges | undefined, target: MergeTarget): stri
   if (target.members && target.members.length > 1) {
     return rowMembers(merged, target.row).join("\n");
   }
-  return merged?.[target.row.trim()] ?? "";
+  return merged?.[trimModelId(target.row)] ?? "";
 }
 
 /**
@@ -100,7 +112,12 @@ export function MergeModelsDialog({
   generation: number;
 }) {
   const { t } = useTranslation("usage");
-  const [checked, setChecked] = useState<ReadonlySet<string>>(new Set());
+  // Each checked entry, pinned to the members it had when it was checked:
+  // Merge sends those, never members a later report added out of view.
+  const [checked, setChecked] = useState<ReadonlyMap<string, readonly string[]>>(new Map());
+  // Checked entries that changed while the dialog was open, by name; they
+  // were unchecked and the person is asked to check them again.
+  const [invalid, setInvalid] = useState<readonly string[]>([]);
   const [filter, setFilter] = useState("");
   const [name, setName] = useState("");
   const [saving, setSaving] = useState(false);
@@ -116,16 +133,17 @@ export function MergeModelsDialog({
   // Each opening starts from the row it was opened from.
   useEffect(() => {
     if (!open || !target) return;
-    setChecked(new Set([targetKey(target)]));
+    setChecked(new Map([[targetKey(target), targetMembers(target)]]));
+    setInvalid([]);
     setFilter("");
-    setName(target.row.trim());
+    setName(trimModelId(target.row));
     setSaving(false);
     setError(null);
     setStale(false);
     opened.current =
       target.members && target.members.length > 1
         ? target.members
-            .map((model) => model.trim())
+            .map((model) => trimModelId(model))
             .sort()
             .join("\n")
         : "";
@@ -139,13 +157,35 @@ export function MergeModelsDialog({
     if (!open || !target || saving) return;
     if (targetShape(merged, target) === opened.current) return;
     onOpenChange(false);
-    pushToast({ title: i18n.t("usage:merge.changedElsewhere") });
+    pushToast({ title: i18n.t("usage:merge.changedSince") });
   }, [open, target, merged, saving, onOpenChange]);
 
   const entries = useMemo(
     () => (target ? mergeEntries(models, merged, target) : []),
     [models, merged, target],
   );
+
+  // A checked entry whose members changed (or that went away) while the
+  // dialog was open, even filtered out of view, is unchecked and named, so
+  // Merge never sends a model the person did not see in it. The dialog's
+  // own row changing closes the dialog instead (above).
+  useEffect(() => {
+    if (!open || !target || saving) return;
+    const own = targetKey(target);
+    const stale: string[] = [];
+    for (const [key, pinned] of checked) {
+      if (key === own) continue;
+      const live = entries.find((entry) => entry.key === key);
+      if (!live || live.members.join("\n") !== pinned.join("\n")) stale.push(key);
+    }
+    if (stale.length === 0) return;
+    setChecked((current) => {
+      const next = new Map(current);
+      for (const key of stale) next.delete(key);
+      return next;
+    });
+    setInvalid((current) => [...new Set([...current, ...stale.map(entryName)])]);
+  }, [open, target, saving, entries, checked]);
   const needle = filter.trim().toLowerCase();
   const shown = needle
     ? entries.filter(
@@ -154,39 +194,58 @@ export function MergeModelsDialog({
           entry.members.some((model) => model.toLowerCase().includes(needle)),
       )
     : entries;
-  const selected = entries.filter((entry) => checked.has(entry.key));
   // Distinct models, not entries: one merged row already holds several.
-  const picked = new Set(selected.flatMap((entry) => entry.members));
-  const trimmed = name.trim();
+  // Members as they were when each entry was checked.
+  const picked = new Set([...checked.values()].flat());
+  const trimmed = trimModelId(name);
+  const targetRow = target ? trimModelId(target.row) : "";
   // A name to pick from: every id and row name among the chosen ones.
   const suggestions = [
-    ...new Set(selected.flatMap((entry) => [entry.name, ...entry.members])),
+    ...new Set([...checked].flatMap(([key, members]) => [entryName(key), ...members])),
   ].sort();
   // A rename moves the row's members as they are now, not as they were.
   const members = target ? rowMembers(merged, target.row) : [];
+  // Another row already has the name a rename asks for: that would join the
+  // two rows, which is Merge with…, not a rename.
+  const nameTaken = mode === "rename" && trimmed !== targetRow && mergedRows(merged).has(trimmed);
+  // Merging the row with nothing new under its own name would change nothing.
+  const changesSomething =
+    [...checked.keys()].some((key) => target !== null && key !== targetKey(target)) ||
+    trimmed !== targetRow;
   const ready =
     mode === "merge"
-      ? picked.size >= 2 && trimmed !== ""
-      : members.length > 1 && trimmed !== "" && trimmed !== target?.row.trim();
+      ? picked.size >= 2 && trimmed !== "" && changesSomething
+      : members.length > 1 && trimmed !== "" && trimmed !== targetRow && !nameTaken;
 
-  const toggle = (key: string, on: boolean) =>
+  const toggle = (entry: MergeEntry, on: boolean) => {
+    setInvalid([]);
     setChecked((current) => {
-      const next = new Set(current);
-      if (on) next.add(key);
-      else next.delete(key);
+      const next = new Map(current);
+      if (on) next.set(entry.key, entry.members);
+      else next.delete(entry.key);
       return next;
     });
+  };
 
   const submit = async () => {
     if (!ready || saving || !target) return;
-    const ids = mode === "merge" ? [...picked] : members;
-    const changes = Object.fromEntries(ids.map((model) => [model, trimmed]));
-    // The condition: every row this change is built from, as it is shown
-    // now, and the row it lands in (none yet, or one that already exists).
-    const rows =
+    const ids = new Set(mode === "merge" ? picked : members);
+    // A model on its own named like the row joins it (the daemon's rule);
+    // the change names it, as a conditional change must.
+    if (entries.some((entry) => entry.key === `model:${trimmed}`)) ids.add(trimmed);
+    const changes = Object.fromEntries([...ids].map((model) => [model, trimmed]));
+    // The condition: every row this change is built from, with the members
+    // the person saw in it, and the row it lands in (none yet, or one that
+    // already exists).
+    const seen: SeenRows =
       mode === "merge"
-        ? selected.filter((entry) => entry.key.startsWith("row:")).map((entry) => entry.name)
-        : [target.row];
+        ? Object.fromEntries(
+            [...checked]
+              .filter(([key]) => key.startsWith("row:"))
+              .map(([key, pinned]) => [entryName(key), [...pinned]]),
+          )
+        : { [targetRow]: members };
+    if (!Object.hasOwn(seen, trimmed)) seen[trimmed] = rowMembers(merged, trimmed);
     setSaving(true);
     setError(null);
     setStale(false);
@@ -194,13 +253,13 @@ export function MergeModelsDialog({
     const result = await changeMerges(changes, done, {
       inline: true,
       generation,
-      seenRows: seenRows(merged, [...rows, trimmed]),
+      seenRows: seen,
     });
     setSaving(false);
     if (result.ok) onOpenChange(false);
     else if (result.error) {
       setError(result.error);
-      setStale(result.changedElsewhere === true);
+      setStale(result.changedSince === true);
     }
   };
 
@@ -278,7 +337,7 @@ export function MergeModelsDialog({
                             checked={checked.has(entry.key)}
                             disabled={saving}
                             aria-label={entry.name}
-                            onCheckedChange={(next) => toggle(entry.key, next === true)}
+                            onCheckedChange={(next) => toggle(entry, next === true)}
                           />
                           <span className="q-mono q-merge-id">{entry.name}</span>
                           {merged ? (
@@ -296,9 +355,17 @@ export function MergeModelsDialog({
             </>
           ) : null}
           {nameField}
+          {invalid.length > 0 ? (
+            <p className="m-0 text-xs text-destructive" role="alert">
+              {t("merge.entryChanged", { row: formatList(invalid) })}
+            </p>
+          ) : null}
+          {nameTaken ? (
+            <p className="q-faint m-0 text-xs">{t("merge.nameTaken", { name: trimmed })}</p>
+          ) : null}
           {error ? (
             <p className="m-0 text-xs text-destructive" role="alert">
-              {stale ? t("merge.changedElsewhere") : errorWords(error).message}
+              {stale ? t("merge.changedSince") : errorWords(error).message}
             </p>
           ) : mode === "merge" && picked.size < 2 ? (
             <p className="q-faint m-0 text-xs">{t("merge.pickTwo")}</p>

@@ -361,7 +361,9 @@
     "undo": "Undo",
     "failed": "Couldn't change the merged rows",
     "undoFailed": "Couldn't undo the change",
-    "changedElsewhere": "This row changed on another device; check it and try again.",
+    "changedSince": "This row changed since it was shown; check it and try again.",
+    "entryChanged": "{{row}} changed; check it again.",
+    "nameTaken": "Another row is already called {{name}}. Use Merge with… to join them.",
     "pricesFor": "Prices for the models in {{row}}"
   }
 }

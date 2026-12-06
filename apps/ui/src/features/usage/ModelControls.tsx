@@ -28,8 +28,8 @@ import type { ModelPriceOverride, ProtoError } from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { errorWords } from "@/lib/client/errors";
 import { i18n } from "@/lib/i18n";
+import { trimModelId } from "@/lib/model-id";
 import { dismissToast, pushToast } from "@/lib/toast";
-
 import {
   mergeInverse,
   onUsageClientReplaced,
@@ -106,7 +106,7 @@ export async function changeMerges(
     /** This change is an Undo: a refusal says nothing was undone. */
     undoing?: boolean;
   } = {},
-): Promise<{ ok: true } | { ok: false; error: ProtoError | null; changedElsewhere?: boolean }> {
+): Promise<{ ok: true } | { ok: false; error: ProtoError | null; changedSince?: boolean }> {
   if (Object.keys(changes).length === 0) return { ok: true };
   const result = await setModelMerges(changes, {
     ...(options.generation === undefined ? {} : { generation: options.generation }),
@@ -115,10 +115,10 @@ export async function changeMerges(
   if (!result.ok) {
     if (result.error && !options.inline) {
       pushToast(
-        result.changedElsewhere
+        result.changedSince
           ? {
               title: i18n.t(options.undoing ? "usage:merge.undoFailed" : "usage:merge.failed"),
-              description: i18n.t("usage:merge.changedElsewhere"),
+              description: i18n.t("usage:merge.changedSince"),
               variant: "error",
             }
           : {
@@ -161,7 +161,7 @@ export function unmergeRow(row: string, members: readonly string[], generation?:
     i18n.t("usage:merge.unmerged", { row }),
     {
       ...(generation === undefined ? {} : { generation }),
-      seenRows: { [row.trim()]: members.map((model) => model.trim()).sort() },
+      seenRows: { [trimModelId(row)]: members.map((model) => trimModelId(model)).sort() },
     },
   );
 }
@@ -181,13 +181,15 @@ export function removeFromRow(
   const left = members.filter((member) => member !== model);
   const changes: Array<[string, string | null]> = [[model, null]];
   // The row as it was seen, and the row it is renamed to (none yet).
-  const seen: SeenRows = { [row.trim()]: members.map((member) => member.trim()).sort() };
+  const seen: SeenRows = {
+    [trimModelId(row)]: members.map((member) => trimModelId(member)).sort(),
+  };
   if (left.length < 2) {
     for (const member of left) changes.push([member, null]);
-  } else if (model.trim() === row.trim()) {
+  } else if (trimModelId(model) === trimModelId(row)) {
     const name = left[0] ?? row;
     for (const member of left) changes.push([member, name]);
-    seen[name.trim()] = [];
+    seen[trimModelId(name)] = [];
   }
   void changeMerges(Object.fromEntries(changes), i18n.t("usage:merge.removed", { model, row }), {
     ...(generation === undefined ? {} : { generation }),
@@ -312,7 +314,7 @@ export function ModelRowMenu({
             icon={<EyeOffIcon />}
             onSelect={() =>
               void hideModels(
-                list.filter((id) => !hidden.has(id.trim())),
+                list.filter((id) => !hidden.has(trimModelId(id))),
                 true,
                 generation,
                 model,

@@ -169,10 +169,13 @@ was named.
 - **Condition.** `seen_rows` (each row the change was built from, with the
   members the sender saw; empty: no such row) makes a change conditional.
   Under the save lock the daemon refuses with a conflict, saving nothing, if
-  any of those rows holds other members now, if a named model is in a row not
-  listed, or if the change would move a model it does not name other than one
-  joining or leaving the row named after it. The Usage page sends it with
-  every change, an Undo included.
+  any of those rows holds other members now or a named model is in a row not
+  listed (checked before any rule), or if the planned change would move a
+  model it does not name, other than a row's namesake leaving as its row
+  dissolves (a namesake that would join is refused; a change that means it to
+  join names it). The Usage page sends it with every change, an Undo
+  included. Ids are trimmed with Rust's rule (Unicode White_Space) on both
+  sides.
 - **Report.** Only a `GetUsage` with `merge_models: true` merges, and only its
   model groups and series. Rows are mapped before anything is summed, so a
   merged row's `tps` and `ttft_ms` are means over every member's turns, and
@@ -187,10 +190,13 @@ was named.
   unmerging offer Undo, bound to the machine like a hide. Custom prices stay
   per exact id, and a "custom price" marker shows when any member has one.
   Undo sends the inverse of what the daemon said changed, on condition every
-  row it touches still holds what the change left there. When a row changed on
-  another device, the page reads the rows again and says so ("This row changed
-  on another device; check it and try again"); a merge or rename dialog whose
-  row changes while it is open closes the same way. Rows, the merge dialog and
+  row it touches still holds what the change left there. When a row changed
+  since it was shown, the page reads the rows again and says so ("This row
+  changed since it was shown; check it and try again"); a merge or rename
+  dialog whose row changes while it is open closes the same way, and a picked
+  entry that changes while the dialog is open is unchecked and named. Merge
+  is offered only when it would change something; a rename onto another
+  row's name points at Merge with… instead. Rows, the merge dialog and
   every action take their members from the report's `merged`, with ids
   compared trimmed; a report whose merges differ from the prices' makes the
   page read the prices again, and switching machines drops the report so no

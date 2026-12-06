@@ -4897,11 +4897,23 @@ on its own. People wanted to count them as one row.
   merge, rename, unmerge, removal and Undo, `seen_rows`: each row it touches (the target, every
   existing row picked, the row it lands in) with the members it showed. Under the save lock the
   daemon saves nothing, and answers with a conflict, if any of those rows holds other members now
-  (namesakes included), if a named model is in a row not listed, or if the plan would move a model
-  the change does not name other than one joining or leaving the row named after it. So no change
-  can empty, split or dissolve a row through a member another device added. The page then reads
-  the rows again and says the row changed on another device. Per-model conditions were rejected:
-  an Undo that checked only its own models still dissolved a row another device had added to.
+  (namesakes included) or if a named model is in a row not listed; these are checked before any
+  rule, so a stale view is told so rather than given a rule error about rows it never saw. After
+  planning, the change may move only the models it names, besides a row's namesake leaving as its
+  row dissolves: a namesake that would join (one that started running since) is refused, so an
+  Undo does exactly its recorded inverse, and the page names a namesake it means to join. So no
+  change can empty, split or dissolve a row through a member it did not see. The page then reads
+  the rows again and says "This row changed since it was shown" (the change may come from this
+  machine, a namesake running for the first time). Per-model conditions were rejected: an Undo
+  that checked only its own models still dissolved a row another device had added to.
+  Unconditional requests (older clients) keep the plain rules, namesake join included.
+- **The dialog sends only what the person saw.** Each checked entry is pinned to the members it
+  had when it was checked; if a later report changes or removes it, even filtered out of view, it
+  is unchecked and named ("X changed; check it again"), and `seen_rows` carries the pinned
+  memberships. Merge is offered only when it would change something, and a rename onto a name
+  another row already has is refused in favour of Merge with…. Ids are trimmed with the daemon's
+  own rule (Unicode White_Space, which keeps U+FEFF and strips U+0085, unlike JavaScript's
+  `trim()`).
 - **Undo is exactly what the change did.** The answer (`UsageModelMerges`) carries, for every
   model whose row changed, its row before and after, computed and read under the same lock as the
   save, rules' side effects included. Undo sends the inverse, conditional on every row it touches

@@ -1316,7 +1316,7 @@ describe("merged models", () => {
       if (body.type === "set_usage_model_merges") {
         throw new ReinRequestError({
           code: "conflict",
-          message: "the row X changed on another device since; nothing was changed",
+          message: "the row X changed since it was shown; nothing was changed",
           hint: null,
         });
       }
@@ -1325,7 +1325,7 @@ describe("merged models", () => {
         : { type: "usage_prices", prices: prices({}) };
     });
     const result = await setModelMerges({ a: null }, { seenRows: { X: ["a", "b"] } });
-    expect(result).toMatchObject({ ok: false, changedElsewhere: true });
+    expect(result).toMatchObject({ ok: false, changedSince: true });
     const asked = request.mock.calls.map(([body]) => body.type);
     expect(asked).toContain("get_usage");
     expect(asked).toContain("get_usage_prices");

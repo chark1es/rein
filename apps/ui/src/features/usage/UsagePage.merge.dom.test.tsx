@@ -29,7 +29,7 @@ vi.mock("@/lib/store/appStore", () => ({
         const { ReinRequestError } = await import("@/lib/client/errors");
         throw new ReinRequestError({
           code: "conflict",
-          message: "the row changed on another device since; nothing was changed",
+          message: "the row changed since it was shown; nothing was changed",
           hint: null,
         });
       }
@@ -334,6 +334,31 @@ describe("a merged row", () => {
     });
   });
 
+  it("will not rename a row onto another row's name", async () => {
+    const both = { ...merged, [GO]: "Go", "gpt-6": "Go" };
+    mock.responses.get_usage = {
+      type: "usage_report",
+      report: {
+        ...report,
+        groups: [report.groups[0], { key: "Go", totals: totals({ cost_micros: 30 }) }],
+        merged: both,
+      },
+    };
+    mock.responses.get_usage_prices = { type: "usage_prices", prices: { ...prices, merged: both } };
+    render(<UsagePage />);
+    await screen.findAllByText(OPUS);
+    openMenu(screen.getByRole("button", { name: `Actions for ${OPUS}` }));
+    await pick("Rename…");
+    const dialog = await screen.findByRole("dialog", { name: "Rename row" });
+    fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "Go" } });
+    expect(within(dialog).getByRole("button", { name: "Save" }).hasAttribute("disabled")).toBe(
+      true,
+    );
+    expect(
+      within(dialog).getByText("Another row is already called Go. Use Merge with… to join them."),
+    ).toBeTruthy();
+  });
+
   it("closes the rename when the row changes on another device while it is open", async () => {
     render(<UsagePage />);
     await screen.findAllByText(OPUS);
@@ -349,7 +374,7 @@ describe("a merged row", () => {
     await act(async () => loadUsage({ quiet: true }));
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Rename row" })).toBeNull());
     expect(toasts.pushed.map((toast) => toast.title)).toContain(
-      "This row changed on another device; check it and try again.",
+      "This row changed since it was shown; check it and try again.",
     );
     expect(merges()).toEqual([]);
   });
@@ -455,13 +480,74 @@ describe("the merge dialog", () => {
     );
   });
 
+  it("unchecks a picked row that changed out of view, and never sends what was not seen", async () => {
+    const dialog = await openFrom("gpt-6");
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: OPUS }));
+    // Filter the picked row out of view.
+    fireEvent.change(within(dialog).getByRole("searchbox", { name: "Filter models" }), {
+      target: { value: "gpt" },
+    });
+    // Another device adds the opencode id to that row; a refresh lands.
+    mock.responses.get_usage = {
+      type: "usage_report",
+      report: { ...report, merged: { ...merged, [GO]: OPUS } },
+    };
+    await act(async () => loadUsage({ quiet: true }));
+    expect(within(dialog).getByRole("alert").textContent).toBe(`${OPUS} changed; check it again.`);
+    const merge = within(dialog).getByRole("button", { name: "Merge" });
+    expect(merge.hasAttribute("disabled")).toBe(true);
+    await act(async () => fireEvent.click(merge));
+    expect(merges()).toEqual([]);
+    fireEvent.change(within(dialog).getByRole("searchbox", { name: "Filter models" }), {
+      target: { value: "" },
+    });
+    expect(within(dialog).getByRole("checkbox", { name: OPUS }).getAttribute("aria-checked")).toBe(
+      "false",
+    );
+    // Checked again, it is the row as shown now.
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: OPUS }));
+    fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: OPUS } });
+    await act(async () => fireEvent.click(within(dialog).getByRole("button", { name: "Merge" })));
+    expect(merges()).toEqual([
+      {
+        type: "set_usage_model_merges",
+        changes: { "gpt-6": OPUS, [OPUS]: OPUS, [PROXY]: OPUS, [GO]: OPUS },
+        seen_rows: { [OPUS]: [OPUS, PROXY, GO] },
+      },
+    ]);
+  });
+
+  it("offers no Merge that would change nothing", async () => {
+    const dialog = await openFrom(OPUS);
+    const merge = within(dialog).getByRole("button", { name: "Merge" });
+    // The row alone, under its own name, is already what Merge would make.
+    expect(merge.hasAttribute("disabled")).toBe(true);
+    fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "Opus" } });
+    expect(merge.hasAttribute("disabled")).toBe(false);
+  });
+
+  it("names a model on its own that the row is named after", async () => {
+    const dialog = await openFrom(GO);
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: OPUS }));
+    fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "gpt-6" } });
+    await act(async () => fireEvent.click(within(dialog).getByRole("button", { name: "Merge" })));
+    // gpt-6 would join a row named after it; the change says so.
+    expect(merges()).toEqual([
+      {
+        type: "set_usage_model_merges",
+        changes: { [GO]: "gpt-6", [OPUS]: "gpt-6", [PROXY]: "gpt-6", "gpt-6": "gpt-6" },
+        seen_rows: { [OPUS]: [OPUS, PROXY], "gpt-6": [] },
+      },
+    ]);
+  });
+
   it("says in place when a row changed on another device before it was saved", async () => {
     mock.conflicting.add("set_usage_model_merges");
     const dialog = await openFrom(GO);
     fireEvent.click(within(dialog).getByRole("checkbox", { name: OPUS }));
     await act(async () => fireEvent.click(within(dialog).getByRole("button", { name: "Merge" })));
     expect(within(dialog).getByRole("alert").textContent).toBe(
-      "This row changed on another device; check it and try again.",
+      "This row changed since it was shown; check it and try again.",
     );
     // The rows and merges are read again for the next try.
     expect(mock.requests.filter((body) => body.type === "get_usage_prices").length).toBeGreaterThan(
@@ -486,6 +572,19 @@ describe("the merge dialog", () => {
       .getAllByRole("checkbox")
       .map((box) => box.getAttribute("aria-label"));
     expect(names).toEqual([OPUS, "gpt-6", GO]);
+  });
+
+  it("keeps an id the daemon does not trim apart from the one without it", async () => {
+    mock.responses.get_usage_prices = {
+      type: "usage_prices",
+      prices: { ...prices, models: [...prices.models, { model: "\uFEFFgpt-6", builtin: null }] },
+    };
+    const dialog = await openFrom("gpt-6");
+    const names = within(dialog)
+      .getAllByRole("checkbox")
+      .map((box) => box.getAttribute("aria-label"));
+    expect(names).toContain("gpt-6");
+    expect(names).toContain("\uFEFFgpt-6");
   });
 
   it("filters the list and shows the daemon's refusal in place", async () => {

@@ -22,6 +22,7 @@ import type {
 } from "@/gen";
 import { clientSource, toProtoError } from "@/lib/client/errors";
 import { onAccountLimitsFrame, onProxyFrame, onUsageFrame } from "@/lib/client/frames";
+import { trimModelId } from "@/lib/model-id";
 import {
   applyLimitObservation,
   applyResumeSchedule,
@@ -667,10 +668,10 @@ export function hiddenModels(
 ): ReadonlySet<string> {
   // Ids trimmed, as the daemon saves them: a ledger id with stray spaces
   // still matches its hidden entry (custom prices match the same way).
-  const hidden = new Set((prices?.hidden ?? []).map((model) => model.trim()));
+  const hidden = new Set((prices?.hidden ?? []).map((model) => trimModelId(model)));
   for (const [model, hide] of Object.entries(pending)) {
-    if (hide) hidden.add(model.trim());
-    else hidden.delete(model.trim());
+    if (hide) hidden.add(trimModelId(model));
+    else hidden.delete(trimModelId(model));
   }
   return hidden;
 }
@@ -783,8 +784,9 @@ export function isRowHidden(
   members: readonly string[] | undefined,
   hidden: ReadonlySet<string>,
 ): boolean {
-  if (members && members.length > 1) return members.every((model) => hidden.has(model.trim()));
-  return hidden.has(key.trim());
+  if (members && members.length > 1)
+    return members.every((model) => hidden.has(trimModelId(model)));
+  return hidden.has(trimModelId(key));
 }
 
 /**
@@ -818,7 +820,7 @@ export async function setModelMerges(
   } = {},
 ): Promise<
   | { ok: true; generation: number; changed: MergeDelta; merged: Record<string, string> }
-  | { ok: false; error: ProtoError | null; changedElsewhere?: boolean }
+  | { ok: false; error: ProtoError | null; changedSince?: boolean }
 > {
   if (options.generation !== undefined && options.generation !== clientGeneration) {
     return { ok: false, error: null };
@@ -857,12 +859,12 @@ export async function setModelMerges(
     const proto = toProtoError(error);
     // A row the change was built from changed on another device: read the
     // rows and merges again, so the next try starts from what is there.
-    const changedElsewhere = proto.code === "conflict";
-    if (changedElsewhere) {
+    const changedSince = proto.code === "conflict";
+    if (changedSince) {
       void loadUsage({ quiet: true });
       void loadPrices();
     }
-    return { ok: false, error: proto, changedElsewhere };
+    return { ok: false, error: proto, changedSince };
   }
 }
 
@@ -874,17 +876,20 @@ export type SeenRows = Record<string, string[]>;
  * compares them (empty when there is no such row).
  */
 export function rowMembers(merged: ModelMerges | undefined, row: string): string[] {
-  const name = row.trim();
+  const name = trimModelId(row);
   return Object.entries(merged ?? {})
-    .filter(([, value]) => value?.trim() === name)
-    .map(([model]) => model.trim())
+    .filter(([, value]) => value !== undefined && trimModelId(value) === name)
+    .map(([model]) => trimModelId(model))
     .sort();
 }
 
 /** `rows`, each with the members `merged` shows in it: the condition a change carries. */
 export function seenRows(merged: ModelMerges | undefined, rows: Iterable<string>): SeenRows {
   return Object.fromEntries(
-    [...new Set([...rows].map((row) => row.trim()))].map((row) => [row, rowMembers(merged, row)]),
+    [...new Set([...rows].map((row) => trimModelId(row)))].map((row) => [
+      row,
+      rowMembers(merged, row),
+    ]),
   );
 }
 
