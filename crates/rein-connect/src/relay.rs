@@ -1454,6 +1454,13 @@ async fn upgrade_inner(
     }))
 }
 
+/// The current time at the precision Postgres stores (microseconds), so a
+/// time the relay pushes equals the one `/v1/machines` later reads back.
+fn stored_now() -> DateTime<Utc> {
+    use chrono::SubsecRound as _;
+    Utc::now().trunc_subsecs(6)
+}
+
 /// Why a relay socket ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SocketEnd {
@@ -1638,7 +1645,7 @@ where
             idle: Box::pin(tokio::time::sleep_until(now + liveness.idle_timeout)),
             heartbeat,
             liveness,
-            last_inbound_at: Utc::now(),
+            last_inbound_at: stored_now(),
         }
     }
 
@@ -1670,7 +1677,7 @@ where
                 Step::Heartbeat => return Inbound::Heartbeat,
                 Step::Message(None) => return Inbound::End(SocketEnd::Closed),
                 Step::Message(Some(message)) => {
-                    self.last_inbound_at = Utc::now();
+                    self.last_inbound_at = stored_now();
                     self.idle
                         .as_mut()
                         .reset(Instant::now() + self.liveness.idle_timeout);
@@ -1724,7 +1731,7 @@ where
         state.config.relay_queue_depth,
     );
     let overloaded = tx.overloaded();
-    let connected_at = Utc::now();
+    let connected_at = stored_now();
     let generation = state
         .relay
         .register(Peer {
@@ -3578,7 +3585,7 @@ mod tests {
         let (watcher, mut watcher_rx) = peer(Uuid::now_v7(), user, None, 16);
         state.relay.register(watcher).await;
 
-        let before_connect = Utc::now();
+        let before_connect = stored_now();
         let (socket, task) = spawn_peer(&state, daemon);
         let online = next_presence(&mut watcher_rx).await;
         assert!(online.online);
@@ -3591,7 +3598,7 @@ mod tests {
         });
 
         tokio::time::sleep(Duration::from_secs(10)).await;
-        let before = Utc::now();
+        let before = stored_now();
         socket
             .inbound
             .unbounded_send(Ok(Message::Pong(Default::default())))
