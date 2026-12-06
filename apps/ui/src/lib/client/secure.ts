@@ -14,6 +14,7 @@ import {
 } from "@/lib/platform/secrets";
 
 import { type ClientErrorSource, clientProto, clientSource, ReinRequestError } from "./errors";
+import { emitRelayPresence } from "./relayPresence";
 import type { Transport, TransportContext, TransportFactory, TransportHandlers } from "./types";
 import { loadTransportWasm } from "./wasm";
 
@@ -618,6 +619,11 @@ export class SecureTransport implements Transport {
         kind: "relayError",
         message: event.error?.hint ?? event.error?.message ?? undefined,
       });
+      return;
+    }
+    if (event.type === "presence") {
+      // A daemon of this account came or went; the machine list wants it.
+      emitRelayPresence((event as { presence?: unknown }).presence);
       return;
     }
     if (event.type !== "frame" || !event.frame) return;
