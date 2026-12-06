@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use rein_memory::project::ProjectIdentity;
+use rein_memory::project::{ProjectIdentity, Unresolved};
 use rein_memory::retrieve::{Ranked, assemble, search};
 use rein_memory::store::{
     Change, DeleteScope, Feedback, InjectionRecord, NewMemory, Review, WriteAuthority, WriteOutcome,
@@ -29,8 +29,10 @@ use rein_protocol::{
 use tokio::sync::{Notify, broadcast};
 use tokio::task::JoinHandle;
 
-use super::inject::{MemoryContextRequest, MemoryContextSource, PreparedEntry, PreparedMemory};
-use super::scope::ProjectResolver;
+use super::inject::{
+    MEMORY_DEADLINE, MemoryContextRequest, MemoryContextSource, PreparedEntry, PreparedMemory,
+};
+use super::scope::{ProjectResolver, RESOLVE_WAIT};
 use super::settings::MemorySettingsStore;
 use crate::projects::ProjectService;
 use crate::threads::ThreadManager;
@@ -273,6 +275,20 @@ impl MemoryService {
     #[doc(hidden)]
     pub fn hold_project_resolution_for_tests(&self, hold: bool) {
         self.resolver.hold_for_tests(hold);
+    }
+
+    /// Makes memory run `program` instead of `git` to establish projects
+    /// (tests use one that hangs).
+    #[doc(hidden)]
+    pub fn use_git_for_project_tests(&self, program: std::path::PathBuf) {
+        self.resolver.use_git_for_tests(program);
+    }
+
+    /// How many git probes started while the resolver held one of its
+    /// locks: always zero.
+    #[doc(hidden)]
+    pub fn project_probes_under_lock_for_tests(&self) -> u64 {
+        self.resolver.probes_under_lock_for_tests()
     }
 
     /// Turns memory off when the next prompt asks for its block: what a
@@ -640,8 +656,7 @@ impl MemoryService {
             .into_iter()
             .find(|project| project.id == project_id)
             .ok_or_else(|| MemoryError::Invalid(format!("no registered project {project_id}")))?;
-        self.resolver
-            .resolve(&project.path)
+        self.workspace_project(&project.path)
             .await
             .map(|identity| identity.key.clone())
             .ok_or_else(|| MemoryError::Store("could not resolve that project".into()))
@@ -1168,7 +1183,31 @@ impl MemoryService {
             root_workspace = meta.workspace_path.clone();
             current = meta.parent_thread_id;
         }
-        self.resolver.resolve(&root_workspace).await
+        self.workspace_project(&root_workspace).await
+    }
+
+    /// A workspace's project for one use, asked of git within
+    /// [`RESOLVE_WAIT`] (a turn's own deadline cuts it shorter). A use that
+    /// cannot establish it is counted and goes without memory.
+    async fn workspace_project(&self, workspace: &str) -> Option<Arc<ProjectIdentity>> {
+        let deadline = tokio::time::Instant::now() + RESOLVE_WAIT;
+        match self.resolver.resolve(workspace, deadline).await {
+            Ok(identity) => Some(identity),
+            Err(why) => {
+                self.note_unresolved(why);
+                None
+            }
+        }
+    }
+
+    /// Counts a use that went without memory because its project could not
+    /// be established: a timeout as a timeout, anything else as a failure.
+    fn note_unresolved(&self, why: Unresolved) {
+        match why {
+            Unresolved::TimedOut => self.counters.timeouts.fetch_add(1, Ordering::Relaxed),
+            Unresolved::Failed(_) => self.counters.failures.fetch_add(1, Ordering::Relaxed),
+        };
+        self.note_error(format!("memory could not establish a project: {why}"));
     }
 
     /// What a harness token bound to `thread_id` may reach, or `None` when
@@ -1824,14 +1863,33 @@ impl MemoryContextSource for MemoryService {
         }
     }
 
-    fn still_valid(&self, prepared: &PreparedMemory) -> bool {
-        let settings = self.settings.get();
-        settings.enabled
-            && settings.automatic_retrieval
-            && self.epoch.load(Ordering::SeqCst) == prepared.settings_epoch
-            && self.store.generation() == prepared.store_generation
-            // The checkout it was read for is still the one at that path.
-            && prepared.project.still_current()
+    async fn still_valid(&self, prepared: &PreparedMemory) -> bool {
+        let unchanged = || {
+            let settings = self.settings.get();
+            settings.enabled
+                && settings.automatic_retrieval
+                && self.epoch.load(Ordering::SeqCst) == prepared.settings_epoch
+                && self.store.generation() == prepared.store_generation
+        };
+        if !unchanged() {
+            return false;
+        }
+        // Git is asked again, within the check's own deadline, and must
+        // describe the checkout the block was read for: same top level, git
+        // and common dir, anchor, HEAD commit and shallowness.
+        let deadline = tokio::time::Instant::now() + MEMORY_DEADLINE;
+        match self
+            .resolver
+            .still_current(&prepared.project, deadline)
+            .await
+        {
+            // Settings or memory could have changed while git ran.
+            Ok(current) => current && unchanged(),
+            Err(why) => {
+                self.note_unresolved(why);
+                false
+            }
+        }
     }
 
     fn delivered(&self, prepared: PreparedMemory, turn_id: Option<TurnId>) {

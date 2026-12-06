@@ -79,9 +79,10 @@ pub struct PreparedMemory {
     /// thread or project switch, retention, an agent's write) moves it on.
     /// A block read under an older epoch or generation is not sent.
     pub store_generation: u64,
-    /// The project it was read for, with the fingerprint that project was
-    /// resolved from: a checkout replaced (or `HEAD` moved) since then means
-    /// the block is not sent.
+    /// The project it was read for, with what git said about the workspace
+    /// then: git answering differently at the pre-send check (the checkout
+    /// replaced, a nearer repository, `HEAD` moved) means the block is not
+    /// sent.
     pub project: Arc<ProjectIdentity>,
     /// The `<rein_memory>` block.
     pub block: String,
@@ -106,9 +107,10 @@ pub trait MemoryContextSource: Send + Sync {
 
     /// Whether a prepared block may still be sent, checked at the moment
     /// it is handed to the harness: memory is on, nothing that decides who
-    /// gets memory changed since it was read, and the workspace is still the
-    /// checkout its project was resolved from.
-    fn still_valid(&self, prepared: &PreparedMemory) -> bool;
+    /// gets memory changed since it was read, and git, asked again, still
+    /// describes the checkout its project was resolved from. Bounded by its
+    /// own [`MEMORY_DEADLINE`]; a check that cannot finish answers `false`.
+    async fn still_valid(&self, prepared: &PreparedMemory) -> bool;
 
     /// Records a block the harness took. Called only after the write (or
     /// the session start) succeeded, so the audit and the session's dedupe

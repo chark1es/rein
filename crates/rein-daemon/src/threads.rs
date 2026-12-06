@@ -14305,13 +14305,17 @@ impl Inner {
                 .await
                 {
                     // Re-checked as the block is handed over: memory turned
-                    // off (or a thread or project excluded) while it was
-                    // read means it is not sent.
-                    Ok(Some(prepared)) if source.still_valid(&prepared) => {
-                        spec.session_instructions = Some(prepared.block.clone());
-                        Some(prepared)
+                    // off (or a thread or project excluded, or the checkout
+                    // changed) while it was read means it is not sent.
+                    Ok(Some(prepared)) => {
+                        if source.still_valid(&prepared).await {
+                            spec.session_instructions = Some(prepared.block.clone());
+                            Some(prepared)
+                        } else {
+                            None
+                        }
                     }
-                    Ok(_) => None,
+                    Ok(None) => None,
                     Err(_) => {
                         source.note_timeout();
                         None
@@ -15831,12 +15835,12 @@ impl Inner {
                 .clone()
                 .filter(|native| native.generation == generation)
         };
-        if let Some(native) = &native
-            && !self
-                .memory
-                .get()
-                .is_some_and(|source| source.still_valid(native))
-        {
+        let native_stale = match (&native, self.memory.get()) {
+            (Some(native), Some(source)) => !source.still_valid(native).await,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if native_stale {
             drop(write_ticket);
             self.replace_stale_native_session(handle, dispatch, generation, guard)
                 .await;
@@ -15858,13 +15862,14 @@ impl Inner {
         // and memory is still on for it: Labs, the thread switch, the
         // project's exclusion and any delete since are re-checked now.
         let mut input = dispatch.input();
-        let memory = memory.filter(|prepared| {
-            prepared.generation == generation
-                && self
-                    .memory
-                    .get()
-                    .is_some_and(|source| source.still_valid(prepared))
-        });
+        let memory = match (memory, self.memory.get()) {
+            (Some(prepared), Some(source))
+                if prepared.generation == generation && source.still_valid(&prepared).await =>
+            {
+                Some(prepared)
+            }
+            _ => None,
+        };
         if let Some(prepared) = &memory {
             input.text = rein_memory::render::with_prompt(&prepared.block, &input.text);
         }

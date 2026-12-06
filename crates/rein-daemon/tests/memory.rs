@@ -1153,6 +1153,59 @@ async fn a_slow_or_failing_memory_store_leaves_the_turn_untouched() {
     daemon.stop().await;
 }
 
+/// A git that never answers is killed at the turn's deadline: the prompt
+/// goes out exactly as written, the miss is counted, and the next turn with
+/// a working git gets memory again.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_hung_git_leaves_the_turn_untouched_and_is_counted() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    client.enable().await;
+    client
+        .create_memory(global_draft("Prefers terse answers"))
+        .await;
+    let work = repo("hung");
+    let thread = client
+        .thread(&daemon.host, work.path(), HarnessKind::Codex, "warm")
+        .await;
+    assert!(daemon.fakes.codex_prompts.get()[0].contains("<rein_memory>"));
+    let before = memory_stats(&mut client).await;
+
+    let bin = tempfile::tempdir().unwrap();
+    let hung = bin.path().join("git");
+    std::fs::write(&hung, "#!/bin/sh\nexec sleep 30\n").unwrap();
+    std::fs::set_permissions(&hung, std::fs::Permissions::from_mode(0o755)).unwrap();
+    daemon.memory.use_git_for_project_tests(hung);
+    // A new memory, so the prompt would otherwise carry a block.
+    client
+        .create_memory(global_draft("Hung git keyword note"))
+        .await;
+    let started = Instant::now();
+    client.send_message(&thread, "Hung git keyword").await;
+    let took = started.elapsed();
+    assert_eq!(daemon.fakes.codex_prompts.get()[1], "Hung git keyword");
+    let stats = memory_stats(&mut client).await;
+    // Measured on the memory path: exactly the retrieval was abandoned at
+    // its deadline (the pre-send check never ran without a block). The wall
+    // clock only proves the turn did not wait for the 30 s git.
+    assert!(
+        stats.injection_timeouts > before.injection_timeouts,
+        "{stats:?}"
+    );
+    assert!(took < Duration::from_secs(20), "{took:?}");
+    assert_eq!(daemon.memory.project_probes_under_lock_for_tests(), 0);
+
+    daemon
+        .memory
+        .use_git_for_project_tests(PathBuf::from("git"));
+    client.send_message(&thread, "Hung git keyword again").await;
+    assert!(daemon.fakes.codex_prompts.get()[2].contains("<rein_memory>"));
+    daemon.stop().await;
+}
+
 #[tokio::test]
 async fn memory_survives_a_restart_and_a_restarted_session_gets_core_again() {
     let dir = tempfile::tempdir().unwrap();
