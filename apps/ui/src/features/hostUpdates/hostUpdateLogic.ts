@@ -60,6 +60,11 @@ export type FleetMachine = {
   online: boolean;
   /** Its main host is switched off for the account. */
   turnedOff: boolean;
+  /**
+   * This device may open a session to it (it compared the machine's code);
+   * `true` while that is not known.
+   */
+  paired: boolean;
   /** This app's own machine: its update is this app's update. */
   hostedByThisApp: boolean;
   /** What its daemon said in `hello`; `null` until a probe answered. */
@@ -128,7 +133,9 @@ export function collectUpdateTargets(
 export function skipReason(machine: FleetMachine): SkipReason | null {
   if (machine.turnedOff) return "turnedOff";
   if (machine.running) return "alreadyUpdating";
-  if (!machine.online || machine.unreachable) return "offline";
+  if (!machine.online) return "offline";
+  if (!machine.paired) return "noPermission";
+  if (machine.unreachable) return "offline";
   const probe = machine.probe;
   if (probe === null) return "loading";
   const selfUpdate = probe.selfUpdate;

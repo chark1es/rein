@@ -29,6 +29,7 @@ function machine(overrides: Partial<FleetMachine> = {}): FleetMachine {
     name: "orion",
     online: true,
     turnedOff: false,
+    paired: true,
     hostedByThisApp: false,
     probe: { version: "2.1.0", selfUpdate: updatable },
     unreachable: false,
@@ -78,6 +79,7 @@ describe("collectUpdateTargets", () => {
     const cases: Array<[Partial<FleetMachine>, string]> = [
       [{ turnedOff: true }, "turnedOff"],
       [{ online: false }, "offline"],
+      [{ paired: false }, "noPermission"],
       [{ unreachable: true }, "offline"],
       [{ running: true }, "alreadyUpdating"],
       [{ probe: null }, "loading"],

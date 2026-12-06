@@ -20,6 +20,7 @@ const app = vi.hoisted(() => ({
 
 vi.mock("@/features/remote/remoteStore", () => ({
   getRemoteState: () => remote,
+  machineVerified: () => "unknown",
   shellKind: () => "desktop",
   useRemote: () => null,
 }));

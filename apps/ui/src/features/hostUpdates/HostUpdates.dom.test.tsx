@@ -12,6 +12,7 @@ vi.mock("@/lib/store/appStore", () => ({
 }));
 vi.mock("@/features/remote/remoteStore", () => ({
   getRemoteState: () => ({ machines: [], activeMachineId: null }),
+  machineVerified: () => "unknown",
   shellKind: () => "web",
   useRemote: () => null,
 }));
@@ -39,6 +40,7 @@ function machine(overrides: Partial<FleetMachine> = {}): FleetMachine {
     name: "orion",
     online: true,
     turnedOff: false,
+    paired: true,
     hostedByThisApp: false,
     probe: { version: "2.1.0", selfUpdate: updatable },
     unreachable: false,

@@ -10,7 +10,7 @@
 
 import { useSyncExternalStore } from "react";
 import { readActiveRemote } from "@/features/remote/active";
-import { getRemoteState, shellKind } from "@/features/remote/remoteStore";
+import { getRemoteState, machineVerified, shellKind } from "@/features/remote/remoteStore";
 import { readyVersion } from "@/features/updates/appUpdateLogic";
 import { getAppUpdateView, requestAppRestart } from "@/features/updates/appUpdateStore";
 import type { MachineSummary, SelfUpdate } from "@/gen";
@@ -168,6 +168,7 @@ export function fleet(machines: ReadonlyArray<MachineSummary>): FleetMachine[] {
     name: machine.name,
     online: machine.id === active ? getAppState().connection.status === "online" : machine.online,
     turnedOff: !machineEnabled(machine),
+    paired: machine.id === active || machineVerified(getRemoteState(), machine.id) !== "no",
     hostedByThisApp: local !== null && machine.id === local,
     probe: probeFor(machine.id, active),
     unreachable: state.unreachable[machine.id] === true,
@@ -188,7 +189,12 @@ export async function probeMachines(force = false): Promise<void> {
   if (!force && state.probedAt !== null && Date.now() - state.probedAt < PROBE_FRESH_MS) return;
   const remote = getRemoteState();
   const candidates = remote.machines.filter(
-    (machine) => machine.online && machineEnabled(machine) && machine.id !== remote.activeMachineId,
+    (machine) =>
+      machine.online &&
+      machineEnabled(machine) &&
+      machine.id !== remote.activeMachineId &&
+      // A machine this device never paired with refuses the session anyway.
+      machineVerified(remote, machine.id) !== "no",
   );
   patch({ probing: true });
   const opener = await sessionOpener();
