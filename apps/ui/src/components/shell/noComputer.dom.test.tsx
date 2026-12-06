@@ -53,6 +53,9 @@ describe("a phone with no computer (ADR-083)", () => {
     render(<AppShell />);
     expect(screen.getByRole("heading", { name: "No computer connected" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Add a computer" })).toBeTruthy();
+    // The sidebar does not call it offline either.
+    expect(screen.queryByText("Offline")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Reconnect" })).toBeNull();
   });
 
   it("is not reported as offline", () => {

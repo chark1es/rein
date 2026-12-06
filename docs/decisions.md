@@ -4706,7 +4706,8 @@ the first screen can simply be home.
   computer**. Not being paired is never an error: the offline banner stays hidden and Settings →
   Hosts reads "No computer connected" in muted text, not a red Offline. Desktop and the browser
   are unchanged; they always have a daemon. A phone app wider than the phone breakpoint (rotated,
-  or a tablet) gets the same empty state in the wide layout's main pane.
+  or a tablet) gets the same empty state in the wide layout's main pane, and its sidebar reads
+  No computer connected instead of Offline and Reconnect.
 - **Reconnecting is one quiet line.** Under home's title, from the client's own
   `ConnectionSnapshot`: "Connecting to atlas", "Reconnecting to atlas", or "Can't reach atlas"
   with Reconnect once retries stop, as T3's header reads "Reconnecting to {name}". The name is the

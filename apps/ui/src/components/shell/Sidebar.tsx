@@ -485,7 +485,8 @@ function SidebarFooter({
 }) {
   const { t } = useTranslation("sidebar");
   const [popoverOpen, setPopoverOpen] = useState(false);
-  const hostLine = hostStatus({ loading, offline, rows });
+  const noComputer = useApp((state) => state.noComputer);
+  const hostLine = hostStatus({ loading, offline, rows, noComputer });
 
   return (
     <div className="q-side-ft">
@@ -618,6 +619,8 @@ function ThreadsSidebar() {
   const selectedId = useApp((state) => state.ui.selectedThreadId);
   const layout = useApp((state) => state.ui.layout);
   const connection = useApp((state) => state.connection);
+  // A phone with no computer is not offline (ADR-083).
+  const noComputer = useApp((state) => state.noComputer);
   const state = useApp((s) => s);
   const settings = useThreadSettings();
   // Advances the moment a snooze wakes, so the thread leaves Snoozed on time.
@@ -710,7 +713,7 @@ function ThreadsSidebar() {
         </button>
       </div>
 
-      {connection.status === "offline" && !error ? (
+      {connection.status === "offline" && !error && !noComputer ? (
         <OfflineNotice
           connection={connection}
           remoteName={stored?.machineName ?? null}
