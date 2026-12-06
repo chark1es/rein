@@ -74,8 +74,8 @@ pub enum PriceError {
     /// The ledger could not save them.
     #[error(transparent)]
     Store(#[from] StoreError),
-    /// A row the change was built from changed since (another device);
-    /// nothing was saved.
+    /// A row the change was built from changed since it was shown; nothing
+    /// was saved.
     #[error("{0}")]
     Changed(String),
 }
@@ -364,6 +364,7 @@ impl MeterHub {
                     builtin: prices
                         .builtin_price(&model)
                         .map(|price| price.to_override()),
+                    ran: ran.contains(model.trim()),
                     model,
                 })
                 .collect(),
@@ -1297,6 +1298,22 @@ mod tests {
             reopened.set_hidden_models(blank).await,
             Err(PriceError::Invalid(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn the_model_list_says_which_models_ran() {
+        let hub = MeterHub::in_memory().await.expect("hub");
+        record_model(&hub, "r1", "ran", 1.0).await;
+        hub.set_hidden_models(BTreeMap::from([("only-hidden".to_owned(), true)]))
+            .await
+            .expect("hide");
+        let prices = hub.usage_prices(true).await.expect("prices");
+        let ran: Vec<(&str, bool)> = prices
+            .models
+            .iter()
+            .map(|model| (model.model.as_str(), model.ran))
+            .collect();
+        assert_eq!(ran, [("only-hidden", false), ("ran", true)]);
     }
 
     #[tokio::test]

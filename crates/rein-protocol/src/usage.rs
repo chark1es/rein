@@ -590,6 +590,13 @@ pub struct UsagePriceModel {
     pub model: String,
     /// What the built-in table charges for it, when it knows the model.
     pub builtin: Option<ModelPriceOverride>,
+    /// Whether the ledger has turns for it (its id trimmed), as opposed to a
+    /// model listed only for its custom price, hidden or merged setting. The
+    /// merge rules join only a model that ran to a row named after it.
+    /// `false` from a daemon that predates it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub ran: bool,
 }
 
 /// This machine's custom model prices.

@@ -157,6 +157,16 @@ pub struct UsageFilter {
     pub machine: Option<String>,
 }
 
+/// The test hook that pauses a merge save between its read and its writes.
+type MergeSavePause = std::sync::Arc<
+    std::sync::Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
+>;
+
 /// SQLite ledger handle.
 #[derive(Clone, Debug)]
 pub struct MeterStore {
@@ -178,6 +188,10 @@ pub struct MeterStore {
     /// Test-only: how many `limits` reads were attempted, so a test can prove
     /// the retry actually ran.
     limit_reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Test-only: pauses the next merge save between its read and its writes
+    /// (it says so on the first channel and waits on the second), so a test
+    /// can record a turn on another connection in between.
+    merge_save_pause: MergeSavePause,
 }
 
 impl MeterStore {
@@ -213,6 +227,7 @@ impl MeterStore {
             pool,
             fail_schedule_finish: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fail_limit_reads: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            merge_save_pause: MergeSavePause::default(),
             fail_schedule_reads: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             fail_schedule_queries: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             limit_reads: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -231,6 +246,35 @@ impl MeterStore {
     pub fn fail_schedule_finish_for_tests(&self) {
         self.fail_schedule_finish
             .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Begins a transaction that writes, taking the write lock at once.
+    ///
+    /// A deferred transaction that reads first holds a snapshot; if a turn is
+    /// recorded on another connection before its first write, SQLite cannot
+    /// upgrade that snapshot and the save fails with "database is locked"
+    /// (`SQLITE_BUSY_SNAPSHOT`). `BEGIN IMMEDIATE` waits for the lock instead,
+    /// so a settings save never loses to a turn being recorded.
+    async fn begin_write(&self) -> Result<sqlx::Transaction<'static, sqlx::Sqlite>, StoreError> {
+        Ok(self.pool.begin_with("BEGIN IMMEDIATE").await?)
+    }
+
+    /// Pauses the next merge save after its read until `go` answers, saying so
+    /// on `read`.
+    ///
+    /// Test hook: proves a turn recorded on another connection between the
+    /// read and the writes does not make the save fail. Nothing in production
+    /// calls this.
+    #[doc(hidden)]
+    pub fn pause_next_merge_save_for_tests(
+        &self,
+        read: tokio::sync::oneshot::Sender<()>,
+        go: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        *self
+            .merge_save_pause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((read, go));
     }
 
     /// Makes the next `count` [`Self::limits`] reads fail.
@@ -526,7 +570,7 @@ impl MeterStore {
         &self,
         changes: &std::collections::BTreeMap<String, Option<rein_protocol::ModelPriceOverride>>,
     ) -> Result<(), StoreError> {
-        let mut transaction = self.pool.begin().await?;
+        let mut transaction = self.begin_write().await?;
         let now = Utc::now().to_rfc3339();
         for (model, price) in changes {
             sqlx::query("INSERT OR IGNORE INTO meter_price_pending (model) VALUES (?)")
@@ -588,7 +632,7 @@ impl MeterStore {
         &self,
         changes: &std::collections::BTreeMap<String, bool>,
     ) -> Result<std::collections::BTreeSet<String>, StoreError> {
-        let mut transaction = self.pool.begin().await?;
+        let mut transaction = self.begin_write().await?;
         let now = Utc::now().to_rfc3339();
         let mut changed = std::collections::BTreeSet::new();
         for (model, hidden) in changes {
@@ -639,11 +683,20 @@ impl MeterStore {
         &self,
         merges: &std::collections::BTreeMap<String, String>,
     ) -> Result<(), StoreError> {
-        let mut transaction = self.pool.begin().await?;
+        let mut transaction = self.begin_write().await?;
         let now = Utc::now().to_rfc3339();
         let current = sqlx::query("SELECT model FROM meter_model_merges")
             .fetch_all(&mut *transaction)
             .await?;
+        let pause = self
+            .merge_save_pause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some((read, go)) = pause {
+            let _ = read.send(());
+            let _ = go.await;
+        }
         for row in current {
             let model: String = row.try_get("model")?;
             if !merges.contains_key(&model) {
@@ -1303,6 +1356,52 @@ fn harness_from_slug(slug: &str) -> Option<HarnessKind> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_turn_recorded_during_a_merge_save_does_not_lock_it_out() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = MeterStore::connect(dir.path().join("meter.db"))
+            .await
+            .expect("store");
+        let (read_tx, read_rx) = tokio::sync::oneshot::channel();
+        let (go_tx, go_rx) = tokio::sync::oneshot::channel();
+        store.pause_next_merge_save_for_tests(read_tx, go_rx);
+        let saving = {
+            let store = store.clone();
+            tokio::spawn(async move {
+                let merges = std::collections::BTreeMap::from([
+                    ("a".to_owned(), "X".to_owned()),
+                    ("b".to_owned(), "X".to_owned()),
+                ]);
+                store.replace_model_merges(&merges).await
+            })
+        };
+        read_rx.await.expect("the save read the merges");
+        // A turn finishes on another connection between the read and the
+        // writes (WAL, a pool of five).
+        let recording = {
+            let store = store.clone();
+            tokio::spawn(async move {
+                store
+                    .insert_row(&row("turn-1", UsageProvenance::SelfMetered))
+                    .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        go_tx.send(()).expect("resume the save");
+        saving
+            .await
+            .expect("join")
+            .expect("the merge save is not locked out by the turn");
+        assert!(
+            recording
+                .await
+                .expect("join")
+                .expect("the turn is recorded")
+        );
+        assert_eq!(store.model_merges().await.expect("merges").len(), 2);
+        assert_eq!(store.all_rows().await.expect("rows").len(), 1);
+    }
 
     fn row(row_id: &str, source: UsageProvenance) -> UsageRow {
         let now = Utc::now();

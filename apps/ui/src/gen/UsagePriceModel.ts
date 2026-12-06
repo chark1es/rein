@@ -12,4 +12,11 @@ model: string,
 /**
  * What the built-in table charges for it, when it knows the model.
  */
-builtin: ModelPriceOverride | null, };
+builtin: ModelPriceOverride | null, 
+/**
+ * Whether the ledger has turns for it (its id trimmed), as opposed to a
+ * model listed only for its custom price, hidden or merged setting. The
+ * merge rules join only a model that ran to a row named after it.
+ * `false` from a daemon that predates it.
+ */
+ran?: boolean, };
