@@ -153,6 +153,7 @@
     "pin": "Fijar",
     "pinHint": "Se envía al inicio de cada sesión que puede verla",
     "secretsNote": "rein rechaza notas que contengan claves, tokens o contraseñas.",
+    "reviewUpdateNote": "Al aceptar solo cambian el título y el texto de la memoria a la que se refiere.",
     "create": "Guardar memoria",
     "acceptEdited": "Aceptar"
   },

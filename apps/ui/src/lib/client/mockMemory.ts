@@ -238,8 +238,17 @@ function seeds(): Memory[] {
  * daemon starts: Settings → Labs → Memory turns it on.
  */
 export class MockMemory {
-  /** Whether this device may change memory (a view-access device may not). */
+  /**
+   * Whether this device holds `admin`: settings, export and delete-all. The
+   * real daemon refuses those without it, and so does the mock.
+   */
   editable = true;
+  /**
+   * Whether this device holds `approve`: writing, editing, pinning,
+   * archiving, deleting and reviewing memories. A view-only device has
+   * neither flag; a normally paired one (view + approve) has only this.
+   */
+  canWrite = true;
   private settings: MemorySettings = {
     enabled: false,
     automatic_retrieval: true,
@@ -301,6 +310,7 @@ export class MockMemory {
         settings: { ...this.settings },
         projects: this.counted(),
         editable: this.editable,
+        can_write: this.canWrite,
       },
     };
   }
@@ -425,6 +435,24 @@ export class MockMemory {
         "Memory is off on this machine",
         "Turn it on in Settings → Labs → Memory.",
       );
+      return;
+    }
+    const admin = ["set_settings", "set_project_excluded", "export", "delete_all"];
+    const approve = [
+      "create",
+      "update",
+      "set_pinned",
+      "archive",
+      "restore",
+      "delete",
+      "review",
+      "set_thread_disabled",
+    ];
+    if (
+      (admin.includes(request.type) && !this.editable) ||
+      (approve.includes(request.type) && !this.canWrite)
+    ) {
+      hooks.err("forbidden", "this device's pairing does not allow that", null);
       return;
     }
     switch (request.type) {
@@ -704,6 +732,31 @@ export class MockMemory {
           };
         }
         const proposal = suggestion.proposal;
+        if (
+          proposal?.kind === "update" &&
+          decision.decision === "edit" &&
+          decision.patch.category != null
+        ) {
+          hooks.err(
+            "invalid_request",
+            "a proposed change carries only a title and a body; change the memory's other fields on the memory itself",
+            null,
+          );
+          return;
+        }
+        if (proposal?.kind === "forget") {
+          const target = this.memories.get(proposal.target);
+          if (!target || target.revision !== proposal.target_revision) {
+            hooks.err(
+              "conflict",
+              target
+                ? `“${target.title}” changed after ${this.agentName(entry)} proposed this.`
+                : "the memory this suggestion was about no longer exists; reject the suggestion",
+              null,
+            );
+            return;
+          }
+        }
         if (proposal?.kind === "update") {
           const target = this.memories.get(proposal.target);
           if (target && target.revision !== proposal.target_revision) {

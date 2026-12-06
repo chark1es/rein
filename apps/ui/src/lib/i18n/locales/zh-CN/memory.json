@@ -145,6 +145,7 @@
     "pin": "置顶",
     "pinHint": "在每个能看到它的会话开始时发送",
     "secretsNote": "rein 会拒绝包含密钥、令牌或密码的笔记。",
+    "reviewUpdateNote": "接受后只会修改所涉及记忆的标题和正文。",
     "create": "保存记忆",
     "acceptEdited": "接受"
   },

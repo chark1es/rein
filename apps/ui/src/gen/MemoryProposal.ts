@@ -32,4 +32,8 @@ target: MemoryId,
 /**
  * Why.
  */
-reason: string, };
+reason: string, 
+/**
+ * The revision of `target` the agent read.
+ */
+target_revision: number, };

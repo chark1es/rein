@@ -40,7 +40,9 @@ function scopeInput(where: string): MemoryScopeInput {
 /**
  * Writes or edits one memory. A new memory picks where it is visible and
  * what kind it is; an existing one keeps its place. `review` edits a
- * suggestion and accepts it in one step.
+ * suggestion and accepts it in one step. A suggested change to another
+ * memory carries only a title and a body, so its review offers only those:
+ * a kind picked there would have nowhere to go.
  */
 export function MemoryEditor({
   open,
@@ -102,6 +104,7 @@ export function MemoryEditor({
   const bytes = new TextEncoder().encode(body).length;
   const tooLong = bytes > BODY_MAX_BYTES;
   const valid = title.trim().length > 0 && !tooLong;
+  const proposesChange = review && memory?.proposal?.kind === "update";
 
   const submit = async () => {
     if (!valid || busy) return;
@@ -123,9 +126,9 @@ export function MemoryEditor({
         saved = await reviewMemory(memory.id, {
           decision: "edit",
           patch: {
-            title,
-            body,
-            category: category === memory.category ? null : category,
+            title: proposesChange && title === memory.title ? null : title,
+            body: proposesChange && body === memory.body ? null : body,
+            category: proposesChange || category === memory.category ? null : category,
             tags: null,
             importance: null,
             priority: null,
@@ -230,16 +233,18 @@ export function MemoryEditor({
                   />
                 </div>
               )}
-              <div className="flex flex-col gap-1">
-                <span className="q-mem-label">{t("editor.kind")}</span>
-                <ChipSelect<MemoryCategory>
-                  block
-                  label={t("editor.kind")}
-                  value={allowed.includes(category) ? category : (allowed[0] ?? "personal")}
-                  options={allowed.map((value) => ({ value, label: categoryLabel(t, value) }))}
-                  onChange={setCategory}
-                />
-              </div>
+              {proposesChange ? null : (
+                <div className="flex flex-col gap-1">
+                  <span className="q-mem-label">{t("editor.kind")}</span>
+                  <ChipSelect<MemoryCategory>
+                    block
+                    label={t("editor.kind")}
+                    value={allowed.includes(category) ? category : (allowed[0] ?? "personal")}
+                    options={allowed.map((value) => ({ value, label: categoryLabel(t, value) }))}
+                    onChange={setCategory}
+                  />
+                </div>
+              )}
             </div>
             {memory ? null : (
               <div className="q-mem-pin">
@@ -254,6 +259,7 @@ export function MemoryEditor({
                 />
               </div>
             )}
+            {proposesChange ? <p className="q-mem-fine">{t("editor.reviewUpdateNote")}</p> : null}
             <p className="q-mem-fine">{t("editor.secretsNote")}</p>
             {error ? (
               <div className="q-banner err" role="alert">

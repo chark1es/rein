@@ -126,12 +126,17 @@ export function useMemoryOn(): boolean {
 }
 
 /**
- * Whether this device may change memory. A device paired with view access
- * reads memory but the daemon refuses its changes, so write controls are not
- * shown to it at all.
+ * Whether this device may write, edit, pin, archive, delete and review
+ * memories: the daemon asks for `approve` there, which a normally paired
+ * device holds. A view-only device reads memory and is not shown write
+ * controls at all. A daemon too old to say falls back to `editable`.
+ * (Settings, export and delete-all ask for `admin`, which `editable` says;
+ * Settings → Memory reads that from the view itself.)
  */
-export function useMemoryEditable(): boolean {
-  return useMemory((value) => value.settings?.editable === true);
+export function useMemoryCanWrite(): boolean {
+  return useMemory((value) =>
+    value.settings ? (value.settings.can_write ?? value.settings.editable) === true : false,
+  );
 }
 
 /** Test seam: answer memory requests without a socket. */

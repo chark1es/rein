@@ -14,7 +14,7 @@ import {
   loadThreadMemory,
   setThreadMemoryDisabled,
   useMemory,
-  useMemoryEditable,
+  useMemoryCanWrite,
   useMemoryOn,
 } from "./store";
 
@@ -65,7 +65,7 @@ export function ThreadMemoryPanel({ threadId }: { threadId: string }) {
   const view = useMemory((state) => state.threads[threadId] ?? null);
   const error = useMemory((state) => state.threadErrors[threadId] ?? null);
   const pending = useMemory((state) => Boolean(state.pending[`thread:${threadId}`]));
-  const editable = useMemoryEditable();
+  const canWrite = useMemoryCanWrite();
 
   if (!view) {
     return error ? (
@@ -83,7 +83,7 @@ export function ThreadMemoryPanel({ threadId }: { threadId: string }) {
         <span className="ttl">{t("thread.title")}</span>
         <Switch
           checked={!view.disabled}
-          disabled={pending || !editable}
+          disabled={pending || !canWrite}
           aria-label={t("thread.use")}
           onCheckedChange={() => void setThreadMemoryDisabled(threadId, !view.disabled)}
         />

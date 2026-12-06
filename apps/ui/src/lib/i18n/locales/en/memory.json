@@ -149,6 +149,7 @@
     "pin": "Pin",
     "pinHint": "Sent at the start of every session that can see it",
     "secretsNote": "rein refuses notes that hold keys, tokens or passwords.",
+    "reviewUpdateNote": "Accepting changes only the title and body of the memory it is about.",
     "create": "Save memory",
     "acceptEdited": "Accept"
   },

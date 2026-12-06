@@ -15,6 +15,12 @@ settings: MemorySettings,
  */
 projects: Array<MemoryProject>, 
 /**
- * Whether this connection may change them (it holds `admin`).
+ * Whether this connection may change settings, export memory and
+ * delete all of it (it holds `admin`).
  */
-editable: boolean, };
+editable: boolean, 
+/**
+ * Whether this connection may write, edit, pin, archive, delete and
+ * review memories (it holds `approve`). Older daemons did not send it.
+ */
+can_write: boolean, };

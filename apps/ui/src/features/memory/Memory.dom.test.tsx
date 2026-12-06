@@ -248,6 +248,7 @@ describe("a device that can only read memory", () => {
   async function readOnly(): Promise<void> {
     await turnOn();
     backend.editable = false;
+    backend.canWrite = false;
     await act(async () => {
       await loadMemorySettings();
     });
@@ -289,6 +290,106 @@ describe("a device that can only read memory", () => {
     expect(toggle.hasAttribute("disabled") || toggle.getAttribute("aria-disabled") === "true").toBe(
       true,
     );
+  });
+});
+
+describe("a device paired to view and approve", () => {
+  // The default pairing: memories can be written and reviewed; settings,
+  // export and delete-all need admin.
+  async function viewAndApprove(): Promise<void> {
+    await turnOn();
+    backend.editable = false;
+    backend.canWrite = true;
+    await act(async () => {
+      await loadMemorySettings();
+    });
+  }
+
+  it("writes memories from the page", async () => {
+    await viewAndApprove();
+    render(<MemoryPage path="/memory" />);
+    await screen.findByRole("list", { name: "In use" });
+    expect(screen.getByRole("button", { name: "New memory" })).toBeTruthy();
+  });
+
+  it("pins, archives, edits and deletes a memory", async () => {
+    await viewAndApprove();
+    render(<MemoryPage path="/memory/mem_05" />);
+    await screen.findByRole("heading", { name: /Relay reconnects/ });
+    for (const name of ["Pin", "Archive", "Delete", "Edit"]) {
+      expect(screen.getByRole("button", { name })).toBeTruthy();
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Pin" }));
+    await waitFor(() => expect(getMemoryState().items.mem_05?.pinned).toBe(true));
+  });
+
+  it("accepts and rejects suggestions", async () => {
+    await viewAndApprove();
+    render(<MemoryPage path="/memory/mem_08" />);
+    const card = await screen.findByRole("region", { name: "Waiting for you" });
+    expect(within(card).getByRole("button", { name: "Accept" })).toBeTruthy();
+    expect(within(card).getByRole("button", { name: "Reject" })).toBeTruthy();
+    expect(card.textContent).not.toContain("This device can read memory but not change it.");
+  });
+
+  it("turns memory off for a thread", async () => {
+    await viewAndApprove();
+    render(<ThreadMemoryPanel threadId="thr_a" />);
+    await act(async () => {
+      const { loadThreadMemory } = await import("./store");
+      await loadThreadMemory("thr_a");
+    });
+    const toggle = screen.getByRole("switch", { name: "Use memory in this thread" });
+    expect(toggle.hasAttribute("disabled")).toBe(false);
+  });
+
+  it("sees settings, export and delete-all without being able to use them", async () => {
+    await viewAndApprove();
+    render(<MemorySettingsForm />);
+    expect(
+      await screen.findByText("This device can see these settings but not change them."),
+    ).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Export…" }).hasAttribute("disabled")).toBe(true);
+    expect(screen.getByRole("button", { name: "Delete all" }).hasAttribute("disabled")).toBe(true);
+  });
+});
+
+describe("an admin device", () => {
+  it("changes settings and writes memories", async () => {
+    await turnOn();
+    render(<MemorySettingsForm />);
+    const automatic = await screen.findByRole("switch", {
+      name: "Send relevant memories with each turn",
+    });
+    expect(automatic.hasAttribute("disabled")).toBe(false);
+    expect(screen.getByRole("button", { name: "Export…" }).hasAttribute("disabled")).toBe(false);
+    cleanup();
+    render(<MemoryPage path="/memory/mem_05" />);
+    await screen.findByRole("heading", { name: /Relay reconnects/ });
+    expect(screen.getByRole("button", { name: "Edit" })).toBeTruthy();
+  });
+});
+
+describe("reviewing a suggestion with edits", () => {
+  it("offers only the title and body for a proposed change", async () => {
+    await turnOn();
+    render(<MemoryPage path="/memory/mem_08" />);
+    const card = await screen.findByRole("region", { name: "Waiting for you" });
+    fireEvent.click(within(card).getByRole("button", { name: "Edit" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).queryByText("Kind")).toBeNull();
+    expect(dialog.textContent).toContain(
+      "Accepting changes only the title and body of the memory it is about.",
+    );
+  });
+
+  it("offers the kind for a new memory an agent suggested", async () => {
+    await turnOn();
+    render(<MemoryPage path="/memory/mem_07" />);
+    const card = await screen.findByRole("region", { name: "Waiting for you" });
+    fireEvent.click(within(card).getByRole("button", { name: "Edit" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getAllByText("Kind").length).toBeGreaterThan(0);
   });
 });
 

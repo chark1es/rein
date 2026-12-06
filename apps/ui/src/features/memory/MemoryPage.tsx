@@ -39,7 +39,7 @@ import {
   setMemoryQuery,
   setMemoryView,
   useMemory,
-  useMemoryEditable,
+  useMemoryCanWrite,
 } from "./store";
 
 /** The path of one memory's detail. */
@@ -112,9 +112,9 @@ function MemoryList() {
   const isPhone = useIsPhone();
   const view = useMemory((state) => state.view);
   const listLoaded = useMemory((state) => state.listLoaded);
-  const editable = useMemoryEditable();
+  const canWrite = useMemoryCanWrite();
   const [editorOpen, setEditorOpen] = useState(false);
-  const onCreate = editable ? () => setEditorOpen(true) : undefined;
+  const onCreate = canWrite ? () => setEditorOpen(true) : undefined;
 
   useEffect(() => {
     void loadMemories();
@@ -128,7 +128,7 @@ function MemoryList() {
         <PhoneLargeTitle
           title={t("title")}
           actions={
-            editable ? (
+            canWrite ? (
               <PhoneNavButton label={t("new")} onClick={() => setEditorOpen(true)}>
                 <PlusIcon className="q-icon s22" strokeWidth={1.5} aria-hidden />
               </PhoneNavButton>
@@ -160,7 +160,7 @@ function MemoryList() {
         <SearchField />
         <ScopeFilter />
         <CategoryFilter />
-        {editable ? (
+        {canWrite ? (
           <Button variant="secondary" onClick={() => setEditorOpen(true)}>
             <PlusIcon strokeWidth={1.5} aria-hidden />
             {t("new")}
