@@ -17,6 +17,11 @@ export type PendingDraftStart = {
   input: Omit<CreateThreadInput, "fromDraft" | "startId">;
   /** The draft text it sent and the slot revision it came from. */
   submission: NewThreadDraftSubmission;
+  /**
+   * The draft's tray items (by item id) the start carries, so a start sent
+   * again after a reload takes exactly those chips out of the draft.
+   */
+  attachmentKeys?: string[];
   at: number;
 };
 
@@ -75,6 +80,14 @@ function parse(raw: string): PendingDraftStart | null {
       value.submission === null
     ) {
       return null;
+    }
+    const keys = value.attachmentKeys;
+    if (
+      keys !== undefined &&
+      (!Array.isArray(keys) || keys.some((entry) => typeof entry !== "string"))
+    ) {
+      const { attachmentKeys: _ignored, ...rest } = value;
+      return rest as PendingDraftStart;
     }
     return value as PendingDraftStart;
   } catch {

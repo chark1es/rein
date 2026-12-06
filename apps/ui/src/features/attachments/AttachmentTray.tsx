@@ -4,9 +4,11 @@ import { useTranslation } from "react-i18next";
 
 import { Tip } from "@/components/ui/tooltip";
 import { formatNumber, i18n } from "@/lib/i18n";
+import { useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import { describeUploadFailure, formatBytes } from "./upload";
 import type { AttachmentDraft } from "./use-attachments";
+import { useBlobUrl } from "./use-blob";
 
 function progressPercent(task: AttachmentDraft): number {
   const { snapshot } = task;
@@ -52,6 +54,18 @@ function statusLine(t: ComposerT, task: AttachmentDraft): string {
   }
 }
 
+/**
+ * A restored image (a rewind, a reload) has no local bytes: its preview is
+ * the daemon's thumbnail, with the file icon while it loads or if it has none.
+ * It is asked for again when the connection comes back.
+ */
+function RestoredThumbnail({ id }: { id: string }) {
+  const online = useApp((state) => state.connection.status === "online");
+  const { url } = useBlobUrl(id, { thumbnail: true, enabled: online });
+  if (!url) return <FileTextIcon className="q-icon s14" strokeWidth={1.5} />;
+  return <img src={url} alt="" />;
+}
+
 function Chip({ task, onRemove }: { task: AttachmentDraft; onRemove: () => void }) {
   const { t } = useTranslation(["composer", "common"]);
   const failed = Boolean(task.failure) && (task.invalid || task.snapshot.phase === "failed");
@@ -66,6 +80,8 @@ function Chip({ task, onRemove }: { task: AttachmentDraft; onRemove: () => void 
       <span className="q-att-ic" aria-hidden>
         {task.previewUrl ? (
           <img src={task.previewUrl} alt="" />
+        ) : task.restored?.mime.startsWith("image/") && task.thumbnail !== false && !failed ? (
+          <RestoredThumbnail id={task.restored.id} />
         ) : failed ? (
           <CircleAlertIcon className="q-icon s14" strokeWidth={1.5} />
         ) : (

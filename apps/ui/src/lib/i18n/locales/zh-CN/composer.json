@@ -110,7 +110,9 @@
     "blocked": {
       "uploading": "请等待附件上传完成。",
       "failed": "请重试或移除失败的附件。",
-      "tooMany_other": "一条消息最多可带 {{max}} 个附件。发送前请移除 {{count, number}} 个。"
+      "tooMany_other": "一条消息最多可带 {{max}} 个附件。发送前请移除 {{count, number}} 个。",
+      "removeFailed": "请移除无法附加的附件。",
+      "checking": "正在确认附件仍在这台电脑上…"
     },
     "errors": {
       "empty": "此文件为空。",
@@ -125,7 +127,9 @@
       "noStream": "守护进程没有打开上传流。",
       "incomplete": "上传流不完整。",
       "notConfirmed": "守护进程没有确认上传。",
-      "stalled": "守护进程在 {{percent}} 处停止确认 {{name}}。"
+      "stalled": "守护进程在 {{percent}} 处停止确认 {{name}}。",
+      "gone": "该文件已不在这台电脑上。",
+      "goneHint": "请将其移除，然后重新附加该文件。"
     }
   },
   "queue": {

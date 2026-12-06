@@ -4,8 +4,8 @@ import type { HostId, ThreadId } from "@/gen";
  * Unsent composer text, kept on this device across reloads and restarts.
  *
  * Drafts are keyed by host and target: thread ids only have to be unique on
- * one host, and the new-thread box belongs to a folder on a host. File bytes
- * are never stored; a thread draft is the text alone.
+ * one host, and the new-thread box belongs to a folder on a host. Attachments
+ * are kept beside the text by `features/attachments/persistence.ts`.
  *
  * Every draft has its own localStorage key, so two tabs (or two windows on
  * different threads) flush only the keys they changed and never erase each
@@ -231,6 +231,36 @@ export function installDraftFlushHandlers(
   return () => {
     target.removeEventListener("pagehide", onPageHide);
     target.removeEventListener("visibilitychange", onVisibilityChange);
+  };
+}
+
+type ThreadDraftMoveListener = (host: HostId, fromThreadId: ThreadId, toThreadId: ThreadId) => void;
+
+const threadDraftMoveListeners = new Set<ThreadDraftMoveListener>();
+
+/**
+ * Told when an optimistic thread's draft moves to the id the daemon gave it,
+ * so the composer's attachments follow the text.
+ */
+export function onThreadDraftMoved(listener: ThreadDraftMoveListener): () => void {
+  threadDraftMoveListeners.add(listener);
+  return () => {
+    threadDraftMoveListeners.delete(listener);
+  };
+}
+
+const threadDraftDiscardListeners = new Set<(host: HostId, threadId: ThreadId) => void>();
+
+/**
+ * Told when a thread's draft is thrown away for good (a start that failed,
+ * so the thread never existed), so its attachments go with the text.
+ */
+export function onThreadDraftDiscarded(
+  listener: (host: HostId, threadId: ThreadId) => void,
+): () => void {
+  threadDraftDiscardListeners.add(listener);
+  return () => {
+    threadDraftDiscardListeners.delete(listener);
   };
 }
 
@@ -637,6 +667,7 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
    */
   function moveThreadDraft(host: HostId, fromThreadId: ThreadId, toThreadId: ThreadId): void {
     if (fromThreadId === toThreadId) return;
+    for (const listener of threadDraftMoveListeners) listener(host, fromThreadId, toThreadId);
     load();
     const fromKey = draftStorageKey("thread", host, fromThreadId);
     const text = entry("thread", host, fromThreadId).text;
@@ -651,6 +682,7 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
 
   function clearThread(host: HostId, threadId: ThreadId): void {
     remove("thread", host, threadId);
+    for (const listener of threadDraftDiscardListeners) listener(host, threadId);
   }
 
   function threadRevision(host: HostId, threadId: ThreadId): DraftRevision | null {

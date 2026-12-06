@@ -12,6 +12,7 @@ import {
 } from "@testing-library/react";
 import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { threadTrayKey } from "@/features/attachments/persistence";
 import type { MessageRole, ThreadSummary } from "@/gen";
 import type { StreamTurn, ThreadLog, TurnItem } from "@/lib/store/projection";
 
@@ -26,6 +27,17 @@ const mock = vi.hoisted(() => {
   const restoreAttachments = vi.fn((attachments: typeof restoredAttachments) => {
     restoredAttachments.push(...attachments);
   });
+  /** Each tray `discard` records the tray it was bound to and the item ids. */
+  const discarded: { threadId: string; keys: readonly string[] }[] = [];
+  /**
+   * What `prepareSubmit` answers: the tray's items, or null for a gone file.
+   * `hold`, when set, keeps the check out until the test resolves it.
+   */
+  const prepare = {
+    gone: false,
+    calls: [] as string[],
+    hold: null as Promise<void> | null,
+  };
   const state: {
     connection: { status: string };
     hosts: Record<string, { online: boolean; name: string }>;
@@ -76,7 +88,9 @@ const mock = vi.hoisted(() => {
     openNewThread: vi.fn(),
     consumeComposerRestore: vi.fn(),
     restoreAttachments,
-    attachments: () => ({
+    discarded,
+    prepare,
+    attachments: (threadId: string) => ({
       attachments: restoredAttachments,
       tasks: restoredAttachments.map((attachment, index) => ({
         key: `restored-${index}`,
@@ -85,6 +99,7 @@ const mock = vi.hoisted(() => {
           phase: "done",
           totalBytes: attachment.size,
           sentBytes: attachment.size,
+          blob: { ...attachment, created_at: "", has_thumbnail: false },
         },
         failure: null,
         invalid: null,
@@ -102,6 +117,17 @@ const mock = vi.hoisted(() => {
       remove: () => undefined,
       retry: () => undefined,
       clear: () => undefined,
+      prepareSubmit: async () => {
+        prepare.calls.push(threadId);
+        const items = [...restoredAttachments];
+        if (prepare.hold) await prepare.hold;
+        return prepare.gone
+          ? null
+          : { keys: items.map((_, index) => `restored-${index}`), attachments: items };
+      },
+      discard: (keys: readonly string[]) => {
+        discarded.push({ threadId, keys });
+      },
       restore: restoreAttachments,
     }),
   };
@@ -125,7 +151,7 @@ vi.mock("@/lib/store/appStore", () => ({
 }));
 
 vi.mock("@/features/attachments/use-attachments", () => ({
-  useAttachmentDrafts: () => mock.attachments(),
+  useAttachmentDrafts: (tray: string) => mock.attachments(tray),
   useAttachShortcut: () => undefined,
 }));
 
@@ -361,6 +387,11 @@ beforeEach(() => {
   });
   mock.state.logs = {};
   mock.state.queues = {};
+  mock.restoredAttachments.length = 0;
+  mock.discarded.length = 0;
+  mock.prepare.gone = false;
+  mock.prepare.hold = null;
+  mock.prepare.calls.length = 0;
   mock.state.connection.status = "online";
   mock.state.ui.phone = false;
   mock.state.ui.layout = { terminalOpen: false, view: "thread" };
@@ -830,6 +861,62 @@ describe("Composer drafts and history", () => {
     expect(textarea().value).toBe("second thread draft");
     expect(readThreadDraft(HOST, secondThread)).toBe("second thread draft");
     expect(readThreadDraft(HOST, THREAD)).toBe("");
+  });
+
+  it("takes a sent file out of its own thread's tray when the send lands after a switch", async () => {
+    mock.restoredAttachments.push({
+      id: "ab".repeat(32),
+      name: "notes.txt",
+      mime: "text/plain",
+      size: 4,
+      local_path: "",
+    });
+    let finish: (ok: "sent" | "unclear" | "failed") => void = () => undefined;
+    mock.sendMessage.mockReturnValue(
+      new Promise<"sent" | "unclear" | "failed">((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const secondThread = "thread_ui_two";
+    const view = renderComposer();
+    fireEvent.change(textarea(), { target: { value: "see the diagram" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send reply" }));
+    await waitFor(() => expect(mock.sendMessage).toHaveBeenCalled());
+
+    view.rerender(
+      <WorkspaceFilesContext.Provider value={fileLister}>
+        <Composer summary={{ ...summary, thread_id: secondThread }} />
+      </WorkspaceFilesContext.Provider>,
+    );
+    await act(async () => {
+      finish("sent");
+    });
+
+    // Discarded from the first thread's tray, not the one now on screen.
+    expect(mock.discarded).toEqual([
+      { threadId: threadTrayKey(HOST, THREAD), keys: ["restored-0"] },
+    ]);
+  });
+
+  it("confirms the files at Send and sends nothing when one is gone", async () => {
+    mock.restoredAttachments.push({
+      id: "ab".repeat(32),
+      name: "notes.txt",
+      mime: "text/plain",
+      size: 4,
+      local_path: "",
+    });
+    mock.sendMessage.mockResolvedValue("sent");
+    mock.prepare.gone = true;
+    renderComposer();
+    fireEvent.change(textarea(), { target: { value: "see the notes" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send reply" }));
+
+    await waitFor(() => expect(mock.prepare.calls).toEqual([threadTrayKey(HOST, THREAD)]));
+    expect(mock.sendMessage).not.toHaveBeenCalled();
+    expect(mock.discarded).toEqual([]);
+    // The text stays for the person to send once the file is dealt with.
+    expect(textarea().value).toBe("see the notes");
   });
 
   it("re-renders when a flush gives up its queued edit to newer text", () => {
@@ -1679,6 +1766,7 @@ describe("follow-up behaviour and queued messages", () => {
 
   const running: Partial<ThreadSummary> = {
     agent_state: "thinking",
+    active_turn_id: "turn_running",
     steer: true,
     queued_count: 0,
     queue_revision: 0,
@@ -1724,6 +1812,28 @@ describe("follow-up behaviour and queued messages", () => {
     setMultilineEnter(false);
   });
 
+  it("steers the turn on screen at the press, not one that started during the file check", async () => {
+    setFollowUpBehavior("steer");
+    let release: () => void = () => undefined;
+    mock.prepare.hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const view = render(showQueued({ active_turn_id: "turn_a" }));
+    fireEvent.change(textarea(), { target: { value: "about this turn" } });
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    await waitFor(() => expect(mock.prepare.calls).toHaveLength(1));
+
+    // Turn A ends and turn B starts while the attachments are checked.
+    view.rerender(showQueued({ active_turn_id: "turn_b" }));
+    await act(async () => release());
+
+    await waitFor(() => expect(mock.sendMessage).toHaveBeenCalledTimes(1));
+    expect(mock.sendMessage).toHaveBeenLastCalledWith(THREAD, "about this turn", [], {
+      steer: true,
+      observedTurnId: "turn_a",
+    });
+  });
+
   it("shows Queue while running and sends the opposite action with Cmd/Ctrl+Enter", async () => {
     render(showQueued());
     const input = textarea();
@@ -1732,16 +1842,21 @@ describe("follow-up behaviour and queued messages", () => {
 
     fireEvent.change(input, { target: { value: "follow up" } });
     fireEvent.keyDown(input, { key: "Enter" });
-    expect(mock.sendMessage).toHaveBeenLastCalledWith(THREAD, "follow up", [], {
-      steer: false,
-    });
+    await waitFor(() =>
+      expect(mock.sendMessage).toHaveBeenLastCalledWith(THREAD, "follow up", [], {
+        steer: false,
+      }),
+    );
     await waitFor(() => expect(input.value).toBe(""));
 
     fireEvent.change(input, { target: { value: "steer this" } });
     fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
-    expect(mock.sendMessage).toHaveBeenLastCalledWith(THREAD, "steer this", [], {
-      steer: true,
-    });
+    await waitFor(() =>
+      expect(mock.sendMessage).toHaveBeenLastCalledWith(THREAD, "steer this", [], {
+        steer: true,
+        observedTurnId: "turn_running",
+      }),
+    );
   });
 
   it("shows Steer when the client default is Steer and the agent can take it", async () => {
@@ -1752,20 +1867,25 @@ describe("follow-up behaviour and queued messages", () => {
     expect(screen.getByRole("button", { name: "Send reply" }).dataset.action).toBe("steer");
     fireEvent.change(input, { target: { value: "into the turn" } });
     fireEvent.keyDown(input, { key: "Enter" });
-    expect(mock.sendMessage).toHaveBeenLastCalledWith(THREAD, "into the turn", [], {
-      steer: true,
-    });
+    await waitFor(() =>
+      expect(mock.sendMessage).toHaveBeenLastCalledWith(THREAD, "into the turn", [], {
+        steer: true,
+        observedTurnId: "turn_running",
+      }),
+    );
     await waitFor(() => expect(input.value).toBe(""));
 
     // Cmd/Ctrl+Enter is the opposite action, so it queues.
     fireEvent.change(input, { target: { value: "wait a turn" } });
     fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
-    expect(mock.sendMessage).toHaveBeenLastCalledWith(THREAD, "wait a turn", [], {
-      steer: false,
-    });
+    await waitFor(() =>
+      expect(mock.sendMessage).toHaveBeenLastCalledWith(THREAD, "wait a turn", [], {
+        steer: false,
+      }),
+    );
   });
 
-  it("never offers Steer for a harness without mid-turn input", () => {
+  it("never offers Steer for a harness without mid-turn input", async () => {
     setFollowUpBehavior("steer");
     render(showQueued({ steer: false }));
     const input = textarea();
@@ -1773,9 +1893,11 @@ describe("follow-up behaviour and queued messages", () => {
     expect(screen.getByRole("button", { name: "Send reply" }).dataset.action).toBe("queue");
     fireEvent.change(input, { target: { value: "queued" } });
     fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
-    expect(mock.sendMessage).toHaveBeenLastCalledWith(THREAD, "queued", [], {
-      steer: false,
-    });
+    await waitFor(() =>
+      expect(mock.sendMessage).toHaveBeenLastCalledWith(THREAD, "queued", [], {
+        steer: false,
+      }),
+    );
   });
 
   it("sends with Cmd/Ctrl+Enter and opposite with Shift when Enter is multiline", async () => {
@@ -1788,16 +1910,21 @@ describe("follow-up behaviour and queued messages", () => {
     expect(mock.sendMessage).not.toHaveBeenCalled();
 
     fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
-    expect(mock.sendMessage).toHaveBeenLastCalledWith(THREAD, "one\ntwo", [], {
-      steer: false,
-    });
+    await waitFor(() =>
+      expect(mock.sendMessage).toHaveBeenLastCalledWith(THREAD, "one\ntwo", [], {
+        steer: false,
+      }),
+    );
     await waitFor(() => expect(input.value).toBe(""));
 
     fireEvent.change(input, { target: { value: "one\ntwo" } });
     fireEvent.keyDown(input, { key: "Enter", ctrlKey: true, shiftKey: true });
-    expect(mock.sendMessage).toHaveBeenLastCalledWith(THREAD, "one\ntwo", [], {
-      steer: true,
-    });
+    await waitFor(() =>
+      expect(mock.sendMessage).toHaveBeenLastCalledWith(THREAD, "one\ntwo", [], {
+        steer: true,
+        observedTurnId: "turn_running",
+      }),
+    );
   });
 
   it("edits the newest queued message with Option+Up and Cancel restores the draft", () => {

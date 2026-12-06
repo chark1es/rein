@@ -19,9 +19,10 @@ import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmente
 import { Switch } from "@/components/ui/switch";
 import { Tip } from "@/components/ui/tooltip";
 import { AttachmentTray } from "@/features/attachments/AttachmentTray";
+import { newThreadTrayKey } from "@/features/attachments/persistence";
 import { FILE_ACCEPT } from "@/features/attachments/picker";
 import {
-  clearAttachmentDrafts,
+  discardAttachmentDrafts,
   useAttachmentDrafts,
   useAttachShortcut,
 } from "@/features/attachments/use-attachments";
@@ -116,17 +117,6 @@ function expandHome(path: string, home: string | null): string {
   if (trimmed === "~") return folderKey(home);
   if (trimmed.startsWith("~/")) return folderKey(`${home}/${trimmed.slice(2)}`);
   return trimmed;
-}
-
-const TRAY_PREFIX = "new-thread:";
-
-/** The attachment tray of one new-thread draft slot on one host. */
-function newThreadTray(host: string, slot: string): string {
-  return `${TRAY_PREFIX}${host}\u001f${slot}`;
-}
-
-function isNewThreadTray(key: string): boolean {
-  return key.startsWith(TRAY_PREFIX);
 }
 
 /** Something outside the draft that takes typing has the cursor. */
@@ -251,6 +241,8 @@ export function NewThreadView() {
   const hostResolved = useRef(false);
   /** The user picked the host; the view must not rebind it underneath them. */
   const hostChosen = useRef(false);
+  /** Start is confirming its files with the daemon; a second press waits for it. */
+  const preparing = useRef(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const originSwitchId = useId();
 
@@ -543,29 +535,25 @@ export function NewThreadView() {
   const offline = connection !== "online";
   // One tray per host and draft slot, like the text: uploads made for one
   // daemon or project never travel to another.
-  const attachments = useAttachmentDrafts(newThreadTray(boundHost, workspace), {
+  const attachments = useAttachmentDrafts(newThreadTrayKey(boundHost, workspace), {
     enabled: !offline && Boolean(boundHost),
     disabledReason: offline ? t("newThread.reconnectToAttach") : t("newThread.pickHostFirst"),
   });
 
   useAttachShortcut(attachments.openPicker, open && !offline && Boolean(boundHost));
 
-  // Closing drops every draft tray's uploads (only the text is kept). The
-  // shell unmounts the draft when it closes (Back, navigating, a finished
-  // start), so this runs on unmount as well as on `open` turning false.
-  useEffect(() => {
-    if (!open) clearAttachmentDrafts(isNewThreadTray);
-  }, [open]);
-  useEffect(() => () => clearAttachmentDrafts(isNewThreadTray), []);
+  // Leaving the draft (Back, navigating, Escape) keeps its attachments, like
+  // its text: they come back with the draft, even after a reload (ADR-075).
+  // Only a finished start or a removal empties a tray.
 
   // The start screen chose this draft's project for its host. When the
   // daemon's host changes under it (not a host the person picked), that
-  // folder and its uploads mean nothing there: drop the uploads and close,
-  // and the start screen picks again from that host's own projects.
+  // folder means nothing there: close, and the start screen picks again from
+  // that host's own projects. The draft's attachments stay saved under the old
+  // host, like its text, and come back when it is opened there (ADR-075).
   useEffect(() => {
     if (!open || !preset?.auto || hostChosen.current) return;
     if (boundHost === "" || boundHost === preset.host) return;
-    clearAttachmentDrafts(isNewThreadTray);
     closeNewThread();
   }, [open, preset, boundHost]);
 
@@ -616,8 +604,11 @@ export function NewThreadView() {
   }, [open, home]);
 
   const target = (): string => (chat ? "" : (fixedWorkspace ?? workspace));
+  // A saved start is sent again exactly as it was saved, so the draft's
+  // current chips (a failed or swept one, an upload still running) do not
+  // gate it; they gate only a fresh start.
   const disabledReason =
-    attachments.blockedReason ??
+    (savedStart ? null : attachments.blockedReason) ??
     (offline
       ? t("newThread.reconnectToStart")
       : !boundHost || !hostEligible(boundHost)
@@ -659,7 +650,7 @@ export function NewThreadView() {
 
   /** Clears what a successful start sent, unless newer text replaced it. */
   const settleStarted = useCallback(
-    (submission: PendingDraftStart["submission"], isChat: boolean) => {
+    (submission: PendingDraftStart["submission"], isChat: boolean, sentKeys: readonly string[]) => {
       const session = sessionRef.current;
       if (session) {
         // Only the text's own slot, and only while it still holds the
@@ -674,10 +665,13 @@ export function NewThreadView() {
         );
       }
       if (!isChat) drafts.writeLastWorkspace(submission.host, submission.workspace);
-      // Only the tray this start sent: a draft opened for another project
-      // while it ran keeps what was added there.
-      const sent = newThreadTray(submission.host, submission.slotWorkspace);
-      clearAttachmentDrafts((key) => key === sent);
+      // Only the chips this start sent (by item id), from the tray it sent
+      // them from: chips added while it ran, here or in another project's
+      // draft, stay, even one holding the same file.
+      discardAttachmentDrafts(
+        newThreadTrayKey(submission.host, submission.slotWorkspace),
+        sentKeys,
+      );
     },
     [],
   );
@@ -690,8 +684,13 @@ export function NewThreadView() {
     async (pending: PendingDraftStart) => {
       setSavedStart(null);
       const result = await runStart(pending, pending.input, pending.startId);
-      if (result.ok) settleStarted(pending.submission, pending.input.chat === true);
-      else if (result.error.code === "origin_unavailable") setOriginError(result.error);
+      if (result.ok) {
+        settleStarted(
+          pending.submission,
+          pending.input.chat === true,
+          pending.attachmentKeys ?? [],
+        );
+      } else if (result.error.code === "origin_unavailable") setOriginError(result.error);
     },
     [runStart, settleStarted],
   );
@@ -712,11 +711,13 @@ export function NewThreadView() {
   }, [open, boundHost, workspace, resendSaved]);
 
   const submit = async (options: { fromOrigin?: boolean } = {}) => {
-    if (starting || attachments.blockedReason) return;
+    if (starting) return;
     if (savedStart) {
+      // Sent again exactly as saved: the draft's current chips do not gate it.
       await resendSaved(savedStart);
       return;
     }
+    if (attachments.blockedReason) return;
     if (!preset) return;
     // Cmd+Enter with no host yet: nothing has been committed or saved.
     const session = draftSession();
@@ -724,6 +725,20 @@ export function NewThreadView() {
     if (!draft || !hostEligible(draft.host)) return;
     if (!model.trim()) return;
     if (!draft.text.trim() && attachments.attachments.length === 0) return;
+    // The press's snapshot: the slot (`draft`, above) and the tray's chips,
+    // confirmed with the daemon (awaited: a draft left idle past the recheck
+    // window has not rendered since) and narrowed to the chips still there.
+    // A second press while it checks is ignored.
+    if (preparing.current) return;
+    preparing.current = true;
+    let sent: Awaited<ReturnType<typeof attachments.prepareSubmit>>;
+    try {
+      sent = await attachments.prepareSubmit();
+    } finally {
+      preparing.current = false;
+    }
+    if (sent === null) return;
+    if (!draft.text.trim() && sent.attachments.length === 0) return;
     const origin = options.fromOrigin ?? fromOrigin;
     const input: PendingDraftStart["input"] = {
       host: draft.host,
@@ -735,7 +750,7 @@ export function NewThreadView() {
       workspacePath: chat ? "" : (fixedWorkspace ?? draft.workspace),
       model: model.trim(),
       prompt: draft.text.trim(),
-      attachments: attachments.attachments,
+      attachments: sent.attachments,
       runtimeMode,
       reasoningEffort,
       fast,
@@ -746,12 +761,18 @@ export function NewThreadView() {
     // Saved with the draft's slot before it is sent, so a lost answer is
     // asked for again under the same id instead of starting twice.
     const pending: PendingDraftStart | null = startIdsSupported()
-      ? { startId: newStartId(), input, submission: draft, at: Date.now() }
+      ? {
+          startId: newStartId(),
+          input,
+          submission: draft,
+          attachmentKeys: sent.keys,
+          at: Date.now(),
+        }
       : null;
     if (pending) writePendingDraftStart(pending);
     const result = await runStart(pending, input, pending?.startId ?? "local");
     if (result.ok) {
-      settleStarted(draft, chat);
+      settleStarted(draft, chat, sent.keys);
       return;
     }
     if (result.error.code === "origin_unavailable") setOriginError(result.error);

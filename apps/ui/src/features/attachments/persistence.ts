@@ -1,0 +1,360 @@
+import { DRAFT_MAX_AGE_MS, type DraftStorage, isLocalThreadId } from "@/lib/drafts";
+
+/**
+ * Composer attachments kept on this device, beside the draft text, so a tray
+ * survives a reload or restart (ADR-075).
+ *
+ * A file the daemon has committed is stored as its blob reference only: after
+ * a reload it is sent by id, never uploaded again. A file still uploading (or
+ * whose upload failed) is stored with its bytes while they are small, so the
+ * reload can finish the upload; a larger one in flight at reload is lost,
+ * and its blob reference is stored the moment it commits.
+ *
+ * Every tray has its own localStorage key. Storage is bounded three ways: a
+ * byte cap per file and per tray, a cap on stored trays (oldest dropped), and
+ * the text drafts' age limit. A write the quota refuses gives up stored bytes
+ * from the last file back until it fits; when nothing fits, the stored record
+ * keeps only the items still in the tray.
+ */
+
+export const ATTACHMENT_KEY_PREFIX = "rein.attachments.v1.";
+/** Bytes are kept only for files this size or smaller (before base64). */
+export const MAX_STORED_FILE_BYTES = 768 * 1024;
+/** Bytes stored across one tray, so a few pastes cannot fill the quota. */
+export const MAX_STORED_TRAY_BYTES = 1024 * 1024;
+export const MAX_STORED_TRAYS = 50;
+/** More than a message can carry, for a rewind that put extra back. */
+export const MAX_STORED_ITEMS = 20;
+
+export type StoredBlobRef = {
+  id: string;
+  name: string;
+  mime: string;
+  size: number;
+  /** Whether the daemon made a thumbnail; absent when not known. */
+  thumbnail?: boolean;
+};
+
+export type StoredAttachment = {
+  /**
+   * The tray item's own id, stable across reloads. A submission names the
+   * items it sent by this id, never by blob id: two chips can hold the same
+   * content (the same screenshot pasted twice) and are still two items.
+   */
+  key?: string;
+  name: string;
+  mime: string;
+  size: number;
+  /** Committed on the daemon: restored and sent by id. */
+  blob?: StoredBlobRef;
+  /** Base64 bytes of a file not committed yet, so a reload can upload it. */
+  data?: string;
+};
+
+export type StoredTray = { updatedAt: number; items: StoredAttachment[] };
+
+export type AttachmentStoreOptions = {
+  now?: () => number;
+  maxAgeMs?: number;
+  maxTrays?: number;
+};
+
+const TRAY_SEPARATOR = "\u001f";
+const THREAD_TRAY_PREFIX = "thread:";
+const NEW_THREAD_TRAY_PREFIX = "new-thread:";
+
+/**
+ * The tray of one thread's composer. Keyed by host like the text: thread ids
+ * only have to be unique on one host.
+ */
+export function threadTrayKey(host: string, threadId: string): string {
+  return `${THREAD_TRAY_PREFIX}${host}${TRAY_SEPARATOR}${threadId}`;
+}
+
+/** The tray of one new-thread draft slot on one host. */
+export function newThreadTrayKey(host: string, slot: string): string {
+  return `${NEW_THREAD_TRAY_PREFIX}${host}${TRAY_SEPARATOR}${slot}`;
+}
+
+export function isNewThreadTrayKey(key: string): boolean {
+  return key.startsWith(NEW_THREAD_TRAY_PREFIX);
+}
+
+/** An optimistic thread's tray stays in memory: its temporary id may be reused. */
+export function isPersistentTrayKey(key: string): boolean {
+  if (!key.startsWith(THREAD_TRAY_PREFIX)) return true;
+  const separator = key.indexOf(TRAY_SEPARATOR);
+  return separator < 0 || !isLocalThreadId(key.slice(separator + 1));
+}
+
+export function attachmentStorageKey(trayKey: string): string {
+  return `${ATTACHMENT_KEY_PREFIX}${encodeURIComponent(trayKey)}`;
+}
+
+export function parseAttachmentStorageKey(key: string): string | null {
+  if (!key.startsWith(ATTACHMENT_KEY_PREFIX)) return null;
+  try {
+    return decodeURIComponent(key.slice(ATTACHMENT_KEY_PREFIX.length));
+  } catch {
+    return null;
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function parseBlobRef(value: unknown): StoredBlobRef | null {
+  if (!isRecord(value)) return null;
+  const { id, name, mime, size, thumbnail } = value;
+  if (typeof id !== "string" || id.length === 0) return null;
+  if (typeof name !== "string" || typeof mime !== "string") return null;
+  if (typeof size !== "number" || !Number.isFinite(size) || size < 0) return null;
+  return { id, name, mime, size, ...(typeof thumbnail === "boolean" ? { thumbnail } : {}) };
+}
+
+function parseItem(value: unknown): StoredAttachment | null {
+  if (!isRecord(value)) return null;
+  const { key, name, mime, size, blob, data } = value;
+  if (key !== undefined && (typeof key !== "string" || key.length === 0 || key.length > 128)) {
+    return null;
+  }
+  if (typeof name !== "string" || typeof mime !== "string") return null;
+  if (typeof size !== "number" || !Number.isFinite(size) || size < 0) return null;
+  const ref = blob === undefined ? null : parseBlobRef(blob);
+  if (blob !== undefined && !ref) return null;
+  if (data !== undefined && typeof data !== "string") return null;
+  // An item with neither can be neither sent nor uploaded.
+  if (!ref && (typeof data !== "string" || data.length === 0)) return null;
+  return {
+    ...(typeof key === "string" ? { key } : {}),
+    name,
+    mime,
+    size,
+    ...(ref ? { blob: ref } : {}),
+    ...(!ref && typeof data === "string" ? { data } : {}),
+  };
+}
+
+export function parseStoredTray(raw: string | null): StoredTray | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!isRecord(parsed)) return null;
+    const { updatedAt, items } = parsed;
+    if (typeof updatedAt !== "number" || !Number.isFinite(updatedAt)) return null;
+    if (!Array.isArray(items)) return null;
+    const valid: StoredAttachment[] = [];
+    for (const item of items.slice(0, MAX_STORED_ITEMS)) {
+      const next = parseItem(item);
+      if (next) valid.push(next);
+    }
+    if (valid.length === 0) return null;
+    return { updatedAt, items: valid };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Applies the byte budget: a committed file keeps only its reference, and
+ * bytes stay only while they fit under the per-file and per-tray caps. An
+ * uncommitted file over the budget is left out; it cannot survive a reload.
+ */
+export function boundTrayItems(items: StoredAttachment[]): StoredAttachment[] {
+  const bounded: StoredAttachment[] = [];
+  let budget = MAX_STORED_TRAY_BYTES;
+  for (const item of items.slice(0, MAX_STORED_ITEMS)) {
+    const base = {
+      ...(item.key === undefined ? {} : { key: item.key }),
+      name: item.name,
+      mime: item.mime,
+      size: item.size,
+    };
+    if (item.blob) {
+      bounded.push({ ...base, blob: item.blob });
+      continue;
+    }
+    if (!item.data || item.size > MAX_STORED_FILE_BYTES || item.size > budget) continue;
+    budget -= item.size;
+    bounded.push({ ...base, data: item.data });
+  }
+  return bounded;
+}
+
+/** Base64 of a byte array, in slices so a large file does not overflow the stack. */
+export function bytesToBase64(bytes: Uint8Array): string {
+  let binary = "";
+  const step = 0x8000;
+  for (let index = 0; index < bytes.length; index += step) {
+    binary += String.fromCharCode(...bytes.subarray(index, index + step));
+  }
+  return btoa(binary);
+}
+
+export function base64ToBytes(data: string): Uint8Array | null {
+  try {
+    const binary = atob(data);
+    const bytes = new Uint8Array(binary.length);
+    for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+    return bytes;
+  } catch {
+    return null;
+  }
+}
+
+export function readBrowserStorage(): DraftStorage | null {
+  try {
+    if (typeof window === "undefined") return null;
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
+
+export type AttachmentStore = ReturnType<typeof createAttachmentStore>;
+
+export function createAttachmentStore(
+  storage: DraftStorage | null,
+  options: AttachmentStoreOptions = {},
+) {
+  const now = options.now ?? Date.now;
+  const maxAgeMs = options.maxAgeMs ?? DRAFT_MAX_AGE_MS;
+  const maxTrays = options.maxTrays ?? MAX_STORED_TRAYS;
+  let swept = false;
+
+  function storedKeys(): string[] {
+    if (!storage) return [];
+    try {
+      const keys: string[] = [];
+      for (let index = 0; index < storage.length; index += 1) {
+        const key = storage.key(index);
+        if (key?.startsWith(ATTACHMENT_KEY_PREFIX)) keys.push(key);
+      }
+      return keys;
+    } catch {
+      return [];
+    }
+  }
+
+  function removeKey(key: string): void {
+    try {
+      storage?.removeItem(key);
+    } catch {
+      // The next sweep tries again.
+    }
+  }
+
+  function readKey(key: string): StoredTray | null | "unreadable" {
+    if (!storage) return null;
+    let raw: string | null;
+    try {
+      raw = storage.getItem(key);
+    } catch {
+      return "unreadable";
+    }
+    if (raw === null) return null;
+    const tray = parseStoredTray(raw);
+    if (!tray) removeKey(key);
+    return tray;
+  }
+
+  /** Drops corrupt and expired trays, then the oldest past the cap. Once per load. */
+  function sweep(): void {
+    if (swept || !storage) return;
+    swept = true;
+    const cutoff = now() - maxAgeMs;
+    const live: { key: string; updatedAt: number }[] = [];
+    for (const key of storedKeys()) {
+      const tray = readKey(key);
+      if (tray === null || tray === "unreadable") continue;
+      if (tray.updatedAt < cutoff) {
+        removeKey(key);
+        continue;
+      }
+      live.push({ key, updatedAt: tray.updatedAt });
+    }
+    if (live.length <= maxTrays) return;
+    live.sort((a, b) => a.updatedAt - b.updatedAt);
+    for (const entry of live.slice(0, live.length - maxTrays)) removeKey(entry.key);
+  }
+
+  function read(trayKey: string): StoredTray | null {
+    sweep();
+    const tray = readKey(attachmentStorageKey(trayKey));
+    return tray === "unreadable" ? null : tray;
+  }
+
+  function write(trayKey: string, items: StoredAttachment[]): void {
+    if (!storage) return;
+    sweep();
+    const key = attachmentStorageKey(trayKey);
+    const bounded = boundTrayItems(items);
+    if (bounded.length === 0) {
+      removeKey(key);
+      return;
+    }
+    const updatedAt = now();
+    // A full quota: give up bytes from the end, one file at a time, until the
+    // tray fits. References (a few bytes each) are never given up.
+    let fitting = bounded;
+    let written = false;
+    for (;;) {
+      try {
+        const tray: StoredTray = { updatedAt, items: fitting };
+        storage.setItem(key, JSON.stringify(tray));
+        written = true;
+        break;
+      } catch {
+        const last = fitting.map((item) => Boolean(item.data)).lastIndexOf(true);
+        if (last < 0) break;
+        fitting = fitting.filter((_, index) => index !== last);
+        if (fitting.length === 0) break;
+      }
+    }
+    if (!written) keepLiveSubset(key, bounded);
+    // A new key may push the store past its cap.
+    const keys = storedKeys();
+    if (keys.length > maxTrays) {
+      swept = false;
+      sweep();
+    }
+  }
+
+  /**
+   * Nothing of the new tray fits. The record already stored is kept, but only
+   * the items still in the live tray: an item since sent or removed must not
+   * come back after a reload, and an item still there keeps the bytes it had.
+   */
+  function keepLiveSubset(key: string, live: StoredAttachment[]): void {
+    const previous = readKey(key);
+    if (previous === "unreadable" || previous === null) return;
+    const liveKeys = new Set(live.flatMap((item) => (item.key ? [item.key] : [])));
+    const kept = previous.items.filter((item) => item.key !== undefined && liveKeys.has(item.key));
+    if (kept.length === previous.items.length) return;
+    try {
+      if (kept.length === 0) storage?.removeItem(key);
+      else storage?.setItem(key, JSON.stringify({ ...previous, items: kept }));
+    } catch {
+      // Smaller than what is stored and still refused: drop it rather than
+      // let a sent file come back.
+      removeKey(key);
+    }
+  }
+
+  function remove(trayKey: string): void {
+    removeKey(attachmentStorageKey(trayKey));
+  }
+
+  /** Every stored tray key, for clearing trays this session never opened. */
+  function trayKeys(): string[] {
+    const keys: string[] = [];
+    for (const key of storedKeys()) {
+      const trayKey = parseAttachmentStorageKey(key);
+      if (trayKey !== null) keys.push(trayKey);
+    }
+    return keys;
+  }
+
+  return { read, write, remove, trayKeys };
+}

@@ -39,12 +39,18 @@ const mock = vi.hoisted(() => {
     rows: [],
     loaded: false,
   };
+  type Submission = { keys: string[]; attachments: unknown[] };
+  /** The press's snapshot of the tray: chip i has item id `att-i`. */
+  const submissionOf = (items: unknown[]): Submission => ({
+    keys: items.map((_, index) => `att-${index}`),
+    attachments: [...items],
+  });
   const attachments = {
     attachments: [] as unknown[],
     tasks: [] as unknown[],
     uploading: false,
-    failed: false,
-    blockedReason: null,
+    failed: false as boolean,
+    blockedReason: null as string | null,
     inputRef: { current: null },
     addFiles: () => undefined,
     addPastedText: () => false,
@@ -53,8 +59,11 @@ const mock = vi.hoisted(() => {
     remove: () => undefined,
     retry: () => undefined,
     clear: () => undefined,
+    /** What Start captures and confirms; null when the check found a file gone. */
+    prepareSubmit: async (): Promise<Submission | null> => submissionOf(attachments.attachments),
   };
   return {
+    submissionOf,
     projects: [] as Array<{ host: string; path: string; git: boolean }>,
     home: null as string | null,
     state,
@@ -75,6 +84,10 @@ const mock = vi.hoisted(() => {
     phone: false,
     /** The attachment tray key the draft last asked for. */
     trayKey: "",
+    /** Every tray matcher the draft asked to clear. */
+    clearedTrays: [] as ((key: string) => boolean)[],
+    /** Every tray and file ids a finished start took its files out of. */
+    discarded: [] as { key: string; keys: readonly string[] }[],
   };
 });
 
@@ -132,11 +145,16 @@ vi.mock("@/features/attachments/use-attachments", () => ({
     return mock.attachments;
   },
   clearAttachmentDrafts: (match: (key: string) => boolean) => {
+    mock.clearedTrays.push(match);
     if (match(mock.trayKey)) mock.attachments.clear();
+  },
+  discardAttachmentDrafts: (key: string, keys: readonly string[]) => {
+    mock.discarded.push({ key, keys });
   },
   useAttachShortcut: () => undefined,
 }));
 
+import { newThreadTrayKey } from "@/features/attachments/persistence";
 import { applyCatalog, resetModelStoreForTests } from "@/features/models/modelStore";
 import { setDefaultPermissionMode } from "@/features/threads/settings";
 import {
@@ -372,6 +390,12 @@ describe("NewThreadView drafts", () => {
     mock.startCounter = 0;
     mock.running.clear();
     mock.attachments.clear = () => undefined;
+    mock.attachments.attachments = [];
+    mock.attachments.prepareSubmit = async () => mock.submissionOf(mock.attachments.attachments);
+    mock.attachments.blockedReason = null;
+    mock.attachments.failed = false;
+    mock.discarded = [];
+    mock.clearedTrays = [];
     mock.startError = { code: "conflict", message: "refused", hint: null };
     mock.closeNewThread.mockReset();
     mock.openNewThread.mockReset();
@@ -1259,20 +1283,39 @@ describe("NewThreadView drafts", () => {
     fireEvent.change(textarea(), { target: { value: "build it" } });
     fireEvent.click(screen.getByRole("button", { name: "Start" }));
     await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+    const startedTray = mock.trayKey;
 
     // Another project's draft opens while the slow start runs.
     mock.state.ui.newThreadPreset = { host: "host_a", workspace: "/srv/other" };
     view.rerender(<NewThreadView />);
+    expect(mock.trayKey).not.toBe(startedTray);
 
     await act(async () => finish(true));
     await waitFor(() =>
       expect(readNewThreadDraft("host_a", DEFAULT_NEW_THREAD_WORKSPACE)).toBe(""),
     );
     expect(clear).not.toHaveBeenCalled();
+    // Only the tray the start came from is touched.
+    expect(mock.discarded.map((entry) => entry.key)).toEqual([startedTray]);
   });
 
-  it("clears the attachments of the draft that started", async () => {
-    mock.createThread.mockResolvedValue(true);
+  it("takes only the files it sent out of the draft, keeping ones added while it ran", async () => {
+    let finish: (ok: boolean) => void = () => undefined;
+    mock.createThread.mockImplementation(
+      () =>
+        new Promise<boolean>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const sent = { id: "ab".repeat(32), name: "a.png", mime: "image/png", size: 4, local_path: "" };
+    const later = {
+      id: "cd".repeat(32),
+      name: "b.png",
+      mime: "image/png",
+      size: 4,
+      local_path: "",
+    };
+    mock.attachments.attachments = [sent];
     const clear = vi.fn();
     mock.attachments.clear = clear;
     mock.state.hosts = { host_a: host("host_a", "atlas") };
@@ -1282,8 +1325,47 @@ describe("NewThreadView drafts", () => {
     await waitFor(() => expect(textarea().disabled).toBe(false));
     fireEvent.change(textarea(), { target: { value: "build it" } });
     fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+    expect(mock.createThread.mock.calls[0]?.[0]).toMatchObject({ attachments: [sent] });
 
-    await waitFor(() => expect(clear).toHaveBeenCalledTimes(1));
+    // A file is pasted while the start is still out.
+    mock.attachments.attachments = [sent, later];
+    await act(async () => finish(true));
+
+    await waitFor(() => expect(mock.discarded).toHaveLength(1));
+    // The chip it sent, by its own item id; the one pasted later stays.
+    expect(mock.discarded[0]).toEqual({ key: mock.trayKey, keys: ["att-0"] });
+    expect(clear).not.toHaveBeenCalled();
+  });
+
+  it("does not start when the check finds an attached file gone", async () => {
+    mock.createThread.mockResolvedValue(true);
+    mock.attachments.attachments = [
+      { id: "ab".repeat(32), name: "a.png", mime: "image/png", size: 4, local_path: "" },
+    ];
+    let answer: (value: ReturnType<typeof mock.submissionOf> | null) => void = () => undefined;
+    const prepareSubmit = vi.fn(
+      () =>
+        new Promise<ReturnType<typeof mock.submissionOf> | null>((resolve) => {
+          answer = resolve;
+        }),
+    );
+    mock.attachments.prepareSubmit = prepareSubmit;
+    mock.state.hosts = { host_a: host("host_a", "atlas") };
+    mock.state.localHostId = "host_a";
+
+    render(<NewThreadView />);
+    await waitFor(() => expect(textarea().disabled).toBe(false));
+    fireEvent.change(textarea(), { target: { value: "build it" } });
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    await waitFor(() => expect(prepareSubmit).toHaveBeenCalledTimes(1));
+    // A second press while the check is out does not start a second check.
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    expect(prepareSubmit).toHaveBeenCalledTimes(1);
+
+    await act(async () => answer(null));
+    expect(mock.createThread).not.toHaveBeenCalled();
+    expect(mock.discarded).toEqual([]);
   });
 
   it("keeps Start disabled while a start is in flight, even when hosts or harnesses refresh", async () => {
@@ -1373,6 +1455,9 @@ describe("NewThreadView drafts", () => {
         workspacePath: DEFAULT_NEW_THREAD_WORKSPACE,
         model: "default",
         prompt: "saved prompt",
+        attachments: [
+          { id: "ab".repeat(32), name: "a.png", mime: "image/png", size: 4, local_path: "" },
+        ],
       },
       submission: {
         host: "host_a",
@@ -1381,10 +1466,15 @@ describe("NewThreadView drafts", () => {
         slotWorkspace: DEFAULT_NEW_THREAD_WORKSPACE,
         revision: null,
       },
+      attachmentKeys: ["att-saved"],
       at: Date.now(),
     });
     mock.state.hosts = { host_a: host("host_a", "atlas") };
     mock.state.localHostId = "host_a";
+    // A chip added since then failed: it gates a fresh start, not the
+    // saved one, which is sent again exactly as it was saved.
+    mock.attachments.failed = true;
+    mock.attachments.blockedReason = "Retry or remove the failed attachment.";
 
     render(<NewThreadView />);
 
@@ -1408,6 +1498,13 @@ describe("NewThreadView drafts", () => {
     await waitFor(() =>
       expect(readPendingDraftStart("host_a", DEFAULT_NEW_THREAD_WORKSPACE)).toBeNull(),
     );
+    // The saved start's own files leave the draft it was saved from.
+    expect(mock.discarded).toEqual([
+      {
+        key: newThreadTrayKey("host_a", DEFAULT_NEW_THREAD_WORKSPACE),
+        keys: ["att-saved"],
+      },
+    ]);
   });
 
   it("sends no start id to a daemon that cannot take one", async () => {
@@ -1904,33 +2001,30 @@ describe("NewThreadView drafts", () => {
     await waitFor(() => expect(providerShown()).toBe("Free agent"));
   });
 
-  it("closes a draft the start screen picked when the host changes under it", async () => {
+  it("closes a draft the start screen picked when the host changes under it, keeping its files", async () => {
     mock.state.hosts = { host_a: host("host_a", "atlas") };
     mock.state.localHostId = "host_a";
     mock.state.ui.route = { kind: "inbox" };
     mock.state.ui.newThreadPreset = { host: "host_a", workspace: "/tmp/api", auto: true };
 
-    const clear = vi.fn();
-    const before = mock.attachments.clear;
-    mock.attachments.clear = clear;
-    try {
-      const view = render(<NewThreadView />);
-      await waitFor(() => expect(textarea().disabled).toBe(false));
-      expect(mock.closeNewThread).not.toHaveBeenCalled();
-      clear.mockClear();
-      // Another daemon: its host replaces this one.
-      mock.state.hosts = { host_b: host("host_b", "orion") };
-      mock.state.localHostId = "host_b";
-      view.rerender(<NewThreadView />);
-      await waitFor(() => expect(mock.closeNewThread).toHaveBeenCalled());
-      // The old daemon's uploads go with it.
-      expect(clear).toHaveBeenCalled();
-    } finally {
-      mock.attachments.clear = before;
-    }
+    const view = render(<NewThreadView />);
+    await waitFor(() => expect(textarea().disabled).toBe(false));
+    expect(mock.closeNewThread).not.toHaveBeenCalled();
+    mock.clearedTrays = [];
+    // Another daemon: its host replaces this one.
+    mock.state.hosts = { host_b: host("host_b", "orion") };
+    mock.state.localHostId = "host_b";
+    view.rerender(<NewThreadView />);
+    await waitFor(() => expect(mock.closeNewThread).toHaveBeenCalled());
+    // The old host's draft keeps its attachments, like its text: nothing is
+    // cleared, so they come back when the draft is opened on that host.
+    expect(mock.clearedTrays.some((match) => match(newThreadTrayKey("host_a", "/tmp/api")))).toBe(
+      false,
+    );
+    expect(mock.clearedTrays).toHaveLength(0);
   });
 
-  it("drops its uploads when the shell unmounts it (Back, navigating)", async () => {
+  it("keeps its uploads when the shell unmounts it (Back, navigating)", async () => {
     mock.state.hosts = { host_a: host("host_a", "atlas") };
     mock.state.localHostId = "host_a";
     const clear = vi.fn();
@@ -1940,8 +2034,10 @@ describe("NewThreadView drafts", () => {
       const view = render(<NewThreadView />);
       await waitFor(() => expect(textarea().disabled).toBe(false));
       clear.mockClear();
+      mock.clearedTrays = [];
       view.unmount();
-      expect(clear).toHaveBeenCalled();
+      expect(clear).not.toHaveBeenCalled();
+      expect(mock.clearedTrays).toHaveLength(0);
     } finally {
       mock.attachments.clear = before;
     }

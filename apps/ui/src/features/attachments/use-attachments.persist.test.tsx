@@ -1,0 +1,553 @@
+// @vitest-environment jsdom
+
+import { act, cleanup, render, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { Attachment, ClientRequest } from "@/gen";
+import {
+  attachmentStorageKey,
+  bytesToBase64,
+  type StoredAttachment,
+  threadTrayKey,
+} from "./persistence";
+
+type Request = ClientRequest & { type: string };
+
+const daemon = vi.hoisted(() => ({
+  requests: [] as { type: string; [key: string]: unknown }[],
+  /** Which blob ids the daemon has swept. */
+  swept: new Set<string>(),
+  /** When set, uploads run to the end and commit under this id. */
+  commitAs: null as string | null,
+  /** Binary listeners of every module copy's frame router. */
+  binary: new Set<(data: ArrayBuffer) => void>(),
+}));
+
+vi.mock("./picker", () => ({ pickWithDesktop: () => Promise.resolve([]) }));
+
+vi.mock("@/lib/store/appStore", () => ({
+  getClient: () => ({
+    onBinary: (listener: (data: ArrayBuffer) => void) => {
+      daemon.binary.add(listener);
+      return () => daemon.binary.delete(listener);
+    },
+    // Acknowledge every chunk at once: an ack is the chunk's header with the
+    // Ack kind (5) and no payload.
+    sendBinary: (frame: Uint8Array) => {
+      const ack = new Uint8Array(16);
+      ack.set(frame.subarray(0, 16));
+      ack[3] = 5;
+      queueMicrotask(() => {
+        for (const listener of daemon.binary) listener(ack.buffer);
+      });
+    },
+    request: (request: Request) => {
+      daemon.requests.push(request as { type: string });
+      if (daemon.commitAs && request.type === "begin_upload") {
+        return Promise.resolve({
+          type: "upload_started",
+          upload: { upload_id: "up_1", stream_id: 7, chunk_size: 65_536 },
+        });
+      }
+      if (daemon.commitAs && request.type === "commit_upload") {
+        return Promise.resolve({
+          type: "upload_committed",
+          blob: {
+            id: daemon.commitAs,
+            name: "paste.png",
+            mime: "image/png",
+            size: 3,
+            created_at: "2026-12-05T00:00:00Z",
+            has_thumbnail: false,
+          },
+        });
+      }
+      if (request.type === "get_blob") {
+        const id = (request as { id: string }).id;
+        if (daemon.swept.has(id)) {
+          // The module copy the hook loaded, so its `instanceof` check holds.
+          return import("@/lib/client/errors").then(({ ReinRequestError }) => {
+            throw new ReinRequestError({ code: "not_found", message: "gone", hint: null });
+          });
+        }
+        // An empty range: the check needs no bytes to follow.
+        return Promise.resolve({
+          type: "blob",
+          download: {
+            id,
+            name: "x",
+            mime: "image/png",
+            size: 0,
+            offset: 0,
+            stream_id: 1,
+            thumbnail: false,
+          },
+        });
+      }
+      // Uploads stay in flight: the tests look at what is stored meanwhile.
+      return new Promise(() => undefined);
+    },
+  }),
+}));
+
+type Hook = typeof import("./use-attachments");
+let latest: ReturnType<Hook["useAttachmentDrafts"]> | undefined;
+
+/** Reading a file, hashing it and the store's debounce, on a loaded machine. */
+const SLOW = { timeout: 5_000 };
+
+const CHECKING = "Checking the attachments are still on the computer…";
+const REMOVE_FAILED = "Remove the attachment that could not be attached.";
+
+/** The module copy the current test loaded. */
+let hook: Hook;
+
+/** A fresh copy of the module, as a reload would load it. */
+async function load(): Promise<Hook> {
+  vi.resetModules();
+  hook = await import("./use-attachments");
+  return hook;
+}
+
+function Probe({ tray, enabled = true }: { tray: string; enabled?: boolean }) {
+  latest = hook.useAttachmentDrafts(tray, { enabled, disabledReason: enabled ? null : "off" });
+  return null;
+}
+
+/**
+ * A tray of its own per test: a module copy from an earlier test can still
+ * finish a debounced write after the next test has started.
+ */
+let TRAY = threadTrayKey("host_a", "th_0");
+let trayCounter = 0;
+const ID = "cd".repeat(32);
+
+function storedRef(id = ID): StoredAttachment {
+  return {
+    name: "shot.png",
+    mime: "image/png",
+    size: 4,
+    blob: { id, name: "shot.png", mime: "image/png", size: 4 },
+  };
+}
+
+function seed(tray: string, items: StoredAttachment[]): void {
+  localStorage.setItem(
+    attachmentStorageKey(tray),
+    JSON.stringify({ updatedAt: Date.now(), items }),
+  );
+}
+
+function stored(tray: string): StoredAttachment[] | null {
+  const raw = localStorage.getItem(attachmentStorageKey(tray));
+  return raw ? (JSON.parse(raw) as { items: StoredAttachment[] }).items : null;
+}
+
+function requested(type: string): number {
+  return daemon.requests.filter((request) => request.type === type).length;
+}
+
+beforeEach(() => {
+  trayCounter += 1;
+  TRAY = threadTrayKey("host_a", `th_${trayCounter}`);
+  localStorage.clear();
+  daemon.requests = [];
+  daemon.swept.clear();
+  daemon.commitAs = null;
+  daemon.binary.clear();
+  URL.createObjectURL = vi.fn(() => "blob:preview");
+  URL.revokeObjectURL = vi.fn();
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  cleanup();
+  latest = undefined;
+});
+
+// Each test loads the module graph afresh, once more for a reload.
+describe("composer attachments that outlive the composer", { timeout: 20_000 }, () => {
+  it("keeps a pasted image when the composer goes away and comes back", async () => {
+    await load();
+    const view = render(<Probe tray={TRAY} />);
+    act(() => {
+      latest?.addFiles([new File([new Uint8Array([1, 2, 3])], "paste.png", { type: "image/png" })]);
+    });
+    const key = latest?.tasks[0]?.key;
+    view.unmount();
+
+    render(<Probe tray={TRAY} />);
+    expect(latest?.tasks.map((task) => task.key)).toEqual([key]);
+    expect(latest?.tasks[0]?.previewUrl).toBe("blob:preview");
+    // The upload kept running; coming back did not start a second one.
+    await waitFor(() => expect(requested("begin_upload")).toBe(1), SLOW);
+  });
+
+  it("stores a small file's bytes while it uploads, so a reload can finish it", async () => {
+    await load();
+    render(<Probe tray={TRAY} />);
+    const bytes = new Uint8Array([9, 8, 7, 6]);
+    act(() => {
+      latest?.addFiles([new File([bytes], "paste.png", { type: "image/png" })]);
+    });
+    await waitFor(() => expect(stored(TRAY)?.[0]?.data).toBe(bytesToBase64(bytes)), SLOW);
+    // Let this page's upload reach the daemon before the reload counts requests.
+    await waitFor(() => expect(requested("begin_upload")).toBe(1), SLOW);
+
+    // Reload: the tray comes back and its upload runs again from the bytes.
+    cleanup();
+    daemon.requests = [];
+    await load();
+    render(<Probe tray={TRAY} />);
+    expect(latest?.tasks).toHaveLength(1);
+    expect(latest?.tasks[0]?.file.name).toBe("paste.png");
+    expect(latest?.tasks[0]?.file.size).toBe(4);
+    await waitFor(() => expect(requested("begin_upload")).toBe(1), SLOW);
+  });
+
+  it("waits for the host before uploading what a reload brought back", async () => {
+    seed(TRAY, [
+      { name: "a.txt", mime: "text/plain", size: 2, data: bytesToBase64(new Uint8Array([1, 2])) },
+    ]);
+    await load();
+    const view = render(<Probe tray={TRAY} enabled={false} />);
+    expect(latest?.tasks).toHaveLength(1);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(requested("begin_upload")).toBe(0);
+    view.rerender(<Probe tray={TRAY} enabled />);
+    await waitFor(() => expect(requested("begin_upload")).toBe(1), SLOW);
+  });
+
+  it("sends a committed attachment by id after a reload, without uploading it again", async () => {
+    seed(TRAY, [storedRef()]);
+    await load();
+    render(<Probe tray={TRAY} />);
+    expect(latest?.tasks[0]?.restored?.id).toBe(ID);
+    expect(latest?.attachments.map((attachment) => attachment.id)).toEqual([ID]);
+    // Not sendable until the daemon confirms it still has the file.
+    expect(latest?.blockedReason).toBe(CHECKING);
+    await waitFor(() => expect(latest?.blockedReason).toBeNull(), SLOW);
+    expect(requested("get_blob")).toBe(1);
+    expect(latest?.failed).toBe(false);
+    expect(requested("begin_upload")).toBe(0);
+  });
+
+  it("marks a reference the daemon swept as not attached, and forgets it", async () => {
+    daemon.swept.add(ID);
+    seed(TRAY, [storedRef()]);
+    await load();
+    render(<Probe tray={TRAY} />);
+    await waitFor(() => expect(latest?.failed).toBe(true), SLOW);
+    expect(latest?.attachments).toEqual([]);
+    expect(latest?.tasks[0]?.failure).toMatchObject({ kind: "error" });
+    // Retry cannot bring it back, so the reason asks only for removal.
+    expect(latest?.blockedReason).toBe(REMOVE_FAILED);
+    await waitFor(() => expect(stored(TRAY)).toBeNull(), SLOW);
+  });
+
+  it("forgets the tray as soon as its message is sent", async () => {
+    await load();
+    render(<Probe tray={TRAY} />);
+    const attachment: Attachment = {
+      id: ID,
+      name: "a.png",
+      mime: "image/png",
+      size: 4,
+      local_path: "",
+    };
+    act(() => {
+      latest?.restore([attachment]);
+    });
+    await waitFor(() => expect(stored(TRAY)).toHaveLength(1), SLOW);
+    act(() => {
+      latest?.clear();
+    });
+    // No debounce: a reload right after the send must not bring it back.
+    expect(stored(TRAY)).toBeNull();
+  });
+
+  it("clears stored trays this session never opened", async () => {
+    const other = threadTrayKey("host_a", "th_other");
+    seed(other, [storedRef()]);
+    await load();
+    hook.clearAttachmentDrafts((key) => key === other);
+    expect(stored(other)).toBeNull();
+  });
+
+  it("keeps an optimistic thread's tray in memory and moves it to the real id", async () => {
+    await load();
+    const drafts = await import("@/lib/drafts");
+    const local = threadTrayKey("host_a", "local-thread-7");
+    const view = render(<Probe tray={local} />);
+    const attachment: Attachment = {
+      id: ID,
+      name: "a.png",
+      mime: "image/png",
+      size: 4,
+      local_path: "",
+    };
+    act(() => {
+      latest?.restore([attachment]);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(stored(local)).toBeNull();
+
+    act(() => {
+      drafts.moveLocalThreadDraft("host_a", "local-thread-7", "th_real");
+    });
+    const real = threadTrayKey("host_a", "th_real");
+    expect(stored(real)).toHaveLength(1);
+    view.rerender(<Probe tray={real} />);
+    expect(latest?.tasks.map((task) => task.restored?.id)).toEqual([ID]);
+  });
+
+  it("checks a finished upload again when its draft is reopened after a long time", async () => {
+    daemon.commitAs = ID;
+    await load();
+    const view = render(<Probe tray={TRAY} />);
+    act(() => {
+      latest?.addFiles([new File([new Uint8Array([1, 2, 3])], "paste.png", { type: "image/png" })]);
+    });
+    await waitFor(() => expect(latest?.attachments.map((a) => a.id)).toEqual([ID]), SLOW);
+    // The commit is the daemon's word for now: no check, nothing blocks Send.
+    expect(latest?.blockedReason).toBeNull();
+    expect(requested("get_blob")).toBe(0);
+    // Stored by reference, with the daemon's answer on whether it has a thumbnail.
+    await waitFor(() => expect(stored(TRAY)?.[0]?.blob).toMatchObject({ id: ID }), SLOW);
+    expect(stored(TRAY)?.[0]?.blob?.thumbnail).toBe(false);
+    view.unmount();
+
+    // Reopened soon: still trusted.
+    const soon = render(<Probe tray={TRAY} />);
+    expect(latest?.blockedReason).toBeNull();
+    soon.unmount();
+
+    // Reopened after the daemon's sweep could have run.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(Date.now() + hook.RECHECK_AFTER_MS + 1_000);
+    daemon.swept.add(ID);
+    render(<Probe tray={TRAY} />);
+    expect(latest?.blockedReason).toBe(CHECKING);
+    await waitFor(() => expect(latest?.failed).toBe(true), SLOW);
+    expect(requested("get_blob")).toBe(1);
+    expect(latest?.attachments).toEqual([]);
+    expect(latest?.blockedReason).toBe(REMOVE_FAILED);
+  });
+
+  it("keeps a restored reference's missing thumbnail from being asked for", async () => {
+    seed(TRAY, [
+      {
+        ...storedRef(),
+        blob: { id: ID, name: "shot.png", mime: "image/png", size: 4, thumbnail: false },
+      },
+    ]);
+    await load();
+    render(<Probe tray={TRAY} />);
+    expect(latest?.tasks[0]?.thumbnail).toBe(false);
+  });
+
+  it("takes sent files out of the tray they were sent from after the pane moved", async () => {
+    await load();
+    const a = TRAY;
+    const b = threadTrayKey("host_a", `${TRAY}-other`);
+    const attachment = (id: string): Attachment => ({
+      id,
+      name: `${id.slice(0, 4)}.png`,
+      mime: "image/png",
+      size: 4,
+      local_path: "",
+    });
+    const view = render(<Probe tray={a} />);
+    act(() => {
+      latest?.restore([attachment(ID)]);
+    });
+    await waitFor(() => expect(stored(a)).toHaveLength(1), SLOW);
+    // What the composer captured when Send was pressed.
+    const discard = latest?.discard;
+    const sent = latest?.tasks.map((task) => task.key) ?? [];
+
+    // The pane shows thread B, which has a draft file of its own.
+    view.rerender(<Probe tray={b} />);
+    act(() => {
+      latest?.restore([attachment("ef".repeat(32))]);
+    });
+    await waitFor(() => expect(stored(b)).toHaveLength(1), SLOW);
+
+    // The send for A finishes now.
+    act(() => {
+      discard?.(sent);
+    });
+    expect(stored(a)).toBeNull();
+    expect(stored(b)).toHaveLength(1);
+    expect(latest?.tasks).toHaveLength(1);
+    view.rerender(<Probe tray={a} />);
+    expect(latest?.tasks).toEqual([]);
+  });
+
+  it("confirms files at submit even when an idle composer crossed the window", async () => {
+    daemon.commitAs = ID;
+    await load();
+    render(<Probe tray={TRAY} />);
+    act(() => {
+      latest?.addFiles([new File([new Uint8Array([1, 2, 3])], "paste.png", { type: "image/png" })]);
+    });
+    await waitFor(() => expect(latest?.attachments.map((a) => a.id)).toEqual([ID]), SLOW);
+    const prepare = latest?.prepareSubmit;
+
+    // Fresh: submit sends it without asking the daemon.
+    await expect(prepare?.()).resolves.toMatchObject({ attachments: [{ id: ID }] });
+    expect(requested("get_blob")).toBe(0);
+
+    // The composer sits idle past the window: nothing renders, and the
+    // render-time reason still allows Send.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(Date.now() + hook.RECHECK_AFTER_MS + 1_000);
+    expect(latest?.blockedReason).toBeNull();
+    await expect(prepare?.()).resolves.toMatchObject({ attachments: [{ id: ID }] });
+    expect(requested("get_blob")).toBe(1);
+
+    // Past the window again, and the daemon has swept it meanwhile.
+    vi.setSystemTime(Date.now() + hook.RECHECK_AFTER_MS + 1_000);
+    daemon.swept.add(ID);
+    let answer: unknown;
+    await act(async () => {
+      answer = await prepare?.();
+    });
+    expect(answer).toBeNull();
+    expect(requested("get_blob")).toBe(2);
+    expect(latest?.blockedReason).toBe(REMOVE_FAILED);
+  });
+
+  it("submits nothing while an upload is still running", async () => {
+    await load();
+    render(<Probe tray={TRAY} />);
+    act(() => {
+      latest?.addFiles([new File([new Uint8Array([1])], "slow.png", { type: "image/png" })]);
+    });
+    await expect(latest?.prepareSubmit()).resolves.toBeNull();
+  });
+
+  it("keeps a file added while the send waited", async () => {
+    await load();
+    const attachment = (id: string): Attachment => ({
+      id,
+      name: `${id.slice(0, 4)}.png`,
+      mime: "image/png",
+      size: 4,
+      local_path: "",
+    });
+    render(<Probe tray={TRAY} />);
+    act(() => {
+      latest?.restore([attachment(ID)]);
+    });
+    const submission = await latest?.prepareSubmit();
+    expect(submission?.attachments.map((a) => a.id)).toEqual([ID]);
+    const sent = submission?.keys ?? [];
+    expect(sent).toEqual([latest?.tasks[0]?.key]);
+    act(() => {
+      latest?.restore([attachment("ef".repeat(32))]);
+    });
+    act(() => {
+      latest?.discard(sent);
+    });
+    expect(latest?.tasks.map((task) => task.restored?.id)).toEqual(["ef".repeat(32)]);
+    expect(stored(TRAY)?.map((item) => item.blob?.id)).toEqual(["ef".repeat(32)]);
+  });
+
+  it("drops a failed start's tray and stops its upload", async () => {
+    await load();
+    const { drafts } = await import("@/lib/drafts");
+    const local = threadTrayKey("host_a", `local-thread-${trayCounter}`);
+    render(<Probe tray={local} />);
+    act(() => {
+      latest?.addFiles([new File([new Uint8Array([1])], "a.png", { type: "image/png" })]);
+    });
+    const upload = latest?.tasks[0]?.uploader;
+    expect(upload).toBeDefined();
+
+    // What `failStart` does for the thread that never existed.
+    act(() => {
+      drafts.clearThreadDraft("host_a", `local-thread-${trayCounter}`);
+    });
+    expect(latest?.tasks).toEqual([]);
+    expect(upload?.getSnapshot().phase).toBe("cancelled");
+  });
+
+  it("keeps a second chip of the same screenshot pasted while the first was sent", async () => {
+    daemon.commitAs = ID;
+    await load();
+    render(<Probe tray={TRAY} />);
+    const screenshot = () =>
+      new File([new Uint8Array([1, 2, 3])], "shot.png", { type: "image/png" });
+    act(() => {
+      latest?.addFiles([screenshot()]);
+    });
+    await waitFor(() => expect(latest?.attachments).toHaveLength(1), SLOW);
+    const submission = await latest?.prepareSubmit();
+    expect(submission?.keys).toHaveLength(1);
+
+    // The same screenshot again while the send is out: same content, same
+    // blob id, but a different chip.
+    act(() => {
+      latest?.addFiles([screenshot()]);
+    });
+    await waitFor(() => expect(latest?.attachments).toHaveLength(2), SLOW);
+    expect(latest?.attachments.map((a) => a.id)).toEqual([ID, ID]);
+
+    act(() => {
+      latest?.discard(submission?.keys ?? []);
+    });
+    expect(latest?.tasks).toHaveLength(1);
+    expect(latest?.tasks[0]?.key).not.toBe(submission?.keys[0]);
+    await waitFor(() => expect(stored(TRAY)).toHaveLength(1), SLOW);
+    expect(stored(TRAY)?.[0]?.key).toBe(latest?.tasks[0]?.key);
+  });
+
+  it("keeps each chip's own id across a reload, so a saved start can discard it", async () => {
+    seed(TRAY, [
+      { ...storedRef(), key: "restored-kept" },
+      { ...storedRef(), key: "restored-sent" },
+    ]);
+    await load();
+    render(<Probe tray={TRAY} />);
+    expect(latest?.tasks.map((task) => task.key)).toEqual(["restored-kept", "restored-sent"]);
+    act(() => {
+      hook.discardAttachmentDrafts(TRAY, ["restored-sent"]);
+    });
+    expect(latest?.tasks.map((task) => task.key)).toEqual(["restored-kept"]);
+    expect(stored(TRAY)?.map((item) => item.key)).toEqual(["restored-kept"]);
+  });
+
+  it("does not send a chip removed while the submit check ran", async () => {
+    const other = "ef".repeat(32);
+    seed(TRAY, [
+      { ...storedRef(), key: "keep" },
+      {
+        name: "other.png",
+        mime: "image/png",
+        size: 4,
+        key: "drop",
+        blob: { id: other, name: "other.png", mime: "image/png", size: 4 },
+      },
+    ]);
+    await load();
+    // The host is unreachable at first, so nothing checks the references
+    // until Send asks.
+    const view = render(<Probe tray={TRAY} enabled={false} />);
+    view.rerender(<Probe tray={TRAY} enabled />);
+    let pending: Promise<unknown> | undefined;
+    act(() => {
+      pending = latest?.prepareSubmit();
+      // Removed while the check is out.
+      latest?.remove("drop");
+    });
+    let submission: unknown;
+    await act(async () => {
+      submission = await pending;
+    });
+    expect(submission).toEqual({
+      keys: ["keep"],
+      attachments: [expect.objectContaining({ id: ID })],
+    });
+  });
+});

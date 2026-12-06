@@ -1,10 +1,26 @@
 import { type RefObject, useCallback, useEffect, useRef, useState } from "react";
 
 import type { Attachment } from "@/gen";
+import {
+  installDraftFlushHandlers,
+  onThreadDraftDiscarded,
+  onThreadDraftMoved,
+} from "@/lib/drafts";
 import { formatNumber, i18n } from "@/lib/i18n";
 import { getClient } from "@/lib/store/appStore";
 
 import { MAX_ATTACHMENTS, pastedTextName, TEXT_ATTACHMENT_THRESHOLD } from "./chunker";
+import { blobExists } from "./download";
+import {
+  base64ToBytes,
+  bytesToBase64,
+  createAttachmentStore,
+  isPersistentTrayKey,
+  MAX_STORED_FILE_BYTES,
+  readBrowserStorage,
+  type StoredAttachment,
+  threadTrayKey,
+} from "./persistence";
 import { pickWithDesktop } from "./picker";
 import {
   AttachmentUploader,
@@ -21,10 +37,28 @@ type DraftTask = {
   previewUrl: string | null;
   invalid: UploadFailure | null;
   /**
-   * An attachment a rewind returned: already committed on the daemon, so it
-   * has no upload to run and is sent by id exactly like an uploaded one.
+   * An attachment already committed on the daemon (a rewind returned it, or
+   * a reload restored it): it has no upload to run and is sent by id exactly
+   * like an uploaded one.
    */
   restored?: Attachment;
+  /**
+   * The file's bytes as base64 while it is small enough to store, so a reload
+   * during the upload can finish it. Undefined while they are being read;
+   * null when the file is too large to keep.
+   */
+  data?: string | null;
+  /**
+   * When the daemon last confirmed it holds this committed file: null for a
+   * reference a reload restored, which must be checked before it is sent.
+   * The daemon sweeps unsent uploads after a grace window, so a check that
+   * is old is made again (see `needsCheck`).
+   */
+  checkedAt?: number | null;
+  /** A check in flight; the tray cannot be sent until it answers. */
+  checking?: Promise<void> | null;
+  /** Whether the daemon made a thumbnail; false skips asking for one. */
+  thumbnail?: boolean;
 };
 
 export type AttachmentDraft = DraftTask & {
@@ -46,19 +80,384 @@ export type AttachmentDrafts = {
   remove: (key: string) => void;
   retry: (key: string) => void;
   clear: () => void;
+  /**
+   * Snapshots the tray at the press (call it there: the snapshot is taken
+   * before its first await), confirms the snapshot's files with the daemon,
+   * and returns those still in the live tray with their item ids. Null when
+   * the snapshot cannot be sent (an upload still running, a failure, or a
+   * file the check found gone).
+   */
+  prepareSubmit: () => Promise<AttachmentSubmission | null>;
+  /**
+   * Removes the submitted items (by item id) from this tray, wherever the
+   * composer is now: a send that finished after the pane moved to another
+   * thread still takes what it sent out of the tray it was sent from, and
+   * every other chip stays, even one holding the same file.
+   */
+  discard: (keys: readonly string[]) => void;
   /** Puts already-committed attachments back in the tray, without re-uploading. */
   restore: (attachments: Attachment[]) => void;
 };
 
-/** Drafts survive thread switches and reconnects; uploads keep running. */
+/**
+ * Trays by key. In memory they survive navigation and reconnects with their
+ * uploads still running; storage carries them across a reload (ADR-075).
+ */
 const draftsByThread = new Map<string, DraftTask[]>();
+/** Keys this session already read from storage; memory is the truth after that. */
+const hydrated = new Set<string>();
 let taskCounter = 0;
-/** Mounted trays, told when a tray is emptied from outside (see `clearAttachmentDrafts`). */
+/** Mounted trays, told when a tray changes from outside (a clear, a move, a check). */
 const trayListeners = new Set<() => void>();
 
+const store = createAttachmentStore(readBrowserStorage());
+const PERSIST_DELAY_MS = 250;
 /**
- * Empties every tray whose key `match` accepts, mounted or not: a new-thread
- * draft's trays when it closes, or the one a finished start sent.
+ * A committed file not confirmed for this long is checked again before it can
+ * be sent. Far below the daemon's sweep window (24 hours by default), so a
+ * draft left open, or reopened, never offers a blob the daemon has dropped.
+ */
+export const RECHECK_AFTER_MS = 10 * 60 * 1000;
+const persistTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+function notifyTrays(): void {
+  for (const listener of [...trayListeners]) listener();
+}
+
+function trayOf(task: DraftTask): string | null {
+  for (const [key, tasks] of draftsByThread) if (tasks.includes(task)) return key;
+  return null;
+}
+
+/** What one task leaves in storage, or null when it cannot outlive the page. */
+function storedItem(task: DraftTask): StoredAttachment | null {
+  if (task.invalid) return null;
+  if (task.restored) {
+    const { id, name, mime, size } = task.restored;
+    const thumbnail = task.thumbnail === undefined ? {} : { thumbnail: task.thumbnail };
+    return { key: task.key, name, mime, size, blob: { id, name, mime, size, ...thumbnail } };
+  }
+  const snapshot = task.uploader.getSnapshot();
+  if (snapshot.phase === "cancelled") return null;
+  const base = {
+    key: task.key,
+    name: task.file.name,
+    mime: task.uploader.mime,
+    size: task.file.size,
+  };
+  if (snapshot.phase === "done" && snapshot.blob) {
+    const { id, name, mime, size, has_thumbnail } = snapshot.blob;
+    return { ...base, blob: { id, name, mime, size, thumbnail: has_thumbnail } };
+  }
+  return task.data ? { ...base, data: task.data } : null;
+}
+
+function persistNow(key: string): void {
+  const timer = persistTimers.get(key);
+  if (timer !== undefined) clearTimeout(timer);
+  persistTimers.delete(key);
+  if (!isPersistentTrayKey(key)) return;
+  const items: StoredAttachment[] = [];
+  for (const task of draftsByThread.get(key) ?? []) {
+    const item = storedItem(task);
+    if (item) items.push(item);
+  }
+  store.write(key, items);
+}
+
+/**
+ * Writes a tray soon. An emptied tray is removed at once, so a reload right
+ * after a send cannot bring back what was sent.
+ */
+function schedulePersist(key: string | null): void {
+  if (key === null) return;
+  if ((draftsByThread.get(key) ?? []).length === 0) {
+    persistNow(key);
+    return;
+  }
+  const timer = persistTimers.get(key);
+  if (timer !== undefined) clearTimeout(timer);
+  persistTimers.set(
+    key,
+    setTimeout(() => persistNow(key), PERSIST_DELAY_MS),
+  );
+}
+
+function flushPersist(): void {
+  for (const key of [...persistTimers.keys()]) persistNow(key);
+}
+
+/** Stores the task's tray again whenever its upload settles. */
+function watchUpload(task: DraftTask): void {
+  let phase = task.uploader.getSnapshot().phase;
+  task.uploader.subscribe(() => {
+    const next = task.uploader.getSnapshot().phase;
+    if (next === phase) return;
+    phase = next;
+    // The commit is the daemon's own word that it holds the file now.
+    if (next === "done") task.checkedAt = Date.now();
+    if (next === "done" || next === "failed" || next === "cancelled") {
+      schedulePersist(trayOf(task));
+    }
+  });
+}
+
+/** Reads a small file's bytes for storage; a large one is never kept. */
+function keepBytes(task: DraftTask): void {
+  if (task.data !== undefined) return;
+  if (task.invalid || task.file.size > MAX_STORED_FILE_BYTES) {
+    task.data = null;
+    return;
+  }
+  task.file
+    .arrayBuffer()
+    .then((buffer) => {
+      task.data = bytesToBase64(new Uint8Array(buffer));
+      schedulePersist(trayOf(task));
+    })
+    .catch(() => {
+      task.data = null;
+    });
+}
+
+/**
+ * A tray item's id: unique, and kept in storage, so a submission (and a start
+ * saved before a reload) names exactly the chips it sent. Two chips with the
+ * same content are still two items.
+ */
+function newItemKey(prefix: string): string {
+  taskCounter += 1;
+  try {
+    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+      return `${prefix}-${crypto.randomUUID()}`;
+    }
+  } catch {
+    // Fall through: it only has to be unique.
+  }
+  return `${prefix}-${Date.now().toString(36)}-${taskCounter}-${Math.random().toString(36).slice(2)}`;
+}
+
+function uploadTask(file: File, data?: string, key?: string): DraftTask {
+  const task: DraftTask = {
+    key: key ?? newItemKey("att"),
+    file,
+    uploader: new AttachmentUploader(getClient(), file),
+    previewUrl: file.type.startsWith("image/") ? URL.createObjectURL(file) : null,
+    invalid: validateFile(file),
+    ...(data !== undefined ? { data } : {}),
+  };
+  watchUpload(task);
+  return task;
+}
+
+/**
+ * A committed file with no upload to run. `checkedAt` is when the daemon last
+ * vouched for it: now for a rewind (the thread holds the file), null for a
+ * reference read back from storage.
+ */
+function restoredTask(
+  attachment: Attachment,
+  checkedAt: number | null,
+  thumbnail?: boolean,
+  key?: string,
+): DraftTask {
+  const file = new File([], attachment.name, { type: attachment.mime });
+  return {
+    key: key ?? newItemKey("restored"),
+    file,
+    uploader: new AttachmentUploader(getClient(), file),
+    previewUrl: null,
+    invalid: null,
+    restored: attachment,
+    checkedAt,
+    ...(thumbnail === undefined ? {} : { thumbnail }),
+  };
+}
+
+/** The daemon id of a committed task, or null while it is not committed. */
+function committedId(task: DraftTask): string | null {
+  if (task.restored) return task.restored.id;
+  const snapshot = task.uploader.getSnapshot();
+  return snapshot.phase === "done" && snapshot.blob ? snapshot.blob.id : null;
+}
+
+/**
+ * Whether a committed file must be confirmed before it is sent: it was never
+ * checked (a reload brought it back), or not for `RECHECK_AFTER_MS`.
+ */
+function needsCheck(task: DraftTask, now: number): boolean {
+  if (task.invalid || committedId(task) === null) return false;
+  const checkedAt = task.checkedAt ?? null;
+  return checkedAt === null || now - checkedAt > RECHECK_AFTER_MS;
+}
+
+/**
+ * Asks the daemon whether it still holds a committed file. A file it swept
+ * turns into a "not attached" chip; a check that cannot get an answer
+ * (a timeout) lets the send go ahead, since the daemon refuses a missing
+ * file then with its own message.
+ */
+function check(task: DraftTask): Promise<void> {
+  const id = committedId(task);
+  if (id === null) return Promise.resolve();
+  if (task.checking) return task.checking;
+  const name = task.restored?.name ?? task.file.name;
+  task.checking = blobExists(getClient(), id)
+    .then((exists) => {
+      task.checkedAt = Date.now();
+      if (exists) return;
+      task.invalid = {
+        kind: "error",
+        message: i18n.t("composer:attachments.errors.gone", { name }),
+        hint: i18n.t("composer:attachments.errors.goneHint"),
+      };
+      schedulePersist(trayOf(task));
+    })
+    .catch(() => {
+      task.checkedAt = Date.now();
+    })
+    .finally(() => {
+      task.checking = null;
+      notifyTrays();
+    });
+  return task.checking;
+}
+
+/** The attachment a committed task sends. */
+function attachmentOf(task: DraftTask): Attachment | null {
+  if (task.restored) return task.restored;
+  const snapshot = task.uploader.getSnapshot();
+  return snapshot.phase === "done" && snapshot.blob ? toAttachment(snapshot.blob) : null;
+}
+
+/**
+ * What one Send or Start submits: the tray items it carries, by their own
+ * ids, and the attachments they send. Success discards exactly `keys`.
+ */
+export type AttachmentSubmission = { keys: string[]; attachments: Attachment[] };
+
+/**
+ * Takes the tray's snapshot when Send or Start is pressed, confirms it with
+ * the daemon (awaited: a composer idle past the recheck window has not
+ * rendered since), then keeps only the items still in the live tray. A chip
+ * removed while the check ran is not sent; a chip added meanwhile is not part
+ * of this submission. Null when the snapshot cannot be sent: an upload still
+ * running, a failure, or a file the check found gone.
+ *
+ * The snapshot is taken synchronously, before the first await, so the caller
+ * captures it at the press by calling this there.
+ */
+async function prepareSubmission(trayKey: string): Promise<AttachmentSubmission | null> {
+  const snapshot = [...(draftsByThread.get(trayKey) ?? [])];
+  const captured: DraftTask[] = [];
+  for (const task of snapshot) {
+    if (task.invalid) return null;
+    if (committedId(task) !== null) {
+      captured.push(task);
+      continue;
+    }
+    // Uploading or failed: the tray is not ready. A removed one is gone.
+    if (task.uploader.getSnapshot().phase !== "cancelled") return null;
+  }
+  const now = Date.now();
+  await Promise.all(
+    captured.filter((task) => task.checking || needsCheck(task, now)).map((task) => check(task)),
+  );
+  const live = new Set(draftsByThread.get(trayKey) ?? []);
+  const submission: AttachmentSubmission = { keys: [], attachments: [] };
+  for (const task of captured) {
+    if (!live.has(task)) continue;
+    const attachment = task.invalid ? null : attachmentOf(task);
+    if (!attachment) return null;
+    submission.keys.push(task.key);
+    submission.attachments.push(attachment);
+  }
+  return submission;
+}
+
+/**
+ * Removes submitted items from one tray by their item ids, mounted or not and
+ * in memory or only in storage (a saved start sent again after a reload).
+ * Every other chip stays, including one holding the same file.
+ */
+export function discardAttachmentDrafts(trayKey: string, keys: readonly string[]): void {
+  if (keys.length === 0) return;
+  hydrate(trayKey);
+  const sent = new Set(keys);
+  const tasks = draftsByThread.get(trayKey) ?? [];
+  const kept: DraftTask[] = [];
+  for (const task of tasks) {
+    if (sent.has(task.key)) {
+      if (task.previewUrl) URL.revokeObjectURL(task.previewUrl);
+      continue;
+    }
+    kept.push(task);
+  }
+  if (kept.length === tasks.length) return;
+  draftsByThread.set(trayKey, kept);
+  persistNow(trayKey);
+  notifyTrays();
+}
+
+/**
+ * Loads a tray this session has not seen from storage. A committed file comes
+ * back as a reference (checked against the daemon before it is trusted); one
+ * that was still uploading comes back with its bytes and uploads again. The
+ * daemon addresses blobs by content, so that upload never makes a duplicate.
+ */
+function hydrate(key: string): void {
+  if (hydrated.has(key)) return;
+  hydrated.add(key);
+  if (draftsByThread.has(key) || !isPersistentTrayKey(key)) return;
+  const stored = store.read(key);
+  if (!stored) return;
+  const tasks: DraftTask[] = [];
+  for (const item of stored.items) {
+    if (item.blob) {
+      const { thumbnail, ...blob } = item.blob;
+      tasks.push(restoredTask({ ...blob, local_path: "" }, null, thumbnail, item.key));
+      continue;
+    }
+    if (!item.data) continue;
+    const bytes = base64ToBytes(item.data);
+    if (!bytes || bytes.byteLength !== item.size) continue;
+    const buffer = new ArrayBuffer(bytes.byteLength);
+    new Uint8Array(buffer).set(bytes);
+    tasks.push(uploadTask(new File([buffer], item.name, { type: item.mime }), item.data, item.key));
+  }
+  if (tasks.length > 0) draftsByThread.set(key, tasks);
+}
+
+onThreadDraftMoved((host, fromThreadId, toThreadId) => {
+  const from = threadTrayKey(host, fromThreadId);
+  const to = threadTrayKey(host, toThreadId);
+  const moving = draftsByThread.get(from);
+  draftsByThread.delete(from);
+  if (!moving || moving.length === 0) return;
+  hydrate(to);
+  draftsByThread.set(to, [...(draftsByThread.get(to) ?? []), ...moving]);
+  persistNow(to);
+  notifyTrays();
+});
+
+if (typeof window !== "undefined") {
+  installDraftFlushHandlers(
+    window,
+    () => typeof document !== "undefined" && document.visibilityState === "hidden",
+    flushPersist,
+  );
+}
+
+// A thread that will never exist (a start that failed) takes its tray with
+// it: its uploads stop, and nothing is left under its temporary id.
+onThreadDraftDiscarded((host, threadId) => {
+  const tray = threadTrayKey(host, threadId);
+  clearAttachmentDrafts((key) => key === tray);
+});
+
+/**
+ * Empties every tray whose key `match` accepts, mounted or not, stored or
+ * only in memory: the tray of a start that failed, or one emptied on purpose.
  */
 export function clearAttachmentDrafts(match: (key: string) => boolean): void {
   let changed = false;
@@ -71,7 +470,15 @@ export function clearAttachmentDrafts(match: (key: string) => boolean): void {
     draftsByThread.delete(key);
     changed = true;
   }
-  if (changed) for (const listener of trayListeners) listener();
+  for (const key of store.trayKeys()) {
+    if (!match(key)) continue;
+    const timer = persistTimers.get(key);
+    if (timer !== undefined) clearTimeout(timer);
+    persistTimers.delete(key);
+    store.remove(key);
+    hydrated.add(key);
+  }
+  if (changed) notifyTrays();
 }
 
 function isActive(snapshot: UploadSnapshot): boolean {
@@ -96,6 +503,7 @@ export function useAttachmentDrafts(
 ): AttachmentDrafts {
   const [, setRevision] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  hydrate(threadId);
   const tasks = draftsByThread.get(threadId) ?? [];
   const refresh = useCallback(() => setRevision((value) => value + 1), []);
   useEffect(() => {
@@ -119,6 +527,7 @@ export function useAttachmentDrafts(
     (next: DraftTask[] | ((current: DraftTask[]) => DraftTask[])) => {
       const current = draftsByThread.get(threadId) ?? [];
       draftsByThread.set(threadId, typeof next === "function" ? next(current) : next);
+      schedulePersist(threadId);
       refresh();
     },
     [threadId, refresh],
@@ -133,24 +542,32 @@ export function useAttachmentDrafts(
     // `tasks` is the per-thread array identity; snapshot changes call refresh.
   }, [tasks, refresh]);
 
+  // Once the host can take it, a tray resumes: an upload a reload
+  // interrupted starts again, and every committed file that has not been
+  // confirmed lately is checked before it can be sent (a reference a reload
+  // restored, or a draft reopened after the daemon's sweep window). This runs
+  // after every render: whether a check is due is decided at render time, and
+  // the render that blocks Send for it must also start it.
+  useEffect(() => {
+    if (!options.enabled) return;
+    const now = Date.now();
+    for (const task of draftsByThread.get(threadId) ?? []) {
+      if (needsCheck(task, now)) {
+        check(task);
+        continue;
+      }
+      if (task.restored || task.invalid) continue;
+      if (task.uploader.getSnapshot().phase === "queued") void task.uploader.start();
+    }
+  });
+
   const addFiles = useCallback(
     (files: Iterable<File>) => {
       if (!options.enabled) {
         return;
       }
       const additions: DraftTask[] = [];
-      for (const file of files) {
-        const invalid = validateFile(file);
-        const uploader = new AttachmentUploader(getClient(), file);
-        taskCounter += 1;
-        additions.push({
-          key: `att-${taskCounter}`,
-          file,
-          uploader,
-          previewUrl: file.type.startsWith("image/") ? URL.createObjectURL(file) : null,
-          invalid,
-        });
-      }
+      for (const file of files) additions.push(uploadTask(file));
       if (additions.length === 0) return;
 
       setTasks((current) => {
@@ -160,7 +577,9 @@ export function useAttachmentDrafts(
           if (task.previewUrl) URL.revokeObjectURL(task.previewUrl);
         }
         for (const task of accepted) {
-          if (!task.invalid) void task.uploader.start();
+          if (task.invalid) continue;
+          void task.uploader.start();
+          keepBytes(task);
         }
         return [...current, ...accepted];
       });
@@ -210,8 +629,11 @@ export function useAttachmentDrafts(
         if (task?.previewUrl) URL.revokeObjectURL(task.previewUrl);
         return current.filter((candidate) => candidate.key !== key);
       });
+      // Written at once, like a send: a reload right after removing a chip
+      // must not bring it back.
+      persistNow(threadId);
     },
-    [setTasks],
+    [setTasks, threadId],
   );
 
   const retry = useCallback(
@@ -240,16 +662,8 @@ export function useAttachmentDrafts(
         for (const attachment of attachments) {
           if (known.has(attachment.id)) continue;
           known.add(attachment.id);
-          taskCounter += 1;
-          const file = new File([], attachment.name, { type: attachment.mime });
-          additions.push({
-            key: `restored-${taskCounter}`,
-            file,
-            uploader: new AttachmentUploader(getClient(), file),
-            previewUrl: null,
-            invalid: null,
-            restored: attachment,
-          });
+          // The rewound thread holds these files, so the daemon keeps them.
+          additions.push(restoredTask(attachment, Date.now()));
         }
         if (additions.length === 0) return current;
         // A rewind must never silently drop part of the prompt's attachments.
@@ -269,6 +683,12 @@ export function useAttachmentDrafts(
       return [];
     });
   }, [setTasks]);
+
+  const prepareSubmit = useCallback(() => prepareSubmission(threadId), [threadId]);
+  const discard = useCallback(
+    (keys: readonly string[]) => discardAttachmentDrafts(threadId, keys),
+    [threadId],
+  );
 
   const drafts: AttachmentDraft[] = tasks.map((task) => {
     const snapshot = task.uploader.getSnapshot();
@@ -290,7 +710,7 @@ export function useAttachmentDrafts(
           },
           failure: null,
         },
-        failure: null,
+        failure: task.invalid,
       };
     }
     return {
@@ -304,8 +724,14 @@ export function useAttachmentDrafts(
   const failed = drafts.some(
     (task) => Boolean(task.failure) && (task.invalid || task.snapshot.phase === "failed"),
   );
+  // A failure Retry can fix, or only one that has to be removed (a file the
+  // daemon swept, or one that was never valid), which Retry is not offered for.
+  const retryable = drafts.some((task) => !task.invalid && task.snapshot.phase === "failed");
+  const now = Date.now();
+  const checking = tasks.some((task) => task.checking || needsCheck(task, now));
   const attachments: Attachment[] = [];
   for (const task of drafts) {
+    if (task.invalid) continue;
     if (task.snapshot.phase === "done" && task.snapshot.blob) {
       attachments.push(toAttachment(task.snapshot.blob));
     }
@@ -316,13 +742,19 @@ export function useAttachmentDrafts(
     : uploading
       ? i18n.t("composer:attachments.blocked.uploading")
       : failed
-        ? i18n.t("composer:attachments.blocked.failed")
-        : drafts.length > MAX_ATTACHMENTS
-          ? i18n.t("composer:attachments.blocked.tooMany", {
-              max: formatNumber(MAX_ATTACHMENTS),
-              count: drafts.length - MAX_ATTACHMENTS,
-            })
-          : null;
+        ? i18n.t(
+            retryable
+              ? "composer:attachments.blocked.failed"
+              : "composer:attachments.blocked.removeFailed",
+          )
+        : checking
+          ? i18n.t("composer:attachments.blocked.checking")
+          : drafts.length > MAX_ATTACHMENTS
+            ? i18n.t("composer:attachments.blocked.tooMany", {
+                max: formatNumber(MAX_ATTACHMENTS),
+                count: drafts.length - MAX_ATTACHMENTS,
+              })
+            : null;
 
   return {
     tasks: drafts,
@@ -338,6 +770,8 @@ export function useAttachmentDrafts(
     remove,
     retry,
     clear,
+    prepareSubmit,
+    discard,
     restore,
   };
 }

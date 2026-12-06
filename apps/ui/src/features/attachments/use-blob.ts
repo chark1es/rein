@@ -1,21 +1,46 @@
 import { useEffect, useState } from "react";
 
 import type { AttachmentId } from "@/gen";
+import { toProtoError } from "@/lib/client/errors";
 import { i18n } from "@/lib/i18n";
 import { getClient } from "@/lib/store/appStore";
 
 import { blobObjectUrl } from "./download";
 
+/**
+ * Blobs the daemon said have no thumbnail. Remembered for the session so a
+ * chip or message that mounts again (a rewound image, a restored draft) does
+ * not ask again; a blob's thumbnail never appears later. Bounded, oldest out.
+ */
+const withoutThumbnail = new Set<AttachmentId>();
+const MAX_REMEMBERED = 500;
+
+export function hasNoThumbnail(id: AttachmentId): boolean {
+  return withoutThumbnail.has(id);
+}
+
+export function rememberNoThumbnail(id: AttachmentId): void {
+  withoutThumbnail.delete(id);
+  withoutThumbnail.add(id);
+  if (withoutThumbnail.size > MAX_REMEMBERED) {
+    const oldest = withoutThumbnail.values().next().value;
+    if (oldest !== undefined) withoutThumbnail.delete(oldest);
+  }
+}
+
 /** Resolves a content address to an object URL, revoked on unmount. */
 export function useBlobUrl(
   id: AttachmentId,
-  options: { thumbnail?: boolean } = {},
+  options: { thumbnail?: boolean; enabled?: boolean } = {},
 ): {
   url: string | null;
   loading: boolean;
   error: string | null;
 } {
   const thumbnail = options.thumbnail ?? false;
+  // Off while the daemon cannot answer; turning back on fetches again, so a
+  // preview that failed while offline appears once the connection returns.
+  const enabled = options.enabled ?? true;
   const [state, setState] = useState<{
     url: string | null;
     loading: boolean;
@@ -25,7 +50,12 @@ export function useBlobUrl(
   useEffect(() => {
     let disposed = false;
     let url: string | null = null;
+    if (thumbnail && hasNoThumbnail(id)) {
+      setState({ url: null, loading: false, error: i18n.t("thread:attachments.loadFailed") });
+      return;
+    }
     setState({ url: null, loading: true, error: null });
+    if (!enabled) return;
 
     blobObjectUrl(getClient(), id, thumbnail)
       .then((next) => {
@@ -37,6 +67,9 @@ export function useBlobUrl(
         setState({ url: next, loading: false, error: null });
       })
       .catch((error: unknown) => {
+        // The daemon has no thumbnail for it (or no longer has the blob):
+        // asking again will not change that.
+        if (thumbnail && toProtoError(error).code === "not_found") rememberNoThumbnail(id);
         if (disposed) return;
         setState({
           url: null,
@@ -49,7 +82,7 @@ export function useBlobUrl(
       disposed = true;
       if (url) URL.revokeObjectURL(url);
     };
-  }, [id, thumbnail]);
+  }, [id, thumbnail, enabled]);
 
   return state;
 }

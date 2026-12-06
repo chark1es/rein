@@ -12,6 +12,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { useTranslation } from "react-i18next";
 
 import { AttachmentTray } from "@/features/attachments/AttachmentTray";
+import { threadTrayKey } from "@/features/attachments/persistence";
 import { FILE_ACCEPT } from "@/features/attachments/picker";
 import { useAttachmentDrafts, useAttachShortcut } from "@/features/attachments/use-attachments";
 import { useWorkspaceFiles } from "@/features/composer/workspaceFiles";
@@ -265,7 +266,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     : !hostOnline
       ? t("disabled.unreachable", { host: hostName })
       : null;
-  const attachments = useAttachmentDrafts(summary.thread_id, {
+  const attachments = useAttachmentDrafts(threadTrayKey(summary.host, summary.thread_id), {
     enabled: writable,
     disabledReason,
   });
@@ -439,6 +440,10 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     const submitted = revision.current;
     const submittedHost = summary.host;
     const submittedThread = summary.thread_id;
+    // This thread's tray: `prepareSubmit` and `discard` are bound to it, so
+    // the files sent are the ones captured here, and they leave this tray even
+    // if the pane shows another thread by the time the daemon answers.
+    const { prepareSubmit, discard: discardSent } = attachments;
     // A recalled prompt is not the stored draft: recall left the user's
     // in-progress text in storage on purpose, so a successful send of the
     // recalled text must not clear it. Remember whether this send came from
@@ -455,11 +460,26 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       const action = opposite ? (defaultAction === "steer" ? "queue" : "steer") : defaultAction;
       steer = action === "steer" && canSteer;
     }
+    // A steer belongs to the turn on screen at the press. The file check below
+    // can take a moment; if that turn ends meanwhile, the daemon refuses the
+    // steer instead of the words landing in a newer turn.
+    const observedTurnId = steer ? (summary.active_turn_id ?? null) : null;
     // Store the draft before the send waits so a second tab's edit during the
     // request is not hidden behind this tab's pending write.
     flushDrafts();
     setSending(true);
-    const outcome = await sendMessage(submittedThread, value, attachments.attachments, { steer });
+    // The press's snapshot of the tray, confirmed with the daemon (a composer
+    // idle past the recheck window has not rendered since) and narrowed to
+    // the chips still there: one removed during the check is not sent.
+    const submission = await prepareSubmit();
+    if (submission === null || (!value.trim() && submission.attachments.length === 0)) {
+      setSending(false);
+      return;
+    }
+    const outcome = await sendMessage(submittedThread, value, submission.attachments, {
+      steer,
+      ...(steer ? { observedTurnId } : {}),
+    });
     setSending(false);
     // A send the daemon could not confirm may already be in the turn. Keep the
     // draft until the recovered "May have been delivered" row appears, so the
@@ -481,6 +501,10 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     const cleared = recalled
       ? false
       : clearThreadDraftIfRevision(submittedHost, submittedThread, submitted);
+    // The sent files leave their tray (and storage) whichever thread is on
+    // screen now, so a reload cannot offer them as an unsent draft. Files
+    // added while the send waited stay.
+    discardSent(submission.keys);
     // The pane may have switched threads while the send waited. The new
     // thread's box belongs to that thread, so leave its text and files alone.
     const stillShowing =
@@ -501,7 +525,6 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       revision.current = null;
       setText("");
     }
-    attachments.clear();
     requestAnimationFrame(autosize);
   };
 
