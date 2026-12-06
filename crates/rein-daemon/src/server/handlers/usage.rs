@@ -25,6 +25,7 @@ pub(super) fn matches(request: &ClientRequest) -> bool {
             | ClientRequest::GetUsagePrices
             | ClientRequest::SetUsagePrices { .. }
             | ClientRequest::SetHiddenUsageModels { .. }
+            | ClientRequest::SetUsageModelMerges { .. }
     )
 }
 
@@ -145,6 +146,13 @@ pub(super) async fn handle(
             .state
             .manager
             .set_hidden_usage_models(changes)
+            .await
+            .map(|prices| ResponseBody::UsagePrices { prices })
+            .map_err(crate::threads::ManagerError::into_proto),
+        ClientRequest::SetUsageModelMerges { changes } => conn
+            .state
+            .manager
+            .set_usage_model_merges(changes)
             .await
             .map(|prices| ResponseBody::UsagePrices { prices })
             .map_err(crate::threads::ManagerError::into_proto),

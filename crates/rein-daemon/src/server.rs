@@ -1754,7 +1754,7 @@ impl Connection {
                             account_limits: true,
                             usage_prices: true,
                             usage_hidden_models: true,
-                            usage_model_merges: false,
+                            usage_model_merges: true,
                         })
                     }
                 }

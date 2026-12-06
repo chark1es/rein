@@ -679,12 +679,14 @@ async fn creates_streams_and_moves_between_active_pinned_and_settled() {
             account_limits,
             usage_prices,
             usage_hidden_models,
+            usage_model_merges,
             ..
         } => {
             assert_eq!(protocol_version, rein_protocol::PROTOCOL_VERSION);
             assert!(account_limits, "this daemon reads account limits");
             assert!(usage_prices, "this daemon keeps custom prices");
             assert!(usage_hidden_models, "this daemon keeps hidden models");
+            assert!(usage_model_merges, "this daemon merges models");
             assert!(hosts[0].online);
             assert_eq!(hosts[0].host_id, host);
             // The fake harness stands in for Claude Code. The host lists only
@@ -7375,4 +7377,52 @@ async fn custom_model_prices_are_saved_cleared_and_checked() {
             .expect("show a model"),
     );
     assert!(shown.hidden.is_empty());
+
+    // Merging: two models into one named row, saved and read back, then a
+    // refused chain and an unmerge that dissolves the row.
+    let mut merge = std::collections::BTreeMap::new();
+    merge.insert("team/model-x".to_owned(), Some("Model X".to_owned()));
+    merge.insert("proxy/model-x".to_owned(), Some("Model X".to_owned()));
+    let merged = prices(
+        client
+            .request(ClientRequest::SetUsageModelMerges { changes: merge })
+            .await
+            .expect("merge models"),
+    );
+    assert_eq!(
+        merged.merged.get("proxy/model-x").map(String::as_str),
+        Some("Model X")
+    );
+    assert_eq!(merged.merged.len(), 2);
+    assert!(
+        merged
+            .models
+            .iter()
+            .any(|model| model.model == "proxy/model-x"),
+        "a merged model is listed so it can be taken out again"
+    );
+    let reread = prices(
+        client
+            .request(ClientRequest::GetUsagePrices)
+            .await
+            .expect("get prices"),
+    );
+    assert_eq!(reread.merged, merged.merged, "merges are saved");
+    let mut chain = std::collections::BTreeMap::new();
+    chain.insert("other".to_owned(), Some("team/model-x".to_owned()));
+    chain.insert("another".to_owned(), Some("team/model-x".to_owned()));
+    let refused = client
+        .request(ClientRequest::SetUsageModelMerges { changes: chain })
+        .await
+        .expect_err("a row named after another row's member is refused");
+    assert_eq!(refused.code, ProtoErrorCode::InvalidRequest);
+    let mut unmerge = std::collections::BTreeMap::new();
+    unmerge.insert("proxy/model-x".to_owned(), None);
+    let unmerged = prices(
+        client
+            .request(ClientRequest::SetUsageModelMerges { changes: unmerge })
+            .await
+            .expect("unmerge"),
+    );
+    assert!(unmerged.merged.is_empty(), "a row of one is dissolved");
 }

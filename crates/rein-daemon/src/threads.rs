@@ -11341,6 +11341,24 @@ impl ThreadManager {
             })
     }
 
+    /// Merges models into one row of the Usage page's model list or takes
+    /// them out again.
+    pub async fn set_usage_model_merges(
+        &self,
+        changes: std::collections::BTreeMap<String, Option<String>>,
+    ) -> Result<rein_protocol::UsagePrices, ManagerError> {
+        let meter = self
+            .meter()
+            .ok_or_else(|| ManagerError::Unsupported("metering is not enabled".into()))?;
+        meter
+            .set_model_merges(changes)
+            .await
+            .map_err(|error| match error {
+                rein_meter::PriceError::Invalid(message) => ManagerError::InvalidRequest(message),
+                rein_meter::PriceError::Store(error) => ManagerError::Internal(error.to_string()),
+            })
+    }
+
     /// Finishes a thread-cost update a stopped daemon left half done.
     ///
     /// A price save records its models as pending in the same transaction as
