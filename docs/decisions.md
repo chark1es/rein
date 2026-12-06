@@ -4894,8 +4894,10 @@ on its own. People wanted to count them as one row.
   turns would land there by name anyway; a row left with fewer than two models is dissolved.
   Renaming sets every member to the new name.
 - **Every change is conditional on the rows it was built from.** The page sends, with every
-  merge, rename, unmerge, removal and Undo, `seen_rows`: each row it touches (the target, every
-  existing row picked, the row it lands in) with the members it showed. Under the save lock the
+  merge, rename, unmerge, removal and Undo, `seen_rows`: every existing row the change is built
+  from (each merged row picked, the row renamed or taken apart, the rows an Undo puts back), with
+  the members it showed, and the row it lands in (its members as shown, or seen absent). Under
+  the save lock the
   daemon saves nothing, and answers with a conflict, if any of those rows holds other members now
   (namesakes included) or if a named model is in a row not listed; these are checked before any
   rule, so a stale view is told so rather than given a rule error about rows it never saw. After
@@ -4917,7 +4919,9 @@ on its own. People wanted to count them as one row.
   Merge with…. Ids are trimmed with the daemon's own rule (Unicode White_Space, which keeps
   U+FEFF and strips U+0085, unlike JavaScript's `trim()`), in the merge dialog and the price
   editor alike, and every id-keyed map is built from own entries, so a model or row named
-  `__proto__` is a key like any other.
+  `__proto__` is a key like any other. A merge or hide save takes the ledger's write lock when it
+  begins (`BEGIN IMMEDIATE`), so a turn recorded on another connection between its read and its
+  writes waits instead of making the save fail with "database is locked".
 - **Undo is exactly what the change did.** The answer (`UsageModelMerges`) carries, for every
   model whose row changed, its row before and after, computed and read under the same lock as the
   save, rules' side effects included. Undo sends the inverse, conditional on every row it touches

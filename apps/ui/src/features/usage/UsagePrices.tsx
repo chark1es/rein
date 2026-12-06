@@ -239,7 +239,10 @@ export function UsagePricesDialog({
     snapshot.current = prices.overrides;
     const base = rowsOf(prices);
     if (initialModel) {
-      const existing = base.find((row) => row.model === initialModel);
+      // Trimmed on both sides, as the daemon keeps ids: a ledger id with
+      // stray white space opens the price saved under the trimmed id.
+      const wanted = trimModelId(initialModel);
+      const existing = base.find((row) => trimModelId(row.model) === wanted);
       if (existing) {
         focusId.current = existing.id;
       } else {
@@ -264,7 +267,7 @@ export function UsagePricesDialog({
   const saved = snapshot.current;
   const editable = prices?.editable ?? false;
   const builtin = useMemo(
-    () => new Map((prices?.models ?? []).map((entry) => [entry.model, entry.builtin])),
+    () => new Map((prices?.models ?? []).map((entry) => [trimModelId(entry.model), entry.builtin])),
     [prices],
   );
   const checks = rows.map((row) => {
@@ -277,9 +280,9 @@ export function UsagePricesDialog({
   });
   const changes = checks.flatMap((check) => (check.kind === "change" ? [check] : []));
   const invalid = checks.some((check) => check.kind === "error");
-  const suggestions = (prices?.models ?? [])
-    .map((entry) => entry.model)
-    .filter((model) => !rows.some((row) => trimModelId(row.model) === model));
+  const suggestions = [
+    ...new Set((prices?.models ?? []).map((entry) => trimModelId(entry.model))),
+  ].filter((model) => model !== "" && !rows.some((row) => trimModelId(row.model) === model));
 
   const update = (id: string, next: (row: Row) => Row) =>
     setRows((current) => current.map((row) => (row.id === id ? next(row) : row)));

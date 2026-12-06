@@ -13,3 +13,11 @@ const EDGES = new RegExp(`^[${WHITE_SPACE}]+|[${WHITE_SPACE}]+$`, "gu");
 export function trimModelId(id: string): string {
   return id.replace(EDGES, "");
 }
+
+/**
+ * Whether two lists of ids are the same, entry by entry. Ids may hold any
+ * character, a newline included, so lists are never compared joined.
+ */
+export function sameIds(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((id, index) => id === b[index]);
+}

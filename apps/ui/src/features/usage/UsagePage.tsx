@@ -21,6 +21,7 @@ import { useNow } from "@/hooks/use-now";
 import { harnessFromKey, harnessLabel, harnessSeed } from "@/lib/entities";
 import { absoluteDateTime, absoluteTime, formatCost, formatTokens } from "@/lib/format";
 import { formatList, formatNumber, i18n } from "@/lib/i18n";
+import { trimModelId } from "@/lib/model-id";
 import { navigate, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 
@@ -444,6 +445,19 @@ function Breakdown({
     }
     return [...ids];
   }, [byModel, prices, report.groups, merged]);
+  // The ids with ledger rows (trimmed), as the daemon counts them: the ones
+  // its rules join to a row named after them. Every row of this report ran.
+  const ranModels = useMemo(() => {
+    const ids = new Set(
+      (prices?.models ?? [])
+        .filter((entry) => entry.ran === true)
+        .map((entry) => trimModelId(entry.model)),
+    );
+    for (const group of report.groups) {
+      if (!merged.has(group.key)) ids.add(trimModelId(group.key));
+    }
+    return ids;
+  }, [prices, report.groups, merged]);
   // Any model the ledger names can be priced, including one first seen after
   // the prices were read; "unknown" stands for rows with no model at all,
   // which no price would match.
@@ -606,6 +620,7 @@ function Breakdown({
         target={merging?.target ?? null}
         mode={merging?.mode ?? "merge"}
         models={mergeModels}
+        ran={ranModels}
         merged={report.merged}
         generation={generation}
         onOpenChange={(open) => {

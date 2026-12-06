@@ -202,6 +202,34 @@ describe("the price editor", () => {
     expect(checkRow(row("\uFEFFa"), {}, new Set(["a"]))).toMatchObject({ kind: "change" });
   });
 
+  it("opens the saved price of a ledger id with white space the daemon trims", () => {
+    mock.state.prices = {
+      ...saved,
+      overrides: {
+        a: {
+          input_per_million: 1_000_000,
+          output_per_million: 2_000_000,
+          cache_read_per_million: null,
+          cache_write_per_million: null,
+        },
+      },
+      models: [
+        { model: "\u0085a", builtin: null },
+        { model: "b ", builtin: null },
+      ],
+    };
+    render(<UsagePricesDialog open onOpenChange={() => {}} initialModel={"\u0085a"} />);
+    // No second, duplicate draft: the saved row for "a" is the one opened.
+    expect(screen.queryByRole("combobox", { name: "Model ID" })).toBeNull();
+    expect(screen.getByRole("textbox", { name: "Input price for a" })).toHaveProperty("value", "1");
+    expect(screen.queryByRole("alert")).toBeNull();
+    // Suggestions are the trimmed ids, without the one already listed.
+    const options = [...document.querySelectorAll("datalist option")].map((node) =>
+      node.getAttribute("value"),
+    );
+    expect(options).toEqual(["b"]);
+  });
+
   it("returns a model to the built-in price", async () => {
     render(<UsagePricesDialog open onOpenChange={() => {}} />);
     fireEvent.click(

@@ -548,9 +548,15 @@ describe("the merge dialog", () => {
     expect(within(dialog).getByRole("button", { name: "Merge" }).hasAttribute("disabled")).toBe(
       true,
     );
+    const hint = within(dialog).getByText(
+      "Nothing to change: these models are already in that row.",
+    );
+    // The reason is announced politely and describes the button.
+    const status = hint.closest('[role="status"]');
+    expect(status?.getAttribute("aria-live")).toBe("polite");
     expect(
-      within(dialog).getByText("Nothing to change: these models are already in that row."),
-    ).toBeTruthy();
+      within(dialog).getByRole("button", { name: "Merge" }).getAttribute("aria-describedby"),
+    ).toBe(status?.id);
   });
 
   it("keeps a row and a model named __proto__ as keys like any other", async () => {
@@ -579,6 +585,72 @@ describe("the merge dialog", () => {
       changes: { ["__proto__"]: "__proto__", [GO]: "__proto__" },
       seen_rows: { ["__proto__"]: [] },
     });
+  });
+
+  it("joins a model named like the row only if it ran", async () => {
+    // X has a custom price but never ran: only picking it would add it.
+    mock.responses.get_usage_prices = {
+      type: "usage_prices",
+      prices: { ...prices, models: [...prices.models, { model: "X", builtin: null }] },
+    };
+    const dialog = await openFrom(GO);
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: "gpt-6" }));
+    fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "X" } });
+    await act(async () => fireEvent.click(within(dialog).getByRole("button", { name: "Merge" })));
+    expect(merges()).toEqual([
+      {
+        type: "set_usage_model_merges",
+        changes: { [GO]: "X", "gpt-6": "X" },
+        seen_rows: { X: [] },
+      },
+    ]);
+  });
+
+  it("tells member lists apart entry by entry, newlines and all", async () => {
+    const tricky = { ...merged, "a\nb": "X", c: "X" };
+    mock.responses.get_usage = {
+      type: "usage_report",
+      report: {
+        ...report,
+        groups: [...report.groups, { key: "X", totals: totals({ cost_micros: 2 }) }],
+        merged: tricky,
+      },
+    };
+    mock.responses.get_usage_prices = {
+      type: "usage_prices",
+      prices: { ...prices, merged: tricky },
+    };
+    const dialog = await openFrom(GO);
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: "X" }));
+    // Same text joined, different members: a, then "b\nc".
+    mock.responses.get_usage = {
+      type: "usage_report",
+      report: {
+        ...report,
+        groups: [...report.groups, { key: "X", totals: totals({ cost_micros: 2 }) }],
+        merged: { ...merged, a: "X", "b\nc": "X" },
+      },
+    };
+    await act(async () => loadUsage({ quiet: true }));
+    expect(within(dialog).getByRole("alert").textContent).toBe("X changed; check it again.");
+  });
+
+  it("keeps Merge off while the name points at a picked row that went away", async () => {
+    const dialog = await openFrom(GO);
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: "gpt-6" }));
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: OPUS }));
+    fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: OPUS } });
+    // Another device takes the row apart; a refresh lands.
+    mock.responses.get_usage = { type: "usage_report", report: { ...report, merged: {} } };
+    await act(async () => loadUsage({ quiet: true }));
+    const alert = within(dialog).getByRole("alert");
+    expect(alert.textContent).toBe(`${OPUS} changed; check it again.`);
+    const merge = within(dialog).getByRole("button", { name: "Merge" });
+    expect(merge.hasAttribute("disabled")).toBe(true);
+    expect(merge.getAttribute("aria-describedby")?.split(" ")).toContain(alert.id);
+    // Another name is another merge, which may go ahead.
+    fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "Opus" } });
+    expect(merge.hasAttribute("disabled")).toBe(false);
   });
 
   it("offers no Merge that would change nothing", async () => {

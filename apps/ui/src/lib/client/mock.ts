@@ -94,7 +94,7 @@ import type {
   UsageTotals,
   WorktreeSettings,
 } from "@/gen";
-import { trimModelId } from "@/lib/model-id";
+import { sameIds, trimModelId } from "@/lib/model-id";
 import { decodeBinaryFrame, encodeBinaryFrame, BinaryKind as TerminalBinaryKind } from "./binary";
 import { MockForge } from "./mockForge";
 import type { Transport, TransportHandlers } from "./types";
@@ -5030,7 +5030,8 @@ class MockDaemon {
     const models = new Set<string>(Object.keys(this.usagePriceOverrides));
     for (const thread of this.threads.values()) models.add(thread.summary.model);
     for (const model of this.usageHiddenModels) models.add(model);
-    const merged = effectiveModelMerges(this.usageModelMerges, this.ranModels());
+    const ran = this.ranModels();
+    const merged = effectiveModelMerges(this.usageModelMerges, ran);
     for (const model of merged.keys()) models.add(model);
     return {
       overrides: { ...this.usagePriceOverrides },
@@ -5044,6 +5045,8 @@ class MockDaemon {
               cache_write_per_million: 3_750_000,
             }
           : null,
+        // Like the daemon: only a model with turns ran.
+        ...(ran.has(trimModelId(model)) ? { ran: true } : {}),
       })),
       editable: true,
       hidden: [...this.usageHiddenModels].sort(),
@@ -6818,7 +6821,8 @@ export function checkSeenRows(
   for (const [rawRow, members] of Object.entries(seen)) {
     const row = trimModelId(rawRow);
     const want = [...new Set((members ?? []).map((model) => trimModelId(model)))].sort();
-    if (membersOf(row).join("\n") !== want.join("\n")) return changedSince(row);
+    // Entry by entry: an id may hold a newline.
+    if (!sameIds(membersOf(row), want)) return changedSince(row);
   }
   const rows = new Set(Object.keys(seen).map((row) => trimModelId(row)));
   for (const model of new Set(named.map((id) => trimModelId(id)))) {

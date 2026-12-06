@@ -166,6 +166,10 @@ was named.
   not be named after a model that is in another row; a model that ran under a
   row's name joins that row; a row left with fewer than two models is
   dissolved. Renaming a row sets every member to the new name.
+- **Saving.** A merge, hide or price save takes the ledger's write lock when
+  it begins (`BEGIN IMMEDIATE`), so a turn recorded on another connection
+  between its read and its writes waits rather than failing the save with
+  "database is locked".
 - **Condition.** `seen_rows` (each row the change was built from, with the
   members the sender saw; empty: no such row) makes a change conditional.
   Under the save lock the daemon refuses with a conflict, saving nothing, if
@@ -195,8 +199,13 @@ was named.
   changed since it was shown; check it and try again"); a merge or rename
   dialog whose row changes while it is open closes the same way, and a picked
   entry that changes while the dialog is open is unchecked and named. A merge
-  into an existing row waits until that row is checked, and a new destination
-  is sent as seen absent. Merge is offered only when a picked model would end
+  into an existing row waits until that row is checked (and stays off while
+  the name points at a checked row that changed or went away), and a new
+  destination is sent as seen absent. A model on its own named like the row is
+  added to the change only if it ran (`UsagePriceModel.ran`, the daemon's own
+  rule); one listed only for a price or a hidden setting joins only when
+  picked. The reason Merge is off is announced politely and describes the
+  button. Merge is offered only when a picked model would end
   up in another row; a rename onto another row's name points at Merge with…
   instead. The price editor trims ids with the daemon's rule too, so a
   member's price lands on its exact id. Rows, the merge dialog and

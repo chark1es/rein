@@ -116,6 +116,25 @@ describe("merging models in the demo daemon", () => {
     expect(checkPlanMovesOnlyNamed(none, plan(none, named), Object.keys(named))).toBeNull();
   });
 
+  it("compares a seen row entry by entry, like the daemon", () => {
+    const now = new Map([
+      ["a", "X"],
+      ["b\nc", "X"],
+    ]);
+    expect(checkSeenRows(now, [], { X: ["a\nb", "c"] })).toMatch(/changed since it was shown/);
+    expect(checkSeenRows(now, [], { X: ["a", "b\nc"] })).toBeNull();
+  });
+
+  it("marks only models with turns as ran", async () => {
+    const { request, close } = harness();
+    await request({ type: "set_hidden_usage_models", changes: { "never-ran": true } });
+    const answer = (await request({ type: "get_usage_prices" })) as { prices: UsagePrices };
+    const flags = new Map(answer.prices.models.map((entry) => [entry.model, entry.ran === true]));
+    expect(flags.get("never-ran")).toBe(false);
+    expect([...flags.values()]).toContain(true);
+    close();
+  });
+
   it("trims ids exactly as the daemon does", () => {
     // U+FEFF is part of an id to the daemon; U+0085 is white space to it.
     expect(trimModelId("\uFEFFa")).toBe("\uFEFFa");
