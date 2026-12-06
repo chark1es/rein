@@ -107,6 +107,20 @@ pub struct GitThreadStatus {
     pub remote_count: Option<u32>,
 }
 
+/// This machine's Labs switch for git actions.
+///
+/// **Open fork pull requests in the main project** is off until the person
+/// turns it on in Settings → Labs. While it is off, a status names no fork
+/// candidates, every pull request opens on the repository the branch is
+/// pushed to, and the daemon refuses a pinned open on any other repository.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct GitSettings {
+    /// Whether Settings → Labs → **Open fork pull requests in the main
+    /// project** is on for this machine.
+    #[serde(default)]
+    pub fork_prs: bool,
+}
+
 /// The branch and remote a git chain was decided from, pinned for every write
 /// in it.
 ///

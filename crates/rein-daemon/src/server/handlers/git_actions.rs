@@ -39,6 +39,16 @@ pub(super) fn spawn(_conn: &Connection) -> JoinHandle<()> {
     tokio::spawn(async {})
 }
 
+/// How this daemon names a status's push target: the forge hosts and the
+/// fork Labs switch, read per request so turning it on or off applies at
+/// once.
+fn naming(state: &AppState) -> git_actions::RepoNaming {
+    git_actions::RepoNaming {
+        hosts: state.forge.hosts(),
+        fork_prs: state.git_settings.fork_prs(),
+    }
+}
+
 /// Handles one git request on the connection's own loop.
 pub(super) async fn handle(
     conn: &Connection,
@@ -46,12 +56,9 @@ pub(super) async fn handle(
 ) -> Result<ResponseBody, ProtoError> {
     match request {
         ClientRequest::GitStatus { thread_id } => {
-            let status = git_actions::status_with_repo(
-                &conn.state.manager,
-                &thread_id,
-                conn.state.forge.hosts(),
-            )
-            .await?;
+            let status =
+                git_actions::status_with_repo(&conn.state.manager, &thread_id, naming(&conn.state))
+                    .await?;
             Ok(ResponseBody::GitStatus { status })
         }
         // The read loop defers these; handling one here is the same work.
@@ -77,8 +84,7 @@ async fn run(
     match request {
         ClientRequest::GitStatus { thread_id } => {
             let status =
-                git_actions::status_with_repo(&state.manager, &thread_id, state.forge.hosts())
-                    .await?;
+                git_actions::status_with_repo(&state.manager, &thread_id, naming(state)).await?;
             Ok(ResponseBody::GitStatus { status })
         }
         ClientRequest::GitCommit {
@@ -95,7 +101,7 @@ async fn run(
                 include_unstaged,
                 paths,
                 expect,
-                Some(state.forge.hosts()),
+                Some(naming(state)),
             )
             .await?;
             crate::server::record_audit(
@@ -121,7 +127,7 @@ async fn run(
                 &thread_id,
                 set_upstream,
                 expect,
-                Some(state.forge.hosts()),
+                Some(naming(state)),
             )
             .await?;
             crate::server::record_audit(

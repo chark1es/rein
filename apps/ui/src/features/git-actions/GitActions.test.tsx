@@ -538,6 +538,41 @@ describe("GitActions button", () => {
     expect(writes()).toEqual([]);
   });
 
+  it("names the sign-in the PR dialog needs instead of looking forever", async () => {
+    // A candidate remote, but no account signed in to the forge: the dialog
+    // says so and Open stays off; the skeleton is only for a running lookup.
+    const FORK = { ...REPO, owner: "alice", repo: "fork" };
+    const PARENT = { ...REPO, owner: "acme", repo: "parent" };
+    const status = retarget(PUSHED_STATUS, {
+      repo: FORK as GitPushTarget["repo"],
+      pr_candidates: [
+        {
+          remote: "upstream",
+          repo: PARENT as GitPushTarget["repo"] & object,
+          default_branch: "main",
+          ahead_of_default: 1,
+        },
+      ],
+    });
+    daemon({ status });
+    const base = request.getMockImplementation();
+    request.mockImplementation(async (body: Body) =>
+      body.type === "forge_list_accounts"
+        ? { type: "forge_accounts", accounts: [], capabilities: [] }
+        : base?.(body),
+    );
+    render(
+      <CreatePullRequestDialog summary={THREAD} status={status} open onOpenChange={() => {}} />,
+    );
+    expect(await screen.findByText(/Sign in to GitHub in Settings → Forges/)).toBeTruthy();
+    expect(screen.queryByText("Looking for a forge remote…")).toBeNull();
+    fireEvent.change(screen.getByLabelText("Base branch"), { target: { value: "main" } });
+    expect(screen.getByRole("button", { name: "Open pull request" }).hasAttribute("disabled")).toBe(
+      true,
+    );
+    expect(writes()).toEqual([]);
+  });
+
   it("keeps the chain's pin when the PR dialog takes over for a missing base", async () => {
     daemon({ status: retarget(COMMITTED_STATUS, { default_branch: null }) });
     renderButton();

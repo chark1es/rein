@@ -361,6 +361,11 @@ pub enum ResponseBody {
         /// The planned method and whether file restore is available.
         plan: crate::RewindPlan,
     },
+    /// This machine's Labs switch for git actions.
+    GitSettings {
+        /// The saved settings.
+        settings: crate::git_actions::GitSettings,
+    },
     /// This machine's Labs switches for rewinding.
     RewindSettings {
         /// Current settings.

@@ -749,6 +749,26 @@ async fn an_explicit_push_remote_that_is_not_a_remote_is_refused() {
     assert!(!pushed.status.success(), "nothing was pushed");
 }
 
+/// Finding D of round 3: a branch that tracks a local branch (`remote = .`,
+/// from `git switch -c feature --track main`) tracks no remote, so its first
+/// push sets the upstream to the pushed branch.
+#[tokio::test]
+async fn a_branch_tracking_a_local_branch_gets_its_upstream_on_first_push() {
+    let repo = Repo::new();
+    let origin = Bare::new();
+    repo.git(&["remote", "add", "origin", origin.path().to_str().unwrap()]);
+    repo.git(&["switch", "-c", "feature", "--track", "main"]);
+    assert_eq!(repo.git(&["config", "branch.feature.remote"]), ".");
+    repo.write("feature.txt", "feature\n");
+    repo.git(&["add", "feature.txt"]);
+    repo.git(&["commit", "-m", "Feature"]);
+    push_blocking(repo.path(), true).expect("push");
+    assert_eq!(
+        repo.git(&["rev-parse", "--abbrev-ref", "feature@{upstream}"]),
+        "origin/feature"
+    );
+}
+
 /// Not a fork: a branch cut from `origin/main` and pushed for the first time
 /// tracks `origin/<branch>` afterwards, exactly as before.
 #[tokio::test]
@@ -2030,7 +2050,7 @@ fn status_with_repo(repo: &Repo) -> GitThreadStatus {
     );
     let mut status = status_blocking(repo.path()).expect("status");
     if let Some(target) = status.push_target.as_mut() {
-        resolve_push_repo(repo.path(), target, &hosts);
+        resolve_push_repo(repo.path(), target, &hosts, true);
     }
     status
 }

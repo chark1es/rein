@@ -267,6 +267,18 @@ pub enum ClientRequest {
     ///
     /// Answered with [`crate::ResponseBody::RewindSettings`].
     GetRewindSettings,
+    /// This machine's Labs switch for git actions (fork pull requests).
+    ///
+    /// Answered with [`crate::ResponseBody::GitSettings`].
+    GetGitSettings,
+    /// Turn fork pull requests in the main project on or off for this
+    /// machine.
+    ///
+    /// Answered with the saved [`crate::ResponseBody::GitSettings`].
+    SetGitForkPrsEnabled {
+        /// New value.
+        enabled: bool,
+    },
     /// Turn file restore on or off for this machine.
     ///
     /// Answered with the saved [`crate::ResponseBody::RewindSettings`].
@@ -2165,6 +2177,7 @@ impl ClientRequest {
             | Self::GetWorktreeSettings
             | Self::RewindPlan { .. }
             | Self::GetRewindSettings
+            | Self::GetGitSettings
             | Self::ForgeListAccounts
             | Self::ForgeDetectRepo { .. }
             | Self::ForgeListPrs { .. }
@@ -2325,6 +2338,7 @@ impl ClientRequest {
             | Self::ClearWorktrees { .. }
             | Self::SetWorktreeSettings { .. }
             | Self::SetRewindSettingsEnabled { .. }
+            | Self::SetGitForkPrsEnabled { .. }
             | Self::SetAccountLimitsSettings { .. }
             | Self::SetUsagePrices { .. }
             | Self::SetHiddenUsageModels { .. }

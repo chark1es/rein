@@ -292,6 +292,7 @@ pub(super) async fn handle(
                     &base,
                     draft,
                     expect.as_ref(),
+                    conn.state.git_settings.fork_prs(),
                 )
                 .await;
             if let Ok(pr) = &result {

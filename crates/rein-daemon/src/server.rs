@@ -76,6 +76,8 @@ pub struct AppState {
     pub worktree_settings: Arc<crate::worktrees::settings::WorktreeSettingsStore>,
     /// This machine's Labs switches for rewinding a thread.
     pub rewind_settings: Arc<crate::rewind::RewindSettingsStore>,
+    /// This machine's Labs switch for git actions (fork pull requests).
+    pub git_settings: Arc<crate::git_settings::GitSettingsStore>,
     /// Host inventory.
     pub hosts: Arc<HostInventory>,
     /// Daemon-owned PTY terminals.
@@ -1948,6 +1950,18 @@ impl Connection {
                     .await
                     .map(|plan| ResponseBody::RewindPlan { plan })
                     .map_err(crate::threads::ManagerError::into_proto),
+                ClientRequest::GetGitSettings => Ok(ResponseBody::GitSettings {
+                    settings: self.state.git_settings.get(),
+                }),
+                ClientRequest::SetGitForkPrsEnabled { enabled } => {
+                    match self.state.git_settings.set_fork_prs(enabled) {
+                        Ok(settings) => Ok(ResponseBody::GitSettings { settings }),
+                        Err(error) => Err(ProtoError::plain(
+                            ProtoErrorCode::Internal,
+                            format!("could not save the fork pull request switch: {error}"),
+                        )),
+                    }
+                }
                 ClientRequest::GetRewindSettings => Ok(ResponseBody::RewindSettings {
                     settings: self.state.rewind_settings.get(),
                 }),

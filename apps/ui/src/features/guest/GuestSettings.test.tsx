@@ -16,6 +16,7 @@ vi.mock("@/lib/store/appStore", () => ({
 import { clientProto, ReinRequestError } from "@/lib/client/errors";
 import { setLocalePreference } from "@/lib/i18n";
 import { resetAccessStore } from "../access/store";
+import { resetGitLabsForTests } from "../git-actions/labs";
 import { resetRewindSettingsForTests } from "../rewind/settings";
 import { resetSkillsStore } from "../skills/store";
 import { GuestSettingsForm } from "./GuestSettings";
@@ -25,12 +26,19 @@ beforeEach(() => {
   resetGuestStoreForTests();
   resetAccessStore();
   resetRewindSettingsForTests();
+  resetGitLabsForTests();
   resetSkillsStore();
   request.mockReset();
   request.mockImplementation(
     (body: { type: string; enabled?: boolean; request?: { type: string; enabled?: boolean } }) => {
       if (body.type === "guest_settings" || body.type === "set_guest_settings") {
         return Promise.resolve({ type: "guest_settings", settings: { enabled: false } });
+      }
+      if (body.type === "get_git_settings" || body.type === "set_git_fork_prs_enabled") {
+        return Promise.resolve({
+          type: "git_settings",
+          settings: { fork_prs: body.enabled === true },
+        });
       }
       if (body.type === "get_rewind_settings" || body.type === "set_rewind_settings_enabled") {
         return Promise.resolve({
@@ -161,6 +169,19 @@ describe("Settings → Labs", () => {
       type: "set_rewind_settings_enabled",
       enabled: true,
     });
+  });
+
+  it("keeps fork pull requests in the main project off by default and turns them on", async () => {
+    render(<GuestSettingsForm />);
+    const name = "Open fork pull requests in the main project";
+    const toggle = await screen.findByRole("switch", { name });
+    await waitFor(() => expect(toggle.hasAttribute("disabled")).toBe(false));
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    fireEvent.click(toggle);
+    await waitFor(() =>
+      expect(screen.getByRole("switch", { name }).getAttribute("aria-checked")).toBe("true"),
+    );
+    expect(request).toHaveBeenCalledWith({ type: "set_git_fork_prs_enabled", enabled: true });
   });
 
   it("shows a failed outside-agent setting load under its switch", async () => {

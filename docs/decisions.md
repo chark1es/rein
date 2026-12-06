@@ -4602,9 +4602,10 @@ Rejected: hiding the alias only in the UI (the label was the only place its reso
 pre-selecting a level rein chose when the CLI names none (a guessed default is a hard-coded
 one).
 
-## ADR-082: A fork's pull request opens on the parent the forge confirms; pushes follow git
+## ADR-082: A fork's pull request opens on the parent the forge confirms (Labs); pushes follow git
 
-**Status:** Accepted
+**Status:** Accepted. Fork routing ships behind a Labs switch, off by default; the push rules ship
+for everyone.
 
 In a fork (`origin` fetches `acme/parent` and pushes to `alice/fork`, through `pushurl` or a
 separate remote), the one-click chain opened the request inside the fork. GitHub's own flow opens
@@ -4644,6 +4645,39 @@ it on the main project from `alice:feature` into `acme/parent:main`.
   repository: the push repository, as before.
 - **Only forges that take `owner:branch`.** GitHub, Gitea and Forgejo; the others report no
   parent and refuse a cross-repository head rather than opening on the wrong repository.
+
+- **Fork routing is Labs-only for now.** Settings → Labs → **Open fork pull requests in the main
+  project** (`GitSettings.fork_prs`, `<data_dir>/git-settings.json`) is off by default. Off: the
+  status carries no `pr_candidates` and no `counts_unknown`, so the client never asks
+  `ForgeRepoInfo`, never confirms a base and never says "into …"; the pull request opens on the
+  push repository exactly as ADR-077 describes, and the daemon refuses a pin whose `base_repo`
+  differs from the push repository. The push precedence and upstream rules above are git-compat
+  fixes and apply either way. Three council rounds left races specific to split remotes; those
+  are the follow-ups below, and fixing them is the condition for leaving Labs.
+- **Unknown counts need two forge repositories.** `counts_unknown` is set only when the push
+  remote's fetch and push URLs both name forge repositories and they differ; split https/ssh
+  URLs, an unknown host or a mirror path are not a fork, and marking them made every push ask.
+
+Follow-ups before it leaves Labs:
+
+- After `alice:main` is pushed on a split remote (`pushurl`), git moves
+  `refs/remotes/origin/main` to the fork's commit, so the parent's count reads
+  zero and **Create PR** greys out. Compare against a fetch-only parent ref or
+  ask the forge for the comparison.
+- **Create PR** can push the fork's default branch without the confirmation:
+  the guard only looks at chains with an explicit push step, and the open
+  pushes first. Confirm once the push probe says a write is needed.
+- An open pull request plus new local commits on a split remote shows
+  **View PR** and offers no push.
+- Without a confirmed parent, the base on a split remote is the fetch
+  repository's default; use the push repository's (`pushDefaultBranch`).
+- The repository-info cache lives for the daemon session; give it a TTL, or
+  cache only the parent.
+- A same-forge collaborator remote makes the pull request depend on the
+  repository-info lookup (acceptable while it is in Labs).
+- GitHub's existing-request lookup for a fork in the parent's own
+  organisation (`acme:feature`) cannot tell `acme/fork`'s branch from
+  `acme/parent`'s; match the head repository client-side.
 
 Rejected: choosing the base from local remotes alone (round one of this change: an unrelated
 `upstream` or a collaborator's fork became the base); asking the forge in every status read (the

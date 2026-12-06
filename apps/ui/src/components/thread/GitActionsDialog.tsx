@@ -509,7 +509,17 @@ export function CreatePullRequestDialog({
    * failure is shown instead of falling back to the push repository.
    */
   const confirming = hasCandidates && context.kind !== "ready";
-  const confirmError = confirming && context.kind === "error" ? context.message : null;
+  // Why the destination stays unknown, in words; the skeleton is only for
+  // a lookup still running.
+  const confirmError = !confirming
+    ? null
+    : context.kind === "error"
+      ? context.message
+      : context.kind === "no_account"
+        ? t("gitButton.reason.noAccount", { forge: forgeLabel(context.repo.forge) })
+        : context.kind === "none"
+          ? t("pullRequest.noRemote")
+          : null;
   const prBase = target ? pullRequestBase(target, context) : null;
   const defaultBase = prBase ? (prBase.branch ?? "") : (status?.default_branch ?? "");
   const opening = useRef({ title: summary.title, base: defaultBase });

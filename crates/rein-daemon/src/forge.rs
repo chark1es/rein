@@ -1094,13 +1094,14 @@ impl ForgeService {
         base: &str,
         draft: bool,
         expect: Option<&rein_protocol::GitTarget>,
+        fork_prs: bool,
     ) -> Result<ForgePullRequest, ForgeServiceError> {
         let snapshot = manager.get_thread(thread_id, 0).await?;
         let workspace = PathBuf::from(&snapshot.summary.workspace_path);
         if let Some(expect) = expect {
             return self
                 .open_pinned_pr(
-                    &workspace, thread_id, repo, title, body, base, draft, expect,
+                    &workspace, thread_id, repo, title, body, base, draft, expect, fork_prs,
                 )
                 .await;
         }
@@ -1159,18 +1160,23 @@ impl ForgeService {
         base: &str,
         draft: bool,
         expect: &rein_protocol::GitTarget,
+        fork_prs: bool,
     ) -> Result<ForgePullRequest, ForgeServiceError> {
         let pinned = {
             let workspace = workspace.to_path_buf();
             let expect = expect.clone();
             let hosts = self.hosts.clone();
-            tokio::task::spawn_blocking(move || pinned_workspace(&workspace, &expect, &hosts))
-                .await
-                .map_err(|error| ForgeServiceError::Local(format!("git check failed: {error}")))??
+            tokio::task::spawn_blocking(move || {
+                pinned_workspace(&workspace, &expect, &hosts, fork_prs)
+            })
+            .await
+            .map_err(|error| ForgeServiceError::Local(format!("git check failed: {error}")))??
         };
         // A request on the parent needs the forge to say, again, that it is
         // the parent; the session cache makes that free after the first ask.
-        let info = if pinned.wants_parent(expect) {
+        // With the Labs switch off the forge is never asked: the decision
+        // below refuses any other repository.
+        let info = if fork_prs && pinned.wants_parent(expect) {
             let (_account, client) = self.resolve_client(None, &pinned.push_repo)?;
             Some(
                 self.repo_info_with(client.as_ref(), &pinned.push_repo)
@@ -1179,7 +1185,7 @@ impl ForgeService {
         } else {
             None
         };
-        let plan = decide_open(&pinned, repo.as_ref(), expect, info.as_ref())?;
+        let plan = decide_open(&pinned, repo.as_ref(), expect, info.as_ref(), fork_prs)?;
         let (account, client) = self.resolve_client(None, &plan.repo)?;
         let pr = self
             .open_pr_until(
@@ -1646,6 +1652,7 @@ pub(crate) fn pinned_workspace(
     workspace: &Path,
     expect: &rein_protocol::GitTarget,
     hosts: &ForgeHosts,
+    fork_prs: bool,
 ) -> Result<PinnedWorkspace, ForgeServiceError> {
     let push_remote = expect.push_remote.clone().ok_or_else(|| {
         ForgeError::InvalidRequest("a pull request needs the remote its branch is pushed to".into())
@@ -1658,7 +1665,7 @@ pub(crate) fn pinned_workspace(
                 expect.branch
             ))
         })?;
-    crate::git_actions::resolve_push_repo(workspace, &mut target, hosts);
+    crate::git_actions::resolve_push_repo(workspace, &mut target, hosts, fork_prs);
     let push_repo = target.repo.clone().ok_or_else(|| {
         ForgeError::Conflict(format!(
             "{push_remote} pushes to {}, which is not a supported forge repository; nothing was pushed or opened",
@@ -1686,10 +1693,20 @@ pub(crate) fn decide_open(
     asked: Option<&ForgeRepoRef>,
     expect: &rein_protocol::GitTarget,
     info: Option<&rein_protocol::ForgeRepoInfo>,
+    fork_prs: bool,
 ) -> Result<PinnedOpen, ForgeServiceError> {
     use crate::git_actions::same_repo;
     let push_repo = &pinned.push_repo;
     let repo = match expect.base_repo.as_ref() {
+        Some(base) if !same_repo(base, push_repo) && !fork_prs => {
+            return Err(ForgeError::Conflict(format!(
+                "a pull request from {} opens on {}, where it is pushed; opening it on {} needs Settings → Labs → Open fork pull requests in the main project, so nothing was pushed or opened",
+                expect.branch,
+                push_repo.full_name(),
+                base.full_name(),
+            ))
+            .into());
+        }
         Some(base) if !same_repo(base, push_repo) => {
             let parent = info.and_then(|info| info.parent.as_ref());
             if !parent.is_some_and(|parent| same_repo(&parent.repo, base)) {

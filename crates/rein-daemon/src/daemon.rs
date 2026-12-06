@@ -444,6 +444,11 @@ impl DaemonBuilder {
                 .map_err(|error| anyhow::anyhow!("open rewind settings: {error}"))?,
         );
         manager.set_file_rewind_enabled(rewind_settings.files_enabled());
+        // Fork pull requests in the main project are a Labs feature, off by
+        // default; git status and the pinned open read it per request.
+        let git_settings = Arc::new(crate::git_settings::GitSettingsStore::open(
+            &self.config.data_dir,
+        ));
 
         // Scheduled tasks share the journal so the timer, secrets and run
         // history survive a restart. The runner starts once the worktree
@@ -900,6 +905,7 @@ impl DaemonBuilder {
             worktree_creator,
             worktree_settings,
             rewind_settings,
+            git_settings,
             hosts,
             terminals,
             blobs,
@@ -939,6 +945,7 @@ pub struct Daemon {
     worktree_creator: Arc<crate::worktrees::create::WorktreeCreator>,
     worktree_settings: Arc<crate::worktrees::settings::WorktreeSettingsStore>,
     rewind_settings: Arc<crate::rewind::RewindSettingsStore>,
+    git_settings: Arc<crate::git_settings::GitSettingsStore>,
     hosts: Arc<HostInventory>,
     terminals: Arc<TerminalManager>,
     blobs: Arc<BlobStore>,
@@ -1236,6 +1243,7 @@ impl Daemon {
             thread_starts: Arc::default(),
             worktree_settings: Arc::clone(&self.worktree_settings),
             rewind_settings: Arc::clone(&self.rewind_settings),
+            git_settings: Arc::clone(&self.git_settings),
             hosts,
             terminals: Arc::clone(&self.terminals),
             blobs: Arc::clone(&self.blobs),

@@ -1323,7 +1323,12 @@
     "skills": "Skills",
     "managedSkills": "Gestionar las carpetas de skills con rein",
     "managedSkillsHint": "Cada harness ve exactamente las skills elegidas en la página Skills; las carpetas que rein no gestiona se apartan, no se borran. Desactivado por defecto mientras se termina de pulir.",
-    "managedSkillsOffNote": "Desactivarlo también deja de gestionar las carpetas de skills y devuelve a su sitio las que rein apartó. Instalar, actualizar y quitar skills funciona igual en ambos casos."
+    "managedSkillsOffNote": "Desactivarlo también deja de gestionar las carpetas de skills y devuelve a su sitio las que rein apartó. Instalar, actualizar y quitar skills funciona igual en ambos casos.",
+    "git": "Git",
+    "forkPrs": "Abrir los pull requests de un fork en el proyecto principal",
+    "forkPrsHint": "Cuando una rama se envía a tu fork, el botón de git abre su pull request en el proyecto del que se hizo el fork, una vez que la forja confirma cuál es. Desactivado por defecto mientras se termina de pulir.",
+    "forkPrsOffNote": "Mientras esté desactivado, cada pull request se abre en el repositorio al que se envía la rama, como antes, y rein nunca consulta a la forja sobre un fork.",
+    "forkPrsFailed": "No se pudo cambiar el interruptor de pull requests de forks"
   },
   "access": {
     "title": "Compartir y acceso",

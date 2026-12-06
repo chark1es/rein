@@ -64,9 +64,16 @@ the forge (`by_branch` on that repository, by the fork owner's head for a
 fork); a lookup that fails or has no signed-in account only removes the PR
 step, and the menu says why.
 
-### Forks
+### Forks (Labs)
 
-When the repository the branch is pushed to is a fork, one click opens the
+Fork routing is behind Settings → Labs → **Open fork pull requests in the main
+project**, off by default. While it is off, a status names no candidates and
+no unknown counts, rein never asks the forge about a fork, the labels never say
+"into …", every pull request opens on the repository the branch is pushed to
+exactly as before, and the daemon refuses an open pinned to any other
+repository. The push rules under *Push* apply either way.
+
+With it on, when the repository the branch is pushed to is a fork, one click opens the
 request on the main project, from the fork's branch into the main project's
 default branch, as GitHub's own flow does (head `alice:feature`, base
 `acme/parent:main`). Only the forge can say what a fork's parent is, so the
@@ -123,10 +130,39 @@ With a confirmed base:
   opens on a parent only while the forge still names it the push
   repository's parent and a remote still fetches it; otherwise it refuses,
   naming both repositories, rather than opening somewhere else.
+- Unknown counts are reported only when the push remote's fetch and push URLs
+  both name forge repositories, and different ones. Split https/ssh URLs of
+  one repository, a host the table does not know, or a mirror path keep their
+  counts and push without asking.
+- The **Create pull request** dialog says why it cannot open (the forge's
+  error, or the sign-in the forge needs) instead of looking forever.
 - GitHub, Gitea and Forgejo open a request from a fork with an `owner:branch`
   head. GitLab, Bitbucket Cloud and Azure DevOps name the source repository
   differently and rein does not do that yet: in a fork there, the request
   still opens inside the push repository, as before.
+
+#### Follow-ups before it leaves Labs
+
+- After `alice:main` is pushed on a split remote (`pushurl`), git moves
+  `refs/remotes/origin/main` to the fork's commit, so the parent's count reads
+  zero and **Create PR** greys out. Compare against a fetch-only parent ref or
+  ask the forge for the comparison.
+- **Create PR** can push the fork's default branch without the confirmation:
+  the guard only looks at chains with an explicit push step, and the open
+  pushes first. Confirm once the push probe says a write is needed.
+- An open pull request plus new local commits on a split remote shows
+  **View PR** and offers no push.
+- Without a confirmed parent, the base on a split remote is the fetch
+  repository's default; use the push repository's (`pushDefaultBranch`).
+- The repository-info cache lives for the daemon session; give it a TTL, or
+  cache only the parent.
+- A same-forge collaborator remote makes the pull request depend on the
+  repository-info lookup (acceptable while it is in Labs).
+- GitHub's existing-request lookup for a fork in the parent's own
+  organisation (`acme:feature`) cannot tell `acme/fork`'s branch from
+  `acme/parent`'s; match the head repository client-side.
+
+### Running the chain
 
 One click runs the chain step by step, and the button shows the step it is on
 (*Writing commit message…*, *Committing…*, *Pushing…*, *Checking for an open

@@ -243,7 +243,11 @@ thread_id: ThreadId,
 /**
  * The sent user message a rewind would remove from.
  */
-before_item_id: string, } | { "type": "get_rewind_settings" } | { "type": "set_rewind_settings_enabled", 
+before_item_id: string, } | { "type": "get_rewind_settings" } | { "type": "get_git_settings" } | { "type": "set_git_fork_prs_enabled", 
+/**
+ * New value.
+ */
+enabled: boolean, } | { "type": "set_rewind_settings_enabled", 
 /**
  * New value.
  */

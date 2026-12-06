@@ -5,6 +5,7 @@ import { GroupByProjectSetting } from "@/features/threads/ThreadSettings";
 import { errorWords } from "@/lib/client/errors";
 import { useApp } from "@/lib/store/appStore";
 import { loadOutsideAgentSettings, setOutsideAgentEnabled, useAccess } from "../access/store";
+import { loadGitLabs, setForkPrsEnabled, useGitLabs } from "../git-actions/labs";
 import { loadRewindSettings, setRewindFilesEnabled, useRewindSettings } from "../rewind/settings";
 import { loadSkills, setManagedSkillsLabs, useSkills } from "../skills/store";
 import { guestErrorText, loadGuestSettings, setGuestLinksEnabled, useGuest } from "./guestStore";
@@ -29,6 +30,13 @@ export function GuestSettingsForm() {
     error: rewindError,
   } = useRewindSettings();
 
+  const {
+    forkPrs,
+    loading: gitLabsLoading,
+    saving: gitLabsSaving,
+    error: gitLabsError,
+  } = useGitLabs();
+
   const skillsLabs = useSkills((state) =>
     state.inventory ? state.inventory.managed_labs === true : null,
   );
@@ -40,6 +48,7 @@ export function GuestSettingsForm() {
     void loadGuestSettings();
     void loadOutsideAgentSettings();
     void loadRewindSettings();
+    void loadGitLabs();
   }, []);
 
   // The skills switch lives in the daemon's skill registry, which answers
@@ -76,6 +85,29 @@ export function GuestSettingsForm() {
           </p>
         ) : null}
         <p className="q-field-note">{t("labs.rewindOffNote")}</p>
+      </div>
+      <div className="q-group">
+        <h2>{t("labs.git")}</h2>
+        <div className="q-field">
+          <div className="lab">
+            <div className="t">{t("labs.forkPrs")}</div>
+            <div className="s">{t("labs.forkPrsHint")}</div>
+          </div>
+          <div className="ctl">
+            <Switch
+              checked={forkPrs === true}
+              aria-label={t("labs.forkPrs")}
+              disabled={gitLabsLoading || gitLabsSaving || forkPrs === null}
+              onCheckedChange={() => void setForkPrsEnabled(forkPrs !== true)}
+            />
+          </div>
+        </div>
+        {gitLabsError ? (
+          <p className="q-danger mt-2 mx-0 mb-0 text-xs" role="alert">
+            {errorWords(gitLabsError).message}
+          </p>
+        ) : null}
+        <p className="q-field-note">{t("labs.forkPrsOffNote")}</p>
       </div>
       <div className="q-group">
         <h2>{t("labs.skills")}</h2>

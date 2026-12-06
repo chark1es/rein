@@ -578,6 +578,10 @@ describe("split fetch and push URLs", () => {
         pushDefault: "main",
       }),
     ).toBe(true);
+    // Without a forge repository there is no fork and no question (split
+    // URLs of a host the table does not know push as before).
+    const noForge = split({ repo: null });
+    expect(pushesToDefaultBranch(noForge, "push", { kind: "loading" })).toBe(false);
     // A remote that fetches and pushes the same repository keeps its HEAD.
     const plain = status({ branch: "feature/widget" }, { default_branch: "main" });
     expect(pushesToDefaultBranch(plain, "push", { kind: "loading" })).toBe(false);

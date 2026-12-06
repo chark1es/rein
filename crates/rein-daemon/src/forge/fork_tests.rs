@@ -145,10 +145,16 @@ impl Fork {
             .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
     }
 
+    /// The status with the fork Labs switch on, as the fork tests need.
     fn status(&self) -> rein_protocol::GitThreadStatus {
+        self.status_with(true)
+    }
+
+    /// The status the daemon answers with the fork Labs switch `fork_prs`.
+    fn status_with(&self, fork_prs: bool) -> rein_protocol::GitThreadStatus {
         let mut status = crate::git_actions::status_blocking(&self.work).expect("status");
         if let Some(target) = status.push_target.as_mut() {
-            crate::git_actions::resolve_push_repo(&self.work, target, &hosts());
+            crate::git_actions::resolve_push_repo(&self.work, target, &hosts(), fork_prs);
         }
         status
     }
@@ -171,8 +177,18 @@ impl Fork {
         pin: &GitTarget,
         info: Option<&rein_protocol::ForgeRepoInfo>,
     ) -> Result<PinnedOpen, super::ForgeServiceError> {
-        let pinned = pinned_workspace(&self.work, pin, &hosts())?;
-        decide_open(&pinned, pin.base_repo.as_ref(), pin, info)
+        self.decide_with(pin, info, true)
+    }
+
+    /// [`Self::decide`] with the fork Labs switch `fork_prs`.
+    fn decide_with(
+        &self,
+        pin: &GitTarget,
+        info: Option<&rein_protocol::ForgeRepoInfo>,
+        fork_prs: bool,
+    ) -> Result<PinnedOpen, super::ForgeServiceError> {
+        let pinned = pinned_workspace(&self.work, pin, &hosts(), fork_prs)?;
+        decide_open(&pinned, pin.base_repo.as_ref(), pin, info, fork_prs)
     }
 }
 
@@ -624,10 +640,10 @@ async fn a_pin_without_a_base_repository_opens_on_the_push_repository() {
     let repo = Fork::via_upstream_remote();
     let mut pin = repo.pin(&github("acme", "parent"));
     pin.base_repo = None;
-    let pinned = pinned_workspace(&repo.work, &pin, &hosts()).expect("pinned");
+    let pinned = pinned_workspace(&repo.work, &pin, &hosts(), true).expect("pinned");
     assert!(!pinned.wants_parent(&pin));
     let fork = github("alice", "fork");
-    let plan = decide_open(&pinned, Some(&fork), &pin, None).expect("plan");
+    let plan = decide_open(&pinned, Some(&fork), &pin, None, true).expect("plan");
     assert_eq!(plan.repo, fork);
     assert_eq!(plan.head_repo, None);
 }
@@ -689,4 +705,159 @@ async fn split_fetch_and_push_urls_mark_the_remote_counts_unknown() {
     assert_eq!(target.behind, 1, "what origin/main alone would say");
     assert!(target.counts_unknown, "origin/main is the main project's");
     open_into_parent(&repo, "main", "main").await;
+}
+
+/// Opens the request on `alice/fork` itself, as #170 did: the plain branch
+/// name as the head, no head repository.
+async fn open_in_fork(repo: &Fork, plan: &PinnedOpen, head: &str) {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v3/repos/alice/fork/pulls"))
+        .and(body_json(json!({
+            "title": "Grow the widget",
+            "body": "Grows the widget.",
+            "head": head,
+            "base": "main",
+            "draft": false,
+        })))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "number": 3,
+            "title": "Grow the widget",
+            "state": "open",
+            "draft": false,
+            "user": {"login": "alice"},
+            "head": {"ref": head, "sha": "abc123"},
+            "base": {"ref": "main", "sha": "def456"},
+            "updated_at": "2024-05-01T12:00:00Z",
+            "html_url": "https://github.com/alice/fork/pull/3",
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // The forge is never asked about the repository with Labs off.
+    Mock::given(method("GET"))
+        .and(path("/api/v3/repos/alice/fork"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let client = rein_forge::GitHubClient::new(&server.uri(), "", 120).expect("client");
+    let data = tempfile::tempdir().expect("data dir");
+    let service = ForgeService::open(data.path()).expect("forge service");
+    service.shutdown();
+    let pr = service
+        .open_pr_until(
+            &repo.work,
+            plan.repo.clone(),
+            &plan.push_remote,
+            plan.head_repo.as_ref(),
+            "Grow the widget",
+            "Grows the widget.",
+            "main",
+            false,
+            &client,
+            crate::git_actions::Deadline::after(crate::git_actions::OPEN_PR_BUDGET),
+        )
+        .await
+        .expect("open");
+    assert_eq!(pr.summary.number, 3);
+}
+
+/// Labs off: every fork layout behaves exactly as #170. The status names no
+/// candidates and no unknown counts, the request opens on the repository the
+/// branch is pushed to, and a pin naming the parent is refused.
+#[tokio::test]
+async fn with_labs_off_every_fork_layout_opens_on_the_push_repository_as_before() {
+    for (name, repo) in [
+        ("pushurl", Fork::via_pushurl()),
+        ("upstream remote", Fork::via_upstream_remote()),
+    ] {
+        let target = repo.status_with(false).push_target.expect("a push target");
+        assert!(target.pr_candidates.is_empty(), "{name}: no candidates");
+        assert!(!target.counts_unknown, "{name}: counts as before");
+        assert_eq!(target.repo, Some(github("alice", "fork")), "{name}");
+        let refused = repo
+            .decide_with(&repo.pin(&github("acme", "parent")), None, false)
+            .expect_err("Labs off refuses another repository");
+        assert!(
+            refused.to_string().contains("Settings → Labs"),
+            "{name}: {refused}"
+        );
+        let plan = repo
+            .decide_with(&repo.pin(&github("alice", "fork")), None, false)
+            .expect("the push repository");
+        assert_eq!(plan.repo, github("alice", "fork"), "{name}");
+        assert_eq!(plan.head_repo, None, "{name}");
+        open_in_fork(&repo, &plan, "feature").await;
+    }
+}
+
+/// Labs off, the `gh repo fork` layout: the branch cut from `upstream/main`
+/// pushes to the fork (the git-compat rule stays) and the request opens in
+/// the fork, as #170 did.
+#[tokio::test]
+async fn with_labs_off_the_gh_repo_fork_layout_opens_the_request_in_the_fork() {
+    let repo = Fork::new();
+    repo.git(&["remote", "add", "origin", FORK_URL]);
+    repo.git(&["remote", "add", "upstream", PARENT_URL]);
+    for remote in ["origin", "upstream"] {
+        repo.git(&["fetch", "-q", remote]);
+        repo.git(&["remote", "set-head", remote, "main"]);
+    }
+    repo.git(&["switch", "-q", "-c", "feature", "--track", "upstream/main"]);
+    std::fs::write(repo.work.join("a.txt"), "two\n").expect("write");
+    repo.git(&["commit", "-qam", "Grow the widget"]);
+    let target = repo.status_with(false).push_target.expect("a push target");
+    assert_eq!(target.remote, "origin");
+    assert!(target.pr_candidates.is_empty());
+    crate::git_actions::push_blocking(&repo.work, true).expect("push");
+    // Pinned to the push repository, as a Labs-off client sends it; the
+    // forge asked about nothing but the open.
+    let pin = repo.pin(&github("alice", "fork"));
+    let plan = repo.decide_with(&pin, None, false).expect("plan");
+    assert_eq!(plan.repo, github("alice", "fork"));
+    open_in_fork(&repo, &plan, "feature").await;
+}
+
+/// Finding B of round 3: split https/ssh URLs that do not both name forge
+/// repositories (a host the table does not know, a mirror path) are not a
+/// fork: no unknown counts, so a push never asks about a default branch.
+#[tokio::test]
+async fn split_urls_that_are_not_two_forge_repositories_keep_their_counts() {
+    let repo = Fork::new();
+    let mirror = tempfile::tempdir().expect("mirror");
+    run(
+        None,
+        &[
+            "init",
+            "-q",
+            "--bare",
+            "-b",
+            "main",
+            mirror.path().to_str().unwrap(),
+        ],
+    );
+    // Fetches from an unknown host, pushes to a local mirror path.
+    repo.git(&[
+        "remote",
+        "add",
+        "origin",
+        "https://git.internal.invalid/team/widget.git",
+    ]);
+    repo.git(&[
+        "remote",
+        "set-url",
+        "--push",
+        "origin",
+        &format!("file://{}", mirror.path().display()),
+    ]);
+    repo.feature();
+    let target = repo.status_with(true).push_target.expect("a push target");
+    assert!(!target.counts_unknown);
+    assert!(target.pr_candidates.is_empty());
+    // A forge push URL with an unrecognised fetch host is not one either.
+    repo.git(&["remote", "set-url", "--push", "origin", FORK_URL]);
+    let target = repo.status_with(true).push_target.expect("a push target");
+    assert_eq!(target.repo, Some(github("alice", "fork")));
+    assert!(!target.counts_unknown);
 }

@@ -46,6 +46,7 @@ import type { FsTurnChanges } from "./FsTurnChanges";
 import type { FsWriteResult } from "./FsWriteResult";
 import type { GitCommitResult } from "./GitCommitResult";
 import type { GitPushResult } from "./GitPushResult";
+import type { GitSettings } from "./GitSettings";
 import type { GitThreadStatus } from "./GitThreadStatus";
 import type { GuestSettings } from "./GuestSettings";
 import type { GuestSharing } from "./GuestSharing";
@@ -342,7 +343,11 @@ prompt: RewoundPrompt, } | { "type": "rewind_plan",
 /**
  * The planned method and whether file restore is available.
  */
-plan: RewindPlan, } | { "type": "rewind_settings", 
+plan: RewindPlan, } | { "type": "git_settings", 
+/**
+ * The saved settings.
+ */
+settings: GitSettings, } | { "type": "rewind_settings", 
 /**
  * Current settings.
  */

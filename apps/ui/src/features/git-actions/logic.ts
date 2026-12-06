@@ -274,7 +274,11 @@ export function pushDefaultBranch(target: GitPushTarget, forge: ForgeContext): s
  * any branch might then land on the default branch, so it asks first.
  */
 export function pushDefaultUnknown(target: GitPushTarget, forge: ForgeContext): boolean {
-  return target.counts_unknown === true && pushDefaultBranch(target, forge) === null;
+  return (
+    target.counts_unknown === true &&
+    target.repo !== null &&
+    pushDefaultBranch(target, forge) === null
+  );
 }
 
 /**

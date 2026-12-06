@@ -221,17 +221,28 @@ pub async fn status(
     blocking(move || status_blocking(&workspace)).await
 }
 
+/// What naming a status's push target needs: the forge host table, and
+/// whether Settings → Labs → **Open fork pull requests in the main project**
+/// is on (only then are fork candidates and unknown counts reported).
+#[derive(Clone)]
+pub struct RepoNaming {
+    /// Hosts that name forge repositories.
+    pub hosts: rein_forge::ForgeHosts,
+    /// The fork Labs switch.
+    pub fork_prs: bool,
+}
+
 /// [`status`] with the push target's forge repository named, from the
 /// forge host table.
 pub async fn status_with_repo(
     manager: &Arc<ThreadManager>,
     thread_id: &ThreadId,
-    hosts: rein_forge::ForgeHosts,
+    naming: RepoNaming,
 ) -> Result<GitThreadStatus, GitActionError> {
     let workspace = workspace(manager, thread_id).await?;
     blocking(move || {
         let mut status = status_blocking(&workspace)?;
-        name_repo(&workspace, &mut status, Some(&hosts));
+        name_repo(&workspace, &mut status, Some(&naming));
         Ok(status)
     })
     .await
@@ -248,7 +259,7 @@ pub async fn commit(
     include_unstaged: bool,
     paths: Option<Vec<String>>,
     expect: Option<GitTarget>,
-    hosts: Option<rein_forge::ForgeHosts>,
+    naming: Option<RepoNaming>,
 ) -> Result<GitCommitResult, GitActionError> {
     let workspace = workspace(manager, thread_id).await?;
     blocking(move || {
@@ -256,7 +267,7 @@ pub async fn commit(
             check_target(&workspace, expect, "committed")?;
         }
         let mut result = commit_blocking(&workspace, &message, include_unstaged, paths.as_deref())?;
-        name_repo(&workspace, &mut result.status, hosts.as_ref());
+        name_repo(&workspace, &mut result.status, naming.as_ref());
         Ok(result)
     })
     .await
@@ -264,13 +275,9 @@ pub async fn commit(
 
 /// Names the forge repository of a status's push target, when the host
 /// table is at hand, so every status a client receives carries it.
-fn name_repo(
-    workspace: &Path,
-    status: &mut GitThreadStatus,
-    hosts: Option<&rein_forge::ForgeHosts>,
-) {
-    if let (Some(target), Some(hosts)) = (status.push_target.as_mut(), hosts) {
-        resolve_push_repo(workspace, target, hosts);
+fn name_repo(workspace: &Path, status: &mut GitThreadStatus, naming: Option<&RepoNaming>) {
+    if let (Some(target), Some(naming)) = (status.push_target.as_mut(), naming) {
+        resolve_push_repo(workspace, target, &naming.hosts, naming.fork_prs);
     }
 }
 
@@ -282,7 +289,7 @@ pub async fn push(
     thread_id: &ThreadId,
     set_upstream: bool,
     expect: Option<GitTarget>,
-    hosts: Option<rein_forge::ForgeHosts>,
+    naming: Option<RepoNaming>,
 ) -> Result<GitPushResult, GitActionError> {
     let workspace = workspace(manager, thread_id).await?;
     blocking(move || {
@@ -290,7 +297,7 @@ pub async fn push(
             check_target(&workspace, expect, "pushed")?;
         }
         let mut result = push_blocking(&workspace, set_upstream)?;
-        name_repo(&workspace, &mut result.status, hosts.as_ref());
+        name_repo(&workspace, &mut result.status, naming.as_ref());
         Ok(result)
     })
     .await
@@ -724,16 +731,26 @@ pub(crate) fn push_target_blocking(workspace: &Path, branch: &str) -> Option<Git
 /// else `url`) names the repository instead: the rewrite only changes how the
 /// bytes travel. The fetch URL is never used, so a remote that fetches from
 /// the parent and pushes to a fork names the fork.
+///
+/// Fork routing (`counts_unknown`, `pr_candidates`) is reported only with
+/// the Labs switch `fork_prs` on; off, the target is exactly what a pull
+/// request on the push repository needs, as before forks were routed.
 pub(crate) fn resolve_push_repo(
     workspace: &Path,
     target: &mut GitPushTarget,
     hosts: &rein_forge::ForgeHosts,
+    fork_prs: bool,
 ) {
     let detect = |url: String| rein_forge::detect_remote(&target.remote, &url, hosts);
     target.repo = effective_push_url(workspace, &target.remote)
         .and_then(detect)
         .or_else(|| configured_push_url(workspace, &target.remote).and_then(detect))
         .map(|remote| remote.repo);
+    if !fork_prs {
+        target.counts_unknown = false;
+        target.pr_candidates = Vec::new();
+        return;
+    }
     target.counts_unknown = fetches_elsewhere(workspace, target, hosts);
     target.pr_candidates = match target.repo.as_ref() {
         Some(repo) if repo.forge.opens_pr_from_fork() => {
@@ -744,8 +761,11 @@ pub(crate) fn resolve_push_repo(
 }
 
 /// Whether the push remote fetches another repository than its push URL
-/// names (`pushurl` pointing at a fork), compared as forge repositories when
-/// both are, else as URLs. Its `refs/remotes/<remote>/*` then mirror the fetch
+/// names (`pushurl` pointing at a fork). Only when BOTH name forge
+/// repositories, and different ones: split https/ssh URLs of one repository,
+/// a host the table does not know, or a mirror path are not a fork, and
+/// marking them unknown would make every push ask about a default branch
+/// nobody can name. Its `refs/remotes/<remote>/*` then mirror the fetch
 /// repository and say nothing about the one a push updates.
 fn fetches_elsewhere(
     workspace: &Path,
@@ -753,15 +773,13 @@ fn fetches_elsewhere(
     hosts: &rein_forge::ForgeHosts,
 ) -> bool {
     let detect = |url: String| rein_forge::detect_remote(&target.remote, &url, hosts);
-    let fetch = fetch_url(workspace, &target.remote);
-    let fetch_repo = fetch
-        .clone()
+    let fetch_repo = fetch_url(workspace, &target.remote)
         .and_then(detect)
         .or_else(|| configured_fetch_url(workspace, &target.remote).and_then(detect))
         .map(|remote| remote.repo);
     match (&target.repo, &fetch_repo) {
         (Some(push), Some(fetched)) => !same_repo(push, fetched),
-        _ => fetch.as_deref() != effective_push_url(workspace, &target.remote).as_deref(),
+        _ => false,
     }
 }
 
@@ -1257,7 +1275,12 @@ fn should_set_upstream(workspace: &Path, branch: &str, remote: &str) -> bool {
     if branch_config(workspace, branch, "merge").is_none() {
         return true;
     }
-    raw_config(workspace, &format!("branch.{branch}.remote")).as_deref() == Some(remote)
+    // A branch that tracks a local branch (`remote = .`, from
+    // `git switch -c feature main`) tracks no remote at all: re-point it.
+    match raw_config(workspace, &format!("branch.{branch}.remote")).as_deref() {
+        None | Some(".") => true,
+        Some(tracked) => tracked == remote,
+    }
 }
 
 /// The commit `<remote>/<branch>` points at, when the remote branch exists.
