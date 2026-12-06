@@ -197,19 +197,26 @@ pairing takes only the value it returns.
 
 A claim opens the code check (`/pairing`) once. Its **Back** only leaves: the code stays pending,
 nothing is revoked, and Add a computer shows **Finish pairing with {name}** with **Compare code**
-and **Not now** (nothing is saved or revoked, though the computer stays blocked; see below). Once
+and **Not now** (nothing is saved or revoked, and the computer stays unusable; see below). Once
 you confirm the code, the computer is saved and waits for the host's approval; Back still leaves,
 and the note reads **Waiting for {name}**. Only a completed handshake with that computer ends the
 wait: if you pick another computer meanwhile, it ends quietly, and nothing is reported as paired.
 
 Claiming a pairing links the phone on the relay before the code is compared, so the phone
-remembers every computer whose code you have not compared, across Back, **Not now**, reloads and
-restarts. Until you tap **They match**, picking that computer from any list opens its code check
-again instead of using it; if the phone can no longer show the same code (it signed in with a new
-key, or another relay), it says to compare the code first and offers to pair again. Its row on
-Add a computer reads **Code not compared yet**, and **Not now** only hides the reminder note.
+keeps its own list of the computers whose code it compared (`rein.remote.verified`, with each
+daemon's key; no secrets) and uses a rein-connect computer only when it is on that list with the
+key it publishes now. **They match** adds the computer; revoking the phone empties the list. Any
+other computer (a claim still on its way or whose answer was lost, one set aside with **Not
+now**, a retried QR, a host that changed its key) is not used: picking it from any list reopens
+its code check when this session still has it open, and otherwise says to compare the code first
+and offers to pair again. Its row on Add a computer reads **Code not compared yet**, and **Not
+now** only hides the reminder note. Open checks last until the app reloads or restarts; the list
+lasts. The first time a phone runs this version it starts the list from the computers it was
+already linked to, so pairings made with earlier versions keep working; a pairing started before
+that list exists waits for it. The demo never writes the list.
 Starting another pairing ends the previous check at once: an approval that lands afterwards says
-nothing and leaves you where you are.
+nothing and leaves you where you are, and **They match** on that older check saves nothing until
+you open it again.
 
 Once a computer is set, the app goes back to home, where the line under the title shows it
 connecting. Picking a computer and a direct pairing rebuild the client in place, with no page
