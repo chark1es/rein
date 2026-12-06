@@ -44,6 +44,8 @@ const NO_MODELS: HarnessModel[] = [];
 
 /** A provider the thread could move to, and the model picked for it. */
 type PendingSwitch = {
+  /** The thread whose picker asked; a confirmation only ever moves it. */
+  threadId: string;
   harness: HarnessKind;
   agentId: string | null;
   label: string;
@@ -106,6 +108,13 @@ export function ThreadControls({ summary }: { summary: ThreadSummary }) {
   const threadSettings = useThreadSettings();
   const [permissionsOpen, setPermissionsOpen] = useState(false);
   const [pending, setPending] = useState<PendingSwitch | null>(null);
+  // The composer is reused when another thread comes into view: a
+  // confirmation the previous thread opened is dismissed, never carried over.
+  const shownPending = pending?.threadId === summary.thread_id ? pending : null;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: runs when the thread in view changes.
+  useEffect(() => {
+    setPending(null);
+  }, [summary.thread_id]);
 
   // The permission shortcut opens the permission menu on the thread in view.
   useEffect(() => {
@@ -280,7 +289,7 @@ export function ThreadControls({ summary }: { summary: ThreadSummary }) {
 
   const confirmSwitch = async (target: PendingSwitch) => {
     const result = await switchThreadHarness(
-      summary.thread_id,
+      target.threadId,
       target.harness,
       target.model,
       target.agentId,
@@ -328,6 +337,7 @@ export function ThreadControls({ summary }: { summary: ThreadSummary }) {
             .flatMap((group) => group.options)
             .find((candidate) => candidate.id === next);
           setPending({
+            threadId: summary.thread_id,
             harness: target.harness,
             agentId: key.startsWith("acp:") ? key.slice(4) : null,
             label: target.label,
@@ -359,19 +369,19 @@ export function ThreadControls({ summary }: { summary: ThreadSummary }) {
         onChange={(next) => void setThreadRuntimeMode(summary.thread_id, next)}
       />
       <ConfirmDialog
-        open={pending !== null}
+        open={shownPending !== null}
         tone="default"
-        title={t("thread:switchProvider.title", { harness: pending?.label ?? "" })}
+        title={t("thread:switchProvider.title", { harness: shownPending?.label ?? "" })}
         description={t("thread:switchProvider.body", {
-          harness: pending?.label ?? "",
-          model: pending?.modelLabel ?? "",
+          harness: shownPending?.label ?? "",
+          model: shownPending?.modelLabel ?? "",
         })}
         confirmLabel={t("thread:switchProvider.confirm")}
         onOpenChange={(open) => {
           if (!open) setPending(null);
         }}
         onConfirm={() => {
-          if (pending) void confirmSwitch(pending);
+          if (shownPending) void confirmSwitch(shownPending);
         }}
       />
     </div>

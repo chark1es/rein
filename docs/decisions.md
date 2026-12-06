@@ -4555,7 +4555,12 @@ agent's current model on a thread left on its default, or a resumed agent that k
 model), cleared when the selection changes or the harness switches. Only the selection is sent:
 on start, on resume and when a session's settings are reconciled. A report feeds display (the
 summary's `reported_model`) and pricing only, so a later session that opens on another model is
-never switched back to an old report. `effort_named` records whether rein ever named a level on
+never switched back to an old report. The one rule for reading them: whatever describes what
+runs (the label, pricing, rate-limit records and their provider lookup, failover, the levels a
+model offers and a new level's check) reads the running model, the report else the selection;
+whatever is sent to a harness reads the selection. Codex reports the model its `thread/start`
+reply names for a thread that names none, since its config can choose another model than
+`model/list` prefers. `effort_named` records whether rein ever named a level on
 the provider conversation a thread resumes (a level set, even if cleared since; unknown for an
 older row, which named one every turn); the daemon hands it to the session, and the Codex
 adapter restores the configured level on a resumed conversation only when it holds, so

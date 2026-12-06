@@ -453,6 +453,68 @@ describe("ThreadControls", () => {
     expect(mock.actions.setThreadModel).not.toHaveBeenCalled();
   });
 
+  it("drops a confirmation when another thread comes into view, and never moves it", async () => {
+    resetModelStoreForTests({ loaded: true });
+    mock.loaded = true;
+    mock.rows = [
+      { harness: "claude_code", installed: "2.1.329" },
+      { harness: "opencode", installed: "1.0.0" },
+    ];
+    // Thread B asks to switch to OpenCode...
+    const { rerender } = render(<ThreadControls summary={summary({ thread_id: "th_b" })} />);
+    openModelPanel();
+    fireEvent.click(
+      within(screen.getByRole("toolbar", { name: "Harnesses" })).getByRole("button", {
+        name: "OpenCode",
+      }),
+    );
+    fireEvent.change(screen.getByRole("combobox", { name: "Search OpenCode models" }), {
+      target: { value: "a/b" },
+    });
+    fireEvent.click(screen.getByRole("option", { name: /Use “a\/b”/ }));
+    await screen.findByRole("alertdialog");
+
+    // ...then the reused composer shows thread A before it is confirmed.
+    rerender(<ThreadControls summary={summary({ thread_id: "th_a" })} />);
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(mock.actions.switchThreadHarness).not.toHaveBeenCalled();
+
+    // Back on B, nothing is waiting either: the choice was dismissed.
+    rerender(<ThreadControls summary={summary({ thread_id: "th_b" })} />);
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(mock.actions.switchThreadHarness).not.toHaveBeenCalled();
+  });
+
+  it("switches the thread whose picker asked", async () => {
+    resetModelStoreForTests({ loaded: true });
+    mock.loaded = true;
+    mock.rows = [
+      { harness: "claude_code", installed: "2.1.329" },
+      { harness: "opencode", installed: "1.0.0" },
+    ];
+    render(<ThreadControls summary={summary({ thread_id: "th_b" })} />);
+    openModelPanel();
+    fireEvent.click(
+      within(screen.getByRole("toolbar", { name: "Harnesses" })).getByRole("button", {
+        name: "OpenCode",
+      }),
+    );
+    fireEvent.change(screen.getByRole("combobox", { name: "Search OpenCode models" }), {
+      target: { value: "a/b" },
+    });
+    fireEvent.click(screen.getByRole("option", { name: /Use “a\/b”/ }));
+    const confirm = await screen.findByRole("alertdialog");
+    fireEvent.click(within(confirm).getByRole("button", { name: "Switch" }));
+    await waitFor(() =>
+      expect(mock.actions.switchThreadHarness).toHaveBeenCalledWith(
+        "th_b",
+        "opencode",
+        "a/b",
+        null,
+      ),
+    );
+  });
+
   it("does not switch when the confirmation is cancelled, or while a turn runs", async () => {
     resetModelStoreForTests({ loaded: true });
     mock.loaded = true;
