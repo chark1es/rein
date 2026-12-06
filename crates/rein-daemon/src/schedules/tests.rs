@@ -985,7 +985,7 @@ async fn a_continuing_run_is_capped_by_a_stricter_saved_mode() {
     );
 }
 
-/// A once task that continues `thread_id`: a wake-up (ADR-072).
+/// A once task that continues `thread_id`: a wake-up (ADR-078).
 async fn wakeup_for(fixture: &Fixture, thread_id: &ThreadId, minutes: i64) -> ScheduleTask {
     let at = fixture.clock.now() + chrono::Duration::minutes(minutes);
     let mut wake = draft(

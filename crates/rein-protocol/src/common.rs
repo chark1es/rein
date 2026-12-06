@@ -640,7 +640,7 @@ pub enum WaitTaskKind {
     Other,
 }
 
-/// One thing a thread waits on after its turn ended (ADR-072).
+/// One thing a thread waits on after its turn ended (ADR-078).
 ///
 /// While a thread has any wait it is not finished: the daemon keeps it
 /// Working (ADR-056 background work), clients word it as Waiting, and no
@@ -924,7 +924,7 @@ pub struct ThreadSummary {
     /// this is true and a turn is running.
     #[serde(default)]
     pub steer: bool,
-    /// What the thread waits on now that its turn ended (ADR-072).
+    /// What the thread waits on now that its turn ended (ADR-078).
     ///
     /// Non-empty only while background work holds the thread: a client shows
     /// a finished thread with waits as Waiting, not Done. An older daemon

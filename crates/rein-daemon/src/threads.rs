@@ -246,13 +246,13 @@ pub trait LinkFactsSource: Send + Sync {
     fn is_watched(&self, thread_id: &ThreadId) -> bool;
 
     /// The pull requests watched for the thread, as `owner/name` and number,
-    /// so a waiting thread can say what it waits on (ADR-072).
+    /// so a waiting thread can say what it waits on (ADR-078).
     fn watched_pull_requests(&self, _thread_id: &ThreadId) -> Vec<(String, u32)> {
         Vec::new()
     }
 
     /// Stops every watch the thread holds and saves that, for a person's Stop
-    /// on a thread that waits on its pull requests (ADR-072). Called outside
+    /// on a thread that waits on its pull requests (ADR-078). Called outside
     /// every record lock.
     async fn stop_watching(&self, _thread_id: &ThreadId) {}
 
@@ -266,7 +266,7 @@ pub trait LinkFactsSource: Send + Sync {
     fn end_watches(&self, _thread_id: &ThreadId) {}
 }
 
-/// One-shot wake-ups rein's scheduler will deliver into threads (ADR-072).
+/// One-shot wake-ups rein's scheduler will deliver into threads (ADR-078).
 ///
 /// Read under a thread's record lock, so it must answer from memory and never
 /// wait on anything that can take that lock.
@@ -860,7 +860,7 @@ struct Inner {
         std::sync::RwLock<Arc<crate::thread_lifecycle::ThreadLifecycleSettingsStore>>,
     /// Pull-request link facts for the sweep, installed once by the daemon.
     link_facts: std::sync::OnceLock<Arc<dyn LinkFactsSource>>,
-    /// Scheduled wake-ups, installed once by the daemon (ADR-072).
+    /// Scheduled wake-ups, installed once by the daemon (ADR-078).
     wakeups: std::sync::OnceLock<Arc<dyn WakeupSource>>,
     /// How many working subagent children each parent has, by thread id, as
     /// the last tick counted them.
@@ -1549,7 +1549,7 @@ struct ThreadRecord {
     /// releases the turn for delivery.
     restored_parked: bool,
     closed: bool,
-    /// What the thread waits on after its turn (ADR-072): the harness's own
+    /// What the thread waits on after its turn (ADR-078): the harness's own
     /// background work, the tasks the agent marked, and the waits last
     /// worked out for the summary.
     waits: crate::thread_waits::ThreadWaits,
@@ -1617,7 +1617,7 @@ struct ActiveTurn {
     /// turn's report even when it names the same reset, so it must not consume
     /// the live generation's own first report.
     applied_limit_reset: Option<(u64, Option<DateTime<Utc>>)>,
-    /// The provider started this turn by itself (ADR-072): only a
+    /// The provider started this turn by itself (ADR-078): only a
     /// `ProviderTurnCompleted` settles it.
     provider: bool,
     /// A turn the provider started by itself is running inside this one: the
@@ -2784,7 +2784,7 @@ struct SummarySignature {
     /// stale.
     rewind: rein_protocol::RewindMethod,
     file_rewind: bool,
-    /// What the thread waits on (ADR-072): a wait that starts or ends while
+    /// What the thread waits on (ADR-078): a wait that starts or ends while
     /// the thread stays Working changes nothing else, and must still publish.
     waits: Vec<rein_protocol::ThreadWait>,
 }
@@ -5287,7 +5287,7 @@ impl ThreadManager {
     }
 
     /// Marks or clears background tasks the thread's agent waits on
-    /// (`background_wait`, ADR-072).
+    /// (`background_wait`, ADR-078).
     ///
     /// A harness that reports its background tasks (Claude Code) can only
     /// mark a task it reported; another harness's agent is taken at its word
@@ -5321,7 +5321,7 @@ impl ThreadManager {
     }
 
     /// Whether the person ended the thread's wait with Stop since this was
-    /// last asked; asking clears it (the phone alert's read, ADR-072).
+    /// last asked; asking clears it (the phone alert's read, ADR-078).
     pub fn take_wait_stopped(&self, thread_id: &ThreadId) -> bool {
         self.inner
             .waits_stopped
@@ -9255,7 +9255,7 @@ impl ThreadManager {
             let record = handle.lock().await;
             let Some(active) = record.active.as_ref() else {
                 // No turn runs, but the thread may be Waiting: Stop then ends
-                // what it can of the wait (ADR-072).
+                // what it can of the wait (ADR-078).
                 drop(record);
                 return self.stop_waiting(&handle, thread_id).await;
             };
@@ -12425,7 +12425,7 @@ impl Inner {
         }
         // The waits this commit publishes are worked out now, from every
         // source, so a turn that ends right after scheduling a wake-up or
-        // watching a PR is published (and alerted) as waiting (ADR-072).
+        // watching a PR is published (and alerted) as waiting (ADR-078).
         if self.compose_waits(record, self.now()) {
             self.request_settlement_sweep();
         }
@@ -16368,7 +16368,7 @@ impl Inner {
                 break;
             }
             // A result of a turn the provider started by itself settles only
-            // that turn (ADR-072). When it ran inside a turn of rein's, whose
+            // that turn (ADR-078). When it ran inside a turn of rein's, whose
             // prompt waits behind it in the provider, that turn goes on.
             let event = match event {
                 HarnessEvent::ProviderTurnCompleted { status, usage } => {
@@ -16775,7 +16775,7 @@ impl Inner {
                 HarnessEvent::ProviderTurnStarted => {
                     // The provider started a turn by itself: a background task
                     // it ran finished, a Monitor reported, or a wake-up came
-                    // due (ADR-072). Open a turn for it so its output is shown
+                    // due (ADR-078). Open a turn for it so its output is shown
                     // and its completion settles like any other. A turn rein
                     // already has open owns whatever arrives.
                     if let Some(active) = record.active.as_mut() {
@@ -16824,7 +16824,7 @@ impl Inner {
                 HarnessEvent::ProviderTurnCompleted { .. } => {}
                 HarnessEvent::BackgroundWork { tasks, wakeup_at } => {
                     // The harness's own background work, for this session only
-                    // (ADR-072). The tick works out the waits from it; doing it
+                    // (ADR-078). The tick works out the waits from it; doing it
                     // here as well keeps a turn that ends right now from
                     // reading as finished.
                     record.waits.set_native(generation, tasks, wakeup_at);
@@ -19194,7 +19194,7 @@ impl Inner {
         }
     }
 
-    /// The one place a thread's waits are worked out (ADR-072, extending
+    /// The one place a thread's waits are worked out (ADR-078, extending
     /// ADR-056's background work). Called under the record lock, from the tick
     /// and from every commit, so the summary a commit publishes, its signature
     /// and the alert decision that reads it all see the same waits.

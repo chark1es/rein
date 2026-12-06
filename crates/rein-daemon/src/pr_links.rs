@@ -1373,7 +1373,7 @@ impl PrLinkService {
     }
 
     /// The pull requests watched for `thread_id`, as `owner/name` and number,
-    /// in a stable order (ADR-072).
+    /// in a stable order (ADR-078).
     pub fn watched_pull_requests(&self, thread_id: &ThreadId) -> Vec<(String, u32)> {
         let mut watched: Vec<(String, u32)> = self
             .lock_watches()

@@ -1,5 +1,5 @@
 /**
- * A thread that ended its turn into a wait (ADR-072).
+ * A thread that ended its turn into a wait (ADR-078).
  *
  * The daemon keeps such a thread Working and lists what it waits on in
  * `waits`: a watched pull request, subagents, a background task, a wake-up.

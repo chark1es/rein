@@ -4798,7 +4798,7 @@ async fn summary_until(
     }
 }
 
-/// ADR-072: a turn that ends into a wait leaves the thread Waiting, and every
+/// ADR-078: a turn that ends into a wait leaves the thread Waiting, and every
 /// wait ends by itself.
 #[tokio::test]
 async fn a_thread_waits_on_its_background_work_and_wakeups_until_they_end() {
@@ -5108,7 +5108,7 @@ async fn wait_tools(
 }
 
 /// A wait that changes while the thread stays Waiting still publishes, and
-/// Stop ends what it can of the wait (ADR-072).
+/// Stop ends what it can of the wait (ADR-078).
 #[tokio::test]
 async fn a_wait_only_change_publishes_and_stop_ends_the_wait() {
     use rein_mcp::provider::ToolProvider;
@@ -5213,7 +5213,7 @@ async fn a_wait_only_change_publishes_and_stop_ends_the_wait() {
 }
 
 /// A turn Claude starts by itself while a prompt of the person's is still
-/// being written does not settle that prompt's turn (ADR-072).
+/// being written does not settle that prompt's turn (ADR-078).
 #[tokio::test]
 async fn a_provider_turn_never_settles_a_send_that_raced_it() {
     use rein_harness::HarnessEvent;

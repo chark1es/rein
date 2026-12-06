@@ -776,7 +776,7 @@ impl DaemonBuilder {
         let redactor = Arc::new(crate::mcp_server::Redactor::new());
         // Titles are cleaned at the source, before the 80-character cut.
         manager.set_redactor(Arc::clone(&redactor));
-        // A thread waits on its scheduled wake-ups (ADR-072).
+        // A thread waits on its scheduled wake-ups (ADR-078).
         manager.set_wakeup_source(Arc::clone(&schedules) as Arc<dyn crate::threads::WakeupSource>);
         mcp.hub().register_provider(Arc::new(
             crate::mcp_server::AgentToolsProvider::new(

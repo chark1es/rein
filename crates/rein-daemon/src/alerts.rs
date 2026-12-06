@@ -226,7 +226,7 @@ pub fn completion_alert(status: TurnStatus) -> Option<AgentAlertState> {
 }
 
 /// Whether a thread whose turn ended is waiting on something rather than
-/// finished (ADR-072).
+/// finished (ADR-078).
 pub fn is_waiting(summary: &ThreadSummary) -> bool {
     summary.active_turn_id.is_none() && summary.lifecycle.working && !summary.waits.is_empty()
 }
@@ -277,7 +277,7 @@ pub trait ThreadLookup: Send + Sync {
     /// The thread event stream the watcher follows.
     fn subscribe(&self) -> broadcast::Receiver<WireEvent>;
     /// Whether the person ended the thread's wait with Stop since this was
-    /// last asked; asking clears it (ADR-072).
+    /// last asked; asking clears it (ADR-078).
     fn take_wait_stopped(&self, _thread_id: &ThreadId) -> bool {
         false
     }
@@ -319,7 +319,7 @@ struct ThreadAlerts {
     /// The phone was told this turn is waiting on the person, so answering
     /// the last open hand must tell it the agent is working again.
     told_waiting: bool,
-    /// The last turn finished into a wait (ADR-072): its `completed` alert is
+    /// The last turn finished into a wait (ADR-078): its `completed` alert is
     /// held until the wait ends with no new turn, because the thread is not
     /// done while it waits.
     deferred_finish: bool,
@@ -605,7 +605,7 @@ impl AgentAlertService {
     }
 
     /// Publishes a held `completed` alert once its thread stops waiting with
-    /// no new turn (ADR-072): the last wait was cleared or expired. A thread
+    /// no new turn (ADR-078): the last wait was cleared or expired. A thread
     /// the person settled or moved meanwhile says nothing.
     async fn release_deferred_finish(&self, summary: &ThreadSummary) {
         if summary.lifecycle.working || summary.active_turn_id.is_some() || is_waiting(summary) {

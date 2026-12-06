@@ -284,7 +284,7 @@ active_turn_id?: TurnId,
  */
 steer: boolean, 
 /**
- * What the thread waits on now that its turn ended (ADR-072).
+ * What the thread waits on now that its turn ended (ADR-078).
  *
  * Non-empty only while background work holds the thread: a client shows
  * a finished thread with waits as Waiting, not Done. An older daemon

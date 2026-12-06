@@ -210,7 +210,7 @@ pub struct ClaudeStreamParser {
     last_assistant_uuid: Option<String>,
     limit_seen: bool,
     error_seen: bool,
-    /// Background work and the open-turn gate (ADR-072).
+    /// Background work and the open-turn gate (ADR-078).
     background: super::background::BackgroundTracker,
 }
 

@@ -100,7 +100,7 @@ function statusFor(thread: ThreadSummary): {
   if ((thread.pending_guest_requests ?? 0) > 0 && !critical) {
     return { key: "request", tone: "you" };
   }
-  // A turn that ended into a wait says what it waits on, quietly (ADR-072).
+  // A turn that ended into a wait says what it waits on, quietly (ADR-078).
   if (!critical && isWaiting(thread)) {
     const waits = threadWaits(thread);
     return { key: "waiting", tone: "wait", what: waitsPhrase(waits), detail: waitsDetail(waits) };

@@ -210,7 +210,7 @@ struct Inner {
     /// Consecutive failed recordings per task, for the retry backoff.
     retries: Mutex<HashMap<ScheduleTaskId, u32>>,
     events: broadcast::Sender<ScheduleEvent>,
-    /// Every pending wake-up, by task: the thread it wakes and when (ADR-072).
+    /// Every pending wake-up, by task: the thread it wakes and when (ADR-078).
     ///
     /// Kept beside `tasks` and updated from every change announcement, so a
     /// thread's record lock can read it without waiting on `tasks`.
@@ -820,7 +820,7 @@ impl ScheduleService {
     }
 
     /// Creates a task whose runs continue `thread_id` from the first run on
-    /// (ADR-072).
+    /// (ADR-078).
     ///
     /// This is how an agent schedules work into its own thread: a one-shot
     /// wake-up, or a recurring task that reports back to the conversation that
@@ -852,7 +852,7 @@ impl ScheduleService {
         Ok(task)
     }
 
-    /// A thread's pending wake-ups, earliest first (ADR-072).
+    /// A thread's pending wake-ups, earliest first (ADR-078).
     pub fn wakeups_for(
         &self,
         thread_id: &rein_protocol::ThreadId,
@@ -2007,7 +2007,7 @@ fn queues_behind_turn(task: &ScheduleTask) -> bool {
 }
 
 /// Whether a task is a wake-up: an enabled once task that continues a thread
-/// it already has (ADR-072).
+/// it already has (ADR-078).
 ///
 /// Its prompt queues behind a turn that is running when it comes due instead
 /// of skipping the slot, because a once task has no later slot to run in, and

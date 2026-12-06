@@ -1,4 +1,4 @@
-//! What a thread waits on after its turn ended (ADR-072).
+//! What a thread waits on after its turn ended (ADR-078).
 //!
 //! A thread whose turn ended can still have work in flight that will wake it:
 //! a watched pull request, a subagent child, a background task the harness

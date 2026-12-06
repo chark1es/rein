@@ -1,4 +1,4 @@
-//! Claude Code's own background work, read from its stream (ADR-072).
+//! Claude Code's own background work, read from its stream (ADR-078).
 //!
 //! Claude Code keeps work going after a turn ends: a background `Bash`, a
 //! `Monitor`, a background agent or workflow, and a `ScheduleWakeup`. When one

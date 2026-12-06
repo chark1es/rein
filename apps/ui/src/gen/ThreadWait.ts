@@ -3,7 +3,7 @@ import type { ScheduleTaskId } from "./ScheduleTaskId";
 import type { WaitTaskKind } from "./WaitTaskKind";
 
 /**
- * One thing a thread waits on after its turn ended (ADR-072).
+ * One thing a thread waits on after its turn ended (ADR-078).
  *
  * While a thread has any wait it is not finished: the daemon keeps it
  * Working (ADR-056 background work), clients word it as Waiting, and no

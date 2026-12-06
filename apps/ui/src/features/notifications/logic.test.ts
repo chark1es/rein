@@ -449,7 +449,7 @@ describe("finished turns on an ADR-056 daemon", () => {
     expect(finishedTransition(was(), graced)).toBeNull();
   });
 
-  it("is not while the turn ended into a wait the daemon still holds (ADR-072)", () => {
+  it("is not while the turn ended into a wait the daemon still holds (ADR-078)", () => {
     // A watched PR, a background task or a wake-up keeps the thread Working
     // with no turn running: the work is not finished, so nothing is said.
     const { active_turn_id: _turn, ...waiting } = was({ agent_state: "done" });

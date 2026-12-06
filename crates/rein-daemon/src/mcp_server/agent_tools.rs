@@ -7,7 +7,7 @@
 //! (`PrLinkService`, the thread journal, the forge and the scheduler), never a
 //! cache of their own.
 //!
-//! The wait tools (ADR-072) let an agent end its turn without the thread
+//! The wait tools (ADR-078) let an agent end its turn without the thread
 //! reading as finished: `watch_pull_request`, `background_wait` and
 //! `schedule_wakeup` each leave a wait that keeps the thread Waiting until the
 //! thing it waits on wakes it, is cleared, or expires.

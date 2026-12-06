@@ -259,7 +259,7 @@ impl Harness for ClaudeCodeHarness {
                 "--include-partial-messages",
                 // The CLI echoes each prompt as it takes it up, which is how a
                 // turn of rein's is told from one Claude starts by itself
-                // (ADR-072).
+                // (ADR-078).
                 "--replay-user-messages",
             ])
             .current_dir(&spec.workspace)

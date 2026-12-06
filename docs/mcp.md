@@ -224,7 +224,7 @@ an OAuth token and a smaller tool set; see [outside-agents.md](outside-agents.md
 ### Waiting tools
 
 An agent can end its turn without its thread reading as finished
-([ADR-072](decisions.md#adr-072-a-turn-that-ends-into-a-wait-leaves-the-thread-waiting-not-done)).
+([ADR-078](decisions.md#adr-078-a-turn-that-ends-into-a-wait-leaves-the-thread-waiting-not-done)).
 Each of these leaves a wait in `ThreadSummary.waits`; while one is pending, the thread shows
 Waiting instead of Done and no "finished" notification is sent. All of them act on the calling
 thread only.
