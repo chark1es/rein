@@ -47,7 +47,7 @@ import {
  * away when that client is replaced, so it never changes another machine.
  */
 export async function hideModels(
-  models: string[],
+  models: readonly string[],
   hidden: boolean,
   generation?: number,
   /** What the toast names: a merged row hides every member under its name. */
@@ -212,7 +212,6 @@ export function ModelRowMenu({
   canHide,
   onMerge = null,
   onRename = null,
-  hidden = new Set<string>(),
   generation,
 }: {
   model: string;
@@ -225,8 +224,6 @@ export function ModelRowMenu({
   onMerge?: ((row: string) => void) | null;
   /** Opens the rename dialog for this merged row. */
   onRename?: ((row: string) => void) | null;
-  /** Models hidden now: hiding a merged row hides (and its Undo shows) only the rest. */
-  hidden?: ReadonlySet<string>;
   /** The client the row was read through; its actions go nowhere else. */
   generation?: number;
 }) {
@@ -313,14 +310,10 @@ export function ModelRowMenu({
         {canHide ? (
           <MenuItem
             icon={<EyeOffIcon />}
-            onSelect={() =>
-              void hideModels(
-                list.filter((id) => !hidden.has(trimModelId(id))),
-                true,
-                generation,
-                model,
-              )
-            }
+            // Every member the row shows, even one this page thinks is hidden:
+            // its hidden list may be stale (another device showed it), and the
+            // row must leave. Undo shows only what the daemon says this hid.
+            onSelect={() => void hideModels(list, true, generation, model)}
           >
             {t("rowMenu.hide")}
           </MenuItem>

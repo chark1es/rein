@@ -4946,8 +4946,8 @@ on its own. People wanted to count them as one row.
 - **Totals and prices do not change.** Merging is a view: the stat strip and every total are the
   same merged or not, and custom prices stay per exact model id (a merged row's menu edits each
   member's own). Hidden models are still filtered by exact id; a merged row is hidden only when
-  every member is, and hiding it hides the members not hidden yet in one change, so its Undo shows
-  only those.
+  every member is, and hiding it names every member in one change (the page's hidden list may be
+  stale); its Undo shows only the models the daemon says that change hid.
 - **Limits are not merged.** A provider's per-model window (`seven_day:<model>`) is a quota the
   provider keeps for that id; adding windows together would show a limit no provider enforces.
 

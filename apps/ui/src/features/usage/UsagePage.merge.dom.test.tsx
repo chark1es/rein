@@ -285,10 +285,17 @@ describe("a merged row", () => {
     expect(legendKeys()).toEqual(["gpt-6", GO].sort());
   });
 
-  it("hides only the models not hidden yet, so Undo shows only those", async () => {
+  it("hides every member it shows, and Undo shows only what the daemon says it hid", async () => {
+    // This page last read the proxy id as hidden; another device has since
+    // shown it again. The row must still leave, so the hide names it too.
     mock.responses.get_usage_prices = {
       type: "usage_prices",
       prices: { ...prices, hidden: [PROXY] },
+    };
+    mock.responses.set_hidden_usage_models = {
+      type: "usage_prices",
+      prices: { ...prices, hidden: [OPUS, PROXY] },
+      changed: [OPUS],
     };
     render(<UsagePage />);
     await screen.findAllByText(OPUS);
@@ -296,7 +303,7 @@ describe("a merged row", () => {
     await pick("Hide from usage");
     expect(mock.requests).toContainEqual({
       type: "set_hidden_usage_models",
-      changes: { [OPUS]: true },
+      changes: { [OPUS]: true, [PROXY]: true },
     });
     const toast = toasts.pushed.find((entry) => entry.title === `${OPUS} hidden`);
     mock.responses.set_hidden_usage_models = {
@@ -658,6 +665,36 @@ describe("the merge dialog", () => {
     // Another name is another merge, which may go ahead.
     fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "Opus" } });
     expect(merge.hasAttribute("disabled")).toBe(false);
+  });
+
+  it("leaves a dialog opened again alone when an earlier, slow save answers", async () => {
+    let answer: (value: unknown) => void = () => {};
+    mock.responses.set_usage_model_merges = new Promise((resolve) => {
+      answer = resolve;
+    });
+    const first = await openFrom(GO);
+    fireEvent.click(within(first).getByRole("checkbox", { name: "gpt-6" }));
+    await act(async () => fireEvent.click(within(first).getByRole("button", { name: "Merge" })));
+    // Dismissed while it saves, then Merge with… on another row.
+    await act(async () => fireEvent.keyDown(first, { key: "Escape" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Merge models" })).toBeNull());
+    openMenu(screen.getByRole("button", { name: "Actions for gpt-6" }));
+    await pick("Merge with…");
+    const second = await screen.findByRole("dialog", { name: "Merge models" });
+    fireEvent.change(within(second).getByLabelText("Name"), { target: { value: "Draft" } });
+    await act(async () =>
+      answer({
+        type: "usage_model_merges",
+        prices: { ...prices, merged: { ...merged, [GO]: GO, "gpt-6": GO } },
+        changed: {
+          [GO]: { before: null, after: GO },
+          "gpt-6": { before: null, after: GO },
+        },
+      }),
+    );
+    // The first save's answer belongs to the first dialog; the draft stays.
+    const still = screen.getByRole("dialog", { name: "Merge models" });
+    expect((within(still).getByLabelText("Name") as HTMLInputElement).value).toBe("Draft");
   });
 
   it("offers no Merge that would change nothing", async () => {

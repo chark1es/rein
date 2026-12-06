@@ -602,7 +602,6 @@ function Breakdown({
                           canHide={canHide}
                           onMerge={openMerge}
                           onRename={openRename}
-                          hidden={hidden}
                           generation={generation}
                         />
                       ) : null}

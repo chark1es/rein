@@ -132,6 +132,9 @@ export function MergeModelsDialog({
   const [stale, setStale] = useState(false);
   // The row as it was when the dialog opened.
   const opened = useRef<readonly string[]>([]);
+  // Counts openings: a save answers only the opening that sent it, so a slow
+  // one never closes (or marks) a dialog opened again since.
+  const opening = useRef(0);
   const listId = useId();
   const nameId = useId();
   const hintId = useId();
@@ -141,6 +144,7 @@ export function MergeModelsDialog({
   // Each opening starts from the row it was opened from.
   useEffect(() => {
     if (!open || !target) return;
+    opening.current += 1;
     setChecked(new Map([[targetKey(target), targetMembers(target)]]));
     setInvalid([]);
     setFilter("");
@@ -296,11 +300,15 @@ export function MergeModelsDialog({
     setError(null);
     setStale(false);
     const done = mode === "merge" ? i18n.t("usage:merge.merged", { row: trimmed }) : null;
+    const sentFrom = opening.current;
     const result = await changeMerges(changes, done, {
       inline: true,
       generation,
       seenRows: seen,
     });
+    // Dismissed and opened again meanwhile: this answer (and its toast, sent
+    // above) is the earlier dialog's; the one open now is left alone.
+    if (sentFrom !== opening.current) return;
     setSaving(false);
     if (result.ok) onOpenChange(false);
     else if (result.error) {

@@ -213,9 +213,10 @@ was named.
   compared trimmed; a report whose merges differ from the prices' makes the
   page read the prices again, and switching machines drops the report so no
   stale row acts on the new machine. Hidden models are matched by exact id; a
-  merged row is hidden only when every member is, and hiding it hides only the
-  members not hidden yet. The answer to a hide names the models it actually
-  hid (`changed`), and its Undo shows only those. An older daemon sends no `merged` and the page offers no
+  merged row is hidden only when every member is, and hiding it names every
+  member it shows (the page's hidden list may be stale, and the row must
+  leave). The answer to a hide names the models it actually hid (`changed`),
+  and its Undo shows only those. An older daemon sends no `merged` and the page offers no
   merging. Account limits are never merged.
 
 ## Limits and resets
