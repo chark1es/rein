@@ -4,9 +4,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 /**
  * What Add a computer does once a value is handed on (ADR-083): it lands on
- * home, it switches to the computer the person chose, and the demo writes no
- * pairing that would outlive it.
+ * home, it switches to the computer the person chose, a link that does not
+ * decode changes nothing, and the demo writes no pairing that would outlive it.
  */
+
+vi.mock("@/lib/client/wasm", () => ({ loadTransportWasm: async () => undefined }));
+vi.mock("@/gen/transport-wasm/rein_transport_wasm", async () =>
+  (await import("@/test/directPairingWasm")).fakeTransportWasm(),
+);
 
 const remote = vi.hoisted(() => ({
   forgetMachine: vi.fn(),
@@ -42,19 +47,27 @@ import "@/lib/i18n";
 import { forgetSecret, peekSecret, rememberSecret } from "@/lib/platform/secrets";
 import { ADD_COMPUTER_ROUTE } from "@/lib/router";
 import { getState, navigate } from "@/lib/store/appStore";
-import { applyAddInput, page } from "./addComputer";
+import { DIRECT_LINK as DIRECT, TRUNCATED_DIRECT_LINK } from "@/test/directPairingWasm";
+import { applyAddInput, watchDirectPairLinks } from "./addComputer";
 
-const DIRECT = "rein://pair?e=ws%3A%2F%2F192.168.1.24%3A47800&d=abcd&p=one-time";
 const PIN = JSON.stringify({ daemon: "ab".repeat(32) });
 
-let reload: ReturnType<typeof vi.spyOn>;
+const ACTIVE_REMOTE = JSON.stringify({
+  connectUrl: "https://relay.example",
+  machineId: "m-atlas",
+  machineName: "atlas",
+  daemonNoiseKey: "ab".repeat(32),
+  addresses: [],
+  online: true,
+  relay: true,
+});
 
 beforeEach(() => {
   window.localStorage.clear();
   window.history.replaceState({}, "", "/");
   navigate(ADD_COMPUTER_ROUTE);
   commits.urls = [];
-  reload = vi.spyOn(page, "reload").mockImplementation(() => undefined);
+  remote.forgetMachine.mockClear();
 });
 
 afterEach(() => {
@@ -71,14 +84,50 @@ afterEach(() => {
 });
 
 describe("a direct LAN/Tailscale pairing from Add a computer", () => {
-  it("restarts on home, not on Add a computer", async () => {
+  it("connects in place and lands on home, not on Add a computer", async () => {
     expect(window.location.pathname).toBe("/add");
     await applyAddInput({ kind: "direct", raw: DIRECT });
 
     expect(peekSecret("rein.secure.pairing-uri")).toBe(DIRECT);
-    expect(reload).toHaveBeenCalledOnce();
-    // The reload loads whatever the address bar says.
+    // The machine in use gives way and the client is rebuilt on the pairing;
+    // no page reload, so the launch link is never read again.
+    expect(remote.forgetMachine).toHaveBeenCalledOnce();
     expect(window.location.pathname).toBe("/");
+    expect(getState().ui.route).toEqual({ kind: "inbox" });
+  });
+
+  it("refuses a link with a truncated daemon key before anything changes", async () => {
+    window.localStorage.setItem("rein.remote.active", ACTIVE_REMOTE);
+    rememberSecret("rein.secure.pin", PIN);
+
+    await expect(applyAddInput({ kind: "direct", raw: TRUNCATED_DIRECT_LINK })).rejects.toThrow(
+      "This pairing link is incomplete or damaged.",
+    );
+
+    // The rein-connect machine in use, the pinned daemon, and the screen.
+    expect(window.localStorage.getItem("rein.remote.active")).toBe(ACTIVE_REMOTE);
+    expect(remote.forgetMachine).not.toHaveBeenCalled();
+    expect(peekSecret("rein.secure.pairing-uri")).toBeNull();
+    expect(peekSecret("rein.secure.pin")).toBe(PIN);
+    expect(window.location.pathname).toBe("/add");
+  });
+
+  it("takes a warm direct link through the same hand-off, and says why one fails", async () => {
+    const stop = watchDirectPairLinks();
+    try {
+      window.dispatchEvent(new CustomEvent("rein-direct-pair", { detail: TRUNCATED_DIRECT_LINK }));
+      const { lastToast } = await import("@/test/toasts");
+      await vi.waitFor(() =>
+        expect(lastToast()).toMatchObject({ title: "Couldn't use that link" }),
+      );
+      expect(peekSecret("rein.secure.pairing-uri")).toBeNull();
+
+      window.dispatchEvent(new CustomEvent("rein-direct-pair", { detail: DIRECT }));
+      await vi.waitFor(() => expect(peekSecret("rein.secure.pairing-uri")).toBe(DIRECT));
+      expect(remote.forgetMachine).toHaveBeenCalledOnce();
+    } finally {
+      stop();
+    }
   });
 });
 
@@ -114,7 +163,7 @@ describe("demo mode (ADR-069)", () => {
       "Not available in demo mode.",
     );
     expect(peekSecret("rein.secure.pairing-uri")).toBeNull();
-    expect(reload).not.toHaveBeenCalled();
+    expect(remote.forgetMachine).not.toHaveBeenCalled();
     expect(window.location.pathname).toBe("/add");
   });
 

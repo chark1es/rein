@@ -900,6 +900,32 @@ export function restartConnection(): void {
   startConnection();
 }
 
+/**
+ * Starts the client on whatever the configuration now names, or stops it
+ * when there is nothing (ADR-083). Boot and every restart decide the same
+ * way, so a computer picked, paired or forgotten after boot moves home
+ * between "No computer connected" and its threads with no page reload.
+ */
+function startOrPark(app: ReinClient): void {
+  const noComputer = needsComputer(readBootConfig());
+  const state = getState();
+  if (state.noComputer !== noComputer || noComputer) {
+    setState({
+      ...state,
+      noComputer,
+      ...(noComputer ? { loadingThreads: false } : {}),
+    });
+  }
+  // A phone with no computer opens on the empty home; dialing the loopback
+  // default would only fail and be shown as offline. The client is stopped
+  // instead, so a request made meanwhile fails at once rather than waiting.
+  if (noComputer) {
+    app.stop();
+    return;
+  }
+  app.start();
+}
+
 const eventQueue: EventEnvelope[] = [];
 const appEventListeners = new Set<(event: EventEnvelope) => void>();
 let flushScheduled = false;
@@ -1050,31 +1076,11 @@ export function startConnection(): void {
     media.addEventListener("change", () => {
       if (getState().ui.theme === "system") applyTheme("system");
     });
-    // A warm direct-pairing deep link stored its URI in the secret store; the
-    // transport is chosen at client construction, so rebuild it.
-    window.addEventListener("rein-direct-pair", () => {
-      restartConnection();
-      // Opened while Add a computer was up: that screen's job is done, and
-      // home's connection line shows the computer coming up.
-      const route = getState().ui.route;
-      if (route.kind === "placeholder" && route.surface === "add") {
-        navigate({ kind: "inbox" }, { replace: true });
-      }
-    });
   }
 
   applyTheme(getState().ui.theme);
   applyTerminalTheme();
-  // A phone with no computer opens on the empty home; dialing the loopback
-  // default would only fail and be shown as offline. The client is stopped
-  // instead, so a request made meanwhile fails at once rather than waiting.
-  const noComputer = needsComputer(readBootConfig());
-  setState({ ...getState(), noComputer, ...(noComputer ? { loadingThreads: false } : {}) });
-  if (noComputer) {
-    app.stop();
-    return;
-  }
-  app.start();
+  startOrPark(app);
 }
 
 // ---------------------------------------------------------------------------

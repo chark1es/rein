@@ -13,22 +13,24 @@
  *   from this screen in debug builds only. Release builds still take it as a
  *   deep link, which is how `scripts/mobile-android.sh run` launches.
  *
- * `readAddInput` only classifies; `applyAddInput` acts on the result.
+ * `readAddInput` classifies, with the decoders the pairing itself uses for
+ * the shapes it can check without the network; `applyAddInput` acts on the
+ * result. Nothing stored (the computer in use, a direct pairing, a token)
+ * changes until the value has been fully decoded.
  */
 
 import { isDemoMode } from "@/features/demo/demoMode";
-import { clearActiveRemote } from "@/features/remote/active";
-import { forgetDirectPairing } from "@/lib/client/secure";
+import { decodeDirectPairing, forgetDirectPairing } from "@/lib/client/secure";
 import { i18n } from "@/lib/i18n";
 import { isAppProtocol } from "@/lib/legacy";
-import { commitPairing, normaliseDaemon } from "@/lib/platform/mobile";
+import { commitPairing, directLinkError, normaliseDaemon } from "@/lib/platform/mobile";
 import { parsePairingUrl as classifyPairingUrl } from "@/lib/platform/pairingUrl";
 import { DEV_CONNECT } from "@/lib/platform/phoneStart";
 import { setSecret } from "@/lib/platform/secrets";
 import { replaceRoute } from "@/lib/router";
-import { navigate } from "@/lib/store/appStore";
+import { navigate, pushToast } from "@/lib/store/appStore";
 import { formatShortCode, isCompleteShortCode } from "./pairingScopes";
-import { forgetMachine, pairByCode, pairMachine } from "./remoteStore";
+import { forgetMachine, pairByCode, pairMachine, parseConnectPairing } from "./remoteStore";
 
 const DIRECT_PAIRING_KEY = "rein.secure.pairing-uri";
 
@@ -63,7 +65,12 @@ export function readAddInput(raw: string, devConnect = DEV_CONNECT): AddInput {
       return { kind: "invalid", reason: "missingDaemonOrToken" };
     }
     if (!target || target.kind === "oidc") return { kind: "invalid", reason: "notPairingLink" };
-    if (target.kind === "connect") return { kind: "connect", raw: target.raw };
+    if (target.kind === "connect") {
+      // The claim's own decoder: a link it would refuse is refused here.
+      return parseConnectPairing(target.raw)
+        ? { kind: "connect", raw: target.raw }
+        : { kind: "invalid", reason: "notPairingLink" };
+    }
     if (target.kind === "direct") return { kind: "direct", raw: target.raw };
     return devConnect
       ? { kind: "daemon", daemon: target.daemon, token: target.token }
@@ -77,13 +84,6 @@ export function readAddInput(raw: string, devConnect = DEV_CONNECT): AddInput {
   }
   return { kind: "invalid", reason: /^[a-z]+:\/\//i.test(text) ? "notPairingLink" : "notCode" };
 }
-
-/** The page reload a new transport needs. A seam for tests (jsdom cannot reload). */
-export const page = {
-  reload(): void {
-    window.location.reload();
-  },
-};
 
 /**
  * Leaves Add a computer for home, replacing its history entry: home's
@@ -106,19 +106,47 @@ function refuseInDemo(): void {
 }
 
 /**
- * Stores a direct pairing and restarts on it, on home.
+ * Stores a direct pairing and connects to it, on home.
  *
- * The person chose this computer, so a rein-connect machine in use gives way;
- * the transport is picked when the page starts, so the page reloads. The
- * write is awaited first: the next page's synchronous boot read would not see
- * this page's memory cache.
+ * The link is decoded first, with the decoder the transport runs on its first
+ * handshake: a truncated key or a missing secret is refused here, with the
+ * computer in use untouched. Then the person's choice wins: a rein-connect
+ * machine in use gives way, and the client is rebuilt in place on the new
+ * pairing (no page reload, so nothing is read again from the launch link).
  */
 export async function adoptDirectPairing(raw: string): Promise<void> {
   refuseInDemo();
-  clearActiveRemote();
+  try {
+    await decodeDirectPairing(raw);
+  } catch {
+    throw directLinkError();
+  }
   await setSecret(DIRECT_PAIRING_KEY, raw);
-  replaceRoute({ kind: "inbox" });
-  page.reload();
+  // Clears the machine in use and rebuilds the client, which now reads the
+  // stored pairing and selects Noise.
+  forgetMachine();
+  handOffHome();
+}
+
+/**
+ * A direct pairing link opened while the app runs (`rein-deep-link`) comes
+ * through the same hand-off as one scanned on Add a computer, and says why
+ * when it cannot be used. Returns the unsubscribe.
+ */
+export function watchDirectPairLinks(): () => void {
+  const onLink = (event: Event) => {
+    const raw = (event as CustomEvent<unknown>).detail;
+    if (typeof raw !== "string") return;
+    void adoptDirectPairing(raw).catch((error: unknown) => {
+      pushToast({
+        variant: "error",
+        title: i18n.t("pairing:add.errors.linkFailed"),
+        description: error instanceof Error ? error.message : String(error),
+      });
+    });
+  };
+  window.addEventListener("rein-direct-pair", onLink);
+  return () => window.removeEventListener("rein-direct-pair", onLink);
 }
 
 /**

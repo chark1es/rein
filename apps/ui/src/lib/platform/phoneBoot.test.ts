@@ -2,6 +2,13 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { DIRECT_LINK, TRUNCATED_DIRECT_LINK } from "@/test/directPairingWasm";
+
+vi.mock("@/lib/client/wasm", () => ({ loadTransportWasm: async () => undefined }));
+vi.mock("@/gen/transport-wasm/rein_transport_wasm", async () =>
+  (await import("@/test/directPairingWasm")).fakeTransportWasm(),
+);
+
 /**
  * The phone app's start (ADR-083): it always opens on home, draws nothing in
  * front of React, and still consumes every kind of `rein://` link.
@@ -23,6 +30,7 @@ const ACTIVE_REMOTE = JSON.stringify({
 beforeEach(() => {
   vi.resetModules();
   window.localStorage.clear();
+  window.sessionStorage.clear();
   window.history.replaceState({}, "", "/");
   document.body.innerHTML = "";
 });
@@ -31,10 +39,13 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-/** Boots the platform layer as the Android app, with these cold-start links. */
-async function bootPhone(links: string[] = []) {
+/**
+ * Boots the platform layer as the Android app, with these cold-start links.
+ * Pass the `writes` of an earlier boot to reload the same app: the native
+ * store keeps its values, and the shell still answers with its launch link.
+ */
+async function bootPhone(links: string[] = [], writes = new Map<string, string>()) {
   vi.spyOn(window.navigator, "userAgent", "get").mockReturnValue(ANDROID_USER_AGENT);
-  const writes = new Map<string, string>();
   const invoke = vi.fn(async (command: string, args?: Record<string, unknown>) => {
     if (command === "deep_link_current") return links;
     if (command === "push_take_pending_link") return { url: null };
@@ -49,7 +60,13 @@ async function bootPhone(links: string[] = []) {
   // The adapter reads the shell once when it loads, so import after the stub.
   const mobile = await import("./mobile");
   await mobile.preparePlatform();
-  return { invoke, writes };
+  return { invoke, writes, mobile };
+}
+
+/** A page reload: every module starts again, the native side does not. */
+function reload(): void {
+  vi.resetModules();
+  window.history.replaceState({}, "", "/");
 }
 
 /** Nothing outside React: no overlay, no form, no field. */
@@ -89,9 +106,39 @@ describe("a phone with nothing configured", () => {
   });
 });
 
+describe("a computer added after the app started", () => {
+  it("leaves the empty home with no reload, and returns to it when forgotten", async () => {
+    vi.stubGlobal(
+      "WebSocket",
+      class {
+        readyState = 0;
+        addEventListener(): void {}
+        removeEventListener(): void {}
+        close(): void {}
+        send(): void {}
+      },
+    );
+    await bootPhone();
+    const store = await import("@/lib/store/appStore");
+    store.startConnection();
+    expect(store.getState().noComputer).toBe(true);
+
+    // What every hand-off ends in: something to connect to, then a rebuild.
+    const { rememberSecret, forgetSecret } = await import("./secrets");
+    rememberSecret("rein.token", "tok");
+    store.restartConnection();
+    expect(store.getState().noComputer).toBe(false);
+
+    forgetSecret("rein.token");
+    store.restartConnection();
+    expect(store.getState().noComputer).toBe(true);
+  });
+});
+
 describe("cold-start links on the phone", () => {
   it("hands a rein-connect pairing to the remote store and opens Add a computer", async () => {
-    const link = "rein://pair?c=https%3A%2F%2Frelay.example&m=m-orion&k=bW9jaw";
+    const link =
+      "rein://pair?c=https%3A%2F%2Frelay.example&m=m-orion&k=bW9jay1ub2lzZS1rZXktZm9yLWRlbW8tcGFpcmluZyE";
     await bootPhone([link]);
     expectNoPairingUi();
     const { takeConnectPair } = await import("./pending");
@@ -101,13 +148,49 @@ describe("cold-start links on the phone", () => {
   });
 
   it("keeps a direct LAN/Tailscale pairing for the client bootstrap", async () => {
-    const link = "rein://pair?e=ws%3A%2F%2F192.168.1.24%3A47800&d=abcd&p=one-time";
-    await bootPhone([link]);
+    await bootPhone([DIRECT_LINK]);
     const { peekSecret } = await import("./secrets");
-    expect(peekSecret("rein.secure.pairing-uri")).toBe(link);
+    expect(peekSecret("rein.secure.pairing-uri")).toBe(DIRECT_LINK);
     const { readBootConfig } = await import("@/lib/client/config");
-    const { needsComputer } = await import("./phoneStart");
+    const { connectionTarget, needsComputer } = await import("./phoneStart");
     expect(needsComputer(readBootConfig())).toBe(false);
+    expect(connectionTarget(readBootConfig())).toBe("secure");
+  });
+
+  it("puts a direct pairing in place of the rein-connect machine in use", async () => {
+    window.localStorage.setItem("rein.remote.active", ACTIVE_REMOTE);
+    await bootPhone([DIRECT_LINK]);
+    const { readBootConfig } = await import("@/lib/client/config");
+    const { connectionTarget } = await import("./phoneStart");
+    expect(connectionTarget(readBootConfig())).toBe("secure");
+  });
+
+  it("refuses a direct link that does not decode, keeps the machine in use, and says why", async () => {
+    window.localStorage.setItem("rein.remote.active", ACTIVE_REMOTE);
+    const { mobile } = await bootPhone([TRUNCATED_DIRECT_LINK]);
+    const { peekSecret } = await import("./secrets");
+    expect(peekSecret("rein.secure.pairing-uri")).toBeNull();
+    expect(window.localStorage.getItem("rein.remote.active")).toBe(ACTIVE_REMOTE);
+
+    // Said once the app (and its toaster) is up.
+    mobile.reportLaunchLinkFailures();
+    const { lastToast } = await import("@/test/toasts");
+    expect(lastToast()).toMatchObject({
+      title: "Couldn't use that link",
+      description: expect.stringContaining("This pairing link is incomplete or damaged."),
+    });
+  });
+
+  it("says why a malformed daemon link that opened the app was not used", async () => {
+    const { mobile, writes } = await bootPhone(["rein://connect?daemon=ws%3A%2F%2Fx"]);
+    expect(writes.has("rein.token")).toBe(false);
+    mobile.reportLaunchLinkFailures();
+    const { lastToast } = await import("@/test/toasts");
+    expect(lastToast()).toMatchObject({
+      title: "Couldn't use that link",
+      description:
+        "This pairing link has no daemon address or token. Copy the whole link from the host again.",
+    });
   });
 
   it("stores a daemon URL and token from the emulator script's link", async () => {
@@ -125,6 +208,63 @@ describe("cold-start links on the phone", () => {
     await bootPhone(["rein://callback?code=c-1&state=s-1"]);
     const { takeOidcCallback } = await import("./pending");
     expect(takeOidcCallback()).toEqual({ code: "c-1", state: "s-1" });
+  });
+});
+
+describe("a reload never acts on a link twice", () => {
+  it("keeps the pairing chosen after a cold-start direct link", async () => {
+    // Opened by link A; then the person pairs with B from Add a computer.
+    const first = await bootPhone([DIRECT_LINK]);
+    const chosen = DIRECT_LINK.replace("one-time", "chosen-later");
+    first.writes.set("rein.secure.pairing-uri", chosen);
+
+    // Leaving the demo (or any reload) restarts the page; Android still
+    // answers `getCurrent` with link A.
+    reload();
+    await bootPhone([DIRECT_LINK], first.writes);
+    const { peekSecret } = await import("./secrets");
+    expect(peekSecret("rein.secure.pairing-uri")).toBe(chosen);
+  });
+
+  it("does not commit a cold-start daemon link again over a newer daemon", async () => {
+    const link = "rein://connect?daemon=ws%3A%2F%2F127.0.0.1%3A47800%2Fws&token=tok-old";
+    const first = await bootPhone([link]);
+    first.writes.set("rein.token", "tok-new");
+    first.writes.set(
+      "rein.pairing",
+      JSON.stringify({ daemon: "ws://10.0.2.2:47800/ws", token: "tok-new" }),
+    );
+
+    reload();
+    const second = await bootPhone([link], first.writes);
+    expect(second.writes.get("rein.token")).toBe("tok-new");
+  });
+
+  it("does not reopen a thread from an alert tapped while the app was running", async () => {
+    await bootPhone();
+    const tap = "rein://thread/t-42";
+    window.dispatchEvent(new CustomEvent("rein-deep-link", { detail: [tap] }));
+    const store = await import("@/lib/store/appStore");
+    const opened = vi.spyOn(store, "openThread");
+    await vi.waitFor(() => expect(opened).toHaveBeenCalledWith("t-42"));
+
+    // The plugin now answers `getCurrent` with the tap's link.
+    reload();
+    await bootPhone([tap]);
+    const again = await import("@/lib/store/appStore");
+    const reopened = vi.spyOn(again, "openThread");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(reopened).not.toHaveBeenCalled();
+  });
+
+  it("still acts on a link the next time the app is started afresh", async () => {
+    await bootPhone([DIRECT_LINK]);
+    // A new activity: the webview's session storage starts empty.
+    reload();
+    window.sessionStorage.clear();
+    await bootPhone([DIRECT_LINK]);
+    const { peekSecret } = await import("./secrets");
+    expect(peekSecret("rein.secure.pairing-uri")).toBe(DIRECT_LINK);
   });
 });
 

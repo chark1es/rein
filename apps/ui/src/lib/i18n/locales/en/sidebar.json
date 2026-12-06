@@ -89,7 +89,8 @@
       "switchedOff": "{{name}} is disabled, so rein disconnected from it.",
       "machineOff": "{{name}} is disabled. Enable it in Settings → Hosts & devices to connect.",
       "machineNotPaired": "This device isn’t paired with {{name}} yet.",
-      "machineNotPairedHow": "Run {{command}} on it, then scan its QR code or type its code under Add a computer."
+      "machineNotPairedHow": "Run {{command}} on it, then scan its QR code or type its code under Add a computer.",
+      "machineLinkUnknown": "Couldn't check that this device is paired with {{name}}."
     },
     "errors": {
       "noNoiseKey": "{{name}} has not published its connection key yet. Run {{command}} on it again."

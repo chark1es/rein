@@ -84,7 +84,8 @@
       "switchedOff": "{{name}} 已停用，rein 已与它断开连接。",
       "machineOff": "{{name}} 已停用。请在“设置 → 主机与设备”中启用后再连接。",
       "machineNotPaired": "此设备尚未与 {{name}} 配对。",
-      "machineNotPairedHow": "在该设备上运行 {{command}}，然后在“添加电脑”中扫描它的二维码或输入它的代码。"
+      "machineNotPairedHow": "在该设备上运行 {{command}}，然后在“添加电脑”中扫描它的二维码或输入它的代码。",
+      "machineLinkUnknown": "无法确认此设备是否已与 {{name}} 配对。"
     },
     "errors": {
       "noNoiseKey": "{{name}} 尚未发布其连接密钥。请在该机器上重新运行 {{command}}。"

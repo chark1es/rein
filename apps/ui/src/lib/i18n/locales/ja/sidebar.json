@@ -84,7 +84,8 @@
       "switchedOff": "{{name}} が無効になったため、rein は接続を切りました。",
       "machineOff": "{{name}} は無効です。接続するには「設定 → ホストとデバイス」で有効にしてください。",
       "machineNotPaired": "このデバイスはまだ {{name}} とペアリングされていません。",
-      "machineNotPairedHow": "そのマシンで {{command}} を実行し、「コンピューターを追加」で QR コードをスキャンするかコードを入力してください。"
+      "machineNotPairedHow": "そのマシンで {{command}} を実行し、「コンピューターを追加」で QR コードをスキャンするかコードを入力してください。",
+      "machineLinkUnknown": "このデバイスが {{name}} とペアリング済みか確認できませんでした。"
     },
     "errors": {
       "noNoiseKey": "{{name}} はまだ接続用の鍵を公開していません。そのマシンで {{command}} をもう一度実行してください。"

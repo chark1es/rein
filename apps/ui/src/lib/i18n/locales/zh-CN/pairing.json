@@ -78,7 +78,8 @@
       "notPairingLink": "这不是 rein 配对链接或配对码。",
       "notCode": "配对码由 8 个字母和数字组成，例如 ABCD-EFGH。",
       "daemonLinkDevOnly": "守护进程链接仅适用于调试构建。请使用 rein-connect 或 reind pair --direct 生成的链接。",
-      "signInForCode": "请先在上方登录 rein-connect，再使用配对码。"
+      "signInForCode": "请先在上方登录 rein-connect，再使用配对码。",
+      "badDirectLink": "该配对链接不完整或已损坏。请在电脑上重新运行 reind pair --direct，然后扫描或复制新的链接。"
     },
     "back": "返回",
     "title": "添加电脑",
@@ -96,6 +97,8 @@
       "pairFirstClose": "关闭",
       "pairFirstScan": "扫描二维码",
       "pairFirstType": "输入代码",
+      "unconfirmedTitle": "无法确认 {{name}}",
+      "unconfirmedBody": "rein-connect 没有返回这部手机是否已与 {{name}} 配对。请重试，或现在配对：在 {{name}} 上运行 <code>{{command}}</code>，然后扫描它显示的二维码或输入它显示的代码。",
       "pickAs": "已用 {{account}} 登录。点按这部手机要使用的电脑。"
     },
     "resume": {
@@ -105,6 +108,14 @@
       "continue": "继续",
       "dismiss": "以后再说",
       "signedOut": "登录后即可用你打开的链接完成配对。在此之前，该链接会一直保留。"
+    },
+    "check": {
+      "title": "完成与 {{name}} 的配对",
+      "body": "将代码与 {{name}} 上显示的代码核对即可完成。在此之前不会保存任何内容。",
+      "waitingTitle": "正在等待 {{name}}",
+      "waitingBody": "你已确认代码。{{name}} 仍需在“设置 → 设备”中批准这部手机。",
+      "open": "核对代码",
+      "setAside": "以后再说"
     },
     "scan": {
       "heading": "二维码",

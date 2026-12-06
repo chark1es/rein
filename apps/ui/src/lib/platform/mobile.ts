@@ -10,7 +10,8 @@
  *
  * - read a pairing from a cold-start deep link (`rein://connect?daemon=&token=`,
  *   a direct `rein://pair?e=&d=&p=` or a rein-connect `rein://pair?c=&m=`), a
- *   warm deep link, or the Android Keystore;
+ *   warm deep link, or the Android Keystore, acting on each native link once
+ *   however often the page reloads (`deliveredLinks.ts`);
  * - persist it through the platform secret store (Android Keystore / iOS
  *   Keychain behind `secret_*`), never `localStorage` (ADR-016, ADR-038);
  * - put only the non-secret `?daemon=` on the URL; the token stays in the
@@ -20,10 +21,13 @@
  */
 
 import { isDemoMode } from "@/features/demo/demoMode";
+import { clearActiveRemote } from "@/features/remote/active";
+import { decodeDirectPairing } from "@/lib/client/secure";
 import { i18n } from "@/lib/i18n";
 import { isAppProtocol } from "@/lib/legacy";
 import { ADD_COMPUTER_ROUTE } from "@/lib/router";
 import { navigate, openThread, pushToast } from "@/lib/store/appStore";
+import { markDelivered, takeUndelivered } from "./deliveredLinks";
 import { parsePairingUrl as classifyPairingUrl } from "./pairingUrl";
 import { rememberConnectPair, rememberOidcCallback } from "./pending";
 import { nativeTakePendingPushLink } from "./push";
@@ -89,8 +93,15 @@ function openThreadLink(threadId: string): void {
   window.setTimeout(() => openThread(threadId), 0);
 }
 
+/**
+ * What a pairing link asks of this adapter: commit a daemon URL and token, or
+ * take on a direct pairing. Sign-in callbacks and rein-connect pairings are
+ * handed to the remote store here, and come back as null.
+ */
+type LinkAction = { kind: "daemon"; pairing: Pairing } | { kind: "direct"; raw: string };
+
 /** Parses `rein://connect|pair?...`, returning null for links the app consumes. */
-export function parsePairingUrl(raw: string): Pairing | null {
+function readPairingLink(raw: string): LinkAction | null {
   const parsed = classifyPairingUrl(raw);
   if (!parsed) return null;
 
@@ -113,16 +124,14 @@ export function parsePairingUrl(raw: string): Pairing | null {
     return null;
   }
 
-  // A direct QR carries a one-time PSK and a LAN/tailnet endpoint instead of a
-  // token. The client bootstrap reads this key and selects Noise, exactly as
-  // `?pair=` does in a browser; the daemon burns the secret on first use.
-  if (parsed.kind === "direct") {
-    rememberSecret(DIRECT_PAIRING_KEY, parsed.raw);
-    window.dispatchEvent(new CustomEvent("rein-direct-pair", { detail: parsed.raw }));
-    return null;
-  }
+  // A direct QR carries a one-time PSK and a LAN/tailnet endpoint instead of
+  // a token; it is decoded before anything is stored.
+  if (parsed.kind === "direct") return { kind: "direct", raw: parsed.raw };
 
-  return { daemon: normaliseDaemon(parsed.daemon), token: parsed.token };
+  return {
+    kind: "daemon",
+    pairing: { daemon: normaliseDaemon(parsed.daemon), token: parsed.token },
+  };
 }
 
 function currentQueryPairing(): Pairing | null {
@@ -185,19 +194,31 @@ export async function commitPairing(pairing: Pairing): Promise<void> {
   window.location.replace(url.toString());
 }
 
-async function coldStartThread(): Promise<void> {
-  if (!internals) return;
+/**
+ * The `rein://` links that opened this activity and were not acted on yet,
+ * read once per page load. The plugin keeps answering with the launching link
+ * for the activity's whole life, so a reload (leaving the demo, a new daemon
+ * address) would otherwise act on it again: see `deliveredLinks.ts`.
+ */
+async function launchLinks(): Promise<string[]> {
+  if (!internals) return [];
   try {
-    const urls = await internals.invoke<string[]>("deep_link_current");
-    for (const raw of urls) {
-      const thread = parseThreadUrl(raw);
-      if (thread) {
-        openThreadLink(thread);
-        return;
-      }
-    }
+    const urls = await internals.invoke<unknown>("deep_link_current");
+    if (!Array.isArray(urls)) return [];
+    return takeUndelivered(urls.filter((url): url is string => typeof url === "string"));
   } catch {
-    // Older shells may not expose the command; taps still work while warm.
+    // Older shells may not expose the command; taps and Add a computer still work.
+    return [];
+  }
+}
+
+function coldStartThread(links: readonly string[]): void {
+  for (const raw of links) {
+    const thread = parseThreadUrl(raw);
+    if (thread) {
+      openThreadLink(thread);
+      return;
+    }
   }
 }
 
@@ -216,22 +237,58 @@ export async function openPendingPushTap(): Promise<void> {
   if (thread) openThreadLink(thread);
 }
 
-async function coldStartPairing(): Promise<Pairing | null> {
-  if (!internals) return null;
+/**
+ * Failures from links read before React mounted. A toast raised then would
+ * be lost (the toaster is not listening yet), so they wait for
+ * {@link reportLaunchLinkFailures}.
+ */
+const launchFailures: unknown[] = [];
+
+/** Says why a cold-start link could not be used, once the app can show it. */
+export function reportLaunchLinkFailures(): void {
+  for (const failure of launchFailures.splice(0)) linkFailed(failure);
+}
+
+/**
+ * Takes on a direct LAN/Tailscale pairing from a link that opened the app.
+ *
+ * It is decoded first, with the transport's own decoder, so a broken link
+ * replaces nothing. Then it is the computer the person chose: a rein-connect
+ * machine in use gives way, and the client bootstrap reads the stored URI and
+ * selects Noise, exactly as `?pair=` does in a browser.
+ */
+async function coldStartDirect(raw: string): Promise<boolean> {
   try {
-    const urls = await internals.invoke<string[]>("deep_link_current");
-    for (const raw of urls) {
-      try {
-        const pairing = parsePairingUrl(raw);
-        if (pairing) return pairing;
-      } catch {
-        // Keep looking: one malformed URL should not hide a good one.
-      }
-    }
+    await decodeDirectPairing(raw);
   } catch {
-    // Older shells may not expose the command; Add a computer still works.
+    launchFailures.push(directLinkError());
+    return false;
+  }
+  clearActiveRemote();
+  rememberSecret(DIRECT_PAIRING_KEY, raw);
+  return true;
+}
+
+/** The first pairing among the launch links; a broken one is reported, not hidden. */
+async function coldStartPairing(links: readonly string[]): Promise<Pairing | null> {
+  for (const raw of links) {
+    let action: LinkAction | null;
+    try {
+      action = readPairingLink(raw);
+    } catch (error) {
+      // Keep looking: one malformed URL should not hide a good one.
+      launchFailures.push(error);
+      continue;
+    }
+    if (action?.kind === "daemon") return action.pairing;
+    if (action?.kind === "direct" && (await coldStartDirect(action.raw))) return null;
   }
   return null;
+}
+
+/** A direct link the transport's decoder refused, in words. */
+export function directLinkError(): Error {
+  return new Error(i18n.t("pairing:add.errors.badDirectLink"));
 }
 
 function safeAreaStyle(): void {
@@ -279,9 +336,11 @@ function safeAreaStyle(): void {
 
 async function boot(): Promise<void> {
   safeAreaStyle();
+  // The links that opened the app, each acted on once (`deliveredLinks.ts`).
+  const links = await launchLinks();
   // A tapped alert that cold-started the app names a thread; `watchDeepLinks`
   // ran first, so the link this reads is handled like any other tap.
-  await coldStartThread();
+  coldStartThread(links);
   await openPendingPushTap();
 
   // Demo mode (ADR-069) runs on sample data: no pairing is read or stored, so
@@ -290,13 +349,13 @@ async function boot(): Promise<void> {
 
   // 1. A warm link or a cold-start intent wins over stored state: the person
   //    just chose to pair with a specific daemon.
-  const linked = (await coldStartPairing()) ?? currentQueryPairing();
+  const linked = (await coldStartPairing(links)) ?? currentQueryPairing();
   if (linked) {
     await commitPairing(linked);
     return;
   }
 
-  // 2. A direct QR has no daemon token: `parsePairingUrl` stored the pairing
+  // 2. A direct QR has no daemon token: `coldStartDirect` stored the pairing
   //    URI, and the client bootstrap consumes it.
   if (peekSecret(DIRECT_PAIRING_KEY)) return;
 
@@ -336,6 +395,9 @@ function watchDeepLinks(): void {
   window.addEventListener("rein-deep-link", (event) => {
     const detail = (event as CustomEvent<unknown>).detail;
     if (!Array.isArray(detail)) return;
+    // The plugin now answers `getCurrent` with these too; delivered here, a
+    // reload must not act on them again.
+    markDelivered(detail.filter((raw): raw is string => typeof raw === "string"));
     for (const raw of detail) {
       if (typeof raw !== "string") continue;
       try {
@@ -346,12 +408,17 @@ function watchDeepLinks(): void {
         }
         // The demo stores no pairing; leaving it is the way to pair for real.
         if (isDemoMode()) continue;
-        // Connect and direct links are consumed inside `parsePairingUrl`
-        // (the remote store and the client bootstrap pick them up); only a
-        // daemon URL and token come back to be committed here.
-        const pairing = parsePairingUrl(raw);
-        if (pairing) {
-          void commitPairing(pairing).catch(linkFailed);
+        // Sign-in callbacks and rein-connect links are handed to the remote
+        // store inside `readPairingLink`. A direct pairing goes to Add a
+        // computer's hand-off, which decodes it before anything changes; a
+        // daemon URL and token are committed here.
+        const action = readPairingLink(raw);
+        if (action?.kind === "direct") {
+          window.dispatchEvent(new CustomEvent("rein-direct-pair", { detail: action.raw }));
+          return;
+        }
+        if (action?.kind === "daemon") {
+          void commitPairing(action.pairing).catch(linkFailed);
           return;
         }
       } catch (error) {

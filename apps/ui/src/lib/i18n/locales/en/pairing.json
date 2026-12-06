@@ -79,7 +79,8 @@
       "notPairingLink": "That isn't a rein pairing link or code.",
       "notCode": "Codes have 8 letters and numbers, like ABCD-EFGH.",
       "daemonLinkDevOnly": "Daemon links work only in debug builds. Use rein-connect or a link from reind pair --direct.",
-      "signInForCode": "Sign in to rein-connect above to use a code."
+      "signInForCode": "Sign in to rein-connect above to use a code.",
+      "badDirectLink": "This pairing link is incomplete or damaged. Run reind pair --direct on the computer again and scan or copy the new link."
     },
     "back": "Back",
     "title": "Add a computer",
@@ -97,6 +98,8 @@
       "pairFirstClose": "Close",
       "pairFirstScan": "Scan QR code",
       "pairFirstType": "Type code",
+      "unconfirmedTitle": "Couldn't check {{name}}",
+      "unconfirmedBody": "rein-connect didn't say whether this phone is paired with {{name}}. Try again, or pair now: on {{name}}, run <code>{{command}}</code>, then scan the QR code or type the code it shows.",
       "pickAs": "Signed in as {{account}}. Tap the computer this phone should use."
     },
     "resume": {
@@ -106,6 +109,14 @@
       "continue": "Continue",
       "dismiss": "Not now",
       "signedOut": "Sign in to finish pairing with the link you opened. It is kept until then."
+    },
+    "check": {
+      "title": "Finish pairing with {{name}}",
+      "body": "Compare the code with the one {{name}} shows to finish. Nothing is saved until you do.",
+      "waitingTitle": "Waiting for {{name}}",
+      "waitingBody": "You confirmed the code. {{name}} still has to approve this phone under Settings → Devices.",
+      "open": "Compare code",
+      "setAside": "Not now"
     },
     "scan": {
       "heading": "QR code",

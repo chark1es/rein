@@ -121,6 +121,30 @@ export function createSecureTransportFactory(
   return (context: TransportContext) => new SecureTransport(context, options);
 }
 
+/** What a direct `rein://pair?e=&d=&p=` link holds, as the transport reads it. */
+export type DirectPairing = {
+  endpoint: string;
+  daemonPublic: string;
+  psk: string;
+  label: string | null;
+};
+
+function readDirectPairing(uri: string): DirectPairing {
+  const parsed = JSON.parse(parse_pairing(uri)) as DirectPairing & { label?: string | null };
+  return { ...parsed, label: parsed.label ?? null };
+}
+
+/**
+ * Decodes a direct pairing link with the decoder the transport uses on its
+ * first handshake (`rein-transport-wasm`'s `parse_pairing`), so a link that
+ * would fail there (a truncated key, a missing secret) is refused before
+ * anything is stored or replaced. Throws the transport's own error.
+ */
+export async function decodeDirectPairing(uri: string): Promise<DirectPairing> {
+  await loadTransportWasm();
+  return readDirectPairing(uri);
+}
+
 /** Whether this browser has ever pinned a daemon, so boot can choose Noise. */
 export function hasStoredSecurity(): boolean {
   return Boolean(peekSecret(PIN_KEY) ?? peekSecret(PENDING_KEY));
@@ -299,12 +323,7 @@ export class SecureTransport implements Transport {
 
     if (this.options.pairing) {
       try {
-        const parsed = JSON.parse(parse_pairing(this.options.pairing)) as {
-          endpoint: string;
-          daemonPublic: string;
-          psk: string;
-          label?: string | null;
-        };
+        const parsed = readDirectPairing(this.options.pairing);
         const fresh: PendingPairing = {
           endpoint: parsed.endpoint,
           daemonPublic: parsed.daemonPublic,

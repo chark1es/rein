@@ -78,7 +78,8 @@
       "notPairingLink": "rein のペアリングリンクまたはコードではありません。",
       "notCode": "コードは ABCD-EFGH のような 8 文字の英数字です。",
       "daemonLinkDevOnly": "デーモンのリンクはデバッグビルドでのみ使えます。rein-connect か reind pair --direct のリンクを使ってください。",
-      "signInForCode": "コードを使うには、上で rein-connect にサインインしてください。"
+      "signInForCode": "コードを使うには、上で rein-connect にサインインしてください。",
+      "badDirectLink": "このペアリングリンクは不完全か破損しています。コンピューターで reind pair --direct をもう一度実行し、新しいリンクをスキャンまたはコピーしてください。"
     },
     "back": "戻る",
     "title": "コンピューターを追加",
@@ -96,6 +97,8 @@
       "pairFirstClose": "閉じる",
       "pairFirstScan": "QR コードをスキャン",
       "pairFirstType": "コードを入力",
+      "unconfirmedTitle": "{{name}} を確認できませんでした",
+      "unconfirmedBody": "このスマートフォンが {{name}} とペアリング済みかどうか、rein-connect から応答がありませんでした。もう一度試すか、今すぐペアリングしてください。{{name}} で <code>{{command}}</code> を実行し、表示された QR コードをスキャンするかコードを入力します。",
       "pickAs": "{{account}} としてサインイン済みです。このスマートフォンで使うコンピューターをタップしてください。"
     },
     "resume": {
@@ -105,6 +108,14 @@
       "continue": "続行",
       "dismiss": "後で",
       "signedOut": "開いたリンクでペアリングを完了するには、サインインしてください。リンクはそれまで保持されます。"
+    },
+    "check": {
+      "title": "{{name}} とのペアリングを完了",
+      "body": "{{name}} に表示されたコードと照合すると完了します。それまでは何も保存されません。",
+      "waitingTitle": "{{name}} を待っています",
+      "waitingBody": "コードを確認しました。{{name}} の「設定 → デバイス」で、このスマートフォンを承認する必要があります。",
+      "open": "コードを照合",
+      "setAside": "後で"
     },
     "scan": {
       "heading": "QR コード",

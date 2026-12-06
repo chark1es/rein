@@ -4,7 +4,8 @@ import { describe, expect, it } from "vitest";
 
 import { readAddInput } from "./addComputer";
 
-const CONNECT = "rein://pair?c=https%3A%2F%2Frelay.example&m=m-orion&k=bW9jaw&e=1999999999";
+const CONNECT =
+  "rein://pair?c=https%3A%2F%2Frelay.example&m=m-orion&k=bW9jay1ub2lzZS1rZXktZm9yLWRlbW8tcGFpcmluZyE&e=1999999999";
 const DIRECT = "rein://pair?e=ws%3A%2F%2F192.168.1.24%3A47800&d=abcd&p=one-time";
 const DAEMON = "rein://connect?daemon=ws%3A%2F%2F127.0.0.1%3A47800%2Fws&token=tok";
 
