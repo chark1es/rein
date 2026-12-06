@@ -585,7 +585,7 @@ function mockContextTokens(input: { usage?: Usage; contextTokens?: number }): nu
   return Math.min(12_400, Math.round(billed * 0.6));
 }
 
-/** The fill the daemon derives from the tokens held and the window (ADR-072). */
+/** The fill the daemon derives from the tokens held and the window (ADR-079). */
 function mockContextFill(tokens: number, window: number | null): number | null {
   if (window === null || window <= 0) return null;
   return Math.min(100, Math.floor((tokens / window) * 100));

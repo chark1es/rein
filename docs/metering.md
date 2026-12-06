@@ -38,7 +38,7 @@ A tick's counters are the harness's own plus an estimate for text it streamed
 but has not counted yet (four UTF-8 bytes per token); `estimated_tokens` says
 how many, and the harness's count replaces the estimate as it arrives,
 at the latest with `TurnCompleted`. Its cost is a custom price when one is set,
-else the harness's running figure, else the built-in table (ADR-072).
+else the harness's running figure, else the built-in table (ADR-079).
 
 | Harness | Tokens while a turn runs | Context |
 | --- | --- | --- |

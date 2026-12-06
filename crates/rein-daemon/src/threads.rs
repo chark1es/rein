@@ -853,7 +853,7 @@ struct Inner {
     /// Effort levels the detected model lists report, installed once by the
     /// daemon assembly.
     reported_efforts: Arc<std::sync::OnceLock<Arc<dyn ReportedEfforts>>>,
-    /// Context windows harnesses reported, by harness and model (ADR-072):
+    /// Context windows harnesses reported, by harness and model (ADR-079):
     /// a thread on a model another thread already ran has a window before
     /// its own first report. Seeded from the persisted readings at restore.
     learned_windows: std::sync::Mutex<HashMap<(HarnessKind, String), u64>>,
@@ -1537,7 +1537,7 @@ struct ThreadRecord {
     switch_lock: Arc<Mutex<()>>,
     /// Time to first token of the most recent metered turn (ADR-024).
     ttft_ms: Option<u64>,
-    /// A catalogue's context window for the thread's model (ADR-015/072): one
+    /// A catalogue's context window for the thread's model (ADR-015/079): one
     /// this harness reported for the model on another thread, else the proxy
     /// catalogue's. The harness's own report on this thread is
     /// `meta.context.window` and wins over it.
@@ -3215,7 +3215,7 @@ impl Inner {
 }
 
 impl ThreadRecord {
-    /// The window the context meter fills (ADR-072): the one the harness
+    /// The window the context meter fills (ADR-079): the one the harness
     /// reported for this thread's model, else a catalogue's.
     fn resolved_context_window(&self) -> Option<u64> {
         self.meta
@@ -14326,7 +14326,7 @@ impl Inner {
             // tell its death from the end of a previous turn's agent.
             turn.note_started_generation(generation);
             // A window this harness reported for the model on another thread
-            // is its own catalogue's; the proxy's comes after it (ADR-072).
+            // is its own catalogue's; the proxy's comes after it (ADR-079).
             let learned = self.learned_context_window(record.meta.harness, &record.meta.model);
             if let Some(window) = learned.or(context_window) {
                 record.context_window = Some(window);
@@ -17108,7 +17108,7 @@ impl Inner {
                     window,
                     source,
                 } => {
-                    // The thread's one context reading (ADR-072): replaced by
+                    // The thread's one context reading (ADR-079): replaced by
                     // every usable report, persisted with the row. A window
                     // the harness names is learned for its model, so other
                     // threads on it have one before their first report.

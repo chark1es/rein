@@ -182,7 +182,7 @@ pub struct ThreadMeta {
     /// Cumulative usage.
     pub usage: Usage,
     /// How full the conversation's context was at the latest usable reading
-    /// (ADR-072). Written with the row, so a finished thread keeps its meter
+    /// (ADR-079). Written with the row, so a finished thread keeps its meter
     /// across a restart.
     pub context: Option<ContextReading>,
     /// Harness-native session id for resume.
