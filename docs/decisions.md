@@ -4808,8 +4808,10 @@ the first screen can simply be home.
   every link already printed for a phone. The link only carries a daemon address and a token the
   person already has; nothing on the phone is sent anywhere by it, and in a release build a
   computer in use (a rein-connect machine or a direct pairing) keeps precedence over it, so a
-  link opened by another app cannot quietly move a connected phone (it takes effect once that
-  computer is disconnected). In a debug build (`DEV_CONNECT`) the link is the emulator script's
+  link opened by another app cannot quietly move a connected phone. The daemon is stored and is
+  used only once the phone has neither: disconnecting a rein-connect machine lets it through, but
+  a stored direct pairing keeps precedence, and a release build has no way to forget one, so
+  there the link stays unused. In a debug build (`DEV_CONNECT`) the link is the emulator script's
   launch and replaces both, like the URL form; otherwise the script would stay on a stored
   direct pairing without a word. A malformed link is a toast, not a
   screen; one that opened the app is reported once the app is up, since a toast raised before

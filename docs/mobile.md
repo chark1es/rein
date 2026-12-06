@@ -241,8 +241,10 @@ has since replaced. A link delivered while the app runs (`rein-deep-link`) is a 
 always acted on, even one seen before, and recorded so the next start does not act on it again.
 
 In a release build, a computer in use (a rein-connect machine or a direct pairing) keeps
-precedence over a daemon link: the link is stored, and takes effect once that computer is
-disconnected, so a link another app opens cannot move the phone. In a debug build the link is the
+precedence over a daemon link, so a link another app opens cannot move the phone. The daemon is
+stored and is used only once the phone has neither: disconnecting a rein-connect machine lets it
+through, but a stored direct pairing keeps precedence, and a release build has no way to forget
+one, so there the link stays unused. In a debug build the link is the
 emulator script's launch, so like **Connect by URL** it replaces both.
 
 The token is not kept in the URL: the adapter writes it to the platform secret store (Android
