@@ -811,6 +811,137 @@ pub fn same_binary(left: &Path, right: &Path) -> bool {
     canonical(left) == canonical(right)
 }
 
+// --- Restart after a remote update (ADR-085) --------------------------------
+
+/// The exit code a daemon uses after replacing its own binary, so the service
+/// starts the new one: systemd's `Restart=on-failure` and launchd's
+/// `KeepAlive { SuccessfulExit = false }` restart on any failure code, and the
+/// Windows launcher loops on exactly this one.
+pub const RESTART_EXIT_CODE: i32 = 75;
+
+/// The variable the Windows task's launcher sets for the daemon it runs, with
+/// [`WINDOWS_LAUNCHER_LOOP`] as its value: that launcher runs the daemon again
+/// when it exits with [`RESTART_EXIT_CODE`]. An older launcher sets nothing.
+pub const WINDOWS_LAUNCHER_ENV: &str = "REIN_SERVICE_LAUNCHER";
+
+/// The value of [`WINDOWS_LAUNCHER_ENV`] from a launcher that loops.
+pub const WINDOWS_LAUNCHER_LOOP: &str = "restart-loop";
+
+/// Whether this process runs under rein's registered service, and whether
+/// that service starts it again after it exits with [`RESTART_EXIT_CODE`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Supervision {
+    /// Started by hand, by a desktop app, or by a service that runs another
+    /// installation: nothing would bring it back.
+    NotStarted,
+    /// Started by the registered service.
+    Started {
+        /// The service starts it again after a failure exit.
+        restarts: bool,
+    },
+}
+
+/// The command that reports the unit's main process and restart policy.
+pub fn systemd_supervision_command() -> CommandSpec {
+    CommandSpec::new(
+        "systemctl",
+        [
+            "--user",
+            "show",
+            systemd_unit_name(),
+            "--property=MainPID,Restart",
+            "--no-pager",
+        ],
+    )
+}
+
+/// Reads `systemctl show -p MainPID -p Restart` for the process `pid`.
+///
+/// Only the unit's main process is its daemon; `on-failure` and `always`
+/// restart after an exit with a failure code (`on-abnormal` and `on-abort`
+/// only after a signal or a timeout).
+pub fn parse_systemd_supervision(output: &str, pid: u32) -> Supervision {
+    let mut main_pid = None;
+    let mut restart = "";
+    for line in output.lines() {
+        if let Some(value) = line.trim().strip_prefix("MainPID=") {
+            main_pid = value.trim().parse::<u32>().ok();
+        } else if let Some(value) = line.trim().strip_prefix("Restart=") {
+            restart = value.trim();
+        }
+    }
+    if main_pid != Some(pid) || pid == 0 {
+        return Supervision::NotStarted;
+    }
+    Supervision::Started {
+        restarts: matches!(restart, "on-failure" | "always"),
+    }
+}
+
+/// Whether a launch agent's `KeepAlive` starts it again after a failure exit:
+/// `<true/>`, or a dictionary with `SuccessfulExit` set to `<false/>`.
+pub fn launchd_restarts_on_failure(plist: &str) -> bool {
+    let compact: String = plist.split_whitespace().collect();
+    let Some(start) = compact.find("<key>KeepAlive</key>") else {
+        return false;
+    };
+    let rest = &compact[start + "<key>KeepAlive</key>".len()..];
+    if rest.starts_with("<true/>") {
+        return true;
+    }
+    if !rest.starts_with("<dict>") {
+        return false;
+    }
+    let body = rest.find("</dict>").map_or(rest, |end| &rest[..end]);
+    body.contains("<key>SuccessfulExit</key><false/>")
+}
+
+/// [`Supervision`] for this process, asking the platform's service manager.
+///
+/// `launcher_env` is the value [`WINDOWS_LAUNCHER_ENV`] had at startup, and
+/// `launchd_job` the value of `XPC_SERVICE_NAME` (the job launchd started).
+/// Blocking: it may run `systemctl` or PowerShell.
+pub fn supervision(launcher_env: Option<&str>, launchd_job: Option<&str>) -> Supervision {
+    match ServicePlatform::current() {
+        ServicePlatform::Systemd => {
+            if !command_available("systemctl") {
+                return Supervision::NotStarted;
+            }
+            match run_capture_allow_failure(&systemd_supervision_command()) {
+                Ok(output) if output.status.success() => parse_systemd_supervision(
+                    &String::from_utf8_lossy(&output.stdout),
+                    std::process::id(),
+                ),
+                _ => Supervision::NotStarted,
+            }
+        }
+        ServicePlatform::Launchd => {
+            if launchd_job != Some(launchd_label()) {
+                return Supervision::NotStarted;
+            }
+            let restarts = launchd_plist_path()
+                .ok()
+                .and_then(|path| std::fs::read_to_string(path).ok())
+                .is_some_and(|plist| launchd_restarts_on_failure(&plist));
+            Supervision::Started { restarts }
+        }
+        ServicePlatform::Windows => {
+            if launcher_env == Some(WINDOWS_LAUNCHER_LOOP) {
+                return Supervision::Started { restarts: true };
+            }
+            // An older launcher sets nothing. When the registered task runs
+            // this very binary it is most likely what started it, and a
+            // reinstall gives it the loop.
+            match (installed_service(), current_binary_path()) {
+                (InstalledService::Runs(binary), Ok(current)) if same_binary(&binary, &current) => {
+                    Supervision::Started { restarts: false }
+                }
+                _ => Supervision::NotStarted,
+            }
+        }
+    }
+}
+
 // --- Linux -----------------------------------------------------------------
 
 /// The text of a systemd unit and the drop-ins that override it.
@@ -4018,6 +4149,77 @@ mod tests {
             InstalledService::Runs(PathBuf::from(r"C:\rein\reind.exe"))
         );
         assert_eq!(windows_installed_binary(""), InstalledService::NotInstalled);
+    }
+
+    #[test]
+    fn only_the_units_main_process_with_a_failure_restart_counts_as_supervised() {
+        assert_eq!(
+            parse_systemd_supervision("MainPID=4242\nRestart=on-failure\n", 4242),
+            Supervision::Started { restarts: true }
+        );
+        assert_eq!(
+            parse_systemd_supervision("Restart=always\nMainPID=4242\n", 4242),
+            Supervision::Started { restarts: true }
+        );
+        assert_eq!(
+            parse_systemd_supervision("MainPID=4242\nRestart=no\n", 4242),
+            Supervision::Started { restarts: false }
+        );
+        assert_eq!(
+            parse_systemd_supervision("MainPID=4242\nRestart=on-abnormal\n", 4242),
+            Supervision::Started { restarts: false },
+            "on-abnormal ignores exit codes"
+        );
+        assert_eq!(
+            parse_systemd_supervision("MainPID=17\nRestart=on-failure\n", 4242),
+            Supervision::NotStarted,
+            "another process runs the unit"
+        );
+        assert_eq!(
+            parse_systemd_supervision("MainPID=0\nRestart=on-failure\n", 0),
+            Supervision::NotStarted
+        );
+        assert_eq!(parse_systemd_supervision("", 4242), Supervision::NotStarted);
+    }
+
+    #[test]
+    fn a_launch_agent_restarts_after_a_failure_exit_only_when_keepalive_says_so() {
+        let shipped = include_str!("../../../packaging/daemon/launchd/dev.rein.reind.plist");
+        assert!(launchd_restarts_on_failure(shipped));
+        assert!(launchd_restarts_on_failure(
+            "<dict><key>KeepAlive</key>\n  <true/></dict>"
+        ));
+        assert!(!launchd_restarts_on_failure(
+            "<dict><key>KeepAlive</key><false/></dict>"
+        ));
+        assert!(!launchd_restarts_on_failure(
+            "<dict><key>KeepAlive</key><dict><key>SuccessfulExit</key><true/></dict></dict>"
+        ));
+        assert!(!launchd_restarts_on_failure(
+            "<dict><key>RunAtLoad</key><true/></dict>"
+        ));
+    }
+
+    #[test]
+    fn the_shipped_unit_restarts_after_the_update_exit_code() {
+        let unit = include_str!("../../../packaging/daemon/systemd/reind.service");
+        assert!(unit.contains("Restart=on-failure"));
+        assert_ne!(RESTART_EXIT_CODE, 0);
+    }
+
+    #[test]
+    fn the_windows_launcher_loops_on_the_update_exit_code_and_says_so() {
+        let launcher = &WINDOWS_INSTALL_SCRIPT[WINDOWS_INSTALL_SCRIPT.find("$format = ").unwrap()
+            ..WINDOWS_INSTALL_SCRIPT.find("$values = ").unwrap()];
+        assert!(launcher.contains(&format!(
+            "$env:{WINDOWS_LAUNCHER_ENV} = ''{WINDOWS_LAUNCHER_LOOP}''"
+        )));
+        assert!(launcher.contains(&format!("while ($c -eq {RESTART_EXIT_CODE})")));
+        // The marker is set before the daemon starts.
+        assert!(
+            launcher.find(WINDOWS_LAUNCHER_ENV).unwrap()
+                < launcher.find("& $b --data-dir").unwrap()
+        );
     }
 
     #[test]

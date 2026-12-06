@@ -79,6 +79,11 @@ $quote = { param($value) "'" + $value.Replace("'", "''") + "'" }
 # renamed back, and a `.previous` copy is validated (non-empty, and its recorded
 # SHA-256 when a sidecar exists) and published through a staging file and a
 # rename so a crash cannot leave a truncated reind.exe.
+#
+# The daemon then runs in a loop: exit code 75 means it replaced its own binary
+# for an update asked for from another rein (ADR-085), so the launcher starts
+# the new one at once. REIN_SERVICE_LAUNCHER tells the daemon this launcher
+# loops; one started by an older launcher does not offer remote updates.
 $format = '$b = {0}; $p = {1}; $o = {2}; $x = {3}; $d = {4}; $l = {5}; $f = {6}; ' +
   '$deadline = (Get-Date).AddSeconds(30); $lock = $null; ' +
   'while ($null -eq $lock) {{ ' +
@@ -108,7 +113,8 @@ $format = '$b = {0}; $p = {1}; $o = {2}; $x = {3}; $d = {4}; $l = {5}; $f = {6};
   '}} ' +
   '}} finally {{ if ($null -ne $lock) {{ $lock.Dispose() }} }} ' +
   'if (-not (Test-Path -LiteralPath $b)) {{ throw "reind.exe is missing and no usable backup exists" }}; ' +
-  '& $b --data-dir $d serve; exit $LASTEXITCODE'
+  '$env:REIN_SERVICE_LAUNCHER = ''restart-loop''; ' +
+  'do {{ & $b --data-dir $d serve; $c = $LASTEXITCODE }} while ($c -eq 75); exit $c'
 $values = (& $quote $Binary), (& $quote $previous), (& $quote $old), (& $quote $failed), (& $quote $DataDir), (& $quote $lock), (& $quote $fileName)
 $command = $format -f $values
 

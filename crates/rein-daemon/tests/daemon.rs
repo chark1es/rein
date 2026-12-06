@@ -667,6 +667,56 @@ async fn rejects_missing_and_wrong_tokens() {
 }
 
 #[tokio::test]
+async fn a_development_build_says_it_cannot_be_updated_from_elsewhere() {
+    // The loopback session holds every scope, but a test build has no
+    // signing key, so it reports why not and refuses a preparation
+    // (ADR-085).
+    let daemon = boot().await;
+    let mut client = Client::connect(&daemon).await;
+    match client.hello().await {
+        ResponseBody::Hello { self_update, .. } => {
+            let self_update = self_update.expect("this daemon reports it");
+            assert!(self_update.allowed);
+            assert!(!self_update.busy);
+            assert_eq!(self_update.method, rein_protocol::SelfUpdateMethod::None);
+            assert_eq!(
+                self_update.blocked,
+                Some(rein_protocol::SelfUpdateBlock::DevBuild)
+            );
+        }
+        other => panic!("unexpected hello: {other:?}"),
+    }
+    let answer = client
+        .request(ClientRequest::PrepareHostUpdate {
+            request_id: "r1".into(),
+        })
+        .await
+        .expect("answered");
+    assert_eq!(
+        answer,
+        ResponseBody::HostUpdate {
+            refused: Some(rein_protocol::HostUpdateFailure::Unavailable {
+                blocked: Some(rein_protocol::SelfUpdateBlock::DevBuild)
+            })
+        }
+    );
+    let answer = client
+        .request(ClientRequest::CommitHostUpdate {
+            request_id: "r1".into(),
+            stop_running_turns: false,
+        })
+        .await
+        .expect("answered");
+    assert_eq!(
+        answer,
+        ResponseBody::HostUpdate {
+            refused: Some(rein_protocol::HostUpdateFailure::NotPrepared)
+        }
+    );
+    daemon.stop().await;
+}
+
+#[tokio::test]
 async fn creates_streams_and_moves_between_active_pinned_and_settled() {
     let daemon = boot().await;
     let host = host_id_for(&daemon).await;

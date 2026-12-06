@@ -54,6 +54,7 @@ pub mod handoff;
 pub mod harness_models;
 pub mod harness_versions;
 pub mod harnesses;
+pub mod host_update;
 pub mod hosts;
 pub mod import;
 pub mod issue_links;

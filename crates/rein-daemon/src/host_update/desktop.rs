@@ -1,0 +1,525 @@
+//! The bundled daemon's control channel to the desktop app (ADR-085).
+//!
+//! The desktop app starts `reind serve` with [`super::DESKTOP_CONTROL_ENV`]
+//! set and keeps the child's stdin and stdout, like T3 Code's control fd: only
+//! the process that started this daemon can write to its stdin or read its
+//! stdout, so no other program on the machine can drive the app's updater.
+//!
+//! Wire format, one JSON object per line:
+//!
+//! - app → daemon, on stdin: [`FromShell`] (`hello` once, then `report`s);
+//! - daemon → app, on stdout: [`CONTROL_PREFIX`] followed by a [`ToShell`].
+//!   Log lines share stdout and never start with the prefix.
+//!
+//! The daemon offers updates (`desktop`) only after the app's `hello`, and
+//! stops when stdin closes. Every wait on the app is bounded: no first report
+//! within [`FIRST_REPORT_TIMEOUT`] fails the request, and the service bounds
+//! the rest.
+
+use std::io::Write;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use rein_protocol::{HostUpdateFailure, HostUpdateStage, SelfUpdateBlock, SelfUpdateMethod};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt};
+use tokio::sync::broadcast;
+
+use super::{Backend, COMMIT_TIMEOUT, Capability, Failure, Progress};
+
+/// Marks a control line on stdout. ASCII record separator, then a name.
+pub const CONTROL_PREFIX: &str = "\u{1e}rein-control ";
+
+/// The channel's version; the app sends it in its `hello`.
+pub const CONTROL_VERSION: u32 = 1;
+
+/// How long the app has to answer a request with its first report.
+pub const FIRST_REPORT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Longest line read from the app; anything longer is dropped.
+const MAX_LINE: usize = 64 * 1024;
+
+/// What the daemon asks of the app.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ToShell {
+    /// Check and download; report until ready, up to date or failed.
+    Prepare {
+        /// The client's request id.
+        request_id: String,
+    },
+    /// Install what was prepared under this id.
+    Commit {
+        /// The prepared request id.
+        request_id: String,
+    },
+    /// Stop or forget a preparation.
+    Cancel {
+        /// The request id.
+        request_id: String,
+    },
+}
+
+/// What the app tells the daemon.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum FromShell {
+    /// The app holds the channel.
+    Hello {
+        /// [`CONTROL_VERSION`] of the app.
+        version: u32,
+        /// Whether the app can update itself (a build with an updater key).
+        enabled: bool,
+        /// A version whose install did not take.
+        #[serde(default)]
+        not_applied_version: Option<String>,
+    },
+    /// A stage of one request.
+    Report {
+        /// The request.
+        request_id: String,
+        /// Its new stage.
+        state: HostUpdateStage,
+    },
+}
+
+/// One control line for stdout.
+pub fn encode(message: &ToShell) -> String {
+    let json = serde_json::to_string(message).expect("control messages serialize");
+    format!("{CONTROL_PREFIX}{json}\n")
+}
+
+/// One line from stdin, or `None` when it is not a control message.
+pub fn decode(line: &str) -> Option<FromShell> {
+    let line = line.trim();
+    if line.is_empty() || line.len() > MAX_LINE {
+        return None;
+    }
+    serde_json::from_str(line).ok()
+}
+
+#[derive(Clone, Debug, Default)]
+struct Attached {
+    attached: bool,
+    enabled: bool,
+    not_applied_version: Option<String>,
+}
+
+/// The channel and the backend that uses it.
+pub struct DesktopChannel {
+    send: Box<dyn Fn(&ToShell) -> bool + Send + Sync>,
+    state: Mutex<Attached>,
+    reports: broadcast::Sender<(String, HostUpdateStage)>,
+}
+
+impl DesktopChannel {
+    /// A channel that writes with `send` (false when the write failed).
+    pub fn new(send: Box<dyn Fn(&ToShell) -> bool + Send + Sync>) -> Arc<Self> {
+        let (reports, _) = broadcast::channel(64);
+        Arc::new(Self {
+            send,
+            state: Mutex::new(Attached::default()),
+            reports,
+        })
+    }
+
+    /// The channel on this process's stdin and stdout.
+    pub fn spawn_stdio() -> Arc<Self> {
+        let channel = Self::new(Box::new(|message| {
+            let line = encode(message);
+            let mut stdout = std::io::stdout().lock();
+            stdout.write_all(line.as_bytes()).is_ok() && stdout.flush().is_ok()
+        }));
+        let reader = Arc::clone(&channel);
+        tokio::spawn(async move {
+            let stdin = tokio::io::BufReader::new(tokio::io::stdin());
+            reader.read_from(stdin).await;
+        });
+        tracing::info!("waiting for the desktop app on the control channel");
+        channel
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Attached> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Reads the app's lines until it closes the channel.
+    pub async fn read_from(&self, mut input: impl AsyncBufRead + Unpin) {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match input.read_line(&mut line).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if let Some(message) = decode(&line) {
+                        self.receive(message);
+                    }
+                }
+            }
+        }
+        let mut state = self.lock();
+        if state.attached {
+            tracing::info!("the desktop app closed the control channel");
+        }
+        state.attached = false;
+    }
+
+    /// Applies one message from the app.
+    pub fn receive(&self, message: FromShell) {
+        match message {
+            FromShell::Hello {
+                version,
+                enabled,
+                not_applied_version,
+            } => {
+                if version != CONTROL_VERSION {
+                    tracing::warn!(version, "the desktop app speaks another control version");
+                    return;
+                }
+                tracing::info!(enabled, "the desktop app attached its control channel");
+                *self.lock() = Attached {
+                    attached: true,
+                    enabled,
+                    not_applied_version,
+                };
+            }
+            FromShell::Report { request_id, state } => {
+                let _ = self.reports.send((request_id, state));
+            }
+        }
+    }
+
+    /// Sends `message`, subscribed first so no fast report is missed.
+    fn ask(
+        &self,
+        message: ToShell,
+    ) -> Result<broadcast::Receiver<(String, HostUpdateStage)>, Failure> {
+        let reports = self.reports.subscribe();
+        if !self.lock().attached || !(self.send)(&message) {
+            return Err((
+                HostUpdateFailure::AppUnresponsive,
+                Some("the desktop app is not attached".to_owned()),
+            ));
+        }
+        Ok(reports)
+    }
+}
+
+/// The next report for `request_id`, within `wait`.
+async fn next_report(
+    reports: &mut broadcast::Receiver<(String, HostUpdateStage)>,
+    request_id: &str,
+    wait: Duration,
+) -> Result<HostUpdateStage, Failure> {
+    let unresponsive = |detail: &str| (HostUpdateFailure::AppUnresponsive, Some(detail.to_owned()));
+    tokio::time::timeout(wait, async {
+        loop {
+            match reports.recv().await {
+                Ok((id, state)) if id == request_id => return Ok(state),
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => {
+                    return Err(unresponsive("the control channel closed"));
+                }
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| Err(unresponsive("the desktop app did not answer in time")))
+}
+
+#[async_trait]
+impl Backend for DesktopChannel {
+    fn capability(&self) -> Capability {
+        let state = self.lock().clone();
+        if !state.attached {
+            return Capability::blocked(SelfUpdateBlock::DesktopNotAttached);
+        }
+        if !state.enabled {
+            return Capability {
+                not_applied_version: state.not_applied_version,
+                ..Capability::blocked(SelfUpdateBlock::DevBuild)
+            };
+        }
+        Capability {
+            method: SelfUpdateMethod::Desktop,
+            blocked: None,
+            not_applied_version: state.not_applied_version,
+        }
+    }
+
+    async fn prepare(&self, request_id: &str, progress: Progress) -> HostUpdateStage {
+        let mut reports = match self.ask(ToShell::Prepare {
+            request_id: request_id.to_owned(),
+        }) {
+            Ok(reports) => reports,
+            Err((failure, detail)) => return HostUpdateStage::Failed { failure, detail },
+        };
+        // The first report must come quickly; after that the app downloads
+        // at its own pace, bounded by the service's overall deadline.
+        let mut wait = FIRST_REPORT_TIMEOUT;
+        loop {
+            match next_report(&mut reports, request_id, wait).await {
+                Ok(stage) if stage.is_terminal() => return stage,
+                Ok(stage) => progress(stage),
+                Err((failure, detail)) => return HostUpdateStage::Failed { failure, detail },
+            }
+            wait = super::PREPARE_TIMEOUT;
+        }
+    }
+
+    async fn commit(&self, request_id: &str, progress: Progress) -> Result<String, Failure> {
+        let mut reports = self.ask(ToShell::Commit {
+            request_id: request_id.to_owned(),
+        })?;
+        // Success stops this daemon, so only a failure comes back. A daemon
+        // still here when the time runs out reports that.
+        loop {
+            match next_report(&mut reports, request_id, COMMIT_TIMEOUT).await? {
+                HostUpdateStage::Failed { failure, detail } => return Err((failure, detail)),
+                // The service already said "installing".
+                HostUpdateStage::Installing { .. } => {}
+                stage @ HostUpdateStage::Restarting { .. } => progress(stage),
+                _ => {}
+            }
+        }
+    }
+
+    async fn cancel(&self, request_id: &str) {
+        let _ = (self.send)(&ToShell::Cancel {
+            request_id: request_id.to_owned(),
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type Sent = Arc<Mutex<Vec<ToShell>>>;
+
+    fn channel() -> (Arc<DesktopChannel>, Sent) {
+        let sent: Sent = Arc::default();
+        let sink = Arc::clone(&sent);
+        let channel = DesktopChannel::new(Box::new(move |message| {
+            sink.lock().unwrap().push(message.clone());
+            true
+        }));
+        (channel, sent)
+    }
+
+    fn hello(enabled: bool) -> FromShell {
+        FromShell::Hello {
+            version: CONTROL_VERSION,
+            enabled,
+            not_applied_version: None,
+        }
+    }
+
+    #[test]
+    fn the_framing_matches_what_the_desktop_app_reads_and_writes() {
+        // The shell's `control.rs` tests use these same lines.
+        assert_eq!(
+            encode(&ToShell::Prepare {
+                request_id: "r1".into()
+            }),
+            "\u{1e}rein-control {\"type\":\"prepare\",\"request_id\":\"r1\"}\n"
+        );
+        assert_eq!(
+            encode(&ToShell::Commit {
+                request_id: "r1".into()
+            }),
+            "\u{1e}rein-control {\"type\":\"commit\",\"request_id\":\"r1\"}\n"
+        );
+        assert_eq!(
+            decode(r#"{"type":"hello","version":1,"enabled":true,"not_applied_version":"2.3.0"}"#),
+            Some(FromShell::Hello {
+                version: 1,
+                enabled: true,
+                not_applied_version: Some("2.3.0".into())
+            })
+        );
+        assert_eq!(
+            decode(
+                r#"{"type":"report","request_id":"r1","state":{"stage":"downloading","percent":40}}"#
+            ),
+            Some(FromShell::Report {
+                request_id: "r1".into(),
+                state: HostUpdateStage::Downloading { percent: Some(40) }
+            })
+        );
+        assert_eq!(
+            decode(
+                r#"{"type":"report","request_id":"r1","state":{"stage":"failed","failure":{"kind":"not_applied","version":"2.3.0"},"detail":null}}"#
+            ),
+            Some(FromShell::Report {
+                request_id: "r1".into(),
+                state: HostUpdateStage::Failed {
+                    failure: HostUpdateFailure::NotApplied {
+                        version: "2.3.0".into()
+                    },
+                    detail: None
+                }
+            })
+        );
+        assert_eq!(decode("not json"), None);
+        assert_eq!(decode(""), None);
+        assert_eq!(decode(&"x".repeat(MAX_LINE + 1)), None);
+    }
+
+    #[tokio::test]
+    async fn updates_are_offered_only_once_the_app_says_hello() {
+        let (channel, _) = channel();
+        assert_eq!(
+            channel.capability().blocked,
+            Some(SelfUpdateBlock::DesktopNotAttached)
+        );
+        channel.receive(hello(false));
+        assert_eq!(
+            channel.capability().blocked,
+            Some(SelfUpdateBlock::DevBuild)
+        );
+        channel.receive(hello(true));
+        assert_eq!(channel.capability().method, SelfUpdateMethod::Desktop);
+
+        // The app closing stdin detaches it.
+        channel.read_from(tokio::io::BufReader::new(&b""[..])).await;
+        assert_eq!(
+            channel.capability().blocked,
+            Some(SelfUpdateBlock::DesktopNotAttached)
+        );
+    }
+
+    #[tokio::test]
+    async fn the_app_s_lines_attach_it_and_carry_reports() {
+        let (channel, _) = channel();
+        let input = b"noise\n{\"type\":\"hello\",\"version\":1,\"enabled\":true}\n";
+        let reader = Arc::clone(&channel);
+        // Keep the stream open after the lines so the channel stays attached.
+        let (client, server) = tokio::io::duplex(1024);
+        let task = tokio::spawn(async move {
+            reader.read_from(tokio::io::BufReader::new(server)).await;
+        });
+        use tokio::io::AsyncWriteExt;
+        let mut client = client;
+        client.write_all(input).await.unwrap();
+        for _ in 0..50 {
+            if channel.capability().method == SelfUpdateMethod::Desktop {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(channel.capability().method, SelfUpdateMethod::Desktop);
+        drop(client);
+        task.await.unwrap();
+        assert_eq!(channel.capability().method, SelfUpdateMethod::None);
+    }
+
+    #[tokio::test]
+    async fn prepare_forwards_the_app_s_reports_until_ready() {
+        let (channel, sent) = channel();
+        channel.receive(hello(true));
+        let stages = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&stages);
+        let progress: Progress = Arc::new(move |stage| seen.lock().unwrap().push(stage));
+        let app = Arc::clone(&channel);
+        let reporter = tokio::spawn(async move {
+            while app.reports.receiver_count() == 0 {
+                tokio::task::yield_now().await;
+            }
+            for state in [
+                HostUpdateStage::Checking,
+                HostUpdateStage::Downloading { percent: Some(50) },
+                HostUpdateStage::ReadyToInstall {
+                    target_version: "2.3.0".into(),
+                },
+            ] {
+                app.receive(FromShell::Report {
+                    request_id: "other".into(),
+                    state: HostUpdateStage::Cancelled,
+                });
+                app.receive(FromShell::Report {
+                    request_id: "r1".into(),
+                    state,
+                });
+            }
+        });
+        let terminal = channel.prepare("r1", progress).await;
+        reporter.await.unwrap();
+        assert_eq!(
+            terminal,
+            HostUpdateStage::ReadyToInstall {
+                target_version: "2.3.0".into()
+            }
+        );
+        assert_eq!(
+            *stages.lock().unwrap(),
+            vec![
+                HostUpdateStage::Checking,
+                HostUpdateStage::Downloading { percent: Some(50) }
+            ]
+        );
+        assert_eq!(
+            *sent.lock().unwrap(),
+            vec![ToShell::Prepare {
+                request_id: "r1".into()
+            }]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_app_that_never_answers_does_not_hang_the_request() {
+        let (channel, _) = channel();
+        channel.receive(hello(true));
+        let stage = channel.prepare("r1", Arc::new(|_| {})).await;
+        assert!(matches!(
+            stage,
+            HostUpdateStage::Failed {
+                failure: HostUpdateFailure::AppUnresponsive,
+                ..
+            }
+        ));
+        let failure = channel.commit("r1", Arc::new(|_| {})).await.unwrap_err();
+        assert_eq!(failure.0, HostUpdateFailure::AppUnresponsive);
+    }
+
+    #[tokio::test]
+    async fn a_detached_app_refuses_at_once_and_a_failed_install_comes_back() {
+        let (channel, sent) = channel();
+        assert!(matches!(
+            channel.prepare("r1", Arc::new(|_| {})).await,
+            HostUpdateStage::Failed {
+                failure: HostUpdateFailure::AppUnresponsive,
+                ..
+            }
+        ));
+        assert!(sent.lock().unwrap().is_empty(), "nothing is written");
+
+        channel.receive(hello(true));
+        let app = Arc::clone(&channel);
+        let reporter = tokio::spawn(async move {
+            while app.reports.receiver_count() == 0 {
+                tokio::task::yield_now().await;
+            }
+            app.receive(FromShell::Report {
+                request_id: "r1".into(),
+                state: HostUpdateStage::Failed {
+                    failure: HostUpdateFailure::InstallFailed,
+                    detail: Some("reind.exe is still in use".into()),
+                },
+            });
+        });
+        let failure = channel.commit("r1", Arc::new(|_| {})).await.unwrap_err();
+        reporter.await.unwrap();
+        assert_eq!(failure.0, HostUpdateFailure::InstallFailed);
+        channel.cancel("r1").await;
+        assert_eq!(
+            sent.lock().unwrap().last(),
+            Some(&ToShell::Cancel {
+                request_id: "r1".into()
+            })
+        );
+    }
+}
