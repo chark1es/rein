@@ -670,7 +670,7 @@ async fn rejects_missing_and_wrong_tokens() {
 async fn a_development_build_says_it_cannot_be_updated_from_elsewhere() {
     // The loopback session holds every scope, but a test build has no
     // signing key, so it reports why not and refuses a preparation
-    // (ADR-085).
+    // (ADR-089).
     let daemon = boot().await;
     let mut client = Client::connect(&daemon).await;
     match client.hello().await {

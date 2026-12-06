@@ -60,7 +60,7 @@ export type ReadyInfo = {
   serverVersion: string;
   /**
    * How another rein can update this daemon's machine, and whether this
-   * connection may ask (ADR-085). `null` for an older daemon, which cannot
+   * connection may ask (ADR-089). `null` for an older daemon, which cannot
    * be updated from elsewhere.
    */
   selfUpdate: SelfUpdate | null;

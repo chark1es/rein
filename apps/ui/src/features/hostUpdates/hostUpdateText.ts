@@ -1,4 +1,4 @@
-/** The words for machine updates (ADR-085), in the active language. */
+/** The words for machine updates (ADR-089), in the active language. */
 
 import { formatList, formatNumber, i18n } from "@/lib/i18n";
 

@@ -1,5 +1,5 @@
 /**
- * Updating other machines from this rein (ADR-085).
+ * Updating other machines from this rein (ADR-089).
  *
  * The store reads each machine's version and update capability from its
  * daemon's `hello` (the machine in use from the app's own handshake, the

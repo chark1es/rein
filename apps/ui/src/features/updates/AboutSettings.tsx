@@ -100,7 +100,7 @@ export function AboutSettings() {
             </div>
           </div>
         </div>
-        {/* The phone and the web update other machines too (ADR-085). */}
+        {/* The phone and the web update other machines too (ADR-089). */}
         <OtherMachinesField desktop={false} />
       </div>
     );

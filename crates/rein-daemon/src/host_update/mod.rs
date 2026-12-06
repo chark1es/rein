@@ -1,4 +1,4 @@
-//! Updating this machine from another rein (ADR-085).
+//! Updating this machine from another rein (ADR-089).
 //!
 //! A client with the admin scope asks in two steps, as T3 Code's remote
 //! updates do. `PrepareHostUpdate` checks and downloads; it ends ready to

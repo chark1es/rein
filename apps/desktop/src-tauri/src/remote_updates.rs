@@ -1,4 +1,4 @@
-//! Updates another rein asks for, through the bundled daemon (ADR-085).
+//! Updates another rein asks for, through the bundled daemon (ADR-089).
 //!
 //! The daemon forwards `prepare`, `commit` and `cancel` over the control
 //! channel (`control.rs`). Prepare drives this app's own updater (ADR-043)

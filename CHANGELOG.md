@@ -26,7 +26,7 @@ All notable changes to rein are recorded here. The format follows
   Downloading, Installing, Restarting and **Updated to** the new version once it is back, or why it
   failed with **Retry**. Works from the phone too. A desktop app is updated through the daemon it
   started; a standalone `reind` needs its service (`reind service install`) so it comes back after
-  the update (ADR-085).
+  the update (ADR-089).
 
 - **Merge models on the Usage page.** The same model reached through different routes
   (`claude-opus-5-5`, `cliproxy/claude-opus-5-5`, `opencode-go/claude-opus-5-5`) can be one row
@@ -50,7 +50,7 @@ All notable changes to rein are recorded here. The format follows
 
 - **Windows updates no longer show the installer.** The usual install (`rein_…_x64-setup.exe`)
   now updates silently and rein starts again by itself. An MSI install still shows a progress bar,
-  because it needs an administrator (ADR-085).
+  because it needs an administrator (ADR-089).
 
 - **Undoing a hide on the Usage page leaves alone what another device changed since.** If a model
   you hid was shown or hidden again elsewhere before you pressed Undo, the Undo does nothing and

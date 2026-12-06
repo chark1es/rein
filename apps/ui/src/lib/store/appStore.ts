@@ -263,7 +263,7 @@ export type AppState = {
   lastSyncAt: number | null;
   serverVersion: string | null;
   /**
-   * How another rein can update the connected machine (ADR-085); `null`
+   * How another rein can update the connected machine (ADR-089); `null`
    * before the handshake and for an older daemon.
    */
   selfUpdate: SelfUpdate | null;

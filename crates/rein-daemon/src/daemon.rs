@@ -904,7 +904,7 @@ impl DaemonBuilder {
             }),
         );
 
-        // Updating this machine from another rein (ADR-085).
+        // Updating this machine from another rein (ADR-089).
         let host_updates = crate::host_update::HostUpdateService::production(
             &self.config.data_dir,
             Arc::clone(&manager) as Arc<dyn crate::host_update::ActiveTurns>,
@@ -1013,7 +1013,7 @@ pub struct Daemon {
     harness_versions: Arc<crate::harness_versions::HarnessVersionService>,
     harness_models: Arc<crate::harness_models::HarnessModelService>,
     account_limits: Arc<crate::account_limits::AccountLimitService>,
-    /// Updates of this machine asked for from another rein (ADR-085).
+    /// Updates of this machine asked for from another rein (ADR-089).
     host_updates: Arc<crate::host_update::HostUpdateService>,
     acp_agents: Arc<crate::acp_agents::AcpAgentService>,
     projects: Arc<crate::projects::ProjectService>,
@@ -1111,7 +1111,7 @@ impl Daemon {
         Arc::clone(&self.harness_models)
     }
 
-    /// Remote updates of this machine (ADR-085).
+    /// Remote updates of this machine (ADR-089).
     pub fn host_updates(&self) -> Arc<crate::host_update::HostUpdateService> {
         Arc::clone(&self.host_updates)
     }
@@ -2001,7 +2001,7 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
         })
         .await?;
     if restart.requested() {
-        // A failure code, so the service starts the new binary (ADR-085).
+        // A failure code, so the service starts the new binary (ADR-089).
         std::process::exit(crate::service::RESTART_EXIT_CODE);
     }
     Ok(())

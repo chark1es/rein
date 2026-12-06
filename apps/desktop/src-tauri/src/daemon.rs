@@ -628,7 +628,7 @@ fn spawn_local(app: &AppHandle) -> Result<Sidecar, String> {
         .sidecar("reind")
         .map_err(|error| format!("the bundled daemon is unavailable: {error}"))?;
 
-    // The control channel for updates another rein asks for (ADR-085): the
+    // The control channel for updates another rein asks for (ADR-089): the
     // daemon reads this shell's lines on stdin and writes its own, prefixed,
     // on stdout. A daemon too old to know the variable ignores it.
     let (control_key, control_value) = crate::control::CONTROL_ENV;
@@ -683,7 +683,7 @@ fn spawn_local(app: &AppHandle) -> Result<Sidecar, String> {
     })
 }
 
-/// Writes one control message to the sidecar's stdin (ADR-085). Dropped when
+/// Writes one control message to the sidecar's stdin (ADR-089). Dropped when
 /// no sidecar of ours runs.
 pub fn send_control(app: &AppHandle, message: &crate::control::FromShell) {
     let line = crate::control::encode(message);
@@ -701,7 +701,7 @@ pub fn send_control(app: &AppHandle, message: &crate::control::FromShell) {
 
 /// Drains sidecar output so its pipes never fill, and forwards it to the shell
 /// log. The daemon never prints access tokens. Control lines go to
-/// `remote_updates` instead (ADR-085).
+/// `remote_updates` instead (ADR-089).
 async fn drain(
     app: AppHandle,
     mut receiver: tokio::sync::mpsc::Receiver<CommandEvent>,

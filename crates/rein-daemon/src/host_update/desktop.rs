@@ -1,4 +1,4 @@
-//! The bundled daemon's control channel to the desktop app (ADR-085).
+//! The bundled daemon's control channel to the desktop app (ADR-089).
 //!
 //! The desktop app starts `reind serve` with [`super::DESKTOP_CONTROL_ENV`]
 //! set and keeps the child's stdin and stdout, like T3 Code's control fd: only

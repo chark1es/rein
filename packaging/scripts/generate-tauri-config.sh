@@ -50,7 +50,7 @@ if pubkey.strip():
         "pubkey": pubkey.strip(),
         # No `windows.installMode`: the shell picks it at startup from the
         # bundle it was installed with (quiet for NSIS, passive for MSI;
-        # ADR-085), and a value here would only be overwritten.
+        # ADR-089), and a value here would only be overwritten.
     }
 
 bundle = {}

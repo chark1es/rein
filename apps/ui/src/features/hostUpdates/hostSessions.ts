@@ -1,5 +1,5 @@
 /**
- * Sessions to the machines being updated (ADR-085).
+ * Sessions to the machines being updated (ADR-089).
  *
  * The machine in use is reached through the app's own client. Any other
  * machine gets a short-lived client of its own, over the same encrypted

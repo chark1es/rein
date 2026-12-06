@@ -10,7 +10,7 @@ fn main() -> anyhow::Result<()> {
     unsafe { rein_daemon::legacy::promote_legacy_env() };
     // The desktop app's control channel and the Windows launcher announce
     // themselves through the environment; read them once and keep them from
-    // the harnesses (ADR-085). SAFETY: no other thread exists yet.
+    // the harnesses (ADR-089). SAFETY: no other thread exists yet.
     unsafe { rein_daemon::host_update::capture_launch_env() };
     rein_daemon::install_tls_crypto_provider();
     tokio::runtime::Builder::new_multi_thread()

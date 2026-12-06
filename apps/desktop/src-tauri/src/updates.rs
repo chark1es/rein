@@ -576,7 +576,7 @@ pub async fn app_update_install(app: AppHandle, expected_version: Option<String>
 }
 
 /// [`app_update_install`], also used for an update another rein commits
-/// (ADR-085). `None` when the install was not admitted at all.
+/// (ADR-089). `None` when the install was not admitted at all.
 pub(crate) async fn install_admitted(
     app: &AppHandle,
     expected_version: Option<&str>,
