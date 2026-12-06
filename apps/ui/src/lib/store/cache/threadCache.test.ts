@@ -1,0 +1,284 @@
+import { describe, expect, it } from "vitest";
+import type { ThreadSummary } from "@/gen";
+import { fakeIndexedDb } from "@/test/indexedDb";
+
+import { createThreadLog, type StreamTurn, type ThreadLog } from "../projection";
+import { indexedDbBackend, memoryBackend } from "./backend";
+import {
+  CACHE_LIMITS,
+  type HostSnapshot,
+  hostKeyFor,
+  jsonBytes,
+  savedLogFrom,
+  ThreadCache,
+} from "./threadCache";
+
+const DAY = 24 * 60 * 60 * 1000;
+
+function summary(threadId: string, lastActivity = "2026-12-01T00:00:00.000Z"): ThreadSummary {
+  return { thread_id: threadId, last_activity: lastActivity } as ThreadSummary;
+}
+
+function turn(id: string, text: string): StreamTurn {
+  return {
+    id,
+    startedAt: "2026-12-01T00:00:00.000Z",
+    status: "completed",
+    items: [{ kind: "agent_message", id: `${id}-m`, text } as unknown as StreamTurn["items"][0]],
+    usage: null,
+    changes: null,
+  };
+}
+
+function log(turns: StreamTurn[], nextSeq = 10): ThreadLog {
+  return { ...createThreadLog(), turns, nextSeq, loaded: true };
+}
+
+function snapshot(hostKey: string, overrides: Partial<HostSnapshot> = {}): HostSnapshot {
+  return {
+    hostKey,
+    journalId: "jrn_a",
+    machineId: null,
+    cursor: 42,
+    threads: [summary("t1"), summary("t2")],
+    threadSeqs: { t1: 40, t2: 41 },
+    hosts: [],
+    localHostId: "host_a",
+    ...overrides,
+  };
+}
+
+function clock(start = Date.UTC(2026, 11, 6)) {
+  let now = start;
+  return {
+    now: () => now,
+    advance: (ms: number) => {
+      now += ms;
+    },
+  };
+}
+
+describe("hostKeyFor", () => {
+  it("keys a host by its journal, else by its rein-connect machine, never by address", () => {
+    expect(hostKeyFor("jrn_a", "m_1")).toBe("journal:jrn_a");
+    expect(hostKeyFor(null, "m_1")).toBe("machine:m_1");
+    expect(hostKeyFor(null, null)).toBeNull();
+  });
+});
+
+describe("savedLogFrom", () => {
+  it("leaves out sends and approvals still in flight", () => {
+    const saved = savedLogFrom({
+      ...log([turn("a", "hello")]),
+      pending: [{ id: "p", text: "draft", attachments: [], at: "", sending: true }],
+      approvals: {
+        done: { status: "resolved", decision: "approve" } as ThreadLog["approvals"][string],
+        busy: { status: "sending" },
+      },
+    });
+    expect(saved?.log.turns).toHaveLength(1);
+    expect(saved?.log).not.toHaveProperty("pending");
+    expect(saved?.log.approvals.done?.status).toBe("resolved");
+    expect(saved?.log.approvals.busy).toEqual({ status: "pending" });
+    expect(saved?.log.truncated).toBe(false);
+  });
+
+  it("keeps the newest turns that fit and says it trimmed", () => {
+    const turns = Array.from({ length: 10 }, (_, index) => turn(`t${index}`, "x".repeat(1_000)));
+    const budget = jsonBytes(turn("t0", "x".repeat(1_000))) * 3 + 400;
+    const saved = savedLogFrom(log(turns, 99), budget);
+    expect(saved).not.toBeNull();
+    expect(saved?.bytes).toBeLessThanOrEqual(budget);
+    expect(saved?.log.truncated).toBe(true);
+    expect(saved?.log.nextSeq).toBe(99);
+    expect(saved?.log.turns.map((kept) => kept.id)).toEqual(["t7", "t8", "t9"]);
+  });
+
+  it("saves nothing when the newest turn alone is over the budget", () => {
+    expect(savedLogFrom(log([turn("big", "x".repeat(5_000))]), 1_000)).toBeNull();
+  });
+});
+
+describe("ThreadCache", () => {
+  it("saves a host's list and cursor and finds it again through its target", async () => {
+    const cache = new ThreadCache(memoryBackend());
+    await cache.saveHost("machine:m_1", snapshot("journal:jrn_a", { machineId: "m_1" }));
+
+    const saved = await cache.loadTarget("machine:m_1");
+    expect(saved).toMatchObject({
+      hostKey: "journal:jrn_a",
+      journalId: "jrn_a",
+      machineId: "m_1",
+      cursor: 42,
+      threadSeqs: { t1: 40, t2: 41 },
+      localHostId: "host_a",
+      logIds: [],
+    });
+    expect(saved?.threads.map((thread) => thread.thread_id)).toEqual(["t1", "t2"]);
+    expect(await cache.loadTarget("local")).toBeNull();
+  });
+
+  it("keeps only the most recently active summaries", async () => {
+    const cache = new ThreadCache(memoryBackend(), Date.now, { ...CACHE_LIMITS, listThreads: 2 });
+    await cache.saveHost(
+      "local",
+      snapshot("journal:jrn_a", {
+        threads: [
+          summary("old", "2026-01-01T00:00:00.000Z"),
+          summary("new", "2026-12-01T00:00:00.000Z"),
+          summary("mid", "2026-06-01T00:00:00.000Z"),
+        ],
+        threadSeqs: { old: 1, new: 3, mid: 2 },
+      }),
+    );
+    const saved = await cache.loadHost("journal:jrn_a");
+    expect(saved?.threads.map((thread) => thread.thread_id)).toEqual(["new", "mid"]);
+    expect(saved?.threadSeqs).toEqual({ new: 3, mid: 2 });
+  });
+
+  it("saves and reads a thread's log", async () => {
+    const cache = new ThreadCache(memoryBackend());
+    await cache.saveHost("local", snapshot("journal:jrn_a"));
+    await cache.saveLogs("journal:jrn_a", [{ threadId: "t1", log: log([turn("a", "hi")], 12) }]);
+
+    const saved = await cache.loadLog("journal:jrn_a", "t1");
+    expect(saved?.nextSeq).toBe(12);
+    expect(saved?.turns.map((kept) => kept.id)).toEqual(["a"]);
+    expect((await cache.loadHost("journal:jrn_a"))?.logIds).toEqual(["t1"]);
+    // Another host's key never reads it.
+    expect(await cache.loadLog("journal:jrn_b", "t1")).toBeNull();
+  });
+
+  it("keeps the most recently used logs per host", async () => {
+    const time = clock();
+    const cache = new ThreadCache(memoryBackend(), time.now, { ...CACHE_LIMITS, logsPerHost: 2 });
+    await cache.saveHost("local", snapshot("journal:jrn_a"));
+    for (const id of ["one", "two", "three"]) {
+      time.advance(1_000);
+      await cache.saveLogs("journal:jrn_a", [{ threadId: id, log: log([turn(id, id)]) }]);
+    }
+    // The third save already pushed "one" out. Opening "two" again leaves
+    // "three" as the least recently used when "four" arrives.
+    time.advance(1_000);
+    expect(await cache.loadLog("journal:jrn_a", "two")).not.toBeNull();
+    time.advance(1_000);
+    await cache.saveLogs("journal:jrn_a", [{ threadId: "four", log: log([turn("4", "4")]) }]);
+
+    expect((await cache.loadHost("journal:jrn_a"))?.logIds.sort()).toEqual(["four", "two"]);
+    expect(await cache.loadLog("journal:jrn_a", "one")).toBeNull();
+    expect(await cache.loadLog("journal:jrn_a", "three")).toBeNull();
+  });
+
+  it("evicts the least recently used logs across hosts past the total budget", async () => {
+    const time = clock();
+    const one = log([turn("a", "x".repeat(2_000))]);
+    const size = jsonBytes(savedLogFrom(one)?.log);
+    const backend = memoryBackend();
+    const listBytes = jsonBytes({
+      key: "journal:jrn_a",
+      threads: [summary("t1"), summary("t2")],
+      threadSeqs: { t1: 40, t2: 41 },
+      hosts: [],
+      localHostId: "host_a",
+    });
+    const cache = new ThreadCache(backend, time.now, {
+      ...CACHE_LIMITS,
+      totalBytes: listBytes * 2 + size * 2 + 10,
+    });
+    await cache.saveHost("local", snapshot("journal:jrn_a"));
+    await cache.saveHost("paired", snapshot("journal:jrn_b"));
+    time.advance(1);
+    await cache.saveLogs("journal:jrn_a", [{ threadId: "oldest", log: one }]);
+    time.advance(1);
+    await cache.saveLogs("journal:jrn_b", [{ threadId: "middle", log: one }]);
+    time.advance(1);
+    await cache.saveLogs("journal:jrn_a", [{ threadId: "newest", log: one }]);
+
+    expect(await cache.loadLog("journal:jrn_a", "oldest")).toBeNull();
+    expect(await cache.loadLog("journal:jrn_b", "middle")).not.toBeNull();
+    expect(await cache.loadLog("journal:jrn_a", "newest")).not.toBeNull();
+  });
+
+  it("drops hosts and logs older than the age limit", async () => {
+    const time = clock();
+    const cache = new ThreadCache(memoryBackend(), time.now);
+    await cache.saveHost("local", snapshot("journal:jrn_a"));
+    await cache.saveLogs("journal:jrn_a", [{ threadId: "t1", log: log([turn("a", "hi")]) }]);
+
+    time.advance(29 * DAY);
+    expect(await cache.loadTarget("local")).not.toBeNull();
+    time.advance(2 * DAY);
+    expect(await cache.loadLog("journal:jrn_a", "t1")).toBeNull();
+    expect(await cache.loadTarget("local")).toBeNull();
+    expect(await cache.loadHost("journal:jrn_a")).toBeNull();
+  });
+
+  it("forgets everything on sign-out", async () => {
+    const backend = memoryBackend();
+    const cache = new ThreadCache(backend);
+    await cache.saveHost("machine:m_1", snapshot("journal:jrn_a", { machineId: "m_1" }));
+    await cache.saveHost("local", snapshot("journal:jrn_b"));
+    await cache.saveLogs("journal:jrn_a", [{ threadId: "t1", log: log([turn("a", "hi")]) }]);
+
+    await cache.clearAll();
+    for (const store of ["hosts", "lists", "logs", "targets"] as const) {
+      expect(await backend.getAll(store)).toEqual([]);
+    }
+  });
+
+  it("forgets a removed machine and keeps the others", async () => {
+    const cache = new ThreadCache(memoryBackend());
+    await cache.saveHost("machine:m_1", snapshot("journal:jrn_a", { machineId: "m_1" }));
+    await cache.saveHost("machine:m_2", snapshot("journal:jrn_b", { machineId: "m_2" }));
+    await cache.saveHost("local", snapshot("journal:jrn_c"));
+
+    await cache.keepMachines(new Set(["m_2"]));
+    expect(await cache.loadTarget("machine:m_1")).toBeNull();
+    expect(await cache.loadHost("journal:jrn_a")).toBeNull();
+    expect(await cache.loadTarget("machine:m_2")).not.toBeNull();
+    // A daemon reached without rein-connect is not an account's machine.
+    expect(await cache.loadTarget("local")).not.toBeNull();
+
+    await cache.clearMachine("m_2");
+    expect(await cache.loadTarget("machine:m_2")).toBeNull();
+  });
+
+  it("forgets the host a refused target pointed at", async () => {
+    const cache = new ThreadCache(memoryBackend());
+    await cache.saveHost("paired", snapshot("journal:jrn_a"));
+    await cache.saveLogs("journal:jrn_a", [{ threadId: "t1", log: log([turn("a", "hi")]) }]);
+
+    await cache.clearTarget("paired");
+    expect(await cache.loadTarget("paired")).toBeNull();
+    expect(await cache.loadLog("journal:jrn_a", "t1")).toBeNull();
+  });
+
+  it("round-trips through IndexedDB", async () => {
+    const idb = fakeIndexedDb();
+    const backend = indexedDbBackend(idb.factory);
+    expect(backend).not.toBeNull();
+    const cache = new ThreadCache(backend ?? memoryBackend());
+    await cache.saveHost("local", snapshot("journal:jrn_a"));
+    await cache.saveLogs("journal:jrn_a", [{ threadId: "t1", log: log([turn("a", "hi")], 7) }]);
+
+    expect((await cache.loadTarget("local"))?.cursor).toBe(42);
+    expect((await cache.loadLog("journal:jrn_a", "t1"))?.nextSeq).toBe(7);
+    expect(idb.rows("rein-thread-cache", "logs")?.size).toBe(1);
+  });
+
+  it("treats storage that refuses writes as nothing saved", async () => {
+    const idb = fakeIndexedDb();
+    const cache = new ThreadCache(indexedDbBackend(idb.factory) ?? memoryBackend());
+    await cache.saveHost("local", snapshot("journal:jrn_a"));
+    idb.failWrites("rein-thread-cache", "logs");
+    await expect(
+      cache.saveLogs("journal:jrn_a", [{ threadId: "t1", log: log([turn("a", "hi")]) }]),
+    ).rejects.toThrow();
+    // The queue keeps working after a failure.
+    expect((await cache.loadTarget("local"))?.hostKey).toBe("journal:jrn_a");
+  });
+
+  it("never needs IndexedDB to exist", () => {
+    expect(indexedDbBackend(undefined)).toBeNull();
+  });
+});
