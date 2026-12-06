@@ -6,9 +6,10 @@
 //!
 //! - `secret_get` / `secret_set` / `secret_delete`: Android Keystore- and iOS
 //!   Keychain-backed storage for the daemon pairing token (ADR-016);
-//! - `deep_link_current`: the `rein://` URL that cold-started the app, so the
-//!   connect screen can pair from `rein://connect?daemon=…&token=…` and the
-//!   OIDC callback can be forwarded to the UI;
+//! - `deep_link_current`: the `rein://` URLs that cold-started the app, so the
+//!   UI's mobile boot adapter (`apps/ui/src/lib/platform/mobile.ts`) can act on
+//!   a pairing link (`rein://connect?daemon=…&token=…`, `rein://pair?…`), open
+//!   a thread, and forward the OIDC callback;
 //! - QR scanning through the barcode-scanner plugin (called by the UI);
 //! - the Android back button, mapped onto WebView history in MainActivity.
 //!
@@ -388,8 +389,8 @@ fn push_take_pending_link(app: tauri::AppHandle) -> Result<PendingPushLink, Stri
 /// Returns the `rein://` URLs that launched this process, if any.
 ///
 /// Android delivers a cold-start deep link through the launching intent rather
-/// than the plugin's new-URL event, so the connect screen asks for it once at
-/// startup.
+/// than the plugin's new-URL event, so the UI's mobile boot adapter asks for it
+/// once per page load, before React mounts.
 #[tauri::command]
 fn deep_link_current(app: tauri::AppHandle) -> Vec<String> {
     #[cfg(any(target_os = "android", target_os = "ios"))]
