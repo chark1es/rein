@@ -158,6 +158,9 @@ pub struct MemoryService {
     /// block, after a fresh session took its native instructions.
     /// Production never sets it.
     test_off_before_prompt: AtomicBool,
+    /// Test hook: runs inside the next pre-send check of a prompt's block,
+    /// while its git probe is answering. Production never sets it.
+    test_during_prompt_check: Mutex<Option<Box<dyn FnOnce(&MemoryService) + Send>>>,
 }
 
 /// The "memory is off" refusal.
@@ -227,6 +230,7 @@ impl MemoryService {
             test_off_after_prepare: AtomicBool::new(false),
             test_after_prepare: Mutex::new(None),
             test_off_before_prompt: AtomicBool::new(false),
+            test_during_prompt_check: Mutex::new(None),
         })
     }
 
@@ -298,6 +302,23 @@ impl MemoryService {
     #[doc(hidden)]
     pub fn turn_off_before_next_prompt_for_tests(&self) {
         self.test_off_before_prompt.store(true, Ordering::SeqCst);
+    }
+
+    /// Turns memory off inside the next pre-send check of a prompt's block,
+    /// while git is answering it: what a person switching Labs off during
+    /// that probe does (tests prove a fresh session's native instructions
+    /// are not sent either).
+    #[doc(hidden)]
+    pub fn turn_off_during_next_prompt_check_for_tests(&self) {
+        *self
+            .test_during_prompt_check
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Box::new(|service| {
+            let _ = service.apply_settings(&MemorySettingsUpdate {
+                enabled: Some(false),
+                ..MemorySettingsUpdate::default()
+            });
+        }));
     }
 
     /// Change events.
@@ -1864,32 +1885,43 @@ impl MemoryContextSource for MemoryService {
     }
 
     async fn still_valid(&self, prepared: &PreparedMemory) -> bool {
-        let unchanged = || {
-            let settings = self.settings.get();
-            settings.enabled
-                && settings.automatic_retrieval
-                && self.epoch.load(Ordering::SeqCst) == prepared.settings_epoch
-                && self.store.generation() == prepared.store_generation
-        };
-        if !unchanged() {
+        if !self.still_fresh(prepared) {
             return false;
         }
         // Git is asked again, within the check's own deadline, and must
         // describe the checkout the block was read for: same top level, git
         // and common dir, anchor, HEAD commit and shallowness.
         let deadline = tokio::time::Instant::now() + MEMORY_DEADLINE;
-        match self
+        let current = self
             .resolver
             .still_current(&prepared.project, deadline)
-            .await
-        {
+            .await;
+        if prepared.delivery == MemoryDelivery::Prompt {
+            let hook = self
+                .test_during_prompt_check
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            if let Some(hook) = hook {
+                hook(self);
+            }
+        }
+        match current {
             // Settings or memory could have changed while git ran.
-            Ok(current) => current && unchanged(),
+            Ok(current) => current && self.still_fresh(prepared),
             Err(why) => {
                 self.note_unresolved(why);
                 false
             }
         }
+    }
+
+    fn still_fresh(&self, prepared: &PreparedMemory) -> bool {
+        let settings = self.settings.get();
+        settings.enabled
+            && settings.automatic_retrieval
+            && self.epoch.load(Ordering::SeqCst) == prepared.settings_epoch
+            && self.store.generation() == prepared.store_generation
     }
 
     fn delivered(&self, prepared: PreparedMemory, turn_id: Option<TurnId>) {

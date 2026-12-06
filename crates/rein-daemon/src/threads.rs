@@ -15822,12 +15822,14 @@ impl Inner {
             return;
         };
         // A fresh session that took memory as its native instructions sends
-        // them with this first request. They are checked here, right before
-        // the write, like a prompt's block: memory turned off (or the thread
-        // or project excluded, or anything they were read under changed)
-        // since the session started means this session must not make a
-        // request at all. It is replaced by one started without them, and
-        // the prompt goes there, re-claimed from the start.
+        // them with this first request, together with the prompt's own
+        // block: the two are one decision, made here, right before the
+        // write. Memory turned off (or the thread or project excluded, or
+        // anything either block was read under changed) while either was
+        // checked means this session must not make a request at all: it is
+        // replaced by one started without instructions, and the prompt goes
+        // there, re-claimed from the start, with no block. Without native
+        // instructions a stale prompt block is simply not sent.
         let native = {
             let record = handle.lock().await;
             record
@@ -15835,17 +15837,34 @@ impl Inner {
                 .clone()
                 .filter(|native| native.generation == generation)
         };
-        let native_stale = match (&native, self.memory.get()) {
-            (Some(native), Some(source)) => !source.still_valid(native).await,
-            (Some(_), None) => true,
-            (None, _) => false,
+        // A block read for another session is not this prompt's to send.
+        let prompt_memory = memory.filter(|prepared| prepared.generation == generation);
+        let source = self.memory.get();
+        let mut native_ok = match (&native, source) {
+            (Some(native), Some(source)) => source.still_valid(native).await,
+            (Some(_), None) => false,
+            (None, _) => true,
         };
-        if native_stale {
+        let mut prompt_ok = native_ok
+            && match (&prompt_memory, source) {
+                (Some(prepared), Some(source)) => source.still_valid(prepared).await,
+                (Some(_), None) => false,
+                (None, _) => true,
+            };
+        // The checks above awaited git; settings and memory are read again
+        // now, in memory, with no await between this and the write.
+        let fresh = |prepared: &crate::memory::PreparedMemory| {
+            source.is_some_and(|source| source.still_fresh(prepared))
+        };
+        native_ok = native_ok && native.as_ref().is_none_or(fresh);
+        prompt_ok = prompt_ok && prompt_memory.as_ref().is_none_or(fresh);
+        if native.is_some() && !(native_ok && prompt_ok) {
             drop(write_ticket);
             self.replace_stale_native_session(handle, dispatch, generation, guard)
                 .await;
             return;
         }
+        let memory = prompt_memory.filter(|_| prompt_ok);
         // From here on the adapter may emit this turn's own events, including
         // while the write is still running; before this, the pump treats them
         // as the finished turn's late output. A promoted turn's pump holds them
@@ -15859,17 +15878,8 @@ impl Inner {
         // The memory block goes in front of everything (the handoff, then
         // the request as written), composed here, at the write, and only
         // when it was read for the session this prompt is about to reach
-        // and memory is still on for it: Labs, the thread switch, the
-        // project's exclusion and any delete since are re-checked now.
+        // and passed the check above.
         let mut input = dispatch.input();
-        let memory = match (memory, self.memory.get()) {
-            (Some(prepared), Some(source))
-                if prepared.generation == generation && source.still_valid(&prepared).await =>
-            {
-                Some(prepared)
-            }
-            _ => None,
-        };
         if let Some(prepared) = &memory {
             input.text = rein_memory::render::with_prompt(&prepared.block, &input.text);
         }

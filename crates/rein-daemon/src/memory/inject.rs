@@ -112,6 +112,12 @@ pub trait MemoryContextSource: Send + Sync {
     /// own [`MEMORY_DEADLINE`]; a check that cannot finish answers `false`.
     async fn still_valid(&self, prepared: &PreparedMemory) -> bool;
 
+    /// The in-memory half of [`Self::still_valid`], with no await and no
+    /// git: memory is on and the settings epoch and store generation are
+    /// the ones the block was read under. Called immediately before a write,
+    /// after every check that awaited.
+    fn still_fresh(&self, prepared: &PreparedMemory) -> bool;
+
     /// Records a block the harness took. Called only after the write (or
     /// the session start) succeeded, so the audit and the session's dedupe
     /// set never claim a delivery that did not happen.

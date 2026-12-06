@@ -1634,6 +1634,67 @@ async fn memory_turned_off_before_a_fresh_sessions_first_prompt_never_reaches_a_
     daemon.stop().await;
 }
 
+/// A fresh Claude conversation's first request carries two blocks: the
+/// session's native instructions and the prompt's own. They are one
+/// decision: Labs going off while git answers the second check stops both,
+/// and the prompt goes to a session started without instructions.
+#[tokio::test]
+async fn memory_turned_off_during_the_prompt_blocks_check_sends_neither_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    client.enable().await;
+    // Core: the session's native instructions.
+    client
+        .create_memory(global_draft("Prefers terse answers"))
+        .await;
+    // Machine-wide, so only a matching prompt's block carries it.
+    client
+        .create_memory(MemoryDraft {
+            scope: MemoryScopeInput::Machine,
+            ..global_draft("Zebra deploys run on Fridays")
+        })
+        .await;
+    let work = tempfile::tempdir().unwrap();
+    daemon.memory.turn_off_during_next_prompt_check_for_tests();
+    let thread = client
+        .thread(
+            &daemon.host,
+            work.path(),
+            HarnessKind::ClaudeCode,
+            "When do zebra deploys run",
+        )
+        .await;
+    let instructions = daemon.fakes.claude_instructions.get();
+    assert_eq!(instructions.len(), 2, "{instructions:?}");
+    assert!(
+        instructions[0]
+            .as_deref()
+            .is_some_and(|block| block.contains("[core] Prefers terse answers")),
+        "the first session was started with them: {instructions:?}"
+    );
+    assert_eq!(
+        instructions[1], None,
+        "the prompt went to a session started without them"
+    );
+    assert_eq!(
+        daemon.fakes.claude_prompts.get(),
+        vec!["When do zebra deploys run".to_owned()],
+        "the prompt was written once, with no block"
+    );
+    assert!(
+        daemon
+            .memory
+            .store()
+            .thread_injections(&thread, 10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "nothing is recorded as delivered"
+    );
+    daemon.stop().await;
+}
+
 #[tokio::test]
 async fn native_memory_is_recorded_only_after_the_first_prompt_was_written() {
     let dir = tempfile::tempdir().unwrap();
