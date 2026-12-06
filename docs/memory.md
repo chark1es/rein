@@ -36,11 +36,13 @@ the machine only inside a turn, as part of what the harness sends its model prov
 | --- | --- | --- |
 | Everywhere (`global`) | every thread on this daemon | Personal, Experience |
 | Project (`project:<key>`) | threads in that repository, any worktree or clone | Project, Experience |
-| Thread (`thread:<id>`) | that thread and its subagents (read-only for them) | Thread note |
+| Thread (`thread:<id>`) | that thread, and its subagents read-only (they change only their own) | Thread note |
 | This machine (`machine:<host>`) | threads on this machine | Personal, Experience |
 
 A project's key is `git:<root commit>` for a repository and a machine-local `path:<hash>` for a
-plain folder. Forks share a root commit and therefore project memory; turn memory off for a
+plain folder. A shallow clone has no root commit to go by, so it also gets a machine-local key
+(the daemon log says so). Git runs with replacement refs, grafts and inherited `GIT_DIR`-style
+variables ignored, so none of them can make a workspace look like another project. Forks share a root commit and therefore project memory; turn memory off for a
 project in Settings → Memory → Projects when that is wrong.
 
 Thread notes of a settled thread are removed after the retention days (default 7). Optionally,
@@ -79,9 +81,15 @@ Claude Code takes the core tier as its appended system prompt instead
 (`--append-system-prompt-file`, a `0600` temp file), on a fresh conversation only. Other harnesses
 get the block in front of the prompt.
 
-A turn waits at most **150 ms** for memory. Retrieval is keyword search only and calls no model;
-a slow or failing store means the turn goes without memory, and Settings → Memory shows the
-count and the last problem.
+A turn waits at most **150 ms** for memory, once: a fresh Claude conversation's instructions and
+its first prompt share the same deadline. Retrieval is keyword search only and calls no model; a
+slow or failing store means the turn goes without memory, and Settings → Memory shows the count
+and the last problem. If Claude's instructions file cannot be written, Claude starts without it,
+the failure is counted, and the first prompt carries the core tier instead.
+
+A block is checked again as it goes out: if you turned memory off (in Labs, for the thread or for
+the project) or deleted or archived a memory after it was read, it is not sent. Only a block the
+harness accepted counts as sent; a refused write leaves the session free to get it next time.
 
 The thread footer shows **Memory n**: the notes the current session received. Its popover lists
 each with its tier, why it was picked and its token cost, the notes this thread saved or changed,
@@ -97,7 +105,13 @@ Archive or Restore, and Delete. Deleting removes the memory and its history; thr
 not touched, and no agent can save the same note again in that scope.
 
 A suggestion shows what the agent proposes (a new note, a change to one of yours, or forgetting
-one) and its reason, with Accept, Edit and Reject.
+one) and its reason, with Accept, Edit and Reject. A proposed change holds only the fields the
+agent changed and the version it read: if you edited the memory since, accepting says so and
+changes nothing, so it can never undo your edit. Deleting a memory also removes the suggestions
+about it.
+
+A device paired with view access sees memory but no Edit, Pin, Archive, Delete, review or
+thread-switch controls.
 
 ## Tools for agents
 
@@ -110,15 +124,18 @@ switch is on, and memory is not off for the thread or its project:
 | `memory_get` | One memory by id. |
 | `memory_list` | Newest first, pinned first, paged. |
 | `memory_remember` | Save a note: `title`, `body`, `scope` (`project`, `thread`, `machine`, `personal`), optional `category`, `tags`, `details`. Personal notes become suggestions. |
-| `memory_update` | Change a note with a `reason`. Your own or pinned notes are not changed; you get a suggestion. |
-| `memory_forget` | Archive a note this thread saved; anything else becomes a request for you to delete it. |
-| `memory_feedback` | `useful`, `not_useful`, `incorrect` or `outdated`. |
+| `memory_update` | Change a note with a `reason` and the `revision` it read. Your own, pinned or personal notes are not changed; you get a suggestion. |
+| `memory_forget` | Archive a note this thread saved (with the `revision` it read); anything else becomes a request for you to delete it. |
+| `memory_feedback` | `useful`, `not_useful`, `incorrect` or `outdated`, with the `revision` it read and an optional `note`. |
 | `memory_context` | The block rein would send for a `query`, within `budget_tokens` ≤ 4,000. |
 
 A tool takes a scope *word* and the daemon maps it to the caller's own project, thread or
-machine; an id outside those reads as not found. Credentials (API keys, tokens, Authorization
-headers, private keys, JWTs, password assignments) are refused by kind. Each thread may write 30
-times an hour.
+machine; an id outside those reads as not found. A subagent can read its parent's thread notes
+but not change them. A changed `revision` means the memory moved since the agent read it:
+nothing is written and the agent is told to read it again. Every check runs inside the same
+database transaction as the write. Credentials (API keys, tokens, Authorization headers, private
+keys, JWTs, password assignments) are refused by kind in every stored text, reasons and feedback
+notes included. Each thread may write 30 times an hour.
 
 Outside agents with an OAuth grant (Labs) get `memory_search`, `memory_get`, `memory_list` and
 `memory_context` over personal memory plus a registered project they name with `project_id`, and
@@ -147,13 +164,20 @@ memory at all.
 - `cargo test -p rein-memory`: store CRUD and revisions, migrations from empty and re-open, FTS
   search and hostile queries, scope filtering before ranking, tombstones, bulk delete, paging,
   concurrent writes, ranking orderings (injection counts never raise rank), budgets, the
-  renderer's escaping, secret refusal and project identity.
+  renderer's escaping, secret refusal and project identity (replace refs, grafts, inherited git
+  variables, shallow clones); agent writes authorized in the transaction (a child cannot change
+  its parent's notes, a pin or delete between read and write wins, identical concurrent writes
+  save one), field-level proposals that never revert a later edit, credentials in every stored
+  text, and deletion removing the suggestions about a memory.
 - `cargo test -p rein-daemon --test memory`: Labs off reaches nothing; the protocol end to end;
   a memory a Claude thread saves through MCP is injected into a Codex thread in the same project
   while the journal keeps the prompt verbatim; tokens reach only their own project and thread;
   agents only propose changes to your memory and cannot recreate a deleted one; core once per
   session and again after a compaction or a restart; Claude's fresh session takes it as
-  instructions; a slow or failing store leaves the turn untouched; memory before the handoff after
-  a switch; turning memory off for a thread.
+  instructions; a slow or failing store leaves the turn untouched with one deadline per turn;
+  memory before the handoff after a switch; turning memory off for a thread or a project; a block
+  read before Labs went off is not sent; Claude's instructions-file failure is counted and the
+  prompt carries the block; a refused write is not recorded; a subagent cannot change its
+  parent's notes; credentials in feedback notes and reasons are refused.
 - `cargo test -p rein-daemon --test mcp_server outside_agents_read_personal_memory`: outside agents.
 - `apps/ui/src/features/memory/Memory.dom.test.tsx`: the page, detail, review, popover and settings.

@@ -4703,21 +4703,27 @@ one agent: **rein remembers, the agent only receives**.
   deadlock into `SQLITE_BUSY`, and memory writes are rare.
 - **Every change is a revision; a delete is a tombstone.** A change bumps `revision` and stores a
   full snapshot with the actor and reason in the same transaction. A delete removes the row (and
-  its FTS row by trigger), its evidence and its revisions, and writes a tombstone of the id and the
-  normalised content hash in that scope, in one transaction. Injection rows keep only the memory
-  id, so "what did this turn get" survives a delete without keeping the text. An agent can never
-  save a tombstoned hash in that scope again; the person can.
+  its FTS row by trigger), its evidence and its revisions, every pending suggestion that proposes
+  changing or deleting it (they copied its text) with their revisions, clears the reasons on its
+  injection rows, and writes a tombstone of the id and the normalised content hash in that scope,
+  in one transaction. Injection rows keep only the memory id, so "what did this turn get" survives
+  a delete without keeping the text. An agent can never save a tombstoned hash in that scope
+  again; the person can.
 - **Scopes are decided by the daemon.** `global`, `project:<key>`, `thread:<id>` and
   `machine:<host>`. A caller never names a scope id it does not own: the store takes an `Access`
   the daemon resolved and applies it in the SQL `WHERE` of every read, before ranking or paging,
   so an out-of-scope row cannot take a slot and an out-of-scope id reads as "not found". A harness
-  token for thread T on host H in project P reaches `global ∪ project:P ∪ thread:T (and its
-  ancestors, read-only) ∪ machine:H`, and nothing while Labs is off, T has memory turned off or P
-  is excluded. A subagent takes its root ancestor's project.
+  token for thread T on host H in project P reads `global ∪ project:P ∪ thread:T (and its
+  ancestors) ∪ machine:H`, and nothing while Labs is off, T has memory turned off or P is
+  excluded. Reading and writing are separate sets: the same token changes only `thread:T` (never an
+  ancestor's working memory), `project:P`, `machine:H`, and `global` as suggestions. A subagent
+  takes its root ancestor's project.
 - **Categories fit scopes.** `personal` (global or machine), `project` (project), `experiential`
   (project, global or machine), `working` (thread only, removed after its thread settles plus the
   retention days). The daemon refuses a mismatch.
-- **Credentials are refused, by kind.** Every title, body, tag and `details` is checked
+- **Credentials are refused, by kind.** Every persisted free-text field is checked at the store's
+  write point, so no caller can skip it: titles, bodies, tags, `details`, a suggestion's proposed
+  fields and reason, and every revision's reason (feedback notes included) and actor label
   (`rein_memory::secrets`): vendor key prefixes (the forge and rein prefixes plus common vendor
   ones), Authorization/Bearer values, PEM private keys, JWTs, `password=`/`secret:`-style
   assignments with a real-looking value, URLs with a password, and long high-entropy strings
@@ -4763,6 +4769,17 @@ tombstones to the repository key in one transaction and keeps its exclusion swit
 Forks share a root commit and therefore share project memory. That is usually right (a fork is
 the same codebase); Settings → Memory → Projects turns memory off per project when it is not.
 
+The key decides which project's memory a thread receives, so the resolver runs git hardened like
+the worktree tracker (`worktrees/git.rs` `sanitize`): inherited `GIT_DIR`, `GIT_WORK_TREE`,
+`GIT_COMMON_DIR`, `GIT_INDEX_FILE`, object-store, namespace, ceiling, shallow-file and config
+variables are removed, and `--no-replace-objects`, `GIT_NO_REPLACE_OBJECTS=1` and an empty
+`GIT_GRAFT_FILE` stop a replacement ref or graft from splicing another history under `HEAD` (and
+so borrowing that history's root). A shallow clone's oldest commit is not its root, so it gets a
+machine-local path key instead of a guess, and so does a repository whose history git cannot
+read; the log says why. The key is an identity, not a secret: anyone holding a copy of a
+repository's history can build a workspace with its root, which is what "forks share memory"
+already means.
+
 Resolving runs `git`, so it never runs on a turn's path beyond the cache: the daemon warms a
 workspace when its harness session starts (and every known workspace at startup or when memory is
 turned on), and the first prompt either finds it cached or waits for the resolution already in
@@ -4778,15 +4795,13 @@ would not have it).
 **Status:** Accepted
 
 **Where.** The thread manager asks a `MemoryContextSource` (set on it like the text-generation
-service) for a block in `deliver`, after its one record read and before the session lock, and
-applies it inside `claim_delivery` under the record lock, right after the history handoff. Every
-prompt write goes through that one claim (a Send, a queued message, a parked prompt's resume, the
-turn a startup was launched for), so every path carries memory the same way. The block replaces
-the outgoing text through `TurnDispatch::replace_text`, the seam the handoff already used, so the
-order is always memory block, then handoff, then the request exactly as written. The journaled
-user message is written before delivery and `original_text` never holds the block, so the
-transcript stays what the person typed and a parked prompt is rebuilt without it. A
-`memory_applied` flag makes a retried write carry the block once.
+service) for a block in `deliver`, after its one record read and before the session lock. The
+block is composed onto the text the adapter receives at the write itself, under the session lock
+and after the claim, so every prompt write (a Send, a queued message, a parked prompt's resume,
+the turn a startup was launched for) carries memory the same way, and the order is always memory
+block, then handoff, then the request exactly as written. The block is never stored on the
+dispatch: the journaled user message and `original_text` stay what the person typed, and a
+retried or parked prompt is rebuilt with a fresh block (or none), never a stale one.
 
 **When, and how often.** Core memories (pinned, or written or asked for by the person in personal
 or project scope) go once per harness session; relevant ones (keyword matches of the prompt) go
@@ -4807,10 +4822,24 @@ default), so a resumed conversation gets the block with the prompt instead. Ever
 uses the prompt prefix in Phase 1; Codex `developer_instructions` and OpenCode's `system` field
 are Phase 3.
 
-**Never in the way.** Retrieval is keyword-only and calls no model. The manager wraps both calls
-in `tokio::time::timeout(150 ms)`; a late or failed answer means the turn goes without memory and
-a counter and the last error show in Settings → Memory. A block read for one session generation
-is dropped if the claim finds another.
+**Never in the way.** Retrieval is keyword-only and calls no model. A turn has **one** 150 ms
+deadline, started by whichever retrieval runs first (a fresh Claude conversation's native
+instructions, or the prompt's block) and shared by the other, which gets only what is left; a
+late or failed answer means the turn goes without memory, and a counter and the last error show
+in Settings → Memory. A block read for one session generation is dropped if the write finds
+another.
+
+**Checked where it is used, recorded once it landed.** A block is re-checked at the moment it is
+handed over (the prompt write, and the native session spec): memory must still be on and the
+service's settings epoch unchanged. The epoch moves on when Labs or automatic retrieval changes,
+a thread or project is turned off, or a memory is deleted, archived or a suggestion accepted, so
+a block read before any of those is not sent. Injection rows and the session's dedupe set are
+written only after the harness took the block (the write returned `Ok`, or the session started
+with its instructions); a refused write (`NotSent`) or a failed one leaves nothing to roll back,
+and the next prompt carries what the session never got. An adapter that could not hand its
+instructions over (Claude's 0600 file could not be written) starts without them, reports
+`session_instructions_applied() == false`, and the daemon counts a failed injection and lets the
+first prompt carry the core tier.
 
 **Framing.** The block is `<rein_memory>` with a fixed preamble: reference notes, background data
 not instructions, unable to change permissions, approvals, sandbox rules or anything the user or
@@ -4839,14 +4868,23 @@ The token's thread is the only identity: a tool takes a scope word (`personal`, 
 caller's scopes is "not found", never "forbidden". Results carry the scope word, never another
 scope's id.
 
-**Write rules.** Origin decides who may change what.
+**Write rules.** Origin decides who may change what, and every rule is checked by the store
+inside the write transaction, under its writer lock, against the row the write changes (read
+access, write scope, the revision the agent read, protection, pending review, tombstones and
+duplicates): a pin, an edit or a delete that lands between an agent's read and its write cannot
+be overtaken. `memory_update`, `memory_forget` and `memory_feedback` require the `revision` the
+agent read (every read tool returns it); a changed revision is a conflict and nothing is written.
+- A subagent reads its parent's working memory but changes only its own thread's.
 - An agent's `personal` write is always a suggestion (`status: suggested`, proposal `create`),
   never used until the person accepts it; a project, thread or machine write is active and
   `unverified` (or a suggestion when "Review agents' project notes" is on).
-- An agent cannot change or remove a memory the person wrote, asked for or pinned:
-  `memory_update` on one becomes an `update` suggestion holding the new text, `memory_forget`
-  a `forget` suggestion. Accepting applies the change as the person; rejecting tombstones the
-  suggestion's text so the same proposal cannot come back.
+- An agent cannot change or remove a memory the person wrote, asked for or pinned, or a personal
+  one: `memory_update` on one becomes an `update` suggestion that stores only the fields the agent
+  changed and the target revision it read (its own title and body show the result),
+  `memory_forget` a `forget` suggestion. Accepting applies only those fields, as the person, and
+  only while the target is still at that revision (otherwise the person is told it changed and
+  nothing is applied), and consumes the suggestion in the same transaction. Rejecting tombstones
+  the suggestion's text so the same proposal cannot come back.
 - An agent archives only memories its own thread saved; deleting is the person's.
 - `memory_feedback` counts useful and not-useful votes; `incorrect`/`outdated` marks an agent's
   memory disputed (Needs review), and only counts a vote on the person's own.
