@@ -4190,4 +4190,210 @@ mod tests {
             second.connection_id
         );
     }
+
+    // ---- council round 1: writer priority, idle start, heartbeat, guests ----
+
+    /// A sink whose peer never reads: no write ever completes.
+    struct StalledSink;
+
+    impl Sink<Message> for StalledSink {
+        type Error = std::convert::Infallible;
+
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::result::Result<(), Self::Error>> {
+            std::task::Poll::Pending
+        }
+
+        fn start_send(
+            self: std::pin::Pin<&mut Self>,
+            _: Message,
+        ) -> std::result::Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::result::Result<(), Self::Error>> {
+            std::task::Poll::Pending
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::result::Result<(), Self::Error>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    fn data_event(n: u32) -> RelayServerEvent {
+        RelayServerEvent::Frame {
+            frame: RelayFrame::data("c", n.to_be_bytes().to_vec()),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_due_ping_goes_out_even_while_the_queue_never_empties() {
+        const QUEUED: u32 = 20_000;
+        let (tx, queues) = outbox(1 << 30, QUEUED as usize);
+        for n in 0..QUEUED {
+            assert_eq!(tx.try_send(data_event(n)), Enqueued::Queued);
+        }
+        let (sink, mut written) = futures::channel::mpsc::unbounded();
+        let (_stop, shutdown) = watch::channel(false);
+        let writer = tokio::spawn(write_loop(sink, queues, Duration::from_secs(15), shutdown));
+        // The writer starts, then the ping falls due while thousands of
+        // frames are still waiting.
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(15)).await;
+
+        let mut texts_before_ping = None;
+        let mut texts = 0u32;
+        while texts < QUEUED {
+            match written.next().await.expect("the writer is running") {
+                Message::Ping(_) if texts_before_ping.is_none() => {
+                    texts_before_ping = Some(texts);
+                }
+                Message::Text(_) => texts += 1,
+                _ => {}
+            }
+        }
+        let before = texts_before_ping.expect("no ping was sent");
+        assert!(
+            before < QUEUED - 1_000,
+            "the ping waited behind {before} of {QUEUED} queued frames"
+        );
+        writer.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_write_still_sees_the_restart() {
+        let (tx, queues) = outbox(1 << 20, 8);
+        tx.try_send(data_event(1));
+        let (stop, shutdown) = watch::channel(false);
+        let writer = tokio::spawn(write_loop(
+            StalledSink,
+            queues,
+            Duration::from_secs(15),
+            shutdown,
+        ));
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(!writer.is_finished(), "the stalled write finished");
+        let started = Instant::now();
+        stop.send(true).unwrap();
+        assert_eq!(writer.await.unwrap(), SocketEnd::Restarting);
+        assert!(
+            started.elapsed() <= CLOSE_TIMEOUT,
+            "the restart waited {:?} on a stalled socket",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_write_that_never_finishes_breaks_the_socket() {
+        let (tx, queues) = outbox(1 << 20, 8);
+        tx.try_send(data_event(1));
+        let (_stop, shutdown) = watch::channel(false);
+        let started = Instant::now();
+        let end = write_loop(StalledSink, queues, Duration::from_secs(15), shutdown).await;
+        assert_eq!(end, SocketEnd::Closed);
+        assert_eq!(started.elapsed(), WRITE_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_idle_clock_starts_when_the_reader_does() {
+        // serve_peer makes its reader after the start-up writes, so slow
+        // start-up work never counts against the peer's 45 s.
+        let (_inbound, stream) = futures::channel::mpsc::unbounded::<
+            std::result::Result<Message, std::convert::Infallible>,
+        >();
+        let writer = tokio::spawn(std::future::pending::<SocketEnd>());
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        let started = Instant::now();
+        let mut reader = PeerReader::new(stream, writer, Arc::new(Notify::new()), Liveness::RELAY);
+        loop {
+            if let super::Inbound::End(end) = reader.next().await {
+                assert_eq!(end, SocketEnd::Idle);
+                break;
+            }
+        }
+        assert_eq!(started.elapsed(), Liveness::RELAY.idle_timeout);
+        reader.stop();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connected_daemon_refreshes_last_seen_every_minute() {
+        let state = inert_state();
+        let daemon = authed("daemon");
+        let device = daemon.device.id;
+        let (socket, task) = spawn_peer(&state, daemon);
+        connection_of(&state.relay, device).await;
+        // Let start-up finish so the reader is running.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(state.relay.heartbeats(), 0);
+        // Keep the socket alive with a pong every 30 s for a little over two
+        // minutes.
+        for _ in 0..4 {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            socket
+                .inbound
+                .unbounded_send(Ok(Message::Pong(Default::default())))
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(
+            state.relay.heartbeats(),
+            2,
+            "expected heartbeats at 60 s and 120 s"
+        );
+        drop(socket);
+        assert_eq!(task.await.unwrap(), SocketEnd::Closed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn guest_chunks_count_against_a_stalled_daemons_budget() {
+        let hub = RelayHub::new();
+        let device = Uuid::now_v7();
+        let (mut daemon_peer, _) = peer(device, Uuid::now_v7(), Some(Uuid::now_v7()), 1024);
+        let (small, queues) = outbox(MIN_QUEUE_BYTES, 1024);
+        daemon_peer.tx = small;
+        let link = link_for(device, daemon_peer.connection_id);
+        hub.register(daemon_peer).await;
+        let chunk = |seq: u64| RelayServerEvent::Frame {
+            frame: RelayFrame {
+                conn_id: String::new(),
+                kind: RelayFrameKind::GuestHttpChunk,
+                payload: serde_json::to_vec(&rein_protocol::GuestHttpChunk {
+                    request_id: "g1".into(),
+                    seq,
+                    last: false,
+                    body: vec![0; rein_protocol::GUEST_CHUNK_BYTES],
+                })
+                .unwrap(),
+            },
+        };
+        let one = match &chunk(0) {
+            RelayServerEvent::Frame { frame } => frame_cost(frame),
+            _ => unreachable!(),
+        };
+        // An empty queue takes one chunk, however large.
+        hub.send_wait_to(link, chunk(0), Duration::from_secs(2))
+            .await
+            .unwrap();
+        let started = Instant::now();
+        let error = hub
+            .send_wait_to(link, chunk(1), Duration::from_secs(2))
+            .await
+            .unwrap_err();
+        assert_eq!(error.body().code, "relay_backpressure");
+        assert_eq!(started.elapsed(), Duration::from_secs(2));
+        assert_eq!(
+            queues.budget().queued(),
+            one,
+            "the relay held more than one chunk"
+        );
+        drop(queues);
+    }
 }
