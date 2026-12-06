@@ -75,20 +75,18 @@
     "note": "La presencia es un punto más una palabra. Una distribución WSL es su propio host, así que vincular el host Windows no da acceso a la distribución."
   },
   "phoneShell": {
-    "title": "Conecta este teléfono",
-    "intro": "Apunta rein al daemon que ya ejecutas. El token es el que imprime `{{command}}`; se guarda en el Android Keystore, no en texto plano.",
     "daemonUrl": "URL del daemon",
     "accessToken": "Token de acceso",
     "tokenPlaceholder": "Token hexadecimal de 64 caracteres",
     "connect": "Conectar",
-    "scan": "Escanear QR",
     "hint": "Compilación para emulador: ejecuta `{{script}}`, que inicia el daemon, configura `{{reverse}}` y pasa esta URL y este token. O pega el enlace de vinculación o el QR directo que muestra el host.",
     "saving": "Guardando la vinculación…",
-    "connecting": "Conectando…",
-    "openingCamera": "Abriendo la cámara…",
-    "typeInstead": "Aún puedes escribir la URL y el token.",
     "enterUrl": "Escribe la URL del daemon.",
-    "badScheme": "La URL del daemon debe ser ws:// o wss:// (http/https también sirven).",
-    "useConnect": "Usar un servidor rein-connect"
+    "badScheme": "La URL del daemon debe ser ws:// o wss:// (http/https también sirven)."
+  },
+  "add": {
+    "errors": {
+      "linkFailed": "No se pudo usar ese enlace"
+    }
   }
 }

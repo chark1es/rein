@@ -37,6 +37,7 @@ import { i18n } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
 import { isLegacySummary, isSettled, partitionThreads, withDrop } from "@/lib/inbox";
 import { topOfRunOrderKey } from "@/lib/orderKey";
+import { needsComputer } from "@/lib/platform/phoneStart";
 import { pushRoute, type Route, readRoute, replaceRoute, routePath } from "@/lib/router";
 import { applyTerminalTheme } from "@/lib/terminalTheme";
 import {
@@ -228,6 +229,12 @@ export type ThreadQueue = {
 export type AppState = {
   connection: ConnectionSnapshot;
   /**
+   * The phone has nothing to connect to: no rein-connect machine, direct
+   * pairing or daemon token (ADR-083). Home shows "No computer connected"
+   * instead of a connection state, and no socket is opened.
+   */
+  noComputer: boolean;
+  /**
    * The hosts to offer: the daemon's list with Connect's switches applied
    * (ADR-057), so a host switched off anywhere drops out of every picker at
    * once. Written only through `withConnectSwitches`.
@@ -319,6 +326,7 @@ function createInitialState(): AppState {
       latencyMs: null,
       error: null,
     },
+    noComputer: false,
     hosts: {},
     daemonHosts: [],
     hostSwitches: {},
@@ -1045,6 +1053,15 @@ export function startConnection(): void {
 
   applyTheme(getState().ui.theme);
   applyTerminalTheme();
+  // A phone with no computer opens on the empty home; dialing the loopback
+  // default would only fail and be shown as offline. The client is stopped
+  // instead, so a request made meanwhile fails at once rather than waiting.
+  const noComputer = needsComputer(readBootConfig());
+  setState({ ...getState(), noComputer, ...(noComputer ? { loadingThreads: false } : {}) });
+  if (noComputer) {
+    app.stop();
+    return;
+  }
   app.start();
 }
 

@@ -73,20 +73,18 @@
     "note": "在线状态由一个圆点加一个词表示。WSL 发行版是独立的主机，因此配对 Windows 主机不会授予该发行版的访问权限。"
   },
   "phoneShell": {
-    "title": "连接此手机",
-    "intro": "让 rein 指向你已在运行的守护进程。token 就是 `{{command}}` 打印出的那个；它保存在 Android Keystore 中，不以明文存储。",
     "daemonUrl": "守护进程 URL",
     "accessToken": "访问 token",
     "tokenPlaceholder": "64 位十六进制 token",
     "connect": "连接",
-    "scan": "扫描二维码",
     "hint": "模拟器构建：运行 `{{script}}`，它会启动守护进程、设置 `{{reverse}}`，并传入这个 URL 和 token。也可以粘贴主机上显示的配对链接或直连二维码。",
     "saving": "正在保存配对…",
-    "connecting": "正在连接…",
-    "openingCamera": "正在打开相机…",
-    "typeInstead": "你仍然可以手动输入 URL 和 token。",
     "enterUrl": "请输入守护进程 URL。",
-    "badScheme": "守护进程 URL 必须是 ws:// 或 wss://（http/https 也可以）。",
-    "useConnect": "使用 rein-connect 服务器"
+    "badScheme": "守护进程 URL 必须是 ws:// 或 wss://（http/https 也可以）。"
+  },
+  "add": {
+    "errors": {
+      "linkFailed": "无法使用该链接"
+    }
   }
 }
