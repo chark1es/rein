@@ -7352,28 +7352,28 @@ async fn custom_model_prices_are_saved_cleared_and_checked() {
     );
     assert!(cleared.overrides.is_empty());
 
-    let mut hide = std::collections::BTreeMap::new();
-    hide.insert("team/model-x".to_owned(), true);
-    let hidden = prices(
-        client
-            .request(ClientRequest::SetHiddenUsageModels { changes: hide })
-            .await
-            .expect("hide a model"),
-    );
-    assert!(hidden.hidden.contains("team/model-x"));
-    // Hiding it again changes nothing, and the answer says so.
-    let mut again = std::collections::BTreeMap::new();
-    again.insert("team/model-x".to_owned(), true);
-    match client
-        .request(ClientRequest::SetHiddenUsageModels { changes: again })
-        .await
-        .expect("hide again")
-    {
-        ResponseBody::UsagePrices { changed, .. } => {
-            assert_eq!(changed, Some(Vec::new()), "nothing new was hidden");
-        }
+    let hide_answer = |response| match response {
+        ResponseBody::UsagePrices {
+            prices,
+            changed,
+            mark,
+        } => (prices, changed, mark),
         other => panic!("unexpected hide response: {other:?}"),
-    }
+    };
+    let hide_x = || ClientRequest::SetHiddenUsageModels {
+        changes: std::collections::BTreeMap::from([("team/model-x".to_owned(), true)]),
+        hidden_by: None,
+        seen_rows: None,
+    };
+    let (hidden, _, first_mark) =
+        hide_answer(client.request(hide_x()).await.expect("hide a model"));
+    assert!(hidden.hidden.contains("team/model-x"));
+    let first_mark = first_mark.expect("a hide answers with its mark");
+    // Hiding it again changes nothing, and the answer says so; it is now the
+    // hide an Undo must name.
+    let (_, changed, second_mark) =
+        hide_answer(client.request(hide_x()).await.expect("hide again"));
+    assert_eq!(changed, Some(Vec::new()), "nothing new was hidden");
     let reread = prices(
         client
             .request(ClientRequest::GetUsagePrices)
@@ -7381,13 +7381,21 @@ async fn custom_model_prices_are_saved_cleared_and_checked() {
             .expect("get prices"),
     );
     assert!(reread.hidden.contains("team/model-x"), "hiding is saved");
-    let mut show = std::collections::BTreeMap::new();
-    show.insert("team/model-x".to_owned(), false);
-    let shown = prices(
+    let undo = |mark: String| ClientRequest::SetHiddenUsageModels {
+        changes: std::collections::BTreeMap::from([("team/model-x".to_owned(), false)]),
+        hidden_by: Some(mark),
+        seen_rows: None,
+    };
+    let stale = client
+        .request(undo(first_mark))
+        .await
+        .expect_err("the first hide's Undo is stale");
+    assert_eq!(stale.code, rein_protocol::ProtoErrorCode::Conflict);
+    let (shown, _, _) = hide_answer(
         client
-            .request(ClientRequest::SetHiddenUsageModels { changes: show })
+            .request(undo(second_mark.expect("mark")))
             .await
-            .expect("show a model"),
+            .expect("the last hide's Undo shows it"),
     );
     assert!(shown.hidden.is_empty());
 

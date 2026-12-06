@@ -168,6 +168,61 @@ describe("merging models in the demo daemon", () => {
     close();
   });
 
+  it("undoes a hide only while that hide is the last word on its models", async () => {
+    const { request, close } = harness();
+    const hidden = async () =>
+      ((await request({ type: "get_usage_prices" })) as { prices: UsagePrices }).prices.hidden;
+    const first = (await request({
+      type: "set_hidden_usage_models",
+      changes: { a: true, b: true },
+    })) as { mark?: string };
+    expect(first.mark).toBeDefined();
+    // Another device hides `a` again: the first hide's Undo is refused whole.
+    const again = (await request({ type: "set_hidden_usage_models", changes: { a: true } })) as {
+      mark?: string;
+    };
+    const refused = await request({
+      type: "set_hidden_usage_models",
+      changes: { a: false, b: false },
+      hidden_by: first.mark,
+    });
+    // A refusal has no Ok answer.
+    expect(refused).toBeUndefined();
+    expect(await hidden()).toEqual(["a", "b"]);
+    await request({
+      type: "set_hidden_usage_models",
+      changes: { a: false },
+      hidden_by: again.mark,
+    });
+    expect(await hidden()).toEqual(["b"]);
+    close();
+  });
+
+  it("hides a merged row only while it holds what was seen", async () => {
+    const { request, close } = harness();
+    const prices = (await request({ type: "get_usage_prices" })) as { prices: UsagePrices };
+    const ran = prices.prices.models.filter((entry) => entry.ran).map((entry) => entry.model);
+    const [first, second, third] = ran;
+    if (!first || !second || !third) throw new Error("the demo has fewer than three models");
+    await request({
+      type: "set_usage_model_merges",
+      changes: { [first]: "Row", [second]: "Row", [third]: "Row" },
+    });
+    const stale = await request({
+      type: "set_hidden_usage_models",
+      changes: { [first]: true, [second]: true },
+      seen_rows: { Row: [first, second].sort() },
+    });
+    expect(stale).toBeUndefined();
+    const fresh = (await request({
+      type: "set_hidden_usage_models",
+      changes: { [first]: true, [second]: true, [third]: true },
+      seen_rows: { Row: [first, second, third].sort() },
+    })) as { changed?: string[] };
+    expect(fresh.changed).toHaveLength(3);
+    close();
+  });
+
   it("merges the report only when asked, and keeps the totals", async () => {
     const { request, close } = harness();
     const prices = (await request({ type: "get_usage_prices" })) as {

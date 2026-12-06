@@ -701,6 +701,16 @@ export async function setModelsHidden(
      * its hide was saved through, so it never changes another machine.
      */
     generation?: number;
+    /**
+     * Undoing a hide: its `mark`. The daemon shows nothing unless every model
+     * is still hidden by that hide (none shown or hidden again since).
+     */
+    hiddenBy?: string;
+    /**
+     * Hiding a merged row: the row as it was seen; the daemon hides nothing
+     * if its members changed since (see `setModelMerges`).
+     */
+    seenRows?: SeenRows;
   } = {},
 ): Promise<
   | {
@@ -711,8 +721,10 @@ export async function setModelsHidden(
        * said; `undefined` from a daemon that does not say.
        */
       changed: string[] | undefined;
+      /** This hide's mark, which its Undo names; `undefined` from an older daemon. */
+      mark: string | undefined;
     }
-  | { ok: false; error: ProtoError | null }
+  | { ok: false; error: ProtoError | null; changedSince?: boolean }
 > {
   if (options.generation !== undefined && options.generation !== clientGeneration) {
     return { ok: false, error: null };
@@ -740,17 +752,30 @@ export async function setModelsHidden(
     patch(next);
   };
   try {
-    const response = await getClient().request({ type: "set_hidden_usage_models", changes });
+    const response = await getClient().request({
+      type: "set_hidden_usage_models",
+      changes,
+      ...(options.hiddenBy === undefined ? {} : { hidden_by: options.hiddenBy }),
+      ...(options.seenRows === undefined ? {} : { seen_rows: options.seenRows }),
+    });
     if (generation !== clientGeneration || response.type !== "usage_prices") {
       settle();
       return { ok: false, error: null };
     }
     settle(response.prices);
-    return { ok: true, generation, changed: response.changed };
+    return { ok: true, generation, changed: response.changed, mark: response.mark };
   } catch (error) {
     settle();
     if (generation !== clientGeneration) return { ok: false, error: null };
-    return { ok: false, error: toProtoError(error) };
+    const proto = toProtoError(error);
+    // Shown or hidden again since, or a merged row whose members changed:
+    // read the settings and rows again, so what is on screen is what is there.
+    const changedSince = proto.code === "conflict";
+    if (changedSince) {
+      void loadUsage({ quiet: true });
+      void loadPrices();
+    }
+    return { ok: false, error: proto, changedSince };
   }
 }
 

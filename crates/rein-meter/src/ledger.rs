@@ -486,6 +486,11 @@ impl MeterStore {
         )
         .execute(&self.pool)
         .await?;
+        // The hide that last named each hidden model, so an Undo shows a model
+        // only while that hide is still the last word on it. NULL: hidden by a
+        // build that kept no mark, which no Undo can name.
+        self.ensure_column("meter_hidden_models", "mark", "TEXT")
+            .await?;
         // Models merged into one row of the Usage page's "By model" list: every
         // member id to its row's name, a member whose id is the name included.
         // Only the view reads it: totals and prices stay per exact model id.
@@ -626,33 +631,63 @@ impl MeterStore {
             .collect()
     }
 
-    /// Hides (`true`) or shows (`false`) models in one transaction. Returns
-    /// the models whose setting actually changed (one already hidden is not).
+    /// Each named model's hide mark: the mark of the hide that last named it,
+    /// `None` when it is not hidden or was hidden without one.
+    pub async fn hidden_marks(
+        &self,
+        models: impl IntoIterator<Item = &String>,
+    ) -> Result<std::collections::BTreeMap<String, Option<String>>, StoreError> {
+        let mut marks = std::collections::BTreeMap::new();
+        for model in models {
+            let mark: Option<Option<String>> =
+                sqlx::query_scalar("SELECT mark FROM meter_hidden_models WHERE model = ?")
+                    .bind(model)
+                    .fetch_optional(&self.pool)
+                    .await?;
+            marks.insert(model.clone(), mark.flatten());
+        }
+        Ok(marks)
+    }
+
+    /// Hides (`true`) or shows (`false`) models in one transaction. Every
+    /// model it hides, one already hidden included, takes `mark`, so an Undo
+    /// of an earlier hide of it no longer applies. Returns the models whose
+    /// setting actually changed (one already hidden is not).
     pub async fn set_hidden_models(
         &self,
         changes: &std::collections::BTreeMap<String, bool>,
+        mark: &str,
     ) -> Result<std::collections::BTreeSet<String>, StoreError> {
         let mut transaction = self.begin_write().await?;
         let now = Utc::now().to_rfc3339();
         let mut changed = std::collections::BTreeSet::new();
         for (model, hidden) in changes {
-            let result = if *hidden {
+            if *hidden {
+                let was_hidden = sqlx::query("SELECT 1 FROM meter_hidden_models WHERE model = ?")
+                    .bind(model)
+                    .fetch_optional(&mut *transaction)
+                    .await?
+                    .is_some();
                 sqlx::query(
-                    "INSERT INTO meter_hidden_models (model, hidden_at) VALUES (?, ?)
-                     ON CONFLICT(model) DO NOTHING",
+                    "INSERT INTO meter_hidden_models (model, hidden_at, mark) VALUES (?, ?, ?)
+                     ON CONFLICT(model) DO UPDATE SET mark = excluded.mark",
                 )
                 .bind(model)
                 .bind(&now)
+                .bind(mark)
                 .execute(&mut *transaction)
-                .await?
+                .await?;
+                if !was_hidden {
+                    changed.insert(model.clone());
+                }
             } else {
-                sqlx::query("DELETE FROM meter_hidden_models WHERE model = ?")
+                let result = sqlx::query("DELETE FROM meter_hidden_models WHERE model = ?")
                     .bind(model)
                     .execute(&mut *transaction)
-                    .await?
-            };
-            if result.rows_affected() > 0 {
-                changed.insert(model.clone());
+                    .await?;
+                if result.rows_affected() > 0 {
+                    changed.insert(model.clone());
+                }
             }
         }
         transaction.commit().await?;

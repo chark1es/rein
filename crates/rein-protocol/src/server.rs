@@ -887,6 +887,12 @@ pub enum ResponseBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional, as = "Option<Vec<String>>")]
         changed: Option<Vec<String>>,
+        /// In the answer to `SetHiddenUsageModels` that hid a model: this
+        /// hide's mark, which an Undo sends back as `hidden_by`. Absent from
+        /// every other answer and from a daemon that predates it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, as = "Option<String>")]
+        mark: Option<String>,
     },
     /// The answer to `SetUsageModelMerges`: the saved settings and what the
     /// change did to each model whose row it changed, read in the same step

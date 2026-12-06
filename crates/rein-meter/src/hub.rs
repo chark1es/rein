@@ -84,6 +84,17 @@ pub enum PriceError {
 /// sender saw in it (empty: no such row).
 pub type SeenRows = BTreeMap<String, Vec<String>>;
 
+/// What [`MeterHub::set_hidden_models`] saved.
+#[derive(Debug, Clone)]
+pub struct HiddenSave {
+    /// The settings as saved.
+    pub prices: UsagePrices,
+    /// The models whose setting the change actually changed.
+    pub changed: std::collections::BTreeSet<String>,
+    /// The hide's mark, which an Undo names (`None`: nothing was hidden).
+    pub mark: Option<String>,
+}
+
 /// A model id as a price or a hidden model names it: trimmed, not blank and
 /// not longer than [`MAX_PRICE_MODEL_LEN`].
 fn check_model_id(model: &str) -> Result<String, PriceError> {
@@ -429,22 +440,61 @@ impl MeterHub {
     /// Hides models from the Usage page's model lists or shows them again;
     /// models not named keep their setting. Totals are not affected.
     ///
-    /// Returns the saved settings and the models whose setting actually
-    /// changed (one already hidden is not), read under the save lock, so an
-    /// Undo shows only what this change hid.
+    /// Two conditions, each checked under the save lock before anything is
+    /// saved, make a stale change save nothing ([`PriceError::Changed`]):
+    ///
+    /// - `hidden_by` (an Undo): every model is shown, and each one is still
+    ///   hidden by the hide whose mark this is, not shown or hidden again
+    ///   since by any device;
+    /// - `seen` (hiding a merged row): the rows it was chosen from hold what
+    ///   was seen (see [`check_seen_rows`]).
+    ///
+    /// Returns the saved settings, the models whose setting actually changed
+    /// (one already hidden is not), read under the save lock, so an Undo
+    /// shows only what this change hid, and this hide's mark.
     pub async fn set_hidden_models(
         &self,
         changes: BTreeMap<String, bool>,
-    ) -> Result<(UsagePrices, std::collections::BTreeSet<String>), PriceError> {
+        hidden_by: Option<String>,
+        seen: Option<SeenRows>,
+    ) -> Result<HiddenSave, PriceError> {
         let mut clean = BTreeMap::new();
         for (model, hidden) in changes {
             clean.insert(check_model_id(&model)?, hidden);
         }
+        if hidden_by.is_some() && clean.values().any(|hidden| *hidden) {
+            return Err(PriceError::Invalid(
+                "an Undo of a hide only shows models".to_owned(),
+            ));
+        }
         let saving = self.inner.saving.lock().await;
-        let changed = self.inner.store.set_hidden_models(&clean).await?;
+        if let Some(seen) = &seen {
+            let ran = self.ran_models().await?;
+            let current = effective_merges(&self.inner.store.model_merges().await?, &ran);
+            let named: std::collections::BTreeSet<String> = clean.keys().cloned().collect();
+            check_seen_rows(&current, &named, seen)?;
+        }
+        if let Some(hidden_by) = &hidden_by {
+            let marks = self.inner.store.hidden_marks(clean.keys()).await?;
+            if let Some((model, _)) = marks
+                .iter()
+                .find(|(_, mark)| mark.as_deref() != Some(hidden_by.as_str()))
+            {
+                return Err(PriceError::Changed(format!(
+                    "{model} was shown or hidden again since it was hidden; nothing was changed"
+                )));
+            }
+        }
+        let mark = format!("hide_{}", uuid::Uuid::now_v7());
+        let changed = self.inner.store.set_hidden_models(&clean, &mark).await?;
         let prices = self.usage_prices(true).await?;
         drop(saving);
-        Ok((prices, changed))
+        let hid = clean.values().any(|hidden| *hidden);
+        Ok(HiddenSave {
+            prices,
+            changed,
+            mark: hid.then_some(mark),
+        })
     }
 
     /// Sets or clears custom prices; models not named keep theirs.
@@ -1264,7 +1314,11 @@ mod tests {
         let mut hide = BTreeMap::new();
         hide.insert(" team/model-x ".to_owned(), true);
         hide.insert("never-ran".to_owned(), true);
-        let (saved, changed) = hub.set_hidden_models(hide).await.expect("hide");
+        let HiddenSave {
+            prices: saved,
+            changed,
+            ..
+        } = hub.set_hidden_models(hide, None, None).await.expect("hide");
         assert_eq!(changed.len(), 2, "both were hidden by this change");
         assert_eq!(
             saved.hidden.iter().map(String::as_str).collect::<Vec<_>>(),
@@ -1285,7 +1339,11 @@ mod tests {
         let reopened = MeterHub::open(&path).await.expect("reopen");
         let mut show = BTreeMap::new();
         show.insert("team/model-x".to_owned(), false);
-        let (shown, _) = reopened.set_hidden_models(show).await.expect("show");
+        let shown = reopened
+            .set_hidden_models(show, None, None)
+            .await
+            .expect("show")
+            .prices;
         assert_eq!(
             shown.hidden.into_iter().collect::<Vec<_>>(),
             ["never-ran"],
@@ -1295,7 +1353,7 @@ mod tests {
         let mut blank = BTreeMap::new();
         blank.insert("  ".to_owned(), true);
         assert!(matches!(
-            reopened.set_hidden_models(blank).await,
+            reopened.set_hidden_models(blank, None, None).await,
             Err(PriceError::Invalid(_))
         ));
     }
@@ -1304,9 +1362,13 @@ mod tests {
     async fn the_model_list_says_which_models_ran() {
         let hub = MeterHub::in_memory().await.expect("hub");
         record_model(&hub, "r1", "ran", 1.0).await;
-        hub.set_hidden_models(BTreeMap::from([("only-hidden".to_owned(), true)]))
-            .await
-            .expect("hide");
+        hub.set_hidden_models(
+            BTreeMap::from([("only-hidden".to_owned(), true)]),
+            None,
+            None,
+        )
+        .await
+        .expect("hide");
         let prices = hub.usage_prices(true).await.expect("prices");
         let ran: Vec<(&str, bool)> = prices
             .models
@@ -1320,18 +1382,174 @@ mod tests {
     async fn a_hide_says_which_models_it_actually_hid() {
         let hub = MeterHub::in_memory().await.expect("hub");
         // Another device already hid `a`.
-        hub.set_hidden_models(BTreeMap::from([("a".to_owned(), true)]))
+        hub.set_hidden_models(BTreeMap::from([("a".to_owned(), true)]), None, None)
             .await
             .expect("hide a");
-        let (prices, changed) = hub
-            .set_hidden_models(BTreeMap::from([
-                ("a".to_owned(), true),
-                ("b".to_owned(), true),
-            ]))
+        let HiddenSave {
+            prices, changed, ..
+        } = hub
+            .set_hidden_models(
+                BTreeMap::from([("a".to_owned(), true), ("b".to_owned(), true)]),
+                None,
+                None,
+            )
             .await
             .expect("hide the row");
         assert_eq!(changed.into_iter().collect::<Vec<_>>(), ["b"]);
         assert_eq!(prices.hidden.len(), 2);
+    }
+
+    fn shows(models: &[&str]) -> BTreeMap<String, bool> {
+        models
+            .iter()
+            .map(|model| ((*model).to_owned(), false))
+            .collect()
+    }
+
+    fn hides(models: &[&str]) -> BTreeMap<String, bool> {
+        models
+            .iter()
+            .map(|model| ((*model).to_owned(), true))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn an_undo_of_a_hide_shows_only_what_that_hide_still_hides() {
+        let hub = MeterHub::in_memory().await.expect("hub");
+        let first = hub
+            .set_hidden_models(hides(&["a", "b"]), None, None)
+            .await
+            .expect("hide");
+        let mark = first.mark.expect("a hide has a mark");
+        assert!(
+            hub.set_hidden_models(shows(&[]), None, None)
+                .await
+                .expect("nothing")
+                .mark
+                .is_none(),
+            "a change that hides nothing has no mark"
+        );
+
+        // Another device hides `a` again: its hide is now the last word on
+        // `a`, so the first hide's Undo saves nothing, `b` included.
+        let again = hub
+            .set_hidden_models(hides(&["a"]), None, None)
+            .await
+            .expect("hide again");
+        assert!(again.changed.is_empty(), "a was already hidden");
+        let stale = hub
+            .set_hidden_models(shows(&["a", "b"]), Some(mark.clone()), None)
+            .await;
+        assert!(matches!(stale, Err(PriceError::Changed(_))), "{stale:?}");
+        assert_eq!(
+            hub.usage_prices(true).await.expect("prices").hidden.len(),
+            2,
+            "nothing was shown"
+        );
+
+        // `b` alone is still the first hide's, so its Undo applies.
+        let undone = hub
+            .set_hidden_models(shows(&["b"]), Some(mark.clone()), None)
+            .await
+            .expect("undo b");
+        assert_eq!(undone.changed.into_iter().collect::<Vec<_>>(), ["b"]);
+
+        // Shown since: the Undo is refused, not repeated.
+        let shown = hub
+            .set_hidden_models(shows(&["b"]), Some(mark.clone()), None)
+            .await;
+        assert!(matches!(shown, Err(PriceError::Changed(_))));
+
+        // The later hide's own Undo applies.
+        hub.set_hidden_models(shows(&["a"]), again.mark, None)
+            .await
+            .expect("undo the later hide");
+
+        // An Undo only shows.
+        assert!(matches!(
+            hub.set_hidden_models(hides(&["c"]), Some(mark), None).await,
+            Err(PriceError::Invalid(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_hide_mark_survives_a_restart_and_an_unmarked_hide_has_none() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("meter.db");
+        let hub = MeterHub::open(&path).await.expect("hub");
+        let mark = hub
+            .set_hidden_models(hides(&["a"]), None, None)
+            .await
+            .expect("hide")
+            .mark;
+        drop(hub);
+        // A model hidden by a build that kept no mark.
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .expect("pool");
+        sqlx::query("INSERT INTO meter_hidden_models (model, hidden_at) VALUES ('old', 'x')")
+            .execute(&pool)
+            .await
+            .expect("insert");
+        pool.close().await;
+        let reopened = MeterHub::open(&path).await.expect("reopen");
+        assert!(matches!(
+            reopened
+                .set_hidden_models(shows(&["old"]), mark.clone(), None)
+                .await,
+            Err(PriceError::Changed(_))
+        ));
+        reopened
+            .set_hidden_models(shows(&["a"]), mark, None)
+            .await
+            .expect("the mark outlives the restart");
+    }
+
+    #[tokio::test]
+    async fn hiding_a_merged_row_saves_nothing_once_its_members_changed() {
+        let hub = MeterHub::in_memory().await.expect("hub");
+        for model in ["x", "y", "z"] {
+            record_model(&hub, model, model, 1.0).await;
+        }
+        hub.set_model_merges(merge(&[("x", Some("row")), ("y", Some("row"))]), None)
+            .await
+            .expect("merge");
+        let seen = SeenRows::from([("row".to_owned(), vec!["x".to_owned(), "y".to_owned()])]);
+        // Another device adds `z` before this one's hide lands.
+        hub.set_model_merges(merge(&[("z", Some("row"))]), None)
+            .await
+            .expect("join");
+        let stale = hub
+            .set_hidden_models(hides(&["x", "y"]), None, Some(seen.clone()))
+            .await;
+        assert!(matches!(stale, Err(PriceError::Changed(_))), "{stale:?}");
+        assert!(
+            hub.usage_prices(true)
+                .await
+                .expect("prices")
+                .hidden
+                .is_empty(),
+            "nothing was hidden"
+        );
+
+        let fresh = SeenRows::from([(
+            " row ".to_owned(),
+            vec!["z".to_owned(), " x".to_owned(), "y".to_owned()],
+        )]);
+        let saved = hub
+            .set_hidden_models(hides(&["x", "y", "z"]), None, Some(fresh))
+            .await
+            .expect("hide the row as it is");
+        assert_eq!(saved.changed.len(), 3);
+        // A model seen on its own row that is in a merged row now is refused.
+        hub.set_hidden_models(shows(&["x"]), None, None)
+            .await
+            .expect("show x");
+        assert!(matches!(
+            hub.set_hidden_models(hides(&["x"]), None, Some(SeenRows::new()))
+                .await,
+            Err(PriceError::Changed(_))
+        ));
     }
 
     fn merge(pairs: &[(&str, Option<&str>)]) -> BTreeMap<String, Option<String>> {

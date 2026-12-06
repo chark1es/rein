@@ -2141,6 +2141,9 @@ class MockDaemon {
   private accountLimitsInterval: AccountLimitsInterval = "five_minutes";
   private usagePriceOverrides: Record<string, ModelPriceOverride> = {};
   private usageHiddenModels = new Set<string>();
+  /** Each hidden model's mark: the hide that last named it (as the daemon keeps it). */
+  private usageHiddenMarks = new Map<string, string>();
+  private usageHideCount = 0;
   /** Merged usage models: each member id to its row's name, as the daemon keeps them. */
   private usageModelMerges = new Map<string, string>();
   /** Bumped on every re-arm, so only the latest background read pushes. */
@@ -3540,23 +3543,66 @@ class MockDaemon {
       }
       case "set_hidden_usage_models": {
         const next = new Set(this.usageHiddenModels);
-        // Like the daemon, the answer names what this change actually changed.
-        const changed: string[] = [];
+        const entries: Array<[string, boolean]> = [];
         for (const [model, hidden] of Object.entries(body.changes)) {
           const id = trimModelId(model);
           if (!id) {
             this.err(frame.id, "invalid_request", "a model setting needs a model id", null);
             return;
           }
-          if (next.has(id) !== Boolean(hidden)) changed.push(id);
-          if (hidden) next.add(id);
-          else next.delete(id);
+          entries.push([id, Boolean(hidden)]);
+        }
+        // Like the daemon: a merged row whose members changed since, or an
+        // Undo of a hide that is no longer the last word on a model, saves
+        // nothing.
+        if (body.seen_rows) {
+          const current = effectiveModelMerges(this.usageModelMerges, this.ranModels());
+          const stale = checkSeenRows(
+            current,
+            entries.map(([id]) => id),
+            body.seen_rows,
+          );
+          if (stale) {
+            this.err(frame.id, "conflict", stale, "Check the rows again and try once more");
+            return;
+          }
+        }
+        if (body.hidden_by !== undefined) {
+          if (entries.some(([, hidden]) => hidden)) {
+            this.err(frame.id, "invalid_request", "an Undo of a hide only shows models", null);
+            return;
+          }
+          const moved = entries.find(([id]) => this.usageHiddenMarks.get(id) !== body.hidden_by);
+          if (moved) {
+            this.err(
+              frame.id,
+              "conflict",
+              `${moved[0]} was shown or hidden again since it was hidden; nothing was changed`,
+              "Check the rows again and try once more",
+            );
+            return;
+          }
+        }
+        this.usageHideCount += 1;
+        const mark = `hide_${this.usageHideCount}`;
+        // Like the daemon, the answer names what this change actually changed.
+        const changed: string[] = [];
+        for (const [id, hidden] of entries) {
+          if (next.has(id) !== hidden) changed.push(id);
+          if (hidden) {
+            next.add(id);
+            this.usageHiddenMarks.set(id, mark);
+          } else {
+            next.delete(id);
+            this.usageHiddenMarks.delete(id);
+          }
         }
         this.usageHiddenModels = next;
         this.ok(frame.id, {
           type: "usage_prices",
           prices: this.usagePrices(),
           changed: [...new Set(changed)].sort(),
+          ...(entries.some(([, hidden]) => hidden) ? { mark } : {}),
         });
         return;
       }

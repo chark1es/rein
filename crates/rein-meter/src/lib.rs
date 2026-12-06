@@ -21,8 +21,8 @@ mod report;
 mod schedule;
 
 pub use hub::{
-    MAX_PRICE_MODEL_LEN, MAX_PRICE_PER_MILLION, MergeDelta, MeterHub, PriceError, SeenRows,
-    TurnContext, check_plan_moves_only_named, check_seen_rows, effective_merges,
+    HiddenSave, MAX_PRICE_MODEL_LEN, MAX_PRICE_PER_MILLION, MergeDelta, MeterHub, PriceError,
+    SeenRows, TurnContext, check_plan_moves_only_named, check_seen_rows, effective_merges,
 };
 pub use ledger::{MeterStore, StoreError, UsageFilter, UsageRow};
 pub use limits::{LimitHit, LimitRecord};

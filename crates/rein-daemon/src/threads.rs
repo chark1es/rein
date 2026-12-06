@@ -11335,17 +11335,16 @@ impl ThreadManager {
     pub async fn set_hidden_usage_models(
         &self,
         changes: std::collections::BTreeMap<String, bool>,
-    ) -> Result<
-        (
-            rein_protocol::UsagePrices,
-            std::collections::BTreeSet<String>,
-        ),
-        ManagerError,
-    > {
+        hidden_by: Option<String>,
+        seen_rows: Option<rein_meter::SeenRows>,
+    ) -> Result<rein_meter::HiddenSave, ManagerError> {
         let meter = self
             .meter()
             .ok_or_else(|| ManagerError::Unsupported("metering is not enabled".into()))?;
-        meter.set_hidden_models(changes).await.map_err(price_error)
+        meter
+            .set_hidden_models(changes, hidden_by, seen_rows)
+            .await
+            .map_err(price_error)
     }
 
     /// Merges models into one row of the Usage page's model list or takes

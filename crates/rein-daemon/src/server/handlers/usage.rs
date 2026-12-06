@@ -135,6 +135,7 @@ pub(super) async fn handle(
                 .map(|prices| ResponseBody::UsagePrices {
                     prices,
                     changed: None,
+                    mark: None,
                 })
                 .map_err(crate::threads::ManagerError::into_proto)
         }
@@ -146,16 +147,22 @@ pub(super) async fn handle(
             .map(|prices| ResponseBody::UsagePrices {
                 prices,
                 changed: None,
+                mark: None,
             })
             .map_err(crate::threads::ManagerError::into_proto),
-        ClientRequest::SetHiddenUsageModels { changes } => conn
+        ClientRequest::SetHiddenUsageModels {
+            changes,
+            hidden_by,
+            seen_rows,
+        } => conn
             .state
             .manager
-            .set_hidden_usage_models(changes)
+            .set_hidden_usage_models(changes, hidden_by, seen_rows)
             .await
-            .map(|(prices, changed)| ResponseBody::UsagePrices {
-                prices,
-                changed: Some(changed.into_iter().collect()),
+            .map(|saved| ResponseBody::UsagePrices {
+                prices: saved.prices,
+                changed: Some(saved.changed.into_iter().collect()),
+                mark: saved.mark,
             })
             .map_err(crate::threads::ManagerError::into_proto),
         ClientRequest::SetUsageModelMerges { changes, seen_rows } => conn

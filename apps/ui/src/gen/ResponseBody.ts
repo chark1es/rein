@@ -824,7 +824,13 @@ prices: UsagePrices,
  * Undo reverses only those. Absent from every other answer and from
  * a daemon that predates it.
  */
-changed?: Array<string>, } | { "type": "usage_model_merges", 
+changed?: Array<string>, 
+/**
+ * In the answer to `SetHiddenUsageModels` that hid a model: this
+ * hide's mark, which an Undo sends back as `hidden_by`. Absent from
+ * every other answer and from a daemon that predates it.
+ */
+mark?: string, } | { "type": "usage_model_merges", 
 /**
  * Prices, hidden models and merges as saved.
  */

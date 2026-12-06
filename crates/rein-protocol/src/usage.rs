@@ -1225,6 +1225,31 @@ mod tests {
     }
 
     #[test]
+    fn a_plain_hide_has_no_condition_and_an_older_answer_no_mark() {
+        let request: crate::ClientRequest =
+            serde_json::from_str(r#"{"type":"set_hidden_usage_models","changes":{"a":true}}"#)
+                .expect("request");
+        match request {
+            crate::ClientRequest::SetHiddenUsageModels {
+                hidden_by,
+                seen_rows,
+                ..
+            } => {
+                assert!(hidden_by.is_none() && seen_rows.is_none());
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let body: crate::ResponseBody = serde_json::from_str(
+            r#"{"type":"usage_prices","prices":{"overrides":{},"models":[],"editable":true},"changed":["a"]}"#,
+        )
+        .expect("answer");
+        assert!(matches!(
+            body,
+            crate::ResponseBody::UsagePrices { mark: None, .. }
+        ));
+    }
+
+    #[test]
     fn a_hide_answer_from_an_older_daemon_names_no_changes() {
         let body: crate::ResponseBody = serde_json::from_str(
             r#"{"type":"usage_prices","prices":{"overrides":{},"models":[],"editable":true}}"#,

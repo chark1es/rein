@@ -1192,6 +1192,24 @@ pub enum ClientRequest {
     SetHiddenUsageModels {
         /// Model id to `true` to hide it or `false` to show it again.
         changes: std::collections::BTreeMap<String, bool>,
+        /// Undoing a hide: the `mark` its answer gave. Every model named must
+        /// be shown (`false`) and still be hidden by that hide; when one was
+        /// shown or hidden again since (by any device), nothing is saved and
+        /// the answer is a conflict. An older daemon ignores it.
+        #[serde(default)]
+        #[ts(optional, as = "Option<String>")]
+        hidden_by: Option<String>,
+        /// The merged rows this change was chosen from, as for
+        /// `SetUsageModelMerges`: each row's name to the members the sender
+        /// saw in it. When one holds other members now, or a named model is
+        /// in a row not listed, nothing is saved and the answer is a
+        /// conflict. The Usage page sends it when it hides a merged row.
+        #[serde(default)]
+        #[ts(
+            optional,
+            as = "Option<std::collections::BTreeMap<String, Vec<String>>>"
+        )]
+        seen_rows: Option<std::collections::BTreeMap<String, Vec<String>>>,
     },
     /// Merge models into one row of the Usage page's "By model" list, or take
     /// them out again. Merging is only a view: totals and custom prices stay
