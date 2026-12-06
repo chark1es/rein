@@ -45,22 +45,43 @@ import {
  * `generation` binds the change to one client (see `setModelsHidden`). The
  * Undo is bound to the client its hide was saved through, and its toast goes
  * away when that client is replaced, so it never changes another machine.
+ * The Undo is conditional too: the daemon shows nothing once any of its
+ * models was shown or hidden again since, by any device.
  */
 export async function hideModels(
   models: readonly string[],
   hidden: boolean,
-  generation?: number,
-  /** What the toast names: a merged row hides every member under its name. */
-  label?: string,
+  options: {
+    generation?: number;
+    /** What the toast names: a merged row hides every member under its name. */
+    label?: string;
+    /** Hiding a merged row: the row as it was seen (see `setModelsHidden`). */
+    seenRows?: SeenRows;
+    /** This change is an Undo of the hide with this mark. */
+    hiddenBy?: string;
+  } = {},
 ): Promise<void> {
   if (models.length === 0) return;
   const changes = Object.fromEntries(models.map((model) => [model, hidden]));
-  const result = await setModelsHidden(changes, generation === undefined ? {} : { generation });
+  const result = await setModelsHidden(changes, {
+    ...(options.generation === undefined ? {} : { generation: options.generation }),
+    ...(options.seenRows === undefined ? {} : { seenRows: options.seenRows }),
+    ...(options.hiddenBy === undefined ? {} : { hiddenBy: options.hiddenBy }),
+  });
   if (!result.ok) {
     if (!result.error) return;
+    const undoing = options.hiddenBy !== undefined;
     pushToast({
-      title: i18n.t(hidden ? "usage:hidden.hideFailed" : "usage:hidden.showFailed"),
-      description: errorWords(result.error).message,
+      title: i18n.t(
+        undoing
+          ? "usage:hidden.undoFailed"
+          : hidden
+            ? "usage:hidden.hideFailed"
+            : "usage:hidden.showFailed",
+      ),
+      description: result.changedSince
+        ? i18n.t(undoing ? "usage:hidden.changedSince" : "usage:merge.changedSince")
+        : errorWords(result.error).message,
       variant: "error",
     });
     return;
@@ -70,6 +91,7 @@ export async function hideModels(
   // device hid before stays hidden. An older daemon does not say.
   const undo = result.changed ?? models;
   if (undo.length === 0) return;
+  const { label } = options;
   let stop = () => {};
   const id = pushToast({
     title:
@@ -81,7 +103,11 @@ export async function hideModels(
       label: i18n.t("usage:hidden.undo"),
       onClick: () => {
         stop();
-        void hideModels(undo, false, result.generation);
+        void hideModels(undo, false, {
+          generation: result.generation,
+          // An older daemon gives no mark, and its Undo stays plain.
+          ...(result.mark === undefined ? {} : { hiddenBy: result.mark }),
+        });
       },
     },
   });
@@ -254,7 +280,9 @@ export function ModelRowMenu({
           {canHide ? (
             <MenuItem
               icon={<EyeOffIcon />}
-              onSelect={() => void hideModels([model], true, generation)}
+              onSelect={() =>
+                void hideModels([model], true, generation === undefined ? {} : { generation })
+              }
             >
               {t("rowMenu.hide")}
             </MenuItem>
@@ -312,8 +340,16 @@ export function ModelRowMenu({
             icon={<EyeOffIcon />}
             // Every member the row shows, even one this page thinks is hidden:
             // its hidden list may be stale (another device showed it), and the
-            // row must leave. Undo shows only what the daemon says this hid.
-            onSelect={() => void hideModels(list, true, generation, model)}
+            // row must leave. The row as it was seen goes along, so a member
+            // added since makes the daemon hide nothing rather than leave it
+            // showing. Undo shows only what the daemon says this hid.
+            onSelect={() =>
+              void hideModels(list, true, {
+                ...(generation === undefined ? {} : { generation }),
+                label: model,
+                seenRows: { [trimModelId(model)]: list.map((id) => trimModelId(id)).sort() },
+              })
+            }
           >
             {t("rowMenu.hide")}
           </MenuItem>

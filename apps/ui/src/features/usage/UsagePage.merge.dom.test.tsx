@@ -248,6 +248,16 @@ describe("a merged row", () => {
       },
     ]);
     expect(screen.queryByRole("dialog", { name: "Rename row" })).toBeNull();
+    // Undo puts the old name back, on condition the renamed row still holds
+    // what the rename left in it.
+    const toast = toasts.pushed.find((entry) => entry.title === "Renamed to Opus 5.5");
+    expect(toast?.action).toBeDefined();
+    await act(async () => toast?.action?.onClick());
+    expect(merges().at(-1)).toEqual({
+      type: "set_usage_model_merges",
+      changes: { [OPUS]: OPUS, [PROXY]: OPUS },
+      seen_rows: { [OPUS]: [], "Opus 5.5": [OPUS, PROXY] },
+    });
   });
 
   it("takes one model out from its own actions", async () => {
@@ -279,6 +289,8 @@ describe("a merged row", () => {
     expect(mock.requests).toContainEqual({
       type: "set_hidden_usage_models",
       changes: { [OPUS]: true, [PROXY]: true },
+      // The row as it was seen: a member added since makes it hide nothing.
+      seen_rows: { [OPUS]: [OPUS, PROXY].sort() },
     });
     expect(rowNames()).toEqual(["gpt-6", GO]);
     expect(toasts.pushed.map((toast) => toast.title)).toContain(`${OPUS} hidden`);
@@ -297,6 +309,7 @@ describe("a merged row", () => {
       type: "usage_prices",
       prices: { ...prices, hidden: [OPUS, PROXY] },
       changed: [OPUS],
+      mark: "hide_7",
     };
     render(<UsagePage />);
     await screen.findAllByText(OPUS);
@@ -305,6 +318,8 @@ describe("a merged row", () => {
     expect(mock.requests).toContainEqual({
       type: "set_hidden_usage_models",
       changes: { [OPUS]: true, [PROXY]: true },
+      // The row as it was seen: a member added since makes it hide nothing.
+      seen_rows: { [OPUS]: [OPUS, PROXY].sort() },
     });
     const toast = toasts.pushed.find((entry) => entry.title === `${OPUS} hidden`);
     mock.responses.set_hidden_usage_models = {
@@ -315,6 +330,7 @@ describe("a merged row", () => {
     expect(mock.requests.filter((body) => body.type === "set_hidden_usage_models").at(-1)).toEqual({
       type: "set_hidden_usage_models",
       changes: { [OPUS]: false },
+      hidden_by: "hide_7",
     });
   });
 

@@ -4929,7 +4929,13 @@ on its own. People wanted to count them as one row.
   copy can be older than the daemon's, and its Undo erased rows another device had made. A hide
   answers the same way: `UsagePrices` in the answer to `SetHiddenUsageModels` carries `changed`,
   the models that change actually hid or showed, and its Undo reverses only those, so a model
-  another device had hidden stays hidden.
+  another device had hidden stays hidden. It is conditional too: every hide stamps each model it
+  names, one already hidden included, with a fresh `mark` kept in `meter_hidden_models` and
+  returned in the answer; the Undo sends it back (`hidden_by`) and the daemon shows nothing once
+  any of its models carries another mark or none (shown or hidden again since, by any device).
+  Comparing the hidden flag alone was rejected: a model shown and hidden again on another device
+  looks unchanged, and the Undo would show what that device just hid. A rename offers Undo like
+  a merge, from the same recorded change.
 - **The daemon merges the report, and only when asked.** `GetUsage` takes an opt-in
   `merge_models`; with it, model groups and series count each member in its row, on the rows
   before any sum, so a merged row's tokens per second and first-token time are means over every
@@ -4947,7 +4953,9 @@ on its own. People wanted to count them as one row.
   same merged or not, and custom prices stay per exact model id (a merged row's menu edits each
   member's own). Hidden models are still filtered by exact id; a merged row is hidden only when
   every member is, and hiding it names every member in one change (the page's hidden list may be
-  stale); its Undo shows only the models the daemon says that change hid.
+  stale), conditional on the row as it was seen (`seen_rows` on `SetHiddenUsageModels`, checked
+  like a merge's), so a member added since never leaves the row showing; its Undo shows only the
+  models the daemon says that change hid.
 - **Limits are not merged.** A provider's per-model window (`seven_day:<model>`) is a quota the
   provider keeps for that id; adding windows together would show a limit no provider enforces.
 

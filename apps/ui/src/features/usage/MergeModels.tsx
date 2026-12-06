@@ -299,7 +299,10 @@ export function MergeModelsDialog({
     setSaving(true);
     setError(null);
     setStale(false);
-    const done = mode === "merge" ? i18n.t("usage:merge.merged", { row: trimmed }) : null;
+    // Both offer Undo: exactly what the daemon says changed, as a merge does.
+    const done = i18n.t(mode === "merge" ? "usage:merge.merged" : "usage:merge.renamed", {
+      row: trimmed,
+    });
     const sentFrom = opening.current;
     const result = await changeMerges(changes, done, {
       inline: true,

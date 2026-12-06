@@ -117,7 +117,9 @@
     "hiddenMany_other": "{{count, number}} 件のモデルを非表示にしました",
     "undo": "元に戻す",
     "hideFailed": "モデルを非表示にできませんでした",
-    "showFailed": "モデルを表示できませんでした"
+    "showFailed": "モデルを表示できませんでした",
+    "undoFailed": "非表示を元に戻せませんでした",
+    "changedSince": "その後に表示または非表示が変更されたため、何も元に戻していません。"
   },
   "prices": {
     "open": "価格",
@@ -346,6 +348,7 @@
     "saving": "保存しています…",
     "merged": "{{row}} に統合しました",
     "unmerged": "{{row}} の統合を解除しました",
+    "renamed": "{{row}} に名前を変更しました",
     "removed": "{{model}} を {{row}} から外しました",
     "toastBody": "合計と価格は変わりません。",
     "undo": "元に戻す",

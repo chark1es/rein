@@ -154,7 +154,7 @@ describe("Undo for a hidden model", () => {
       prices: { overrides: {}, models: [], editable: true, hidden: ["a", "b"] },
       changed: ["b"],
     });
-    await hideModels(["a", "b"], true, undefined, "Opus");
+    await hideModels(["a", "b"], true, { label: "Opus" });
     toasts.pushed[0]?.action?.onClick();
     await vi.waitFor(() =>
       expect(sent(clients.a).at(-1)).toEqual({
@@ -162,6 +162,66 @@ describe("Undo for a hidden model", () => {
         changes: { b: false },
       }),
     );
+  });
+
+  it("undoes on condition the hide is still the last word on its models", async () => {
+    clients.a.request.mockResolvedValueOnce({
+      type: "usage_prices",
+      prices: { overrides: {}, models: [], editable: true, hidden: ["a"] },
+      changed: ["a"],
+      mark: "hide_1",
+    });
+    await hideModels(["a"], true);
+    // Another device showed or hid `a` again since: the daemon refuses.
+    clients.a.request.mockRejectedValueOnce(
+      new ReinRequestError({
+        code: "conflict",
+        message: "a was shown or hidden again since it was hidden; nothing was changed",
+        hint: null,
+      }),
+    );
+    toasts.pushed[0]?.action?.onClick();
+    await vi.waitFor(() =>
+      expect(sent(clients.a)).toContainEqual({
+        type: "set_hidden_usage_models",
+        changes: { a: false },
+        hidden_by: "hide_1",
+      }),
+    );
+    await vi.waitFor(() =>
+      expect(toasts.pushed.at(-1)).toMatchObject({
+        title: "Couldn't undo the hide",
+        description: "It was shown or hidden again since, so nothing was undone.",
+      }),
+    );
+    // The settings are read again, so the page shows what is there.
+    await vi.waitFor(() =>
+      expect(clients.a.request.mock.calls.some(([body]) => body.type === "get_usage_prices")).toBe(
+        true,
+      ),
+    );
+  });
+
+  it("hides a merged row only while it holds what was seen", async () => {
+    clients.a.request.mockRejectedValueOnce(
+      new ReinRequestError({
+        code: "conflict",
+        message: "the row Opus changed since it was shown; nothing was changed",
+        hint: null,
+      }),
+    );
+    await hideModels(["a", "b"], true, { label: "Opus", seenRows: { Opus: ["a", "b"] } });
+    expect(sent(clients.a)[0]).toEqual({
+      type: "set_hidden_usage_models",
+      changes: { a: true, b: true },
+      seen_rows: { Opus: ["a", "b"] },
+    });
+    expect(toasts.pushed).toEqual([
+      expect.objectContaining({
+        title: "Couldn't hide the model",
+        description: "This row changed since it was shown; check it and try again.",
+      }),
+    ]);
   });
 
   it("offers no Undo when the hide hid nothing new", async () => {

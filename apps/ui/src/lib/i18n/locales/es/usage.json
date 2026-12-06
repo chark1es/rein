@@ -125,7 +125,9 @@
     "hiddenMany_other": "{{count, number}} modelos ocultos",
     "undo": "Deshacer",
     "hideFailed": "No se pudo ocultar el modelo",
-    "showFailed": "No se pudo mostrar el modelo"
+    "showFailed": "No se pudo mostrar el modelo",
+    "undoFailed": "No se pudo deshacer la ocultación",
+    "changedSince": "Se volvió a mostrar u ocultar desde entonces, así que no se deshizo nada."
   },
   "prices": {
     "open": "Precios",
@@ -366,6 +368,7 @@
     "saving": "Guardando…",
     "merged": "Combinados en {{row}}",
     "unmerged": "{{row}} separado",
+    "renamed": "Renombrado a {{row}}",
     "removed": "{{model}} quitado de {{row}}",
     "toastBody": "Los totales y los precios no cambian.",
     "undo": "Deshacer",

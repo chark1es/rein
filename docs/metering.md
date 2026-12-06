@@ -137,7 +137,12 @@ web, phone) sees the same ones. `GetUsagePrices` answers with both:
   never get model actions; Refresh reads the list again. Ids match trimmed,
   as the daemon saves them. Hiding from a row offers Undo, bound to the machine it was hidden on:
   switching machines dismisses it, and a change in flight to the machine left
-  behind is dropped rather than sent to the new one. A device that can only
+  behind is dropped rather than sent to the new one. The Undo is conditional:
+  every hide stamps the models it names with a fresh `mark` (one already
+  hidden included) and answers with it, and the Undo sends it back as
+  `hidden_by`; the daemon shows nothing, and answers with a conflict, once
+  any of those models was shown or hidden again since, by any device. A model
+  hidden before marks existed has none, so no Undo can name it. A device that can only
   view prices gets no row actions; the header's *Prices* still opens the
   editor read-only. Only a daemon that reports `hello.usage_hidden_models` keeps
   hidden models; an older one sends no `hidden` and the page offers no hiding.
@@ -191,7 +196,8 @@ was named.
   members in its tooltip; its menu renames, merges more, unmerges, hides every
   member at once, and lists each member with its own custom price and *Remove
   from this row*. Its cost opens the price editor for every model. Merging and
-  unmerging offer Undo, bound to the machine like a hide. Custom prices stay
+  unmerging, renaming and removing a member offer Undo, bound to the machine
+  like a hide. Custom prices stay
   per exact id, and a "custom price" marker shows when any member has one.
   Undo sends the inverse of what the daemon said changed, on condition every
   row it touches still holds what the change left there. When a row changed
@@ -215,8 +221,10 @@ was named.
   stale row acts on the new machine. Hidden models are matched by exact id; a
   merged row is hidden only when every member is, and hiding it names every
   member it shows (the page's hidden list may be stale, and the row must
-  leave). The answer to a hide names the models it actually hid (`changed`),
-  and its Undo shows only those. An older daemon sends no `merged` and the page offers no
+  leave), with the row as it was seen (`seen_rows`, as a merge sends it): if
+  another device added or took out a member since, the daemon hides nothing
+  and the page reads the rows again. The answer to a hide names the models it
+  actually hid (`changed`), and its Undo shows only those. An older daemon sends no `merged` and the page offers no
   merging. Account limits are never merged.
 
 ## Limits and resets

@@ -121,7 +121,9 @@
     "hiddenMany_other": "{{count, number}} models hidden",
     "undo": "Undo",
     "hideFailed": "Couldn't hide the model",
-    "showFailed": "Couldn't show the model"
+    "showFailed": "Couldn't show the model",
+    "undoFailed": "Couldn't undo the hide",
+    "changedSince": "It was shown or hidden again since, so nothing was undone."
   },
   "prices": {
     "open": "Prices",
@@ -356,6 +358,7 @@
     "saving": "Saving…",
     "merged": "Merged into {{row}}",
     "unmerged": "{{row}} unmerged",
+    "renamed": "Renamed to {{row}}",
     "removed": "{{model}} taken out of {{row}}",
     "toastBody": "Totals and prices don't change.",
     "undo": "Undo",

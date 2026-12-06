@@ -117,7 +117,9 @@
     "hiddenMany_other": "已隐藏 {{count, number}} 个模型",
     "undo": "撤销",
     "hideFailed": "无法隐藏该模型",
-    "showFailed": "无法显示该模型"
+    "showFailed": "无法显示该模型",
+    "undoFailed": "无法撤销隐藏",
+    "changedSince": "之后它已被重新显示或隐藏，因此未撤销任何更改。"
   },
   "prices": {
     "open": "价格",
@@ -346,6 +348,7 @@
     "saving": "正在保存…",
     "merged": "已合并到 {{row}}",
     "unmerged": "已取消合并 {{row}}",
+    "renamed": "已重命名为 {{row}}",
     "removed": "已将 {{model}} 从 {{row}} 移出",
     "toastBody": "合计和价格不变。",
     "undo": "撤销",
