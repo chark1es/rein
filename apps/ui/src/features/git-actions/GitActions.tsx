@@ -46,6 +46,7 @@ import {
   isNotARepository,
   type MenuReason,
   pullRequestBase,
+  pushDefaultUnknown,
   pushesToDefaultBranch,
   type QuickAction,
   type QuickLabel,
@@ -479,8 +480,15 @@ export function GitActions({
 
   const confirmBranch = confirming?.status.branch ?? "";
   // In a fork the push updates the fork's own default branch; say whose.
+  const confirmTarget = confirming?.status.push_target ?? null;
   const confirmRepo =
-    confirming && forkBaseName(confirming.forge) ? confirming.status.push_target?.repo : null;
+    confirming && forkBaseName(confirming.forge) ? (confirmTarget?.repo ?? null) : null;
+  // The push repository's default is not known yet (split fetch and push
+  // URLs, forge still loading or failed): say so instead of claiming it.
+  const confirmUnknownRepo =
+    confirming && confirmTarget && pushDefaultUnknown(confirmTarget, confirming.forge)
+      ? (confirmTarget.repo ?? null)
+      : null;
 
   if (!status && isNotARepository(statusError)) return null;
 
@@ -547,12 +555,17 @@ export function GitActions({
           <DialogHeader>
             <DialogTitle>{t("gitButton.confirm.title", { branch: confirmBranch })}</DialogTitle>
             <DialogDescription>
-              {confirmRepo
-                ? t("gitButton.confirm.bodyFork", {
+              {confirmUnknownRepo
+                ? t("gitButton.confirm.bodyUnknown", {
                     branch: confirmBranch,
-                    repo: `${confirmRepo.owner}/${confirmRepo.repo}`,
+                    repo: `${confirmUnknownRepo.owner}/${confirmUnknownRepo.repo}`,
                   })
-                : t("gitButton.confirm.body", { branch: confirmBranch })}
+                : confirmRepo
+                  ? t("gitButton.confirm.bodyFork", {
+                      branch: confirmBranch,
+                      repo: `${confirmRepo.owner}/${confirmRepo.repo}`,
+                    })
+                  : t("gitButton.confirm.body", { branch: confirmBranch })}
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>

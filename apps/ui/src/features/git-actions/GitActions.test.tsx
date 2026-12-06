@@ -17,6 +17,8 @@ vi.mock("@/lib/store/appStore", () => ({
 }));
 vi.mock("@/lib/platform/openExternal", () => ({ openExternalUrl }));
 
+import { CreatePullRequestDialog } from "@/components/thread/GitActionsDialog";
+
 import { GitActions } from "./GitActions";
 
 const EMPTY = { count: 0, paths: [], truncated: false };
@@ -472,6 +474,67 @@ describe("GitActions button", () => {
     renderButton();
     fireEvent.click(await screen.findByRole("button", { name: "Commit & push" }));
     expect(await screen.findByText(/default branch of your fork, alice\/fork/)).toBeTruthy();
+    expect(writes()).toEqual([]);
+  });
+
+  it("asks before pushing while a split remote's own default branch is unknown", async () => {
+    // origin fetches acme/parent and pushes to alice/fork; the forge lookup
+    // failed, so the fork's default branch is unknown and any push asks.
+    const FORK = { ...REPO, owner: "alice", repo: "fork" };
+    const PARENT = { ...REPO, owner: "acme", repo: "parent" };
+    daemon({
+      status: retarget(
+        { ...DIRTY, branch: "trunk" },
+        {
+          branch: "trunk",
+          repo: FORK as GitPushTarget["repo"],
+          url: "https://github.com/alice/fork.git",
+          default_branch: "main",
+          counts_unknown: true,
+          pr_candidates: [
+            {
+              remote: "origin",
+              repo: PARENT as GitPushTarget["repo"] & object,
+              default_branch: "main",
+              ahead_of_default: 1,
+            },
+          ],
+        },
+      ),
+      fail: { forge_repo_info: "the forge timed out" },
+    });
+    renderButton();
+    fireEvent.click(await screen.findByRole("button", { name: "Commit & push" }));
+    expect(
+      await screen.findByText(/could not confirm which branch is the default of alice\/fork/),
+    ).toBeTruthy();
+    expect(writes()).toEqual([]);
+  });
+
+  it("never opens the PR dialog's request in the fork after a failed forge lookup", async () => {
+    const FORK = { ...REPO, owner: "alice", repo: "fork" };
+    const PARENT = { ...REPO, owner: "acme", repo: "parent" };
+    const status = retarget(PUSHED_STATUS, {
+      repo: FORK as GitPushTarget["repo"],
+      url: "https://github.com/alice/fork.git",
+      pr_candidates: [
+        {
+          remote: "upstream",
+          repo: PARENT as GitPushTarget["repo"] & object,
+          default_branch: "main",
+          ahead_of_default: 1,
+        },
+      ],
+    });
+    daemon({ status, fail: { forge_repo_info: "the forge timed out" } });
+    render(
+      <CreatePullRequestDialog summary={THREAD} status={status} open onOpenChange={() => {}} />,
+    );
+    expect(await screen.findByText(/the forge timed out/)).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("Base branch"), { target: { value: "main" } });
+    const open = screen.getByRole("button", { name: "Open pull request" });
+    expect(open.hasAttribute("disabled")).toBe(true);
+    fireEvent.click(open);
     expect(writes()).toEqual([]);
   });
 

@@ -712,6 +712,7 @@ pub(crate) fn push_target_blocking(workspace: &Path, branch: &str) -> Option<Git
         default_branch,
         ahead_of_default,
         pr_candidates: Vec::new(),
+        counts_unknown: false,
     })
 }
 
@@ -733,12 +734,35 @@ pub(crate) fn resolve_push_repo(
         .and_then(detect)
         .or_else(|| configured_push_url(workspace, &target.remote).and_then(detect))
         .map(|remote| remote.repo);
+    target.counts_unknown = fetches_elsewhere(workspace, target, hosts);
     target.pr_candidates = match target.repo.as_ref() {
         Some(repo) if repo.forge.opens_pr_from_fork() => {
             pr_candidates(workspace, target, repo, hosts)
         }
         _ => Vec::new(),
     };
+}
+
+/// Whether the push remote fetches another repository than its push URL
+/// names (`pushurl` pointing at a fork), compared as forge repositories when
+/// both are, else as URLs. Its `refs/remotes/<remote>/*` then mirror the fetch
+/// repository and say nothing about the one a push updates.
+fn fetches_elsewhere(
+    workspace: &Path,
+    target: &GitPushTarget,
+    hosts: &rein_forge::ForgeHosts,
+) -> bool {
+    let detect = |url: String| rein_forge::detect_remote(&target.remote, &url, hosts);
+    let fetch = fetch_url(workspace, &target.remote);
+    let fetch_repo = fetch
+        .clone()
+        .and_then(detect)
+        .or_else(|| configured_fetch_url(workspace, &target.remote).and_then(detect))
+        .map(|remote| remote.repo);
+    match (&target.repo, &fetch_repo) {
+        (Some(push), Some(fetched)) => !same_repo(push, fetched),
+        _ => fetch.as_deref() != effective_push_url(workspace, &target.remote).as_deref(),
+    }
 }
 
 /// Most remotes read as pull request candidates, so a workspace with many
@@ -1152,37 +1176,30 @@ fn refuse_in_progress(status: &GitThreadStatus, action: &str) -> Result<(), GitA
     Ok(())
 }
 
-/// The remote a branch is pushed to, chosen the way `git push` chooses it.
+/// The remote a branch is pushed to.
 ///
-/// Git's own precedence: `branch.<name>.pushRemote`, then
-/// `remote.pushDefault`, then `branch.<name>.remote`, then `origin`. A
-/// repository with one remote and none of those set uses it. A configured name
-/// that is not a remote of this workspace (git also accepts a URL there) is
-/// refused rather than guessed around, so rein never pushes where `git push`
-/// would not. `push.default` is not consulted: rein names the ref itself.
+/// An explicit choice wins, in git's own order: `branch.<name>.pushRemote`,
+/// then `remote.pushDefault`. Such a value must name a remote of this
+/// workspace (git also accepts `.` or a URL there; rein refuses those rather
+/// than push somewhere else). Without one, the branch's remote
+/// (`branch.<name>.remote`) is used only where git's `simple` push would use
+/// it: when the branch tracks the same-name branch there. A branch that
+/// tracks another branch (`feature` cut from `upstream/main`, as `gh repo
+/// fork` leaves it) is pushed to `origin`, the forge remote in every layout
+/// rein creates; without `origin`, the branch's remote, else the only remote.
 fn push_remote(workspace: &Path, branch: &str) -> Result<String, GitActionError> {
     let remotes = remote_names(workspace);
-    let configured = [
+    let explicit = [
         (
             format!("branch.{branch}.pushRemote"),
-            branch_config(workspace, branch, "pushRemote"),
+            raw_config(workspace, &format!("branch.{branch}.pushRemote")),
         ),
         (
             "remote.pushDefault".to_owned(),
-            git_opt(
-                workspace,
-                &["config", "--get", "remote.pushDefault"],
-                STATUS_TIMEOUT,
-            )
-            .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty()),
-        ),
-        (
-            format!("branch.{branch}.remote"),
-            branch_config(workspace, branch, "remote"),
+            raw_config(workspace, "remote.pushDefault"),
         ),
     ];
-    for (key, value) in configured {
+    for (key, value) in explicit {
         if let Some(remote) = value {
             if remotes.contains(&remote) {
                 return Ok(remote);
@@ -1192,8 +1209,20 @@ fn push_remote(workspace: &Path, branch: &str) -> Result<String, GitActionError>
             )));
         }
     }
+    let branch_remote =
+        branch_config(workspace, branch, "remote").filter(|remote| remotes.contains(remote));
+    let tracks_same_name = branch_config(workspace, branch, "merge").as_deref()
+        == Some(format!("refs/heads/{branch}").as_str());
+    if let Some(remote) = &branch_remote
+        && tracks_same_name
+    {
+        return Ok(remote.clone());
+    }
     if remotes.iter().any(|remote| remote == "origin") {
         return Ok("origin".to_owned());
+    }
+    if let Some(remote) = branch_remote {
+        return Ok(remote);
     }
     match remotes.len() {
         1 => Ok(remotes[0].clone()),
@@ -1207,11 +1236,28 @@ fn push_remote(workspace: &Path, branch: &str) -> Result<String, GitActionError>
     }
 }
 
-/// Whether the branch already tracks something (`branch.<name>.merge`). A
-/// push only sets the upstream of a branch that has none, so an upstream
-/// the person chose (`feature` tracking `upstream/main`) is never rewritten.
-fn has_upstream(workspace: &Path, branch: &str) -> bool {
-    branch_config(workspace, branch, "merge").is_some()
+/// A config value as set, trimmed; `None` only when unset or empty. Unlike
+/// [`branch_config`], `.` is kept, so an explicit `pushRemote = .` is refused
+/// instead of being read as unset.
+fn raw_config(workspace: &Path, key: &str) -> Option<String> {
+    git_opt(workspace, &["config", "--get", key], STATUS_TIMEOUT)
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+/// Whether a push to `remote` should set the branch's upstream.
+///
+/// A branch that tracks nothing gets one. A branch that tracks a branch on
+/// the same remote is re-pointed to the pushed branch (a branch cut from
+/// `origin/main` and pushed to `origin` tracks `origin/<branch>` afterwards,
+/// as before). A branch that tracks another remote (`feature` tracking
+/// `upstream/main` in a fork, pushed to `origin`) keeps the upstream someone
+/// chose.
+fn should_set_upstream(workspace: &Path, branch: &str, remote: &str) -> bool {
+    if branch_config(workspace, branch, "merge").is_none() {
+        return true;
+    }
+    raw_config(workspace, &format!("branch.{branch}.remote")).as_deref() == Some(remote)
 }
 
 /// The commit `<remote>/<branch>` points at, when the remote branch exists.
@@ -1344,10 +1390,10 @@ pub(crate) fn push_blocking(
             "branch {branch} has no upstream branch on {remote}; push with set_upstream to create {remote}/{branch}"
         )));
     }
-    // `-u` only for a branch that tracks nothing yet: an upstream someone
-    // chose is theirs, and rewriting it would move where `git pull` and the
-    // next status read look.
-    let set_upstream = set_upstream && !has_upstream(workspace, &branch);
+    // An upstream on another remote is someone's choice (a fork's branch
+    // tracking `upstream/main`); rewriting it would move where `git pull` and
+    // the next status read look. Within the same remote it is re-pointed.
+    let set_upstream = set_upstream && should_set_upstream(workspace, &branch, &remote);
     run_push(workspace, &push_args(&branch, &remote, set_upstream))?;
     let status = status_blocking(workspace)?;
     Ok(GitPushResult {
@@ -1665,8 +1711,11 @@ fn push_for_pull_request_blocking(
     if remote_is_up_to_date(workspace, remote, branch, deadline.step(PR_LOOKUP_TIMEOUT))? {
         return Ok(false);
     }
-    // As for every push: an upstream is set only on a branch with none.
-    let set_upstream = !has_upstream(workspace, branch);
+    // As for every push: never re-point an upstream on another remote, and
+    // nothing to do when it already names the pushed branch.
+    let target = format!("{remote}/{branch}");
+    let set_upstream = status.upstream.as_deref() != Some(target.as_str())
+        && should_set_upstream(workspace, branch, remote);
     run_push_with(
         workspace,
         &push_args(branch, remote, set_upstream),

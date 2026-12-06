@@ -319,6 +319,7 @@ async fn github_opens_a_request_from_a_fork_with_an_owner_qualified_head() {
             "head": "alice:feature/widget",
             "base": "main",
             "draft": false,
+            "head_repo": "widget",
         })))
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({
             "number": 42,
@@ -538,4 +539,46 @@ async fn gitea_repo_info_reads_the_fork_parent() {
         info.parent.map(|parent| parent.repo),
         Some(repo(ForgeKind::Gitea, &server.uri()))
     );
+}
+
+/// A fork in the same organisation as its parent: `acme:feature` alone is
+/// ambiguous, so GitHub gets the head repository's name too.
+#[tokio::test]
+async fn github_names_the_head_repository_for_a_same_organisation_fork() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v3/repos/acme/widget/pulls"))
+        .and(body_json(json!({
+            "title": "Fix the widget",
+            "body": "Fixes the widget.",
+            "head": "acme:feature/widget",
+            "head_repo": "widget-fork",
+            "base": "main",
+            "draft": false,
+        })))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "number": 42,
+            "title": "Fix the widget",
+            "state": "open",
+            "draft": false,
+            "user": {"login": "acme"},
+            "head": {"ref": "feature/widget", "sha": "abc123"},
+            "base": {"ref": "main", "sha": "def456"},
+            "updated_at": "2024-05-01T12:00:00Z",
+            "html_url": "https://github.com/acme/widget/pull/42",
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let client = GitHubClient::new(&server.uri(), "token", 120).unwrap();
+    let mut fork_request = request(false);
+    fork_request.head_repo = Some(ForgeRepoRef {
+        repo: "widget-fork".into(),
+        ..repo(ForgeKind::GitHub, &server.uri())
+    });
+    let pr = client
+        .open_pr(&repo(ForgeKind::GitHub, &server.uri()), &fork_request)
+        .await
+        .unwrap();
+    assert_eq!(pr.summary.number, 42);
 }

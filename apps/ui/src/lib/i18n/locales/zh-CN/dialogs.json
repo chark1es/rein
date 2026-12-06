@@ -267,7 +267,8 @@
       "title": "推送到 {{branch}}？",
       "body": "{{branch}} 是仓库的默认分支。此操作会直接推送到该分支，不经过拉取请求。",
       "continue": "推送到 {{branch}}",
-      "bodyFork": "{{branch}} 是你的复刻 {{repo}} 的默认分支。此操作会直接推送到该分支，不经过拉取请求。"
+      "bodyFork": "{{branch}} 是你的复刻 {{repo}} 的默认分支。此操作会直接推送到该分支，不经过拉取请求。",
+      "bodyUnknown": "rein 无法确认 {{repo}} 的默认分支，{{branch}} 可能就是它。此操作会直接推送到该分支，不经过拉取请求。"
     },
     "alreadyOpen": "{{ref}} 已经打开。"
   },

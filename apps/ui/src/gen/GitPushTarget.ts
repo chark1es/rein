@@ -55,6 +55,15 @@ default_branch: string | null,
  */
 ahead_of_default: number | null, 
 /**
+ * Whether the push remote fetches a different repository than it pushes
+ * to (`pushurl` naming a fork). Its remote-tracking refs then describe
+ * the fetch repository, so `remote_branch_exists`, `ahead`, `behind`,
+ * `default_branch` and `ahead_of_default` say nothing about the push
+ * repository: a client treats them as unknown and lets the daemon's push
+ * probe decide, never reads them as "behind".
+ */
+counts_unknown?: boolean, 
+/**
  * Remotes that may hold the main project `repo` was forked from (see
  * [`GitPrCandidate`]), the push remote first. Read offline from git;
  * one becomes a pull request's base only once the forge confirms it is

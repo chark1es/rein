@@ -132,7 +132,7 @@ const CONFIRMED: ForgeContext = {
   kind: "ready",
   repo: REPO,
   openPr: null,
-  base: { repo: REPO, branch: "trunk", remote: "upstream", headOwner: "alice", aheadOfDefault: 2 },
+  base: { repo: REPO, branch: "trunk", remote: "upstream", headOwner: "alice" },
   pushDefault: "main",
 };
 
@@ -199,7 +199,6 @@ describe("runGitChain", () => {
         branch: null,
         remote: "upstream",
         headOwner: "alice",
-        aheadOfDefault: null,
       },
     };
     const outcome = await runGitChain(api, {

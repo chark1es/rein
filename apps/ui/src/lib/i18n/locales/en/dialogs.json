@@ -272,7 +272,8 @@
       "title": "Push to {{branch}}?",
       "body": "{{branch}} is the repository's default branch. This pushes to it directly, without a pull request.",
       "continue": "Push to {{branch}}",
-      "bodyFork": "{{branch}} is the default branch of your fork, {{repo}}. This pushes to it directly, without a pull request."
+      "bodyFork": "{{branch}} is the default branch of your fork, {{repo}}. This pushes to it directly, without a pull request.",
+      "bodyUnknown": "rein could not confirm which branch is the default of {{repo}}, so {{branch}} may be it. This pushes to it directly, without a pull request."
     },
     "alreadyOpen": "{{ref}} is already open."
   },

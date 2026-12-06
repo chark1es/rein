@@ -48,8 +48,12 @@ export type ForgeContext =
   | { kind: "none"; pushRemote?: string }
   /** A forge remote, but no signed-in account can open a pull request on it. */
   | { kind: "no_account"; repo: ForgeRepoRef }
-  /** The lookup failed; its message is shown where a PR action would be. */
-  | { kind: "error"; repo: ForgeRepoRef | null; message: string }
+  /**
+   * The lookup failed; its message is shown where a PR action would be.
+   * `pushDefault` survives when only the request lookup failed after the
+   * forge named the push repository's default branch.
+   */
+  | { kind: "error"; repo: ForgeRepoRef | null; message: string; pushDefault?: string | null }
   /**
    * Ready: `repo` is where a pull request opens and `openPr` the open request
    * for this branch there, when one exists. `base` is the main project the
@@ -79,12 +83,6 @@ export type ConfirmedBase = {
   remote: string;
   /** The fork's owner: the request's head is `headOwner:branch`. */
   headOwner: string;
-  /**
-   * Commits `HEAD` has that the parent's default branch lacks, from the
-   * remote's local copy; `null` when that copy is missing or names another
-   * branch than the forge's default.
-   */
-  aheadOfDefault: number | null;
 };
 
 /** Words for the button, as keys under `dialogs:gitButton.action`. */
@@ -175,6 +173,19 @@ export type PullRequestBase = {
   aheadOfDefault: number | null;
 };
 
+/**
+ * Commits `HEAD` has that the confirmed main project's default branch lacks,
+ * read from the CURRENT status (a commit made since the forge answered
+ * counts): the candidate remote that fetches the parent, when its local
+ * default is the forge's default branch. Unknown (`null`) otherwise; the
+ * fork's own count is never borrowed.
+ */
+function baseAhead(target: GitPushTarget, base: ConfirmedBase): number | null {
+  const candidate = (target.pr_candidates ?? []).find((known) => sameRepo(known.repo, base.repo));
+  if (!candidate || candidate.default_branch === null) return null;
+  return candidate.default_branch === base.branch ? candidate.ahead_of_default : null;
+}
+
 /** The forge-confirmed main project, when the forge confirmed one. */
 export function confirmedBase(forge: ForgeContext): ConfirmedBase | null {
   return forge.kind === "ready" ? (forge.base ?? null) : null;
@@ -188,9 +199,7 @@ export function pullRequestBase(target: GitPushTarget, forge: ForgeContext): Pul
       branch: base.branch,
       headOwner: base.headOwner,
       remote: base.remote,
-      // Unknown stays unknown: the fork's own count says nothing about
-      // what the main project lacks.
-      aheadOfDefault: base.aheadOfDefault,
+      aheadOfDefault: baseAhead(target, base),
     };
   }
   return {
@@ -198,7 +207,9 @@ export function pullRequestBase(target: GitPushTarget, forge: ForgeContext): Pul
     branch: target.default_branch,
     headOwner: null,
     remote: null,
-    aheadOfDefault: target.ahead_of_default ?? null,
+    // With split fetch and push URLs, the push remote's refs are the fetch
+    // repository's: no count against the push repository's default.
+    aheadOfDefault: target.counts_unknown ? null : (target.ahead_of_default ?? null),
   };
 }
 
@@ -225,17 +236,12 @@ export function confirmBase(target: GitPushTarget, info: ForgeRepoInfo): Confirm
   if (!parent || !push) return null;
   const candidate = (target.pr_candidates ?? []).find((known) => sameRepo(known.repo, parent.repo));
   if (!candidate) return null;
+  // Counts are not kept here: they are read from each new status.
   return {
     repo: parent.repo,
     branch: parent.default_branch,
     remote: candidate.remote,
     headOwner: push.owner,
-    // The local count is against the remote's own idea of its default;
-    // when that is another branch than the forge's, it is not this count.
-    aheadOfDefault:
-      candidate.default_branch !== null && candidate.default_branch === parent.default_branch
-        ? candidate.ahead_of_default
-        : null,
   };
 }
 
@@ -255,8 +261,20 @@ export function forkBaseName(forge: ForgeContext): string | null {
  * `HEAD` is the fetch repository's default, which is not the fork's.
  */
 export function pushDefaultBranch(target: GitPushTarget, forge: ForgeContext): string | null {
-  const reported = forge.kind === "ready" ? (forge.pushDefault ?? null) : null;
-  return reported ?? target.default_branch;
+  const reported =
+    forge.kind === "ready" || forge.kind === "error" ? (forge.pushDefault ?? null) : null;
+  if (reported) return reported;
+  return target.counts_unknown ? null : target.default_branch;
+}
+
+/**
+ * Whether the push repository's default branch is not known: the push
+ * remote fetches another repository (its `HEAD` is that one's), and the
+ * forge has not said (still loading, failed, or never asked). A push from
+ * any branch might then land on the default branch, so it asks first.
+ */
+export function pushDefaultUnknown(target: GitPushTarget, forge: ForgeContext): boolean {
+  return target.counts_unknown === true && pushDefaultBranch(target, forge) === null;
 }
 
 /**
@@ -278,8 +296,9 @@ export function onDefaultBranch(
  */
 function blockedOnDefault(status: GitThreadStatus, forge: ForgeContext): boolean {
   if (!onDefaultBranch(status, forge)) return false;
-  const base = confirmedBase(forge);
-  return !(base && (base.aheadOfDefault ?? 0) > 0);
+  const target = pushTarget(status);
+  if (!target || !confirmedBase(forge)) return true;
+  return !((pullRequestBase(target, forge).aheadOfDefault ?? 0) > 0);
 }
 
 /**
@@ -312,8 +331,18 @@ export function canOpenPullRequest(status: GitThreadStatus, forge: ForgeContext)
 function commitsForPullRequest(target: GitPushTarget, forge: ForgeContext): number | null {
   const ahead = pullRequestBase(target, forge).aheadOfDefault;
   if (typeof ahead === "number") return ahead;
-  if (confirmedBase(forge)) return null;
+  if (confirmedBase(forge) || target.counts_unknown) return null;
   return target.remote_branch_exists ? target.ahead : null;
+}
+
+/**
+ * Commits on the remote branch the push lands on that `HEAD` lacks. With
+ * split fetch and push URLs (`counts_unknown`) the local refs describe the
+ * fetch repository, so this is unknown, and unknown is never "behind": the
+ * daemon's push probe decides, and a real rejection is reported as one.
+ */
+function behindPush(target: GitPushTarget): number {
+  return target.counts_unknown ? 0 : target.behind;
 }
 
 /** The one action the button offers for this state. */
@@ -338,17 +367,33 @@ export function resolveQuickAction(
     target !== null &&
     forge.kind === "loading" &&
     !onDefaultBranch(status, forge) &&
-    target.behind === 0;
+    behindPush(target) === 0;
 
   if (hasChanges(status)) {
     // Behind the remote branch the push lands on, a push would be rejected;
     // commit only and let the menu say why push is off.
-    if (target === null || target.behind > 0) return run("commit");
+    if (target === null || behindPush(target) > 0) return run("commit");
     if (forgePending) return hint("commitPushPr", "forgeLoading");
     return run(prPossible ? "commit_push_pr" : "commit_push");
   }
 
   if (target === null) return hint("push", noRemoteReason(status));
+
+  // The push repository's branch is not visible locally: open the request
+  // when one is due (the daemon pushes first when the probe says so), view
+  // the open one, else offer the push and let git say if it was needed.
+  if (target.counts_unknown) {
+    // A request needs a known count: the confirmed parent's candidate gives
+    // one; without it nothing says the request would carry any commit.
+    const commits = commitsForPullRequest(target, forge) ?? 0;
+    if (openPr) return viewPullRequest(openPr.web_url);
+    if (forge.kind === "loading" && target.pr_candidates?.length) {
+      return hint("createPr", "forgeLoading");
+    }
+    if (prPossible && commits > 0) return run("pr");
+    return run("push");
+  }
+
   if (target.ahead > 0 && target.behind > 0) return hint("push", "diverged");
   if (target.behind > 0) return hint("push", "behind");
 
@@ -423,6 +468,8 @@ export function buildMenuItems(
     const blocked = common();
     if (blocked || !status) return blocked ?? "loading";
     if (target === null) return noRemoteReason(status);
+    // Unknown counts: the push is offered, and git answers for it.
+    if (target.counts_unknown) return null;
     if (target.behind > 0) return "behind";
     if (target.remote_branch_exists && target.ahead === 0) return "nothingToPush";
     if (!target.remote_branch_exists && commitsForPullRequest(target, forge) === 0) {
@@ -450,14 +497,18 @@ export function buildMenuItems(
     if (forge.kind === "no_account") return "noAccount";
     if (forge.kind === "error") return "forgeError";
     if (blockedOnDefault(status, forge)) return "onDefault";
-    if (target.behind > 0) return "behind";
+    if (behindPush(target) > 0) return "behind";
     if ((commitsForPullRequest(target, forge) ?? 1) === 0) return "noCommits";
     return null;
   })();
   // Creating a request pushes first when the remote lacks the branch's
   // commits; the daemon checks again, so a stale count only adds a no-op push.
+  // With unknown counts the open alone runs: it pushes when the probe says so.
   const needsPush =
-    target !== null && (!target.remote_branch_exists || target.ahead > 0) && pushReason === null;
+    target !== null &&
+    !target.counts_unknown &&
+    (!target.remote_branch_exists || target.ahead > 0) &&
+    pushReason === null;
   items.push({ id: "pr", action: needsPush ? "push_pr" : "pr", disabledReason: prReason });
   return items;
 }
@@ -471,7 +522,12 @@ export function pushesToDefaultBranch(
   action: GitChainAction,
   forge: ForgeContext = { kind: "loading" },
 ): boolean {
-  return status !== null && onDefaultBranch(status, forge) && CHAIN_STEPS[action].includes("push");
+  if (status === null || !CHAIN_STEPS[action].includes("push")) return false;
+  const target = pushTarget(status);
+  // Unknown is never safe: without the push repository's default, any
+  // branch might be it.
+  if (target && pushDefaultUnknown(target, forge)) return true;
+  return onDefaultBranch(status, forge);
 }
 
 /**

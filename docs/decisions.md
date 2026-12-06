@@ -4602,7 +4602,6 @@ Rejected: hiding the alias only in the UI (the label was the only place its reso
 pre-selecting a level rein chose when the CLI names none (a guessed default is a hard-coded
 one).
 
-## ADR-082: A fork's pull request opens on the main project, resolved with the push target
 ## ADR-082: A fork's pull request opens on the parent the forge confirms; pushes follow git
 
 **Status:** Accepted
@@ -4611,12 +4610,19 @@ In a fork (`origin` fetches `acme/parent` and pushes to `alice/fork`, through `p
 separate remote), the one-click chain opened the request inside the fork. GitHub's own flow opens
 it on the main project from `alice:feature` into `acme/parent:main`.
 
-- **The push goes where `git push` goes.** The push remote follows git's own precedence:
-  `branch.<name>.pushRemote`, `remote.pushDefault`, `branch.<name>.remote`, then `origin`, else
-  the only remote. rein used to prefer `origin`, which pushed to the main project when a branch's
-  `pushRemote` named the fork. A configured name that is not a remote is refused. A push sets the
-  upstream only on a branch that tracks nothing, so `feature` tracking `upstream/main` keeps it;
-  rewriting it moved the push target under the chain's own pin.
+- **The push honours explicit choices and git's `simple` rule.** An explicit
+  `branch.<name>.pushRemote` or `remote.pushDefault` wins (rein used to prefer `origin`, which
+  pushed to the main project when `pushRemote` named the fork); a value that is not a remote,
+  `.` included, is refused. The branch's own remote is used implicitly only where `simple` would
+  use it (it tracks the same-name branch there); otherwise `origin` as before, so the
+  `gh repo fork` layout (`feature` cut from `upstream/main`) pushes to the fork. A push re-points
+  an upstream on the same remote (`origin/main` to `origin/feature`, as before) and never moves
+  one off another remote, which had moved the push target under the chain's own pin.
+- **Readiness is the push repository's.** With `pushurl`, the push remote's refs mirror the fetch
+  repository; the status marks them `counts_unknown`, and the client never reads them as behind:
+  the daemon's push probe decides. Unknown is never safe: while the forge has not answered, a
+  request to another repository is off, the dialog will not open one, and every push asks first
+  until the fork's own default branch is known.
 - **The base is a parent the forge confirms.** Local configuration cannot prove a fork: an
   `upstream` may be unrelated, a branch's remote may be a collaborator's fork, and with `pushurl`
   the remote's `HEAD` is the fetch repository's default, not the fork's. The status therefore

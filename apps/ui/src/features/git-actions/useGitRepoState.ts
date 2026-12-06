@@ -50,24 +50,35 @@ export async function loadForgeContext(
   if (!target) return { kind: "none" };
   const push = target.repo;
   if (!push) return { kind: "none", pushRemote: target.remote };
+  let accounts: Awaited<ReturnType<ForgeApi["accounts"]>>["accounts"];
   try {
-    const { accounts } = await forge.accounts();
-    if (accountsForRepo(accounts, push).length === 0) return { kind: "no_account", repo: push };
-    let base: ConfirmedBase | null = null;
-    let pushDefault: string | null = null;
-    if ((target.pr_candidates ?? []).length > 0) {
+    ({ accounts } = await forge.accounts());
+  } catch (cause) {
+    return { kind: "error", repo: push, message: describeError(cause) };
+  }
+  if (accountsForRepo(accounts, push).length === 0) return { kind: "no_account", repo: push };
+  let base: ConfirmedBase | null = null;
+  let pushDefault: string | null = null;
+  if ((target.pr_candidates ?? []).length > 0) {
+    // Asked on its own: the push repository's default decides the "push to
+    // the default branch?" question even when the request lookup fails.
+    try {
       const info = await forge.repoInfo(push);
       pushDefault = info.default_branch;
       base = confirmBase(target, info);
+    } catch (cause) {
+      return { kind: "error", repo: push, message: describeError(cause) };
     }
-    const repo = base?.repo ?? push;
-    if (base && accountsForRepo(accounts, repo).length === 0) {
-      return { kind: "no_account", repo };
-    }
+  }
+  const repo = base?.repo ?? push;
+  if (base && accountsForRepo(accounts, repo).length === 0) {
+    return { kind: "no_account", repo };
+  }
+  try {
     const openPr = await findOpenPullRequest(forge, repo, target.branch, base?.headOwner ?? null);
     return { kind: "ready", repo, openPr, base, pushDefault };
   } catch (cause) {
-    return { kind: "error", repo: push, message: describeError(cause) };
+    return { kind: "error", repo, message: describeError(cause), pushDefault };
   }
 }
 

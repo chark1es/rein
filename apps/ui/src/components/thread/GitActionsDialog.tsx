@@ -502,8 +502,14 @@ export function CreatePullRequestDialog({
     };
   }, [open, forgeAnswer, target, hasCandidates]);
   const context: ForgeContext = forgeAnswer ?? asked ?? { kind: "loading" };
-  /** Still asking the forge whether a fork's main project is the base. */
-  const confirming = !forgeAnswer && hasCandidates && (asked === null || asked.kind === "loading");
+  /**
+   * The destination is not confirmed: the status nominates a fork's main
+   * project and the forge has not answered (still asking, or the lookup
+   * failed). Unknown is never safe, so nothing opens until it answers; a
+   * failure is shown instead of falling back to the push repository.
+   */
+  const confirming = hasCandidates && context.kind !== "ready";
+  const confirmError = confirming && context.kind === "error" ? context.message : null;
   const prBase = target ? pullRequestBase(target, context) : null;
   const defaultBase = prBase ? (prBase.branch ?? "") : (status?.default_branch ?? "");
   const opening = useRef({ title: summary.title, base: defaultBase });
@@ -547,6 +553,7 @@ export function CreatePullRequestDialog({
     if (!open) return;
     if (confirming) {
       setRepo(null);
+      setRepoError(confirmError);
       return;
     }
     if (hasTarget) {
@@ -571,7 +578,7 @@ export function CreatePullRequestDialog({
     return () => {
       cancelled = true;
     };
-  }, [open, summary.workspace_path, hasTarget, targetRepo, confirming]);
+  }, [open, summary.workspace_path, hasTarget, targetRepo, confirming, confirmError]);
 
   const generate = async () => {
     setGenerating(true);

@@ -223,6 +223,7 @@ async fn fake_github(fork_default: &str, head: &str) -> MockServer {
             "title": "Grow the widget",
             "body": "Grows the widget.",
             "head": format!("alice:{head}"),
+            "head_repo": "fork",
             "base": "main",
             "draft": false,
         })))
@@ -408,12 +409,13 @@ async fn a_push_never_rewrites_the_branchs_tracking_and_the_open_keeps_its_pin()
         .expect("the pin still holds after the push");
     assert_eq!(plan.repo, github("acme", "parent"));
 
-    // Without `pushDefault`, git's own order sends the push to the branch's
-    // remote, and rein follows git.
+    // Without `pushDefault` the branch's remote is not used either: it
+    // tracks `main` there, another name, so git's `simple` push would not go
+    // to it, and the push stays on `origin`.
     repo.git(&["config", "--unset", "remote.pushDefault"]);
     assert_eq!(
         repo.status().push_target.expect("a push target").remote,
-        "project"
+        "origin"
     );
 }
 
@@ -628,4 +630,63 @@ async fn a_pin_without_a_base_repository_opens_on_the_push_repository() {
     let plan = decide_open(&pinned, Some(&fork), &pin, None).expect("plan");
     assert_eq!(plan.repo, fork);
     assert_eq!(plan.head_repo, None);
+}
+
+/// Finding 6 of round 2: the `gh repo fork` layout with no `pushRemote` or
+/// `pushDefault`. The work branch tracks `upstream/main`; the push goes to the
+/// fork, and the request opens on the confirmed parent.
+#[tokio::test]
+async fn the_gh_repo_fork_layout_pushes_to_origin_and_opens_on_the_parent() {
+    let repo = Fork::new();
+    repo.git(&["remote", "add", "origin", FORK_URL]);
+    repo.git(&["remote", "add", "upstream", PARENT_URL]);
+    for remote in ["origin", "upstream"] {
+        repo.git(&["fetch", "-q", remote]);
+        repo.git(&["remote", "set-head", remote, "main"]);
+    }
+    repo.git(&["switch", "-q", "-c", "feature", "--track", "upstream/main"]);
+    std::fs::write(repo.work.join("a.txt"), "two\n").expect("write");
+    repo.git(&["commit", "-qam", "Grow the widget"]);
+    let target = repo.status().push_target.expect("a push target");
+    assert_eq!(target.remote, "origin");
+    assert!(!target.counts_unknown, "origin fetches and pushes the fork");
+    crate::git_actions::push_blocking(&repo.work, true).expect("push");
+    assert_eq!(
+        repo.git(&["rev-parse", "--abbrev-ref", "feature@{upstream}"]),
+        "upstream/main"
+    );
+    open_into_parent(&repo, "feature", "main").await;
+}
+
+/// Finding 1 of round 2: `origin` fetches the main project and pushes to the
+/// fork. After the main project moves on, `origin/main` (the main project's)
+/// is "ahead 1, behind 1" of the fork's `main`, which says nothing about the
+/// fork: the status marks those counts unknown, and the request from
+/// `alice:main` still opens on the parent.
+#[tokio::test]
+async fn split_fetch_and_push_urls_mark_the_remote_counts_unknown() {
+    let repo = Fork::new();
+    repo.git(&["remote", "add", "origin", PARENT_URL]);
+    repo.git(&["remote", "set-url", "--push", "origin", FORK_URL]);
+    // The main project gets a commit the fork never saw.
+    repo.git(&["switch", "-q", "-c", "parent-work"]);
+    std::fs::write(repo.work.join("b.txt"), "parent\n").expect("write");
+    repo.git(&["add", "b.txt"]);
+    repo.git(&["commit", "-qm", "Parent work"]);
+    repo.git(&[
+        "push",
+        "-q",
+        &format!("file://{}", repo.parent.display()),
+        "parent-work:main",
+    ]);
+    repo.git(&["switch", "-q", "main"]);
+    repo.git(&["fetch", "-q", "origin"]);
+    repo.git(&["remote", "set-head", "origin", "main"]);
+    std::fs::write(repo.work.join("a.txt"), "two\n").expect("write");
+    repo.git(&["commit", "-qam", "Grow the widget"]);
+    // The fork is level with local main except for this commit.
+    let target = repo.status().push_target.expect("a push target");
+    assert_eq!(target.behind, 1, "what origin/main alone would say");
+    assert!(target.counts_unknown, "origin/main is the main project's");
+    open_into_parent(&repo, "main", "main").await;
 }

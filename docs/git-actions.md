@@ -12,9 +12,11 @@ The button reads the workspace's status (and, for a pull request, the forge)
 and offers one action. It decides from one record only, the status's
 **push target**, which the daemon resolves once per status:
 
-- the **remote** a push goes to, chosen as `git push` chooses it
-  (`branch.<name>.pushRemote`, then `remote.pushDefault`, then
-  `branch.<name>.remote`, then `origin`, else the only remote), and its
+- the **remote** a push goes to: an explicit `branch.<name>.pushRemote` or
+  `remote.pushDefault` (in git's order), else the branch's remote only where
+  git's `simple` push would use it (the branch tracks the same-name branch
+  there), else `origin`, else the branch's remote, else the only remote; and
+  its
   **effective push URL** (`git remote get-url --push`, so `pushurl`,
   `insteadOf` and `pushInsteadOf` apply);
 - the **forge repository** that push URL names. The fetch URL is never used:
@@ -104,6 +106,19 @@ With a confirmed base:
   `HEAD` is the main project's), and says the branch is the fork's. A request
   from the fork's default branch (`alice:main` into `acme/parent:main`) is
   offered when the main project lacks some of its commits.
+- Unknown is never safe. While the forge has not answered (or failed), a
+  request to another repository is off with the reason, and the **Create pull
+  request** dialog shows the failure and keeps **Open** off instead of falling
+  back to the fork. The counts come from each new status, so a commit made
+  after the forge answered is counted.
+- With `pushurl` the push remote fetches the main project, so its
+  remote-tracking refs say nothing about the fork (`counts_unknown`). They are
+  never read as "behind": the button offers the request (the open pushes
+  first when the daemon's probe says so) or a push, and git answers. Until
+  the forge names the fork's default branch, every push asks first, saying
+  the default is not confirmed.
+- On GitHub the open also names the head repository (`head_repo`), which a
+  fork in the same organisation as its parent needs.
 - The open's pin carries the repository it opens on (`base_repo`). The daemon
   opens on a parent only while the forge still names it the push
   repository's parent and a remote still fetches it; otherwise it refuses,
@@ -223,17 +238,21 @@ parsed with `--literal-pathspecs`, so a file named `--amend` is only a file.
 
 ## Push
 
-**Push** publishes the current branch under its own name on the remote
-`git push` would use: `branch.<name>.pushRemote`, then `remote.pushDefault`,
-then `branch.<name>.remote`, then `origin`, else the only remote. A configured
-name that is not a remote of the workspace is refused rather than guessed
-around. It always names one non-forced refspec,
+**Push** publishes the current branch under its own name on the push remote:
+an explicit `branch.<name>.pushRemote`, then `remote.pushDefault`; else the
+branch's remote when the branch tracks the same-name branch there (git's
+`simple` rule); else `origin`; else the branch's remote; else the only remote.
+A `feature` cut from `upstream/main` (the `gh repo fork` layout) therefore
+pushes to `origin`. An explicit value that is not a remote of the workspace
+(`.`, a URL) is refused rather than guessed around. It always names one
+non-forced refspec,
 `refs/heads/<branch>:refs/heads/<branch>`, so `push.default=matching` cannot move
 other branches and a `remote.<name>.push` beginning with `+` cannot force-update
-anything. A branch that tracks nothing gets an upstream on the push remote,
-because the panel's button always asks for it; a branch that already tracks
-something (`feature` tracking `upstream/main`) keeps its upstream, so a push
-never rewrites a tracking someone chose. The decision to push is a dry run of that
+anything. A branch that tracks nothing, or tracks a branch on the push remote
+(cut from `origin/main`), gets `<remote>/<branch>` as its upstream, because
+the panel's button always asks for it; a branch that tracks another remote
+(`feature` tracking `upstream/main` in a fork) keeps its upstream, so a push
+never rewrites a tracking someone chose on another remote. The decision to push is a dry run of that
 same push against the named remote, which resolves its `pushurl` and any
 `insteadOf` rewrite exactly as the real push does; it never reads
 `<remote>/<branch>` or whatever upstream a branch happens to track (the panel's
@@ -242,7 +261,7 @@ tracks `origin/main` is still published as `origin/<branch>`. The check is a dry
 submodule recursion, so it has no side effects. The push result names the
 remote branch it wrote (sent as `upstream`, the protocol 1 key, so an older
 client still reads it); the branch's tracking upstream is set only when the
-request asked for it (`set_upstream`) and the branch had none. A push is **never forced**: when the
+request asked for it (`set_upstream`), and never moved off another remote. A push is **never forced**: when the
 remote has commits the branch does not, the panel says so and asks you to pull
 or rebase. A rejected credential is reported as a credential problem, not a
 generic failure, and any credential-shaped text git prints — including the

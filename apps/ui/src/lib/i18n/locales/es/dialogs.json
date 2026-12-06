@@ -277,7 +277,8 @@
       "title": "¿Hacer push a {{branch}}?",
       "body": "{{branch}} es la rama predeterminada del repositorio. Esto envía los cambios directamente, sin pull request.",
       "continue": "Push a {{branch}}",
-      "bodyFork": "{{branch}} es la rama predeterminada de tu fork, {{repo}}. Esto envía los cambios directamente, sin pull request."
+      "bodyFork": "{{branch}} es la rama predeterminada de tu fork, {{repo}}. Esto envía los cambios directamente, sin pull request.",
+      "bodyUnknown": "rein no pudo confirmar cuál es la rama predeterminada de {{repo}}, así que {{branch}} podría serlo. Esto envía los cambios directamente, sin pull request."
     },
     "alreadyOpen": "{{ref}} ya está abierta."
   },

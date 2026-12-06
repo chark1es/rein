@@ -624,20 +624,20 @@ impl Forge for GitHubClient {
         }
         let head = crate::common::fork_head(repo, &request.head, request.head_repo.as_ref())?;
         let url = format!("{}/pulls", self.repo_url(repo));
-        let value = self
-            .http
-            .post_json_within(
-                &url,
-                &json!({
-                    "title": request.title,
-                    "body": request.body,
-                    "head": head,
-                    "base": request.base,
-                    "draft": request.draft,
-                }),
-                budget,
-            )
-            .await?;
+        let mut body = json!({
+            "title": request.title,
+            "body": request.body,
+            "head": head,
+            "base": request.base,
+            "draft": request.draft,
+        });
+        // A fork in the same organisation as its parent (`acme/fork` into
+        // `acme/parent`) is ambiguous as `acme:feature`; GitHub requires the
+        // head repository's name then, and accepts it for any fork.
+        if let Some(fork) = request.head_repo.as_ref().filter(|fork| *fork != repo) {
+            body["head_repo"] = json!(fork.repo);
+        }
+        let value = self.http.post_json_within(&url, &body, budget).await?;
         map_pr_detail(repo, &value)
     }
 
