@@ -110,16 +110,16 @@ pub(super) async fn handle(
             .await
             .map(|thread| ResponseBody::MemoryThread { thread }),
         MemoryRequest::GetSettings => {
-            // The same check a save goes through, so a view-only device can
-            // read the settings without being offered controls.
-            let editable = crate::remote::authorize_scope(
-                &conn.state.devices,
-                &conn.origin,
-                rein_protocol::PairScope::Admin,
-            )
-            .is_ok();
+            // The same checks the writes go through, so a device sees the
+            // controls it may use and no others: settings, export and
+            // delete-all need admin; changing memories needs approve.
+            let allows = |scope| {
+                crate::remote::authorize_scope(&conn.state.devices, &conn.origin, scope).is_ok()
+            };
+            let editable = allows(rein_protocol::PairScope::Admin);
+            let can_write = allows(rein_protocol::PairScope::Approve);
             memory
-                .settings_view(editable)
+                .settings_view(editable, can_write)
                 .await
                 .map(|settings| ResponseBody::MemorySettings { settings })
         }

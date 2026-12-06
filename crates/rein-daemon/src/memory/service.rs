@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use rein_memory::retrieve::{Ranked, assemble, search};
 use rein_memory::store::{
-    Change, DeleteScope, Feedback, InjectionRecord, NewMemory, WriteAuthority, WriteOutcome,
+    Change, DeleteScope, Feedback, InjectionRecord, NewMemory, Review, WriteAuthority, WriteOutcome,
 };
 use rein_memory::{Access, Actor, MemoryError, MemoryStore, ScopeSet};
 use rein_protocol::{
@@ -128,9 +128,10 @@ pub struct MemoryService {
     counters: Counters,
     rate: Mutex<HashMap<ThreadId, VecDeque<Instant>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
-    /// Moves on whenever who gets memory changes (settings, a thread or
-    /// project switch, a delete or an archive): a block prepared under an
-    /// older epoch is not sent.
+    /// Moves on whenever the settings file changes. Everything in
+    /// `memory.db` (a delete, an archive, a thread or project switch, an
+    /// agent's write, retention) moves the store's own generation as it
+    /// commits; a block prepared under an older pair is not sent.
     epoch: AtomicU64,
     closed: AtomicBool,
     wake: Notify,
@@ -141,6 +142,10 @@ pub struct MemoryService {
     /// Test hook: memory is turned off right after the next block is read,
     /// before it is handed back. Production never sets it.
     test_off_after_prepare: AtomicBool,
+    /// Test hook: memory is turned off when the next prompt asks for its
+    /// block, after a fresh session took its native instructions.
+    /// Production never sets it.
+    test_off_before_prompt: AtomicBool,
 }
 
 /// The "memory is off" refusal.
@@ -208,6 +213,7 @@ impl MemoryService {
             test_delay: Mutex::new(None),
             test_fail: AtomicBool::new(false),
             test_off_after_prepare: AtomicBool::new(false),
+            test_off_before_prompt: AtomicBool::new(false),
         })
     }
 
@@ -239,6 +245,15 @@ impl MemoryService {
     #[doc(hidden)]
     pub fn turn_off_after_next_prepare_for_tests(&self) {
         self.test_off_after_prepare.store(true, Ordering::SeqCst);
+    }
+
+    /// Turns memory off when the next prompt asks for its block: what a
+    /// person switching Labs off between a fresh session's start and its
+    /// first prompt does (tests prove the native instructions never reach a
+    /// request).
+    #[doc(hidden)]
+    pub fn turn_off_before_next_prompt_for_tests(&self) {
+        self.test_off_before_prompt.store(true, Ordering::SeqCst);
     }
 
     /// Change events.
@@ -324,6 +339,11 @@ impl MemoryService {
 
     /// Removes expired working memory, past-due memories and (when the policy
     /// is on) unused agent memories. Returns how many were touched.
+    ///
+    /// Each candidate is re-checked inside its own write transaction against
+    /// the row as it is then: a memory edited, pinned, verified, restored or
+    /// given a later expiry after the list was read is left alone. Every
+    /// change commits through the store, which invalidates prepared blocks.
     pub async fn run_retention(&self) -> usize {
         let settings = self.settings.get();
         let now = Utc::now();
@@ -339,7 +359,15 @@ impl MemoryService {
                         // A thread that no longer exists keeps no working memory.
                         None => true,
                     };
-                    if settled && self.store.delete(&id, &actor).await.is_ok() {
+                    if !settled {
+                        continue;
+                    }
+                    let still = |memory: &Memory| {
+                        Ok(memory.scope.kind == MemoryScopeKind::Thread
+                            && memory.scope.id == thread
+                            && memory.updated_at < cutoff)
+                    };
+                    if let Ok(Some(_)) = self.store.delete_checked(&id, &actor, still).await {
                         removed.push(id);
                     }
                 }
@@ -349,7 +377,8 @@ impl MemoryService {
         match self.store.expired(now).await {
             Ok(ids) => {
                 for id in ids {
-                    if self.store.delete(&id, &actor).await.is_ok() {
+                    let still = |memory: &Memory| Ok(memory.expires_at.is_some_and(|at| at <= now));
+                    if let Ok(Some(_)) = self.store.delete_checked(&id, &actor, still).await {
                         removed.push(id);
                     }
                 }
@@ -357,23 +386,34 @@ impl MemoryService {
             Err(error) => self.note_error(format!("retention: {error}")),
         }
         if let Some(days) = settings.archive_unused_after_days {
-            match self
-                .store
-                .unused_agent_memories(now - chrono::TimeDelta::days(i64::from(days)))
-                .await
-            {
+            let before = now - chrono::TimeDelta::days(i64::from(days));
+            match self.store.unused_agent_memories(before).await {
                 Ok(ids) => {
                     for id in ids {
-                        let change = Change {
-                            status: Some(MemoryStatus::Archived),
-                            ..Change::default()
+                        let still = |memory: &Memory| {
+                            let unused = memory.status == MemoryStatus::Active
+                                && !memory.pinned
+                                && matches!(
+                                    memory.origin,
+                                    MemoryOrigin::AgentProposed | MemoryOrigin::Inferred
+                                )
+                                && memory.useful_count == 0
+                                && !matches!(
+                                    memory.verification,
+                                    MemoryVerification::Verified | MemoryVerification::UserStated
+                                )
+                                && memory.updated_at < before;
+                            Ok(unused.then(|| {
+                                (
+                                    Change {
+                                        status: Some(MemoryStatus::Archived),
+                                        ..Change::default()
+                                    },
+                                    "unused for too long".to_owned(),
+                                )
+                            }))
                         };
-                        if self
-                            .store
-                            .update(&id, change, &actor, "unused for too long", None)
-                            .await
-                            .is_ok()
-                        {
+                        if let Ok((_, true)) = self.store.update_checked(&id, &actor, still).await {
                             archived.push(id);
                         }
                     }
@@ -623,11 +663,7 @@ impl MemoryService {
         Ok(self.decorate_one(memory).await)
     }
 
-    async fn patch_to_change(
-        &self,
-        current: &Memory,
-        patch: &MemoryPatch,
-    ) -> Result<Change, MemoryError> {
+    fn patch_to_change(current: &Memory, patch: &MemoryPatch) -> Result<Change, MemoryError> {
         let mut change = Change::default();
         if patch.title.is_some() || patch.body.is_some() || patch.tags.is_some() {
             let clean = rein_memory::model::clean_content(
@@ -661,7 +697,8 @@ impl MemoryService {
         Ok(change)
     }
 
-    /// Edits a memory as the person.
+    /// Edits a memory as the person. The patch is checked and applied
+    /// against the row inside the write transaction.
     pub async fn update(
         &self,
         id: &MemoryId,
@@ -669,20 +706,23 @@ impl MemoryService {
         expected_revision: Option<u32>,
     ) -> Result<Memory, ProtoError> {
         self.require_on()?;
-        let current = self.get_raw(id).await?;
-        let change = self
-            .patch_to_change(&current, &patch)
-            .await
-            .map_err(proto)?;
-        let memory = self
+        let (memory, _) = self
             .store
-            .update(
-                id,
-                change,
-                &Actor::User,
-                "edited in rein",
-                expected_revision,
-            )
+            .update_checked(id, &Actor::User, |current| {
+                if let Some(expected) = expected_revision
+                    && expected != current.revision
+                {
+                    return Err(MemoryError::Conflict(format!(
+                        "this memory changed since you opened it (revision {} is newer than \
+                         {expected}); reload it and edit again",
+                        current.revision
+                    )));
+                }
+                Ok(Some((
+                    Self::patch_to_change(current, &patch)?,
+                    "edited in rein".to_owned(),
+                )))
+            })
             .await
             .map_err(proto)?;
         self.emit(vec![memory.id.clone()], MemoryChangeReason::Updated, None);
@@ -697,69 +737,75 @@ impl MemoryService {
             .ok_or_else(|| proto(MemoryError::NotFound(id.clone())))
     }
 
-    /// Pins or unpins.
+    /// Pins or unpins, decided against the row inside the write transaction.
     pub async fn set_pinned(&self, id: &MemoryId, pinned: bool) -> Result<Memory, ProtoError> {
         self.require_on()?;
-        let current = self.get_raw(id).await?;
-        if current.pinned == pinned {
-            return Ok(self.decorate_one(current).await);
-        }
-        let change = Change {
-            pinned: Some(pinned),
-            ..Change::default()
-        };
-        let reason = if pinned { "pinned" } else { "unpinned" };
-        let memory = self
+        let (memory, changed) = self
             .store
-            .update(id, change, &Actor::User, reason, None)
+            .update_checked(id, &Actor::User, |current| {
+                if current.status == MemoryStatus::Suggested {
+                    return Err(MemoryError::Conflict(
+                        "a suggestion is accepted or rejected, not pinned".into(),
+                    ));
+                }
+                Ok((current.pinned != pinned).then(|| {
+                    (
+                        Change {
+                            pinned: Some(pinned),
+                            ..Change::default()
+                        },
+                        if pinned { "pinned" } else { "unpinned" }.to_owned(),
+                    )
+                }))
+            })
             .await
             .map_err(proto)?;
-        self.emit(vec![memory.id.clone()], MemoryChangeReason::Updated, None);
+        if changed {
+            self.emit(vec![memory.id.clone()], MemoryChangeReason::Updated, None);
+        }
         Ok(self.decorate_one(memory).await)
     }
 
-    /// Archives or restores.
+    /// Archives or restores, decided against the row inside the write
+    /// transaction.
     pub async fn set_archived(&self, id: &MemoryId, archived: bool) -> Result<Memory, ProtoError> {
         self.require_on()?;
-        let current = self.get_raw(id).await?;
-        if current.status == MemoryStatus::Suggested {
-            return Err(proto(MemoryError::Conflict(
-                "a suggestion is accepted or rejected, not archived".into(),
-            )));
-        }
         let status = if archived {
             MemoryStatus::Archived
         } else {
             MemoryStatus::Active
         };
-        if current.status == status {
-            return Ok(self.decorate_one(current).await);
-        }
-        let change = Change {
-            status: Some(status),
-            ..Change::default()
-        };
-        let memory = self
+        let (memory, changed) = self
             .store
-            .update(
-                id,
-                change,
-                &Actor::User,
-                if archived { "archived" } else { "restored" },
-                None,
-            )
+            .update_checked(id, &Actor::User, |current| {
+                if current.status == MemoryStatus::Suggested {
+                    return Err(MemoryError::Conflict(
+                        "a suggestion is accepted or rejected, not archived".into(),
+                    ));
+                }
+                Ok((current.status != status).then(|| {
+                    (
+                        Change {
+                            status: Some(status),
+                            ..Change::default()
+                        },
+                        if archived { "archived" } else { "restored" }.to_owned(),
+                    )
+                }))
+            })
             .await
             .map_err(proto)?;
-        self.bump_epoch();
-        self.emit(
-            vec![memory.id.clone()],
-            if archived {
-                MemoryChangeReason::Archived
-            } else {
-                MemoryChangeReason::Restored
-            },
-            None,
-        );
+        if changed {
+            self.emit(
+                vec![memory.id.clone()],
+                if archived {
+                    MemoryChangeReason::Archived
+                } else {
+                    MemoryChangeReason::Restored
+                },
+                None,
+            );
+        }
         Ok(self.decorate_one(memory).await)
     }
 
@@ -767,7 +813,6 @@ impl MemoryService {
     pub async fn delete(&self, id: &MemoryId) -> Result<(), ProtoError> {
         self.require_on()?;
         self.store.delete(id, &Actor::User).await.map_err(proto)?;
-        self.bump_epoch();
         self.emit(vec![id.clone()], MemoryChangeReason::Deleted, None);
         Ok(())
     }
@@ -779,54 +824,37 @@ impl MemoryService {
         self.store.revisions(id).await.map_err(proto)
     }
 
-    /// Accepts, rejects or edits a suggestion.
+    /// Accepts, rejects or edits a suggestion. The store decides inside one
+    /// write transaction, against the suggestion and its target as they are
+    /// then; a suggestion another client already decided, or a target that
+    /// changed since the agent read it, is a conflict and nothing changes.
     pub async fn review(
         &self,
         id: &MemoryId,
         decision: MemoryReviewDecision,
     ) -> Result<Option<Memory>, ProtoError> {
         self.require_on()?;
-        let suggestion = self.get_raw(id).await?;
-        if suggestion.status != MemoryStatus::Suggested {
-            return Err(proto(MemoryError::Conflict(
-                "that memory is not waiting for review".into(),
-            )));
-        }
-        let edit = match decision {
-            MemoryReviewDecision::Reject => {
-                // The same text is not proposed again in this scope.
-                self.store
-                    .discard(id, true, &Actor::User)
-                    .await
-                    .map_err(proto)?;
-                self.emit(vec![id.clone()], MemoryChangeReason::Reviewed, None);
-                return Ok(None);
+        let decision = match decision {
+            MemoryReviewDecision::Reject => Review::Reject,
+            MemoryReviewDecision::Accept => Review::Accept(None),
+            MemoryReviewDecision::Edit { patch } => {
+                // Cleaned and checked against the suggestion as shown; the
+                // store applies it only if the suggestion is still waiting.
+                let suggestion = self.get_raw(id).await?;
+                Review::Accept(Some(
+                    Self::patch_to_change(&suggestion, &patch).map_err(proto)?,
+                ))
             }
-            MemoryReviewDecision::Accept => None,
-            MemoryReviewDecision::Edit { patch } => Some(
-                self.patch_to_change(&suggestion, &patch)
-                    .await
-                    .map_err(proto)?,
-            ),
         };
-        // One transaction: a proposed change applies only its own fields,
-        // and only while its target is at the revision the agent read.
-        let result = self
+        let reviewed = self
             .store
-            .accept_suggestion(id, edit, &Actor::User)
+            .review_suggestion(id, decision, &Actor::User)
             .await
             .map_err(proto)?;
-        // An accepted delete or change must not go out in a block read
-        // before it.
-        self.bump_epoch();
         let mut ids = vec![id.clone()];
-        if let Some(MemoryProposal::Update { target, .. } | MemoryProposal::Forget { target, .. }) =
-            &suggestion.proposal
-        {
-            ids.push(target.clone());
-        }
+        ids.extend(reviewed.target);
         self.emit(ids, MemoryChangeReason::Reviewed, None);
-        match result {
+        match reviewed.memory {
             Some(memory) => Ok(Some(self.decorate_one(memory).await)),
             None => Ok(None),
         }
@@ -934,7 +962,6 @@ impl MemoryService {
             .set_thread_disabled(thread_id, disabled)
             .await
             .map_err(proto)?;
-        self.bump_epoch();
         self.emit(
             Vec::new(),
             MemoryChangeReason::Settings,
@@ -943,8 +970,14 @@ impl MemoryService {
         self.thread_view(thread_id).await
     }
 
-    /// Settings and projects.
-    pub async fn settings_view(&self, editable: bool) -> Result<MemorySettingsView, ProtoError> {
+    /// Settings and projects. `editable` is what the connection may do to
+    /// settings, exports and bulk deletes (admin); `can_write` is what it may
+    /// do to memories themselves (approve).
+    pub async fn settings_view(
+        &self,
+        editable: bool,
+        can_write: bool,
+    ) -> Result<MemorySettingsView, ProtoError> {
         let projects = self
             .store
             .projects()
@@ -963,6 +996,7 @@ impl MemoryService {
             settings: self.settings.get(),
             projects,
             editable,
+            can_write,
         })
     }
 
@@ -981,7 +1015,7 @@ impl MemoryService {
             }
         }
         self.emit(Vec::new(), MemoryChangeReason::Settings, None);
-        self.settings_view(true).await
+        self.settings_view(true, true).await
     }
 
     /// Saves a settings change and invalidates every prepared block; turning
@@ -1016,9 +1050,8 @@ impl MemoryService {
                 "memory has not seen that project",
             ));
         }
-        self.bump_epoch();
         self.emit(Vec::new(), MemoryChangeReason::Settings, None);
-        self.settings_view(true).await
+        self.settings_view(true, true).await
     }
 
     /// Counts and storage.
@@ -1078,7 +1111,6 @@ impl MemoryService {
             .await
             .map_err(proto)?;
         let count = u32::try_from(ids.len()).unwrap_or(u32::MAX);
-        self.bump_epoch();
         self.sessions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1531,7 +1563,7 @@ impl MemoryService {
         verdict: &str,
         revision: u32,
         note: Option<&str>,
-    ) -> Result<Memory, MemoryError> {
+    ) -> Result<(Memory, WriteOutcome), MemoryError> {
         let verdict = Feedback::parse(verdict).ok_or_else(|| {
             MemoryError::Invalid(format!(
                 "verdict is useful, not_useful, incorrect or outdated, not `{verdict}`"
@@ -1546,16 +1578,24 @@ impl MemoryService {
         } else {
             format!("feedback: {}. {note}", verdict.as_str())
         };
-        let memory = self
+        let (memory, outcome) = self
             .store
             .agent_feedback(id, verdict, revision, &context.authority(), &reason)
             .await?;
-        self.emit(
-            vec![memory.id.clone()],
-            MemoryChangeReason::Updated,
-            Some(context.thread_id.clone()),
-        );
-        Ok(memory)
+        match outcome {
+            WriteOutcome::Saved => self.emit(
+                vec![memory.id.clone()],
+                MemoryChangeReason::Updated,
+                Some(context.thread_id.clone()),
+            ),
+            WriteOutcome::Suggested => self.emit(
+                vec![memory.id.clone()],
+                MemoryChangeReason::Created,
+                Some(context.thread_id.clone()),
+            ),
+            WriteOutcome::Duplicate | WriteOutcome::Ignored | WriteOutcome::Archived => {}
+        }
+        Ok((memory, outcome))
     }
 
     /// `memory_remember` from an outside agent: always a suggestion, only in
@@ -1628,6 +1668,7 @@ impl MemoryService {
         // Read before anything else: a change from here on invalidates the
         // block.
         let settings_epoch = self.epoch.load(Ordering::SeqCst);
+        let store_generation = self.store.generation();
         let settings = self.settings.get();
         if !settings.enabled || !settings.automatic_retrieval {
             return Ok(None);
@@ -1645,7 +1686,8 @@ impl MemoryService {
         let Some(context) = self.agent_context(&request.thread_id).await? else {
             return Ok(None);
         };
-        let already = self.already_sent(&request.thread_id, &request.session_key);
+        let mut already = self.already_sent(&request.thread_id, &request.session_key);
+        already.extend(request.exclude.iter().cloned());
         let core_budget = rein_memory::budget::clamp_to_window(
             settings.core_budget_tokens,
             request.context_window,
@@ -1688,6 +1730,7 @@ impl MemoryService {
             session_key: request.session_key,
             generation: request.generation,
             settings_epoch,
+            store_generation,
             block,
             delivery,
             entries: assembly
@@ -1729,6 +1772,12 @@ impl MemoryContextSource for MemoryService {
     }
 
     async fn prompt_context(&self, request: MemoryContextRequest) -> Option<PreparedMemory> {
+        if self.test_off_before_prompt.swap(false, Ordering::SeqCst) {
+            let _ = self.apply_settings(&MemorySettingsUpdate {
+                enabled: Some(false),
+                ..MemorySettingsUpdate::default()
+            });
+        }
         match self.prepare(request, true, MemoryDelivery::Prompt).await {
             Ok(prepared) => prepared,
             Err(error) => {
@@ -1743,6 +1792,7 @@ impl MemoryContextSource for MemoryService {
         settings.enabled
             && settings.automatic_retrieval
             && self.epoch.load(Ordering::SeqCst) == prepared.settings_epoch
+            && self.store.generation() == prepared.store_generation
     }
 
     fn delivered(&self, prepared: PreparedMemory, turn_id: Option<TurnId>) {

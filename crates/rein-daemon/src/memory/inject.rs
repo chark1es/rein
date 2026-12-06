@@ -36,6 +36,10 @@ pub struct MemoryContextRequest {
     pub session_key: String,
     /// The person's prompt, for keyword retrieval. Empty for a session start.
     pub prompt: String,
+    /// Memories (at these revisions) the session already holds but that are
+    /// not recorded as received yet: a fresh session's native instructions,
+    /// confirmed only by its first prompt's write. They are not sent again.
+    pub exclude: Vec<(MemoryId, u32)>,
     /// The model's context window, when the harness reported one.
     pub context_window: Option<u64>,
 }
@@ -64,11 +68,14 @@ pub struct PreparedMemory {
     pub session_key: String,
     /// The session generation it was prepared for.
     pub generation: u64,
-    /// The memory settings epoch it was read under. Turning memory off,
-    /// turning it off for the thread or the project, or deleting or
-    /// archiving a memory moves the epoch on, and a block read under an
-    /// older one is not sent.
+    /// The memory settings epoch it was read under: a settings change
+    /// (Labs off, retrieval off, budgets) moves it on.
     pub settings_epoch: u64,
+    /// The store generation it was read under. Every committed write to
+    /// `memory.db` that can change a block (a delete, an archive, an edit, a
+    /// thread or project switch, retention, an agent's write) moves it on.
+    /// A block read under an older epoch or generation is not sent.
+    pub store_generation: u64,
     /// The `<rein_memory>` block.
     pub block: String,
     /// How it will be delivered.

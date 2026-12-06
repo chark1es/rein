@@ -1536,6 +1536,87 @@ async fn memory_turned_off_after_a_block_was_read_is_not_sent() {
 }
 
 #[tokio::test]
+async fn memory_turned_off_before_a_fresh_sessions_first_prompt_never_reaches_a_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    client.enable().await;
+    client
+        .create_memory(global_draft("Prefers terse answers"))
+        .await;
+    let work = tempfile::tempdir().unwrap();
+    // The session starts with the core tier as its instructions; Labs goes
+    // off as the first prompt is prepared, before it is written.
+    daemon.memory.turn_off_before_next_prompt_for_tests();
+    let thread = client
+        .thread(&daemon.host, work.path(), HarnessKind::ClaudeCode, "hi")
+        .await;
+    let instructions = daemon.fakes.claude_instructions.get();
+    assert_eq!(instructions.len(), 2, "{instructions:?}");
+    assert!(
+        instructions[0]
+            .as_deref()
+            .is_some_and(|block| block.contains("[core] Prefers terse answers")),
+        "the first session was started with them: {instructions:?}"
+    );
+    assert_eq!(
+        instructions[1], None,
+        "the prompt went to a session started without them"
+    );
+    assert_eq!(
+        daemon.fakes.claude_prompts.get(),
+        vec!["hi".to_owned()],
+        "the prompt was written once, to the second session"
+    );
+    assert!(
+        daemon
+            .memory
+            .store()
+            .thread_injections(&thread, 10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "nothing is recorded as delivered"
+    );
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn native_memory_is_recorded_only_after_the_first_prompt_was_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    client.enable().await;
+    client
+        .create_memory(global_draft("Prefers terse answers"))
+        .await;
+    let work = tempfile::tempdir().unwrap();
+    let thread = client
+        .thread(&daemon.host, work.path(), HarnessKind::ClaudeCode, "hi")
+        .await;
+    // The audit is written on its own task once the write succeeded.
+    let started = Instant::now();
+    let rows = loop {
+        let rows = daemon
+            .memory
+            .store()
+            .thread_injections(&thread, 10)
+            .await
+            .unwrap();
+        if !rows.is_empty() {
+            break rows;
+        }
+        assert!(started.elapsed() < WAIT, "the delivery was never recorded");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].0.delivery, rein_protocol::MemoryDelivery::Session);
+    // The prompt did not carry the core tier again.
+    assert_eq!(daemon.fakes.claude_prompts.get(), vec!["hi".to_owned()]);
+    daemon.stop().await;
+}
+
+#[tokio::test]
 async fn a_claude_instructions_file_failure_starts_without_it_and_counts() {
     let dir = tempfile::tempdir().unwrap();
     let daemon = boot_with(

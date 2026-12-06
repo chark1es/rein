@@ -180,7 +180,7 @@ pub fn harness_tools() -> Vec<ToolDefinition> {
         ),
         write_tool(
             "memory_feedback",
-            "Say whether a memory helped: useful, not_useful, incorrect or outdated. Incorrect or outdated marks an agent's memory for the person's review.",
+            "Say whether a memory helped: useful, not_useful, incorrect or outdated. Incorrect or outdated marks an agent's memory for the person's review. Personal memory changes only with the person's review: there, incorrect or outdated sends them a request to delete it, and useful or not_useful is not recorded.",
             json!({
                 "type": "object",
                 "properties": {
@@ -495,6 +495,11 @@ fn outcome_text(outcome: &WriteOutcome, memory: &Memory) -> String {
             memory.id
         ),
         WriteOutcome::Archived => format!("Archived {}; it is no longer used.", memory.id),
+        WriteOutcome::Ignored => format!(
+            "{} is personal memory, which changes only with the person's review; nothing was \
+             recorded.",
+            memory.id
+        ),
     }
 }
 
@@ -504,6 +509,7 @@ fn outcome_word(outcome: &WriteOutcome) -> &'static str {
         WriteOutcome::Suggested => "suggested",
         WriteOutcome::Duplicate => "duplicate",
         WriteOutcome::Archived => "archived",
+        WriteOutcome::Ignored => "ignored",
     }
 }
 
@@ -705,7 +711,7 @@ impl ToolProvider for MemoryToolsProvider {
             "memory_feedback" => {
                 let id = MemoryId::new(required(&arguments, "id")?);
                 let verdict = required(&arguments, "verdict")?;
-                let memory = service
+                let (memory, outcome) = service
                     .agent_feedback(
                         &agent,
                         &id,
@@ -715,9 +721,17 @@ impl ToolProvider for MemoryToolsProvider {
                     )
                     .await
                     .map_err(tool_error)?;
+                let text = match outcome {
+                    WriteOutcome::Saved => format!("Noted: {verdict} for {}.", memory.id),
+                    _ => outcome_text(&outcome, &memory),
+                };
                 Ok(structured(
-                    format!("Noted: {verdict} for {}.", memory.id),
-                    json!({"id": memory.id, "verdict": verdict}),
+                    text,
+                    json!({
+                        "id": memory.id,
+                        "verdict": verdict,
+                        "outcome": outcome_word(&outcome),
+                    }),
                 ))
             }
             "memory_context" => {

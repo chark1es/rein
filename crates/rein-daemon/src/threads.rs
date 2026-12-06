@@ -1394,6 +1394,17 @@ struct ThreadRecord {
     /// session received before is gone from its context, so memory session
     /// keys change and the core tier is sent again (ADR-085).
     memory_epoch: u64,
+    /// The memory block the live session took as native session
+    /// instructions (ADR-085), until its first prompt is written. It is
+    /// re-checked right before that write: memory turned off, or anything it
+    /// was read under changed, means the session is replaced by one started
+    /// without it before any request reaches the provider. It is recorded as
+    /// delivered only once that first write succeeded.
+    native_memory: Option<crate::memory::PreparedMemory>,
+    /// The next session start goes without native memory: the last one's
+    /// went stale before its first prompt, and its prompt carries memory
+    /// instead (re-read, under the same checks as every prompt).
+    skip_native_memory: bool,
     /// The generation whose session reported `SessionStarted`.
     ///
     /// A death of a generation that never reached that point is an agent that
@@ -3009,6 +3020,20 @@ impl Inner {
             generation,
             session_key: self.memory_session_key(record, generation),
             prompt,
+            // What the session's own instructions already carry, while that
+            // delivery waits for the first prompt to confirm it.
+            exclude: record
+                .native_memory
+                .as_ref()
+                .filter(|native| native.generation == generation)
+                .map(|native| {
+                    native
+                        .entries
+                        .iter()
+                        .map(|entry| (entry.memory_id.clone(), entry.revision))
+                        .collect()
+                })
+                .unwrap_or_default(),
             context_window: record
                 .meta
                 .context
@@ -6053,6 +6078,8 @@ impl ThreadManager {
             session: SessionSlot::None,
             session_gen: 0,
             memory_epoch: 0,
+            native_memory: None,
+            skip_native_memory: false,
             started_generation: None,
             handoff_satisfied_by: None,
             pump: None,
@@ -6321,6 +6348,8 @@ impl ThreadManager {
             session: SessionSlot::None,
             session_gen: 0,
             memory_epoch: 0,
+            native_memory: None,
+            skip_native_memory: false,
             started_generation: None,
             handoff_satisfied_by: None,
             pump: None,
@@ -6849,6 +6878,8 @@ impl ThreadManager {
             session: SessionSlot::None,
             session_gen: 0,
             memory_epoch: 0,
+            native_memory: None,
+            skip_native_memory: false,
             started_generation: None,
             handoff_satisfied_by: None,
             pump: None,
@@ -13096,6 +13127,8 @@ impl Inner {
                 session: SessionSlot::None,
                 session_gen: 0,
                 memory_epoch: 0,
+                native_memory: None,
+                skip_native_memory: false,
                 started_generation: None,
                 handoff_satisfied_by: None,
                 pump: None,
@@ -14203,10 +14236,12 @@ impl Inner {
             if let Some(source) = self.memory.get() {
                 source.warm(&record.meta.workspace_path);
             }
+            let skip_native_memory = std::mem::take(&mut record.skip_native_memory);
             let session_memory_request = (self.memory.get().is_some()
                 && rein_harness::capabilities(harness_kind).session_instructions
                 && spec.resume_id.is_none()
-                && !spec.native_fork)
+                && !spec.native_fork
+                && !skip_native_memory)
                 .then(|| self.memory_request(&record, generation, String::new()));
             (
                 harness,
@@ -14304,15 +14339,19 @@ impl Inner {
                 .await
                 .map_err(StartFailure::Failed)
         };
+        let mut native_memory = None;
         let mut session = match started {
             Ok(started) => {
                 if let (Some(prepared), Some(source)) = (session_memory, self.memory.get()) {
                     // An adapter that could not hand the block to its
                     // harness (Claude's prompt file could not be written)
                     // started without it: that is a failed injection, and
-                    // the first prompt carries the core tier instead.
+                    // the first prompt carries the core tier instead. One
+                    // that took it holds it until the first prompt: nothing
+                    // has reached the provider yet, so the block is checked
+                    // again right before that write and recorded after it.
                     if started.session_instructions_applied() {
-                        source.delivered(prepared, None);
+                        native_memory = Some(prepared);
                     } else {
                         source.note_failure("the harness started without its memory instructions");
                     }
@@ -14400,6 +14439,7 @@ impl Inner {
                 ceiling: turn.ceiling(),
                 grant: turn.grant().cloned(),
             };
+            record.native_memory = native_memory.take();
             // A new session that names a catalogue replaces the last one; a
             // session that names none leaves it alone, because the harness and
             // agent have not changed and the last list still describes them.
@@ -15777,6 +15817,31 @@ impl Inner {
             self.refuse_revoked_delivery(handle, &dispatch).await;
             return;
         };
+        // A fresh session that took memory as its native instructions sends
+        // them with this first request. They are checked here, right before
+        // the write, like a prompt's block: memory turned off (or the thread
+        // or project excluded, or anything they were read under changed)
+        // since the session started means this session must not make a
+        // request at all. It is replaced by one started without them, and
+        // the prompt goes there, re-claimed from the start.
+        let native = {
+            let record = handle.lock().await;
+            record
+                .native_memory
+                .clone()
+                .filter(|native| native.generation == generation)
+        };
+        if let Some(native) = &native
+            && !self
+                .memory
+                .get()
+                .is_some_and(|source| source.still_valid(native))
+        {
+            drop(write_ticket);
+            self.replace_stale_native_session(handle, dispatch, generation, guard)
+                .await;
+            return;
+        }
         // From here on the adapter may emit this turn's own events, including
         // while the write is still running; before this, the pump treats them
         // as the finished turn's late output. A promoted turn's pump holds them
@@ -15810,7 +15875,22 @@ impl Inner {
             Ok(()) => {
                 // Only a prompt the harness took counts as an injection: the
                 // audit rows and the session's dedupe set are written now,
-                // never for a write that failed.
+                // never for a write that failed. The session's native block
+                // went with this first request, so it counts now too.
+                if let Some(native) = native {
+                    let mut record = handle.lock().await;
+                    if record
+                        .native_memory
+                        .as_ref()
+                        .is_some_and(|pending| pending.generation == generation)
+                    {
+                        record.native_memory = None;
+                    }
+                    drop(record);
+                    if let Some(source) = self.memory.get() {
+                        source.delivered(native, None);
+                    }
+                }
                 if let (Some(prepared), Some(source)) = (memory, self.memory.get()) {
                     source.delivered(prepared, Some(turn_id.clone()));
                 }
@@ -16269,6 +16349,56 @@ impl Inner {
                 false
             }
         }
+    }
+
+    /// Replaces a fresh session whose native memory instructions went stale
+    /// before its first prompt (ADR-085).
+    ///
+    /// Nothing has reached the provider: the session was started with the
+    /// instructions and has not been sent a request. It is detached and shut
+    /// down, the thread forgets any conversation id it reported (there is no
+    /// conversation yet, and resuming one would bring the instructions
+    /// back), the next start goes without native memory, and the claimed
+    /// prompt goes back to be delivered on that session. A promoted prompt
+    /// already marked `sending` is put back to `claimed` first.
+    async fn replace_stale_native_session(
+        self: &Arc<Self>,
+        handle: ThreadHandle,
+        dispatch: Arc<TurnDispatch>,
+        generation: u64,
+        guard: tokio::sync::MutexGuard<'_, Box<dyn HarnessSession>>,
+    ) {
+        let detached = {
+            let mut record = handle.lock().await;
+            record.native_memory = None;
+            record.skip_native_memory = true;
+            if record.mark_promoted_claim(&dispatch.turn_id, QueuedClaimState::Claimed) {
+                let _ = self
+                    .save_claim_change(&mut record, "a prompt held back from a stale session")
+                    .await;
+            }
+            let detached = record.detach_session(generation);
+            if detached.is_some() && record.meta.resume_id.take().is_some() {
+                if let Err(error) = self.journal.upsert_thread(&record.meta).await {
+                    tracing::warn!(
+                        %error,
+                        "could not save a thread after dropping a session that never got a prompt"
+                    );
+                }
+            }
+            detached
+        };
+        drop(guard);
+        if let Some(source) = self.memory.get() {
+            source.note_failure(
+                "memory changed before the first prompt; the session was restarted without its \
+                 memory instructions",
+            );
+        }
+        if let Some(detached) = detached {
+            let _ = detached.lock().await.shutdown().await;
+        }
+        self.requeue_claim(handle, dispatch).await;
     }
 
     /// Gives a claimed prompt back when its session disappeared before the
