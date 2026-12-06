@@ -700,7 +700,18 @@ export async function setModelsHidden(
      */
     generation?: number;
   } = {},
-): Promise<{ ok: true; generation: number } | { ok: false; error: ProtoError | null }> {
+): Promise<
+  | {
+      ok: true;
+      generation: number;
+      /**
+       * The models whose setting this change actually changed, as the daemon
+       * said; `undefined` from a daemon that does not say.
+       */
+      changed: string[] | undefined;
+    }
+  | { ok: false; error: ProtoError | null }
+> {
   if (options.generation !== undefined && options.generation !== clientGeneration) {
     return { ok: false, error: null };
   }
@@ -733,7 +744,7 @@ export async function setModelsHidden(
       return { ok: false, error: null };
     }
     settle(response.prices);
-    return { ok: true, generation };
+    return { ok: true, generation, changed: response.changed };
   } catch (error) {
     settle();
     if (generation !== clientGeneration) return { ok: false, error: null };
@@ -799,11 +810,15 @@ export async function setModelMerges(
   options: {
     /** Only through this client; once it is replaced nothing is sent (see `setModelsHidden`). */
     generation?: number;
-    /** Each model must still be in this row (`null`: in none), or nothing is saved. */
-    expected?: Record<string, string | null>;
+    /**
+     * The rows the change was built from, each with the members seen in it
+     * (`seenRows`); the daemon saves nothing if any of them changed since.
+     */
+    seenRows?: SeenRows;
   } = {},
 ): Promise<
-  { ok: true; generation: number; changed: MergeDelta } | { ok: false; error: ProtoError | null }
+  | { ok: true; generation: number; changed: MergeDelta; merged: Record<string, string> }
+  | { ok: false; error: ProtoError | null; changedElsewhere?: boolean }
 > {
   if (options.generation !== undefined && options.generation !== clientGeneration) {
     return { ok: false, error: null };
@@ -818,7 +833,7 @@ export async function setModelMerges(
     const response = await getClient().request({
       type: "set_usage_model_merges",
       changes,
-      ...(options.expected ? { expected: options.expected } : {}),
+      ...(options.seenRows ? { seen_rows: options.seenRows } : {}),
     });
     settle();
     if (generation !== clientGeneration || response.type !== "usage_model_merges") {
@@ -830,30 +845,78 @@ export async function setModelMerges(
       patch({ prices: { ...state.prices, merged: response.prices.merged ?? {} } });
     }
     void loadUsage({ quiet: true });
-    return { ok: true, generation, changed: response.changed };
+    return {
+      ok: true,
+      generation,
+      changed: response.changed,
+      merged: definedMerges(response.prices.merged),
+    };
   } catch (error) {
     settle();
     if (generation !== clientGeneration) return { ok: false, error: null };
-    return { ok: false, error: toProtoError(error) };
+    const proto = toProtoError(error);
+    // A row the change was built from changed on another device: read the
+    // rows and merges again, so the next try starts from what is there.
+    const changedElsewhere = proto.code === "conflict";
+    if (changedElsewhere) {
+      void loadUsage({ quiet: true });
+      void loadPrices();
+    }
+    return { ok: false, error: proto, changedElsewhere };
   }
+}
+
+/** The rows a merge change was built from: each row's name to the members seen in it. */
+export type SeenRows = Record<string, string[]>;
+
+/**
+ * The members of `row` in `merged`, trimmed and sorted, as the daemon
+ * compares them (empty when there is no such row).
+ */
+export function rowMembers(merged: ModelMerges | undefined, row: string): string[] {
+  const name = row.trim();
+  return Object.entries(merged ?? {})
+    .filter(([, value]) => value?.trim() === name)
+    .map(([model]) => model.trim())
+    .sort();
+}
+
+/** `rows`, each with the members `merged` shows in it: the condition a change carries. */
+export function seenRows(merged: ModelMerges | undefined, rows: Iterable<string>): SeenRows {
+  return Object.fromEntries(
+    [...new Set([...rows].map((row) => row.trim()))].map((row) => [row, rowMembers(merged, row)]),
+  );
+}
+
+function definedMerges(merged: ModelMerges | undefined): Record<string, string> {
+  // Own entries, so a model named "__proto__" is a key like any other.
+  return Object.fromEntries(
+    Object.entries(merged ?? {}).flatMap(([model, row]) =>
+      row === undefined ? [] : [[model, row] as const],
+    ),
+  );
 }
 
 /**
  * The change that undoes `changed`: every model it moved goes back to its
- * old row, on condition it is still where the change left it, so an Undo
- * never overwrites what another device changed since.
+ * old row, on condition every row it touched still holds what the change
+ * left in it (`after`, the merges the daemon answered with). An Undo never
+ * overwrites, empties or dissolves a row another device changed since.
  */
-export function mergeInverse(changed: MergeDelta): {
-  changes: Record<string, string | null>;
-  expected: Record<string, string | null>;
-} {
+export function mergeInverse(
+  changed: MergeDelta,
+  after: ModelMerges,
+): { changes: Record<string, string | null>; seenRows: SeenRows } {
   // Own entries, so a model named "__proto__" is a key like any other.
   const moved = Object.entries(changed).flatMap(([model, change]) =>
     change === undefined ? [] : [[model, change] as const],
   );
+  const rows = moved.flatMap(([, change]) =>
+    [change.before, change.after].filter((row): row is string => row !== null),
+  );
   return {
     changes: Object.fromEntries(moved.map(([model, change]) => [model, change.before])),
-    expected: Object.fromEntries(moved.map(([model, change]) => [model, change.after])),
+    seenRows: seenRows(after, rows),
   };
 }
 

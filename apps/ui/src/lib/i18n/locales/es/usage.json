@@ -371,6 +371,7 @@
     "undo": "Deshacer",
     "failed": "No se pudieron cambiar las filas combinadas",
     "undoFailed": "No se pudo deshacer el cambio",
+    "changedElsewhere": "Esta fila cambió en otro dispositivo; revísala y vuelve a intentarlo.",
     "pricesFor": "Precios de los modelos de {{row}}"
   }
 }

@@ -4893,12 +4893,23 @@ on its own. People wanted to count them as one row.
   is in another row (no chains); a model that ran under a row's name joins that row, since its
   turns would land there by name anyway; a row left with fewer than two models is dissolved.
   Renaming sets every member to the new name.
+- **Every change is conditional on the rows it was built from.** The page sends, with every
+  merge, rename, unmerge, removal and Undo, `seen_rows`: each row it touches (the target, every
+  existing row picked, the row it lands in) with the members it showed. Under the save lock the
+  daemon saves nothing, and answers with a conflict, if any of those rows holds other members now
+  (namesakes included), if a named model is in a row not listed, or if the plan would move a model
+  the change does not name other than one joining or leaving the row named after it. So no change
+  can empty, split or dissolve a row through a member another device added. The page then reads
+  the rows again and says the row changed on another device. Per-model conditions were rejected:
+  an Undo that checked only its own models still dissolved a row another device had added to.
 - **Undo is exactly what the change did.** The answer (`UsageModelMerges`) carries, for every
   model whose row changed, its row before and after, computed and read under the same lock as the
-  save, rules' side effects included. Undo sends the inverse with an `expected` condition (each
-  model must still be where the change left it); if another device moved one since, nothing is
-  saved and the page says so. Diffing the page's own copy of the merges was rejected: that copy
-  can be older than the daemon's, and its Undo erased rows another device had made.
+  save, rules' side effects included. Undo sends the inverse, conditional on every row it touches
+  holding what the change left there. Diffing the page's own copy of the merges was rejected: that
+  copy can be older than the daemon's, and its Undo erased rows another device had made. A hide
+  answers the same way: `UsagePrices` in the answer to `SetHiddenUsageModels` carries `changed`,
+  the models that change actually hid or showed, and its Undo reverses only those, so a model
+  another device had hidden stays hidden.
 - **The daemon merges the report, and only when asked.** `GetUsage` takes an opt-in
   `merge_models`; with it, model groups and series count each member in its row, on the rows
   before any sum, so a merged row's tokens per second and first-token time are means over every
@@ -4906,8 +4917,10 @@ on its own. People wanted to count them as one row.
   other report keep exact ids, so nothing that matches a model id by name (prices, failover,
   limits) is surprised. The report echoes the merges it applied (`UsageReport.merged`), and the
   page labels rows, builds the merge dialog and takes every action's model ids from that one map,
-  so a row's name and members always describe the numbers in it. A report whose merges differ from
-  the prices' (another device changed them) makes the page read the prices again. Row actions are
+  so a row's name and members always describe the numbers in it. Ids are compared trimmed, as the
+  daemon keeps them, so one model never appears twice in the dialog. A report whose merges differ
+  from the prices' (another device changed them) makes the page read the prices again, and a merge
+  or rename dialog whose row changed while it was open closes and says so. Row actions are
   bound to the client their report came through: switching machines drops the report, ignores a
   read still on its way, and sends nothing a stale row offered.
 - **Totals and prices do not change.** Merging is a view: the stat strip and every total are the

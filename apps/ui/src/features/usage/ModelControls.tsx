@@ -30,7 +30,13 @@ import { errorWords } from "@/lib/client/errors";
 import { i18n } from "@/lib/i18n";
 import { dismissToast, pushToast } from "@/lib/toast";
 
-import { mergeInverse, onUsageClientReplaced, setModelMerges, setModelsHidden } from "./usageStore";
+import {
+  mergeInverse,
+  onUsageClientReplaced,
+  type SeenRows,
+  setModelMerges,
+  setModelsHidden,
+} from "./usageStore";
 
 /**
  * Hides or shows models and says so. Hiding offers Undo, since the row it was
@@ -60,6 +66,10 @@ export async function hideModels(
     return;
   }
   if (!hidden) return;
+  // Undo shows only what this hide hid, as the daemon said: a model another
+  // device hid before stays hidden. An older daemon does not say.
+  const undo = result.changed ?? models;
+  if (undo.length === 0) return;
   let stop = () => {};
   const id = pushToast({
     title:
@@ -71,7 +81,7 @@ export async function hideModels(
       label: i18n.t("usage:hidden.undo"),
       onClick: () => {
         stop();
-        void hideModels(models, false, result.generation);
+        void hideModels(undo, false, result.generation);
       },
     },
   });
@@ -91,28 +101,38 @@ export async function changeMerges(
     /** The client the rows it was chosen from were read through. */
     generation?: number;
     inline?: boolean;
-    /** Only if each model is still in this row (an Undo); see `setModelMerges`. */
-    expected?: Record<string, string | null>;
+    /** The rows the change was built from, as they were seen (see `setModelMerges`). */
+    seenRows?: SeenRows;
+    /** This change is an Undo: a refusal says nothing was undone. */
+    undoing?: boolean;
   } = {},
-): Promise<{ ok: true } | { ok: false; error: ProtoError | null }> {
+): Promise<{ ok: true } | { ok: false; error: ProtoError | null; changedElsewhere?: boolean }> {
   if (Object.keys(changes).length === 0) return { ok: true };
   const result = await setModelMerges(changes, {
     ...(options.generation === undefined ? {} : { generation: options.generation }),
-    ...(options.expected === undefined ? {} : { expected: options.expected }),
+    ...(options.seenRows === undefined ? {} : { seenRows: options.seenRows }),
   });
   if (!result.ok) {
     if (result.error && !options.inline) {
-      pushToast({
-        title: i18n.t(options.expected ? "usage:merge.undoFailed" : "usage:merge.failed"),
-        description: errorWords(result.error).message,
-        variant: "error",
-      });
+      pushToast(
+        result.changedElsewhere
+          ? {
+              title: i18n.t(options.undoing ? "usage:merge.undoFailed" : "usage:merge.failed"),
+              description: i18n.t("usage:merge.changedElsewhere"),
+              variant: "error",
+            }
+          : {
+              title: i18n.t(options.undoing ? "usage:merge.undoFailed" : "usage:merge.failed"),
+              description: errorWords(result.error).message,
+              variant: "error",
+            },
+      );
     }
     return result;
   }
   // Undo is exactly what this change did, as the daemon said, and only
-  // while the models are still where it left them.
-  const undo = mergeInverse(result.changed);
+  // while every row it touched still holds what it left there.
+  const undo = mergeInverse(result.changed, result.merged);
   if (done === null || Object.keys(undo.changes).length === 0) return { ok: true };
   let stop = () => {};
   const id = pushToast({
@@ -124,7 +144,8 @@ export async function changeMerges(
         stop();
         void changeMerges(undo.changes, null, {
           generation: result.generation,
-          expected: undo.expected,
+          seenRows: undo.seenRows,
+          undoing: true,
         });
       },
     },
@@ -138,7 +159,10 @@ export function unmergeRow(row: string, members: readonly string[], generation?:
   void changeMerges(
     Object.fromEntries(members.map((model) => [model, null])),
     i18n.t("usage:merge.unmerged", { row }),
-    generation === undefined ? {} : { generation },
+    {
+      ...(generation === undefined ? {} : { generation }),
+      seenRows: { [row.trim()]: members.map((model) => model.trim()).sort() },
+    },
   );
 }
 
@@ -156,17 +180,19 @@ export function removeFromRow(
 ): void {
   const left = members.filter((member) => member !== model);
   const changes: Array<[string, string | null]> = [[model, null]];
+  // The row as it was seen, and the row it is renamed to (none yet).
+  const seen: SeenRows = { [row.trim()]: members.map((member) => member.trim()).sort() };
   if (left.length < 2) {
     for (const member of left) changes.push([member, null]);
   } else if (model.trim() === row.trim()) {
     const name = left[0] ?? row;
     for (const member of left) changes.push([member, name]);
+    seen[name.trim()] = [];
   }
-  void changeMerges(
-    Object.fromEntries(changes),
-    i18n.t("usage:merge.removed", { model, row }),
-    generation === undefined ? {} : { generation },
-  );
+  void changeMerges(Object.fromEntries(changes), i18n.t("usage:merge.removed", { model, row }), {
+    ...(generation === undefined ? {} : { generation }),
+    seenRows: seen,
+  });
 }
 
 /**

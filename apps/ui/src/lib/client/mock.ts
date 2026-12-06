@@ -3539,37 +3539,40 @@ class MockDaemon {
       }
       case "set_hidden_usage_models": {
         const next = new Set(this.usageHiddenModels);
+        // Like the daemon, the answer names what this change actually changed.
+        const changed: string[] = [];
         for (const [model, hidden] of Object.entries(body.changes)) {
           const id = model.trim();
           if (!id) {
             this.err(frame.id, "invalid_request", "a model setting needs a model id", null);
             return;
           }
+          if (next.has(id) !== Boolean(hidden)) changed.push(id);
           if (hidden) next.add(id);
           else next.delete(id);
         }
         this.usageHiddenModels = next;
-        this.ok(frame.id, { type: "usage_prices", prices: this.usagePrices() });
+        this.ok(frame.id, {
+          type: "usage_prices",
+          prices: this.usagePrices(),
+          changed: [...new Set(changed)].sort(),
+        });
         return;
       }
       case "set_usage_model_merges": {
         const ran = this.ranModels();
         const current = effectiveModelMerges(this.usageModelMerges, ran);
-        for (const [model, row] of Object.entries(body.expected ?? {})) {
-          if ((current.get(model.trim()) ?? null) !== (row?.trim() ?? null)) {
-            this.err(
-              frame.id,
-              "invalid_request",
-              `${model.trim()} has moved to another row since; nothing was changed`,
-              null,
-            );
-            return;
-          }
-        }
         const planned = planModelMerges(current, body.changes, ran);
         if (typeof planned === "string") {
           this.err(frame.id, "invalid_request", planned, null);
           return;
+        }
+        if (body.seen_rows) {
+          const stale = checkSeenRows(current, planned, Object.keys(body.changes), body.seen_rows);
+          if (stale) {
+            this.err(frame.id, "conflict", stale, "Check the rows again and try once more");
+            return;
+          }
         }
         this.usageModelMerges = planned;
         const changed: Record<string, { before: string | null; after: string | null }> = {};
@@ -6782,6 +6785,42 @@ export function effectiveModelMerges(
     if (!saved.has(name) && ran.has(name)) merges.set(name, name);
   }
   return merges;
+}
+
+/**
+ * The daemon's condition on a merge change (rein-meter `check_seen_rows`):
+ * why it would refuse a change built from rows that changed since, or null.
+ */
+export function checkSeenRows(
+  current: ReadonlyMap<string, string>,
+  next: ReadonlyMap<string, string>,
+  named: readonly string[],
+  seen: Partial<Record<string, string[]>>,
+): string | null {
+  const changed = (row: string) =>
+    `the row ${row} changed on another device since; nothing was changed`;
+  const membersOf = (merges: ReadonlyMap<string, string>, row: string) =>
+    [...merges]
+      .filter(([, name]) => name === row)
+      .map(([model]) => model)
+      .sort();
+  for (const [row, members] of Object.entries(seen)) {
+    const want = [...new Set((members ?? []).map((model) => model.trim()))].sort();
+    if (membersOf(current, row.trim()).join("\n") !== want.join("\n")) return changed(row.trim());
+  }
+  const rows = new Set(Object.keys(seen).map((row) => row.trim()));
+  const ids = new Set(named.map((model) => model.trim()));
+  for (const model of ids) {
+    const row = current.get(model);
+    if (row !== undefined && !rows.has(row)) return changed(row);
+  }
+  for (const model of new Set([...current.keys(), ...next.keys()])) {
+    const before = current.get(model);
+    const after = next.get(model);
+    if (before === after || ids.has(model) || before === model || after === model) continue;
+    return changed(before ?? after ?? model);
+  }
+  return null;
 }
 
 /** Why an id or row name would be refused, as the daemon words it, or null. */

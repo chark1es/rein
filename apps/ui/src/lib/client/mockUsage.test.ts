@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import type { UsagePrices, UsageReport } from "@/gen";
 
-import { createMockTransport, effectiveModelMerges, planModelMerges } from "./mock";
+import { checkSeenRows, createMockTransport, effectiveModelMerges, planModelMerges } from "./mock";
 
 /** Sends one request to the demo daemon and returns its `Ok` body. */
 function harness() {
@@ -74,6 +74,45 @@ describe("merging models in the demo daemon", () => {
     ]);
     expect(effectiveModelMerges(saved, new Set(["opus"])).get("opus")).toBe("opus");
     expect(effectiveModelMerges(saved, new Set()).has("opus")).toBe(false);
+  });
+
+  it("refuses a change built from rows that changed, like the daemon", () => {
+    const plan = (current: Map<string, string>, changes: Record<string, string | null>) => {
+      const next = planModelMerges(current, changes, new Set());
+      if (typeof next === "string") throw new Error(next);
+      return next;
+    };
+    // A merged a and b into X; B then added c. A's Undo saw X as [a, b].
+    const now = new Map([
+      ["a", "X"],
+      ["b", "X"],
+      ["c", "X"],
+    ]);
+    const undo = { a: null, b: null };
+    expect(checkSeenRows(now, plan(now, undo), Object.keys(undo), { X: ["a", "b"] })).toMatch(
+      /changed on another device/,
+    );
+    // Built from what is there, the change goes through.
+    const rename = { a: "Y", b: "Y", c: "Y" };
+    expect(
+      checkSeenRows(now, plan(now, rename), Object.keys(rename), { X: ["a", "b", "c"], Y: [] }),
+    ).toBeNull();
+    // A model seen on its own that is in a row now is refused.
+    const lone = { c: "W", d: "W" };
+    expect(checkSeenRows(now, plan(now, lone), Object.keys(lone), { W: [] })).toMatch(
+      /changed on another device/,
+    );
+  });
+
+  it("names the models a hide actually hid", async () => {
+    const { request, close } = harness();
+    await request({ type: "set_hidden_usage_models", changes: { a: true } });
+    const answer = (await request({
+      type: "set_hidden_usage_models",
+      changes: { a: true, b: true },
+    })) as { changed?: string[] };
+    expect(answer.changed).toEqual(["b"]);
+    close();
   });
 
   it("merges the report only when asked, and keeps the totals", async () => {

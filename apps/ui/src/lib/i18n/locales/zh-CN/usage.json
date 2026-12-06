@@ -351,6 +351,7 @@
     "undo": "撤销",
     "failed": "无法更改合并的行",
     "undoFailed": "无法撤销此更改",
+    "changedElsewhere": "此行已在另一台设备上更改；请检查后重试。",
     "pricesFor": "{{row}} 中模型的价格"
   }
 }

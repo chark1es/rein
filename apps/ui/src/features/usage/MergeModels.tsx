@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { Button } from "@/components/ui/button";
@@ -16,9 +16,10 @@ import { Input } from "@/components/ui/input";
 import type { ProtoError } from "@/gen";
 import { errorWords } from "@/lib/client/errors";
 import { formatList, i18n } from "@/lib/i18n";
+import { pushToast } from "@/lib/toast";
 
 import { changeMerges } from "./ModelControls";
-import { type ModelMerges, mergedRows } from "./usageStore";
+import { type ModelMerges, mergedRows, rowMembers, seenRows } from "./usageStore";
 
 /** One choice in the merge list: a model on its own, or a row already merged. */
 export type MergeEntry = { key: string; name: string; members: string[] };
@@ -45,20 +46,32 @@ export function mergeEntries(
     name: row,
     members,
   }));
-  for (const model of new Set(models)) {
-    if (inRow.has(model) || rows.has(model) || model === "unknown") continue;
-    entries.push({ key: `model:${model}`, name: model, members: [model] });
-  }
+  // Ids as the daemon keeps them, trimmed: " a " and "a" are one model.
   const own = targetKey(target);
-  if (!entries.some((entry) => entry.key === own)) {
-    const members = target.members && target.members.length > 1 ? [...target.members] : null;
-    entries.push({ key: own, name: target.row, members: members ?? [target.row] });
+  const singles = new Set(models.map((model) => model.trim()));
+  if (own.startsWith("model:")) singles.add(target.row.trim());
+  for (const model of singles) {
+    if (!model || inRow.has(model) || rows.has(model) || model === "unknown") continue;
+    entries.push({ key: `model:${model}`, name: model, members: [model] });
   }
   return entries.sort((a, b) => a.name.localeCompare(b.name));
 }
 
 function targetKey(target: MergeTarget): string {
-  return target.members && target.members.length > 1 ? `row:${target.row}` : `model:${target.row}`;
+  const row = target.row.trim();
+  return target.members && target.members.length > 1 ? `row:${row}` : `model:${row}`;
+}
+
+/**
+ * What the dialog's row looks like in `merged`: a merged row's members, or
+ * the row a single model is in (none when on its own). It changing while the
+ * dialog is open means another device changed the row.
+ */
+function targetShape(merged: ModelMerges | undefined, target: MergeTarget): string {
+  if (target.members && target.members.length > 1) {
+    return rowMembers(merged, target.row).join("\n");
+  }
+  return merged?.[target.row.trim()] ?? "";
 }
 
 /**
@@ -92,6 +105,10 @@ export function MergeModelsDialog({
   const [name, setName] = useState("");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<ProtoError | null>(null);
+  // The daemon refused because a row changed on another device.
+  const [stale, setStale] = useState(false);
+  // The row as it was when the dialog opened.
+  const opened = useRef("");
   const listId = useId();
   const nameId = useId();
   const hintId = useId();
@@ -101,10 +118,29 @@ export function MergeModelsDialog({
     if (!open || !target) return;
     setChecked(new Set([targetKey(target)]));
     setFilter("");
-    setName(target.row);
+    setName(target.row.trim());
     setSaving(false);
     setError(null);
+    setStale(false);
+    opened.current =
+      target.members && target.members.length > 1
+        ? target.members
+            .map((model) => model.trim())
+            .sort()
+            .join("\n")
+        : "";
+    // Only when it opens: a later report says how the row changed.
   }, [open, target]);
+
+  // The row changed on another device while the dialog was open (a newer
+  // report arrived): what the person chose from is gone, so the dialog
+  // closes and says so instead of saving over it.
+  useEffect(() => {
+    if (!open || !target || saving) return;
+    if (targetShape(merged, target) === opened.current) return;
+    onOpenChange(false);
+    pushToast({ title: i18n.t("usage:merge.changedElsewhere") });
+  }, [open, target, merged, saving, onOpenChange]);
 
   const entries = useMemo(
     () => (target ? mergeEntries(models, merged, target) : []),
@@ -126,11 +162,12 @@ export function MergeModelsDialog({
   const suggestions = [
     ...new Set(selected.flatMap((entry) => [entry.name, ...entry.members])),
   ].sort();
-  const members = target?.members && target.members.length > 1 ? target.members : null;
+  // A rename moves the row's members as they are now, not as they were.
+  const members = target ? rowMembers(merged, target.row) : [];
   const ready =
     mode === "merge"
       ? picked.size >= 2 && trimmed !== ""
-      : members !== null && trimmed !== "" && trimmed !== target?.row;
+      : members.length > 1 && trimmed !== "" && trimmed !== target?.row.trim();
 
   const toggle = (key: string, on: boolean) =>
     setChecked((current) => {
@@ -142,15 +179,29 @@ export function MergeModelsDialog({
 
   const submit = async () => {
     if (!ready || saving || !target) return;
-    const ids = mode === "merge" ? [...picked] : [...(members ?? [])];
+    const ids = mode === "merge" ? [...picked] : members;
     const changes = Object.fromEntries(ids.map((model) => [model, trimmed]));
+    // The condition: every row this change is built from, as it is shown
+    // now, and the row it lands in (none yet, or one that already exists).
+    const rows =
+      mode === "merge"
+        ? selected.filter((entry) => entry.key.startsWith("row:")).map((entry) => entry.name)
+        : [target.row];
     setSaving(true);
     setError(null);
+    setStale(false);
     const done = mode === "merge" ? i18n.t("usage:merge.merged", { row: trimmed }) : null;
-    const result = await changeMerges(changes, done, { inline: true, generation });
+    const result = await changeMerges(changes, done, {
+      inline: true,
+      generation,
+      seenRows: seenRows(merged, [...rows, trimmed]),
+    });
     setSaving(false);
     if (result.ok) onOpenChange(false);
-    else if (result.error) setError(result.error);
+    else if (result.error) {
+      setError(result.error);
+      setStale(result.changedElsewhere === true);
+    }
   };
 
   const nameField = (
@@ -247,7 +298,7 @@ export function MergeModelsDialog({
           {nameField}
           {error ? (
             <p className="m-0 text-xs text-destructive" role="alert">
-              {errorWords(error).message}
+              {stale ? t("merge.changedElsewhere") : errorWords(error).message}
             </p>
           ) : mode === "merge" && picked.size < 2 ? (
             <p className="q-faint m-0 text-xs">{t("merge.pickTwo")}</p>

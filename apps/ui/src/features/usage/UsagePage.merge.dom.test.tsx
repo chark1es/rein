@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { UsagePrices, UsageReport, UsageTotals } from "@/gen";
@@ -13,6 +13,8 @@ const mock = vi.hoisted(() => ({
   },
   responses: {} as Record<string, unknown>,
   failing: new Set<string>(),
+  /** Requests refused because a row changed on another device. */
+  conflicting: new Set<string>(),
   requests: [] as Array<{ type: string; [key: string]: unknown }>,
 }));
 
@@ -23,6 +25,14 @@ vi.mock("@/lib/store/appStore", () => ({
     request: async (body: { type: string; [key: string]: unknown }) => {
       mock.requests.push(body);
       if (mock.failing.has(body.type)) throw new Error("opus is already merged into Opus");
+      if (mock.conflicting.has(body.type)) {
+        const { ReinRequestError } = await import("@/lib/client/errors");
+        throw new ReinRequestError({
+          code: "conflict",
+          message: "the row changed on another device since; nothing was changed",
+          hint: null,
+        });
+      }
       return mock.responses[body.type];
     },
   }),
@@ -45,7 +55,7 @@ vi.mock("@/lib/toast", () => ({
 }));
 
 const { UsagePage } = await import("./UsagePage");
-const { resetUsageStoreForTests, setGroupBy } = await import("./usageStore");
+const { loadUsage, resetUsageStoreForTests, setGroupBy } = await import("./usageStore");
 
 function totals(overrides: Partial<UsageTotals> = {}): UsageTotals {
   return {
@@ -116,6 +126,7 @@ beforeAll(installPopupStubs);
 beforeEach(() => {
   mock.app.connection.status = "online";
   mock.failing.clear();
+  mock.conflicting.clear();
   mock.requests = [];
   toasts.pushed = [];
   mock.responses = {
@@ -189,7 +200,11 @@ describe("a merged row", () => {
     openMenu(screen.getByRole("button", { name: `Actions for ${OPUS}` }));
     await pick("Unmerge");
     expect(merges()).toEqual([
-      { type: "set_usage_model_merges", changes: { [OPUS]: null, [PROXY]: null } },
+      {
+        type: "set_usage_model_merges",
+        changes: { [OPUS]: null, [PROXY]: null },
+        seen_rows: { [OPUS]: [OPUS, PROXY] },
+      },
     ]);
     // The report is read again: the daemon merges it.
     expect(mock.requests.filter((body) => body.type === "get_usage").length).toBeGreaterThan(1);
@@ -201,7 +216,7 @@ describe("a merged row", () => {
     expect(merges().at(-1)).toEqual({
       type: "set_usage_model_merges",
       changes: { [OPUS]: OPUS, [PROXY]: OPUS },
-      expected: { [OPUS]: null, [PROXY]: null },
+      seen_rows: { [OPUS]: [] },
     });
   });
 
@@ -226,7 +241,11 @@ describe("a merged row", () => {
     fireEvent.change(name, { target: { value: " Opus 5.5 " } });
     await act(async () => fireEvent.click(save));
     expect(merges()).toEqual([
-      { type: "set_usage_model_merges", changes: { [OPUS]: "Opus 5.5", [PROXY]: "Opus 5.5" } },
+      {
+        type: "set_usage_model_merges",
+        changes: { [OPUS]: "Opus 5.5", [PROXY]: "Opus 5.5" },
+        seen_rows: { [OPUS]: [OPUS, PROXY], "Opus 5.5": [] },
+      },
     ]);
     expect(screen.queryByRole("dialog", { name: "Rename row" })).toBeNull();
   });
@@ -244,7 +263,11 @@ describe("a merged row", () => {
     await pick(`Remove ${PROXY} from this row`);
     // A row of two is taken apart when one leaves.
     expect(merges()).toEqual([
-      { type: "set_usage_model_merges", changes: { [PROXY]: null, [OPUS]: null } },
+      {
+        type: "set_usage_model_merges",
+        changes: { [PROXY]: null, [OPUS]: null },
+        seen_rows: { [OPUS]: [OPUS, PROXY] },
+      },
     ]);
   });
 
@@ -285,6 +308,50 @@ describe("a merged row", () => {
       type: "set_hidden_usage_models",
       changes: { [OPUS]: false },
     });
+  });
+
+  it("shows again only what the daemon says this hide hid", async () => {
+    // Another device hid the Opus id; this page has not heard yet.
+    mock.responses.set_hidden_usage_models = {
+      type: "usage_prices",
+      prices: { ...prices, hidden: [OPUS, PROXY] },
+      changed: [PROXY],
+    };
+    render(<UsagePage />);
+    await screen.findAllByText(OPUS);
+    openMenu(screen.getByRole("button", { name: `Actions for ${OPUS}` }));
+    await pick("Hide from usage");
+    const toast = toasts.pushed.find((entry) => entry.title === `${OPUS} hidden`);
+    mock.responses.set_hidden_usage_models = {
+      type: "usage_prices",
+      prices: { ...prices, hidden: [OPUS] },
+      changed: [PROXY],
+    };
+    await act(async () => toast?.action?.onClick());
+    expect(mock.requests.filter((body) => body.type === "set_hidden_usage_models").at(-1)).toEqual({
+      type: "set_hidden_usage_models",
+      changes: { [PROXY]: false },
+    });
+  });
+
+  it("closes the rename when the row changes on another device while it is open", async () => {
+    render(<UsagePage />);
+    await screen.findAllByText(OPUS);
+    openMenu(screen.getByRole("button", { name: `Actions for ${OPUS}` }));
+    await pick("Rename…");
+    const dialog = await screen.findByRole("dialog", { name: "Rename row" });
+    fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "Opus 5.5" } });
+    // Another device adds the opencode id to the row; the next report says so.
+    mock.responses.get_usage = {
+      type: "usage_report",
+      report: { ...report, merged: { ...merged, [GO]: OPUS } },
+    };
+    await act(async () => loadUsage({ quiet: true }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Rename row" })).toBeNull());
+    expect(toasts.pushed.map((toast) => toast.title)).toContain(
+      "This row changed on another device; check it and try again.",
+    );
+    expect(merges()).toEqual([]);
   });
 
   it("stays while only some of its models are hidden", async () => {
@@ -331,7 +398,11 @@ describe("the merge dialog", () => {
     fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: OPUS } });
     await act(async () => fireEvent.click(merge));
     expect(merges()).toEqual([
-      { type: "set_usage_model_merges", changes: { [OPUS]: OPUS, [PROXY]: OPUS, [GO]: OPUS } },
+      {
+        type: "set_usage_model_merges",
+        changes: { [OPUS]: OPUS, [PROXY]: OPUS, [GO]: OPUS },
+        seen_rows: { [OPUS]: [OPUS, PROXY] },
+      },
     ]);
     expect(screen.queryByRole("dialog", { name: "Merge models" })).toBeNull();
     const toast = toasts.pushed.find((entry) => entry.title === `Merged into ${OPUS}`);
@@ -342,7 +413,7 @@ describe("the merge dialog", () => {
     expect(merges().at(-1)).toEqual({
       type: "set_usage_model_merges",
       changes: { [GO]: null },
-      expected: { [GO]: OPUS },
+      seen_rows: { [OPUS]: [OPUS, PROXY, GO] },
     });
   });
 
@@ -360,7 +431,11 @@ describe("the merge dialog", () => {
     expect(merge.hasAttribute("disabled")).toBe(false);
     await act(async () => fireEvent.click(merge));
     expect(merges()).toEqual([
-      { type: "set_usage_model_merges", changes: { [OPUS]: "Opus", [PROXY]: "Opus" } },
+      {
+        type: "set_usage_model_merges",
+        changes: { [OPUS]: "Opus", [PROXY]: "Opus" },
+        seen_rows: { [OPUS]: [OPUS, PROXY], Opus: [] },
+      },
     ]);
   });
 
@@ -378,6 +453,39 @@ describe("the merge dialog", () => {
     expect(mock.requests.filter((body) => body.type === "get_usage_prices").length).toBeGreaterThan(
       1,
     );
+  });
+
+  it("says in place when a row changed on another device before it was saved", async () => {
+    mock.conflicting.add("set_usage_model_merges");
+    const dialog = await openFrom(GO);
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: OPUS }));
+    await act(async () => fireEvent.click(within(dialog).getByRole("button", { name: "Merge" })));
+    expect(within(dialog).getByRole("alert").textContent).toBe(
+      "This row changed on another device; check it and try again.",
+    );
+    // The rows and merges are read again for the next try.
+    expect(mock.requests.filter((body) => body.type === "get_usage_prices").length).toBeGreaterThan(
+      1,
+    );
+  });
+
+  it("offers each model once, however the ledger spells it", async () => {
+    mock.responses.get_usage_prices = {
+      type: "usage_prices",
+      prices: {
+        ...prices,
+        models: [
+          ...prices.models,
+          { model: " gpt-6 ", builtin: null },
+          { model: ` ${PROXY}`, builtin: null },
+        ],
+      },
+    };
+    const dialog = await openFrom("gpt-6");
+    const names = within(dialog)
+      .getAllByRole("checkbox")
+      .map((box) => box.getAttribute("aria-label"));
+    expect(names).toEqual([OPUS, "gpt-6", GO]);
   });
 
   it("filters the list and shows the daemon's refusal in place", async () => {
@@ -437,7 +545,11 @@ describe("a merged row on a phone", () => {
     await pick(`Remove ${OPUS} from this row`);
     // The row's namesake leaves a row of two: the row is taken apart.
     expect(merges()).toEqual([
-      { type: "set_usage_model_merges", changes: { [OPUS]: null, [PROXY]: null } },
+      {
+        type: "set_usage_model_merges",
+        changes: { [OPUS]: null, [PROXY]: null },
+        seen_rows: { [OPUS]: [OPUS, PROXY] },
+      },
     ]);
   });
 });

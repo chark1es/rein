@@ -165,9 +165,14 @@ was named.
   `unknown` (turns with no model) is never merged or used as a name; a row may
   not be named after a model that is in another row; a model that ran under a
   row's name joins that row; a row left with fewer than two models is
-  dissolved. Renaming a row sets every member to the new name. `expected`
-  makes a change conditional: each named model must still be in that row (or
-  in none), or nothing is saved.
+  dissolved. Renaming a row sets every member to the new name.
+- **Condition.** `seen_rows` (each row the change was built from, with the
+  members the sender saw; empty: no such row) makes a change conditional.
+  Under the save lock the daemon refuses with a conflict, saving nothing, if
+  any of those rows holds other members now, if a named model is in a row not
+  listed, or if the change would move a model it does not name other than one
+  joining or leaving the row named after it. The Usage page sends it with
+  every change, an Undo included.
 - **Report.** Only a `GetUsage` with `merge_models: true` merges, and only its
   model groups and series. Rows are mapped before anything is summed, so a
   merged row's `tps` and `ttft_ms` are means over every member's turns, and
@@ -181,14 +186,18 @@ was named.
   from this row*. Its cost opens the price editor for every model. Merging and
   unmerging offer Undo, bound to the machine like a hide. Custom prices stay
   per exact id, and a "custom price" marker shows when any member has one.
-  Undo sends the inverse of what the daemon said changed, on condition the
-  models are still where the change left them; if another device moved one,
-  the page says nothing was undone. Rows, the merge dialog and every action
-  take their members from the report's `merged`; a report whose merges differ
-  from the prices' makes the page read the prices again, and switching
-  machines drops the report so no stale row acts on the new machine.
-  Hidden models are matched by exact id; a merged row is hidden only when
-  every member is, and hiding it hides only the members not hidden yet. An older daemon sends no `merged` and the page offers no
+  Undo sends the inverse of what the daemon said changed, on condition every
+  row it touches still holds what the change left there. When a row changed on
+  another device, the page reads the rows again and says so ("This row changed
+  on another device; check it and try again"); a merge or rename dialog whose
+  row changes while it is open closes the same way. Rows, the merge dialog and
+  every action take their members from the report's `merged`, with ids
+  compared trimmed; a report whose merges differ from the prices' makes the
+  page read the prices again, and switching machines drops the report so no
+  stale row acts on the new machine. Hidden models are matched by exact id; a
+  merged row is hidden only when every member is, and hiding it hides only the
+  members not hidden yet. The answer to a hide names the models it actually
+  hid (`changed`), and its Undo shows only those. An older daemon sends no `merged` and the page offers no
   merging. Account limits are never merged.
 
 ## Limits and resets

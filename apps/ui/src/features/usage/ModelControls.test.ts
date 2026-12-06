@@ -5,37 +5,42 @@ const clients = vi.hoisted(() => {
   /** Each machine's saved merges, as its daemon keeps them. */
   const saved: Record<string, Record<string, string>> = { a: {}, b: {} };
   const answer = (machine: string) =>
-    vi.fn(async (body: { type: string; changes?: Record<string, boolean | string | null> }) => {
-      const prices = {
-        overrides: {},
-        models: [],
-        editable: true,
-        hidden:
-          body.type === "set_hidden_usage_models"
-            ? Object.entries(body.changes ?? {})
-                .filter(([, hidden]) => hidden === true)
-                .map(([model]) => model)
-            : [],
-        merged: saved[machine] ?? {},
-        machine,
-      };
-      if (body.type !== "set_usage_model_merges") return { type: "usage_prices", prices };
-      // A merge answer says what changed, model by model, like the daemon.
-      const before = { ...(saved[machine] ?? {}) };
-      const after = { ...before };
-      for (const [model, row] of Object.entries(body.changes ?? {})) {
-        if (typeof row === "string") after[model] = row;
-        else delete after[model];
-      }
-      saved[machine] = after;
-      const changed: Record<string, { before: string | null; after: string | null }> = {};
-      for (const model of new Set([...Object.keys(before), ...Object.keys(after)])) {
-        if (before[model] !== after[model]) {
-          changed[model] = { before: before[model] ?? null, after: after[model] ?? null };
+    vi.fn(
+      async (body: {
+        type: string;
+        changes?: Record<string, boolean | string | null>;
+      }): Promise<Record<string, unknown>> => {
+        const prices = {
+          overrides: {},
+          models: [],
+          editable: true,
+          hidden:
+            body.type === "set_hidden_usage_models"
+              ? Object.entries(body.changes ?? {})
+                  .filter(([, hidden]) => hidden === true)
+                  .map(([model]) => model)
+              : [],
+          merged: saved[machine] ?? {},
+          machine,
+        };
+        if (body.type !== "set_usage_model_merges") return { type: "usage_prices", prices };
+        // A merge answer says what changed, model by model, like the daemon.
+        const before = { ...(saved[machine] ?? {}) };
+        const after = { ...before };
+        for (const [model, row] of Object.entries(body.changes ?? {})) {
+          if (typeof row === "string") after[model] = row;
+          else delete after[model];
         }
-      }
-      return { type: "usage_model_merges", prices: { ...prices, merged: after }, changed };
-    });
+        saved[machine] = after;
+        const changed: Record<string, { before: string | null; after: string | null }> = {};
+        for (const model of new Set([...Object.keys(before), ...Object.keys(after)])) {
+          if (before[model] !== after[model]) {
+            changed[model] = { before: before[model] ?? null, after: after[model] ?? null };
+          }
+        }
+        return { type: "usage_model_merges", prices: { ...prices, merged: after }, changed };
+      },
+    );
   const a = { request: answer("a"), onReady: () => () => undefined };
   const b = { request: answer("b"), onReady: () => () => undefined };
   return {
@@ -80,6 +85,7 @@ vi.mock("@/lib/toast", () => ({
 }));
 
 const { changeMerges, hideModels, removeFromRow, unmergeRow } = await import("./ModelControls");
+const { ReinRequestError } = await import("@/lib/client/errors");
 const { resetUsageStoreForTests, setModelsHidden, startUsageWatch, usageClientGeneration } =
   await import("./usageStore");
 
@@ -135,6 +141,33 @@ describe("Undo for a hidden model", () => {
     ]);
   });
 
+  it("shows again only what this hide hid, as the daemon said", async () => {
+    // Another device had already hidden team/model-a.
+    clients.a.request.mockResolvedValueOnce({
+      type: "usage_prices",
+      prices: { overrides: {}, models: [], editable: true, hidden: ["a", "b"] },
+      changed: ["b"],
+    });
+    await hideModels(["a", "b"], true, undefined, "Opus");
+    toasts.pushed[0]?.action?.onClick();
+    await vi.waitFor(() =>
+      expect(sent(clients.a).at(-1)).toEqual({
+        type: "set_hidden_usage_models",
+        changes: { b: false },
+      }),
+    );
+  });
+
+  it("offers no Undo when the hide hid nothing new", async () => {
+    clients.a.request.mockResolvedValueOnce({
+      type: "usage_prices",
+      prices: { overrides: {}, models: [], editable: true, hidden: ["a"] },
+      changed: [],
+    });
+    await hideModels(["a"], true);
+    expect(toasts.pushed).toEqual([]);
+  });
+
   it("sends nothing for a change bound to a client that was replaced", async () => {
     const generation = usageClientGeneration();
     switchTo(clients.b);
@@ -154,7 +187,7 @@ describe("Undo for a merge", () => {
       expect(sent(clients.a)).toContainEqual({
         type: "set_usage_model_merges",
         changes: { a: null, b: null },
-        expected: { a: "Opus", b: "Opus" },
+        seen_rows: { Opus: ["a", "b"] },
       }),
     );
     // Undo says nothing more; the rows simply come back.
@@ -170,7 +203,7 @@ describe("Undo for a merge", () => {
       expect(sent(clients.a).at(-1)).toEqual({
         type: "set_usage_model_merges",
         changes: { a: null, b: null },
-        expected: { a: "Opus", b: "Opus" },
+        seen_rows: { Opus: ["a", "b"] },
       }),
     );
     expect(clients.saved.a).toEqual({ c: "C", d: "C" });
@@ -178,11 +211,20 @@ describe("Undo for a merge", () => {
 
   it("says when its models moved since and nothing was undone", async () => {
     await changeMerges({ a: "Opus", b: "Opus" }, "Merged into Opus");
-    clients.a.request.mockRejectedValueOnce(new Error("a has moved to another row since"));
+    clients.a.request.mockRejectedValueOnce(
+      new ReinRequestError({
+        code: "conflict",
+        message: "the row Opus changed on another device since; nothing was changed",
+        hint: null,
+      }),
+    );
     toasts.pushed[0]?.action?.onClick();
     await vi.waitFor(() =>
       expect(toasts.pushed.map((toast) => toast.title)).toContain("Couldn't undo the change"),
     );
+    expect(toasts.pushed.at(-1)).toMatchObject({
+      description: "This row changed on another device; check it and try again.",
+    });
   });
 
   it("goes away with its machine, and never changes the one switched to", async () => {
@@ -217,6 +259,7 @@ describe("taking models out of a merged row", () => {
       expect(lastChange()).toEqual({
         type: "set_usage_model_merges",
         changes: { a: null, b: null, c: null },
+        seen_rows: { Opus: ["a", "b", "c"] },
       }),
     );
     await vi.waitFor(() =>
@@ -238,7 +281,11 @@ describe("taking models out of a merged row", () => {
   it("takes one model out and keeps the rest together", async () => {
     removeFromRow("Opus", ["a", "b", "c"], "b");
     await vi.waitFor(() =>
-      expect(lastChange()).toEqual({ type: "set_usage_model_merges", changes: { b: null } }),
+      expect(lastChange()).toEqual({
+        type: "set_usage_model_merges",
+        changes: { b: null },
+        seen_rows: { Opus: ["a", "b", "c"] },
+      }),
     );
   });
 
@@ -248,6 +295,7 @@ describe("taking models out of a merged row", () => {
       expect(lastChange()).toEqual({
         type: "set_usage_model_merges",
         changes: { a: null, b: "b", c: "b" },
+        seen_rows: { a: ["a", "b", "c"], b: [] },
       }),
     );
   });
@@ -258,6 +306,7 @@ describe("taking models out of a merged row", () => {
       expect(lastChange()).toEqual({
         type: "set_usage_model_merges",
         changes: { a: null, b: null },
+        seen_rows: { a: ["a", "b"] },
       }),
     );
   });
