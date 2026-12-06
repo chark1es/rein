@@ -2140,6 +2140,8 @@ class MockDaemon {
   private accountLimitsInterval: AccountLimitsInterval = "five_minutes";
   private usagePriceOverrides: Record<string, ModelPriceOverride> = {};
   private usageHiddenModels = new Set<string>();
+  /** Merged usage models: each member id to its row's name, as the daemon keeps them. */
+  private usageModelMerges = new Map<string, string>();
   /** Bumped on every re-arm, so only the latest background read pushes. */
   private accountLimitsPush = 0;
   private accountLimitsPushArmed = false;
@@ -2514,6 +2516,7 @@ class MockDaemon {
           account_limits: true,
           usage_prices: true,
           usage_hidden_models: true,
+          usage_model_merges: true,
         });
         return;
       case "list_hosts":
@@ -3546,6 +3549,17 @@ class MockDaemon {
           else next.delete(id);
         }
         this.usageHiddenModels = next;
+        this.ok(frame.id, { type: "usage_prices", prices: this.usagePrices() });
+        return;
+      }
+      case "set_usage_model_merges": {
+        const ran = new Set([...this.threads.values()].map((entry) => entry.summary.model));
+        const planned = planModelMerges(this.usageModelMerges, body.changes, ran);
+        if (typeof planned === "string") {
+          this.err(frame.id, "invalid_request", planned, null);
+          return;
+        }
+        this.usageModelMerges = planned;
         this.ok(frame.id, { type: "usage_prices", prices: this.usagePrices() });
         return;
       }
@@ -4983,6 +4997,7 @@ class MockDaemon {
     const models = new Set<string>(Object.keys(this.usagePriceOverrides));
     for (const thread of this.threads.values()) models.add(thread.summary.model);
     for (const model of this.usageHiddenModels) models.add(model);
+    for (const model of this.usageModelMerges.keys()) models.add(model);
     return {
       overrides: { ...this.usagePriceOverrides },
       models: [...models].sort().map((model) => ({
@@ -4998,6 +5013,7 @@ class MockDaemon {
       })),
       editable: true,
       hidden: [...this.usageHiddenModels].sort(),
+      merged: Object.fromEntries(this.usageModelMerges),
     };
   }
 
@@ -5013,13 +5029,17 @@ class MockDaemon {
       (_, index) => lastStart - (count - 1 - index) * span,
     );
 
+    const merge = body.merge_models === true;
     const keyOf = (thread: ThreadSummary, grouping: UsageGroupBy): string => {
       switch (grouping) {
         case "harness":
           // The daemon's ledger keys a harness by its slug ("claude-code").
           return thread.harness.replaceAll("_", "-");
         case "model":
-          return thread.model;
+          // Merged in the report, like the daemon, only when asked.
+          return merge
+            ? (this.usageModelMerges.get(thread.model.trim()) ?? thread.model)
+            : thread.model;
         case "machine":
           return thread.host;
         case "workspace":
@@ -5098,6 +5118,9 @@ class MockDaemon {
       buckets,
       series,
       groups: grouped,
+      ...(merge && this.usageModelMerges.size > 0
+        ? { merged: Object.fromEntries(this.usageModelMerges) }
+        : {}),
     };
   }
 
@@ -6710,3 +6733,44 @@ export function createMockTransport(scenario: string, attempt = 0): Transport {
 }
 
 export type { TurnStatus };
+
+/**
+ * The daemon's merge rules (rein-meter `plan_model_merges`), so the demo
+ * behaves like a real machine: ids and names trimmed and not blank,
+ * `unknown` never merged, no chains, a model that ran under a row's name
+ * joins it, and a row of fewer than two is dissolved. Returns the new
+ * merges, or why they were refused.
+ */
+export function planModelMerges(
+  current: ReadonlyMap<string, string>,
+  changes: Partial<Record<string, string | null>>,
+  ran: ReadonlySet<string>,
+): Map<string, string> | string {
+  const next = new Map(current);
+  for (const [rawModel, rawRow] of Object.entries(changes)) {
+    const model = rawModel.trim();
+    if (!model) return "a model setting needs a model id";
+    if (model === "unknown") return "turns with no model cannot be merged";
+    if (rawRow === null || rawRow === undefined) {
+      next.delete(model);
+      continue;
+    }
+    const row = rawRow.trim();
+    if (!row) return "a model setting needs a model id";
+    if (row === "unknown") return "turns with no model cannot be merged";
+    next.set(model, row);
+  }
+  for (const name of new Set(next.values())) {
+    const own = next.get(name);
+    if (own !== undefined && own !== name) {
+      return `${name} is already merged into ${own}; take it out of that row first`;
+    }
+    if (own === undefined && ran.has(name)) next.set(name, name);
+  }
+  const sizes = new Map<string, number>();
+  for (const row of next.values()) sizes.set(row, (sizes.get(row) ?? 0) + 1);
+  for (const [model, row] of next) {
+    if ((sizes.get(row) ?? 0) < 2) next.delete(model);
+  }
+  return next;
+}

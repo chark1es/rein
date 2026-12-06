@@ -1,0 +1,338 @@
+// @vitest-environment jsdom
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { UsagePrices, UsageReport, UsageTotals } from "@/gen";
+import { installPopupStubs } from "@/test/popups";
+
+const mock = vi.hoisted(() => ({
+  app: {
+    connection: { status: "online" as string },
+    ui: { selectedThreadId: null as string | null },
+    threads: {} as Record<string, unknown>,
+  },
+  responses: {} as Record<string, unknown>,
+  failing: new Set<string>(),
+  requests: [] as Array<{ type: string; [key: string]: unknown }>,
+}));
+
+vi.mock("@/lib/store/appStore", () => ({
+  useApp: (selector: (state: unknown) => unknown) => selector(mock.app),
+  getState: () => mock.app,
+  getClient: () => ({
+    request: async (body: { type: string; [key: string]: unknown }) => {
+      mock.requests.push(body);
+      if (mock.failing.has(body.type)) throw new Error("opus is already merged into Opus");
+      return mock.responses[body.type];
+    },
+  }),
+  navigate: vi.fn(),
+  applyResumeSchedule: vi.fn(),
+  applyLimitObservation: vi.fn(),
+}));
+
+vi.mock("@/lib/client/frames", () => ({ onUsageFrame: () => () => undefined }));
+
+const toasts = vi.hoisted(() => ({
+  pushed: [] as Array<{ title: string; action?: { onClick: () => void } }>,
+}));
+vi.mock("@/lib/toast", () => ({
+  pushToast: (input: { title: string; action?: { onClick: () => void } }) => {
+    toasts.pushed.push(input);
+    return "t";
+  },
+  dismissToast: () => undefined,
+}));
+
+const { UsagePage } = await import("./UsagePage");
+const { resetUsageStoreForTests, setGroupBy } = await import("./usageStore");
+
+function totals(overrides: Partial<UsageTotals> = {}): UsageTotals {
+  return {
+    input_tokens: 9_000,
+    output_tokens: 3_400,
+    cached_input_tokens: 0,
+    cached_creation_tokens: 0,
+    cost_micros: 1_250_000,
+    ttft_ms: 640,
+    tps: 42,
+    wall_ms: 200_000,
+    generation_ms: 100_000,
+    active_ms: 125_000,
+    idle_ms: 125_000,
+    runtime_ms: 250_000,
+    turns: 3,
+    ...overrides,
+  };
+}
+
+const OPUS = "claude-opus-5-5";
+const PROXY = "cliproxy/claude-opus-5-5";
+const GO = "opencode-go/claude-opus-5-5";
+const merged = { [OPUS]: OPUS, [PROXY]: OPUS };
+
+const point = { start: "2026-03-09T00:00:00Z", end: "2026-03-10T00:00:00Z", totals: totals() };
+
+/** The daemon's merged report: Opus and its proxy id as one row. */
+const report = {
+  scope: "global",
+  scope_id: null,
+  range: { since: null, until: null },
+  group_by: "model",
+  bucket: "day",
+  series_group_by: "model",
+  totals: totals(),
+  buckets: [point],
+  series: [
+    { key: OPUS, points: [point] },
+    { key: GO, points: [point] },
+    { key: "gpt-6", points: [point] },
+  ],
+  groups: [
+    { key: OPUS, totals: totals({ cost_micros: 3_000_000 }) },
+    { key: GO, totals: totals({ cost_micros: 20 }) },
+    { key: "gpt-6", totals: totals({ cost_micros: 10 }) },
+  ],
+  merged,
+} as UsageReport;
+
+const prices: UsagePrices = {
+  overrides: {
+    [PROXY]: {
+      input_per_million: 1_000_000,
+      output_per_million: 2_000_000,
+      cache_read_per_million: null,
+      cache_write_per_million: null,
+    },
+  },
+  models: [OPUS, PROXY, GO, "gpt-6"].sort().map((model) => ({ model, builtin: null })),
+  editable: true,
+  hidden: [],
+  merged,
+};
+
+beforeAll(installPopupStubs);
+
+beforeEach(() => {
+  mock.app.connection.status = "online";
+  mock.failing.clear();
+  mock.requests = [];
+  toasts.pushed = [];
+  mock.responses = {
+    get_usage: { type: "usage_report", report },
+    get_usage_prices: { type: "usage_prices", prices },
+    set_usage_model_merges: { type: "usage_prices", prices: { ...prices, merged: {} } },
+    set_hidden_usage_models: { type: "usage_prices", prices: { ...prices, hidden: [OPUS, PROXY] } },
+  };
+  resetUsageStoreForTests();
+  setGroupBy("model");
+});
+
+afterEach(cleanup);
+
+function openMenu(trigger: HTMLElement) {
+  fireEvent.pointerDown(trigger, { button: 0, ctrlKey: false, pointerType: "mouse" });
+  fireEvent.click(trigger);
+}
+
+const rowNames = () =>
+  [...document.querySelectorAll(".q-usage-tbl tbody .q-usage-key")].map((node) => node.textContent);
+
+/** The series the legend names, without their totals. */
+const legendKeys = () =>
+  [...document.querySelectorAll(".q-legend > span")]
+    .map((node) => node.textContent?.split(" ")[0] ?? "")
+    .sort();
+
+const merges = () => mock.requests.filter((body) => body.type === "set_usage_model_merges");
+
+async function pick(name: string) {
+  await act(async () => {
+    fireEvent.click(await screen.findByRole("menuitem", { name }));
+  });
+}
+
+describe("a merged row", () => {
+  it("is named once, says how many models it holds and lists them", async () => {
+    render(<UsagePage />);
+    await screen.findAllByText(OPUS);
+    expect(rowNames()).toEqual([OPUS, "gpt-6", GO]);
+    const count = screen.getByText("2 models", { exact: false });
+    expect(count.getAttribute("title")).toBe(`${OPUS}, ${PROXY}`);
+    // A member's custom price marks the row.
+    expect(screen.getAllByText("custom price")).toHaveLength(1);
+    // The page asks the daemon to merge the report it shows.
+    expect(mock.requests).toContainEqual(
+      expect.objectContaining({ type: "get_usage", merge_models: true }),
+    );
+  });
+
+  it("opens the price editor on every model from its cost", async () => {
+    render(<UsagePage />);
+    await screen.findAllByText(OPUS);
+    fireEvent.click(screen.getByRole("button", { name: `Prices for the models in ${OPUS}` }));
+    const dialog = await screen.findByRole("dialog", { name: "Model prices" });
+    // Opened unfiltered: no new row typed in for the merged row's name.
+    expect(within(dialog).queryByDisplayValue(OPUS)).toBeNull();
+  });
+
+  it("unmerges with Undo", async () => {
+    render(<UsagePage />);
+    await screen.findAllByText(OPUS);
+    openMenu(screen.getByRole("button", { name: `Actions for ${OPUS}` }));
+    await pick("Unmerge");
+    expect(merges()).toEqual([
+      { type: "set_usage_model_merges", changes: { [OPUS]: null, [PROXY]: null } },
+    ]);
+    // The report is read again: the daemon merges it.
+    expect(mock.requests.filter((body) => body.type === "get_usage").length).toBeGreaterThan(1);
+    const toast = toasts.pushed.find((entry) => entry.title === `${OPUS} unmerged`);
+    expect(toast?.action).toBeTruthy();
+    mock.responses.set_usage_model_merges = { type: "usage_prices", prices };
+    await act(async () => toast?.action?.onClick());
+    expect(merges().at(-1)).toEqual({
+      type: "set_usage_model_merges",
+      changes: { [OPUS]: OPUS, [PROXY]: OPUS },
+    });
+  });
+
+  it("renames every member at once", async () => {
+    mock.responses.set_usage_model_merges = {
+      type: "usage_prices",
+      prices: { ...prices, merged: { [OPUS]: "Opus 5.5", [PROXY]: "Opus 5.5" } },
+    };
+    render(<UsagePage />);
+    await screen.findAllByText(OPUS);
+    openMenu(screen.getByRole("button", { name: `Actions for ${OPUS}` }));
+    await pick("Rename…");
+    const dialog = await screen.findByRole("dialog", { name: "Rename row" });
+    const name = within(dialog).getByLabelText("Name");
+    const save = within(dialog).getByRole("button", { name: "Save" });
+    // The same name changes nothing.
+    expect(save.hasAttribute("disabled")).toBe(true);
+    fireEvent.change(name, { target: { value: " Opus 5.5 " } });
+    await act(async () => fireEvent.click(save));
+    expect(merges()).toEqual([
+      { type: "set_usage_model_merges", changes: { [OPUS]: "Opus 5.5", [PROXY]: "Opus 5.5" } },
+    ]);
+    expect(screen.queryByRole("dialog", { name: "Rename row" })).toBeNull();
+  });
+
+  it("takes one model out from its own actions", async () => {
+    render(<UsagePage />);
+    await screen.findAllByText(OPUS);
+    openMenu(screen.getByRole("button", { name: `Actions for ${OPUS}` }));
+    const member = await screen.findByRole("menuitem", {
+      name: `Actions for ${PROXY} in this row`,
+    });
+    openMenu(member);
+    // Prices stay per model: the member's own price is offered.
+    expect(await screen.findByRole("menuitem", { name: "Edit custom price…" })).toBeTruthy();
+    await pick(`Remove ${PROXY} from this row`);
+    // A row of two is taken apart when one leaves.
+    expect(merges()).toEqual([
+      { type: "set_usage_model_merges", changes: { [PROXY]: null, [OPUS]: null } },
+    ]);
+  });
+
+  it("hides every member at once, with one Undo", async () => {
+    render(<UsagePage />);
+    await screen.findAllByText(OPUS);
+    openMenu(screen.getByRole("button", { name: `Actions for ${OPUS}` }));
+    await pick("Hide from usage");
+    expect(mock.requests).toContainEqual({
+      type: "set_hidden_usage_models",
+      changes: { [OPUS]: true, [PROXY]: true },
+    });
+    expect(rowNames()).toEqual(["gpt-6", GO]);
+    expect(toasts.pushed.map((toast) => toast.title)).toContain(`${OPUS} hidden`);
+    expect(legendKeys()).toEqual(["gpt-6", GO].sort());
+  });
+
+  it("stays while only some of its models are hidden", async () => {
+    mock.responses.get_usage_prices = {
+      type: "usage_prices",
+      prices: { ...prices, hidden: [PROXY] },
+    };
+    render(<UsagePage />);
+    await screen.findAllByText(OPUS);
+    expect(rowNames()).toEqual([OPUS, "gpt-6", GO]);
+    expect(legendKeys()).toContain(OPUS);
+  });
+});
+
+describe("the merge dialog", () => {
+  async function openFrom(row: string) {
+    render(<UsagePage />);
+    await screen.findAllByText(row);
+    openMenu(screen.getByRole("button", { name: `Actions for ${row}` }));
+    await pick("Merge with…");
+    return screen.findByRole("dialog", { name: "Merge models" });
+  }
+
+  it("merges the row with a row already merged, named after one of its ids", async () => {
+    const after = { [OPUS]: OPUS, [PROXY]: OPUS, [GO]: OPUS };
+    mock.responses.set_usage_model_merges = {
+      type: "usage_prices",
+      prices: { ...prices, merged: after },
+    };
+    const dialog = await openFrom(GO);
+    const merge = within(dialog).getByRole("button", { name: "Merge" });
+    // Only the row it was opened from is ticked: one model is not a merge.
+    expect(within(dialog).getByRole("checkbox", { name: GO }).getAttribute("aria-checked")).toBe(
+      "true",
+    );
+    expect(merge.hasAttribute("disabled")).toBe(true);
+    expect(within(dialog).getByText("Pick at least two models.")).toBeTruthy();
+    // A merged row is one entry, not its members.
+    expect(within(dialog).queryByRole("checkbox", { name: PROXY })).toBeNull();
+    expect(within(dialog).getByLabelText("Name")).toHaveProperty("value", GO);
+
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: OPUS }));
+    fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: OPUS } });
+    await act(async () => fireEvent.click(merge));
+    expect(merges()).toEqual([
+      { type: "set_usage_model_merges", changes: { [OPUS]: OPUS, [PROXY]: OPUS, [GO]: OPUS } },
+    ]);
+    expect(screen.queryByRole("dialog", { name: "Merge models" })).toBeNull();
+    const toast = toasts.pushed.find((entry) => entry.title === `Merged into ${OPUS}`);
+    expect(toast?.action).toBeTruthy();
+    // Undo puts the opencode id back on its own and leaves the old row.
+    mock.responses.set_usage_model_merges = { type: "usage_prices", prices };
+    await act(async () => toast?.action?.onClick());
+    expect(merges().at(-1)).toEqual({ type: "set_usage_model_merges", changes: { [GO]: null } });
+  });
+
+  it("filters the list and shows the daemon's refusal in place", async () => {
+    mock.failing.add("set_usage_model_merges");
+    const dialog = await openFrom("gpt-6");
+    fireEvent.change(within(dialog).getByRole("searchbox", { name: "Filter models" }), {
+      target: { value: "opencode" },
+    });
+    expect(within(dialog).queryByRole("checkbox", { name: "gpt-6" })).toBeNull();
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: GO }));
+    await act(async () => fireEvent.click(within(dialog).getByRole("button", { name: "Merge" })));
+    expect(within(dialog).getByRole("alert").textContent).toContain("already merged");
+    expect(toasts.pushed).toEqual([]);
+    expect(screen.getByRole("dialog", { name: "Merge models" })).toBeTruthy();
+  });
+});
+
+describe("a daemon that predates merging", () => {
+  it("offers no merging and shows its rows as they are", async () => {
+    const { merged: _merged, ...older } = prices;
+    const { merged: _reportMerged, ...plain } = report;
+    mock.responses.get_usage_prices = { type: "usage_prices", prices: older };
+    mock.responses.get_usage = {
+      type: "usage_report",
+      report: { ...plain, groups: [...report.groups, { key: PROXY, totals: totals() }] },
+    };
+    render(<UsagePage />);
+    await screen.findAllByText(PROXY);
+    expect(screen.queryByText("2 models", { exact: false })).toBeNull();
+    openMenu(screen.getByRole("button", { name: `Actions for ${OPUS}` }));
+    expect(await screen.findByRole("menuitem", { name: "Set custom price…" })).toBeTruthy();
+    expect(screen.queryByRole("menuitem", { name: "Merge with…" })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: "Unmerge" })).toBeNull();
+  });
+});

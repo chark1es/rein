@@ -20,11 +20,12 @@ import { useIsPhone } from "@/hooks/use-media-query";
 import { useNow } from "@/hooks/use-now";
 import { harnessFromKey, harnessLabel, harnessSeed } from "@/lib/entities";
 import { absoluteDateTime, absoluteTime, formatCost, formatTokens } from "@/lib/format";
-import { formatNumber, i18n } from "@/lib/i18n";
+import { formatList, formatNumber, i18n } from "@/lib/i18n";
 import { navigate, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 
 import { AccountLimits, AccountLimitsChecked, AccountLimitsRemoteNote } from "./AccountLimits";
+import { MergeModelsDialog, type MergeTarget } from "./MergeModels";
 import { HiddenModelsNote, ModelRowMenu } from "./ModelControls";
 import {
   bucketLabel,
@@ -52,12 +53,15 @@ import {
 import {
   type ChartMetric,
   canHideModels,
+  canMergeModels,
   type GroupKey,
   getUsageState,
   hiddenModels,
+  isRowHidden,
   loadAccountLimitsIfStale,
   loadPrices,
   loadUsage,
+  mergedRows,
   type RunningTotals,
   refreshAccountLimits,
   refreshUsage,
@@ -350,12 +354,15 @@ function GroupName({
   share,
   color,
   custom,
+  members = null,
 }: {
   groupKey: string;
   groupBy: GroupKey;
   share: number;
   color: string;
   custom: boolean;
+  /** The models merged into this row, when it is a merged row. */
+  members?: readonly string[] | null;
 }) {
   const { t } = useTranslation("usage");
   const harness = groupBy === "harness" ? harnessFromKey(groupKey) : null;
@@ -370,9 +377,17 @@ function GroupName({
             size={14}
           />
         ) : null}
-        <span className={cn("q-usage-key", groupBy === "model" && "q-mono")} title={groupKey}>
+        <span
+          className={cn("q-usage-key", groupBy === "model" && "q-mono")}
+          title={members ? formatList(members, "unit") : groupKey}
+        >
           {groupLabel(groupKey, groupBy)}
         </span>
+        {members ? (
+          <span className="q-usage-count" title={formatList(members, "unit")}>
+            <span aria-hidden>·</span> {t("merge.count", { count: members.length })}
+          </span>
+        ) : null}
         {custom ? <span className="q-usage-tag">{t("breakdown.customPrice")}</span> : null}
       </span>
       {/* The share of the chart's metric, in the series colour the chart uses. */}
@@ -403,7 +418,18 @@ function Breakdown({
   const overrides = prices?.overrides;
   const hidden = useHiddenModels();
   const canHide = canHideModels(prices);
+  const canMerge = canMergeModels(prices);
   const byModel = groupBy === "model";
+  // Rows the daemon merged, as the report itself says: the members a row's
+  // numbers hold, even when the prices were read before a merge elsewhere.
+  const merged = useMemo(
+    () => (byModel ? mergedRows(report.merged) : new Map<string, string[]>()),
+    [byModel, report.merged],
+  );
+  const [merging, setMerging] = useState<{
+    target: MergeTarget;
+    mode: "merge" | "rename";
+  } | null>(null);
   // Any model the ledger names can be priced, including one first seen after
   // the prices were read; "unknown" stands for rows with no model at all,
   // which no price would match.
@@ -419,12 +445,22 @@ function Breakdown({
   );
   // Shares stay of the whole: a hidden model still counts in the totals.
   const whole = sorted.reduce((sum, group) => sum + totalsValue(group.totals, metric), 0);
-  const groups = byModel ? sorted.filter((group) => !hidden.has(group.key.trim())) : sorted;
+  const groups = byModel
+    ? sorted.filter((group) => !isRowHidden(group.key, merged.get(group.key), hidden))
+    : sorted;
   // A row menu when any row can have one: its price, or whether it is listed.
   // A row offers a price change only to a device that may make one; the
   // header's Prices button still opens the editor to read them.
   const editRow = prices?.editable ? onEditPrices : null;
-  const menus = byModel && (editRow !== null || canHide);
+  const menus = byModel && (editRow !== null || canHide || canMerge);
+  const openMerge = canMerge
+    ? (row: string) =>
+        setMerging({ target: { row, members: merged.get(row) ?? null }, mode: "merge" })
+    : null;
+  const openRename = canMerge
+    ? (row: string) =>
+        setMerging({ target: { row, members: merged.get(row) ?? null }, mode: "rename" })
+    : null;
   return (
     <div className="q-sec">
       <div className={cn("q-sec-h", phone && "justify-end")}>
@@ -468,8 +504,12 @@ function Breakdown({
           </thead>
           <tbody>
             {groups.map((group: UsageGroup, index) => {
+              const members = merged.get(group.key) ?? null;
+              // A merged row says so when any of its models has a custom price.
               const custom =
-                byModel && overrides !== undefined && Object.hasOwn(overrides, group.key);
+                byModel &&
+                overrides !== undefined &&
+                (members ?? [group.key]).some((model) => Object.hasOwn(overrides, model));
               return (
                 <tr key={group.key} className="hov">
                   <td>
@@ -479,6 +519,7 @@ function Breakdown({
                       share={whole > 0 ? (totalsValue(group.totals, metric) / whole) * 100 : 0}
                       color={seriesColor(group.key, order.get(group.key) ?? index)}
                       custom={custom}
+                      members={members}
                     />
                   </td>
                   <td className="r num" data-label={t("breakdown.tokens")}>
@@ -489,9 +530,18 @@ function Breakdown({
                       <button
                         type="button"
                         className={cn("q-usage-cost", group.totals.cost_micros <= 0 && "q-faint")}
-                        aria-label={t("prices.editFor", { model: group.key })}
-                        title={t("prices.editFor", { model: group.key })}
-                        onClick={() => editRow(group.key)}
+                        aria-label={
+                          members
+                            ? t("merge.pricesFor", { row: group.key })
+                            : t("prices.editFor", { model: group.key })
+                        }
+                        title={
+                          members
+                            ? t("merge.pricesFor", { row: group.key })
+                            : t("prices.editFor", { model: group.key })
+                        }
+                        // Prices stay per model, so a merged row opens them all.
+                        onClick={() => editRow(members ? null : group.key)}
                       >
                         {formatCost(group.totals.cost_micros)}
                       </button>
@@ -518,9 +568,12 @@ function Breakdown({
                       {priceable(group.key) ? (
                         <ModelRowMenu
                           model={group.key}
-                          custom={custom}
+                          members={members}
+                          overrides={overrides}
                           onEditPrice={editRow}
                           canHide={canHide}
+                          onMerge={openMerge}
+                          onRename={openRename}
                         />
                       ) : null}
                     </td>
@@ -532,6 +585,14 @@ function Breakdown({
         </table>
       )}
       {byModel ? <HiddenModelsNote hidden={[...hidden].sort()} canShow={canHide} /> : null}
+      <MergeModelsDialog
+        open={merging !== null}
+        target={merging?.target ?? null}
+        mode={merging?.mode ?? "merge"}
+        onOpenChange={(open) => {
+          if (!open) setMerging(null);
+        }}
+      />
     </div>
   );
 }
@@ -545,12 +606,19 @@ function useHiddenModels(): ReadonlySet<string> {
 
 /**
  * The report as the chart draws it: a series per hidden model is left out
- * when the chart is split by model. Totals keep them. Series colours follow
- * this report's order, so the chart, its legend and the table agree.
+ * when the chart is split by model, and a merged row's series only when every
+ * model in it is hidden. Totals keep them. Series colours follow this
+ * report's order, so the chart, its legend and the table agree.
  */
 export function visibleReport(report: UsageReport, hidden: ReadonlySet<string>): UsageReport {
   if (report.series_group_by !== "model" || hidden.size === 0) return report;
-  return { ...report, series: report.series.filter((series) => !hidden.has(series.key.trim())) };
+  const merged = mergedRows(report.merged);
+  return {
+    ...report,
+    series: report.series.filter(
+      (series) => !isRowHidden(series.key, merged.get(series.key), hidden),
+    ),
+  };
 }
 
 function useVisibleReport(report: UsageReport | null): UsageReport | null {

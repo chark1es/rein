@@ -53,6 +53,11 @@ const USAGE_HIDDEN_MODEL_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set(
   "set_hidden_usage_models",
 ]);
 
+/** Requests only a daemon that reports `hello.usage_model_merges` understands. */
+const USAGE_MODEL_MERGE_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set([
+  "set_usage_model_merges",
+]);
+
 type ResponseOfRest<T extends ClientRequest["type"]> = T extends "hello" | "list_harness_models"
   ? Extract<ResponseBody, { type: T extends "hello" ? "hello" : "harness_models" }>
   : T extends "subscribe"
@@ -427,7 +432,11 @@ export type ResponseOf<T extends ClientRequest["type"]> = T extends "list_worktr
               ? Extract<ResponseBody, { type: "git_settings" }>
               : T extends "get_account_limits_settings" | "set_account_limits_settings"
                 ? Extract<ResponseBody, { type: "account_limits_settings" }>
-                : T extends "get_usage_prices" | "set_usage_prices" | "set_hidden_usage_models"
+                : T extends
+                      | "get_usage_prices"
+                      | "set_usage_prices"
+                      | "set_hidden_usage_models"
+                      | "set_usage_model_merges"
                   ? Extract<ResponseBody, { type: "usage_prices" }>
                   : T extends "get_agent_alert_settings" | "set_agent_alert_settings"
                     ? Extract<ResponseBody, { type: "agent_alert_settings" }>
@@ -633,6 +642,8 @@ export class ReinClient {
   private usagePricesSupported = false;
   /** Whether the daemon keeps hidden usage models (`hello.usage_hidden_models`). */
   private usageHiddenModelsSupported = false;
+  /** Whether the daemon merges usage models (`hello.usage_model_merges`). */
+  private usageModelMergesSupported = false;
   private snapshot: ConnectionSnapshot;
   private readonly transportFactory: (context: {
     url: string;
@@ -792,6 +803,9 @@ export class ReinClient {
     }
     if (USAGE_HIDDEN_MODEL_REQUESTS.has(body.type) && !this.usageHiddenModelsSupported) {
       throw new ReinRequestError(clientProto("unsupported", "usageHiddenModelsUnsupported"));
+    }
+    if (USAGE_MODEL_MERGE_REQUESTS.has(body.type) && !this.usageModelMergesSupported) {
+      throw new ReinRequestError(clientProto("unsupported", "usageModelMergesUnsupported"));
     }
     try {
       return await this.dispatch(body, { timeoutMs: Math.max(1, deadline - Date.now()) });
@@ -972,6 +986,7 @@ export class ReinClient {
       this.accountLimitsSupported = hello.account_limits ?? false;
       this.usagePricesSupported = hello.usage_prices ?? false;
       this.usageHiddenModelsSupported = hello.usage_hidden_models ?? false;
+      this.usageModelMergesSupported = hello.usage_model_merges ?? false;
 
       const reconnected = this.everReady;
       this.everReady = true;

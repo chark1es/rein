@@ -3,15 +3,25 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 /** Two machines' clients; switching machines replaces the one in use. */
 const clients = vi.hoisted(() => {
   const answer = (machine: string) =>
-    vi.fn(async (body: { type: string; changes?: Record<string, boolean> }) => ({
+    vi.fn(async (body: { type: string; changes?: Record<string, boolean | string | null> }) => ({
       type: "usage_prices",
       prices: {
         overrides: {},
         models: [],
         editable: true,
-        hidden: Object.entries(body.changes ?? {})
-          .filter(([, hidden]) => hidden)
-          .map(([model]) => model),
+        hidden:
+          body.type === "set_hidden_usage_models"
+            ? Object.entries(body.changes ?? {})
+                .filter(([, hidden]) => hidden === true)
+                .map(([model]) => model)
+            : [],
+        // A merge answer keeps exactly the models it was told to merge.
+        merged:
+          body.type === "set_usage_model_merges"
+            ? Object.fromEntries(
+                Object.entries(body.changes ?? {}).filter(([, row]) => typeof row === "string"),
+              )
+            : {},
         machine,
       },
     }));
@@ -57,9 +67,14 @@ vi.mock("@/lib/toast", () => ({
   },
 }));
 
-const { hideModels } = await import("./ModelControls");
-const { resetUsageStoreForTests, setModelsHidden, startUsageWatch, usageClientGeneration } =
-  await import("./usageStore");
+const { changeMerges, hideModels, removeFromRow, unmergeRow } = await import("./ModelControls");
+const {
+  loadPrices,
+  resetUsageStoreForTests,
+  setModelsHidden,
+  startUsageWatch,
+  usageClientGeneration,
+} = await import("./usageStore");
 
 startUsageWatch();
 
@@ -79,7 +94,9 @@ beforeEach(() => {
 });
 
 const sent = (client: typeof clients.a) =>
-  client.request.mock.calls.map(([body]) => body).filter((body) => body.type !== "get_usage");
+  client.request.mock.calls
+    .map(([body]) => body)
+    .filter((body) => body.type !== "get_usage" && body.type !== "get_usage_prices");
 
 describe("Undo for a hidden model", () => {
   it("shows the model again on the machine it was hidden on", async () => {
@@ -115,5 +132,98 @@ describe("Undo for a hidden model", () => {
     const result = await setModelsHidden({ "team/model-x": false }, { generation });
     expect(result).toEqual({ ok: false, error: null });
     expect(sent(clients.b)).toEqual([]);
+  });
+});
+
+describe("Undo for a merge", () => {
+  it("puts the models back on the machine they were merged on", async () => {
+    await changeMerges({ a: "Opus", b: "Opus" }, "Merged into Opus");
+    expect(toasts.pushed.map((toast) => toast.title)).toEqual(["Merged into Opus"]);
+    toasts.pushed[0]?.action?.onClick();
+    await vi.waitFor(() =>
+      expect(sent(clients.a)).toContainEqual({
+        type: "set_usage_model_merges",
+        changes: { a: null, b: null },
+      }),
+    );
+    // Undo says nothing more; the rows simply come back.
+    expect(toasts.pushed).toHaveLength(1);
+  });
+
+  it("goes away with its machine, and never changes the one switched to", async () => {
+    await changeMerges({ a: "Opus", b: "Opus" }, "Merged into Opus");
+    switchTo(clients.b);
+    expect(toasts.dismissed).toEqual(["toast-1"]);
+    toasts.pushed[0]?.action?.onClick();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(sent(clients.b)).toEqual([]);
+  });
+
+  it("toasts a refusal unless the dialog shows it itself", async () => {
+    clients.a.request.mockRejectedValueOnce(new Error("refused"));
+    const toasted = await changeMerges({ a: "x", b: "x" }, "Merged into x");
+    expect(toasted.ok).toBe(false);
+    expect(toasts.pushed.map((toast) => toast.title)).toEqual(["Couldn't change the merged rows"]);
+    clients.a.request.mockRejectedValueOnce(new Error("refused"));
+    const inline = await changeMerges({ a: "x", b: "x" }, "Merged into x", { inline: true });
+    expect(inline.ok).toBe(false);
+    expect(toasts.pushed).toHaveLength(1);
+  });
+});
+
+describe("taking models out of a merged row", () => {
+  const lastChange = () => sent(clients.a).at(-1);
+
+  it("takes the whole row apart on Unmerge", async () => {
+    clients.a.request.mockResolvedValueOnce({
+      type: "usage_prices",
+      prices: {
+        overrides: {},
+        models: [],
+        editable: true,
+        hidden: [],
+        merged: { a: "Opus", b: "Opus", c: "Opus" },
+        machine: "a",
+      },
+    });
+    await loadPrices();
+    unmergeRow("Opus", ["a", "b", "c"]);
+    await vi.waitFor(() =>
+      expect(lastChange()).toEqual({
+        type: "set_usage_model_merges",
+        changes: { a: null, b: null, c: null },
+      }),
+    );
+    await vi.waitFor(() =>
+      expect(toasts.pushed.map((toast) => toast.title)).toEqual(["Opus unmerged"]),
+    );
+  });
+
+  it("takes one model out and keeps the rest together", async () => {
+    removeFromRow("Opus", ["a", "b", "c"], "b");
+    await vi.waitFor(() =>
+      expect(lastChange()).toEqual({ type: "set_usage_model_merges", changes: { b: null } }),
+    );
+  });
+
+  it("renames a row whose namesake leaves, so the daemon does not put it back", async () => {
+    removeFromRow("a", ["a", "b", "c"], "a");
+    await vi.waitFor(() =>
+      expect(lastChange()).toEqual({
+        type: "set_usage_model_merges",
+        changes: { a: null, b: "b", c: "b" },
+      }),
+    );
+  });
+
+  it("takes a row of two apart when one leaves", async () => {
+    removeFromRow("a", ["a", "b"], "a");
+    await vi.waitFor(() =>
+      expect(lastChange()).toEqual({
+        type: "set_usage_model_merges",
+        changes: { a: null, b: null },
+      }),
+    );
   });
 });
