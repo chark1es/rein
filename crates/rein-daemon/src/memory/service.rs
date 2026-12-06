@@ -114,6 +114,9 @@ pub struct OutsideContext {
 /// received.
 type SessionSent = (String, HashSet<(MemoryId, u32)>);
 
+/// A test hook run inside a pre-send check.
+type CheckHook = Box<dyn FnOnce(&MemoryService) + Send>;
+
 #[derive(Default)]
 struct Counters {
     injected: AtomicU64,
@@ -167,7 +170,7 @@ pub struct MemoryService {
     budget_ms: AtomicU64,
     /// Test hook: runs inside the next pre-send check of a prompt's block,
     /// while its git probe is answering. Production never sets it.
-    test_during_prompt_check: Mutex<Option<Box<dyn FnOnce(&MemoryService) + Send>>>,
+    test_during_prompt_check: Mutex<Option<CheckHook>>,
 }
 
 /// The "memory is off" refusal.
