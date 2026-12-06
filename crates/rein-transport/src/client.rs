@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::{SinkExt, StreamExt};
-use rein_protocol::{TransportPathKind, TransportStatus};
+use rein_protocol::{TransportPathKind, TransportSessionState, TransportStatus};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
@@ -330,6 +330,13 @@ async fn supervise(
                 match result {
                     Ok(effects) => {
                         open = apply(effects, &mut tasks, session_id, &path_tx, &events).await;
+                        // The supervisor keeps a sender for re-dials, so the
+                        // event channel never closes on its own. An offline
+                        // engine (every path failed before a session existed,
+                        // or the session ended) re-dials nothing: stop.
+                        if engine.state() == TransportSessionState::Offline {
+                            open = false;
+                        }
                     }
                     Err(error) => {
                         let _ = events
@@ -370,7 +377,8 @@ async fn supervise(
             }
             _ = interval.tick() => {
                 let effects = engine.tick(now());
-                open = apply(effects, &mut tasks, session_id, &path_tx, &events).await;
+                open = apply(effects, &mut tasks, session_id, &path_tx, &events).await
+                    && engine.state() != TransportSessionState::Offline;
             }
         }
     }

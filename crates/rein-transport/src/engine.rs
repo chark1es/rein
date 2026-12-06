@@ -668,6 +668,11 @@ impl TransportEngine {
         });
     }
 
+    /// The session state alone, without building a full status.
+    pub fn state(&self) -> TransportSessionState {
+        self.session_state()
+    }
+
     /// A snapshot for the UI.
     pub fn status(&self) -> TransportStatus {
         self.build_status(false, None)
