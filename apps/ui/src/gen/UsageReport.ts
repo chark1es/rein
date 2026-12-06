@@ -51,4 +51,11 @@ series: Array<UsageSeries>,
 /**
  * Breakdowns, sorted by key.
  */
-groups: Array<UsageGroup>, };
+groups: Array<UsageGroup>, 
+/**
+ * The model merges this report applied, member model id to the name of
+ * the row it was counted in, so a page labels each merged row with the
+ * members its numbers hold. Empty unless the query asked for
+ * `merge_models`, and from a daemon that predates merging.
+ */
+merged?: { [key in string]?: string }, };

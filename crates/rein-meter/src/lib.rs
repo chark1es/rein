@@ -20,12 +20,15 @@ mod price;
 mod report;
 mod schedule;
 
-pub use hub::{MAX_PRICE_MODEL_LEN, MAX_PRICE_PER_MILLION, MeterHub, PriceError, TurnContext};
+pub use hub::{
+    HiddenSave, MAX_PRICE_MODEL_LEN, MAX_PRICE_PER_MILLION, MergeDelta, MeterHub, PriceError,
+    SeenRows, TurnContext, check_plan_moves_only_named, check_seen_rows, effective_merges,
+};
 pub use ledger::{MeterStore, StoreError, UsageFilter, UsageRow};
 pub use limits::{LimitHit, LimitRecord};
 pub use math::{LiveSnapshot, MeteredTurn, TurnMeter};
 pub use price::{CUSTOM_PRICE_TABLE, CostEstimate, ModelPrice, PROXY_INPUT_PER_OUTPUT, PriceTable};
-pub use report::{ReportQuery, build_report, counted_rows};
+pub use report::{ModelMerges, ReportQuery, build_merged_report, build_report, counted_rows};
 pub use schedule::{SchedulePlan, is_due, plan_resume};
 
 /// Crate name, used by skeleton tests and startup diagnostics.

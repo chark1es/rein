@@ -25,6 +25,7 @@ pub(super) fn matches(request: &ClientRequest) -> bool {
             | ClientRequest::GetUsagePrices
             | ClientRequest::SetUsagePrices { .. }
             | ClientRequest::SetHiddenUsageModels { .. }
+            | ClientRequest::SetUsageModelMerges { .. }
     )
 }
 
@@ -42,6 +43,7 @@ pub(super) async fn handle(
             bucket,
             series_group_by,
             include_children,
+            merge_models,
         } => {
             if matches!(scope, UsageScope::Thread | UsageScope::Workspace) && scope_id.is_none() {
                 Err(ProtoError::new(
@@ -60,6 +62,7 @@ pub(super) async fn handle(
                         bucket,
                         series_group_by,
                         include_children,
+                        merge_models,
                     })
                     .await
                     .map(|report| ResponseBody::UsageReport { report })
@@ -129,7 +132,11 @@ pub(super) async fn handle(
                 .manager
                 .usage_prices(editable)
                 .await
-                .map(|prices| ResponseBody::UsagePrices { prices })
+                .map(|prices| ResponseBody::UsagePrices {
+                    prices,
+                    changed: None,
+                    mark: None,
+                })
                 .map_err(crate::threads::ManagerError::into_proto)
         }
         ClientRequest::SetUsagePrices { changes } => conn
@@ -137,14 +144,33 @@ pub(super) async fn handle(
             .manager
             .set_usage_prices(changes)
             .await
-            .map(|prices| ResponseBody::UsagePrices { prices })
+            .map(|prices| ResponseBody::UsagePrices {
+                prices,
+                changed: None,
+                mark: None,
+            })
             .map_err(crate::threads::ManagerError::into_proto),
-        ClientRequest::SetHiddenUsageModels { changes } => conn
+        ClientRequest::SetHiddenUsageModels {
+            changes,
+            hidden_by,
+            seen_rows,
+        } => conn
             .state
             .manager
-            .set_hidden_usage_models(changes)
+            .set_hidden_usage_models(changes, hidden_by, seen_rows)
             .await
-            .map(|prices| ResponseBody::UsagePrices { prices })
+            .map(|saved| ResponseBody::UsagePrices {
+                prices: saved.prices,
+                changed: Some(saved.changed.into_iter().collect()),
+                mark: saved.mark,
+            })
+            .map_err(crate::threads::ManagerError::into_proto),
+        ClientRequest::SetUsageModelMerges { changes, seen_rows } => conn
+            .state
+            .manager
+            .set_usage_model_merges(changes, seen_rows)
+            .await
+            .map(|(prices, changed)| ResponseBody::UsageModelMerges { prices, changed })
             .map_err(crate::threads::ManagerError::into_proto),
         other => Err(crate::server::not_implemented(&other)),
     }

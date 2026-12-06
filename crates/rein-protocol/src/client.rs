@@ -1086,6 +1086,13 @@ pub enum ClientRequest {
         /// every child's turns; without it only the thread's own rows count.
         #[serde(default)]
         include_children: bool,
+        /// Count a model merged with others (`SetUsageModelMerges`) in its
+        /// merged row, for model groups and series. Only the Usage page asks;
+        /// every other report keeps exact model ids. An older daemon ignores
+        /// it and reports exact ids.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        merge_models: bool,
     },
     /// Devices that paired through a typed code and still await a human
     /// comparing the short authentication string with the new device's screen.
@@ -1185,6 +1192,52 @@ pub enum ClientRequest {
     SetHiddenUsageModels {
         /// Model id to `true` to hide it or `false` to show it again.
         changes: std::collections::BTreeMap<String, bool>,
+        /// Undoing a hide: the `mark` its answer gave. Every model named must
+        /// be shown (`false`) and still be hidden by that hide; when one was
+        /// shown or hidden again since (by any device), nothing is saved and
+        /// the answer is a conflict. An older daemon ignores it.
+        #[serde(default)]
+        #[ts(optional, as = "Option<String>")]
+        hidden_by: Option<String>,
+        /// The merged rows this change was chosen from, as for
+        /// `SetUsageModelMerges`: each row's name to the members the sender
+        /// saw in it. When one holds other members now, or a named model is
+        /// in a row not listed, nothing is saved and the answer is a
+        /// conflict. The Usage page sends it when it hides a merged row.
+        #[serde(default)]
+        #[ts(
+            optional,
+            as = "Option<std::collections::BTreeMap<String, Vec<String>>>"
+        )]
+        seen_rows: Option<std::collections::BTreeMap<String, Vec<String>>>,
+    },
+    /// Merge models into one row of the Usage page's "By model" list, or take
+    /// them out again. Merging is only a view: totals and custom prices stay
+    /// per exact model id. Models not named keep their setting; a row left
+    /// with fewer than two models is dissolved. Renaming a row sets every
+    /// member to the new name.
+    ///
+    /// Answered with [`crate::ResponseBody::UsageModelMerges`]: the saved
+    /// settings and exactly what changed, so the change can be undone. Only a
+    /// daemon that reports `hello.usage_model_merges` understands it.
+    SetUsageModelMerges {
+        /// Model id to the name of the row it joins, or `None` to take it out.
+        changes: std::collections::BTreeMap<String, Option<String>>,
+        /// The rows this change was built from: each row's name to the
+        /// members the sender saw in it (empty: no such row). With it the
+        /// daemon saves nothing, and answers with a conflict, when any of
+        /// those rows holds other members now or a named model is in a row
+        /// not listed here (both checked before any rule), or when the
+        /// planned change would move a model it does not name. The only
+        /// model that may move unnamed is a row's namesake leaving as its row
+        /// dissolves; a namesake that would join the row must be named.
+        /// The Usage page sends it with every change, an Undo included.
+        #[serde(default)]
+        #[ts(
+            optional,
+            as = "Option<std::collections::BTreeMap<String, Vec<String>>>"
+        )]
+        seen_rows: Option<std::collections::BTreeMap<String, Vec<String>>>,
     },
     /// List persisted auto-resume schedules and limit history.
     ListResets,
@@ -2342,6 +2395,7 @@ impl ClientRequest {
             | Self::SetAccountLimitsSettings { .. }
             | Self::SetUsagePrices { .. }
             | Self::SetHiddenUsageModels { .. }
+            | Self::SetUsageModelMerges { .. }
             | Self::AddTextGenerator { .. }
             | Self::UpdateTextGenerator { .. }
             | Self::RemoveTextGenerator { .. }

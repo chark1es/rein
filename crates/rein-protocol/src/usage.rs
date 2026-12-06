@@ -166,6 +166,13 @@ pub struct UsageReport {
     pub series: Vec<UsageSeries>,
     /// Breakdowns, sorted by key.
     pub groups: Vec<UsageGroup>,
+    /// The model merges this report applied, member model id to the name of
+    /// the row it was counted in, so a page labels each merged row with the
+    /// members its numbers hold. Empty unless the query asked for
+    /// `merge_models`, and from a daemon that predates merging.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    #[ts(optional, as = "Option<std::collections::BTreeMap<String, String>>")]
+    pub merged: std::collections::BTreeMap<String, String>,
 }
 
 /// Where a row's cost number came from.
@@ -583,6 +590,13 @@ pub struct UsagePriceModel {
     pub model: String,
     /// What the built-in table charges for it, when it knows the model.
     pub builtin: Option<ModelPriceOverride>,
+    /// Whether the ledger has turns for it (its id trimmed), as opposed to a
+    /// model listed only for its custom price, hidden or merged setting. The
+    /// merge rules join only a model that ran to a row named after it.
+    /// `false` from a daemon that predates it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub ran: bool,
 }
 
 /// This machine's custom model prices.
@@ -590,7 +604,8 @@ pub struct UsagePriceModel {
 pub struct UsagePrices {
     /// Custom prices, keyed by model id.
     pub overrides: std::collections::BTreeMap<String, ModelPriceOverride>,
-    /// Models that ran here, have a custom price or are hidden, sorted by id.
+    /// Models that ran here, have a custom price, are hidden or are merged,
+    /// sorted by id.
     pub models: Vec<UsagePriceModel>,
     /// Whether this connection may change the prices (it holds `admin`).
     pub editable: bool,
@@ -599,6 +614,22 @@ pub struct UsagePrices {
     #[serde(default)]
     #[ts(optional, as = "Option<Vec<String>>")]
     pub hidden: std::collections::BTreeSet<String>,
+    /// Models merged into one row of the Usage page's "By model" list: each
+    /// member model id to its row's name (a member's own id or a name the
+    /// person chose). Merging is only a view: totals and prices stay per
+    /// exact model id. Absent from a daemon that predates merging.
+    #[serde(default)]
+    #[ts(optional, as = "Option<std::collections::BTreeMap<String, String>>")]
+    pub merged: std::collections::BTreeMap<String, String>,
+}
+
+/// What one merge change did to one model's row.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ModelMergeChange {
+    /// The row it was counted in before, or `None` when it was in none.
+    pub before: Option<String>,
+    /// The row it is counted in now, or `None` when it is in none.
+    pub after: Option<String>,
 }
 
 /// This machine's account-limit settings.
@@ -1139,6 +1170,95 @@ mod tests {
         )
         .expect("set");
         assert_eq!(set.required_scope(), crate::connect::PairScope::Admin);
+    }
+
+    #[test]
+    fn usage_prices_and_reports_from_an_older_daemon_merge_nothing() {
+        let prices: UsagePrices =
+            serde_json::from_str(r#"{"overrides":{},"models":[],"editable":true}"#)
+                .expect("prices");
+        assert!(prices.hidden.is_empty());
+        assert!(prices.merged.is_empty());
+        let report: UsageReport = serde_json::from_str(
+            r#"{"scope":"global","scope_id":null,"range":{"since":null,"until":null},
+                "group_by":"model","bucket":null,"series_group_by":null,
+                "totals":{"input_tokens":0,"output_tokens":0,"cached_input_tokens":0,
+                "cached_creation_tokens":0,"cost_micros":0,"ttft_ms":0,"tps":0.0,
+                "wall_ms":0,"generation_ms":0,"active_ms":0,"idle_ms":0,
+                "runtime_ms":0,"turns":0},"buckets":[],"series":[],"groups":[]}"#,
+        )
+        .expect("report");
+        assert!(report.merged.is_empty());
+        // An unmerged report says nothing about merges on the wire.
+        let value = serde_json::to_value(&report).expect("serialize");
+        assert!(value.get("merged").is_none());
+    }
+
+    #[test]
+    fn model_merges_are_saved_with_admin_and_reports_merge_only_when_asked() {
+        let set: crate::ClientRequest = serde_json::from_str(
+            r#"{"type":"set_usage_model_merges","changes":{"a":"group","b":null}}"#,
+        )
+        .expect("set");
+        assert_eq!(set.required_scope(), crate::connect::PairScope::Admin);
+        match set {
+            crate::ClientRequest::SetUsageModelMerges { changes, seen_rows } => {
+                assert_eq!(changes.get("a"), Some(&Some("group".to_owned())));
+                assert_eq!(changes.get("b"), Some(&None));
+                assert!(seen_rows.is_none(), "a plain change has no condition");
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
+        // A client that predates merging asks for an unmerged report.
+        let get: crate::ClientRequest = serde_json::from_str(
+            r#"{"type":"get_usage","scope":"global","scope_id":null,
+                "range":{"since":null,"until":null},"group_by":"model","bucket":null}"#,
+        )
+        .expect("get");
+        assert!(matches!(
+            get,
+            crate::ClientRequest::GetUsage {
+                merge_models: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_plain_hide_has_no_condition_and_an_older_answer_no_mark() {
+        let request: crate::ClientRequest =
+            serde_json::from_str(r#"{"type":"set_hidden_usage_models","changes":{"a":true}}"#)
+                .expect("request");
+        match request {
+            crate::ClientRequest::SetHiddenUsageModels {
+                hidden_by,
+                seen_rows,
+                ..
+            } => {
+                assert!(hidden_by.is_none() && seen_rows.is_none());
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let body: crate::ResponseBody = serde_json::from_str(
+            r#"{"type":"usage_prices","prices":{"overrides":{},"models":[],"editable":true},"changed":["a"]}"#,
+        )
+        .expect("answer");
+        assert!(matches!(
+            body,
+            crate::ResponseBody::UsagePrices { mark: None, .. }
+        ));
+    }
+
+    #[test]
+    fn a_hide_answer_from_an_older_daemon_names_no_changes() {
+        let body: crate::ResponseBody = serde_json::from_str(
+            r#"{"type":"usage_prices","prices":{"overrides":{},"models":[],"editable":true}}"#,
+        )
+        .expect("answer");
+        assert!(matches!(
+            body,
+            crate::ResponseBody::UsagePrices { changed: None, .. }
+        ));
     }
 
     #[test]

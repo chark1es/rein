@@ -16,6 +16,7 @@ import { Input } from "@/components/ui/input";
 import { LoadingAnnouncement, Skeleton } from "@/components/ui/skeleton";
 import type { ModelPriceOverride, UsagePrices } from "@/gen";
 import { errorWords } from "@/lib/client/errors";
+import { trimModelId } from "@/lib/model-id";
 import { cn } from "@/lib/utils";
 
 import { loadPrices, savePrices, useUsage } from "./usageStore";
@@ -106,7 +107,7 @@ export function checkRow(
   saved: Partial<Record<string, ModelPriceOverride>>,
   otherModels: ReadonlySet<string>,
 ): RowCheck {
-  const model = row.model.trim();
+  const model = trimModelId(row.model);
   if (row.removed) return { kind: "change", model, price: null };
   const blank = PRICE_FIELDS.every((field) => row.values[field].trim() === "");
   if (row.isNew && model === "" && blank) return { kind: "empty" };
@@ -238,7 +239,10 @@ export function UsagePricesDialog({
     snapshot.current = prices.overrides;
     const base = rowsOf(prices);
     if (initialModel) {
-      const existing = base.find((row) => row.model === initialModel);
+      // Trimmed on both sides, as the daemon keeps ids: a ledger id with
+      // stray white space opens the price saved under the trimmed id.
+      const wanted = trimModelId(initialModel);
+      const existing = base.find((row) => trimModelId(row.model) === wanted);
       if (existing) {
         focusId.current = existing.id;
       } else {
@@ -262,21 +266,35 @@ export function UsagePricesDialog({
   }, [open, prices]);
   const saved = snapshot.current;
   const editable = prices?.editable ?? false;
-  const builtin = useMemo(
-    () => new Map((prices?.models ?? []).map((entry) => [entry.model, entry.builtin])),
-    [prices],
-  );
+  // Keyed by trimmed id. When a ledger spelling with stray white space and
+  // the plain id meet on one key, the plain id's entry wins (it is the one
+  // the daemon prices), and any known rate beats none.
+  const builtin = useMemo(() => {
+    const map = new Map<string, UsagePrices["models"][number]["builtin"]>();
+    const exact = new Set<string>();
+    for (const entry of prices?.models ?? []) {
+      const key = trimModelId(entry.model);
+      const plain = entry.model === key;
+      if (exact.has(key) && !plain) continue;
+      if (!plain && map.has(key) && !entry.builtin) continue;
+      map.set(key, entry.builtin);
+      if (plain) exact.add(key);
+    }
+    return map;
+  }, [prices]);
   const checks = rows.map((row) => {
     const others = new Set(
-      rows.filter((other) => other.id !== row.id && other.isNew).map((other) => other.model.trim()),
+      rows
+        .filter((other) => other.id !== row.id && other.isNew)
+        .map((other) => trimModelId(other.model)),
     );
     return checkRow(row, saved, others);
   });
   const changes = checks.flatMap((check) => (check.kind === "change" ? [check] : []));
   const invalid = checks.some((check) => check.kind === "error");
-  const suggestions = (prices?.models ?? [])
-    .map((entry) => entry.model)
-    .filter((model) => !rows.some((row) => row.model.trim() === model));
+  const suggestions = [
+    ...new Set((prices?.models ?? []).map((entry) => trimModelId(entry.model))),
+  ].filter((model) => model !== "" && !rows.some((row) => trimModelId(row.model) === model));
 
   const update = (id: string, next: (row: Row) => Row) =>
     setRows((current) => current.map((row) => (row.id === id ? next(row) : row)));
@@ -309,7 +327,7 @@ export function UsagePricesDialog({
       const input = parseDollars(row.values.input_per_million);
       return input === null ? t("prices.inputRate") : dollarsText(input);
     }
-    const known = builtin.get(row.model.trim());
+    const known = builtin.get(trimModelId(row.model));
     return known ? dollarsText(known[field]) : "0.00";
   };
 
@@ -366,7 +384,7 @@ export function UsagePricesDialog({
                         (tried || check.message === "number" || check.message === "duplicate")
                           ? check.message
                           : null;
-                      const name = row.model.trim() || t("prices.newModel");
+                      const name = trimModelId(row.model) || t("prices.newModel");
                       return (
                         <tr key={row.id} className={cn("q-price-row", row.removed && "is-removed")}>
                           <td className="q-price-model">

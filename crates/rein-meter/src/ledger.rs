@@ -157,6 +157,16 @@ pub struct UsageFilter {
     pub machine: Option<String>,
 }
 
+/// The test hook that pauses a merge save between its read and its writes.
+type MergeSavePause = std::sync::Arc<
+    std::sync::Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
+>;
+
 /// SQLite ledger handle.
 #[derive(Clone, Debug)]
 pub struct MeterStore {
@@ -178,6 +188,10 @@ pub struct MeterStore {
     /// Test-only: how many `limits` reads were attempted, so a test can prove
     /// the retry actually ran.
     limit_reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Test-only: pauses the next merge save between its read and its writes
+    /// (it says so on the first channel and waits on the second), so a test
+    /// can record a turn on another connection in between.
+    merge_save_pause: MergeSavePause,
 }
 
 impl MeterStore {
@@ -213,6 +227,7 @@ impl MeterStore {
             pool,
             fail_schedule_finish: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fail_limit_reads: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            merge_save_pause: MergeSavePause::default(),
             fail_schedule_reads: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             fail_schedule_queries: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             limit_reads: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -231,6 +246,35 @@ impl MeterStore {
     pub fn fail_schedule_finish_for_tests(&self) {
         self.fail_schedule_finish
             .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Begins a transaction that writes, taking the write lock at once.
+    ///
+    /// A deferred transaction that reads first holds a snapshot; if a turn is
+    /// recorded on another connection before its first write, SQLite cannot
+    /// upgrade that snapshot and the save fails with "database is locked"
+    /// (`SQLITE_BUSY_SNAPSHOT`). `BEGIN IMMEDIATE` waits for the lock instead,
+    /// so a settings save never loses to a turn being recorded.
+    async fn begin_write(&self) -> Result<sqlx::Transaction<'static, sqlx::Sqlite>, StoreError> {
+        Ok(self.pool.begin_with("BEGIN IMMEDIATE").await?)
+    }
+
+    /// Pauses the next merge save after its read until `go` answers, saying so
+    /// on `read`.
+    ///
+    /// Test hook: proves a turn recorded on another connection between the
+    /// read and the writes does not make the save fail. Nothing in production
+    /// calls this.
+    #[doc(hidden)]
+    pub fn pause_next_merge_save_for_tests(
+        &self,
+        read: tokio::sync::oneshot::Sender<()>,
+        go: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        *self
+            .merge_save_pause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((read, go));
     }
 
     /// Makes the next `count` [`Self::limits`] reads fail.
@@ -442,6 +486,23 @@ impl MeterStore {
         )
         .execute(&self.pool)
         .await?;
+        // The hide that last named each hidden model, so an Undo shows a model
+        // only while that hide is still the last word on it. NULL: hidden by a
+        // build that kept no mark, which no Undo can name.
+        self.ensure_column("meter_hidden_models", "mark", "TEXT")
+            .await?;
+        // Models merged into one row of the Usage page's "By model" list: every
+        // member id to its row's name, a member whose id is the name included.
+        // Only the view reads it: totals and prices stay per exact model id.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS meter_model_merges (
+                model       TEXT PRIMARY KEY,
+                merged_into TEXT NOT NULL,
+                merged_at   TEXT NOT NULL
+            )",
+        )
+        .execute(&self.pool)
+        .await?;
 
         Ok(())
     }
@@ -514,7 +575,7 @@ impl MeterStore {
         &self,
         changes: &std::collections::BTreeMap<String, Option<rein_protocol::ModelPriceOverride>>,
     ) -> Result<(), StoreError> {
-        let mut transaction = self.pool.begin().await?;
+        let mut transaction = self.begin_write().await?;
         let now = Utc::now().to_rfc3339();
         for (model, price) in changes {
             sqlx::query("INSERT OR IGNORE INTO meter_price_pending (model) VALUES (?)")
@@ -570,29 +631,129 @@ impl MeterStore {
             .collect()
     }
 
-    /// Hides (`true`) or shows (`false`) models in one transaction.
+    /// Each named model's hide mark: the mark of the hide that last named it,
+    /// `None` when it is not hidden or was hidden without one.
+    pub async fn hidden_marks(
+        &self,
+        models: impl IntoIterator<Item = &String>,
+    ) -> Result<std::collections::BTreeMap<String, Option<String>>, StoreError> {
+        let mut marks = std::collections::BTreeMap::new();
+        for model in models {
+            let mark: Option<Option<String>> =
+                sqlx::query_scalar("SELECT mark FROM meter_hidden_models WHERE model = ?")
+                    .bind(model)
+                    .fetch_optional(&self.pool)
+                    .await?;
+            marks.insert(model.clone(), mark.flatten());
+        }
+        Ok(marks)
+    }
+
+    /// Hides (`true`) or shows (`false`) models in one transaction. Every
+    /// model it hides, one already hidden included, takes `mark`, so an Undo
+    /// of an earlier hide of it no longer applies. Returns the models whose
+    /// setting actually changed (one already hidden is not).
     pub async fn set_hidden_models(
         &self,
         changes: &std::collections::BTreeMap<String, bool>,
-    ) -> Result<(), StoreError> {
-        let mut transaction = self.pool.begin().await?;
+        mark: &str,
+    ) -> Result<std::collections::BTreeSet<String>, StoreError> {
+        let mut transaction = self.begin_write().await?;
         let now = Utc::now().to_rfc3339();
+        let mut changed = std::collections::BTreeSet::new();
         for (model, hidden) in changes {
             if *hidden {
+                let was_hidden = sqlx::query("SELECT 1 FROM meter_hidden_models WHERE model = ?")
+                    .bind(model)
+                    .fetch_optional(&mut *transaction)
+                    .await?
+                    .is_some();
                 sqlx::query(
-                    "INSERT INTO meter_hidden_models (model, hidden_at) VALUES (?, ?)
-                     ON CONFLICT(model) DO NOTHING",
+                    "INSERT INTO meter_hidden_models (model, hidden_at, mark) VALUES (?, ?, ?)
+                     ON CONFLICT(model) DO UPDATE SET mark = excluded.mark",
                 )
                 .bind(model)
                 .bind(&now)
+                .bind(mark)
                 .execute(&mut *transaction)
                 .await?;
+                if !was_hidden {
+                    changed.insert(model.clone());
+                }
             } else {
-                sqlx::query("DELETE FROM meter_hidden_models WHERE model = ?")
+                let result = sqlx::query("DELETE FROM meter_hidden_models WHERE model = ?")
                     .bind(model)
                     .execute(&mut *transaction)
                     .await?;
+                if result.rows_affected() > 0 {
+                    changed.insert(model.clone());
+                }
             }
+        }
+        transaction.commit().await?;
+        Ok(changed)
+    }
+
+    /// Models merged into one row of the Usage page's model list: each member
+    /// id to its row's name.
+    pub async fn model_merges(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, String>, StoreError> {
+        let rows = sqlx::query("SELECT model, merged_into FROM meter_model_merges")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter()
+            .map(|row| {
+                Ok((
+                    row.try_get::<String, _>("model")?,
+                    row.try_get::<String, _>("merged_into")?,
+                ))
+            })
+            .collect()
+    }
+
+    /// Replaces every model merge with `merges` in one transaction. A member
+    /// that stays in the same row keeps the time it joined it.
+    pub async fn replace_model_merges(
+        &self,
+        merges: &std::collections::BTreeMap<String, String>,
+    ) -> Result<(), StoreError> {
+        let mut transaction = self.begin_write().await?;
+        let now = Utc::now().to_rfc3339();
+        let current = sqlx::query("SELECT model FROM meter_model_merges")
+            .fetch_all(&mut *transaction)
+            .await?;
+        let pause = self
+            .merge_save_pause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some((read, go)) = pause {
+            let _ = read.send(());
+            let _ = go.await;
+        }
+        for row in current {
+            let model: String = row.try_get("model")?;
+            if !merges.contains_key(&model) {
+                sqlx::query("DELETE FROM meter_model_merges WHERE model = ?")
+                    .bind(&model)
+                    .execute(&mut *transaction)
+                    .await?;
+            }
+        }
+        for (model, merged_into) in merges {
+            sqlx::query(
+                "INSERT INTO meter_model_merges (model, merged_into, merged_at) VALUES (?, ?, ?)
+                 ON CONFLICT(model) DO UPDATE SET
+                     merged_into = excluded.merged_into,
+                     merged_at = excluded.merged_at
+                 WHERE meter_model_merges.merged_into != excluded.merged_into",
+            )
+            .bind(model)
+            .bind(merged_into)
+            .bind(&now)
+            .execute(&mut *transaction)
+            .await?;
         }
         transaction.commit().await?;
         Ok(())
@@ -1230,6 +1391,52 @@ fn harness_from_slug(slug: &str) -> Option<HarnessKind> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_turn_recorded_during_a_merge_save_does_not_lock_it_out() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = MeterStore::connect(dir.path().join("meter.db"))
+            .await
+            .expect("store");
+        let (read_tx, read_rx) = tokio::sync::oneshot::channel();
+        let (go_tx, go_rx) = tokio::sync::oneshot::channel();
+        store.pause_next_merge_save_for_tests(read_tx, go_rx);
+        let saving = {
+            let store = store.clone();
+            tokio::spawn(async move {
+                let merges = std::collections::BTreeMap::from([
+                    ("a".to_owned(), "X".to_owned()),
+                    ("b".to_owned(), "X".to_owned()),
+                ]);
+                store.replace_model_merges(&merges).await
+            })
+        };
+        read_rx.await.expect("the save read the merges");
+        // A turn finishes on another connection between the read and the
+        // writes (WAL, a pool of five).
+        let recording = {
+            let store = store.clone();
+            tokio::spawn(async move {
+                store
+                    .insert_row(&row("turn-1", UsageProvenance::SelfMetered))
+                    .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        go_tx.send(()).expect("resume the save");
+        saving
+            .await
+            .expect("join")
+            .expect("the merge save is not locked out by the turn");
+        assert!(
+            recording
+                .await
+                .expect("join")
+                .expect("the turn is recorded")
+        );
+        assert_eq!(store.model_merges().await.expect("merges").len(), 2);
+        assert_eq!(store.all_rows().await.expect("rows").len(), 1);
+    }
 
     fn row(row_id: &str, source: UsageProvenance) -> UsageRow {
         let now = Utc::now();

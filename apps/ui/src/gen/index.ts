@@ -211,6 +211,7 @@ export type * from "./McpToolInfo";
 export type * from "./McpTransportInput";
 export type * from "./McpTransportView";
 export type * from "./MessageRole";
+export type * from "./ModelMergeChange";
 export type * from "./ModelPriceOverride";
 export type * from "./OutsideAgentLevel";
 export type * from "./OutsideAgentSettings";

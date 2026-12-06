@@ -137,7 +137,12 @@ web, phone) sees the same ones. `GetUsagePrices` answers with both:
   never get model actions; Refresh reads the list again. Ids match trimmed,
   as the daemon saves them. Hiding from a row offers Undo, bound to the machine it was hidden on:
   switching machines dismisses it, and a change in flight to the machine left
-  behind is dropped rather than sent to the new one. A device that can only
+  behind is dropped rather than sent to the new one. The Undo is conditional:
+  every hide stamps the models it names with a fresh `mark` (one already
+  hidden included) and answers with it, and the Undo sends it back as
+  `hidden_by`; the daemon shows nothing, and answers with a conflict, once
+  any of those models was shown or hidden again since, by any device. A model
+  hidden before marks existed has none, so no Undo can name it. A device that can only
   view prices gets no row actions; the header's *Prices* still opens the
   editor read-only. Only a daemon that reports `hello.usage_hidden_models` keeps
   hidden models; an older one sends no `hidden` and the page offers no hiding.
@@ -145,6 +150,82 @@ web, phone) sees the same ones. `GetUsagePrices` answers with both:
 
 Hidden models do not touch account limits: a provider's per-model window
 (`seven_day:<model>`) is an account fact, not a ledger row, and stays shown.
+
+### Merged models
+
+`meter_model_merges` maps model ids to the name of one "By model" row, so the
+same model reached through different routes (`claude-opus-5-5`,
+`cliproxy/claude-opus-5-5`, `opencode-go/claude-opus-5-5`) can be counted as
+one (ADR-084). `GetUsagePrices` reports them as `merged` (member id → row
+name, every member listed, the one named after the row included), and
+`SetUsageModelMerges` changes them (`admin` scope; `hello.usage_model_merges`).
+Its answer, `UsageModelMerges`, carries the saved settings and, for every model
+whose row changed (rules' side effects included), its row before and after,
+read under the same lock as the save. A model that ran under a row's name and
+is in no other row is listed as a member, even if it first ran after the row
+was named.
+
+- **Rules.** The daemon checks a change as a whole, then saves it in one
+  transaction: ids and names are trimmed and checked like a price's model id;
+  `unknown` (turns with no model) is never merged or used as a name; a row may
+  not be named after a model that is in another row; a model that ran under a
+  row's name joins that row; a row left with fewer than two models is
+  dissolved. Renaming a row sets every member to the new name.
+- **Saving.** A merge, hide or price save takes the ledger's write lock when
+  it begins (`BEGIN IMMEDIATE`), so a turn recorded on another connection
+  between its read and its writes waits rather than failing the save with
+  "database is locked".
+- **Condition.** `seen_rows` (each row the change was built from, with the
+  members the sender saw; empty: no such row) makes a change conditional.
+  Under the save lock the daemon refuses with a conflict, saving nothing, if
+  any of those rows holds other members now or a named model is in a row not
+  listed (checked before any rule), or if the planned change would move a
+  model it does not name, other than a row's namesake leaving as its row
+  dissolves (a namesake that would join is refused; a change that means it to
+  join names it). The Usage page sends it with every change, an Undo
+  included. Ids are trimmed with Rust's rule (Unicode White_Space) on both
+  sides.
+- **Report.** Only a `GetUsage` with `merge_models: true` merges, and only its
+  model groups and series. Rows are mapped before anything is summed, so a
+  merged row's `tps` and `ttft_ms` are means over every member's turns, and
+  the totals are the same as unmerged. The report says which merges it applied
+  in `merged`. The Usage page is the only caller that asks; the thread usage
+  line, budgets, sync and the rest keep exact ids.
+- **Page.** A row's menu has *Merge with…* (pick models, name the row after
+  one of them or a name of your own). A merged row shows "· N models" with the
+  members in its tooltip; its menu renames, merges more, unmerges, hides every
+  member at once, and lists each member with its own custom price and *Remove
+  from this row*. Its cost opens the price editor for every model. Merging and
+  unmerging, renaming and removing a member offer Undo, bound to the machine
+  like a hide. Custom prices stay
+  per exact id, and a "custom price" marker shows when any member has one.
+  Undo sends the inverse of what the daemon said changed, on condition every
+  row it touches still holds what the change left there. When a row changed
+  since it was shown, the page reads the rows again and says so ("This row
+  changed since it was shown; check it and try again"); a merge or rename
+  dialog whose row changes while it is open closes the same way, and a picked
+  entry that changes while the dialog is open is unchecked and named. A merge
+  into an existing row waits until that row is checked (and stays off while
+  the name points at a checked row that changed or went away), and a new
+  destination is sent as seen absent. A model on its own named like the row is
+  added to the change only if it ran (`UsagePriceModel.ran`, the daemon's own
+  rule); one listed only for a price or a hidden setting joins only when
+  picked. The reason Merge is off is announced politely and describes the
+  button. Merge is offered only when a picked model would end
+  up in another row; a rename onto another row's name points at Merge with…
+  instead. The price editor trims ids with the daemon's rule too, so a
+  member's price lands on its exact id. Rows, the merge dialog and
+  every action take their members from the report's `merged`, with ids
+  compared trimmed; a report whose merges differ from the prices' makes the
+  page read the prices again, and switching machines drops the report so no
+  stale row acts on the new machine. Hidden models are matched by exact id; a
+  merged row is hidden only when every member is, and hiding it names every
+  member it shows (the page's hidden list may be stale, and the row must
+  leave), with the row as it was seen (`seen_rows`, as a merge sends it): if
+  another device added or took out a member since, the daemon hides nothing
+  and the page reads the rows again. The answer to a hide names the models it
+  actually hid (`changed`), and its Undo shows only those. An older daemon sends no `merged` and the page offers no
+  merging. Account limits are never merged.
 
 ## Limits and resets
 

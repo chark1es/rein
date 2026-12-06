@@ -657,6 +657,7 @@ async fn parent_usage(
             group_by: UsageGroupBy::None,
             bucket: None,
             series_group_by: None,
+            merge_models: false,
         })
         .await
         .expect("usage report")
