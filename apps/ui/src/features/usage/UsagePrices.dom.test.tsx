@@ -169,6 +169,39 @@ describe("the price editor", () => {
     });
   });
 
+  it("keeps a price on the exact id the daemon keeps, U+FEFF included", async () => {
+    // The daemon trims Unicode white space only; U+FEFF is part of this id,
+    // so its price must not land on plain "a".
+    render(<UsagePricesDialog open onOpenChange={() => {}} initialModel={"\uFEFFa"} />);
+    // Testing Library folds U+FEFF into the space before it when it reads names.
+    fireEvent.change(screen.getByRole("textbox", { name: "Input price for a" }), {
+      target: { value: "1" },
+    });
+    fireEvent.change(screen.getByRole("textbox", { name: "Output price for a" }), {
+      target: { value: "2" },
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Save prices" }));
+    });
+    const sent = mock.savePrices.mock.calls[0]?.[0] as Record<string, unknown>;
+    expect(Object.keys(sent)).toEqual(["\uFEFFa"]);
+    // Another spelling that differs only by white space is the same model.
+    const row = (model: string) => ({
+      id: "r",
+      model,
+      isNew: true,
+      removed: false,
+      values: {
+        input_per_million: "1",
+        output_per_million: "1",
+        cache_read_per_million: "",
+        cache_write_per_million: "",
+      },
+    });
+    expect(checkRow(row("\u0085a\u3000"), {}, new Set())).toMatchObject({ model: "a" });
+    expect(checkRow(row("\uFEFFa"), {}, new Set(["a"]))).toMatchObject({ kind: "change" });
+  });
+
   it("returns a model to the built-in price", async () => {
     render(<UsagePricesDialog open onOpenChange={() => {}} />);
     fireEvent.click(

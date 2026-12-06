@@ -180,20 +180,21 @@ export function removeFromRow(
 ): void {
   const left = members.filter((member) => member !== model);
   const changes: Array<[string, string | null]> = [[model, null]];
-  // The row as it was seen, and the row it is renamed to (none yet).
-  const seen: SeenRows = {
-    [trimModelId(row)]: members.map((member) => trimModelId(member)).sort(),
-  };
+  // The row as it was seen, and the row it is renamed to (none yet). Pairs,
+  // made into own entries at the end, so "__proto__" is a key like any other.
+  const seen: Array<[string, string[]]> = [
+    [trimModelId(row), members.map((member) => trimModelId(member)).sort()],
+  ];
   if (left.length < 2) {
     for (const member of left) changes.push([member, null]);
   } else if (trimModelId(model) === trimModelId(row)) {
     const name = left[0] ?? row;
     for (const member of left) changes.push([member, name]);
-    seen[trimModelId(name)] = [];
+    seen.push([trimModelId(name), []]);
   }
   void changeMerges(Object.fromEntries(changes), i18n.t("usage:merge.removed", { model, row }), {
     ...(generation === undefined ? {} : { generation }),
-    seenRows: seen,
+    seenRows: Object.fromEntries(seen) as SeenRows,
   });
 }
 

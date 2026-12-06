@@ -25,20 +25,26 @@ const clients = vi.hoisted(() => {
         };
         if (body.type !== "set_usage_model_merges") return { type: "usage_prices", prices };
         // A merge answer says what changed, model by model, like the daemon.
-        const before = { ...(saved[machine] ?? {}) };
-        const after = { ...before };
+        // Maps, so a model named "__proto__" is a key like any other.
+        const before = new Map(Object.entries(saved[machine] ?? {}));
+        const after = new Map(before);
         for (const [model, row] of Object.entries(body.changes ?? {})) {
-          if (typeof row === "string") after[model] = row;
-          else delete after[model];
+          if (typeof row === "string") after.set(model, row);
+          else after.delete(model);
         }
-        saved[machine] = after;
-        const changed: Record<string, { before: string | null; after: string | null }> = {};
-        for (const model of new Set([...Object.keys(before), ...Object.keys(after)])) {
-          if (before[model] !== after[model]) {
-            changed[model] = { before: before[model] ?? null, after: after[model] ?? null };
-          }
-        }
-        return { type: "usage_model_merges", prices: { ...prices, merged: after }, changed };
+        saved[machine] = Object.fromEntries(after);
+        const changed = Object.fromEntries(
+          [...new Set([...before.keys(), ...after.keys()])].flatMap((model) =>
+            before.get(model) === after.get(model)
+              ? []
+              : [[model, { before: before.get(model) ?? null, after: after.get(model) ?? null }]],
+          ),
+        );
+        return {
+          type: "usage_model_merges",
+          prices: { ...prices, merged: Object.fromEntries(after) },
+          changed,
+        };
       },
     );
   const a = { request: answer("a"), onReady: () => () => undefined };

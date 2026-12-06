@@ -16,6 +16,7 @@ import { Input } from "@/components/ui/input";
 import { LoadingAnnouncement, Skeleton } from "@/components/ui/skeleton";
 import type { ModelPriceOverride, UsagePrices } from "@/gen";
 import { errorWords } from "@/lib/client/errors";
+import { trimModelId } from "@/lib/model-id";
 import { cn } from "@/lib/utils";
 
 import { loadPrices, savePrices, useUsage } from "./usageStore";
@@ -106,7 +107,7 @@ export function checkRow(
   saved: Partial<Record<string, ModelPriceOverride>>,
   otherModels: ReadonlySet<string>,
 ): RowCheck {
-  const model = row.model.trim();
+  const model = trimModelId(row.model);
   if (row.removed) return { kind: "change", model, price: null };
   const blank = PRICE_FIELDS.every((field) => row.values[field].trim() === "");
   if (row.isNew && model === "" && blank) return { kind: "empty" };
@@ -268,7 +269,9 @@ export function UsagePricesDialog({
   );
   const checks = rows.map((row) => {
     const others = new Set(
-      rows.filter((other) => other.id !== row.id && other.isNew).map((other) => other.model.trim()),
+      rows
+        .filter((other) => other.id !== row.id && other.isNew)
+        .map((other) => trimModelId(other.model)),
     );
     return checkRow(row, saved, others);
   });
@@ -276,7 +279,7 @@ export function UsagePricesDialog({
   const invalid = checks.some((check) => check.kind === "error");
   const suggestions = (prices?.models ?? [])
     .map((entry) => entry.model)
-    .filter((model) => !rows.some((row) => row.model.trim() === model));
+    .filter((model) => !rows.some((row) => trimModelId(row.model) === model));
 
   const update = (id: string, next: (row: Row) => Row) =>
     setRows((current) => current.map((row) => (row.id === id ? next(row) : row)));
@@ -309,7 +312,7 @@ export function UsagePricesDialog({
       const input = parseDollars(row.values.input_per_million);
       return input === null ? t("prices.inputRate") : dollarsText(input);
     }
-    const known = builtin.get(row.model.trim());
+    const known = builtin.get(trimModelId(row.model));
     return known ? dollarsText(known[field]) : "0.00";
   };
 
@@ -366,7 +369,7 @@ export function UsagePricesDialog({
                         (tried || check.message === "number" || check.message === "duplicate")
                           ? check.message
                           : null;
-                      const name = row.model.trim() || t("prices.newModel");
+                      const name = trimModelId(row.model) || t("prices.newModel");
                       return (
                         <tr key={row.id} className={cn("q-price-row", row.removed && "is-removed")}>
                           <td className="q-price-model">

@@ -128,6 +128,16 @@ describe("merging models in the demo daemon", () => {
     );
   });
 
+  it("lists a model named __proto__ in what a change did", async () => {
+    const { request, close } = harness();
+    const answer = (await request({
+      type: "set_usage_model_merges",
+      changes: { ["__proto__"]: "Row", other: "Row" },
+    })) as { changed: Record<string, unknown> };
+    expect(Object.hasOwn(answer.changed, "__proto__")).toBe(true);
+    close();
+  });
+
   it("names the models a hide actually hid", async () => {
     const { request, close } = harness();
     await request({ type: "set_hidden_usage_models", changes: { a: true } });

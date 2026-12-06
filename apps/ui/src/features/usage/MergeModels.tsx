@@ -77,13 +77,15 @@ function targetKey(target: MergeTarget): string {
 /**
  * What the dialog's row looks like in `merged`: a merged row's members, or
  * the row a single model is in (none when on its own). It changing while the
- * dialog is open means another device changed the row.
+ * dialog is open means the row changed since it was shown.
  */
 function targetShape(merged: ModelMerges | undefined, target: MergeTarget): string {
   if (target.members && target.members.length > 1) {
     return rowMembers(merged, target.row).join("\n");
   }
-  return merged?.[trimModelId(target.row)] ?? "";
+  // An own entry only: a model named "__proto__" must not read the prototype.
+  const model = trimModelId(target.row);
+  return merged !== undefined && Object.hasOwn(merged, model) ? (merged[model] ?? "") : "";
 }
 
 /**
@@ -122,7 +124,7 @@ export function MergeModelsDialog({
   const [name, setName] = useState("");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<ProtoError | null>(null);
-  // The daemon refused because a row changed on another device.
+  // The daemon refused because a row changed since it was shown.
   const [stale, setStale] = useState(false);
   // The row as it was when the dialog opened.
   const opened = useRef("");
@@ -150,7 +152,7 @@ export function MergeModelsDialog({
     // Only when it opens: a later report says how the row changed.
   }, [open, target]);
 
-  // The row changed on another device while the dialog was open (a newer
+  // The row changed since it was shown while the dialog was open (a newer
   // report arrived): what the person chose from is gone, so the dialog
   // closes and says so instead of saving over it.
   useEffect(() => {
@@ -208,13 +210,23 @@ export function MergeModelsDialog({
   // Another row already has the name a rename asks for: that would join the
   // two rows, which is Merge with…, not a rename.
   const nameTaken = mode === "rename" && trimmed !== targetRow && mergedRows(merged).has(trimmed);
-  // Merging the row with nothing new under its own name would change nothing.
-  const changesSomething =
-    [...checked.keys()].some((key) => target !== null && key !== targetKey(target)) ||
-    trimmed !== targetRow;
+  // A merge into a row that already exists lands among that row's members,
+  // so the row must be checked (and so pinned to what the person saw);
+  // otherwise members a refresh added would join unseen.
+  const destinationUnchecked =
+    mode === "merge" &&
+    trimmed !== "" &&
+    mergedRows(merged).has(trimmed) &&
+    !checked.has(`row:${trimmed}`);
+  // Merge changes something only when a picked model ends up in another row
+  // than the one it is in (as each entry was checked).
+  const changesSomething = [...checked].some(([key, pinned]) => {
+    const now = key.startsWith("row:") ? entryName(key) : null;
+    return now !== trimmed && pinned.length > 0;
+  });
   const ready =
     mode === "merge"
-      ? picked.size >= 2 && trimmed !== "" && changesSomething
+      ? picked.size >= 2 && trimmed !== "" && changesSomething && !destinationUnchecked
       : members.length > 1 && trimmed !== "" && trimmed !== targetRow && !nameTaken;
 
   const toggle = (entry: MergeEntry, on: boolean) => {
@@ -233,19 +245,23 @@ export function MergeModelsDialog({
     // A model on its own named like the row joins it (the daemon's rule);
     // the change names it, as a conditional change must.
     if (entries.some((entry) => entry.key === `model:${trimmed}`)) ids.add(trimmed);
+    // Own entries throughout, so a row or model named "__proto__" is a key
+    // like any other.
     const changes = Object.fromEntries([...ids].map((model) => [model, trimmed]));
     // The condition: every row this change is built from, with the members
-    // the person saw in it, and the row it lands in (none yet, or one that
-    // already exists).
-    const seen: SeenRows =
+    // the person saw in it (pinned when checked), and the row it lands in. An
+    // existing destination is one of the checked rows (Merge waits for it);
+    // a new one was seen absent, so a row created meanwhile conflicts.
+    const pinnedRows: Array<[string, string[]]> =
       mode === "merge"
-        ? Object.fromEntries(
-            [...checked]
-              .filter(([key]) => key.startsWith("row:"))
-              .map(([key, pinned]) => [entryName(key), [...pinned]]),
-          )
-        : { [targetRow]: members };
-    if (!Object.hasOwn(seen, trimmed)) seen[trimmed] = rowMembers(merged, trimmed);
+        ? [...checked]
+            .filter(([key]) => key.startsWith("row:"))
+            .map(([key, pinned]) => [entryName(key), [...pinned]])
+        : [[targetRow, members]];
+    const lands: Array<[string, string[]]> = pinnedRows.some(([row]) => row === trimmed)
+      ? []
+      : [[trimmed, []]];
+    const seen: SeenRows = Object.fromEntries([...pinnedRows, ...lands]);
     setSaving(true);
     setError(null);
     setStale(false);
@@ -363,12 +379,17 @@ export function MergeModelsDialog({
           {nameTaken ? (
             <p className="q-faint m-0 text-xs">{t("merge.nameTaken", { name: trimmed })}</p>
           ) : null}
+          {destinationUnchecked ? (
+            <p className="q-faint m-0 text-xs">{t("merge.checkDestination", { name: trimmed })}</p>
+          ) : null}
           {error ? (
             <p className="m-0 text-xs text-destructive" role="alert">
               {stale ? t("merge.changedSince") : errorWords(error).message}
             </p>
           ) : mode === "merge" && picked.size < 2 ? (
             <p className="q-faint m-0 text-xs">{t("merge.pickTwo")}</p>
+          ) : mode === "merge" && !changesSomething && trimmed !== "" ? (
+            <p className="q-faint m-0 text-xs">{t("merge.nothingToChange")}</p>
           ) : null}
         </DialogBody>
         <DialogFooter>

@@ -520,8 +520,9 @@ export async function loadUsage(options: { quiet?: boolean } = {}): Promise<void
 
 /**
  * A merged report whose merges differ from the ones the prices carried was
- * changed elsewhere (another device): read the prices again, so the merge
- * dialog and the hidden list match the rows on screen.
+ * changed since they were read (another device, or a namesake first running):
+ * read the prices again, so the merge dialog and the hidden list match the
+ * rows on screen.
  */
 function rereadStaleMerges(report: UsageReport): void {
   const known = state.prices?.merged;
@@ -857,7 +858,7 @@ export async function setModelMerges(
     settle();
     if (generation !== clientGeneration) return { ok: false, error: null };
     const proto = toProtoError(error);
-    // A row the change was built from changed on another device: read the
+    // A row the change was built from changed since it was shown: read the
     // rows and merges again, so the next try starts from what is there.
     const changedSince = proto.code === "conflict";
     if (changedSince) {
@@ -906,7 +907,7 @@ function definedMerges(merged: ModelMerges | undefined): Record<string, string> 
  * The change that undoes `changed`: every model it moved goes back to its
  * old row, on condition every row it touched still holds what the change
  * left in it (`after`, the merges the daemon answered with). An Undo never
- * overwrites, empties or dissolves a row another device changed since.
+ * overwrites, empties or dissolves a row that changed since it was shown.
  */
 export function mergeInverse(
   changed: MergeDelta,

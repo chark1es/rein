@@ -364,6 +364,8 @@
     "changedSince": "This row changed since it was shown; check it and try again.",
     "entryChanged": "{{row}} changed; check it again.",
     "nameTaken": "Another row is already called {{name}}. Use Merge with… to join them.",
+    "checkDestination": "Check {{name}} to merge into it.",
+    "nothingToChange": "Nothing to change: these models are already in that row.",
     "pricesFor": "Prices for the models in {{row}}"
   }
 }

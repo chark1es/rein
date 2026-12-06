@@ -374,6 +374,8 @@
     "changedSince": "Esta fila cambió desde que se mostró; revísala y vuelve a intentarlo.",
     "entryChanged": "{{row}} cambió; vuelve a marcarla.",
     "nameTaken": "Ya hay otra fila llamada {{name}}. Usa Combinar con… para unirlas.",
+    "checkDestination": "Marca {{name}} para combinar con ella.",
+    "nothingToChange": "Nada que cambiar: estos modelos ya están en esa fila.",
     "pricesFor": "Precios de los modelos de {{row}}"
   }
 }

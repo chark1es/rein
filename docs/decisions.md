@@ -4909,11 +4909,15 @@ on its own. People wanted to count them as one row.
   Unconditional requests (older clients) keep the plain rules, namesake join included.
 - **The dialog sends only what the person saw.** Each checked entry is pinned to the members it
   had when it was checked; if a later report changes or removes it, even filtered out of view, it
-  is unchecked and named ("X changed; check it again"), and `seen_rows` carries the pinned
-  memberships. Merge is offered only when it would change something, and a rename onto a name
-  another row already has is refused in favour of Merge with…. Ids are trimmed with the daemon's
-  own rule (Unicode White_Space, which keeps U+FEFF and strips U+0085, unlike JavaScript's
-  `trim()`).
+  is unchecked and named ("X changed; check it again"). A merge into a row that already exists
+  waits until that row is checked ("Check X to merge into it"), and a new destination is sent as
+  seen absent, so `seen_rows` holds only pinned memberships and observed absences, never a later
+  report's. Merge is offered only when a picked model would end up in another row ("Nothing to
+  change" otherwise), and a rename onto a name another row already has is refused in favour of
+  Merge with…. Ids are trimmed with the daemon's own rule (Unicode White_Space, which keeps
+  U+FEFF and strips U+0085, unlike JavaScript's `trim()`), in the merge dialog and the price
+  editor alike, and every id-keyed map is built from own entries, so a model or row named
+  `__proto__` is a key like any other.
 - **Undo is exactly what the change did.** The answer (`UsageModelMerges`) carries, for every
   model whose row changed, its row before and after, computed and read under the same lock as the
   save, rules' side effects included. Undo sends the inverse, conditional on every row it touches

@@ -194,9 +194,12 @@ was named.
   since it was shown, the page reads the rows again and says so ("This row
   changed since it was shown; check it and try again"); a merge or rename
   dialog whose row changes while it is open closes the same way, and a picked
-  entry that changes while the dialog is open is unchecked and named. Merge
-  is offered only when it would change something; a rename onto another
-  row's name points at Merge with… instead. Rows, the merge dialog and
+  entry that changes while the dialog is open is unchecked and named. A merge
+  into an existing row waits until that row is checked, and a new destination
+  is sent as seen absent. Merge is offered only when a picked model would end
+  up in another row; a rename onto another row's name points at Merge with…
+  instead. The price editor trims ids with the daemon's rule too, so a
+  member's price lands on its exact id. Rows, the merge dialog and
   every action take their members from the report's `merged`, with ids
   compared trimmed; a report whose merges differ from the prices' makes the
   page read the prices again, and switching machines drops the report so no

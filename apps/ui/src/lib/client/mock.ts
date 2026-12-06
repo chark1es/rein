@@ -3581,12 +3581,14 @@ class MockDaemon {
           return;
         }
         this.usageModelMerges = planned;
-        const changed: Record<string, { before: string | null; after: string | null }> = {};
-        for (const model of new Set([...current.keys(), ...planned.keys()])) {
-          const before = current.get(model) ?? null;
-          const after = planned.get(model) ?? null;
-          if (before !== after) changed[model] = { before, after };
-        }
+        // Own entries, so a model named "__proto__" is a key like any other.
+        const changed = Object.fromEntries(
+          [...new Set([...current.keys(), ...planned.keys()])].flatMap((model) => {
+            const before = current.get(model) ?? null;
+            const after = planned.get(model) ?? null;
+            return before === after ? [] : [[model, { before, after }] as const];
+          }),
+        );
         this.ok(frame.id, {
           type: "usage_model_merges",
           prices: this.usagePrices(),

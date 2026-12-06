@@ -517,6 +517,70 @@ describe("the merge dialog", () => {
     ]);
   });
 
+  it("waits for an existing destination row to be checked, as it was seen", async () => {
+    const dialog = await openFrom(GO);
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: "gpt-6" }));
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: OPUS }));
+    fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: OPUS } });
+    fireEvent.change(within(dialog).getByRole("searchbox", { name: "Filter models" }), {
+      target: { value: "gpt" },
+    });
+    // Another device adds a model to the destination row; a refresh lands.
+    mock.responses.get_usage = {
+      type: "usage_report",
+      report: { ...report, merged: { ...merged, "team/d": OPUS } },
+    };
+    await act(async () => loadUsage({ quiet: true }));
+    // The row was unchecked, so Merge would land among members never seen.
+    const merge = within(dialog).getByRole("button", { name: "Merge" });
+    expect(merge.hasAttribute("disabled")).toBe(true);
+    expect(within(dialog).getByText(`Check ${OPUS} to merge into it.`)).toBeTruthy();
+    await act(async () => fireEvent.click(merge));
+    expect(merges()).toEqual([]);
+  });
+
+  it("offers no Merge that moves nothing, from any row", async () => {
+    const dialog = await openFrom(GO);
+    // Unchecking the opening model leaves only an existing row, under its own name.
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: GO }));
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: OPUS }));
+    fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: OPUS } });
+    expect(within(dialog).getByRole("button", { name: "Merge" }).hasAttribute("disabled")).toBe(
+      true,
+    );
+    expect(
+      within(dialog).getByText("Nothing to change: these models are already in that row."),
+    ).toBeTruthy();
+  });
+
+  it("keeps a row and a model named __proto__ as keys like any other", async () => {
+    mock.responses.get_usage = {
+      type: "usage_report",
+      report: {
+        ...report,
+        groups: [...report.groups, { key: "__proto__", totals: totals({ cost_micros: 1 }) }],
+      },
+    };
+    mock.responses.get_usage_prices = {
+      type: "usage_prices",
+      prices: { ...prices, models: [...prices.models, { model: "__proto__", builtin: null }] },
+    };
+    const dialog = await openFrom("__proto__");
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: GO }));
+    await act(async () => fireEvent.click(within(dialog).getByRole("button", { name: "Merge" })));
+    const sent = merges()[0] as unknown as {
+      changes: Record<string, unknown>;
+      seen_rows: Record<string, unknown>;
+    };
+    expect(Object.hasOwn(sent.changes, "__proto__")).toBe(true);
+    expect(Object.hasOwn(sent.seen_rows, "__proto__")).toBe(true);
+    expect(JSON.parse(JSON.stringify(sent))).toEqual({
+      type: "set_usage_model_merges",
+      changes: { ["__proto__"]: "__proto__", [GO]: "__proto__" },
+      seen_rows: { ["__proto__"]: [] },
+    });
+  });
+
   it("offers no Merge that would change nothing", async () => {
     const dialog = await openFrom(OPUS);
     const merge = within(dialog).getByRole("button", { name: "Merge" });
