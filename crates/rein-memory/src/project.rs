@@ -13,6 +13,14 @@
 //!
 //! Resolution runs `git`, so callers keep it off the turn path: the daemon
 //! resolves when a thread is created and caches by workspace path.
+//!
+//! The key decides which project's memory a thread receives, so git is run
+//! the way rein's worktree tracker runs it: inherited variables that point
+//! git at another repository, object store or config are removed, and
+//! replacement refs and grafts (which can splice another history under
+//! `HEAD`) are ignored. A shallow clone has no true root commit, so it gets
+//! a machine-local path key instead of a guess; so does a repository whose
+//! history git cannot read.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -31,6 +39,9 @@ pub struct ProjectIdentity {
     /// Whether this is a path key for a repository that has no commit yet:
     /// it is re-keyed once the first commit exists.
     pub provisional: bool,
+    /// Why a repository got a machine-local path key instead of its root
+    /// commit (a shallow clone, unreadable history), for the log.
+    pub fallback: Option<&'static str>,
 }
 
 impl ProjectIdentity {
@@ -51,6 +62,7 @@ pub fn resolve(workspace: &Path, host: &str) -> ProjectIdentity {
             path,
             root_commit: None,
             provisional: false,
+            fallback: None,
         };
     };
     // The main worktree is the common dir's parent for an ordinary
@@ -64,21 +76,29 @@ pub fn resolve(workspace: &Path, host: &str) -> ProjectIdentity {
         common_dir.clone()
     };
     let display_name = folder_name(&main);
+    let local = |provisional: bool, fallback: Option<&'static str>| ProjectIdentity {
+        key: path_key(host, &main),
+        display_name: display_name.clone(),
+        path: path.clone(),
+        root_commit: None,
+        provisional,
+        fallback,
+    };
     match root_commit(&canonical) {
-        Some(root) => ProjectIdentity {
+        Root::Commit(root) => ProjectIdentity {
             key: format!("git:{root}"),
-            display_name,
-            path,
+            display_name: display_name.clone(),
+            path: path.clone(),
             root_commit: Some(root),
             provisional: false,
+            fallback: None,
         },
-        None => ProjectIdentity {
-            key: path_key(host, &main),
-            display_name,
-            path,
-            root_commit: None,
-            provisional: true,
-        },
+        Root::Unborn => local(true, None),
+        Root::Shallow => local(
+            false,
+            Some("a shallow clone has no root commit to name it by"),
+        ),
+        Root::Unreadable => local(false, Some("git could not read the repository's history")),
     }
 }
 
@@ -97,13 +117,52 @@ fn folder_name(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
+/// Inherited variables that would make git read another repository, index,
+/// object store, namespace or config than the workspace's own.
+const REDIRECTING_VARS: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_SHALLOW_FILE",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_NOSYSTEM",
+];
+
+/// A path that always reads as an empty file.
+#[cfg(not(windows))]
+const EMPTY_FILE: &str = "/dev/null";
+#[cfg(windows)]
+const EMPTY_FILE: &str = "NUL";
+
 fn git(dir: &Path) -> Command {
     let mut command = Command::new("git");
+    for name in REDIRECTING_VARS {
+        command.env_remove(name);
+    }
     command
+        // Replacement refs and grafts rewrite parent links: either could
+        // splice another project's history under `HEAD` and hand this
+        // workspace that project's key.
+        .arg("--no-replace-objects")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_GRAFT_FILE", EMPTY_FILE)
         .arg("-C")
         .arg(dir)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("LC_ALL", "C")
         .stdin(std::process::Stdio::null());
     command
 }
@@ -129,15 +188,54 @@ fn git_common_dir(dir: &Path) -> Option<PathBuf> {
     Some(std::fs::canonicalize(&common).unwrap_or(common))
 }
 
+enum Root {
+    /// The lowest root commit reachable from `HEAD`.
+    Commit(String),
+    /// No commit yet.
+    Unborn,
+    /// A shallow clone: its oldest commit is not the root.
+    Shallow,
+    /// git failed for another reason.
+    Unreadable,
+}
+
 /// The lowest root commit reachable from `HEAD`, so a repository with
 /// several roots (a merged history) still has one stable answer.
-fn root_commit(dir: &Path) -> Option<String> {
-    let output = git(dir)
+fn root_commit(dir: &Path) -> Root {
+    let Ok(head) = git(dir)
+        .args(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
+        .output()
+    else {
+        return Root::Unreadable;
+    };
+    if !head.status.success() {
+        // `--verify --quiet` fails quietly for an unborn branch; anything
+        // else (a corrupt repository) is unreadable.
+        return if head.stderr.is_empty() {
+            Root::Unborn
+        } else {
+            Root::Unreadable
+        };
+    }
+    match git(dir)
+        .args(["rev-parse", "--is-shallow-repository"])
+        .output()
+    {
+        Ok(output) if output.status.success() => {
+            if String::from_utf8_lossy(&output.stdout).trim() != "false" {
+                return Root::Shallow;
+            }
+        }
+        _ => return Root::Unreadable,
+    }
+    let Ok(output) = git(dir)
         .args(["rev-list", "--max-parents=0", "HEAD"])
         .output()
-        .ok()?;
+    else {
+        return Root::Unreadable;
+    };
     if !output.status.success() {
-        return None;
+        return Root::Unreadable;
     }
     String::from_utf8_lossy(&output.stdout)
         .lines()
@@ -145,6 +243,7 @@ fn root_commit(dir: &Path) -> Option<String> {
         .filter(|line| line.len() >= 40 && line.chars().all(|c| c.is_ascii_hexdigit()))
         .map(str::to_owned)
         .min()
+        .map_or(Root::Unreadable, Root::Commit)
 }
 
 #[cfg(test)]
@@ -227,6 +326,131 @@ mod tests {
         assert!(a.key.starts_with("path:"));
         assert_ne!(a.key, b.key, "a path key is per machine");
         assert!(!a.provisional);
+    }
+
+    fn head(dir: &Path) -> String {
+        let output = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(dir)
+            .output()
+            .expect("git");
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    }
+
+    #[test]
+    fn replacement_refs_and_grafts_cannot_borrow_another_projects_key() {
+        let own = repo();
+        let own_key = resolve(own.path(), "host").key;
+        let other = tempfile::tempdir().unwrap();
+        run(other.path(), &["init", "-q"]);
+        std::fs::write(other.path().join("b"), "b").unwrap();
+        run(other.path(), &["add", "b"]);
+        run(other.path(), &["commit", "-q", "-m", "other root"]);
+        std::fs::write(other.path().join("c"), "c").unwrap();
+        run(other.path(), &["add", "c"]);
+        run(other.path(), &["commit", "-q", "-m", "other second"]);
+        let other_key = resolve(other.path(), "host").key;
+        assert_ne!(own_key, other_key);
+        let own_root = head(own.path());
+        let other_head = head(other.path());
+        // Bring the other history's objects in, then splice it under our root.
+        run(
+            own.path(),
+            &[
+                "fetch",
+                "-q",
+                other.path().to_str().unwrap(),
+                "HEAD:refs/other",
+            ],
+        );
+        run(own.path(), &["replace", &own_root, &other_head]);
+        let plain = Command::new("git")
+            .args(["rev-list", "--max-parents=0", "HEAD"])
+            .current_dir(own.path())
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&plain.stdout).contains(&other_key["git:".len()..]),
+            "the replacement really redirects an unprotected git"
+        );
+        assert_eq!(resolve(own.path(), "host").key, own_key);
+        run(own.path(), &["replace", "-d", &own_root]);
+        // A graft file does the same through another door.
+        let grafts = own.path().join(".git/info/grafts");
+        std::fs::create_dir_all(grafts.parent().unwrap()).unwrap();
+        std::fs::write(&grafts, format!("{own_root} {other_head}\n")).unwrap();
+        let plain = Command::new("git")
+            .args(["rev-list", "--max-parents=0", "HEAD"])
+            .current_dir(own.path())
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&plain.stdout).contains(&other_key["git:".len()..]),
+            "the graft really redirects an unprotected git"
+        );
+        assert_eq!(resolve(own.path(), "host").key, own_key);
+    }
+
+    #[test]
+    fn inherited_variables_that_point_git_elsewhere_are_dropped() {
+        let command = git(Path::new("/tmp"));
+        let envs: Vec<(String, Option<String>)> = command
+            .get_envs()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.map(|value| value.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        for name in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_COMMON_DIR",
+            "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_NAMESPACE",
+            "GIT_CEILING_DIRECTORIES",
+            "GIT_REPLACE_REF_BASE",
+            "GIT_CONFIG_PARAMETERS",
+        ] {
+            assert!(
+                envs.contains(&(name.to_owned(), None)),
+                "{name} is not removed: {envs:?}"
+            );
+        }
+        assert!(envs.contains(&("GIT_NO_REPLACE_OBJECTS".to_owned(), Some("1".to_owned()))));
+        assert!(envs.iter().any(|(key, value)| key == "GIT_GRAFT_FILE" && value.is_some()));
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(args[0], "--no-replace-objects");
+    }
+
+    #[test]
+    fn a_shallow_clone_gets_a_machine_local_key_and_says_why() {
+        let dir = repo();
+        std::fs::write(dir.path().join("b"), "b").unwrap();
+        run(dir.path(), &["add", "b"]);
+        run(dir.path(), &["commit", "-q", "-m", "two"]);
+        let full = resolve(dir.path(), "host").key;
+        let parent = tempfile::tempdir().unwrap();
+        let shallow = parent.path().join("shallow");
+        run(
+            parent.path(),
+            &[
+                "clone",
+                "-q",
+                "--depth",
+                "1",
+                &format!("file://{}", dir.path().display()),
+                shallow.to_str().unwrap(),
+            ],
+        );
+        let identity = resolve(&shallow, "host");
+        assert!(identity.key.starts_with("path:"), "{identity:?}");
+        assert_ne!(identity.key, full);
+        assert!(!identity.provisional);
+        assert!(identity.fallback.is_some());
     }
 
     #[test]

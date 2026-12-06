@@ -125,10 +125,18 @@ impl ProjectResolver {
                             path: path.clone(),
                             root_commit: None,
                             provisional: false,
+                            fallback: Some("resolving the project failed"),
                         },
                     }
                 }
             };
+            if let Some(why) = identity.fallback {
+                tracing::info!(
+                    key = %identity.key,
+                    why,
+                    "memory keys this repository to this machine only"
+                );
+            }
             this.record(&identity).await;
             this.lock()
                 .insert(path, Slot::Ready(identity.clone(), Instant::now()));
