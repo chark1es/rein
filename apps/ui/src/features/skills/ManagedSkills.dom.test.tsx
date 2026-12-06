@@ -5,6 +5,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 
 import type { ClientRequest, SkillInventory } from "@/gen";
 import { getState, store } from "@/lib/store/appStore";
+import { expectSkeletonLoad } from "@/test/loading";
 import { ManagedReviewDialog } from "./ManagedSkills";
 import { SkillImportDialog } from "./SkillDialogs";
 import { loadSkills, resetSkillsStore, setSkillsRequesterForTests } from "./store";
@@ -90,5 +91,30 @@ describe("managed-mode dialogs", () => {
         "rein manages your skill folders, so every folder you bring in is taken over.",
       ),
     ).toBeTruthy();
+  });
+});
+
+describe("folder scans", () => {
+  const never = () => new Promise<never>(() => undefined);
+
+  it("draws candidate rows while the import dialog scans, and its button never says Working", async () => {
+    setSkillsRequesterForTests((request) =>
+      request.type === "skills_import_preview" ? never() : Promise.resolve(undefined as never),
+    );
+    await act(async () => {
+      render(<SkillImportDialog open onClose={() => undefined} />);
+    });
+    const dialog = screen.getByRole("dialog");
+    await expectSkeletonLoad("Scanning the harness folders…", dialog);
+    expect(dialog.textContent).not.toMatch(/Working/);
+    expect(dialog.querySelectorAll(".q-li [data-slot='skeleton']").length).toBeGreaterThan(5);
+  });
+
+  it("draws review rows while the managed review scans", async () => {
+    setSkillsRequesterForTests(() => never());
+    await act(async () => {
+      render(<ManagedReviewDialog open onClose={() => undefined} />);
+    });
+    await expectSkeletonLoad("Scanning harness folders…", screen.getByRole("dialog"));
   });
 });

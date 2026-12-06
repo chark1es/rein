@@ -49,8 +49,6 @@
   },
   "pane": {
     "loading": "Loading thread",
-    "connecting": "Connecting…",
-    "connectingTo": "Connecting to {{host}}…",
     "waitingFor": "Waiting for {{harness}} on {{host}}…",
     "waitingNote": "The thread exists on the daemon. Nothing has streamed yet; the first token will replace this outline.",
     "loadFailed": "This thread couldn’t be loaded",

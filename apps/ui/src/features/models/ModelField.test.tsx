@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { HarnessModelCatalog } from "@/gen";
@@ -52,9 +52,35 @@ describe("ModelStatus", () => {
 
   afterEach(cleanup);
 
-  it("says it is detecting while nothing is known", () => {
+  it("shows a placeholder bar while nothing is known, and says so only to assistive tech", async () => {
     status();
-    expect(screen.getByRole("status").textContent).toBe("Detecting Codex models…");
+    const announcement = screen.getByRole("status");
+    // Empty at first: a fast read announces nothing (ADR-072).
+    expect(announcement.textContent).toBe("");
+    expect(announcement.className).toContain("sr-only");
+    expect(document.querySelector('[aria-busy="true"] [data-slot="skeleton"]')).not.toBeNull();
+    await waitFor(() => expect(announcement.textContent).toBe("Detecting Codex models…"));
+    const visible = document.body.cloneNode(true) as HTMLElement;
+    for (const node of visible.querySelectorAll(".sr-only")) node.remove();
+    expect(visible.textContent).not.toMatch(/Detecting/);
+    expect(visible.textContent).toContain("Refresh");
+  });
+
+  it("keeps Refresh's own label on a first read, busy but not saying Detecting", () => {
+    act(() => applyCatalog(catalog({ status: "detecting", models: [], refreshing: true })));
+    status(true);
+    const button = screen.getByRole("button", { name: "Refresh Codex models" });
+    expect(button.getAttribute("aria-busy")).toBe("true");
+    expect(button.textContent).toBe("Refresh");
+    expect(document.body.textContent).not.toMatch(/Detecting/);
+  });
+
+  it("says Detecting on a re-read of a list that is already shown", () => {
+    act(() => applyCatalog(catalog({ refreshing: true })));
+    status();
+    const button = screen.getByRole("button", { name: "Refresh Codex models" });
+    expect(button.getAttribute("aria-busy")).toBe("true");
+    expect(button.textContent).toBe("Detecting…");
   });
 
   it("leaves the first read to a skeleton when asked", () => {

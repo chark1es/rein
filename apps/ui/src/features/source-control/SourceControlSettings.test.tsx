@@ -15,6 +15,7 @@ vi.mock("@/features/harnesses/harnessStore", () => ({
 }));
 
 import { resetTextGenerationForTests } from "@/features/text-generation/textGenerationStore";
+import { expectSkeletonLoad } from "@/test/loading";
 import { SourceControlSettings, sourceControlSummary } from "./SourceControlSettings";
 
 afterEach(cleanup);
@@ -60,5 +61,15 @@ describe("the Source control settings page", () => {
     ).toBe(
       "Claude Code threads use Claude Code; other threads need a text generator, otherwise nothing is generated.",
     );
+  });
+});
+
+describe("the Source control page while its setting is read", () => {
+  it("draws the Messages group as placeholders, with no words", async () => {
+    resetTextGenerationForTests({ settingsLoading: true, loaded: true, generators: [] });
+    render(<SourceControlSettings />);
+    await expectSkeletonLoad("Reading the setting…");
+    // The group's fields in their `.q-field` shape.
+    expect(document.querySelectorAll('[aria-busy="true"] .q-field').length).toBe(2);
   });
 });

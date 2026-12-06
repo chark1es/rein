@@ -2,6 +2,7 @@ import type { TFunction } from "i18next";
 import { CircleAlertIcon, FileTextIcon, RotateCcwIcon, XIcon } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
+import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
 import { formatNumber, i18n } from "@/lib/i18n";
 import { useApp } from "@/lib/store/appStore";
@@ -90,7 +91,17 @@ function Chip({ task, onRemove }: { task: AttachmentDraft; onRemove: () => void 
       </span>
       <span className="q-att-tx">
         <span className="q-att-nm">{task.file.name}</span>
-        <span className="q-att-meta q-num">{statusLine(t, task)}</span>
+        {task.snapshot.phase === "hashing" && !task.invalid ? (
+          // Reading the file before its upload has no number to show yet: a
+          // bar holds the meta line's place until the percentage takes over.
+          <LoadingState inline label={statusLine(t, task)} className="q-att-meta">
+            <span className="flex h-[15px] items-center">
+              <Skeleton width={52} height={7} />
+            </span>
+          </LoadingState>
+        ) : (
+          <span className="q-att-meta q-num">{statusLine(t, task)}</span>
+        )}
       </span>
       <Tip label={t("common:remove")}>
         <button

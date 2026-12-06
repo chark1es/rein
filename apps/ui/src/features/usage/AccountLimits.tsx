@@ -666,11 +666,11 @@ function AccountLimitsSkeleton({ phone }: { phone: boolean }) {
     </div>
   ));
   return phone ? (
-    <div className="q-ph-group q-acct-list" aria-hidden>
+    <div className="q-ph-group q-acct-list q-skel-wait" aria-hidden>
       {accounts}
     </div>
   ) : (
-    <div className="q-sec" aria-hidden>
+    <div className="q-sec q-skel-wait" aria-hidden>
       <Skeleton className="mb-3 h-3 w-30 rounded-sm" />
       <div className="q-list q-acct-list">{accounts}</div>
     </div>

@@ -5,6 +5,7 @@ import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { PhoneLargeTitle, PhoneNavButton } from "@/components/shell/PhoneNav";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
+import { LoadingAnnouncement } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
 import type {
   LimitStatus,
@@ -829,11 +830,9 @@ function LimitHits() {
  */
 function LoadingStatus({ loading }: { loading: boolean }) {
   const { t } = useTranslation("usage");
-  return (
-    <span className="sr-only" role="status">
-      {loading ? t("loadingStatus") : ""}
-    </span>
-  );
+  // Named after the same 180 ms the placeholders wait, so a fast answer
+  // announces nothing (LoadingAnnouncement).
+  return loading ? <LoadingAnnouncement label={t("loadingStatus")} /> : null;
 }
 
 function OfflineNote() {

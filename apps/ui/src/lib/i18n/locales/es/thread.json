@@ -49,8 +49,6 @@
   },
   "pane": {
     "loading": "Cargando el hilo",
-    "connecting": "Conectando…",
-    "connectingTo": "Conectando con {{host}}…",
     "waitingFor": "Esperando a {{harness}} en {{host}}…",
     "waitingNote": "El hilo existe en el daemon. Aún no ha llegado nada; el primer token reemplazará este esquema.",
     "loadFailed": "No se pudo cargar este hilo",

@@ -268,3 +268,13 @@ describe("ThreadPane visits", () => {
     expect(mock.visitThread).not.toHaveBeenCalled();
   });
 });
+
+describe("ThreadPane before the thread is known", () => {
+  it("draws the header as bars, not a Connecting sentence", () => {
+    render(<ThreadPane threadId="th_not_yet_known" />);
+    const main = screen.getByRole("main", { name: "Loading thread" });
+    expect(main.getAttribute("aria-busy")).toBeNull();
+    expect(main.textContent).not.toMatch(/Connecting/);
+    expect(main.querySelector(".q-th-state.q-skel-wait [data-slot='skeleton']")).not.toBeNull();
+  });
+});

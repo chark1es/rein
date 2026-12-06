@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Kbd, shortcut } from "@/components/ui/kbd";
 import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from "@/components/ui/popover";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
-import { Skeleton } from "@/components/ui/skeleton";
+import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
 import type { HarnessKind } from "@/gen";
 import { effortLabel } from "@/lib/threadControls";
@@ -305,7 +305,11 @@ export function ModelSelector({
         <span className="sr-only">{`${label}: `}</span>
         {current ? <HarnessIcon harness={current.harness} className="size-3.5" /> : null}
         {loading && !(value && current) ? (
-          <Skeleton className="h-3 w-24" data-model-selector-loading="" />
+          // A bar in the label's place, after the same 180 ms wait as every
+          // placeholder; the wait sits on a wrapper so the bar keeps its pulse.
+          <span className="q-skel-wait block" data-model-selector-loading="">
+            <Skeleton className="h-3 w-24" />
+          </span>
         ) : (
           <span className={cn("min-w-0 truncate", !(value && current) && "text-muted-foreground")}>
             {modelName}
@@ -583,17 +587,20 @@ function RailButton({
  */
 function ListSkeleton({ label, children }: { label: string; children?: ReactNode }) {
   return (
-    <div className="flex min-h-0 flex-1 flex-col" role="status" aria-label={label} aria-busy>
-      <div className="flex h-9 shrink-0 items-center gap-2 border-b border-border px-3">
-        <Skeleton className="h-3 w-32" />
-      </div>
-      <div className="flex flex-col gap-px p-1">
-        {["w-36", "w-28", "w-40", "w-24"].map((width) => (
-          <div key={width} className="flex h-8 items-center px-2.5">
-            <Skeleton className={cn("h-3", width)} />
-          </div>
-        ))}
-      </div>
+    <div className="flex min-h-0 flex-1 flex-col">
+      <LoadingState label={label}>
+        <div className="flex h-9 shrink-0 items-center gap-2 border-b border-border px-3">
+          <Skeleton className="h-3 w-32" />
+        </div>
+        <div className="flex flex-col gap-px p-1">
+          {["w-36", "w-28", "w-40", "w-24"].map((width) => (
+            <div key={width} className="flex h-8 items-center px-2.5">
+              <Skeleton className={cn("h-3", width)} />
+            </div>
+          ))}
+        </div>
+      </LoadingState>
+      {/* The list's status line (its Refresh) stays live and visible. */}
       {children}
     </div>
   );

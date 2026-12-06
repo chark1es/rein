@@ -466,7 +466,6 @@
     "instructionsLabel": "Instrucciones personalizadas para los mensajes de commit y de pull request",
     "instructionsPlaceholder": "Por ejemplo: usa el imperativo y menciona el cambio visible para el usuario.",
     "summary": {
-      "reading": "Leyendo el modelo de mensajes…",
       "off": "Tú escribes el texto de los commits y pull requests.",
       "claudeCode": "Los mensajes los escribe Claude Code.",
       "codex": "Codex no se usa para los mensajes; elige Claude Code o un generador de texto.",

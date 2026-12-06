@@ -7,9 +7,9 @@ import {
 } from "lucide-react";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
-import { AgentGlyph } from "@/components/agent/AgentGlyph";
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { ChipSelect } from "@/components/common/ChipSelect";
+import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
 import type {
   FsDiff,
@@ -300,6 +300,53 @@ function CommentNote({
   );
 }
 
+const SKELETON_FILES = ["62%", "48%", "70%", "54%", "40%"];
+const SKELETON_LINES = ["46%", "72%", "58%", "80%", "38%", "64%", "52%", "76%", "34%", "60%"];
+
+/**
+ * The review pane while a diff or its file list is read: the scope bar, the
+ * file list (when there is one) and hunk lines with both number columns, in
+ * the loaded pane's own geometry, so nothing moves when the diff arrives.
+ */
+function DiffSkeleton({ label, files }: { label: string; files: boolean }) {
+  return (
+    <LoadingState
+      label={label}
+      className="flex min-h-0 flex-1 flex-col"
+      bodyClassName="flex min-h-0 flex-1 flex-col"
+    >
+      <div className="q-diff-bar">
+        <Skeleton width={180} height={10} />
+      </div>
+      <div className="q-diff-body">
+        {files ? (
+          <div className="q-diff-files">
+            <div className="q-diff-files-head">
+              <Skeleton width={56} height={9} className="my-[3px]" />
+            </div>
+            {SKELETON_FILES.map((width) => (
+              <div key={width} className="q-diff-file" style={{ cursor: "default" }}>
+                <Skeleton width={10} height={9} />
+                <Skeleton width={width} height={9} />
+                <Skeleton width={34} height={8} className="ms-auto" />
+              </div>
+            ))}
+          </div>
+        ) : null}
+        <div className="q-hunk-skel min-w-0 flex-1">
+          {SKELETON_LINES.map((width) => (
+            <div key={width} className="q-hunk-skel-line">
+              <Skeleton width={22} height={8} />
+              <Skeleton width={22} height={8} />
+              <Skeleton width={width} height={8} />
+            </div>
+          ))}
+        </div>
+      </div>
+    </LoadingState>
+  );
+}
+
 export function DiffView({
   path,
   source,
@@ -521,22 +568,10 @@ export function DiffView({
 
   if (loading) {
     return (
-      <div
-        className="q-center-empty"
-        role="status"
-        aria-label={t("diff.loading")}
-        style={{ flex: 1 }}
-      >
-        <div className="q-empty" style={{ padding: 0 }}>
-          <p style={{ margin: 0, display: "flex", alignItems: "center", gap: 8 }}>
-            <AgentGlyph
-              glyph={{ kind: "orb", state: "breathing", speed: 0.35, label: t("diff.loadingText") }}
-              size={14}
-            />
-            {t("diff.loadingText")}
-          </p>
-        </div>
-      </div>
+      <DiffSkeleton
+        label={t("diff.loading")}
+        files={!isPhone && (source === "branch" || source === "commit")}
+      />
     );
   }
   if (error) {
@@ -583,29 +618,7 @@ export function DiffView({
     const emptyCommit = source === "commit" && files && files.files.length === 0;
     const emptyRange = source === "commit" && commits && commits.commits.length === 0;
     if (filesLoading) {
-      return (
-        <div
-          className="q-center-empty"
-          role="status"
-          aria-label={t("diff.listing")}
-          style={{ flex: 1 }}
-        >
-          <div className="q-empty" style={{ padding: 0 }}>
-            <p style={{ margin: 0, display: "flex", alignItems: "center", gap: 8 }}>
-              <AgentGlyph
-                glyph={{
-                  kind: "orb",
-                  state: "breathing",
-                  speed: 0.35,
-                  label: t("diff.listingText"),
-                }}
-                size={14}
-              />
-              {t("diff.listingText")}
-            </p>
-          </div>
-        </div>
-      );
+      return <DiffSkeleton label={t("diff.listing")} files={!isPhone} />;
     }
     if (filesError) {
       return (

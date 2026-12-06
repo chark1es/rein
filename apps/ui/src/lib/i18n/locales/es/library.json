@@ -151,7 +151,6 @@
     }
   },
   "skills": {
-    "loadingRegistry": "Leyendo el registro de skills…",
     "summaryShort_one": "instaladas: {{installed, number}} · {{count, number}} harness",
     "summaryShort_many": "instaladas: {{installed, number}} · {{count, number}} harnesses",
     "summaryShort_other": "instaladas: {{installed, number}} · {{count, number}} harnesses",

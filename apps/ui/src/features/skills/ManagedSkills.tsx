@@ -32,6 +32,7 @@ import { useIsPhone } from "@/hooks/use-media-query";
 import { HARNESS_LABELS } from "@/lib/entities";
 import { formatList, i18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
+import { SkillRowsSkeleton } from "./SkillDialogs";
 import { actOnDisabledSkill, previewManagedSkills, setSkillsManaged, useSkills } from "./store";
 
 /** A stable empty list, so the store selector does not change on every read. */
@@ -297,9 +298,7 @@ export function ManagedReviewDialog({ open, onClose }: { open: boolean; onClose:
           <DialogBody>
             <div className="q-list" style={{ maxHeight: 360, overflow: "auto" }}>
               {scanning ? (
-                <div className="q-li">
-                  <span className="q-faint">{t("skills.review.scanning")}</span>
-                </div>
+                <SkillRowsSkeleton label={t("skills.review.scanning")} kind="review" />
               ) : foreign.length === 0 ? (
                 <div className="q-li">
                   <span className="q-faint">

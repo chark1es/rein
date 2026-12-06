@@ -169,6 +169,7 @@ vi.mock("@/components/thread/ThreadHeader", () => ({ ViewCluster: () => null }))
 vi.mock("@/features/terminal/TerminalPanel", () => ({ TerminalPanel: () => null }));
 vi.mock("./CodeEditor", () => ({ CodeEditor: () => null }));
 
+import { expectSkeletonLoad } from "@/test/loading";
 import { IdePane } from "./IdePane";
 import { listReviewComments, resetReviewComments } from "./reviewComments";
 import { sourceDescription } from "./sources";
@@ -1249,6 +1250,26 @@ describe("one comparison has one branch list and one comment key", () => {
     expect(screen.queryByRole("button", { name: /Loading branches/ })).toBeNull();
     openChip(baseChip);
     expect(await screen.findByRole("option", { name: "release" })).toBeTruthy();
+  });
+
+  it("draws the commit chip as a placeholder while the commits are listed", async () => {
+    await mount();
+    await openDiff();
+
+    const release = holdNext("fs_diff_commits");
+    openChip(screen.getByRole("combobox", { name: "Diff source: Uncommitted" }));
+    fireEvent.click(await screen.findByRole("option", { name: /Commits/ }));
+
+    const chip = await waitFor(() => {
+      const node = document.querySelector<HTMLElement>('[data-slot="chip-skeleton"]');
+      expect(node).not.toBeNull();
+      return node as HTMLElement;
+    });
+    expect(chip.textContent).not.toMatch(/Loading/);
+    await expectSkeletonLoad("Loading commits…", chip);
+
+    await releaseHold(release);
+    await waitFor(() => expect(document.querySelector('[data-slot="chip-skeleton"]')).toBeNull());
   });
 
   it("keys a branch comment on the resolved base, not on the request", async () => {

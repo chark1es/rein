@@ -13,7 +13,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import { Skeleton } from "@/components/ui/skeleton";
+import { LoadingAnnouncement, Skeleton } from "@/components/ui/skeleton";
 import type { ModelPriceOverride, UsagePrices } from "@/gen";
 import { errorWords } from "@/lib/client/errors";
 import { cn } from "@/lib/utils";
@@ -149,7 +149,7 @@ export function checkRow(
 /** The price grid's header and two rows while the prices are read. */
 function PricesSkeleton() {
   return (
-    <table className="q-price-grid" aria-hidden>
+    <table className="q-price-grid q-skel-wait" aria-hidden>
       <tbody>
         <tr className="q-price-row q-price-head">
           <td>
@@ -321,9 +321,7 @@ export function UsagePricesDialog({
           <DialogDescription>{t("prices.description")}</DialogDescription>
         </DialogHeader>
         {/* Outside the busy body, so the change is announced. */}
-        <span className="sr-only" role="status">
-          {!loaded && !error ? t("prices.loadingStatus") : ""}
-        </span>
+        {!loaded && !error ? <LoadingAnnouncement label={t("prices.loadingStatus")} /> : null}
         <DialogBody aria-busy={(!loaded && !error) || undefined}>
           {!loaded ? (
             error ? (

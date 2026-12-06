@@ -2,6 +2,7 @@ import { RotateCwIcon } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { SuggestInput, type Suggestion } from "@/components/ui/autocomplete";
+import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { useProxy } from "@/features/proxy/proxyStore";
 import type { HarnessKind, HarnessModel } from "@/gen";
 import { isModelPlaceholder } from "@/lib/models";
@@ -149,13 +150,16 @@ export function useModelStatus(
 }
 
 /**
- * One quiet line under a model field: what detection is doing or why it
- * failed, and a Refresh control. Refresh is never disabled: the daemon runs
- * one detection per harness however often it is asked, and a click also
+ * One quiet line under a model field: how many models there are or why the
+ * list failed, and a Refresh control. Refresh is never disabled: the daemon
+ * runs one detection per harness however often it is asked, and a click also
  * re-reads a list whose event was missed.
  *
- * `quietWhileDetecting` leaves the first read to the caller's skeleton (the
- * model picker shows placeholder rows) instead of saying it in words.
+ * The first read is a skeleton, never a sentence (ADR-072): a placeholder bar
+ * where the count will be, or, with `quietWhileDetecting`, nothing at all
+ * because the caller's model picker shows placeholder rows. While that first
+ * read runs, Refresh keeps its own label and only spins; "Detecting…" is for a
+ * re-read of a list that is already on screen.
  */
 export function ModelStatus({
   harness,
@@ -172,8 +176,8 @@ export function ModelStatus({
 }) {
   const { t } = useTranslation("common");
   const status = useModelStatus(harness, agentId, name);
-  const { routed, busy } = status;
-  const line = quietWhileDetecting && status.detecting ? null : status.line;
+  const { routed, busy, detecting } = status;
+  const line = detecting ? null : status.line;
 
   return (
     <div
@@ -183,6 +187,15 @@ export function ModelStatus({
       )}
     >
       <span className="min-w-0 flex-1">
+        {detecting && !quietWhileDetecting ? (
+          <LoadingState
+            inline
+            label={status.line?.text ?? t("models.refreshing")}
+            bodyClassName="py-1"
+          >
+            <Skeleton width="11rem" height={8} />
+          </LoadingState>
+        ) : null}
         {line ? (
           <span
             role={line.tone === "error" ? "alert" : "status"}
@@ -196,13 +209,15 @@ export function ModelStatus({
       <button
         type="button"
         onClick={() => void refreshModels(harness, agentId)}
-        title={busy ? t("models.refreshing") : t("models.refreshTitle", { harness: name })}
+        title={
+          busy && !detecting ? t("models.refreshing") : t("models.refreshTitle", { harness: name })
+        }
         aria-label={t("models.refreshAria", { harness: name })}
         aria-busy={busy}
         className="hit-area relative -my-0.5 inline-flex h-5 shrink-0 items-center gap-1 rounded-md px-1 text-xs text-fg-2 transition-colors duration-micro hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-ring"
       >
         <RotateCwIcon className={cn("size-3", busy && "motion-safe:animate-spin")} aria-hidden />
-        {busy ? t("models.refreshing") : t("models.refresh")}
+        {busy && !detecting ? t("models.refreshing") : t("models.refresh")}
       </button>
     </div>
   );

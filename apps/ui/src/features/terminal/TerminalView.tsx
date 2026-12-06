@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import type { ReinClient } from "@/lib/client/client";
 import { useKeybindingsVersion } from "@/lib/keybindings";
 import { cn } from "@/lib/utils";
@@ -189,12 +190,15 @@ export function TerminalView({
         </span>
 
         {showOpening ? (
-          <div
-            className="pointer-events-none absolute inset-0 flex items-center justify-center text-xs text-[var(--fg-3)]"
-            style={{ background: "color-mix(in oklch, var(--bg-sunk) 85%, transparent)" }}
+          // The shell's first prompt line, where xterm will draw it.
+          <LoadingState
+            label={t("terminal.opening")}
+            className="pointer-events-none absolute inset-0"
+            bodyClassName="flex items-center gap-2 px-2 py-1.5"
           >
-            {t("terminal.opening")}
-          </div>
+            <Skeleton width={148} height={9} />
+            <Skeleton shape="block" width={7} height={14} />
+          </LoadingState>
         ) : null}
 
         {showError || showOffline ? (

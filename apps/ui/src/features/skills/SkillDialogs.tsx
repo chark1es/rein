@@ -21,6 +21,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
+import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import type {
   HarnessKind,
   ProtoError,
@@ -364,6 +365,9 @@ export function SkillImportDialog({ open, onClose }: { open: boolean; onClose: (
   const managedMode = useSkills((state) => state.inventory?.managed ?? false);
   const manage = managedMode || manageChoice;
   const [busy, setBusy] = useState(false);
+  // The folder scan is its own state: it shows placeholder rows, while
+  // `busy` is the import the person started and says so on its button.
+  const [scanning, setScanning] = useState(false);
   const [problem, setProblem] = useState<ImportProblem | null>(null);
 
   useEffect(() => {
@@ -373,7 +377,7 @@ export function SkillImportDialog({ open, onClose }: { open: boolean; onClose: (
     setProblem(null);
     setManage(true);
     let cancelled = false;
-    setBusy(true);
+    setScanning(true);
     let reason: ProtoError | null = null;
     void previewSkillImport({
       quiet: true,
@@ -382,7 +386,7 @@ export function SkillImportDialog({ open, onClose }: { open: boolean; onClose: (
       },
     }).then((result) => {
       if (cancelled) return;
-      setBusy(false);
+      setScanning(false);
       setPreview(result);
       if (!result) {
         // The daemon's own message and hint are shown as sent.
@@ -466,8 +470,8 @@ export function SkillImportDialog({ open, onClose }: { open: boolean; onClose: (
           <div className="q-sec-h">
             <h2>{t("skills.import.found")}</h2>
             <span className="aside">
-              {busy && !preview
-                ? t("skills.import.scanning")
+              {scanning
+                ? null
                 : preview
                   ? t("skills.import.summary", {
                       pending,
@@ -478,10 +482,8 @@ export function SkillImportDialog({ open, onClose }: { open: boolean; onClose: (
           </div>
 
           <div className="q-list" style={{ maxHeight: 320, overflow: "auto" }}>
-            {busy && !preview ? (
-              <div className="q-li">
-                <span className="q-faint">{t("skills.import.scanningFolders")}</span>
-              </div>
+            {scanning ? (
+              <SkillRowsSkeleton label={t("skills.import.scanningFolders")} kind="import" />
             ) : !preview ? (
               <div className="q-li">
                 <span className="q-faint">{t("skills.import.noResults")}</span>
@@ -559,12 +561,43 @@ export function SkillImportDialog({ open, onClose }: { open: boolean; onClose: (
           <Button variant="ghost" onClick={onClose}>
             {t("common:cancel")}
           </Button>
-          <Button onClick={() => void importNow()} disabled={busy || chosen.length === 0}>
+          <Button
+            onClick={() => void importNow()}
+            disabled={busy || scanning || chosen.length === 0}
+          >
             {actionLabel}
           </Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>
+  );
+}
+
+/**
+ * Placeholder rows while the harness folders are scanned, in the rows' own
+ * shape: the import list's check box, name, source line and kind badge, or the
+ * managed review's name, source line and choice control.
+ */
+export function SkillRowsSkeleton({ label, kind }: { label: string; kind: "import" | "review" }) {
+  return (
+    <LoadingState label={label}>
+      {["44%", "58%", "36%"].map((width) => (
+        <div key={width} className="q-li" style={{ pointerEvents: "none" }}>
+          {kind === "import" ? (
+            <Skeleton shape="block" width={16} height={16} style={{ borderRadius: 4 }} />
+          ) : null}
+          <div className="grow q-skel-text" style={{ gap: 6 }}>
+            <Skeleton width={width} height={11} />
+            <Skeleton width="72%" height={9} />
+          </div>
+          {kind === "import" ? (
+            <Skeleton shape="block" width={56} height={20} />
+          ) : (
+            <Skeleton shape="block" width={168} height={28} />
+          )}
+        </div>
+      ))}
+    </LoadingState>
   );
 }
 

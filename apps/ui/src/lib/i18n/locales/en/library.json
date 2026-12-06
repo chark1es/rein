@@ -146,7 +146,6 @@
     }
   },
   "skills": {
-    "loadingRegistry": "Reading the skill registry…",
     "summaryShort_one": "{{installed, number}} installed · {{count, number}} harness",
     "summaryShort_other": "{{installed, number}} installed · {{count, number}} harnesses",
     "summary_one": "{{installed, number}} installed · {{count, number}} harness detected · available wherever you choose",

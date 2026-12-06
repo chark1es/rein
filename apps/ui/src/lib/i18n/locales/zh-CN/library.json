@@ -141,7 +141,6 @@
     }
   },
   "skills": {
-    "loadingRegistry": "正在读取技能注册表…",
     "summaryShort_other": "已安装 {{installed, number}} 个 · {{count, number}} 个 harness",
     "summary_other": "已安装 {{installed, number}} 个 · 检测到 {{count, number}} 个 harness · 可在你选择的任何地方使用",
     "findExisting": "查找已有技能",

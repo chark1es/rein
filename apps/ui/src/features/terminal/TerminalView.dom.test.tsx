@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { ReinClient } from "@/lib/client/client";
 import { rebind, resetAllBindings, resetBinding } from "@/lib/keybindings";
+import { expectSkeletonLoad } from "@/test/loading";
 
 // Stands in for the controller: like the real one it opens xterm inside the
 // element and points xterm's input at the description it was given.
@@ -58,5 +59,10 @@ describe("TerminalView", () => {
     expect(document.getElementById(id)?.textContent).toBe(
       "Shift+Tab to reach terminal controls · set a shortcut in Settings → Shortcuts",
     );
+  });
+
+  it("holds a prompt-shaped placeholder while the shell opens, with no words", async () => {
+    render(<TerminalView client={client} threadId={null} host="host_1" cwd="/tmp" active />);
+    await expectSkeletonLoad("Opening shell…");
   });
 });

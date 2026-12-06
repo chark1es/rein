@@ -28,6 +28,8 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { MOD, SHIFT } from "@/components/ui/kbd";
+import { selectTriggerVariants } from "@/components/ui/select";
+import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsList, TabsTab } from "@/components/ui/tabs";
 import { Tip } from "@/components/ui/tooltip";
 import { TerminalPanel } from "@/features/terminal/TerminalPanel";
@@ -91,6 +93,24 @@ function workspaceFor(thread: ThreadSummary | null, turnId: string | null): Work
 /** A cursor position in the status bar, without grouping ("Ln 1204"). */
 function position(value: number): string {
   return formatNumber(value, { useGrouping: false });
+}
+
+/**
+ * A source chip whose options are still being read: the chip's own frame
+ * with a bar where its label goes. The frame is there at once and only the
+ * bar waits 180 ms, so the bar does not jump when the real chip replaces it.
+ */
+function ChipSkeleton({ label }: { label: string }) {
+  return (
+    <span
+      className={cn(selectTriggerVariants(), "pointer-events-none w-36 opacity-70")}
+      data-slot="chip-skeleton"
+    >
+      <LoadingState inline label={label} className="min-w-0 flex-1">
+        <Skeleton width="72%" height={8} />
+      </LoadingState>
+    </span>
+  );
 }
 
 export function IdePane() {
@@ -302,15 +322,11 @@ export function IdePane() {
     }
     if (active.loading) {
       return (
-        <div
-          style={{ display: "grid", gap: 8, padding: 16 }}
-          role="status"
-          aria-label={t("file.loading")}
-        >
+        <LoadingState label={t("file.loading")} bodyClassName="grid gap-2 p-4">
           {[30, 43, 56, 69, 82, 45, 58, 71, 84, 37, 50, 63].map((width) => (
-            <div key={width} className="q-skel" style={{ height: 11, width: `${width}%` }} />
+            <Skeleton key={width} height={11} width={`${width}%`} />
           ))}
-        </div>
+        </LoadingState>
       );
     }
     if (active.error) {
@@ -540,18 +556,21 @@ export function IdePane() {
               void session.selectDiffSource(value);
             }}
           />
-          {showDiff && state.diffSource === "branch" ? (
+          {showDiff &&
+          state.diffSource === "branch" &&
+          state.branchesLoading &&
+          !(state.diffBase ?? state.diffFiles?.base) ? (
+            <ChipSkeleton label={t("bar.loadingBranches")} />
+          ) : showDiff && state.diffSource === "branch" ? (
             <ChipSelect
               label={t("bar.baseBranch")}
               value={state.diffBase ?? state.diffFiles?.base ?? ""}
               placeholder={
-                state.branchesLoading
-                  ? t("bar.loadingBranches")
-                  : state.branchesError
-                    ? t("bar.branchesUnavailable")
-                    : state.diffFiles?.base
-                      ? t("bar.vsBase", { base: state.diffFiles.base })
-                      : t("bar.defaultBase")
+                state.branchesError
+                  ? t("bar.branchesUnavailable")
+                  : state.diffFiles?.base
+                    ? t("bar.vsBase", { base: state.diffFiles.base })
+                    : t("bar.defaultBase")
               }
               options={baseOptions(
                 state.diffBranches?.branches ?? [],
@@ -564,23 +583,19 @@ export function IdePane() {
               onChange={(value) => void session.setDiffBase(value)}
             />
           ) : null}
-          {showDiff && state.diffSource === "commit" ? (
+          {showDiff && state.diffSource === "commit" && state.commitsLoading ? (
+            <ChipSkeleton label={t("bar.loadingCommits")} />
+          ) : showDiff && state.diffSource === "commit" ? (
             <ChipSelect
               label={t("bar.commit")}
               value={state.diffCommit ?? ""}
-              placeholder={
-                state.commitsLoading
-                  ? t("bar.loadingCommits")
-                  : state.commitsError
-                    ? t("bar.commitsUnavailable")
-                    : t("bar.chooseCommit")
-              }
+              placeholder={state.commitsError ? t("bar.commitsUnavailable") : t("bar.chooseCommit")}
               options={(state.diffCommits?.commits ?? []).map((commit) => ({
                 value: commit.sha,
                 label: commitLabel(commit),
                 hint: `${commit.author} · ${commit.short_sha}`,
               }))}
-              disabled={state.commitsLoading || !state.diffCommits}
+              disabled={!state.diffCommits}
               onChange={(value) => void session.setDiffCommit(value)}
             />
           ) : null}

@@ -19,6 +19,7 @@ import { LibraryErrorBanner } from "@/components/pages/LibraryErrorBanner";
 import { PhoneLargeTitle, PhoneNavButton } from "@/components/shell/PhoneNav";
 import { Button } from "@/components/ui/button";
 import { Menu, MenuCheckboxItem, MenuContent, MenuGroup, MenuTrigger } from "@/components/ui/menu";
+import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { TruncatedText } from "@/components/ui/tooltip";
 import type {
   HarnessKind,
@@ -392,22 +393,31 @@ function SkillRow({
 
 function SkeletonList({ label }: { label: string }) {
   return (
-    <div className="q-list" role="status" aria-busy="true" aria-label={label}>
+    <LoadingState label={label} bodyClassName="q-list">
       {[0, 1, 2].map((row) => (
-        <div className="q-li" key={row}>
-          <div className="q-skel" style={{ width: 26, height: 26, borderRadius: 6 }} />
+        <div className="q-li" key={row} style={{ pointerEvents: "none" }}>
+          <Skeleton shape="block" width={26} height={26} />
           <div className="grow">
-            <div className="q-skel" style={{ width: `${44 + row * 10}%`, height: 12 }} />
-            <div
-              className="q-skel"
-              style={{ width: `${62 - row * 8}%`, height: 9, marginTop: 6 }}
-            />
-            <div className="q-skel" style={{ width: "38%", height: 8, marginTop: 6 }} />
+            <Skeleton width={`${44 + row * 10}%`} height={12} />
+            <Skeleton width={`${62 - row * 8}%`} height={9} style={{ marginTop: 6 }} />
+            <Skeleton width="38%" height={8} style={{ marginTop: 6 }} />
           </div>
-          <div className="q-skel w-45 h-6" />
+          <Skeleton shape="block" className="w-45 h-6" />
         </div>
       ))}
-    </div>
+    </LoadingState>
+  );
+}
+
+/**
+ * The summary line's placeholder while the registry is first read. The list
+ * below announces the load, so this bar only waits and shows.
+ */
+function SummarySkeleton({ width }: { width: number }) {
+  return (
+    <span className="q-skel-wait flex h-[1lh] items-center">
+      <Skeleton width={width} height={10} />
+    </span>
   );
 }
 
@@ -453,9 +463,11 @@ export function SkillsPage() {
           <PhoneLargeTitle
             title={t("settings:nav.skills")}
             summary={
-              loading && !inventory
-                ? t("skills.loadingRegistry")
-                : t("skills.summaryShort", { installed: skills.length, count: detected })
+              loading && !inventory ? (
+                <SummarySkeleton width={150} />
+              ) : (
+                t("skills.summaryShort", { installed: skills.length, count: detected })
+              )
             }
             actions={
               <>
@@ -482,9 +494,11 @@ export function SkillsPage() {
                 <div className="grow basis-0">
                   <h1 className="text-xl font-semibold">{t("settings:nav.skills")}</h1>
                   <div className="q-muted mt-1">
-                    {loading && !inventory
-                      ? t("skills.loadingRegistry")
-                      : t("skills.summary", { installed: skills.length, count: detected })}
+                    {loading && !inventory ? (
+                      <SummarySkeleton width={260} />
+                    ) : (
+                      t("skills.summary", { installed: skills.length, count: detected })
+                    )}
                   </div>
                 </div>
                 <Button variant="secondary" onClick={() => setImportOpen(true)}>
