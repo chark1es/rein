@@ -147,18 +147,3 @@ export function glyphForThread(
   }
   return glyphForAgentState(summary.agent_state, toolName);
 }
-
-export function glyphForToolStatus(
-  status: "running" | "completed" | "failed" | "denied",
-): AgentGlyphSpec {
-  switch (status) {
-    case "running":
-      return { kind: "orb", state: "solving", label: label("runningTool") };
-    case "completed":
-      return { kind: "check", label: label("completed") };
-    case "failed":
-      return { kind: "strike", label: label("failed") };
-    case "denied":
-      return { kind: "strike", label: label("denied") };
-  }
-}

@@ -16,6 +16,8 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 
+use crate::tool_summary::{input_summary, one_line};
+
 /// The ACP protocol revision this client offers.
 pub const ACP_PROTOCOL_VERSION: u32 = 1;
 /// The JSON-RPC version string used on every frame.
@@ -915,20 +917,26 @@ impl AcpToolCall {
         raw_input: Option<&Value>,
         locations: &[AcpLocation],
     ) -> String {
-        if let Some(title) = title.filter(|title| !title.is_empty()) {
-            return truncate(title, 140);
+        if let Some(title) = title.map(one_line).filter(|title| !title.is_empty()) {
+            return title;
         }
         if let Some(input) = raw_input {
             for key in ["command", "path", "file_path", "query", "url", "pattern"] {
-                if let Some(text) = input.get(key).and_then(Value::as_str) {
-                    return truncate(text, 140);
+                if let Some(text) = input
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(one_line)
+                    .filter(|text| !text.is_empty())
+                {
+                    return text;
                 }
             }
         }
         if let Some(path) = locations.first() {
-            return truncate(&path.path, 140);
+            return one_line(&path.path);
         }
-        String::new()
+        // Words from any other field, never the input's raw JSON.
+        raw_input.map(input_summary).unwrap_or_default()
     }
 
     /// A text preview of the tool output.
@@ -1562,6 +1570,23 @@ fn truncate(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_titleless_call_reads_as_words_not_json() {
+        let input = json!({ "delaySeconds": 1200, "prompt": "Check CI\nagain" });
+        assert_eq!(
+            AcpToolCall::summary_of(None, Some(&input), &[]),
+            "Check CI again"
+        );
+        assert_eq!(
+            AcpToolCall::summary_of(None, Some(&json!({ "seconds": 5 })), &[]),
+            ""
+        );
+        assert_eq!(
+            AcpToolCall::summary_of(Some("Read  a.rs"), Some(&input), &[]),
+            "Read a.rs"
+        );
+    }
 
     #[test]
     fn capabilities_read_both_spellings_without_duplicate_fields() {

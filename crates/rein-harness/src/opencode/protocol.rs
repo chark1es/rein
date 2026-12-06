@@ -23,10 +23,10 @@ use rein_protocol::{
 use serde_json::Value;
 
 use super::limit;
+use crate::tool_summary::{input_summary, one_line};
 use crate::{HarnessEvent, TurnReport};
 
 const OUTPUT_PREVIEW_CHARS: usize = 2_000;
-const SUMMARY_CHARS: usize = 140;
 const DIAGNOSTIC_CHARS: usize = 320;
 
 /// The normaliser for one OpenCode server event stream.
@@ -797,35 +797,21 @@ fn is_mutating_tool(name: &str) -> bool {
 }
 
 fn tool_summary(name: &str, input: &Value) -> String {
-    let summary = match name.to_ascii_lowercase().as_str() {
-        "shell" | "bash" => input["command"].as_str().unwrap_or_default().to_string(),
+    let rule = match name.to_ascii_lowercase().as_str() {
+        "shell" | "bash" => input["command"].as_str(),
         "edit" | "write" | "patch" | "apply_patch" | "multiedit" | "read" => input["filePath"]
             .as_str()
             .or_else(|| input["file_path"].as_str())
-            .or_else(|| input["path"].as_str())
-            .unwrap_or_default()
-            .to_string(),
-        "grep" | "glob" => input["pattern"]
-            .as_str()
-            .or_else(|| input["path"].as_str())
-            .unwrap_or_default()
-            .to_string(),
-        _ => value_preview(input),
+            .or_else(|| input["path"].as_str()),
+        "grep" | "glob" => input["pattern"].as_str().or_else(|| input["path"].as_str()),
+        _ => None,
     };
-    let summary = if summary.trim().is_empty() {
-        name.to_string()
-    } else {
-        summary
-    };
-    truncate_chars(summary.trim(), SUMMARY_CHARS)
-}
-
-fn value_preview(value: &Value) -> String {
-    match value {
-        Value::Null => String::new(),
-        Value::String(text) => text.clone(),
-        other => other.to_string(),
-    }
+    // A tool rein has no rule for reads as its most telling string field,
+    // never its raw JSON. The row already shows the tool's name, so with
+    // nothing to say the summary stays empty.
+    rule.map(one_line)
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| input_summary(input))
 }
 
 fn content_text(content: &[Value]) -> String {
@@ -951,6 +937,23 @@ mod tests {
             "type": event_type,
             "data": data,
         }))
+    }
+
+    #[test]
+    fn a_tool_without_a_rule_reads_as_words_not_json() {
+        let input = serde_json::json!({ "url": "https://example.com/docs", "format": "markdown" });
+        assert_eq!(tool_summary("webfetch", &input), "https://example.com/docs");
+        let mcp = serde_json::json!({ "owner": "rein", "title": "Flaky auth test" });
+        assert_eq!(
+            tool_summary("mcp__github__create_issue", &mcp),
+            "Flaky auth test"
+        );
+        assert_eq!(
+            tool_summary("sleep", &serde_json::json!({ "seconds": 5 })),
+            ""
+        );
+        let shell = serde_json::json!({ "command": "cd /w\n  && ls" });
+        assert_eq!(tool_summary("bash", &shell), "cd /w && ls");
     }
 
     #[test]

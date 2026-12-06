@@ -749,18 +749,6 @@
   flex: none;
   transition: transform var(--duration-popup) var(--ease-enter);
 }
-/* The hover-only chevron hangs into the row's own padding, so the resting
-   meta ends 14px in from the column: the same edge as a changes card's file
-   stats and actions. */
-.q-tool .chev {
-  color: var(--fg-3);
-  opacity: 0;
-  transition:
-    opacity var(--duration-micro),
-    transform var(--duration-popup) var(--ease-enter);
-  flex: none;
-  margin: 0 -8px 0 -2px;
-}
 .q-ph-pg-h .chev {
   color: var(--fg-3);
   transition: transform var(--duration-popup) var(--ease-enter);
@@ -1779,13 +1767,17 @@
   margin: 0 0 12px;
   text-wrap: pretty;
 }
+/* ── Tool calls ──────────────────────────────────────────────────────────
+   T3 Code's work log: each call is one quiet line (kind icon, the tool's
+   name as words, what it worked on, what came of it). A finished call has
+   no status glyph; a failed one turns its icon red and says so. */
 .q-tools {
   margin: 4px 0 14px;
 }
 .q-tool {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   height: 28px;
   padding: 0 8px;
   margin: 0 -8px;
@@ -1794,43 +1786,10 @@
   color: var(--fg-2);
   width: calc(100% + 16px);
   text-align: left;
+  transition: background-color var(--duration-micro);
 }
 .q-tool:hover {
   background: var(--hover);
-}
-.q-tool .verb {
-  width: 44px;
-  flex: none;
-  color: var(--fg-2);
-}
-.q-tool .tgt {
-  font-family: var(--mono);
-  font-size: 12px;
-  color: var(--fg);
-  flex: 1;
-  min-width: 0;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.q-tool .m {
-  font-size: 12px;
-  color: var(--fg-3);
-  flex: none;
-}
-.q-tool .add {
-  color: var(--add-tx);
-}
-
-.q-tool .pm .add {
-  color: var(--add-tx);
-}
-.q-tool .del {
-  color: var(--del-tx);
-}
-
-.q-tool .pm .del {
-  color: var(--del-tx);
 }
 .q-tool .st {
   width: 16px;
@@ -1839,27 +1798,111 @@
   color: var(--fg-3);
   flex: none;
 }
-.q-tool:hover .chev {
+/* The name and its target share one baseline and one sweep while running. */
+.q-tool .lbl {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  overflow: hidden;
+}
+.q-tool .verb {
+  flex: none;
+  max-width: 45%;
+  color: var(--fg-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.q-tool .tgt {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--fg-2);
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.q-tool:hover .tgt {
+  color: var(--fg);
+}
+.q-tool .m {
+  font-size: 12px;
+  color: var(--fg-3);
+  flex: none;
+}
+/* A failed or denied call: its icon and its meta take the danger colour over
+   the quiet defaults above, and the meta always names the failure. */
+.q-tool .st.q-danger,
+.q-tool .m.q-danger {
+  color: var(--danger);
+}
+.q-tool .add {
+  color: var(--add-tx);
+}
+.q-tool .del {
+  color: var(--del-tx);
+}
+/* The chevron rests faint so it is never hover-only, and hangs into the
+   row's own padding, so the meta ends 14px in from the column: the same edge
+   as a changes card's file stats and actions. */
+.q-tool .q-icon.chev {
+  color: var(--fg-3);
+  opacity: 0.55;
+  transition:
+    opacity var(--duration-micro),
+    transform var(--duration-popup) var(--ease-enter);
+  flex: none;
+  margin: 0 -8px 0 -2px;
+}
+.q-tool:hover .q-icon.chev,
+.q-tool:focus-visible .q-icon.chev,
+.q-tool[aria-expanded="true"] .q-icon.chev {
   opacity: 1;
 }
-.q-tool[aria-expanded="true"] .chev {
-  opacity: 1;
+.q-tool[aria-expanded="true"] .q-icon.chev {
   transform: rotate(90deg);
-}
-/* A fold's chevron always shows: it is the line's whole affordance. */
-.q-tool.q-tool-group .chev {
-  opacity: 1;
 }
 /* A folded run of calls: the count, then what kinds ran, in the quieter
    text colour so the agent's own words stay the loudest thing in the turn. */
 .q-tool-group .cnt {
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   color: var(--fg-2);
 }
 .q-tool-group .tgt.kinds {
   font-family: inherit;
   font-size: 12px;
   color: var(--fg-3);
+  /* Narrow rows shrink the kinds first, then the count, each ending in an
+     ellipsis rather than being clipped mid-word. */
+  flex: 0 1000 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* "running <tool>" can name a long MCP tool: it takes at most two fifths of the line
+   and ends in an ellipsis, so the count and the chevron always fit. */
+.q-tool-group .m {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 40%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* On the narrowest phones the running tool name gives up more room, so the
+   count and what kinds ran stay readable. */
+@media (max-width: 360px) {
+  .q-tool-group .m {
+    max-width: 30%;
+  }
 }
 /* The open fold hangs under its summary on a hairline, so the calls read as
    that line's contents rather than as more of the turn. */
@@ -1873,48 +1916,99 @@
   padding: 0 8px 0 4px;
   width: calc(100% + 12px);
 }
-.q-tool-dlg-title {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-family: var(--mono);
-  font-size: 15px;
-  overflow-wrap: anywhere;
+/* A running call: a narrow highlight crosses its words, in steps, the way
+   T3 Code marks live tool work. It is not the agent's orb, which stays the
+   one sign of the agent itself. Without motion the words simply sit still
+   and the meta says "running". */
+@keyframes q-tool-shine {
+  from {
+    background-position:
+      -4.5rem 0,
+      0 0;
+  }
+  to {
+    background-position:
+      calc(100% + 4.5rem) 0,
+      0 0;
+  }
 }
-.q-tool-dlg-title .st {
-  display: grid;
-  place-items: center;
-  color: var(--fg-3);
-  flex: none;
+@media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+  .q-tool[data-running] .lbl {
+    background-image:
+      linear-gradient(90deg, transparent, var(--fg), transparent),
+      linear-gradient(var(--fg-3), var(--fg-3));
+    background-size:
+      4.5rem 100%,
+      100% 100%;
+    background-repeat: no-repeat;
+    -webkit-background-clip: text;
+    background-clip: text;
+    animation: q-tool-shine 2.2s steps(30) infinite;
+  }
+  .q-tool[data-running] .lbl > * {
+    color: transparent;
+  }
 }
-.q-tool-dlg-summary {
-  margin: 0;
-  font: 12px / 18px var(--mono);
-  color: var(--fg);
-  overflow-wrap: anywhere;
-}
-.q-tool-dlg-sec h3 {
-  margin: 0 0 6px;
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--fg-3);
-}
-.q-tool-dlg-sec p {
-  margin: 0;
-  font-size: 13px;
-}
-.q-tool-dlg-pre {
-  margin: 0;
-  padding: 10px 12px;
+/* An open call's input and output: one bounded mono well under the row,
+   aligned with its words. Field names are quiet, the output reads in full
+   colour, and a hairline separates the two. */
+.q-tool-detail {
+  margin: 2px 0 8px 24px;
+  padding: 8px 10px;
   border-radius: 8px;
   background: var(--bg-sunk);
   box-shadow: inset 0 0 0 1px var(--line);
   font: 12px / 18px var(--mono);
   color: var(--fg-2);
+  max-height: min(20rem, 50dvh);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.q-tool-detail:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+.q-tool-io-name {
+  color: var(--fg-3);
+  overflow-wrap: anywhere;
+}
+.q-tool-io-in {
+  margin: 0;
+  font: inherit;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  max-height: 50dvh;
-  overflow: auto;
+}
+dl.q-tool-io-in {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 2px 12px;
+}
+.q-tool-io-in > div {
+  display: contents;
+}
+.q-tool-io-in dt {
+  color: var(--fg-3);
+}
+.q-tool-io-in dd {
+  margin: 0;
+}
+.q-tool-io-name + .q-tool-io-sec {
+  margin-top: 4px;
+}
+.q-tool-io-sec + .q-tool-io-sec {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+.q-tool-io-out {
+  margin: 0;
+  font: inherit;
+  color: var(--fg);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.q-tool-io-out.q-tool-io-none {
+  color: var(--fg-3);
 }
 
 .q-changes {
@@ -3805,9 +3899,6 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-.q-tool .q-tool-ok {
-  color: var(--fg-3);
 }
 .q-chip.q-chip-field {
   padding: 0 6px 0 7px;

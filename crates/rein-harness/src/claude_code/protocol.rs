@@ -23,9 +23,9 @@ use serde_json::Value;
 
 use super::limit;
 use crate::HarnessEvent;
+use crate::tool_summary::{input_summary, one_line};
 
 const OUTPUT_PREVIEW_CHARS: usize = 2_000;
-const SUMMARY_CHARS: usize = 140;
 const DIAGNOSTIC_CHARS: usize = 320;
 
 /// Normalised summary of one completed Claude Code turn.
@@ -126,17 +126,12 @@ pub fn tool_summary(name: &str, input: Option<&Value>) -> String {
         _ => None,
     };
 
-    match candidate {
-        Some(text) => truncate_chars(text.trim(), SUMMARY_CHARS),
-        None => {
-            let json = serde_json::to_string(input).unwrap_or_default();
-            if json == "{}" || json == "null" {
-                String::new()
-            } else {
-                truncate_chars(&json, SUMMARY_CHARS)
-            }
-        }
-    }
+    // A tool rein has no rule for (an MCP tool, `ScheduleWakeup`) still reads
+    // as words: its most telling string field, never its raw JSON.
+    candidate
+        .map(one_line)
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| input_summary(input))
 }
 
 /// One `control_response` the CLI sends for a control request.
@@ -1079,6 +1074,31 @@ mod tests {
         let read = serde_json::json!({"file_path": "/tmp/a.rs"});
         assert_eq!(tool_summary("Read", Some(&read)), "/tmp/a.rs");
         assert_eq!(tool_summary("Bash", None), "");
+    }
+
+    #[test]
+    fn a_tool_without_a_rule_reads_as_words_not_json() {
+        // The row once read `Schedule{"delaySeconds":1200,"noop":true,…`.
+        let wakeup = serde_json::json!({
+            "delaySeconds": 1200,
+            "noop": true,
+            "prompt": "Check CI for the open PR",
+            "reason": "watching CI",
+        });
+        assert_eq!(
+            tool_summary("ScheduleWakeup", Some(&wakeup)),
+            "Check CI for the open PR"
+        );
+        let mcp =
+            serde_json::json!({ "owner": "rein", "title": "Flaky auth test", "labels": ["ci"] });
+        assert_eq!(
+            tool_summary("mcp__github__create_issue", Some(&mcp)),
+            "Flaky auth test"
+        );
+        let numbers = serde_json::json!({ "seconds": 5 });
+        assert_eq!(tool_summary("mcp__clock__sleep", Some(&numbers)), "");
+        let multiline = serde_json::json!({ "command": "cd /w\n  && ls" });
+        assert_eq!(tool_summary("Bash", Some(&multiline)), "cd /w && ls");
     }
 
     #[test]

@@ -1,36 +1,76 @@
-import { CheckIcon, ChevronRightIcon, CircleAlertIcon } from "lucide-react";
-import { useId, useRef, useState } from "react";
+import {
+  BotIcon,
+  BrainIcon,
+  ChevronRightIcon,
+  EyeIcon,
+  GlobeIcon,
+  ListTodoIcon,
+  type LucideIcon,
+  PlugIcon,
+  SearchIcon,
+  SquarePenIcon,
+  TerminalIcon,
+  WrenchIcon,
+} from "lucide-react";
+import {
+  Fragment,
+  type ReactNode,
+  type UIEvent,
+  useId,
+  useLayoutEffect,
+  useReducer,
+  useRef,
+} from "react";
 import { useTranslation } from "react-i18next";
 
-import { AgentGlyph } from "@/components/agent/AgentGlyph";
-import {
-  Dialog,
-  DialogBody,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
 import type { ToolCall } from "@/gen";
-import { glyphForToolStatus } from "@/lib/agent";
 import { toolStatsLabel } from "@/lib/format";
 import { formatDuration } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
+import { inputFields, type ToolKind, toolKind, toolLabel, toolSummary } from "./toolPresentation";
 
-function stringify(value: unknown): string {
-  if (value === null || value === undefined) return "";
-  if (typeof value === "string") return value;
-  try {
-    return JSON.stringify(value, null, 2);
-  } catch {
-    return String(value);
-  }
+const KIND_ICON: Record<ToolKind, LucideIcon> = {
+  run: TerminalIcon,
+  read: EyeIcon,
+  edit: SquarePenIcon,
+  search: SearchIcon,
+  web: GlobeIcon,
+  agent: BotIcon,
+  plan: ListTodoIcon,
+  think: BrainIcon,
+  mcp: PlugIcon,
+  other: WrenchIcon,
+};
+
+/**
+ * Rows the person opened or closed, so a row the stream unmounts while it
+ * scrolls out of view comes back the way it was left. Keys carry the thread
+ * and turn, since harnesses reuse call ids like `call_1` across threads.
+ */
+const openRows = new Map<string, boolean>();
+
+/** Forget every remembered row. For tests. */
+export function resetOpenRows() {
+  openRows.clear();
 }
 
-/** A tool's name as a short word: "read_file" → "read file", cut at 9 letters. */
-function verbOf(name: string): string {
-  const word = name.replace(/[_-]+/g, " ");
-  return word.length > 9 ? `${word.slice(0, 8)}…` : word;
+const callKey = (scope: string, call: ToolCall) => `${scope}|call|${call.tool_call_id}`;
+
+/** A row's open state: what the person last chose, else `fallback`. */
+function useOpenRow(key: string, fallback: () => boolean = () => false) {
+  const [, rerender] = useReducer((count: number) => count + 1, 0);
+  let open = openRows.get(key);
+  if (open === undefined) {
+    open = fallback();
+    // A row opened by its fallback stays open until the person closes it,
+    // even when what made the fallback true changes later.
+    if (open) openRows.set(key, true);
+  }
+  const toggle = () => {
+    openRows.set(key, !open);
+    rerender();
+  };
+  return [open, toggle] as const;
 }
 
 function isFailed(toolCall: ToolCall): boolean {
@@ -43,157 +83,177 @@ function elapsedOf(toolCall: ToolCall): number | null {
     : null;
 }
 
-function StatusMark({ toolCall }: { toolCall: ToolCall }) {
-  const { t } = useTranslation("thread");
-  if (toolCall.status === "completed") {
-    // A finished call is a quiet tick. The circled check is the thread's
-    // "done" glyph and must not be read as one.
-    return (
-      <CheckIcon
-        className="q-icon s14 q-tool-ok"
-        strokeWidth={1.5}
-        aria-label={t("glyph.completed")}
-      />
-    );
-  }
-  return <AgentGlyph glyph={glyphForToolStatus(toolCall.status)} size={14} />;
+/** What the tool does, as a small line icon. It never moves. */
+function KindIcon({ name }: { name: string }) {
+  const Icon = KIND_ICON[toolKind(name)];
+  return <Icon className="q-icon s14" strokeWidth={1.5} aria-hidden />;
 }
 
-/** The right-hand meta: diff or result stats, a slow call's time, or a status word. */
+/**
+ * The right-hand meta: the status word when the call failed, was denied or is
+ * still running, then its diff or result stats, then a slow call's time. A
+ * failure always says so, even when it also has stats or took a while.
+ */
 function ToolMeta({ toolCall }: { toolCall: ToolCall }) {
   const { t } = useTranslation("thread");
   const elapsed = elapsedOf(toolCall);
   const failed = isFailed(toolCall);
   const stats = toolStatsLabel(toolCall.stats);
-  const slow = elapsed !== null && elapsed >= 1000;
+  const parts: ReactNode[] = [];
+  if (failed || toolCall.status === "running") {
+    parts.push(t(`tool.status.${toolCall.status}`));
+  }
+  if (stats?.kind === "diff") {
+    parts.push(
+      <span className="pm" key="pm">
+        <span className="add">+{stats.added}</span> <span className="del">−{stats.removed}</span>
+      </span>,
+    );
+  } else if (stats) {
+    parts.push(stats.text);
+  }
+  // Under a second reads "0 sec", so a quick call shows no time.
+  if (elapsed !== null && elapsed >= 1000) parts.push(formatDuration(elapsed));
   return (
     <span className={cn("m q-num", failed && "q-danger")}>
-      {stats?.kind === "diff" ? (
-        <span className="pm">
-          <span className="add">+{stats.added}</span> <span className="del">−{stats.removed}</span>
-        </span>
-      ) : stats ? (
-        stats.text
-      ) : null}
-      {stats && slow ? " · " : null}
-      {slow
-        ? formatDuration(elapsed)
-        : !stats && elapsed !== null && !failed
-          ? ""
-          : !stats
-            ? t(`tool.status.${toolCall.status}`)
-            : null}
+      {parts.map((part, index) => (
+        // biome-ignore lint/suspicious/noArrayIndexKey: the parts are a fixed, ordered list
+        <Fragment key={index}>
+          {index > 0 ? " · " : null}
+          {part}
+        </Fragment>
+      ))}
     </span>
   );
 }
 
-/** One call as a single line. Clicking it opens the call's input and output. */
-export function ToolCard({
+/** Output still arriving stays scrolled to its newest line unless the reader scrolled up. */
+function useFollowTail(active: boolean, content: string) {
+  const ref = useRef<HTMLElement>(null);
+  const atEnd = useRef(true);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: re-pin whenever the output grows
+  useLayoutEffect(() => {
+    const element = ref.current;
+    if (active && element && atEnd.current) element.scrollTop = element.scrollHeight;
+  }, [active, content]);
+  const onScroll = (event: UIEvent<HTMLElement>) => {
+    const { scrollHeight, scrollTop, clientHeight } = event.currentTarget;
+    atEnd.current = scrollHeight - scrollTop - clientHeight <= 4;
+  };
+  return { ref, onScroll };
+}
+
+/** A call's input and output, in one bounded well under its row. */
+function ToolDetail({
   toolCall,
-  onOpen,
+  id,
+  labelledBy,
 }: {
   toolCall: ToolCall;
-  /** Opens the details. A card without a handler keeps its own dialog. */
-  onOpen?: (toolCall: ToolCall) => void;
+  id: string;
+  labelledBy: string;
 }) {
-  const [ownOpen, setOwnOpen] = useState(false);
-  const failed = isFailed(toolCall);
+  const { t } = useTranslation("thread");
+  const running = toolCall.status === "running";
+  const output = toolCall.output ?? "";
+  const input = inputFields(toolCall.input);
+  const summary = toolSummary(toolCall);
+  const follow = useFollowTail(running, output);
+  // The row shows the name as words; when those differ, the exact name (with
+  // an MCP tool's server) is what the person searches logs and settings for.
+  const exactName = toolLabel(toolCall.name) !== toolCall.name;
   return (
-    <>
-      <button
-        type="button"
-        className="q-tool"
-        aria-haspopup="dialog"
-        onClick={() => (onOpen ? onOpen(toolCall) : setOwnOpen(true))}
-      >
-        <span className={cn("st", failed && "q-danger")}>
-          <StatusMark toolCall={toolCall} />
-        </span>
-        <span className="verb">{verbOf(toolCall.name)}</span>
-        <span className="tgt">{toolCall.summary}</span>
-        <ToolMeta toolCall={toolCall} />
-        <ChevronRightIcon className="q-icon s14 chev" strokeWidth={1.5} aria-hidden />
-      </button>
-      {onOpen ? null : (
-        <ToolDetailsDialog toolCall={ownOpen ? toolCall : null} onClose={() => setOwnOpen(false)} />
-      )}
-    </>
+    <section
+      ref={follow.ref}
+      onScroll={follow.onScroll}
+      className="q-tool-detail"
+      id={id}
+      aria-labelledby={labelledBy}
+      // biome-ignore lint/a11y/noNoninteractiveTabindex: a scrolling well must be reachable by keyboard; WebKit does not focus scrollers on its own
+      tabIndex={0}
+    >
+      {exactName ? <div className="q-tool-io-name">{toolCall.name}</div> : null}
+      {/* With no input to show, the summary is the only full account of what
+          the call worked on; the row may have cut it short. The row's own
+          name already reads it out, so screen readers skip it here. */}
+      {!input && summary ? (
+        <div className="q-tool-io-sec" aria-hidden="true">
+          <p className="q-tool-io-in">{summary}</p>
+        </div>
+      ) : null}
+      {input ? (
+        <div className="q-tool-io-sec">
+          <span className="sr-only">{t("tool.input")}</span>
+          {input.kind === "fields" ? (
+            <dl className="q-tool-io-in">
+              {input.fields.map(([key, value]) => (
+                <div key={key}>
+                  <dt>{key}</dt>
+                  <dd>{value}</dd>
+                </div>
+              ))}
+            </dl>
+          ) : (
+            <pre className="q-tool-io-in">{input.text}</pre>
+          )}
+        </div>
+      ) : null}
+      <div className="q-tool-io-sec">
+        <span className="sr-only">{t("tool.output")}</span>
+        {output ? (
+          <pre className="q-tool-io-out">{output}</pre>
+        ) : (
+          <p className="q-tool-io-out q-tool-io-none">
+            {running ? t("tool.noOutput") : t("tool.noOutputDone")}
+          </p>
+        )}
+      </div>
+    </section>
   );
 }
 
-/** A call's full input and output, in a modal so the thread keeps its place. */
-export function ToolDetailsDialog({
+/**
+ * One call as a single quiet line: what kind of tool, its name as words, what
+ * it worked on, and what came of it. Opening it shows the input and output
+ * underneath, in place. A running call's words carry a slow sweep; the
+ * agent's orb belongs to the agent alone.
+ */
+export function ToolCard({
   toolCall,
-  onClose,
+  scope = "",
 }: {
-  toolCall: ToolCall | null;
-  onClose: () => void;
+  toolCall: ToolCall;
+  /** The thread and turn the call belongs to, so its open state is its own. */
+  scope?: string;
 }) {
-  const { t } = useTranslation("thread");
-  const inputId = useId();
-  const outputId = useId();
-  // The dialog keeps showing the last call while it animates closed.
-  const last = useRef<ToolCall | null>(toolCall);
-  if (toolCall) last.current = toolCall;
-  const call = toolCall ?? last.current;
-  const input = call ? stringify(call.input) : "";
-  const output = call?.output ?? "";
-  const elapsed = call ? elapsedOf(call) : null;
-  const failed = call ? isFailed(call) : false;
-  const stats = call ? toolStatsLabel(call.stats) : null;
-  const facts = call
-    ? [
-        t(`tool.status.${call.status}`),
-        stats ? (stats.kind === "diff" ? `+${stats.added} −${stats.removed}` : stats.text) : null,
-        // Under a second reads "0 sec"; the row hides it for the same reason.
-        elapsed !== null && elapsed >= 1000
-          ? t("tool.took", { time: formatDuration(elapsed) })
-          : null,
-      ].filter(Boolean)
-    : [];
-
+  const [open, toggle] = useOpenRow(callKey(scope, toolCall));
+  const rowId = useId();
+  const detailId = useId();
+  const failed = isFailed(toolCall);
+  const summary = toolSummary(toolCall);
   return (
-    <Dialog
-      open={toolCall !== null}
-      onOpenChange={(open) => {
-        if (!open) onClose();
-      }}
-    >
-      <DialogContent size="xl">
-        {call ? (
-          <>
-            <DialogHeader>
-              <DialogTitle className="q-tool-dlg-title">
-                <span className={cn("st", failed && "q-danger")}>
-                  <StatusMark toolCall={call} />
-                </span>
-                <span>{call.name}</span>
-              </DialogTitle>
-              <DialogDescription className={cn("q-num", failed && "q-danger")}>
-                {facts.join(" · ")}
-              </DialogDescription>
-            </DialogHeader>
-            <DialogBody>
-              {call.summary ? <p className="q-tool-dlg-summary">{call.summary}</p> : null}
-              {input ? (
-                <section className="q-tool-dlg-sec" aria-labelledby={inputId}>
-                  <h3 id={inputId}>{t("tool.input")}</h3>
-                  <pre className="q-tool-dlg-pre">{input}</pre>
-                </section>
-              ) : null}
-              <section className="q-tool-dlg-sec" aria-labelledby={outputId}>
-                <h3 id={outputId}>{t("tool.output")}</h3>
-                {output ? (
-                  <pre className="q-tool-dlg-pre">{output}</pre>
-                ) : (
-                  <p className="q-faint">{t("tool.noOutput")}</p>
-                )}
-              </section>
-            </DialogBody>
-          </>
-        ) : null}
-      </DialogContent>
-    </Dialog>
+    <div className="q-tool-item">
+      <button
+        type="button"
+        id={rowId}
+        className="q-tool"
+        data-running={toolCall.status === "running" ? "" : undefined}
+        aria-expanded={open}
+        aria-controls={open ? detailId : undefined}
+        onClick={toggle}
+      >
+        <span className={cn("st", failed && "q-danger")}>
+          <KindIcon name={toolCall.name} />
+        </span>
+        <span className="lbl">
+          <span className="verb">{toolLabel(toolCall.name)}</span>
+          {summary ? <span className="tgt">{summary}</span> : null}
+        </span>
+        <ToolMeta toolCall={toolCall} />
+        <ChevronRightIcon className="q-icon s14 chev" strokeWidth={1.5} aria-hidden />
+      </button>
+      {open ? <ToolDetail toolCall={toolCall} id={detailId} labelledBy={rowId} /> : null}
+    </div>
   );
 }
 
@@ -201,13 +261,26 @@ export function ToolDetailsDialog({
 function breakdown(calls: ToolCall[]): string {
   const counts = new Map<string, number>();
   for (const call of calls) {
-    const verb = verbOf(call.name);
-    counts.set(verb, (counts.get(verb) ?? 0) + 1);
+    const label = toolLabel(call.name);
+    counts.set(label, (counts.get(label) ?? 0) + 1);
   }
   const sorted = [...counts.entries()].sort((a, b) => b[1] - a[1]);
-  const shown = sorted.slice(0, 3).map(([verb, count]) => (count > 1 ? `${verb} ${count}` : verb));
+  const shown = sorted
+    .slice(0, 3)
+    .map(([label, count]) => (count > 1 ? `${label} ${count}` : label));
   const rest = sorted.length - shown.length;
   return rest > 0 ? `${shown.join(" · ")} · +${rest}` : shown.join(" · ");
+}
+
+/** The tool a fold mostly ran, for the icon its summary line leads with. */
+function mostUsed(calls: ToolCall[]): string {
+  const counts = new Map<ToolKind, { count: number; name: string }>();
+  for (const call of calls) {
+    const kind = toolKind(call.name);
+    const seen = counts.get(kind);
+    counts.set(kind, { count: (seen?.count ?? 0) + 1, name: seen?.name ?? call.name });
+  }
+  return [...counts.values()].sort((a, b) => b.count - a.count)[0]?.name ?? "";
 }
 
 /**
@@ -216,25 +289,30 @@ function breakdown(calls: ToolCall[]): string {
  * One call is a single line. Several fold under one summary line that says
  * how many ran, which kinds, and which one is running now, so a long turn
  * reads as its messages rather than as a wall of calls. Opening the fold
- * lists the calls; clicking one shows its input and output in a modal.
+ * lists the calls; opening a call shows its input and output under it.
  */
-export function ToolGroup({ calls }: { calls: ToolCall[] }) {
+export function ToolGroup({
+  calls,
+  scope = "",
+}: {
+  calls: ToolCall[];
+  /** The thread and turn the calls belong to, so their open state is their own. */
+  scope?: string;
+}) {
   const { t } = useTranslation("thread");
-  const [expanded, setExpanded] = useState(false);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  // A lone call the person opened stays open when the next call arrives and
+  // folds it: the fold starts open until the person closes it.
+  const [expanded, toggle] = useOpenRow(
+    `${scope}|group|${calls[0]?.tool_call_id ?? ""}`,
+    () => calls.length > 1 && calls.some((call) => openRows.get(callKey(scope, call)) === true),
+  );
   const listId = useId();
-  // Look the call up again on every render so the modal follows a running
-  // call as its output arrives.
-  const selected = calls.find((call) => call.tool_call_id === selectedId) ?? null;
-  const open = (call: ToolCall) => setSelectedId(call.tool_call_id);
-  const dialog = <ToolDetailsDialog toolCall={selected} onClose={() => setSelectedId(null)} />;
 
   const only = calls.length === 1 ? calls[0] : undefined;
   if (only) {
     return (
       <div className="q-tools">
-        <ToolCard toolCall={only} onOpen={open} />
-        {dialog}
+        <ToolCard toolCall={only} scope={scope} />
       </div>
     );
   }
@@ -246,24 +324,21 @@ export function ToolGroup({ calls }: { calls: ToolCall[] }) {
       <button
         type="button"
         className="q-tool q-tool-group"
+        data-running={running ? "" : undefined}
         aria-expanded={expanded}
         aria-controls={expanded ? listId : undefined}
-        onClick={() => setExpanded((value) => !value)}
+        onClick={toggle}
       >
-        <span className={cn("st", failed > 0 && !running && "q-danger")}>
-          {running ? (
-            <StatusMark toolCall={running} />
-          ) : failed > 0 ? (
-            <CircleAlertIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-          ) : (
-            <CheckIcon className="q-icon s14 q-tool-ok" strokeWidth={1.5} aria-hidden />
-          )}
+        <span className="st">
+          <KindIcon name={running?.name ?? mostUsed(calls)} />
         </span>
-        <span className="cnt">{t("tool.calls", { count: calls.length })}</span>
-        <span className="tgt kinds">{breakdown(calls)}</span>
+        <span className="lbl">
+          <span className="cnt">{t("tool.calls", { count: calls.length })}</span>
+          <span className="tgt kinds">{breakdown(calls)}</span>
+        </span>
         <span className={cn("m", failed > 0 && "q-danger")}>
           {running
-            ? t("tool.runningNow", { tool: verbOf(running.name) })
+            ? t("tool.runningNow", { tool: toolLabel(running.name) })
             : failed > 0
               ? t("tool.failedCount", { count: failed })
               : null}
@@ -273,11 +348,10 @@ export function ToolGroup({ calls }: { calls: ToolCall[] }) {
       {expanded ? (
         <div className="q-tool-list" id={listId}>
           {calls.map((call) => (
-            <ToolCard key={call.tool_call_id} toolCall={call} onOpen={open} />
+            <ToolCard key={call.tool_call_id} toolCall={call} scope={scope} />
           ))}
         </div>
       ) : null}
-      {dialog}
     </div>
   );
 }

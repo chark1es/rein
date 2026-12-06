@@ -3,6 +3,18 @@
 All notable changes to rein are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses semantic versioning.
 
+## Unreleased
+
+### Fixed
+
+- **Tool calls look like T3 Code's.** A running call no longer uses the agent's thinking orb: its
+  words carry a quiet sweep instead (under reduced motion they sit still and say "running"), and finished calls drop the check
+  mark. Each row leads with an icon for the kind of tool and names it in words. Opening a call shows
+  its input and output in place, in one compact well, instead of a modal (ADR-073).
+- **A tool call's row never shows raw JSON.** Tools rein has no rule for, such as `ScheduleWakeup`
+  or an MCP tool, read as their most telling field (a prompt, description, query or path) instead
+  of `Schedule{"delaySeconds":1200,…`, and their names are no longer cut at nine letters.
+
 ## 2.2.0 — 2026-12-04
 
 The phone apps go to the stores. The iPhone app goes to TestFlight and the Android app to a Google

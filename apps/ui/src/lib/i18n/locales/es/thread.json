@@ -18,8 +18,6 @@
     "idle": "Inactivo",
     "idlePinned": "Inactivo · fijado",
     "settled": "Resuelto",
-    "completed": "Completado",
-    "denied": "Denegado",
     "lastSeenRunning": "Visto en marcha por última vez"
   },
   "header": {
@@ -146,7 +144,7 @@
     "input": "Entrada",
     "output": "Salida",
     "noOutput": "Aún no hay salida.",
-    "took": "tardó {{time}}"
+    "noOutputDone": "Sin salida."
   },
   "approval": {
     "label": "Solicitud de aprobación",
