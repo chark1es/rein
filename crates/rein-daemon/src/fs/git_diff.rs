@@ -535,9 +535,11 @@ fn tracked_changes(repo: &Path, range: &[&str], prefix: &str) -> Result<Vec<RawC
         .collect();
 
     // git counts a byte-order mark as part of the first line; the pane decodes
-    // it away, so a file with one on either side is re-counted. Only files the
-    // re-count could read are checked, within the same file and byte budget,
-    // so a listing never scans unchanged or oversized files for a BOM.
+    // it away, so a file with one on either side is re-counted. Only changed
+    // files the re-count could read are checked, each counted once, within the
+    // BOM scan's own budget (larger than the re-count's: ordinary edits must
+    // not use up the scan before a BOM-only change is reached), so a listing
+    // never scans unchanged or oversized files.
     let readable_size = |size: Size| match size {
         Size::Absent => Some(0),
         Size::Bytes(bytes) if bytes <= MAX_READ_BYTES => Some(bytes),
@@ -546,8 +548,9 @@ fn tracked_changes(repo: &Path, range: &[&str], prefix: &str) -> Result<Vec<RawC
     let mut bom_before: Vec<&str> = Vec::new();
     let mut bom_after: Vec<&str> = Vec::new();
     let mut checked_bytes = 0u64;
+    let mut checked_files = 0usize;
     for (index, item) in pending.iter().enumerate() {
-        if bom_before.len().max(bom_after.len()) >= MAX_RECOUNTS {
+        if checked_files >= MAX_BOM_SCAN_FILES {
             break;
         }
         let (Some(before), Some(after)) = (
@@ -556,10 +559,11 @@ fn tracked_changes(repo: &Path, range: &[&str], prefix: &str) -> Result<Vec<RawC
         ) else {
             continue;
         };
-        if checked_bytes + before + after > MAX_RECOUNT_BYTES {
+        if checked_bytes + before + after > MAX_BOM_SCAN_BYTES {
             continue;
         }
         checked_bytes += before + after;
+        checked_files += 1;
         if let Some(old) = item.earlier.as_deref()
             && before_sizes[index] != Size::Absent
         {
@@ -726,6 +730,14 @@ fn bom_paths(repo: &Path, rev: Option<&str>, paths: &[&str]) -> BTreeSet<String>
     }
     found
 }
+
+/// At most this many changed files are checked for a byte-order mark per
+/// listing, each counted once whichever sides it has.
+const MAX_BOM_SCAN_FILES: usize = 2_000;
+
+/// At most this many bytes, both sides together, are read by the byte-order
+/// mark check per listing.
+const MAX_BOM_SCAN_BYTES: u64 = 128 * 1024 * 1024;
 
 /// How many literal paths one `git grep` call for byte-order marks names.
 const BOM_PATHSPEC_CHUNK: usize = 200;

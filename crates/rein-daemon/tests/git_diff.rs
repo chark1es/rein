@@ -608,6 +608,37 @@ fn a_byte_order_mark_alone_lists_as_no_changed_lines() {
 }
 
 #[test]
+fn a_byte_order_mark_change_is_found_after_hundreds_of_ordinary_edits() {
+    // Ordinary edits must not use up the BOM check before it reaches a file
+    // whose only change is a byte-order mark.
+    let repo = Repo::new("main");
+    for index in 0..210 {
+        repo.write(&format!("a/{index:03}.txt"), "one\n");
+    }
+    repo.write("z/bom.txt", "a\nb\n");
+    repo.commit("initial");
+    repo.git(&["checkout", "-q", "-b", "feature"]);
+    for index in 0..210 {
+        repo.write(&format!("a/{index:03}.txt"), "two\n");
+    }
+    repo.write("z/bom.txt", "\u{feff}a\nb\n");
+    let sha = repo.commit("edits and a BOM");
+
+    for against in [base(Some("main")), commit_against(&sha)] {
+        let files = repo
+            .service
+            .diff_files(repo.workspace(), &against)
+            .expect("list");
+        let bom = files
+            .files
+            .iter()
+            .find(|file| file.path == "z/bom.txt")
+            .expect("listed");
+        assert_eq!((bom.added, bom.removed), (0, 0), "{against:?}");
+    }
+}
+
+#[test]
 fn a_byte_order_mark_is_found_under_a_path_with_glob_characters() {
     // The BOM check names changed paths literally: a directory called `lib[1]`
     // must not be read as the glob `lib1`.
