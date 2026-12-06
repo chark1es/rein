@@ -30,7 +30,7 @@ use std::time::Duration;
 
 use rein_memory::MemoryStore;
 use rein_memory::project::{
-    self, KnownRoot, Probe, ProjectIdentity, RootKey, Unresolved, identify,
+    self, FsGate, KnownRoot, Probe, ProjectIdentity, RootKey, Unresolved, identify,
 };
 use rein_memory::store::ProjectRow;
 use tokio::sync::watch;
@@ -75,6 +75,9 @@ pub struct ProjectResolver {
     /// Test hook: while `true`, every probe fails as if git had not
     /// answered.
     hold: AtomicBool,
+    /// Test hook: runs before each of a probe's blocking file system steps
+    /// (tests make it hang, as a stalled mount would).
+    fs_gate: Mutex<Option<FsGate>>,
     /// Probes started while this resolver held one of its own locks. Always
     /// zero; tests assert it.
     probes_under_lock: AtomicU64,
@@ -90,6 +93,7 @@ impl ProjectResolver {
             roots: Mutex::new(Roots::default()),
             recorded: Mutex::new(HashMap::new()),
             hold: AtomicBool::new(false),
+            fs_gate: Mutex::new(None),
             probes_under_lock: AtomicU64::new(0),
         }
     }
@@ -111,6 +115,13 @@ impl ProjectResolver {
     #[doc(hidden)]
     pub fn use_git_for_tests(&self, program: PathBuf) {
         *Self::lock(&self.program) = program;
+    }
+
+    /// Runs `gate` before each blocking file system step of every probe
+    /// from now on (tests make it hang, as a stalled network mount would).
+    #[doc(hidden)]
+    pub fn gate_fs_for_tests(&self, gate: Option<FsGate>) {
+        *Self::lock(&self.fs_gate) = gate;
     }
 
     /// How many probes started while one of this resolver's locks was held.
@@ -177,9 +188,15 @@ impl ProjectResolver {
             self.probes_under_lock.fetch_add(1, Ordering::SeqCst);
         }
         let program = self.program();
-        tokio::time::timeout_at(deadline, project::probe(&program, Path::new(path)))
-            .await
-            .unwrap_or(Err(Unresolved::TimedOut))
+        let gate = Self::lock(&self.fs_gate).clone();
+        // The probe's file system steps run on blocking threads, so a
+        // stalled mount cannot hold a worker past this deadline.
+        tokio::time::timeout_at(
+            deadline,
+            project::probe_gated(&program, Path::new(path), gate),
+        )
+        .await
+        .unwrap_or(Err(Unresolved::TimedOut))
     }
 
     /// The root commit for `key`: cached, being computed, or started now. A
@@ -587,6 +604,36 @@ mod tests {
         assert_eq!(check, Err(Unresolved::TimedOut));
         assert!(took < budget + Duration::from_millis(100), "{took:?}");
         assert_eq!(resolver.probes_under_lock_for_tests(), 0);
+    }
+
+    /// A probe's file system step that hangs (a stalled network mount)
+    /// runs on a blocking thread: the use and the pre-send check still end
+    /// at their deadline, as a timeout, even on a single-threaded runtime.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_hung_file_system_step_times_out_at_the_deadline() {
+        let (resolver, _store) = setup().await;
+        let work = tempfile::tempdir().unwrap();
+        run(work.path(), &["init", "-q"]);
+        commit_in(work.path(), "a");
+        let path = work.path().display().to_string();
+        let known = current(&resolver, &path).await;
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        resolver.gate_fs_for_tests(Some(Arc::new(move || {
+            let _ = ProjectResolver::lock(&held).recv_timeout(Duration::from_secs(10));
+        })));
+        let budget = Duration::from_millis(150);
+        let started = std::time::Instant::now();
+        let answer = resolver.resolve(&path, Instant::now() + budget).await;
+        let check = resolver
+            .still_current(&known, Instant::now() + budget)
+            .await;
+        let took = started.elapsed();
+        resolver.gate_fs_for_tests(None);
+        drop(release);
+        assert_eq!(answer.err(), Some(Unresolved::TimedOut));
+        assert_eq!(check, Err(Unresolved::TimedOut));
+        assert!(took < Duration::from_secs(5), "{took:?}");
     }
 
     #[tokio::test]

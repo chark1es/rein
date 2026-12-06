@@ -290,7 +290,9 @@ pub fn path_key(host: &str, canonical: &Path, anchor: FileId) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(host.as_bytes());
     hasher.update(b"\0");
-    hasher.update(canonical.display().to_string().as_bytes());
+    // The path's own bytes: two paths differing only in bytes that do not
+    // display (or in trailing spaces) are two projects.
+    hasher.update(canonical.as_os_str().as_encoded_bytes());
     hasher.update(b"\0");
     hasher.update(anchor.to_string().as_bytes());
     format!("path:{}", &hasher.finalize().to_hex()[..32])
@@ -366,16 +368,97 @@ fn git(program: &Path, dir: &Path) -> Command {
     command
 }
 
+/// A test seam: runs at the start of every blocking file system step of a
+/// probe, on the blocking thread that step runs on (tests make it hang, as
+/// a stalled network mount would). Production passes none.
+pub type FsGate = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+/// Runs one blocking file system step off the async workers, so a stalled
+/// mount holds a blocking thread, never a worker: the caller's deadline
+/// still fires, and its timeout drops this future (the step finishes, or
+/// not, on its own thread; its answer is thrown away).
+async fn off_worker<T: Send + 'static>(
+    gate: Option<&FsGate>,
+    step: impl FnOnce() -> Result<T, Unresolved> + Send + 'static,
+) -> Result<T, Unresolved> {
+    let gate = gate.cloned();
+    tokio::task::spawn_blocking(move || {
+        if let Some(gate) = gate {
+            gate();
+        }
+        step()
+    })
+    .await
+    .unwrap_or(Err(Unresolved::Failed(
+        "the workspace folder could not be read",
+    )))
+}
+
+/// Git's answer split into its lines, byte for byte: each answer ends with
+/// one `\n` and nothing is trimmed, so a path ending in a space (or any
+/// other byte) stays that path. Windows' git may end lines with `\r\n`; only
+/// there is one trailing `\r` dropped. Output that does not end with a line
+/// end is refused.
+fn answer_lines(stdout: &[u8]) -> Option<Vec<&[u8]>> {
+    if stdout.is_empty() {
+        return Some(Vec::new());
+    }
+    let body = stdout.strip_suffix(b"\n")?;
+    Some(
+        body.split(|byte| *byte == b'\n')
+            .map(|line| {
+                if cfg!(windows) {
+                    line.strip_suffix(b"\r").unwrap_or(line)
+                } else {
+                    line
+                }
+            })
+            .collect(),
+    )
+}
+
+/// A path git printed, exactly as printed.
+fn path_of(line: &[u8]) -> Option<PathBuf> {
+    if line.is_empty() {
+        return None;
+    }
+    #[cfg(unix)]
+    let path = {
+        use std::os::unix::ffi::OsStrExt;
+        PathBuf::from(std::ffi::OsStr::from_bytes(line))
+    };
+    #[cfg(not(unix))]
+    let path = PathBuf::from(std::str::from_utf8(line).ok()?);
+    path.is_absolute().then_some(path)
+}
+
 /// Asks git where `workspace` is: one `git rev-parse` for the top level,
 /// the git dir, the common dir, whether it is shallow and the commit `HEAD`
 /// names. Git's own discovery and ref backends answer, so a nearer nested
 /// repository, a `.git` file pointed elsewhere and a reftable repository are
 /// all seen as git sees them.
 pub async fn probe(program: &Path, workspace: &Path) -> Result<Probe, Unresolved> {
-    let canonical = std::fs::canonicalize(workspace)
-        .map_err(|_| Unresolved::Failed("the workspace folder is missing"))?;
-    let before = FileId::of(&canonical)
-        .ok_or(Unresolved::Failed("the workspace folder could not be read"))?;
+    probe_gated(program, workspace, None).await
+}
+
+/// [`probe`], with `gate` run before each blocking file system step.
+pub async fn probe_gated(
+    program: &Path,
+    workspace: &Path,
+    gate: Option<FsGate>,
+) -> Result<Probe, Unresolved> {
+    let gate = gate.as_ref();
+    let (canonical, before) = {
+        let workspace = workspace.to_path_buf();
+        off_worker(gate, move || {
+            let canonical = std::fs::canonicalize(&workspace)
+                .map_err(|_| Unresolved::Failed("the workspace folder is missing"))?;
+            let before = FileId::of(&canonical)
+                .ok_or(Unresolved::Failed("the workspace folder could not be read"))?;
+            Ok((canonical, before))
+        })
+        .await?
+    };
     let output = git(program, &canonical)
         .args([
             "rev-parse",
@@ -391,61 +474,122 @@ pub async fn probe(program: &Path, workspace: &Path) -> Result<Probe, Unresolved
         .output()
         .await
         .map_err(|_| Unresolved::Failed("git could not be run"))?;
-    // A folder swapped while git read it: the answer may describe either.
-    if FileId::of(&canonical) != Some(before) {
-        return Err(Unresolved::Failed(
-            "the workspace changed while git read it",
-        ));
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
     // Advice is never an error.
     let stderr: String = String::from_utf8_lossy(&output.stderr)
         .lines()
         .filter(|line| !line.starts_with("hint:"))
         .collect::<Vec<_>>()
         .join("\n");
-    let lines: Vec<&str> = stdout.lines().map(str::trim).collect();
+    let read_failed = Unresolved::Failed("git could not read the workspace");
+    // A path with a line end in it changes how many lines there are: that
+    // is refused below, never guessed at.
+    let lines = answer_lines(&output.stdout).ok_or(read_failed)?;
     let head = match (output.status.code(), lines.len()) {
-        (Some(0), 5) if is_hash(lines[4]) => Some(lines[4].to_ascii_lowercase()),
+        (Some(0), 5) => {
+            let head = std::str::from_utf8(lines[4]).map_err(|_| read_failed)?;
+            if !is_hash(head) {
+                return Err(read_failed);
+            }
+            Some(head.to_ascii_lowercase())
+        }
         // `--verify --quiet` fails quietly, after the other answers, when
-        // `HEAD` names no commit yet.
-        (Some(1), 4) if stderr.trim().is_empty() => None,
+        // `HEAD` names no commit. That is a repository before its first
+        // commit only if git can say so: see [`unborn`].
+        (Some(1), 4) if stderr.trim().is_empty() => {
+            if !unborn(program, &canonical).await? {
+                return Err(Unresolved::Failed(
+                    "the repository's HEAD names a commit git cannot read",
+                ));
+            }
+            None
+        }
         // Only git's "searched every parent and found none" is a folder; a
         // `.git` file pointing nowhere, an unsafe owner or a corrupt
         // repository is a failure, never a folder.
         (Some(128), 0) if stderr.starts_with("fatal: not a git repository (or any") => {
-            return Ok(Probe::Folder {
-                canonical,
-                anchor: before,
-            });
+            return off_worker(gate, move || {
+                // A folder swapped while git read it: the answer may
+                // describe either.
+                if FileId::of(&canonical) != Some(before) {
+                    return Err(Unresolved::Failed(
+                        "the workspace changed while git read it",
+                    ));
+                }
+                Ok(Probe::Folder {
+                    canonical,
+                    anchor: before,
+                })
+            })
+            .await;
         }
-        _ => return Err(Unresolved::Failed("git could not read the workspace")),
+        _ => return Err(read_failed),
     };
     let shallow = match lines[3] {
-        "true" => true,
-        "false" => false,
-        _ => return Err(Unresolved::Failed("git could not read the workspace")),
+        b"true" => true,
+        b"false" => false,
+        _ => return Err(read_failed),
     };
-    let absolute = |line: &str| {
-        let path = PathBuf::from(line);
-        if line.is_empty() || !path.is_absolute() {
-            return None;
+    let paths = [lines[0], lines[1], lines[2]].map(path_of);
+    let [Some(toplevel), Some(git_dir), Some(common_dir)] = paths else {
+        return Err(read_failed);
+    };
+    off_worker(gate, move || {
+        // A folder swapped while git read it: the answer may describe
+        // either.
+        if FileId::of(&canonical) != Some(before) {
+            return Err(Unresolved::Failed(
+                "the workspace changed while git read it",
+            ));
         }
-        std::fs::canonicalize(path).ok()
+        let absolute = |path: PathBuf| std::fs::canonicalize(path).map_err(|_| read_failed);
+        let toplevel = absolute(toplevel)?;
+        let git_dir = absolute(git_dir)?;
+        let common_dir = absolute(common_dir)?;
+        let anchor = FileId::of(&common_dir).ok_or(read_failed)?;
+        Ok(Probe::Repo(RepoProbe {
+            toplevel,
+            git_dir,
+            common_dir,
+            anchor,
+            head,
+            shallow,
+        }))
+    })
+    .await
+}
+
+/// Whether the repository at `dir` is really before its first commit:
+/// `HEAD` is a symbolic ref (`refs/...`) and git says the ref it names does
+/// not exist. A `HEAD` naming a commit that is missing (a ref written by
+/// hand, a broken clone), a detached `HEAD` that does not resolve and a
+/// ref git cannot read all answer `false`; so does a git too old for
+/// `show-ref --exists` (before 2.43), which leaves such a repository
+/// without memory until its first commit.
+async fn unborn(program: &Path, dir: &Path) -> Result<bool, Unresolved> {
+    let failed = Unresolved::Failed("git could not read the workspace");
+    let symbolic = git(program, dir)
+        .args(["symbolic-ref", "-q", "HEAD"])
+        .output()
+        .await
+        .map_err(|_| failed)?;
+    if symbolic.status.code() != Some(0) {
+        return Ok(false);
+    }
+    let target = match answer_lines(&symbolic.stdout).as_deref() {
+        Some([target]) => std::str::from_utf8(target).map_err(|_| failed)?.to_owned(),
+        _ => return Ok(false),
     };
-    let read_failed = Unresolved::Failed("git could not read the workspace");
-    let toplevel = absolute(lines[0]).ok_or(read_failed)?;
-    let git_dir = absolute(lines[1]).ok_or(read_failed)?;
-    let common_dir = absolute(lines[2]).ok_or(read_failed)?;
-    let anchor = FileId::of(&common_dir).ok_or(read_failed)?;
-    Ok(Probe::Repo(RepoProbe {
-        toplevel,
-        git_dir,
-        common_dir,
-        anchor,
-        head,
-        shallow,
-    }))
+    if !target.starts_with("refs/") {
+        return Ok(false);
+    }
+    let exists = git(program, dir)
+        .args(["show-ref", "--exists", &target])
+        .output()
+        .await
+        .map_err(|_| failed)?;
+    // 2 is git's "the reference does not exist"; 0 (it exists, so its
+    // commit is missing) and 1 (it could not be read) are not unborn.
+    Ok(exists.status.code() == Some(2))
 }
 
 /// A root commit already known for an earlier `HEAD` of the same
@@ -1058,6 +1202,135 @@ mod tests {
         // Six random roots against one: a lower one turns up almost always;
         // when it does, the merge really changed the answer.
         eprintln!("a merged-in root was lower: {lowered}");
+    }
+
+    /// Git's answer is read byte for byte: two unborn repositories whose
+    /// git dirs differ only by a trailing space are two projects, never one.
+    #[tokio::test]
+    async fn git_dirs_that_differ_by_a_trailing_space_are_two_projects() {
+        let parent = tempfile::tempdir().unwrap();
+        let mut keys = Vec::new();
+        for (work, meta) in [("one", "metadata"), ("two", "metadata ")] {
+            let git_dir = parent.path().join(meta);
+            run(
+                parent.path(),
+                &[
+                    "init",
+                    "-q",
+                    "--separate-git-dir",
+                    git_dir.to_str().unwrap(),
+                    work,
+                ],
+            );
+            let identity = resolved(&parent.path().join(work), "host").await;
+            let Probe::Repo(repo) = &identity.probe else {
+                panic!("{identity:?}")
+            };
+            assert_eq!(repo.common_dir.file_name().unwrap(), meta, "{repo:?}");
+            assert_eq!(repo.head, None, "unborn");
+            keys.push(identity.key);
+        }
+        assert_ne!(keys[0], keys[1]);
+    }
+
+    /// A top level whose name ends in a space resolves to itself, born or
+    /// not.
+    #[tokio::test]
+    async fn a_top_level_ending_in_a_space_resolves() {
+        let parent = tempfile::tempdir().unwrap();
+        let path = parent.path().join("proj ");
+        std::fs::create_dir(&path).unwrap();
+        run(&path, &["init", "-q"]);
+        let unborn = resolved(&path, "host").await;
+        let Probe::Repo(repo) = &unborn.probe else {
+            panic!("{unborn:?}")
+        };
+        assert_eq!(repo.toplevel.file_name().unwrap(), "proj ");
+        commit_in(&path, "a");
+        let born = resolved(&path, "host").await;
+        assert_eq!(born.key, format!("git:{}", head(&path)));
+    }
+
+    /// A path with a line end in it makes git's answer one line longer:
+    /// refused, never guessed at.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_path_with_a_line_end_is_refused() {
+        let parent = tempfile::tempdir().unwrap();
+        let path = parent.path().join("a\nb");
+        std::fs::create_dir(&path).unwrap();
+        run(&path, &["init", "-q"]);
+        commit_in(&path, "a");
+        assert!(matches!(
+            probe(git_program(), &path).await,
+            Err(Unresolved::Failed(_))
+        ));
+    }
+
+    /// `HEAD` naming a commit that does not exist is not "no commit yet":
+    /// such a repository gets no key at all, so it can never fall back to a
+    /// fresh folder key that skips its project's exclusion.
+    #[tokio::test]
+    async fn a_head_naming_a_missing_commit_is_not_unborn() {
+        let missing = "0123456789012345678901234567890123456789";
+        // A branch ref written by hand.
+        let dir = tempfile::tempdir().unwrap();
+        run(dir.path(), &["init", "-q"]);
+        let branch = std::process::Command::new("git")
+            .args(["symbolic-ref", "HEAD"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        let branch = String::from_utf8_lossy(&branch.stdout).trim().to_owned();
+        let ref_file = dir.path().join(".git").join(&branch);
+        std::fs::create_dir_all(ref_file.parent().unwrap()).unwrap();
+        std::fs::write(&ref_file, format!("{missing}\n")).unwrap();
+        assert!(matches!(
+            probe(git_program(), dir.path()).await,
+            Err(Unresolved::Failed(_))
+        ));
+        // An unreadable ref.
+        std::fs::write(&ref_file, "garbage\n").unwrap();
+        assert!(matches!(
+            probe(git_program(), dir.path()).await,
+            Err(Unresolved::Failed(_))
+        ));
+        // A detached HEAD that does not resolve.
+        std::fs::remove_file(&ref_file).unwrap();
+        std::fs::write(dir.path().join(".git/HEAD"), format!("{missing}\n")).unwrap();
+        assert!(matches!(
+            probe(git_program(), dir.path()).await,
+            Err(Unresolved::Failed(_))
+        ));
+        // The same repository, really unborn again, has a key.
+        std::fs::write(dir.path().join(".git/HEAD"), format!("ref: {branch}\n")).unwrap();
+        assert_eq!(probed(dir.path()).await.root_key(), None);
+    }
+
+    /// The probe's file system work runs off the async workers: a step that
+    /// hangs (a stalled network mount) does not stop the caller's deadline
+    /// from firing, even on a single-threaded runtime.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_hung_file_system_step_does_not_hold_the_deadline() {
+        let dir = repo();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = std::sync::Mutex::new(held);
+        let gate: FsGate = std::sync::Arc::new(move || {
+            let _ = held
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(10));
+        });
+        let started = std::time::Instant::now();
+        let answer = tokio::time::timeout(
+            std::time::Duration::from_millis(150),
+            probe_gated(git_program(), dir.path(), Some(gate)),
+        )
+        .await;
+        let took = started.elapsed();
+        let _ = release.send(());
+        assert!(answer.is_err(), "the deadline fired: {answer:?}");
+        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
     }
 
     #[tokio::test]
