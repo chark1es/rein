@@ -5760,6 +5760,49 @@ impl ThreadManager {
             .map_err(|error| ManagerError::Internal(error.to_string()))
     }
 
+    /// Projected events with `after < seq <= through`, at most `limit`.
+    ///
+    /// Rows at or below a head read under [`ThreadManager::lock_append`]
+    /// never move, so a subscribe replays them page by page without holding
+    /// the lock (ADR-094).
+    pub async fn replay_global_page(
+        &self,
+        after: u64,
+        through: u64,
+        limit: usize,
+    ) -> Result<Vec<WireEvent>, ManagerError> {
+        self.inner
+            .journal
+            .read_wire_global_page(after, through, limit)
+            .await
+            .map_err(|error| ManagerError::Internal(error.to_string()))
+    }
+
+    /// The size of the global journal in `(after, through]`.
+    pub async fn global_gap(
+        &self,
+        after: u64,
+        through: u64,
+    ) -> Result<crate::journal::GlobalGap, ManagerError> {
+        self.inner
+            .journal
+            .global_gap(after, through)
+            .await
+            .map_err(|error| ManagerError::Internal(error.to_string()))
+    }
+
+    /// The journal's random id, which `Hello` reports so a client's saved
+    /// threads never outlive the journal they came from (ADR-094).
+    pub async fn journal_id(&self) -> Option<String> {
+        match self.inner.journal.journal_id().await {
+            Ok(id) => id,
+            Err(error) => {
+                tracing::warn!(%error, "could not read the journal id");
+                None
+            }
+        }
+    }
+
     /// The journal head, for the subscribe answer's replay boundary.
     ///
     /// The caller must hold [`ThreadManager::lock_append`] so no event can be

@@ -233,7 +233,17 @@ memory?: boolean,
  * Omitted (`false`) by a daemon that predates merging, for the same
  * reason as `account_limits`.
  */
-usage_model_merges?: boolean, } | { "type": "hosts", 
+usage_model_merges?: boolean, 
+/**
+ * A random id this daemon's journal was created with (ADR-094).
+ *
+ * It changes only when the journal does (a new data directory, a
+ * wiped database), which is exactly when sequence numbers start over.
+ * A client keys its saved threads by it, so a cache is never applied
+ * to a different daemon or to a journal whose sequences restarted,
+ * whatever address reached it. Omitted by an older daemon.
+ */
+journal_id?: string, } | { "type": "hosts", 
 /**
  * Reachable hosts.
  */
@@ -1091,7 +1101,16 @@ settings: GuestSettings, } | { "type": "subscribed",
 /**
  * Journal head at the moment the subscription was served.
  */
-replay_through: number, } | { "type": "harness_models", 
+replay_through: number, 
+/**
+ * The gap after `since_seq` was too long to replay (ADR-094).
+ *
+ * Sent only to a client that set `Subscribe::accepts_snapshot`. No
+ * history was sent: the client reloads its thread list and any open
+ * threads, then continues live above `replay_through`. Absent
+ * (`false`) from an older daemon, which always replays.
+ */
+snapshot_required?: boolean, } | { "type": "harness_models", 
 /**
  * One catalogue per requested harness or agent.
  */

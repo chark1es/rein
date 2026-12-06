@@ -534,6 +534,7 @@ mod tests {
             chunks: HashMap::new(),
             overflowed: Arc::new(AtomicBool::new(false)),
             notify: Arc::new(Notify::new()),
+            replay_gate: Arc::default(),
         };
 
         // Drop the handler while the claim is in flight, the way a closed
@@ -691,6 +692,7 @@ mod tests {
             chunks: HashMap::new(),
             overflowed: Arc::new(AtomicBool::new(false)),
             notify: Arc::new(Notify::new()),
+            replay_gate: Arc::default(),
         };
 
         let error = handle(

@@ -168,6 +168,7 @@ pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
             topic: Some(Topic::Memory),
             lag: LagPolicy::Skip,
             full: FullPolicy::Drop,
+            after_replay: false,
         },
         |event: MemoryEvent, last: &AtomicU64| {
             Some(ForwardFrame::transient(ServerFrame::Event {

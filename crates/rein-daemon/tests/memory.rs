@@ -564,6 +564,7 @@ async fn the_person_manages_memories_over_the_protocol() {
         .request(ClientRequest::Subscribe {
             topics: vec![rein_protocol::Topic::Memory],
             since_seq: None,
+            accepts_snapshot: false,
         })
         .await
         .ok();

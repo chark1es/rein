@@ -496,12 +496,22 @@ pub enum ClientRequest {
         topics: Vec<Topic>,
         /// Replay daemon-global events after this sequence before going live.
         ///
-        /// `None` starts at the live edge. The daemon reads the journal while
-        /// holding its append lock, so the replay is a gap-free prefix of the
-        /// stream that follows.
+        /// `None` starts at the live edge. The daemon fixes the journal head
+        /// under its append lock, then streams the replay without holding it
+        /// and holds this connection's live events until the replay is sent,
+        /// so the replay is a gap-free prefix of the stream that follows.
         #[serde(default)]
         #[ts(type = "number | null")]
         since_seq: Option<u64>,
+        /// The client can reload instead of replaying (ADR-094).
+        ///
+        /// When the gap after `since_seq` is longer than the daemon replays,
+        /// it sends no history and answers `Subscribed` with
+        /// `snapshot_required`. A client that omits this (an older one) gets
+        /// the whole gap replayed, as before.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        accepts_snapshot: bool,
     },
     /// Start a chunked attachment upload (ADR-008).
     ///
@@ -2446,6 +2456,32 @@ mod tests {
     use super::*;
     use crate::common::DeviceInfo;
     use crate::ids::DeviceId;
+
+    #[test]
+    fn a_subscribe_that_can_reload_is_still_read_by_an_older_shape() {
+        // An older client's subscribe has no `accepts_snapshot`: it is replayed.
+        let older = serde_json::json!({"type": "subscribe", "topics": ["all"], "since_seq": 4});
+        match serde_json::from_value::<ClientRequest>(older).unwrap() {
+            ClientRequest::Subscribe {
+                since_seq,
+                accepts_snapshot,
+                ..
+            } => {
+                assert_eq!(since_seq, Some(4));
+                assert!(!accepts_snapshot);
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
+        let newer = ClientRequest::Subscribe {
+            topics: vec![crate::Topic::All],
+            since_seq: Some(4),
+            accepts_snapshot: true,
+        };
+        assert_eq!(
+            serde_json::to_value(&newer).unwrap()["accepts_snapshot"],
+            serde_json::json!(true)
+        );
+    }
 
     #[test]
     fn hello_serialises_with_an_internal_type_tag() {

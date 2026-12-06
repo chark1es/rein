@@ -62,6 +62,7 @@ pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
             topic: Some(Topic::Mcp),
             lag: LagPolicy::Skip,
             full: FullPolicy::Drop,
+            after_replay: false,
         },
         |event: HubEvent, last: &AtomicU64| map_event(event, last),
     ))

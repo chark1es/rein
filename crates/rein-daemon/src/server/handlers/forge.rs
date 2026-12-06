@@ -735,6 +735,7 @@ pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
             topic: None,
             lag: LagPolicy::Skip,
             full: FullPolicy::Drop,
+            after_replay: false,
         },
         |update: ForgeChecksUpdate, last| {
             Some(ForwardFrame::transient(ServerFrame::Event {

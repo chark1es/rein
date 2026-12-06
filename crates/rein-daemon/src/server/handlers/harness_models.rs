@@ -83,6 +83,7 @@ pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
             topic: None,
             lag: LagPolicy::Disconnect,
             full: FullPolicy::Disconnect,
+            after_replay: false,
         },
         |catalog, _last| {
             Some(ForwardFrame::transient(ServerFrame::HarnessModelsEvent {

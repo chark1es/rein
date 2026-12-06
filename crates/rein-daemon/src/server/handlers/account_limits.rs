@@ -93,6 +93,7 @@ pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
             topic: Some(Topic::Usage),
             lag: LagPolicy::Skip,
             full: FullPolicy::Drop,
+            after_replay: false,
         },
         |report, _last| {
             Some(ForwardFrame::transient(ServerFrame::AccountLimitsChanged {

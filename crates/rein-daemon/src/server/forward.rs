@@ -42,6 +42,9 @@ pub(super) struct ForwardConfig {
     pub(super) lag: LagPolicy,
     /// Reaction to a full outbound queue.
     pub(super) full: FullPolicy,
+    /// Wait for a running subscribe replay before forwarding, so a live
+    /// journal event never overtakes the history below it (ADR-094).
+    pub(super) after_replay: bool,
 }
 
 impl ForwardConfig {
@@ -51,6 +54,7 @@ impl ForwardConfig {
         topic: Some(Topic::Threads),
         lag: LagPolicy::Disconnect,
         full: FullPolicy::Disconnect,
+        after_replay: true,
     };
 
     /// A forwarder with no topic gate and fail-closed overflow handling.
@@ -60,6 +64,7 @@ impl ForwardConfig {
             topic: None,
             lag: LagPolicy::Disconnect,
             full: FullPolicy::Disconnect,
+            after_replay: false,
         }
     }
 }
@@ -79,6 +84,8 @@ pub(super) struct ForwardContext {
     pub(super) notify: Arc<Notify>,
     /// Highest durable sequence this connection has seen.
     pub(super) last_seq: Arc<AtomicU64>,
+    /// Held for writing while a subscribe replay streams.
+    pub(super) replay_gate: Arc<tokio::sync::RwLock<()>>,
 }
 
 impl ForwardContext {
@@ -91,6 +98,7 @@ impl ForwardContext {
             overflowed: Arc::clone(&conn.overflowed),
             notify: Arc::clone(&conn.notify),
             last_seq: Arc::clone(&conn.last_seq),
+            replay_gate: Arc::clone(&conn.replay_gate),
         }
     }
 }
@@ -151,6 +159,14 @@ pub(super) async fn forward_loop<T, F>(
             Err(broadcast::error::RecvError::Closed) => return,
         };
 
+        // A replay in flight owns the wire until its last event is queued;
+        // holding the read side through the send keeps a replay from starting
+        // between the checks below and the queue.
+        let _replay = if config.after_replay {
+            Some(context.replay_gate.read().await)
+        } else {
+            None
+        };
         if !context.ready.load(Ordering::Relaxed) {
             continue;
         }
