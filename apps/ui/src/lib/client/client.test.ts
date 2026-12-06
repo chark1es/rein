@@ -11,7 +11,7 @@ import type {
 } from "@/gen";
 
 import { setLocalePreference } from "@/lib/i18n";
-import { chunkText, ReinClient } from "./client";
+import { APP_RESUMED_EVENT, chunkText, ReinClient } from "./client";
 import { clientSource, errorWords, ReinRequestError } from "./errors";
 import type { EventEnvelope, ReadyInfo, Transport, TransportHandlers } from "./types";
 import { isProtocolToken } from "./ws";
@@ -1472,5 +1472,282 @@ describe("chunkText", () => {
   it("keeps ASCII pieces at the full size", () => {
     const pieces = chunkText("x".repeat(20), 8);
     expect(pieces.map(([, piece]) => piece.length)).toEqual([8, 8, 4]);
+  });
+});
+
+describe("recovery (ADR-092)", () => {
+  /** A transport the secure transport stands in for: it can re-dial its paths. */
+  class RedialTransport extends FakeTransport {
+    readonly redialNow = vi.fn();
+  }
+
+  function stubWindow(): EventTarget {
+    const windowStub = new EventTarget();
+    Object.defineProperty(globalThis, "window", { value: windowStub, configurable: true });
+    return windowStub;
+  }
+
+  function probes(transport: FakeTransport | undefined): number {
+    return transport?.sent.filter((frame) => frame.body.type === "list_hosts").length ?? 0;
+  }
+
+  it("retries the first drop after about 250 ms, then backs off from baseMs", async () => {
+    vi.useFakeTimers();
+    try {
+      let opened = 0;
+      const { client, transports } = harness(
+        () => (opened++ === 0 ? new FakeTransport() : new DeadTransport()),
+        { reconnect: { baseMs: 4_000, maxMs: 8_000, jitter: 0, maxAttempts: 4 } },
+      );
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(client.getSnapshot().status).toBe("online");
+      // Stay up long enough for the backoff to reset.
+      await vi.advanceTimersByTimeAsync(31_000);
+
+      const droppedAt = Date.now();
+      transports[0]?.drop();
+      expect(client.getSnapshot()).toMatchObject({
+        status: "degraded",
+        downSince: droppedAt,
+        nextRetryAt: droppedAt + 250,
+        lastClose: { code: 1006, reason: "" },
+      });
+      await vi.advanceTimersByTimeAsync(249);
+      expect(transports.length).toBe(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(transports.length).toBe(2);
+      // That attempt failed at once: the next waits baseMs.
+      expect(client.getSnapshot().nextRetryAt).toBe(Date.now() + 4_000);
+      // The link has been down since the first drop, not since the latest attempt.
+      expect(client.getSnapshot().downSince).toBe(droppedAt);
+      client.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps backing off for a link that drops right after its hello", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, transports } = harness(() => new FakeTransport(), {
+        reconnect: { baseMs: 4_000, maxMs: 16_000, jitter: 0, maxAttempts: 4 },
+      });
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      transports[0]?.drop();
+      await vi.advanceTimersByTimeAsync(250);
+      expect(client.getSnapshot()).toMatchObject({ status: "online", attempt: 0 });
+
+      // Up for one second, then down again: not a fresh start.
+      await vi.advanceTimersByTimeAsync(1_000);
+      transports[1]?.drop();
+      expect(client.getSnapshot().attempt).toBe(2);
+      expect(client.getSnapshot().nextRetryAt).toBe(Date.now() + 4_000);
+      await vi.advanceTimersByTimeAsync(4_000);
+      expect(client.getSnapshot().status).toBe("online");
+
+      // Up for 30 s: the next drop retries quickly again.
+      await vi.advanceTimersByTimeAsync(31_000);
+      transports[2]?.drop();
+      expect(client.getSnapshot()).toMatchObject({ attempt: 1, nextRetryAt: Date.now() + 250 });
+      client.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("asks an open socket on wake, and replaces it when nothing answers in 3 s", async () => {
+    vi.useFakeTimers();
+    const windowStub = stubWindow();
+    try {
+      const { client, transports } = harness(() => new FakeTransport(), {
+        reconnect: { baseMs: 60_000, maxMs: 60_000, jitter: 0, maxAttempts: 4 },
+      });
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      await vi.advanceTimersByTimeAsync(2_000);
+
+      // A live socket answers: nothing is replaced.
+      windowStub.dispatchEvent(new Event("focus"));
+      await vi.advanceTimersByTimeAsync(1);
+      expect(probes(transports[0])).toBe(1);
+      expect(transports.length).toBe(1);
+
+      // A socket that died while the device slept never answers.
+      await vi.advanceTimersByTimeAsync(2_000);
+      if (transports[0]) transports[0].answerAll = false;
+      windowStub.dispatchEvent(new Event("focus"));
+      await vi.advanceTimersByTimeAsync(2_999);
+      expect(transports[0]?.closed).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(transports[0]?.closed).toBe(true);
+      expect(client.getSnapshot()).toMatchObject({
+        status: "degraded",
+        error: { client: { kind: "noAnswer" } },
+      });
+      // The first retry after a drop is quick, whatever the backoff.
+      await vi.advanceTimersByTimeAsync(250);
+      expect(transports.length).toBe(2);
+      expect(client.getSnapshot().status).toBe("online");
+      client.stop();
+    } finally {
+      Reflect.deleteProperty(globalThis, "window");
+      vi.useRealTimers();
+    }
+  });
+
+  it("re-dials through the transport before tearing it down", async () => {
+    vi.useFakeTimers();
+    const windowStub = stubWindow();
+    try {
+      const { client, transports } = harness(() => new RedialTransport());
+      client.start();
+      await vi.advanceTimersByTimeAsync(2_000);
+      const first = transports[0] as RedialTransport;
+      first.answerAll = false;
+
+      // Focus: probe first; silence → re-dial and probe again; silence → replace.
+      windowStub.dispatchEvent(new Event("focus"));
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(first.redialNow).toHaveBeenCalledTimes(1);
+      expect(first.closed).toBe(false);
+      expect(probes(first)).toBe(2);
+
+      // The re-dial worked: the second probe is answered and nothing closes.
+      const pending = first.sent.at(-1);
+      if (pending) first.reply(pending.id, { type: "hosts", hosts: [] });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(first.closed).toBe(false);
+      expect(transports.length).toBe(1);
+      client.stop();
+    } finally {
+      Reflect.deleteProperty(globalThis, "window");
+      vi.useRealTimers();
+    }
+  });
+
+  it("re-dials at once on a network change or an app resume", async () => {
+    vi.useFakeTimers();
+    const windowStub = stubWindow();
+    try {
+      const { client, transports } = harness(() => new RedialTransport());
+      client.start();
+      await vi.advanceTimersByTimeAsync(2_000);
+      const first = transports[0] as RedialTransport;
+
+      windowStub.dispatchEvent(new Event("online"));
+      expect(first.redialNow).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(2_000);
+
+      first.answerAll = false;
+      windowStub.dispatchEvent(new Event(APP_RESUMED_EVENT));
+      expect(first.redialNow).toHaveBeenCalledTimes(2);
+      // Already re-dialed: silence for 3 s replaces the socket.
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(first.closed).toBe(true);
+      expect(first.redialNow).toHaveBeenCalledTimes(2);
+      client.stop();
+    } finally {
+      Reflect.deleteProperty(globalThis, "window");
+      vi.useRealTimers();
+    }
+  });
+
+  it("probes after 10 s of silence and reconnects after 15 s without any frame", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, transports } = harness(() => new FakeTransport(), {
+        reconnect: { baseMs: 4_000, jitter: 0, maxAttempts: 4 },
+      });
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      const first = transports[0];
+
+      // A quiet but healthy link: each probe's answer counts as traffic.
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(probes(first)).toBe(1);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(probes(first)).toBe(2);
+      expect(first?.closed).toBe(false);
+
+      if (first) first.answerAll = false;
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(probes(first)).toBe(3);
+      expect(first?.closed).toBe(false);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(first?.closed).toBe(true);
+      expect(client.getSnapshot().status).toBe("degraded");
+      await vi.advanceTimersByTimeAsync(250);
+      expect(transports.length).toBe(2);
+      client.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("probes instead of dropping when the silence was this device sleeping", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, transports } = harness(() => new FakeTransport());
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      // The device slept for a minute: the clock jumps, timers fire late.
+      vi.setSystemTime(Date.now() + 60_000);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(probes(transports[0])).toBeGreaterThan(0);
+      expect(transports[0]?.closed).toBe(false);
+      expect(client.getSnapshot().status).toBe("online");
+      client.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("shows a degraded transport as reconnecting and leaves its re-dial alone", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, transports } = harness(() => new RedialTransport());
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      const first = transports[0] as RedialTransport;
+      const status = (state: "online" | "degraded") =>
+        first.handlers?.onTransportStatus?.({
+          session_id: "00",
+          state,
+          active: null,
+          candidates: [],
+          switched: false,
+          detail: null,
+          updated_at: "",
+        });
+
+      status("degraded");
+      expect(client.getSnapshot()).toMatchObject({ status: "degraded", downSince: Date.now() });
+      // Liveness never tears down a transport that is re-dialing in its grace.
+      first.answerAll = false;
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(first.closed).toBe(false);
+      expect(transports.length).toBe(1);
+
+      status("online");
+      expect(client.getSnapshot()).toMatchObject({ status: "online", downSince: null });
+      client.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("stops retrying on an unsupported-version close", async () => {
+    const { client, transports } = harness();
+    client.start();
+    await settle();
+    transports[0]?.drop(4402, "unsupported protocol");
+    expect(client.getSnapshot()).toMatchObject({
+      status: "offline",
+      error: { code: "unsupported", client: { kind: "unsupportedVersion" } },
+      lastClose: { code: 4402 },
+    });
+    expect(transports.length).toBe(1);
   });
 });

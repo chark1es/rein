@@ -1440,6 +1440,11 @@ export class ReinClient {
     this.patchSnapshot({
       lastClose: { code, reason },
       downSince: this.snapshot.downSince ?? Date.now(),
+      // A transport that knows why it closed names it; keep that as the
+      // reason shown while reconnecting, unless an earlier error says more.
+      ...(source && !this.snapshot.error
+        ? { error: clientProto("internal", source.kind, source) }
+        : {}),
     });
     // Frames held for this socket's subscribe die with it: the next socket
     // asks from the delivered/acknowledged cursor again, so the daemon replays

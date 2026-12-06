@@ -1,0 +1,116 @@
+// @vitest-environment jsdom
+
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import type { ConnectClient } from "@/features/remote/connect";
+import { setConnectClient } from "@/features/remote/session";
+import type { MachineSummary } from "@/gen";
+import { emitRelayPresence, onRelayPresence, type RelayPresence } from "@/lib/client/relayPresence";
+
+import { applyRelayPresence, refreshMachines, remoteStore } from "./remoteStore";
+
+const initial = remoteStore.getState();
+
+afterEach(() => {
+  setConnectClient(null);
+  remoteStore.setState(initial);
+});
+
+function machine(id: string, online: boolean): MachineSummary {
+  return {
+    id,
+    name: id,
+    online,
+    last_seen: null,
+    daemon_device_id: null,
+    hosts: [],
+    addresses: [],
+  };
+}
+
+describe("relay presence pushes (ADR-092)", () => {
+  it("reads a presence payload, old or new relay, and ignores anything else", () => {
+    const seen: RelayPresence[] = [];
+    const stop = onRelayPresence((presence) => seen.push(presence));
+    emitRelayPresence({ machine_id: "m1", online: false, last_seen: "2026-12-06T14:02:00Z" });
+    emitRelayPresence({
+      machine_id: "m1",
+      online: true,
+      last_seen_at: "2026-12-06T14:05:00Z",
+      online_since: "2026-12-06T14:05:00Z",
+    });
+    emitRelayPresence({ machine_id: 7, online: true });
+    emitRelayPresence(null);
+    stop();
+    emitRelayPresence({ machine_id: "m1", online: true });
+    expect(seen).toEqual([
+      {
+        machineId: "m1",
+        online: false,
+        lastSeenAt: Date.parse("2026-12-06T14:02:00Z"),
+        onlineSince: null,
+      },
+      {
+        machineId: "m1",
+        online: true,
+        lastSeenAt: Date.parse("2026-12-06T14:05:00Z"),
+        onlineSince: Date.parse("2026-12-06T14:05:00Z"),
+      },
+    ]);
+  });
+
+  it("updates the machine row at once, in both lists, without waiting for a poll", () => {
+    remoteStore.setState({
+      ...initial,
+      machines: [machine("m1", true), machine("m2", true)],
+      linkedMachines: [machine("m1", true)],
+    });
+    applyRelayPresence({
+      machineId: "m1",
+      online: false,
+      lastSeenAt: Date.parse("2026-12-06T14:02:00Z"),
+      onlineSince: null,
+    });
+    const state = remoteStore.getState();
+    expect(state.machines[0]).toMatchObject({
+      online: false,
+      last_seen: "2026-12-06T14:02:00.000Z",
+    });
+    expect(state.machines[1]?.online).toBe(true);
+    expect(state.linkedMachines[0]?.online).toBe(false);
+    // The push came over the relay socket, so rein-connect answers.
+    expect(state.relayReachable).toBe(true);
+  });
+
+  it("ignores a push for a machine this device does not list", () => {
+    remoteStore.setState({ ...initial, machines: [machine("m1", true)] });
+    const before = remoteStore.getState();
+    applyRelayPresence({ machineId: "other", online: false, lastSeenAt: null, onlineSince: null });
+    expect(remoteStore.getState()).toBe(before);
+  });
+
+  it("remembers whether rein-connect answered the last machine read", async () => {
+    remoteStore.setState({ ...initial, phase: "signed_in" });
+    const unreachable = Object.assign(new Error("fetch failed"), { code: "network", hint: null });
+    const client = {
+      machines: vi.fn(() => Promise.reject(unreachable)),
+      linkedMachines: vi.fn(() => Promise.reject(unreachable)),
+    } as unknown as ConnectClient;
+    setConnectClient(client);
+    expect(await refreshMachines()).toBe(false);
+    expect(remoteStore.getState().relayReachable).toBe(false);
+
+    // A 4xx is an answer: rein-connect is up, it just refused.
+    const refused = Object.assign(new Error("nope"), { code: "denied", hint: null, status: 403 });
+    client.machines = vi.fn(() => Promise.reject(refused));
+    expect(await refreshMachines()).toBe(false);
+    expect(remoteStore.getState().relayReachable).toBe(true);
+
+    client.machines = vi.fn(() => Promise.resolve([machine("m1", true)]));
+    client.linkedMachines = vi.fn(() =>
+      Promise.resolve({ machines: [machine("m1", true)], supported: true }),
+    );
+    expect(await refreshMachines()).toBe(true);
+    expect(remoteStore.getState()).toMatchObject({ relayReachable: true });
+  });
+});
