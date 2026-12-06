@@ -1,0 +1,60 @@
+/**
+ * This device's one saved-threads store (ADR-094), and the ways to forget it.
+ *
+ * Kept apart from the app store so account code can forget saved threads
+ * without loading the whole store, and so a forget can be ordered against the
+ * saves the app store makes: every forget starts a new epoch, and a save that
+ * began in an older epoch is dropped.
+ */
+
+import { indexedDbBackend } from "./backend";
+import { ThreadCache } from "./threadCache";
+
+/** The store; `undefined` until first asked for, `null` where there is none. */
+let threadCache: ThreadCache | null | undefined;
+let epoch = 0;
+
+/** The saved-threads store, or null when this browser keeps no IndexedDB. */
+export function savedThreads(): ThreadCache | null {
+  if (threadCache === undefined) {
+    const backend = indexedDbBackend();
+    threadCache = backend ? new ThreadCache(backend) : null;
+  }
+  return threadCache;
+}
+
+/** Replaces the store (tests); `null` turns saving off. */
+export function replaceSavedThreads(cache: ThreadCache | null): void {
+  threadCache = cache;
+  epoch += 1;
+}
+
+/** Changes whenever saved threads are forgotten. */
+export function savedThreadsEpoch(): number {
+  return epoch;
+}
+
+/**
+ * Forgets every saved thread on this device. Signing out calls it: nothing
+ * from an account stays readable after leaving it.
+ */
+export async function forgetSavedThreads(): Promise<void> {
+  epoch += 1;
+  const cache = savedThreads();
+  if (!cache) return;
+  try {
+    await cache.clearAll();
+  } catch {
+    // Storage that refuses the delete refused the writes too.
+  }
+}
+
+/**
+ * Forgets saved threads of rein-connect machines no longer in the account,
+ * after a complete machine list: a removed computer takes its threads with it.
+ */
+export function forgetRemovedMachines(machineIds: Iterable<string>): void {
+  const cache = savedThreads();
+  if (!cache) return;
+  void cache.keepMachines(new Set(machineIds)).catch(() => undefined);
+}

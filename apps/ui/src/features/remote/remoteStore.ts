@@ -57,6 +57,7 @@ import {
   pushToast,
   restartConnection,
 } from "@/lib/store/appStore";
+import { forgetRemovedMachines, forgetSavedThreads } from "@/lib/store/cache/instance";
 import {
   type ActiveRemote,
   clearActiveRemote,
@@ -980,7 +981,10 @@ export async function refresh(): Promise<boolean> {
     const device =
       me.devices.find((candidate) => candidate.id === client.device.id) ?? client.device;
     const fresh = machineReadIsFresh(read);
-    if (fresh) noteMachines(machines);
+    if (fresh) {
+      noteMachines(machines);
+      forgetGoneMachines(machines, linked);
+    }
     patch({
       phase: "signed_in",
       user: me.user,
@@ -1045,6 +1049,16 @@ function machineReadIsFresh(read: MachineRead): boolean {
 }
 
 /** The machine fields of a fresh read, with this device's pending switches kept. */
+/**
+ * A computer that left the account takes its saved threads with it
+ * (ADR-094). Only a complete answer prunes: without the linked list a
+ * machine this device reaches through a link could look removed.
+ */
+function forgetGoneMachines(machines: MachineSummary[], linked: LinkedMachines | null): void {
+  if (linked === null || !linked.supported) return;
+  forgetRemovedMachines([...machines, ...linked.machines].map((machine) => machine.id));
+}
+
 function machinesPatch(
   machines: MachineSummary[],
   linked: LinkedMachines | null,
@@ -1147,6 +1161,7 @@ export async function refreshMachines(): Promise<boolean> {
     // says more; this answer would only take it back.
     if (!machineReadIsFresh(read)) return true;
     noteMachines(machines);
+    forgetGoneMachines(machines, linked);
     patch({ ...machinesPatch(machines, linked), lastSyncAt: Date.now() });
     leaveSwitchedOffMachine();
     return true;
@@ -1508,6 +1523,8 @@ export async function signOut(): Promise<void> {
   const client = currentConnectClient();
   // Stop phone alerts before the tokens that authorise the removal are gone.
   deregisterDeviceAlertsOnSignOut();
+  // Saved threads belong to the account: none stay readable after leaving it.
+  void forgetSavedThreads();
   endLocalSession();
   if (client) {
     // Best effort: revoke the session on the relay with a short deadline, but

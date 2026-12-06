@@ -68,8 +68,8 @@ import {
   undoLatestThreadAction,
 } from "@/lib/threadUndo";
 import { dismissToast, pushToast, type ToastId } from "@/lib/toast";
-import { indexedDbBackend } from "./cache/backend";
-import { hostKeyFor, type SavedLog, ThreadCache } from "./cache/threadCache";
+import { replaceSavedThreads, savedThreads, savedThreadsEpoch } from "./cache/instance";
+import { hostKeyFor, type SavedLog, type ThreadCache } from "./cache/threadCache";
 import { createThreadLog, foldEvent, isRealTurn, type ThreadLog } from "./projection";
 
 export type Theme = "light" | "dark" | "system";
@@ -1165,14 +1165,14 @@ export function startConnection(): void {
 /** How often a live connection writes what changed to the saved copy. */
 const CACHE_SAVE_INTERVAL_MS = 5_000;
 
-/** The saved-threads store; `undefined` until first asked for. */
-let threadCache: ThreadCache | null | undefined;
 /** The target this connection was started for (`cacheTarget`). */
 let cacheTargetKey: string | null = null;
 /** The saved host the live connection reached, once its `hello` names one. */
 let liveHostKey: string | null = null;
 /** The rein-connect machine that daemon belongs to, when known. */
 let liveMachineId: string | null = null;
+/** The forget epoch the live host was adopted in; a later forget stops its saves. */
+let liveEpoch = -1;
 /** Threads whose saved log this connection already looked for. */
 const savedLogLookups = new Set<ThreadId>();
 /** What was last written, by identity: unchanged state is never rewritten. */
@@ -1182,17 +1182,9 @@ const savedLogRefs = new Map<ThreadId, ThreadLog>();
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
 let cacheSavingInstalled = false;
 
-function savedThreads(): ThreadCache | null {
-  if (threadCache === undefined) {
-    const backend = indexedDbBackend();
-    threadCache = backend ? new ThreadCache(backend) : null;
-  }
-  return threadCache;
-}
-
 /** Replaces the saved-threads store (tests); `null` turns saving off. */
 export function setThreadCacheForTests(cache: ThreadCache | null): void {
-  threadCache = cache;
+  replaceSavedThreads(cache);
   resetCacheSession();
   cacheTargetKey = null;
 }
@@ -1200,6 +1192,7 @@ export function setThreadCacheForTests(cache: ThreadCache | null): void {
 function resetCacheSession(): void {
   liveHostKey = null;
   liveMachineId = null;
+  liveEpoch = -1;
   savedLogLookups.clear();
   savedThreadsRef = null;
   savedCursor = -1;
@@ -1331,6 +1324,7 @@ function adoptLiveHost(info: ReadyInfo): void {
   const previous = liveHostKey;
   liveHostKey = hostKey;
   liveMachineId = info.daemonMachineId ?? (activeMachineId() || null);
+  liveEpoch = savedThreadsEpoch();
   const state = getState();
   let logs = state.logs;
   if (previous !== null && hostKey !== previous) {
@@ -1369,31 +1363,6 @@ function forgetRefusedHost(app: ReinClient): void {
 }
 
 /**
- * Forgets every saved thread on this device. Signing out calls it: nothing
- * from an account stays readable after leaving it.
- */
-export async function forgetSavedThreads(): Promise<void> {
-  resetCacheSession();
-  const cache = savedThreads();
-  if (!cache) return;
-  try {
-    await cache.clearAll();
-  } catch {
-    // Storage that refuses the delete refused the writes too.
-  }
-}
-
-/**
- * Forgets saved threads of rein-connect machines no longer in the account,
- * after a fresh machine list: a removed computer takes its threads with it.
- */
-export function forgetRemovedMachines(machineIds: Iterable<string>): void {
-  const cache = savedThreads();
-  if (!cache) return;
-  void cache.keepMachines(new Set(machineIds)).catch(() => undefined);
-}
-
-/**
  * Writes what changed since the last save: the list and cursor, and each
  * loaded log that moved. Only a reconciled, live view is saved; a list still
  * showing saved data has nothing new to write.
@@ -1403,6 +1372,9 @@ async function saveToCache(): Promise<void> {
   const hostKey = liveHostKey;
   const app = client;
   if (!cache || hostKey === null || app === null) return;
+  // Forgotten (signed out) since this host was reached: nothing it showed
+  // may be written back.
+  if (liveEpoch !== savedThreadsEpoch()) return;
   const state = getState();
   if (state.savedData !== null || state.lastSyncAt === null) return;
   const cursor = app.cursor();
