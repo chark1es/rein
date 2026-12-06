@@ -828,9 +828,16 @@ impl HarnessSession for CodexSession {
         Some(crate::SessionControls {
             modes: base.modes,
             models: (!catalog.models.is_empty()).then(|| catalog.models.clone()),
-            // Codex applies the model per turn; the thread's own value is the
-            // one to show, so there is no separate restored model to report.
-            current_model: None,
+            // A thread that names no model runs whatever Codex's config
+            // resolved at startup (the `model` its `thread/start` reply
+            // names), which can differ from model/list's own pick: that is
+            // reported, so the daemon shows and prices it (never selects it).
+            // A named model is the thread's own value, so nothing is reported.
+            current_model: if model_argument(&self.settings.model).is_none() {
+                lock(&self.shared).model.clone()
+            } else {
+                None
+            },
             // `default` is Codex's own "let the CLI pick" alias; a turn omits
             // the model field for it.
             default_models: vec!["default".to_string()],

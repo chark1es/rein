@@ -3549,7 +3549,7 @@ impl ThreadRecord {
             turn_id: turn_id.clone(),
             item_id: item_id.clone(),
             text: String::new(),
-            model: self.meta.model.clone(),
+            model: self.meta.running_model().to_owned(),
             messages_ended: 0,
             seen_tools: HashSet::new(),
             usage: Usage::default(),
@@ -4914,10 +4914,11 @@ impl ThreadManager {
         let _ = self.inner.reported_efforts.set(source);
     }
 
-    /// The levels the selected model is known to offer: an ACP thread reads
-    /// its configured agent's catalogue, any other harness its detected list.
+    /// The levels the model the thread runs is known to offer (what its
+    /// session reported running, else its selection): an ACP thread reads its
+    /// configured agent's catalogue, any other harness its detected list.
     fn model_efforts(&self, meta: &ThreadMeta) -> Vec<String> {
-        self.efforts_for(meta.harness, meta.agent_id.as_deref(), &meta.model)
+        self.efforts_for(meta.harness, meta.agent_id.as_deref(), meta.running_model())
     }
 
     /// [`Self::model_efforts`] for `model` on `harness` (and its agent).
@@ -10453,6 +10454,7 @@ impl ThreadManager {
         let (
             harness,
             mut settings,
+            running_model,
             mut session,
             fast_by_model,
             agent_id,
@@ -10463,6 +10465,7 @@ impl ThreadManager {
             (
                 record.meta.harness,
                 ThreadSettings::of(&record.meta),
+                record.meta.running_model().to_owned(),
                 record.session.live().cloned(),
                 record.meta.model_fast.clone(),
                 record.meta.agent_id.clone(),
@@ -10496,12 +10499,20 @@ impl ThreadManager {
             ThreadSettingsChange::Fast(fast) => settings.fast = *fast,
         }
 
+        // A level is checked against the model it will run on: a new pick, or
+        // else the model the thread runs (what its session reported running,
+        // else its selection).
+        let checked_model = if matches!(change, ThreadSettingsChange::Model(_)) {
+            settings.model.as_str()
+        } else {
+            running_model.as_str()
+        };
         check_thread_controls(
             harness,
             settings.runtime_mode,
             settings.reasoning_effort.as_deref(),
             settings.fast,
-            &self.reported_efforts(harness, &settings.model),
+            &self.reported_efforts(harness, checked_model),
         )?;
 
         // While an ACP model change waits for the next start, the live session
@@ -11566,7 +11577,7 @@ impl ThreadManager {
         let handle = self.inner.handle(thread_id).await?;
         let (harness, model) = {
             let record = handle.lock().await;
-            (record.meta.harness, record.meta.model.clone())
+            (record.meta.harness, record.meta.running_model().to_owned())
         };
         let nothing = |reason: String| rein_protocol::FailoverOptions {
             thread_id: thread_id.clone(),
@@ -11881,7 +11892,9 @@ impl Inner {
                 &self
                     .reported_efforts
                     .get()
-                    .map(|source| source.reported_efforts(record.meta.harness, &record.meta.model))
+                    .map(|source| {
+                        source.reported_efforts(record.meta.harness, record.meta.running_model())
+                    })
                     .unwrap_or_default(),
             )
         {
@@ -13161,7 +13174,7 @@ impl Inner {
                     turn_id: parked.turn_id.clone(),
                     item_id: assistant_item_id(&parked.turn_id),
                     text: String::new(),
-                    model: record.meta.model.clone(),
+                    model: record.meta.running_model().to_owned(),
                     messages_ended: 0,
                     seen_tools: HashSet::new(),
                     usage: Usage::default(),
@@ -14773,8 +14786,8 @@ impl Inner {
             thread_id: Some(thread_id.clone()),
             harness: Some(record.meta.harness),
             account: None,
-            provider: provider_for_model(&record.meta.model),
-            model: Some(record.meta.model.clone()),
+            provider: provider_for_model(record.meta.running_model()),
+            model: Some(record.meta.running_model().to_owned()),
             reset_at,
             message: None,
             consumed: None,
@@ -15449,7 +15462,7 @@ impl Inner {
             let model = record
                 .session_model
                 .clone()
-                .unwrap_or_else(|| record.meta.model.clone());
+                .unwrap_or_else(|| record.meta.running_model().to_owned());
             if let Some(active) = record.active.as_mut()
                 && active.turn_id == dispatch.turn_id
             {
@@ -17359,7 +17372,7 @@ impl Inner {
                                 // The model the turn ran on, not one picked
                                 // while it ran.
                                 let model = record.active.as_ref().map_or_else(
-                                    || record.meta.model.clone(),
+                                    || record.meta.running_model().to_owned(),
                                     |active| active.model.clone(),
                                 );
                                 let context = TurnContext {
@@ -18582,7 +18595,7 @@ impl Inner {
             let record = handle.lock().await;
             (
                 record.meta.harness,
-                record.meta.model.clone(),
+                record.meta.running_model().to_owned(),
                 record.meta.thread_id.clone(),
                 record.closed,
                 record.active.is_some(),
@@ -33288,6 +33301,91 @@ mod tests {
         assert!(resumed[0].resume_id.is_some(), "a resume: {resumed:?}");
         assert!(resumed[0].effort_named, "{resumed:?}");
         again.shutdown().await;
+    }
+
+    /// An untouched Codex thread runs what Codex's config resolved, which can
+    /// differ from the catalogue's pick: the session reports it, and the thread
+    /// is labelled and priced on it while its selection stays untouched.
+    #[tokio::test]
+    async fn an_untouched_codex_thread_reports_and_prices_the_model_codex_chose() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let harness = FakeHarness::new()
+            .with_kind(HarnessKind::Codex)
+            .with_advertised_models(["gpt-a".to_string(), "gpt-b".to_string()])
+            .with_default_model("default")
+            .with_restored_model("gpt-b");
+        let host = HostId::new("host_test");
+        let manager = open_test_manager(harness, host.clone()).await;
+        let meter = Arc::new(rein_meter::MeterHub::in_memory().await.expect("meter"));
+        manager.set_meter(Arc::clone(&meter));
+        let mut request = new_thread(host, workspace.path(), "first");
+        request.harness = HarnessKind::Codex;
+        request.model = "default".into();
+        let created = manager.create_thread(request).await.expect("create");
+        wait_for_idle(&manager, &created.thread_id).await;
+
+        let summary = manager
+            .get_thread(&created.thread_id, 0)
+            .await
+            .expect("summary")
+            .summary;
+        assert_eq!(summary.model, "default", "the selection stays untouched");
+        assert_eq!(summary.reported_model.as_deref(), Some("gpt-b"));
+        let rows = meter.store().all_rows().await.expect("rows");
+        assert!(!rows.is_empty());
+        assert!(
+            rows.iter().all(|row| row.model.as_deref() == Some("gpt-b")),
+            "priced on the model that ran, not `default`: {:?}",
+            rows.iter().map(|row| row.model.clone()).collect::<Vec<_>>()
+        );
+    }
+
+    /// A usage limit on an untouched thread is recorded against the model the
+    /// session runs, so the provider lookup and the limits report name it
+    /// rather than the `default` placeholder.
+    #[tokio::test]
+    async fn a_limit_on_an_untouched_thread_names_the_model_that_ran() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let reset_at = Utc::now() + chrono::Duration::hours(1);
+        let harness = FakeHarness::new()
+            .with_kind(HarnessKind::Acp)
+            .with_instance("demo")
+            .with_advertised_models(["claude-opus-5-5".to_string()])
+            .with_default_model("default")
+            .with_restored_model("claude-opus-5-5")
+            .with_limit_failure_after(1, "provider usage limit reached", Some(reset_at));
+        let host = HostId::new("host_test");
+        let manager = open_test_manager(harness, host.clone()).await;
+        let meter = Arc::new(rein_meter::MeterHub::in_memory().await.expect("meter"));
+        manager.set_meter(Arc::clone(&meter));
+        let mut events = manager.subscribe();
+        let mut request = new_thread(host, workspace.path(), "first");
+        request.harness = HarnessKind::Acp;
+        request.agent_id = Some("demo".into());
+        request.model = "default".into();
+        let created = manager.create_thread(request).await.expect("create");
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        manager
+            .send_message(&created.thread_id, "second".into(), Vec::new())
+            .await
+            .expect("send");
+        let limit = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let limits = meter.store().limits(10).await.expect("limits");
+                if let Some(limit) = limits.into_iter().next() {
+                    return limit;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("a recorded limit");
+        assert_eq!(limit.model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(
+            limit.provider,
+            provider_for_model("claude-opus-5-5"),
+            "the provider is looked up from the model that ran"
+        );
     }
 
     /// After a restart, a thread left on the agent's default opens its next

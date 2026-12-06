@@ -1,5 +1,6 @@
 //! An untouched reasoning level stays the person's Codex config across a
-//! resumed conversation, through real session startup.
+//! resumed conversation, through real session startup, and an untouched model
+//! is reported as what Codex's config resolved.
 //!
 //! A small script stands in for `codex app-server`: its config says
 //! `model_reasoning_effort = "high"` while `model/list` says the model
@@ -119,4 +120,33 @@ async fn a_resumed_thread_rein_named_a_level_on_restores_the_configured_one() {
     // `low`.
     let turn = first_turn(true).await;
     assert_eq!(turn["effort"], "high", "{turn}");
+}
+
+/// Starts a session on `model` and returns the model its controls report.
+#[cfg(unix)]
+async fn reported_model(model: &str) -> Option<String> {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let log = directory.path().join("turns.jsonl");
+    let harness = CodexHarness::with_install(HarnessInstall {
+        path: install_script(&log),
+        version: "test".into(),
+    });
+    let mut spec = resumed(directory.path().join("workspace"), false);
+    spec.model = model.into();
+    let mut session = harness.start_session(spec).await.expect("start");
+    let reported = session
+        .controls()
+        .and_then(|controls| controls.current_model);
+    session.shutdown().await.expect("shutdown");
+    reported
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_untouched_model_reports_what_codex_resolved() {
+    // The startup reply names the model Codex's config chose (`gpt-test`):
+    // that is what an untouched thread runs, so it is reported.
+    assert_eq!(reported_model("default").await.as_deref(), Some("gpt-test"));
+    // A model the person named is the thread's own; nothing is reported.
+    assert_eq!(reported_model("gpt-test").await, None);
 }
