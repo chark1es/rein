@@ -197,13 +197,19 @@ pairing takes only the value it returns.
 
 A claim opens the code check (`/pairing`) once. Its **Back** only leaves: the code stays pending,
 nothing is revoked, and Add a computer shows **Finish pairing with {name}** with **Compare code**
-and **Not now** (nothing was saved yet, so setting it aside changes nothing). Once you confirm
-the code, the computer is saved and waits for the host's approval; Back still leaves, and the
-note reads **Waiting for {name}**. Only a completed handshake with that computer ends the wait: if
-you pick another computer meanwhile, it ends quietly, and nothing is reported as paired. Picking
-the computer of an unfinished code check, from any list, opens that check instead of using the
-computer, and an approval that lands after you started another check or chose another computer
-says nothing and leaves you where you are.
+and **Not now** (nothing is saved or revoked, though the computer stays blocked; see below). Once
+you confirm the code, the computer is saved and waits for the host's approval; Back still leaves,
+and the note reads **Waiting for {name}**. Only a completed handshake with that computer ends the
+wait: if you pick another computer meanwhile, it ends quietly, and nothing is reported as paired.
+
+Claiming a pairing links the phone on the relay before the code is compared, so the phone
+remembers every computer whose code you have not compared, across Back, **Not now**, reloads and
+restarts. Until you tap **They match**, picking that computer from any list opens its code check
+again instead of using it; if the phone can no longer show the same code (it signed in with a new
+key, or another relay), it says to compare the code first and offers to pair again. Its row on
+Add a computer reads **Code not compared yet**, and **Not now** only hides the reminder note.
+Starting another pairing ends the previous check at once: an approval that lands afterwards says
+nothing and leaves you where you are.
 
 Once a computer is set, the app goes back to home, where the line under the title shows it
 connecting. Picking a computer and a direct pairing rebuild the client in place, with no page

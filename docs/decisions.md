@@ -4772,16 +4772,29 @@ the first screen can simply be home.
 - **The code check is entered once and left freely.** The claim opens it (`openCodeCheck`); no
   screen redirects there because a code is pending. Its **Back** only leaves, and Add a computer
   offers **Compare code**, plus **Not now** before the code is confirmed (nothing is pinned until
-  then, so setting it aside changes nothing and revokes nothing). The wait for the host's
-  approval after "They match" belongs to that pairing: it ends only on a completed handshake
-  from a client built for that machine (its transport pins the machine's key, and a daemon that
-  names its machine must name this one). An online status is not enough, since it may belong to
-  a computer picked after Back; picking another computer ends the wait quietly. Picking the
-  computer of a check that is not both confirmed and approved goes back to that check instead
-  (`pendingCodeCheckFor`, asked by `pickMachine` for every caller): the claim already linked
-  this device on the relay, so the linked list is no proof the code was compared. After the
-  approval, every step (the refresh, the toast, the way home) first asks that the same attempt
-  is still the newest and its computer still in use; otherwise the pairing ends without a word.
+  then, so setting it aside saves and revokes nothing; the claim stays recorded, below). The wait
+  for the host's approval after "They match" belongs to that pairing: it ends only on a completed
+  handshake from a client built for that machine (its transport pins the machine's key, and a
+  daemon that names its machine must name this one). An online status is not enough, since it
+  may belong to a computer picked after Back; picking another computer ends the wait quietly.
+- **A claim whose code was not compared is a stored fact, not a screen state.** The claim already
+  links this device on the relay, so the linked list is no proof the code was compared. Every
+  claim is recorded in `rein.remote.unverified` (`unverified.ts`, beside the active-machine
+  record; no secrets: the machine, the daemon key the claim pinned, the derived code, and the
+  claiming device and relay). A QR claim is recorded before it is sent and removed only when
+  connect refuses it; a typed code is recorded the moment its answer arrives, and a pick waits
+  for claims on their way (bounded; a pick that runs out saves nothing). Only "They match" for
+  that key, or this device being revoked (a mismatch that revoked it, or a revocation from
+  elsewhere), clears it; "Not now", Back, a reload and a restart keep it. While a machine is in
+  it, `pickMachine` (every caller) never saves or dials it: it reopens the code check when this
+  device and relay can show the same code, and otherwise says the code must be compared first
+  and offers a new pairing. Add a computer's rows and its "Finish pairing with" note read the
+  same record; "Not now" only stops the note offering it.
+- **A code check is superseded when the newer claim starts.** Every claim (QR, code, link) takes
+  a new attempt synchronously, before any await, and so does a reopened check. From then on the
+  older check's wait and every step after its approval (the refresh, the toast, the way home)
+  end without a word, and it takes itself off the screen; an older claim answering late is
+  still recorded but never covers the newer check.
 - **Launch links are consumed once, across reloads and restarts.** The deep-link plugin answers
   `getCurrent` with the launching link, and on Android with each newer intent's, for the
   activity's whole life; a page reload (leaving demo mode, a new daemon address) would act on it
