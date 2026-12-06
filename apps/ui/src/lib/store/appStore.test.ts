@@ -15,13 +15,21 @@ const fake = vi.hoisted(() => {
       return () => undefined;
     },
     start: () => undefined,
+    stop: () => undefined,
   };
-  return { response, request, ready, client };
+  // The rein-connect machine in use, as `features/remote/active` reads it.
+  const active: { current: { machineId: string } | null } = { current: null };
+  return { response, request, ready, client, active };
 });
 
 vi.mock("@/lib/client/config", () => ({
   createClientFromEnv: () => fake.client,
-  readBootConfig: () => ({}),
+  readBootConfig: () => ({ remote: fake.active.current !== null }),
+}));
+
+vi.mock("@/features/remote/active", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/features/remote/active")>()),
+  readActiveRemote: () => fake.active.current,
 }));
 
 import { onManualPlacement } from "@/features/notifications/placement";
@@ -50,10 +58,12 @@ import {
   moveThread,
   navigate,
   noticeRewindFallback,
+  onConnectionReady,
   openNewThread,
   openThread,
   pinThread,
   planRewind,
+  restartConnection,
   requestUnpin,
   rewindThread,
   sendMessage,
@@ -2128,5 +2138,40 @@ describe("host switches (ADR-057)", () => {
     connectedTo("m_atlas");
     publishHostSwitches({ m_orion: { "wsl:Ubuntu": false } });
     expect(getState().hosts.ubuntu?.enabled).toBe(true);
+  });
+});
+
+describe("a completed handshake", () => {
+  const READY = {
+    reconnected: false,
+    hosts: [],
+    localHostId: "atlas",
+    daemonTimezone: "",
+    threadLifecycle: 2,
+    serverVersion: "test",
+    deviceId: "device_test",
+    daemonMachineId: "m-atlas",
+  };
+
+  afterEach(() => {
+    fake.active.current = null;
+  });
+
+  it("names the machine the client was built for, only while it is still in use", () => {
+    fake.response.current = { type: "threads", threads: [] };
+    const heard: unknown[] = [];
+    const stop = onConnectionReady((ready) => heard.push(ready));
+    fake.active.current = { machineId: "m-atlas" };
+    restartConnection();
+    fake.ready.current?.(READY);
+    // Another machine was saved, but this client was built for atlas.
+    fake.active.current = { machineId: "m-borealis" };
+    fake.ready.current?.(READY);
+    stop();
+
+    expect(heard).toEqual([
+      { machineId: "m-atlas", daemonMachineId: "m-atlas" },
+      { machineId: null, daemonMachineId: "m-atlas" },
+    ]);
   });
 });

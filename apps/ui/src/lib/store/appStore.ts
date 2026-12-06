@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react";
 import { isPlacementMove, noteManualPlacement } from "@/features/notifications/placement";
+import { readActiveRemote } from "@/features/remote/active";
 import { leftAloneList } from "@/features/rewind/left-alone";
 import { getThreadSettings } from "@/features/threads/settings";
 import type {
@@ -999,10 +1000,38 @@ export function noticeRewindFallback(envelope: EventEnvelope): void {
   });
 }
 
+/**
+ * A completed handshake, and the rein-connect machine it reached: the one the
+ * client was built for (its transport pins that machine's key), or null for a
+ * direct pairing, a daemon URL, or a client whose machine was replaced before
+ * it answered. `daemonMachineId` is what the daemon itself reported.
+ */
+export type ConnectionReady = { machineId: string | null; daemonMachineId: string | null };
+
+const readyListeners = new Set<(ready: ConnectionReady) => void>();
+
+/**
+ * Notifies on each completed handshake of the current client. A client that
+ * was replaced never reports, so a listener only hears the connection the
+ * configuration now names.
+ */
+export function onConnectionReady(listener: (ready: ConnectionReady) => void): () => void {
+  readyListeners.add(listener);
+  return () => readyListeners.delete(listener);
+}
+
+/** The rein-connect machine in use, if the configuration names one. */
+function activeMachineId(): string | null {
+  return readBootConfig().remote ? (readActiveRemote()?.machineId ?? null) : null;
+}
+
 export function startConnection(): void {
   if (started) return;
   started = true;
   const app = getClient();
+  // The machine this client dials. The transport reads the active machine on
+  // each attempt, so a handshake counts for it only while it is still active.
+  const target = activeMachineId();
 
   app.onStatus((connection) => {
     setState({ ...getState(), connection });
@@ -1029,6 +1058,12 @@ export function startConnection(): void {
       daemonMachineId: info.daemonMachineId,
       connection: { ...state.connection, error: null },
     });
+    if (app === client) {
+      const reached = target !== null && activeMachineId() === target ? target : null;
+      for (const listener of [...readyListeners]) {
+        listener({ machineId: reached, daemonMachineId: info.daemonMachineId });
+      }
+    }
     // Queue rows are keyed by the daemon's revision counter, which starts over
     // with a new daemon: a reconnect refetches them from scratch.
     setState({ ...getState(), queues: {} });

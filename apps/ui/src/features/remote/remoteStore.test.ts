@@ -4,6 +4,7 @@ const host = vi.hoisted(() => ({
   status: "offline" as "connecting" | "online" | "offline" | "error",
   restarts: 0,
   toasts: [] as { title?: string; description?: string }[],
+  ready: new Set<(ready: { machineId: string | null; daemonMachineId: string | null }) => void>(),
 }));
 
 vi.mock("@/lib/store/appStore", () => ({
@@ -12,6 +13,12 @@ vi.mock("@/lib/store/appStore", () => ({
     host.restarts += 1;
   },
   navigate: vi.fn(),
+  onConnectionReady: (
+    listener: (ready: { machineId: string | null; daemonMachineId: string | null }) => void,
+  ) => {
+    host.ready.add(listener);
+    return () => host.ready.delete(listener);
+  },
   getState: () => ({ connection: { status: host.status }, ui: { route: { kind: "inbox" } } }),
 }));
 
@@ -111,8 +118,14 @@ function signedIn() {
   });
 }
 
-async function waitUntilOnline(confirmation: Promise<boolean>) {
+/** A handshake completes with `machineId`, and the client reports it. */
+function handshake(machineId: string | null, daemonMachineId: string | null = machineId): void {
   host.status = "online";
+  for (const listener of [...host.ready]) listener({ machineId, daemonMachineId });
+}
+
+async function waitUntilOnline(confirmation: Promise<boolean>) {
+  handshake(MACHINE.id);
   await vi.advanceTimersByTimeAsync(2_000);
   return confirmation;
 }
@@ -122,6 +135,7 @@ beforeEach(() => {
   host.status = "offline";
   host.restarts = 0;
   host.toasts = [];
+  host.ready.clear();
   signedIn();
 });
 
@@ -179,6 +193,67 @@ describe("QR pairing", () => {
     expect(remoteErrorText(getRemoteState().error ?? { kind: "sent", text: "" })).toContain(
       "has not approved this device yet",
     );
+    expect(host.toasts.some((toast) => toast.title?.includes("Paired with"))).toBe(false);
+  });
+});
+
+describe("the wait for the host's approval", () => {
+  const OTHER: MachineSummary = { ...MACHINE, id: "machine-2", name: "borealis" };
+
+  it("is not completed by another machine the person picked meanwhile", async () => {
+    const client = fakeClient();
+    client.machines = vi.fn(async () => [MACHINE, OTHER]);
+    client.linkedMachines = vi.fn(async () => ({ supported: true, machines: [MACHINE, OTHER] }));
+    client.me = vi.fn(async () => ({
+      user: { id: "user-1", email: null, display_name: "Dev", avatar_url: null },
+      devices: [
+        { id: "phone" },
+        { id: "daemon-2", kind: "daemon", machine_id: OTHER.id, noise_static_public_key: keyB64(0xcc) },
+      ] as never,
+    }));
+    setConnectClient(client as never);
+    remoteStore.setState({ ...remoteStore.getState(), machines: [MACHINE, OTHER] });
+    expect(await pairByCode("ABCD-EFGH")).toBe(false);
+
+    const confirmation = confirmPairingSas();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(getRemoteState().sasConfirm?.waiting).toBe(true);
+    // Back from the code check, then an already-linked machine is picked and
+    // comes online at once.
+    setAsideCodeCheck();
+    expect(await pickMachine(OTHER.id)).toBe("connected");
+    handshake(OTHER.id);
+    await vi.advanceTimersByTimeAsync(2_000);
+
+    expect(await confirmation).toBe(false);
+    expect(host.toasts.some((toast) => toast.title?.includes("Paired with"))).toBe(false);
+    expect(getRemoteState().sasConfirm).toBeNull();
+    expect(getRemoteState().error).toBeNull();
+    expect(getRemoteState().activeMachineId).toBe(OTHER.id);
+  });
+
+  it("needs a completed handshake, not only an online status", async () => {
+    setConnectClient(fakeClient() as never);
+    expect(await pairByCode("ABCD-EFGH")).toBe(false);
+
+    const confirmation = confirmPairingSas();
+    host.status = "online";
+    await vi.advanceTimersByTimeAsync(5 * 60_000 + 2_000);
+
+    expect(await confirmation).toBe(false);
+    expect(getRemoteState().error).toEqual({ kind: "notApproved", params: { name: "atlas" } });
+  });
+
+  it("refuses a handshake whose daemon names a different machine", async () => {
+    setConnectClient(fakeClient() as never);
+    expect(await pairByCode("ABCD-EFGH")).toBe(false);
+
+    const confirmation = confirmPairingSas();
+    await vi.advanceTimersByTimeAsync(0);
+    handshake(MACHINE.id, OTHER.id);
+    await vi.advanceTimersByTimeAsync(5 * 60_000 + 2_000);
+
+    expect(await confirmation).toBe(false);
     expect(host.toasts.some((toast) => toast.title?.includes("Paired with"))).toBe(false);
   });
 });

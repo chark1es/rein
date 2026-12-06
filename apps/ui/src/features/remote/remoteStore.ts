@@ -53,6 +53,7 @@ import { listenOnShell } from "@/lib/platform/tauri";
 import {
   getState as getAppState,
   navigate,
+  onConnectionReady,
   pushToast,
   restartConnection,
 } from "@/lib/store/appStore";
@@ -1961,9 +1962,11 @@ export async function pairByCode(code: string): Promise<boolean> {
  * The person confirmed the code matches: pin the daemon key and connect.
  *
  * The host still has to admit this device. We wait here, showing the pending
- * state, until the transport comes online; a timeout leaves the screen in
- * place with an explanation and a retry, so nothing is reported as paired
- * before the host actually approved it.
+ * state, until a handshake with this machine completes; a timeout leaves the
+ * screen in place with an explanation and a retry, so nothing is reported as
+ * paired before the host actually approved it. Another machine coming online
+ * meanwhile (the person went Back and picked one) is not this approval: the
+ * wait ends without a word, and the code check with it.
  */
 export async function confirmPairingSas(): Promise<boolean> {
   const pending = remoteStore.getState().sasConfirm;
@@ -1982,15 +1985,20 @@ export async function confirmPairingSas(): Promise<boolean> {
     return true;
   }
   writeActiveRemote(pending.active);
+  const waiting = { ...pending, waiting: true };
   patch({
     active: pending.active,
     activeMachineId: pending.active.machineId,
-    sasConfirm: { ...pending, waiting: true },
+    sasConfirm: waiting,
     error: null,
   });
-  restartConnection();
-  const approved = await waitForHostApproval();
-  if (!approved) {
+  const outcome = await waitForHostApproval(pending.active.machineId);
+  if (outcome === "abandoned") {
+    // Only this attempt's check is withdrawn; a newer one stays.
+    if (remoteStore.getState().sasConfirm === waiting) patch({ sasConfirm: null });
+    return false;
+  }
+  if (outcome === "timedOut") {
     patch({
       sasConfirm: { ...pending, waiting: false },
       error: { kind: "notApproved", params: { name: pending.machineName } },
@@ -2009,21 +2017,40 @@ export async function confirmPairingSas(): Promise<boolean> {
 const HOST_APPROVAL_TIMEOUT_MS = 5 * 60_000;
 const HOST_APPROVAL_RETRY_MS = 2_000;
 
+type ApprovalOutcome = "approved" | "timedOut" | "abandoned";
+
 /**
- * Waits for the host's admission to show up as a live connection.
+ * Waits for the host's admission to show up as a completed handshake with
+ * `machineId`: the transport pins that machine's key, so no other machine
+ * can complete it. A status of online is not enough, since it may belong to
+ * a connection the person chose afterwards. The wait is abandoned as soon as
+ * a different machine (or none) is in use.
  *
  * A reconnect that fails because the device is still pending is normal here:
  * restart it on the next attempt instead of giving up.
  */
-async function waitForHostApproval(): Promise<boolean> {
-  const deadline = Date.now() + HOST_APPROVAL_TIMEOUT_MS;
-  while (Date.now() < deadline) {
-    const status = getAppState().connection.status;
-    if (status === "online" || status === "degraded") return true;
-    if (status === "offline") restartConnection();
-    await new Promise((resolve) => setTimeout(resolve, HOST_APPROVAL_RETRY_MS));
+async function waitForHostApproval(machineId: string): Promise<ApprovalOutcome> {
+  const stillChosen = () => remoteStore.getState().activeMachineId === machineId;
+  let reached = false;
+  const stop = onConnectionReady((ready) => {
+    if (!stillChosen() || ready.machineId !== machineId) return;
+    // The daemon names its own machine when it knows it; it must agree.
+    if (ready.daemonMachineId !== null && ready.daemonMachineId !== machineId) return;
+    reached = true;
+  });
+  try {
+    restartConnection();
+    const deadline = Date.now() + HOST_APPROVAL_TIMEOUT_MS;
+    while (Date.now() < deadline) {
+      if (!stillChosen()) return "abandoned";
+      if (reached) return "approved";
+      if (getAppState().connection.status === "offline") restartConnection();
+      await new Promise((resolve) => setTimeout(resolve, HOST_APPROVAL_RETRY_MS));
+    }
+    return stillChosen() && reached ? "approved" : stillChosen() ? "timedOut" : "abandoned";
+  } finally {
+    stop();
   }
-  return false;
 }
 
 /**
