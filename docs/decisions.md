@@ -58,8 +58,9 @@ cannot retrofit.
 durable, daemon-global, monotonically increasing number shared by every thread. `GetThread`
 returns its events as `SeqEvent { seq, event }` and `Subscribe` accepts an optional `since_seq`;
 a reconnecting client passes the last sequence it applied and the daemon replays every thread's
-gap while holding its append lock, so replay is a prefix with no hole between the journal and
-live frames. The subscribe answer carries `replay_through`, the journal head it served: a client
+gap so that replay is a prefix with no hole between the journal and live frames. (Originally the
+daemon held its append lock for the whole replay; since ADR-094 it fixes the head under the lock,
+streams the gap after releasing it, and caps how much it replays.) The subscribe answer carries `replay_through`, the journal head it served: a client
 tells history from news by sequence instead of by arrival order, because a live frame can land
 before the answer does. Keeping one global order is what lets a single socket resume all threads at
 once; the alternative (per-thread cursors) would multiply resume state by thread count and still
@@ -5301,3 +5302,61 @@ Rejected: letting agents name scope ids (a prompt injection could aim a write at
 project); letting agents edit the person's memories directly and relying on revisions to undo
 (the edited text would already have reached other turns); a separate review table (a suggestion
 is a memory row with a `proposal`, so search, export and deletion treat it like any other).
+
+## ADR-094: Saved threads per daemon journal, and a bounded replay that never holds the append lock
+
+**Status:** Accepted (provisional number; renumbered at landing)
+
+**Context.** A cold start showed nothing until the daemon answered: offline, the phone said "no
+cached threads". A reconnect after a long gap asked for every event since the client's cursor,
+and the daemon read that whole gap into memory and streamed it while holding the manager's append
+lock, so one slow phone on the relay stalled every turn that wanted to append. T3 Code renders from
+an on-device cache before connecting and resumes from cache-seeded cursors against a bounded
+server replay with a snapshot fallback; this adopts that shape without changing rein's transport.
+
+**Decision.**
+- *Daemon identity.* `Hello` carries `journal_id`, a random id stored in the journal database the
+  first time it opens. It changes only with the database, which is also the only time sequence
+  numbers start over, so it is exactly the identity a saved cursor needs. The host id is not used
+  (it is the hostname) and neither is the address.
+- *Saved threads.* The UI saves, per daemon (`journal:<id>`, or `machine:<id>` for an older daemon
+  signed in to rein-connect; nothing for an older signed-out daemon), the thread list with the
+  global cursor it was saved at, and the logs of threads opened recently, in IndexedDB
+  (`rein-thread-cache`). Limits: 50 logs per daemon, 2 MB per log (newest turns kept, marked
+  trimmed), 1,000 summaries, 50 MB in all, 30 days, least recently used first. Pending sends and
+  in-flight approvals are not saved; no token or key is. A *target* (the active rein-connect
+  machine, `paired`, or `local`) only points at the daemon it last reached, so boot knows which
+  saved list to show; the `hello` that follows confirms it or the saved logs are dropped.
+- *Boot.* The saved list renders at once with `AppState.savedData` set (status copy reads it) and
+  `lastSyncAt` = when it was saved. The first subscribe waits up to 250 ms for the saved cursor
+  and uses it only when `hello.journal_id` matches. The daemon's own list replaces the saved one
+  as soon as it answers.
+- *Saved logs are never extended by live events.* A saved log may stop short of the cursor live
+  events continue from, so it is marked `cached` and folds nothing until its thread is opened
+  while connected; then it reads only the events after its `nextSeq` (the whole log when it was
+  trimmed, swapped in when complete).
+- *Replay.* The daemon takes a per-connection replay gate, reads the head under the append lock,
+  releases the lock and streams `(since, head]` in pages of 256. The connection's journal forwarder
+  waits on the gate, so live events still reach the wire after the replay. A client that sets
+  `Subscribe.accepts_snapshot` gets `Subscribed { snapshot_required: true }` and no history when
+  the gap is over 2,000 events or 8 MiB, or when its cursor is past the head (another journal);
+  it moves its cursor to the head and reloads its list and open threads. A client without the flag
+  is replayed in full, as before, and an older daemon never sends the flag.
+- *Forgetting.* Signing out (and so a revoked rein-connect device) clears every saved thread; a
+  complete machine list prunes machines no longer in the account; a daemon that refuses this
+  device (`unauthorized`/`forbidden`) takes its saved threads with it. A forget starts a new epoch,
+  so a save queued by the connection being torn down cannot write the old daemon back.
+
+**Consequences.** A phone opens on its threads offline and a reconnect after hours costs one list
+plus a gap read per open thread, never an unbounded replay. Saved threads are readable on the
+device by anyone who can read the app's storage, the same exposure as the screen itself; the
+privacy policy says so. Saves happen at most every 5 s and when the app is put away, so the last
+few seconds before a crash may be missing; the reconnect reads them. The list is still reloaded
+on every connect (one request) rather than trusted from the replay, because a summary can change
+without a journal event.
+
+Rejected: keying the cache by daemon URL (a relay and a LAN path reach the same daemon; a reused
+address can reach another); folding replayed events into saved logs (a log saved before the cursor
+would get a hole); holding the append lock while streaming with a smaller cap (any slow client still
+stalls appends); a server-side snapshot response carrying the threads (the existing list and
+`GetThread` paging already bound it).

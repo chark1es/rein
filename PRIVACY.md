@@ -152,7 +152,11 @@ Two features are exceptions, and the server can read what they carry:
   decrypt them.
 
 On your phone, sign-in and pairing secrets are kept in the iOS Keychain or the
-Android Keystore. App settings stay in the app's own storage on the phone.
+Android Keystore. App settings stay in the app's own storage on the phone. So the app can open on
+your threads before it reconnects, each device (phone, desktop app or browser) also keeps a copy
+of your thread list and recently opened threads, as your computer last sent them, in its own
+storage; it never leaves the device, holds no passwords or keys, and is deleted when you sign out,
+when a computer is removed or refuses the device, and after 30 days unused.
 
 ## Retention and deletion
 
