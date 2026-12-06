@@ -24,6 +24,7 @@ vi.mock("@/lib/store/appStore", () => ({
 
 import type { MachineSummary, PairingInfo } from "@/gen";
 import { setLocalePreference } from "@/lib/i18n";
+import { clearActiveRemote } from "./active";
 import { remoteErrorText } from "./remoteError";
 import {
   activateMachine,
@@ -300,6 +301,44 @@ describe("a newer code check", () => {
     expect(await older).toBe(false);
     expect(getRemoteState().sasConfirm).toMatchObject({ sas: NEWER_SAS, waiting: false });
     expect(getRemoteState().error).toBeNull();
+  });
+});
+
+describe("the computer in use", () => {
+  it("is one record: atlas, then a direct pairing chosen at boot, then atlas again", async () => {
+    const client = fakeClient();
+    client.me = vi.fn(async () => ({
+      user: { id: "user-1", email: null, display_name: "Dev", avatar_url: null },
+      devices: [
+        { id: "phone" },
+        {
+          id: "daemon-1",
+          kind: "daemon",
+          machine_id: MACHINE.id,
+          noise_static_public_key: keyB64(0xaa),
+        },
+      ] as never,
+    }));
+    setConnectClient(client as never);
+    remoteStore.setState({
+      ...getRemoteState(),
+      linkedMachines: [MACHINE],
+      linkedSupported: true,
+    });
+
+    expect(await activateMachine(MACHINE.id)).toBe(true);
+    expect(getRemoteState().activeMachineId).toBe(MACHINE.id);
+
+    // A cold-start direct link: boot clears the machine in use, after this
+    // store was made (the app imports it before the platform layer boots).
+    clearActiveRemote();
+    expect(getRemoteState().activeMachineId).toBeNull();
+    expect(getRemoteState().active).toBeNull();
+
+    // So atlas can be picked again, without a restart.
+    expect(await activateMachine(MACHINE.id)).toBe(true);
+    expect(getRemoteState().activeMachineId).toBe(MACHINE.id);
+    expect(getRemoteState().active?.machineId).toBe(MACHINE.id);
   });
 });
 

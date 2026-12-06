@@ -60,6 +60,7 @@ import {
 import {
   type ActiveRemote,
   clearActiveRemote,
+  onActiveRemoteChange,
   pathsFor,
   readActiveRemote,
   writeActiveRemote,
@@ -297,6 +298,18 @@ function createStore(initial: RemoteState): Store {
 }
 
 export const remoteStore = createStore(createInitialState());
+
+// The machine in use has one record (`active.ts`). This store was made from
+// it when the app loaded, which is before the platform layer boots, and boot
+// may still change it (a cold-start direct link puts its pairing in place of
+// the machine). Every write after that, from boot or a hand-off, lands here
+// too, so no screen keeps a machine the transport no longer dials.
+onActiveRemoteChange((active) => {
+  const state = remoteStore.getState();
+  const activeMachineId = active?.machineId ?? null;
+  if (state.active === active && state.activeMachineId === activeMachineId) return;
+  remoteStore.setState({ ...state, active, activeMachineId });
+});
 
 // Connect's switches reach the daemon's host list as soon as the machine list
 // changes here: this device's own toggle, or a re-read after one made

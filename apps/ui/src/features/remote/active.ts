@@ -4,6 +4,12 @@
  * This record is deliberately small and contains no token: it is the
  * non-secret descriptor boot needs synchronously to choose a transport before
  * the async secret store has answered. Tokens stay in `secretStore`.
+ *
+ * It is the one record of the rein-connect machine in use. The client reads
+ * it when it is built (`readBootConfig`), and the remote store follows it
+ * through {@link onActiveRemoteChange}, so a write from anywhere (boot's
+ * launch links, a hand-off on Add a computer, a pick) reaches both, and the
+ * Add screen, the Hosts page and the transport never disagree.
  */
 
 import { kindForEndpoint, normalizeSecureUrl, type PathConfig } from "@/lib/client/secure";
@@ -52,12 +58,32 @@ export function readActiveRemote(): ActiveRemote | null {
   }
 }
 
+type ActiveListener = (active: ActiveRemote | null) => void;
+
+const listeners = new Set<ActiveListener>();
+
+/**
+ * Calls `listener` with the machine in use after every write or clear. The
+ * value is the one written, not read back, so a webview that refuses
+ * storage still agrees with itself for this page load. Returns the
+ * unsubscribe.
+ */
+export function onActiveRemoteChange(listener: ActiveListener): () => void {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+function announce(active: ActiveRemote | null): void {
+  for (const listener of [...listeners]) listener(active);
+}
+
 export function writeActiveRemote(active: ActiveRemote): void {
   try {
     storage()?.setItem(ACTIVE_KEY, JSON.stringify(active));
   } catch {
     // A locked-down webview still connects for this page load.
   }
+  announce(active);
 }
 
 export function clearActiveRemote(): void {
@@ -66,6 +92,7 @@ export function clearActiveRemote(): void {
   } catch {
     // Ignore.
   }
+  announce(null);
 }
 
 /** Candidate transport paths for a machine, relay last as the fallback. */

@@ -49,7 +49,11 @@ afterEach(() => {
  * Pass the `writes` of an earlier boot to reload the same app: the native
  * store keeps its values, and the shell still answers with its launch link.
  */
-async function bootPhone(links: string[] = [], writes = new Map<string, string>()) {
+async function bootPhone(
+  links: string[] = [],
+  writes = new Map<string, string>(),
+  { appLoaded = false }: { appLoaded?: boolean } = {},
+) {
   vi.spyOn(window.navigator, "userAgent", "get").mockReturnValue(ANDROID_USER_AGENT);
   const invoke = vi.fn(async (command: string, args?: Record<string, unknown>) => {
     if (command === "deep_link_current") return links;
@@ -66,6 +70,9 @@ async function bootPhone(links: string[] = [], writes = new Map<string, string>(
     return null;
   });
   vi.stubGlobal("__TAURI_INTERNALS__", { invoke });
+  // `main.tsx` imports the app, and with it the remote store, before the
+  // platform layer boots.
+  if (appLoaded) await import("@/features/remote/remoteStore");
   // The adapter reads the shell once when it loads, so import after the stub.
   const mobile = await import("./mobile");
   await mobile.preparePlatform();
@@ -184,6 +191,14 @@ describe("cold-start links on the phone", () => {
     const { readBootConfig } = await import("@/lib/client/config");
     const { connectionTarget } = await import("./phoneStart");
     expect(connectionTarget(readBootConfig())).toBe("secure");
+  });
+
+  it("tells the remote store, already loaded, that the machine in use gave way", async () => {
+    window.localStorage.setItem("rein.remote.active", ACTIVE_REMOTE);
+    await bootPhone([DIRECT_LINK], new Map(), { appLoaded: true });
+    const { getRemoteState } = await import("@/features/remote/remoteStore");
+    expect(getRemoteState().activeMachineId).toBeNull();
+    expect(getRemoteState().active).toBeNull();
   });
 
   it("refuses a direct link that does not decode, keeps the machine in use, and says why", async () => {
