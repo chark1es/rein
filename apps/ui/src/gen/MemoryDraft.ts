@@ -27,12 +27,12 @@ scope: MemoryScopeInput,
 /**
  * Free-form tags.
  */
-tags: Array<string>, 
+tags?: Array<string>, 
 /**
  * Always offered to every turn that can see it.
  */
-pinned: boolean, 
+pinned?: boolean, 
 /**
  * 1 to 5; 3 when absent.
  */
-importance: number | null, };
+importance?: number | null, };

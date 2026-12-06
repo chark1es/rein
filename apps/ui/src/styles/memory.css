@@ -1,0 +1,668 @@
+/* ── Memory (ADR-082) ─────────────────────────────────────────────────────
+   One list in the main area and a memory's detail pushed in its place. Rows
+   follow the thread row's two-line anatomy; the only accent is the dot on a
+   memory that waits for the person (a suggestion, or one reported wrong). */
+.q-mem-head {
+  --page-w: 880px;
+  --page-gutter: 24px;
+}
+.q-mem-head .q-btn,
+.q-mem-head [data-slot="button"] {
+  flex: none;
+}
+.q-mem-search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  min-width: 0;
+  padding: 0 8px;
+  border-radius: 6px;
+  background: var(--bg-raised);
+  box-shadow: inset 0 0 0 1px var(--line-2);
+}
+.q-mem-search input {
+  width: 200px;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 13px;
+}
+.q-mem-search input::placeholder {
+  color: var(--fg-3);
+}
+.q-mem-search input::-webkit-search-cancel-button {
+  display: none;
+}
+.q-mem-search:focus-within {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+.q-mem-filter {
+  gap: 4px;
+  max-width: 180px;
+}
+.q-mem-filter > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.q-mem-wrap {
+  max-width: 880px;
+  margin: 0 auto;
+  padding: 20px 24px 64px;
+}
+.q-mem-views {
+  margin-bottom: 14px;
+}
+.q-mem-note {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--accent-soft);
+  color: var(--fg);
+  font-size: 13px;
+}
+.q-mem-note .grow {
+  flex: 1;
+  min-width: 0;
+}
+.q-mem-note .q-link {
+  color: var(--accent-tx);
+  font-weight: 500;
+}
+.q-mem-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.q-mem-list > li + li .q-mem-row::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 34px;
+  right: 10px;
+  border-top: 1px solid var(--line);
+}
+.q-mem-list > li:hover + li .q-mem-row::before,
+.q-mem-list > li + li:hover .q-mem-row::before {
+  border-top-color: transparent;
+}
+.q-mem-row {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+  padding: 9px 10px 9px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: default;
+  transition: background-color var(--duration-micro) var(--ease-enter);
+}
+.q-mem-row:hover {
+  background: var(--hover);
+}
+.q-mem-row:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+.q-mem-row .st {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 16px;
+  height: 18px;
+}
+.q-mem-row .body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+}
+.q-mem-row .l1 {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  line-height: 18px;
+}
+.q-mem-row .ttl {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 500;
+}
+.q-mem-row .when {
+  margin-inline-start: auto;
+  padding-inline-start: 12px;
+  flex: none;
+  color: var(--fg-3);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.q-mem-row .l2 {
+  display: flex;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  color: var(--fg-2);
+  font-size: 12px;
+  line-height: 16px;
+}
+.q-mem-row .l2 > span {
+  flex: none;
+}
+.q-mem-row .l2 > span:last-child {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.q-mem-row .l2 > span + span::before {
+  content: "·";
+  margin: 0 6px;
+  color: var(--fg-3);
+}
+.q-mem-row .l2 > .first {
+  max-width: 40%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.q-mem-row.dim .ttl {
+  color: var(--fg-2);
+}
+.q-mem-row-skel {
+  cursor: default;
+}
+.q-mem-row-skel .l1,
+.q-mem-row-skel .l2 {
+  height: 16px;
+  align-items: center;
+}
+.q-mem-more {
+  display: flex;
+  justify-content: center;
+  padding-top: 8px;
+}
+.q-mem-empty {
+  padding: 32px 8px;
+}
+.q-mem-empty p {
+  max-width: 46ch;
+}
+.q-mem-gate {
+  width: 380px;
+  max-width: calc(100% - 32px);
+  padding: 0;
+}
+.q-mem-gate p {
+  max-width: none;
+}
+
+/* The detail: a reading column with the prose at 14/22. */
+.q-mem-detail {
+  max-width: 720px;
+  margin: 0 auto;
+  padding: 24px 24px 64px;
+}
+.q-mem-back {
+  margin-inline-start: -8px;
+}
+.q-mem-article {
+  display: flex;
+  flex-direction: column;
+}
+.q-mem-title {
+  margin: 0;
+  font-size: 17px;
+  line-height: 22px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  text-wrap: balance;
+}
+.q-mem-prov {
+  display: flex;
+  flex-wrap: wrap;
+  margin: 6px 0 20px;
+  color: var(--fg-2);
+  font-size: 12px;
+  line-height: 18px;
+}
+.q-mem-detail .q-mem-prov > span + span::before {
+  content: "·";
+  margin: 0 6px;
+  color: var(--fg-3);
+}
+.q-mem-state {
+  margin: 0 0 16px;
+  color: var(--fg-2);
+  font-size: 13px;
+}
+.q-mem-body {
+  margin: 0 0 16px;
+  font-size: 14px;
+  line-height: 22px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-width: 70ch;
+}
+.q-mem-body.empty {
+  color: var(--fg-3);
+  font-size: 13px;
+}
+.q-mem-skel-body {
+  margin-top: 24px;
+}
+.q-mem-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  list-style: none;
+  margin: 0 0 20px;
+  padding: 0;
+}
+.q-mem-tags li {
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 4px;
+  background: var(--fill);
+  color: var(--fg-2);
+  font-size: 12px;
+  line-height: 22px;
+}
+.q-mem-facts {
+  margin: 4px 0 32px;
+  border-top: 1px solid var(--line);
+}
+.q-mem-facts > div {
+  display: grid;
+  grid-template-columns: minmax(120px, 160px) 1fr;
+  gap: 16px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--line);
+  font-size: 13px;
+  line-height: 18px;
+}
+.q-mem-facts dt {
+  color: var(--fg-2);
+}
+.q-mem-facts dd {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.q-mem-history h3 {
+  margin: 0 0 8px;
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 600;
+}
+.q-mem-history ol {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.q-mem-history li + li {
+  border-top: 1px solid var(--line);
+}
+.q-mem-history summary {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 7px 0;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--fg-2);
+  list-style: none;
+  cursor: default;
+}
+.q-mem-history summary::-webkit-details-marker {
+  display: none;
+}
+.q-mem-history summary:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+.q-mem-history summary .n {
+  color: var(--fg);
+  font-weight: 500;
+  flex: none;
+}
+.q-mem-history summary .why {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.q-mem-history summary .when {
+  margin-inline-start: auto;
+  flex: none;
+  color: var(--fg-3);
+}
+.q-mem-history .snap {
+  margin: 0 0 10px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--bg-sunk);
+  font-size: 13px;
+  line-height: 19px;
+}
+.q-mem-history .snap .stl {
+  font-weight: 500;
+}
+.q-mem-history .snap .sbd {
+  margin-top: 4px;
+  color: var(--fg-2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* A suggestion is a decision: the one bordered object on the page. */
+.q-mem-review {
+  margin: 0 0 20px;
+  padding: 14px 14px 12px;
+  border-radius: 12px;
+  background: var(--bg-raised);
+  box-shadow:
+    inset 0 0 0 1px var(--line-2),
+    0 1px 2px oklch(0.2 0.01 260 / 0.04);
+}
+.q-mem-review .lead {
+  margin: 0;
+  font-size: 13px;
+  line-height: 19px;
+  font-weight: 500;
+}
+.q-mem-review .rsn {
+  margin: 4px 0 0;
+  color: var(--fg-2);
+  font-size: 12px;
+  line-height: 17px;
+}
+.q-mem-review .was {
+  display: flex;
+  gap: 10px;
+  margin: 10px 0 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg-sunk);
+  color: var(--fg-2);
+  font-size: 12px;
+  line-height: 17px;
+  white-space: pre-wrap;
+}
+.q-mem-review .was .k {
+  flex: none;
+  color: var(--fg-3);
+}
+.q-mem-review .acts {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+}
+.q-mem-review .acts .gap {
+  flex: 1;
+}
+.q-mem-disputed {
+  height: auto;
+  min-height: 36px;
+  margin: 0 0 16px;
+  padding: 6px 6px 6px 10px;
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+.q-mem-disputed .msg {
+  white-space: normal;
+}
+
+/* The editor. */
+.q-mem-label {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--fg-3);
+  font-size: 12px;
+}
+.q-mem-pin {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 0 0;
+}
+.q-mem-pin .txt {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+}
+.q-mem-pin .pt {
+  font-size: 13px;
+  font-weight: 500;
+}
+.q-mem-pin .ps,
+.q-mem-fine {
+  color: var(--fg-3);
+  font-size: 12px;
+  line-height: 16px;
+}
+.q-mem-fine {
+  margin: 0;
+}
+
+/* The thread indicator under the composer, and its popover. */
+.q-mem-ind {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  margin-inline-end: 4px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--fg-2);
+  font: inherit;
+  font-size: 12px;
+  cursor: default;
+  flex: none;
+}
+.q-mem-ind:hover,
+.q-mem-ind[data-popup-open] {
+  background: var(--hover);
+  color: var(--fg);
+}
+.q-mem-ind:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+.q-mem-ind .ct {
+  color: var(--fg-3);
+}
+.q-mem-ind.off {
+  color: var(--fg-3);
+}
+.q-mem-pop {
+  width: 360px;
+  padding: 12px 12px 10px;
+}
+.q-mem-pop-note {
+  margin: 4px 0 0;
+  color: var(--fg-2);
+  font-size: 12px;
+  line-height: 17px;
+}
+.q-mem-panel .hd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 4px;
+}
+.q-mem-panel .hd .ttl {
+  font-size: 13px;
+  font-weight: 600;
+}
+.q-mem-panel .sec {
+  margin-top: 12px;
+}
+.q-mem-panel .sh {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+  color: var(--fg-3);
+  font-size: 12px;
+}
+.q-mem-panel ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.q-mem-panel ul > li {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 5px 0;
+}
+.q-mem-panel ul > li + li {
+  border-top: 1px solid var(--line);
+}
+.q-mem-panel .it {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--fg);
+  font: inherit;
+  font-size: 13px;
+  line-height: 18px;
+  text-align: start;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: default;
+}
+.q-mem-panel button.it:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.q-mem-panel button.it:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+.q-mem-panel .meta {
+  display: flex;
+  flex-wrap: wrap;
+  color: var(--fg-2);
+  font-size: 12px;
+  line-height: 16px;
+}
+.q-mem-panel .meta > span + span::before {
+  content: "·";
+  margin: 0 5px;
+  color: var(--fg-3);
+}
+.q-mem-panel .ft {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+}
+.q-mem-panel .ft .q-link {
+  color: var(--accent-tx);
+}
+
+/* Settings → Memory. */
+.q-mem-path {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+}
+.q-mem-path .q-mono {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* On a phone: search and views under the large title, rows in a group. */
+.q-mem-ph-tools {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 0 16px 12px;
+}
+.q-mem-ph-tools .q-mem-search {
+  height: 36px;
+  border-radius: 10px;
+}
+.q-mem-ph-tools .q-mem-search input {
+  width: 100%;
+  font-size: 16px;
+}
+.q-ph-body > .q-mem-note {
+  margin: 0 16px 12px;
+}
+.q-ph-group .q-mem-list > li + li .q-mem-row::before {
+  left: 40px;
+  right: 0;
+}
+.q-ph-group .q-mem-row {
+  min-height: 60px;
+  padding: 11px 14px 11px 12px;
+  border-radius: 0;
+}
+.q-ph-group .q-mem-row .ttl {
+  font-size: 16px;
+  line-height: 22px;
+}
+.q-ph-group .q-mem-row .l2 {
+  font-size: 13px;
+  line-height: 18px;
+}
+.q-ph-group .q-mem-empty {
+  padding: 24px 16px;
+}
+.q-mem-ph-nav {
+  padding-inline: 8px;
+}
+.q-mem-ph-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+@media (max-width: 639px) {
+  .q-mem-detail {
+    padding: 8px 16px 48px;
+  }
+  .q-mem-facts > div {
+    grid-template-columns: minmax(96px, 120px) 1fr;
+  }
+  .q-mem-pop {
+    width: calc(100vw - 24px);
+  }
+}

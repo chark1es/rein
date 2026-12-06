@@ -27,19 +27,19 @@ needs_review: number,
 /**
  * Bytes `memory.db` and its write-ahead log take on disk.
  */
-storage_bytes: bigint, 
+storage_bytes: number, 
 /**
  * Memories handed to turns since the daemon started.
  */
-injected_since_start: bigint, 
+injected_since_start: number, 
 /**
  * Injections skipped because retrieval missed its deadline, since start.
  */
-injection_timeouts: bigint, 
+injection_timeouts: number, 
 /**
  * Injections skipped because retrieval failed, since start.
  */
-injection_failures: bigint, 
+injection_failures: number, 
 /**
  * The last background or retrieval error, redacted.
  */

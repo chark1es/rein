@@ -1,0 +1,451 @@
+import {
+  ArchiveIcon,
+  ArchiveRestoreIcon,
+  ChevronLeftIcon,
+  PencilIcon,
+  PinIcon,
+  PinOffIcon,
+  Trash2Icon,
+} from "lucide-react";
+import { useEffect, useState } from "react";
+import { useTranslation } from "react-i18next";
+
+import { ConfirmDialog } from "@/components/common/ConfirmDialog";
+import { Button } from "@/components/ui/button";
+import { LoadingState, Skeleton, SkeletonText } from "@/components/ui/skeleton";
+import { Tip } from "@/components/ui/tooltip";
+import type { Memory, MemoryRevision } from "@/gen";
+import { useIsPhone } from "@/hooks/use-media-query";
+import { errorWords, toProtoError } from "@/lib/client/errors";
+import { harnessLabel } from "@/lib/entities";
+import { formatAge, formatDateTime, formatNumber } from "@/lib/i18n";
+import { navigate, pushToast } from "@/lib/store/appStore";
+import { categoryLabel, originLabel, scopeLabel, verificationLabel } from "./labels";
+import { MemoryEditor } from "./MemoryEditor";
+import { openMemory } from "./MemoryPage";
+import {
+  deleteMemory,
+  loadMemory,
+  loadRevisions,
+  reviewMemory,
+  setMemoryArchived,
+  setMemoryPinned,
+  updateMemory,
+  useMemory,
+} from "./store";
+
+/** One memory, pushed in the main area in place of the list. */
+export function MemoryDetail({ id }: { id: string }) {
+  const { t } = useTranslation(["memory", "common"]);
+  const isPhone = useIsPhone();
+  const memory = useMemory((state) => state.items[id] ?? null);
+  const missing = useMemory((state) => Boolean(state.missing[id]));
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setLoadError(null);
+    loadMemory(id).catch((error) => setLoadError(errorWords(toProtoError(error)).message));
+    void loadRevisions(id);
+  }, [id]);
+
+  const back = (
+    <Button variant="ghost" className="q-mem-back" onClick={() => openMemory()}>
+      <ChevronLeftIcon strokeWidth={1.5} aria-hidden />
+      {t("title")}
+    </Button>
+  );
+
+  let content: React.ReactNode;
+  if (memory) content = <Loaded memory={memory} />;
+  else if (missing) {
+    content = (
+      <div className="q-empty q-mem-empty">
+        <h3>{t("detail.gone")}</h3>
+        <p>{t("detail.goneBody")}</p>
+      </div>
+    );
+  } else if (loadError) {
+    content = (
+      <div className="q-empty q-mem-empty" role="alert">
+        <h3>{t("errors.detail")}</h3>
+        <p>{loadError}</p>
+      </div>
+    );
+  } else content = <DetailSkeleton />;
+
+  return (
+    <main className="q-main" aria-label={memory?.title ?? t("title")}>
+      {isPhone ? (
+        <div className="q-ph-nav q-mem-ph-nav">{back}</div>
+      ) : (
+        <header className="q-page-head q-mem-head">
+          {back}
+          <span className="grow" />
+          {memory ? <Actions memory={memory} /> : null}
+        </header>
+      )}
+      <div className={isPhone ? "q-ph-body" : "q-page"}>
+        <div className="q-mem-detail">
+          {content}
+          {isPhone && memory ? (
+            <div className="q-mem-ph-actions">
+              <Actions memory={memory} />
+            </div>
+          ) : null}
+        </div>
+      </div>
+    </main>
+  );
+}
+
+function Actions({ memory }: { memory: Memory }) {
+  const { t } = useTranslation(["memory", "common"]);
+  const pending = useMemory((state) => state.pending);
+  const [editing, setEditing] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  if (memory.status === "suggested") return null;
+  const busy = (kind: string) => Boolean(pending[`${memory.id}:${kind}`]);
+  const archived = memory.status === "archived" || memory.status === "superseded";
+  const run = (action: () => Promise<void>) => {
+    action().catch((error) =>
+      pushToast({ title: errorWords(toProtoError(error)).message, variant: "error" }),
+    );
+  };
+  return (
+    <>
+      <Tip label={memory.pinned ? t("actions.unpin") : t("actions.pin")}>
+        <Button
+          variant="ghost"
+          size="icon"
+          aria-label={memory.pinned ? t("actions.unpin") : t("actions.pin")}
+          disabled={busy("pin")}
+          onClick={() => run(() => setMemoryPinned(memory.id, !memory.pinned))}
+        >
+          {memory.pinned ? (
+            <PinOffIcon strokeWidth={1.5} aria-hidden />
+          ) : (
+            <PinIcon strokeWidth={1.5} aria-hidden />
+          )}
+        </Button>
+      </Tip>
+      <Tip label={archived ? t("actions.restore") : t("actions.archive")}>
+        <Button
+          variant="ghost"
+          size="icon"
+          aria-label={archived ? t("actions.restore") : t("actions.archive")}
+          disabled={busy("archive")}
+          onClick={() => run(() => setMemoryArchived(memory.id, !archived))}
+        >
+          {archived ? (
+            <ArchiveRestoreIcon strokeWidth={1.5} aria-hidden />
+          ) : (
+            <ArchiveIcon strokeWidth={1.5} aria-hidden />
+          )}
+        </Button>
+      </Tip>
+      <Tip label={t("common:delete")}>
+        <Button
+          variant="ghost"
+          size="icon"
+          aria-label={t("common:delete")}
+          disabled={busy("delete")}
+          onClick={() => setConfirmDelete(true)}
+        >
+          <Trash2Icon strokeWidth={1.5} aria-hidden />
+        </Button>
+      </Tip>
+      <Button variant="secondary" onClick={() => setEditing(true)}>
+        <PencilIcon strokeWidth={1.5} aria-hidden />
+        {t("common:edit")}
+      </Button>
+      <MemoryEditor open={editing} memory={memory} onClose={() => setEditing(false)} />
+      <ConfirmDialog
+        open={confirmDelete}
+        title={t("delete.title")}
+        description={t("delete.body")}
+        confirmLabel={t("common:delete")}
+        onOpenChange={setConfirmDelete}
+        onConfirm={() =>
+          run(async () => {
+            await deleteMemory(memory.id);
+            openMemory();
+          })
+        }
+      />
+    </>
+  );
+}
+
+function Loaded({ memory }: { memory: Memory }) {
+  const { t } = useTranslation(["memory", "common"]);
+  const disputed = memory.status === "active" && memory.verification === "disputed";
+  return (
+    <article className="q-mem-article">
+      <h2 className="q-mem-title">{memory.title}</h2>
+      <p className="q-mem-prov">
+        <span>{scopeLabel(t, memory)}</span>
+        <span>{categoryLabel(t, memory.category)}</span>
+        <span>{originLabel(t, memory)}</span>
+        <span>{t("detail.updated", { age: formatAge(memory.updated_at) })}</span>
+      </p>
+      {memory.status === "suggested" ? <Suggestion memory={memory} /> : null}
+      {disputed ? <Disputed memory={memory} /> : null}
+      {memory.status === "archived" || memory.status === "superseded" ? (
+        <p className="q-mem-state">{t(`detail.${memory.status}`)}</p>
+      ) : null}
+      {memory.body ? (
+        <div className="q-mem-body">{memory.body}</div>
+      ) : (
+        <p className="q-mem-body empty">{t("detail.noBody")}</p>
+      )}
+      {memory.tags.length > 0 ? (
+        <ul className="q-mem-tags" aria-label={t("detail.tags")}>
+          {memory.tags.map((tag) => (
+            <li key={tag}>{tag}</li>
+          ))}
+        </ul>
+      ) : null}
+      <Facts memory={memory} />
+      <History id={memory.id} />
+    </article>
+  );
+}
+
+/** A suggestion is a decision the person makes: the one bordered block. */
+function Suggestion({ memory }: { memory: Memory }) {
+  const { t } = useTranslation(["memory", "common"]);
+  const pending = useMemory((state) => Boolean(state.pending[`${memory.id}:review`]));
+  const target = useMemory((state) =>
+    memory.proposal && memory.proposal.kind !== "create"
+      ? (state.items[memory.proposal.target] ?? null)
+      : null,
+  );
+  const [editing, setEditing] = useState(false);
+  const proposal = memory.proposal;
+  useEffect(() => {
+    if (proposal && proposal.kind !== "create") {
+      loadMemory(proposal.target).catch(() => undefined);
+    }
+  }, [proposal]);
+  const agent = memory.source_harness ? harnessLabel(memory.source_harness) : null;
+  const who = agent ?? t("suggestion.outside");
+  const decide = (decision: "accept" | "reject") => {
+    reviewMemory(memory.id, { decision })
+      .then((result) => {
+        if (decision === "reject" || !result) openMemory();
+        else if (result.id !== memory.id) openMemory(result.id);
+      })
+      .catch((error) =>
+        pushToast({ title: errorWords(toProtoError(error)).message, variant: "error" }),
+      );
+  };
+  const targetTitle = target?.title ?? t("suggestion.aMemory");
+  return (
+    <section className="q-mem-review" aria-label={t("suggestion.label")}>
+      <p className="lead">
+        {proposal?.kind === "update"
+          ? t("suggestion.update", { agent: who, target: targetTitle })
+          : proposal?.kind === "forget"
+            ? t("suggestion.forget", { agent: who, target: targetTitle })
+            : t("suggestion.create", { agent: who })}
+      </p>
+      {proposal && proposal.kind !== "create" && proposal.reason ? (
+        <p className="rsn">{t("suggestion.reason", { reason: proposal.reason })}</p>
+      ) : null}
+      {proposal?.kind === "update" && target ? (
+        <div className="was">
+          <span className="k">{t("suggestion.now")}</span>
+          <span>{target.body || target.title}</span>
+        </div>
+      ) : null}
+      <div className="acts">
+        <Button variant="secondary" disabled={pending} onClick={() => decide("reject")}>
+          {t("suggestion.reject")}
+        </Button>
+        <span className="gap" />
+        {proposal?.kind === "forget" ? null : (
+          <Button variant="ghost" disabled={pending} onClick={() => setEditing(true)}>
+            {t("suggestion.edit")}
+          </Button>
+        )}
+        <Button disabled={pending} onClick={() => decide("accept")}>
+          {proposal?.kind === "forget" ? t("suggestion.acceptForget") : t("suggestion.accept")}
+        </Button>
+      </div>
+      <MemoryEditor
+        open={editing}
+        memory={memory}
+        review
+        onClose={() => setEditing(false)}
+        onSaved={(result) => {
+          if (result && result.id !== memory.id) openMemory(result.id);
+        }}
+      />
+    </section>
+  );
+}
+
+function Disputed({ memory }: { memory: Memory }) {
+  const { t } = useTranslation("memory");
+  const pending = useMemory((state) => Boolean(state.pending[`${memory.id}:update`]));
+  return (
+    <div className="q-banner q-mem-disputed">
+      <span className="msg">{t("detail.disputed")}</span>
+      <Button
+        variant="ghost"
+        disabled={pending}
+        onClick={() =>
+          void updateMemory(
+            memory.id,
+            {
+              title: null,
+              body: null,
+              category: null,
+              tags: null,
+              importance: null,
+              priority: null,
+              verification: "verified",
+            },
+            memory.revision,
+          ).catch((error) =>
+            pushToast({ title: errorWords(toProtoError(error)).message, variant: "error" }),
+          )
+        }
+      >
+        {t("detail.markVerified")}
+      </Button>
+    </div>
+  );
+}
+
+function Facts({ memory }: { memory: Memory }) {
+  const { t } = useTranslation("memory");
+  const rows: [string, React.ReactNode][] = [
+    [t("facts.category"), categoryLabel(t, memory.category)],
+    [t("facts.scope"), scopeLabel(t, memory)],
+    [t("facts.origin"), originLabel(t, memory)],
+  ];
+  if (memory.source_thread_id) {
+    const threadId = memory.source_thread_id;
+    rows.push([
+      t("facts.source"),
+      <button
+        key="source"
+        type="button"
+        className="q-link"
+        onClick={() => navigate({ kind: "thread", threadId })}
+      >
+        {memory.source_thread_title || t("facts.sourceThread")}
+      </button>,
+    ]);
+  }
+  rows.push(
+    [t("facts.verification"), verificationLabel(t, memory.verification)],
+    [t("facts.created"), formatDateTime(memory.created_at)],
+    [t("facts.updated"), formatDateTime(memory.updated_at)],
+    [
+      t("facts.used"),
+      memory.injected_count > 0
+        ? t("facts.usedCount", { count: memory.injected_count })
+        : t("facts.neverUsed"),
+    ],
+  );
+  if (memory.useful_count + memory.not_useful_count > 0) {
+    rows.push([
+      t("facts.feedback"),
+      t("facts.feedbackCounts", {
+        useful: formatNumber(memory.useful_count),
+        notUseful: formatNumber(memory.not_useful_count),
+      }),
+    ]);
+  }
+  return (
+    <dl className="q-mem-facts">
+      {rows.map(([label, value]) => (
+        <div key={label}>
+          <dt>{label}</dt>
+          <dd>{value}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
+function History({ id }: { id: string }) {
+  const { t } = useTranslation("memory");
+  const revisions = useMemory((state) => state.revisions[id]);
+  if (!revisions || revisions.length === 0) return null;
+  return (
+    <section className="q-mem-history" aria-labelledby="memory-history">
+      <h3 id="memory-history">{t("history.title")}</h3>
+      <ol>
+        {revisions.map((revision) => (
+          <Revision key={revision.revision} revision={revision} />
+        ))}
+      </ol>
+    </section>
+  );
+}
+
+function Revision({ revision }: { revision: MemoryRevision }) {
+  const { t } = useTranslation("memory");
+  return (
+    <li>
+      <details>
+        <summary>
+          <span className="n q-num">{t("history.revision", { n: revision.revision })}</span>
+          <span className="who">{actorLabel(t, revision.actor)}</span>
+          {revision.reason ? (
+            <span className="why">{revisionReason(t, revision.reason)}</span>
+          ) : null}
+          <span className="when">{formatAge(revision.at)}</span>
+        </summary>
+        <div className="snap">
+          <div className="stl">{revision.snapshot.title}</div>
+          {revision.snapshot.body ? <div className="sbd">{revision.snapshot.body}</div> : null}
+        </div>
+      </details>
+    </li>
+  );
+}
+
+type MemoryT = ReturnType<typeof useTranslation<"memory">>["t"];
+
+/** The daemon names rein's own changes in a fixed vocabulary; an agent's own reason is shown as written. */
+const KNOWN_REASONS = {
+  "written in rein": "written",
+  "edited in rein": "edited",
+  pinned: "pinned",
+  unpinned: "unpinned",
+  archived: "archived",
+  restored: "restored",
+  accepted: "accepted",
+  "edited before accepting": "editedBeforeAccepting",
+  "remembered by an agent": "remembered",
+  "proposed by an outside agent": "outside",
+  "unused for too long": "unused",
+} as const;
+
+function revisionReason(t: MemoryT, reason: string): string {
+  const key = KNOWN_REASONS[reason as keyof typeof KNOWN_REASONS];
+  return key ? t(`history.reasons.${key}`) : reason;
+}
+
+function actorLabel(t: MemoryT, actor: string): string {
+  if (actor === "you") return t("history.you");
+  if (actor.startsWith("rein (")) return t("history.retention");
+  return actor;
+}
+
+function DetailSkeleton() {
+  const { t } = useTranslation("memory");
+  return (
+    <LoadingState label={t("loadingOne")} className="q-mem-article">
+      <Skeleton width="56%" height={16} />
+      <div className="q-mem-prov">
+        <Skeleton width="36%" height={9} />
+      </div>
+      <SkeletonText lines={4} className="q-mem-skel-body" />
+    </LoadingState>
+  );
+}

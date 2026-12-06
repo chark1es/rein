@@ -53,6 +53,7 @@ const EXCLUDED: Record<string, string> = {
   // forge would send.
   "src/lib/client/mock.ts": "the demo daemon's sample threads, hosts and replies",
   "src/lib/client/mockForge.ts": "the demo forge's sample pull requests and issues",
+  "src/lib/client/mockMemory.ts": "the demo daemon's sample memories and its error replies",
   "src/features/ide/mockFs.ts": "the demo workspace's sample files",
   "src/features/attachments/demo.ts": "the demo transcript's sample attachment",
   // The catalogue code itself: it holds no copy, only the means to load it.

@@ -10,6 +10,7 @@ import { AccessSettings } from "@/features/access/AccessSettings";
 import { ForgeSettings } from "@/features/forge/ForgeSettings";
 import { GuestSettingsForm } from "@/features/guest/GuestSettings";
 import { HarnessSettings } from "@/features/harnesses/HarnessSettings";
+import { MemorySettingsForm } from "@/features/memory/MemorySettings";
 import {
   agentAlertsAvailabilityText,
   agentAlertsSwitchEnabled,
@@ -989,6 +990,7 @@ const FORMS: Record<string, () => React.ReactNode> = {
   shortcuts: ShortcutsForm,
   account: LiveAccountForm,
   labs: GuestSettingsForm,
+  memory: MemorySettingsForm,
 };
 
 /** Static settings surfaces, ported from the approved prototype. */

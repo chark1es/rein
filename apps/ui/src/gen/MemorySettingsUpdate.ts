@@ -7,23 +7,23 @@ export type MemorySettingsUpdate = {
 /**
  * Labs switch.
  */
-enabled: boolean | null, 
+enabled?: boolean | null, 
 /**
  * Automatic retrieval.
  */
-automatic_retrieval: boolean | null, 
+automatic_retrieval?: boolean | null, 
 /**
  * Core budget.
  */
-core_budget_tokens: number | null, 
+core_budget_tokens?: number | null, 
 /**
  * Relevant budget.
  */
-relevant_budget_tokens: number | null, 
+relevant_budget_tokens?: number | null, 
 /**
  * Working-memory retention.
  */
-working_retention_days: number | null, 
+working_retention_days?: number | null, 
 /**
  * Archive policy: `Some(None)` turns it off.
  */
@@ -31,4 +31,4 @@ archive_unused_after_days?: number | null,
 /**
  * Review agent project memories.
  */
-review_agent_project_memories: boolean | null, };
+review_agent_project_memories?: boolean | null, };

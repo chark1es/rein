@@ -32,7 +32,8 @@
       "forges": "代码托管平台",
       "labs": "Labs",
       "account": "账户与中继",
-      "access": "共享与访问"
+      "access": "共享与访问",
+      "memory": "记忆"
     },
     "addMcp": "添加 MCP 服务器",
     "mcpServers": "MCP 服务器",

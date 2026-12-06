@@ -26,6 +26,8 @@ import { GuestShareDialog } from "@/features/guest/GuestShareDialog";
 import { IdePane } from "@/features/ide/IdePane";
 import { McpApprovalCard } from "@/features/mcp/McpApprovalCard";
 import { ensureMcpEvents } from "@/features/mcp/store";
+import { MemoryPage } from "@/features/memory/MemoryPage";
+import { ensureMemoryEvents } from "@/features/memory/store";
 import { InboxStart } from "@/features/newThread/InboxStart";
 import { NewThreadView } from "@/features/newThread/NewThreadView";
 import { PreviewPanel } from "@/features/preview/PreviewPanel";
@@ -63,6 +65,8 @@ function Surface({ surface, path }: { surface: string; path: string }) {
       return <LibraryPage path={path} />;
     case "usage":
       return <UsagePage />;
+    case "memory":
+      return <MemoryPage path={path} />;
     case "settings":
       return <SettingsPage section={path.split("/")[2] ?? "hosts"} />;
     case "pairing":
@@ -123,6 +127,9 @@ function ShellLayout() {
   // stream must run before the owner visits the MCP screen.
   useEffect(() => {
     ensureMcpEvents();
+    // Memory's entry points appear once the daemon says it has memory and
+    // Labs → Memory is on; the settings read after each handshake says both.
+    ensureMemoryEvents();
   }, []);
   // The thread header names a saved project, so the registry loads even while
   // the sidebar (which reloads it when it opens) is closed.

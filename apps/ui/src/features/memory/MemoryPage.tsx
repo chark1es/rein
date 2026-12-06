@@ -1,0 +1,494 @@
+import { BookMarkedIcon, ChevronDownIcon, PinIcon, PlusIcon, SearchIcon } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { useTranslation } from "react-i18next";
+
+import { PhoneLargeTitle, PhoneNavButton } from "@/components/shell/PhoneNav";
+import { Button } from "@/components/ui/button";
+import {
+  Menu,
+  MenuCheckboxItem,
+  MenuContent,
+  MenuGroup,
+  MenuGroupLabel,
+  MenuTrigger,
+} from "@/components/ui/menu";
+import {
+  SegmentedControl,
+  SegmentedControlCount,
+  SegmentedControlItem,
+} from "@/components/ui/segmented-control";
+import { LoadingState, Skeleton } from "@/components/ui/skeleton";
+import type { Memory, MemoryCategory, MemoryScopeKind } from "@/gen";
+import { useIsPhone } from "@/hooks/use-media-query";
+import { errorWords } from "@/lib/client/errors";
+import { harnessLabel } from "@/lib/entities";
+import { formatAge, formatNumber } from "@/lib/i18n";
+import { settingsPath } from "@/lib/settings";
+import { navigate } from "@/lib/store/appStore";
+import { cn } from "@/lib/utils";
+import { CATEGORIES, categoryLabel, SCOPES, scopeKindLabel, scopeLabel } from "./labels";
+import { MemoryDetail } from "./MemoryDetail";
+import { MemoryEditor } from "./MemoryEditor";
+import {
+  isMemoryOff,
+  loadMemories,
+  loadMemorySettings,
+  loadMoreMemories,
+  type MemoryView,
+  setMemoryFilter,
+  setMemoryQuery,
+  setMemoryView,
+  useMemory,
+} from "./store";
+
+/** The path of one memory's detail. */
+export function memoryPath(id?: string): string {
+  return id ? `/memory/${encodeURIComponent(id)}` : "/memory";
+}
+
+export function openMemory(id?: string): void {
+  navigate({ kind: "placeholder", surface: "memory", path: memoryPath(id) });
+}
+
+const VIEWS: MemoryView[] = ["active", "suggested", "review", "archived"];
+
+/**
+ * The Memory destination: one list in the main area, and a memory's detail
+ * pushed in its place (DESIGN.md, Layout: no second column).
+ */
+export function MemoryPage({ path }: { path: string }) {
+  const id = path.split("/")[2];
+  const supported = useMemory((state) => state.supported);
+  const settings = useMemory((state) => state.settings);
+  const settingsError = useMemory((state) => state.settingsError);
+
+  useEffect(() => {
+    if (supported === null) void loadMemorySettings();
+  }, [supported]);
+
+  if (supported === false) return <MemoryUnavailable kind="unsupported" />;
+  if (supported === null || !settings) {
+    if (settingsError) return <MemoryUnavailable kind="error" />;
+    return <MemoryListShell loading />;
+  }
+  if (!settings.settings.enabled) return <MemoryUnavailable kind="off" />;
+  if (id) return <MemoryDetail id={decodeURIComponent(id)} />;
+  return <MemoryList />;
+}
+
+function MemoryUnavailable({ kind }: { kind: "off" | "unsupported" | "error" }) {
+  const { t } = useTranslation("memory");
+  const error = useMemory((state) => state.settingsError);
+  return (
+    <main className="q-main" aria-label={t("title")}>
+      <div className="q-center-empty">
+        <div className="q-empty q-mem-gate">
+          <BookMarkedIcon className="q-icon s22 q-faint" strokeWidth={1.5} aria-hidden />
+          <h3>{t(`gate.${kind}.title`)}</h3>
+          <p>{kind === "error" && error ? errorWords(error).message : t(`gate.${kind}.body`)}</p>
+          {kind === "off" ? (
+            <Button
+              variant="secondary"
+              onClick={() =>
+                navigate({ kind: "placeholder", surface: "settings", path: settingsPath("labs") })
+              }
+            >
+              {t("gate.off.action")}
+            </Button>
+          ) : kind === "error" ? (
+            <Button variant="secondary" onClick={() => void loadMemorySettings()}>
+              {t("retry")}
+            </Button>
+          ) : null}
+        </div>
+      </div>
+    </main>
+  );
+}
+
+function MemoryList() {
+  const { t } = useTranslation("memory");
+  const isPhone = useIsPhone();
+  const view = useMemory((state) => state.view);
+  const listLoaded = useMemory((state) => state.listLoaded);
+  const [editorOpen, setEditorOpen] = useState(false);
+
+  useEffect(() => {
+    void loadMemories();
+  }, []);
+
+  const editor = <MemoryEditor open={editorOpen} onClose={() => setEditorOpen(false)} />;
+
+  if (isPhone) {
+    return (
+      <main className="q-main" aria-label={t("title")}>
+        <PhoneLargeTitle
+          title={t("title")}
+          actions={
+            <PhoneNavButton label={t("new")} onClick={() => setEditorOpen(true)}>
+              <PlusIcon className="q-icon s22" strokeWidth={1.5} aria-hidden />
+            </PhoneNavButton>
+          }
+        />
+        <div className="q-ph-body">
+          <div className="q-mem-ph-tools">
+            <SearchField />
+            <ViewSwitch compact />
+          </div>
+          <ReviewNote />
+          <div className="q-ph-group">
+            <Rows loading={!listLoaded} view={view} onCreate={() => setEditorOpen(true)} />
+          </div>
+        </div>
+        {editor}
+      </main>
+    );
+  }
+
+  return (
+    <main className="q-main" aria-label={t("title")}>
+      <header className="q-page-head q-mem-head">
+        <h1>{t("title")}</h1>
+        <span className="grow" />
+        <SearchField />
+        <ScopeFilter />
+        <CategoryFilter />
+        <Button variant="secondary" onClick={() => setEditorOpen(true)}>
+          <PlusIcon strokeWidth={1.5} aria-hidden />
+          {t("new")}
+        </Button>
+      </header>
+      <div className="q-page">
+        <div className="q-mem-wrap">
+          <ViewSwitch />
+          <ReviewNote />
+          <Rows loading={!listLoaded} view={view} onCreate={() => setEditorOpen(true)} />
+        </div>
+      </div>
+      {editor}
+    </main>
+  );
+}
+
+/** The loading frame before settings say whether memory is on. */
+function MemoryListShell({ loading }: { loading: boolean }) {
+  const { t } = useTranslation("memory");
+  return (
+    <main className="q-main" aria-label={t("title")}>
+      <header className="q-page-head q-mem-head">
+        <h1>{t("title")}</h1>
+      </header>
+      <div className="q-page">
+        <div className="q-mem-wrap">{loading ? <RowsSkeleton /> : null}</div>
+      </div>
+    </main>
+  );
+}
+
+function SearchField() {
+  const { t } = useTranslation("memory");
+  const query = useMemory((state) => state.query);
+  return (
+    <label className="q-mem-search">
+      <SearchIcon className="q-icon s14 q-faint" strokeWidth={1.5} aria-hidden />
+      <input
+        type="search"
+        value={query}
+        placeholder={t("search")}
+        aria-label={t("search")}
+        onChange={(event) => setMemoryQuery(event.target.value)}
+      />
+    </label>
+  );
+}
+
+function ViewSwitch({ compact = false }: { compact?: boolean }) {
+  const { t } = useTranslation("memory");
+  const view = useMemory((state) => state.view);
+  const suggested = useMemory((state) => state.suggestedCount);
+  const review = useMemory((state) => state.needsReviewCount);
+  return (
+    <SegmentedControl
+      className="q-mem-views"
+      width={compact ? "full" : "auto"}
+      aria-label={t("views.label")}
+      value={view}
+      onValueChange={(next) => {
+        const match = VIEWS.find((entry) => entry === next);
+        if (match) setMemoryView(match);
+      }}
+    >
+      {VIEWS.map((key) => (
+        <SegmentedControlItem key={key} value={key}>
+          {t(`views.${key}`)}
+          {key === "suggested" && suggested > 0 ? (
+            <SegmentedControlCount>{formatNumber(suggested)}</SegmentedControlCount>
+          ) : null}
+          {key === "review" && review > 0 ? (
+            <SegmentedControlCount>{formatNumber(review)}</SegmentedControlCount>
+          ) : null}
+        </SegmentedControlItem>
+      ))}
+    </SegmentedControl>
+  );
+}
+
+/** Suggestions wait for the person: the one line on the page that is blue. */
+function ReviewNote() {
+  const { t } = useTranslation("memory");
+  const view = useMemory((state) => state.view);
+  const suggested = useMemory((state) => state.suggestedCount);
+  const review = useMemory((state) => state.needsReviewCount);
+  if (view !== "active" || (suggested === 0 && review === 0)) return null;
+  return (
+    <p className="q-mem-note">
+      <span className="q-dot you" aria-hidden />
+      <span className="grow">
+        {suggested > 0 && review > 0
+          ? t("note.both", {
+              suggestions: t("note.suggestions", { count: suggested }),
+              reviews: t("note.reviews", { count: review }),
+            })
+          : suggested > 0
+            ? t("note.suggestionsWait", { count: suggested })
+            : t("note.reviewsWait", { count: review })}
+      </span>
+      <button
+        type="button"
+        className="q-link"
+        onClick={() => setMemoryView(suggested > 0 ? "suggested" : "review")}
+      >
+        {t("note.review")}
+      </button>
+    </p>
+  );
+}
+
+function FilterMenu<T extends string>({
+  label,
+  allLabel,
+  options,
+  selected,
+  onChange,
+}: {
+  label: string;
+  allLabel: string;
+  options: { value: T; label: string }[];
+  selected: T[];
+  onChange: (next: T[]) => void;
+}) {
+  const current =
+    selected.length === 0
+      ? allLabel
+      : selected.length === 1
+        ? (options.find((option) => option.value === selected[0])?.label ?? allLabel)
+        : `${label} · ${formatNumber(selected.length)}`;
+  return (
+    <Menu>
+      <MenuTrigger className="q-btn ghost q-mem-filter" aria-label={`${label}: ${current}`}>
+        <span>{current}</span>
+        <ChevronDownIcon className="q-icon s14 q-faint" strokeWidth={1.5} aria-hidden />
+      </MenuTrigger>
+      <MenuContent align="end">
+        <MenuGroup>
+          <MenuGroupLabel>{label}</MenuGroupLabel>
+          {options.map((option) => (
+            <MenuCheckboxItem
+              key={option.value}
+              value={option.value}
+              checked={selected.includes(option.value)}
+              onCheckedChange={(checked) =>
+                onChange(
+                  checked
+                    ? [...selected, option.value]
+                    : selected.filter((value) => value !== option.value),
+                )
+              }
+            >
+              {option.label}
+            </MenuCheckboxItem>
+          ))}
+        </MenuGroup>
+      </MenuContent>
+    </Menu>
+  );
+}
+
+function ScopeFilter() {
+  const { t } = useTranslation("memory");
+  const scopes = useMemory((state) => state.filter.scopes);
+  return (
+    <FilterMenu<MemoryScopeKind>
+      label={t("filters.scope")}
+      allLabel={t("filters.allScopes")}
+      options={SCOPES.map((scope) => ({ value: scope, label: scopeKindLabel(t, scope) }))}
+      selected={scopes}
+      onChange={(next) => setMemoryFilter({ scopes: next })}
+    />
+  );
+}
+
+function CategoryFilter() {
+  const { t } = useTranslation("memory");
+  const categories = useMemory((state) => state.filter.categories);
+  return (
+    <FilterMenu<MemoryCategory>
+      label={t("filters.category")}
+      allLabel={t("filters.allCategories")}
+      options={CATEGORIES.map((category) => ({
+        value: category,
+        label: categoryLabel(t, category),
+      }))}
+      selected={categories}
+      onChange={(next) => setMemoryFilter({ categories: next })}
+    />
+  );
+}
+
+function Rows({
+  loading,
+  view,
+  onCreate,
+}: {
+  loading: boolean;
+  view: MemoryView;
+  onCreate: () => void;
+}) {
+  const { t } = useTranslation("memory");
+  const memories = useMemory((state) => state.memories);
+  const error = useMemory((state) => state.listError);
+  const query = useMemory((state) => state.query.trim());
+  const nextCursor = useMemory((state) => state.nextCursor);
+  const moreLoading = useMemory((state) => state.moreLoading);
+  const listLoading = useMemory((state) => state.listLoading);
+
+  if (loading && memories.length === 0 && !error) return <RowsSkeleton />;
+  if (error && memories.length === 0) {
+    return (
+      <div className="q-empty q-mem-empty" role="alert">
+        <h3>{isMemoryOff(error) ? t("gate.off.title") : t("errors.list")}</h3>
+        <p>{errorWords(error).message}</p>
+        <Button variant="secondary" onClick={() => void loadMemories()}>
+          {t("retry")}
+        </Button>
+      </div>
+    );
+  }
+  if (memories.length === 0) {
+    return (
+      <div className="q-empty q-mem-empty">
+        <h3>{query ? t("empty.search", { query }) : t(`empty.${view}.title`)}</h3>
+        {query ? null : <p>{t(`empty.${view}.body`)}</p>}
+        {!query && view === "active" ? (
+          <Button variant="secondary" onClick={onCreate}>
+            <PlusIcon strokeWidth={1.5} aria-hidden />
+            {t("new")}
+          </Button>
+        ) : null}
+      </div>
+    );
+  }
+  return (
+    <>
+      <ul
+        className="q-mem-list"
+        aria-label={t(`views.${view}`)}
+        aria-busy={listLoading || undefined}
+      >
+        {memories.map((memory) => (
+          <li key={memory.id}>
+            <MemoryRow memory={memory} />
+          </li>
+        ))}
+      </ul>
+      {nextCursor && !query ? (
+        <div className="q-mem-more">
+          <Button variant="ghost" disabled={moreLoading} onClick={() => void loadMoreMemories()}>
+            {t("more")}
+          </Button>
+        </div>
+      ) : null}
+    </>
+  );
+}
+
+export function MemoryRow({ memory }: { memory: Memory }) {
+  const { t } = useTranslation("memory");
+  const waiting =
+    memory.status === "suggested" ||
+    (memory.status === "active" && memory.verification === "disputed");
+  const meta = useMemo(() => {
+    const parts = [scopeLabel(t, memory), categoryLabel(t, memory.category)];
+    if (memory.status === "suggested") {
+      const agent = memory.source_harness ? harnessLabel(memory.source_harness) : null;
+      parts.push(
+        memory.proposal?.kind === "update"
+          ? t("row.proposesChange", { agent: agent ?? t("row.anAgent") })
+          : memory.proposal?.kind === "forget"
+            ? t("row.proposesForget", { agent: agent ?? t("row.anAgent") })
+            : agent
+              ? t("row.suggestedBy", { agent })
+              : t("row.suggestedOutside"),
+      );
+    } else if (memory.origin === "user_authored" || memory.origin === "user_requested") {
+      parts.push(t("row.yours"));
+    } else if (memory.source_harness) {
+      parts.push(harnessLabel(memory.source_harness));
+    }
+    if (memory.status === "active" && memory.verification === "disputed") {
+      parts.push(t("row.disputed"));
+    }
+    return parts;
+  }, [memory, t]);
+  return (
+    <button
+      type="button"
+      className={cn("q-mem-row", memory.status === "archived" && "dim")}
+      onClick={() => openMemory(memory.id)}
+    >
+      <span className="st" aria-hidden>
+        {waiting ? <span className="q-dot you" /> : null}
+      </span>
+      <span className="body">
+        <span className="l1">
+          <span className="ttl">{memory.title}</span>
+          {memory.pinned ? (
+            <PinIcon className="q-icon s12 q-faint" strokeWidth={1.5} aria-label={t("pinned")} />
+          ) : null}
+          <span className="when">{formatAge(memory.updated_at)}</span>
+        </span>
+        <span className="l2">
+          {meta.map((part, index) => (
+            // biome-ignore lint/suspicious/noArrayIndexKey: the parts are a fixed sequence
+            <span key={index} className={index === 0 ? "first" : undefined}>
+              {part}
+            </span>
+          ))}
+        </span>
+      </span>
+    </button>
+  );
+}
+
+const SKELETON_WIDTHS = ["54%", "38%", "62%", "46%", "58%", "34%"];
+
+function RowsSkeleton() {
+  const { t } = useTranslation("memory");
+  return (
+    <LoadingState label={t("loading")} className="q-mem-list">
+      {SKELETON_WIDTHS.map((width) => (
+        <div key={width} className="q-mem-row q-mem-row-skel">
+          <span className="st" />
+          <span className="body">
+            <span className="l1">
+              <Skeleton width={width} height={10} />
+            </span>
+            <span className="l2">
+              <Skeleton width="28%" height={8} />
+            </span>
+          </span>
+        </div>
+      ))}
+    </LoadingState>
+  );
+}

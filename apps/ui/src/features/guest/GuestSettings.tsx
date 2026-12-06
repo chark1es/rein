@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import { Switch } from "@/components/ui/switch";
+import { MemoryLabsGroup } from "@/features/memory/MemorySettings";
 import { GroupByProjectSetting } from "@/features/threads/ThreadSettings";
 import { errorWords } from "@/lib/client/errors";
 import { useApp } from "@/lib/store/appStore";
@@ -86,6 +87,7 @@ export function GuestSettingsForm() {
         ) : null}
         <p className="q-field-note">{t("labs.rewindOffNote")}</p>
       </div>
+      <MemoryLabsGroup />
       <div className="q-group">
         <h2>{t("labs.git")}</h2>
         <div className="q-field">

@@ -15,15 +15,15 @@ export type MemoryRequest = { "type": "list",
 /**
  * Which memories.
  */
-filter: MemoryFilter, 
+filter?: MemoryFilter, 
 /**
  * From a previous page.
  */
-cursor: string | null, 
+cursor?: string | null, 
 /**
  * Page size, at most 100.
  */
-limit: number | null, } | { "type": "search", 
+limit?: number | null, } | { "type": "search", 
 /**
  * The person's words; never read as search syntax.
  */
@@ -31,11 +31,11 @@ query: string,
 /**
  * Which memories.
  */
-filter: MemoryFilter, 
+filter?: MemoryFilter, 
 /**
  * At most 100.
  */
-limit: number | null, } | { "type": "get", 
+limit?: number | null, } | { "type": "get", 
 /**
  * The memory.
  */
@@ -56,7 +56,7 @@ patch: MemoryPatch,
  * The revision the edit was made on; a newer stored one is a
  * conflict.
  */
-expected_revision: number | null, } | { "type": "set_pinned", 
+expected_revision?: number | null, } | { "type": "set_pinned", 
 /**
  * The memory.
  */

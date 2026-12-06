@@ -3,6 +3,7 @@ import {
   AlarmClockIcon,
   AlarmClockOffIcon,
   ArrowLeftRightIcon,
+  BookMarkedIcon,
   ChartNoAxesColumnIcon,
   CircleCheckIcon,
   CircleDotIcon,
@@ -35,7 +36,6 @@ import {
 } from "lucide-react";
 import { type KeyboardEvent, type ReactNode, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
-
 import { AgentGlyph } from "@/components/agent/AgentGlyph";
 import { snoozeLabelText, snoozeWhen } from "@/components/inbox/snoozeText";
 import {
@@ -50,6 +50,7 @@ import {
 } from "@/components/ui/command";
 import { ESC, Kbd, KbdGroup } from "@/components/ui/kbd";
 import { openGuestShare } from "@/features/guest/guestStore";
+import { useMemoryOn } from "@/features/memory/store";
 import { openCustomSnooze } from "@/features/threads/customSnooze";
 import { useSnoozePresets } from "@/features/threads/lifecycleSettings";
 import { glyphForThread, isTurnRunning } from "@/lib/agent";
@@ -195,6 +196,7 @@ export function CommandPalette() {
   const route = useApp((state) => state.ui.route);
   const threads = useApp((state) => state.threads);
   const hosts = useApp((state) => state.hosts);
+  const memoryOn = useMemoryOn();
   const connection = useApp((state) => state.connection.status);
   const sidebarOpen = useApp((state) => state.ui.layout.sidebarOpen);
   const panelOpen = useApp((state) => state.ui.layout.panelOpen);
@@ -260,8 +262,10 @@ export function CommandPalette() {
     ),
   ].slice(0, 3);
 
-  const go = (path: string, surface: "settings" | "library" | "usage" | "issues" | "pulls") =>
-    close(() => navigate({ kind: "placeholder", surface, path }));
+  const go = (
+    path: string,
+    surface: "settings" | "library" | "usage" | "issues" | "pulls" | "memory",
+  ) => close(() => navigate({ kind: "placeholder", surface, path }));
 
   // The resting palette mirrors the prototype: three groups, ten rows, which
   // fit the resting list exactly. The long tail appears once the person starts
@@ -541,6 +545,17 @@ export function CommandPalette() {
               command: "nav.usage",
               onSelect: () => go("/usage", "usage"),
             }),
+            ...(memoryOn
+              ? [
+                  paletteRow({
+                    key: "memory",
+                    row: item("memory"),
+                    synonyms: "memory memories remember notes",
+                    icon: <BookMarkedIcon aria-hidden />,
+                    onSelect: () => go("/memory", "memory"),
+                  }),
+                ]
+              : []),
             paletteRow({
               key: "ide",
               row: item("ide"),

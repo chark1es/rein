@@ -11,24 +11,24 @@ export type MemoryFilter = {
 /**
  * Only these scope kinds; all when empty.
  */
-scopes: Array<MemoryScopeKind>, 
+scopes?: Array<MemoryScopeKind>, 
 /**
  * Only this project key.
  */
-project_key: string | null, 
+project_key?: string | null, 
 /**
  * Only these categories; all when empty.
  */
-categories: Array<MemoryCategory>, 
+categories?: Array<MemoryCategory>, 
 /**
  * Only these statuses; active when empty.
  */
-statuses: Array<MemoryStatus>, 
+statuses?: Array<MemoryStatus>, 
 /**
  * Only memories that need the person's review (disputed).
  */
-needs_review: boolean, 
+needs_review?: boolean, 
 /**
  * Only memories written by this thread.
  */
-source_thread_id: ThreadId | null, };
+source_thread_id?: ThreadId | null, };

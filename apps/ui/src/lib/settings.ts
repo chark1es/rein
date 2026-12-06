@@ -1,5 +1,6 @@
 import {
   BellIcon,
+  BookMarkedIcon,
   CalendarClockIcon,
   CommandIcon,
   FlaskConicalIcon,
@@ -39,6 +40,7 @@ export type SettingsSectionKey =
   | "providers"
   | "resume"
   | "forges"
+  | "memory"
   | "labs"
   | "account"
   | "access";
@@ -61,6 +63,7 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
   { key: "providers", icon: LayersIcon, group: "Machines" },
   { key: "resume", icon: TimerIcon, group: "Machines" },
   { key: "forges", icon: GitPullRequestIcon, group: "Machines" },
+  { key: "memory", icon: BookMarkedIcon, group: "Machines" },
   { key: "labs", icon: FlaskConicalIcon, group: "Machines" },
   { key: "account", icon: UserIcon, group: "Account" },
   { key: "access", icon: Share2Icon, group: "Account" },

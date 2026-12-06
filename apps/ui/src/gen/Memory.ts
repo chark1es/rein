@@ -94,7 +94,7 @@ source_thread_id: ThreadId | null,
 /**
  * The title of that thread, when the daemon still has it.
  */
-source_thread_title: string | null, 
+source_thread_title?: string | null, 
 /**
  * The turn it came from.
  */

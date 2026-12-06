@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { TruncatedText } from "@/components/ui/tooltip";
+import { ThreadMemory } from "@/features/memory/ThreadMemory";
 import { useProjects } from "@/features/projects/store";
 import type { HostSummary, ThreadSummary } from "@/gen";
 import { harnessSeed, machineSeed, threadHarnessLabel } from "@/lib/entities";
@@ -58,6 +59,7 @@ export function ThreadContextBar({
         <HarnessSwitch summary={summary} />
       </span>
       <span className="grow" />
+      <ThreadMemory threadId={summary.thread_id} />
       {summary.branch ? (
         <span className="br">
           <GitBranchIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />

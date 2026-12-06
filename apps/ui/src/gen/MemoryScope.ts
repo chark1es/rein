@@ -18,4 +18,4 @@ id: string,
  * A name for the scope the UI can show: the project folder, the thread
  * title or the machine name. Empty when the daemon knows none.
  */
-label: string, };
+label?: string, };

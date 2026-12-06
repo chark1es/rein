@@ -53,6 +53,9 @@ const USAGE_HIDDEN_MODEL_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set(
   "set_hidden_usage_models",
 ]);
 
+/** Requests only a daemon that reports `hello.memory` understands (ADR-083). */
+const MEMORY_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set(["memory"]);
+
 type ResponseOfRest<T extends ClientRequest["type"]> = T extends "hello" | "list_harness_models"
   ? Extract<ResponseBody, { type: T extends "hello" ? "hello" : "harness_models" }>
   : T extends "subscribe"
@@ -411,31 +414,46 @@ type ResponseOfRest<T extends ClientRequest["type"]> = T extends "hello" | "list
                                                                                                                                           }
                                                                                                                                         >;
 
-export type ResponseOf<T extends ClientRequest["type"]> = T extends "list_worktrees"
-  ? Extract<ResponseBody, { type: "worktrees" }>
-  : T extends "clear_worktrees"
-    ? Extract<ResponseBody, { type: "worktrees_cleared" }>
-    : T extends "switch_thread_harness"
-      ? Extract<ResponseBody, { type: "thread_switched" }>
-      : T extends "get_worktree_settings" | "set_worktree_settings"
-        ? Extract<ResponseBody, { type: "worktree_settings" }>
-        : T extends "rewind_plan"
-          ? Extract<ResponseBody, { type: "rewind_plan" }>
-          : T extends "get_rewind_settings" | "set_rewind_settings_enabled"
-            ? Extract<ResponseBody, { type: "rewind_settings" }>
-            : T extends "get_git_settings" | "set_git_fork_prs_enabled"
-              ? Extract<ResponseBody, { type: "git_settings" }>
-              : T extends "get_account_limits_settings" | "set_account_limits_settings"
-                ? Extract<ResponseBody, { type: "account_limits_settings" }>
-                : T extends "get_usage_prices" | "set_usage_prices" | "set_hidden_usage_models"
-                  ? Extract<ResponseBody, { type: "usage_prices" }>
-                  : T extends "get_agent_alert_settings" | "set_agent_alert_settings"
-                    ? Extract<ResponseBody, { type: "agent_alert_settings" }>
-                    : T extends "get_thread_lifecycle_settings" | "set_thread_lifecycle_settings"
-                      ? Extract<ResponseBody, { type: "thread_lifecycle_settings" }>
-                      : T extends "terminal_shells"
-                        ? Extract<ResponseBody, { type: "terminal_shells" }>
-                        : ResponseOfRest<T>;
+export type ResponseOf<T extends ClientRequest["type"]> = T extends "memory"
+  ? Extract<
+      ResponseBody,
+      {
+        type:
+          | "memory_item"
+          | "memory_page"
+          | "memory_revisions"
+          | "memory_thread"
+          | "memory_settings"
+          | "memory_stats"
+          | "memory_export"
+          | "memory_deleted";
+      }
+    >
+  : T extends "list_worktrees"
+    ? Extract<ResponseBody, { type: "worktrees" }>
+    : T extends "clear_worktrees"
+      ? Extract<ResponseBody, { type: "worktrees_cleared" }>
+      : T extends "switch_thread_harness"
+        ? Extract<ResponseBody, { type: "thread_switched" }>
+        : T extends "get_worktree_settings" | "set_worktree_settings"
+          ? Extract<ResponseBody, { type: "worktree_settings" }>
+          : T extends "rewind_plan"
+            ? Extract<ResponseBody, { type: "rewind_plan" }>
+            : T extends "get_rewind_settings" | "set_rewind_settings_enabled"
+              ? Extract<ResponseBody, { type: "rewind_settings" }>
+              : T extends "get_git_settings" | "set_git_fork_prs_enabled"
+                ? Extract<ResponseBody, { type: "git_settings" }>
+                : T extends "get_account_limits_settings" | "set_account_limits_settings"
+                  ? Extract<ResponseBody, { type: "account_limits_settings" }>
+                  : T extends "get_usage_prices" | "set_usage_prices" | "set_hidden_usage_models"
+                    ? Extract<ResponseBody, { type: "usage_prices" }>
+                    : T extends "get_agent_alert_settings" | "set_agent_alert_settings"
+                      ? Extract<ResponseBody, { type: "agent_alert_settings" }>
+                      : T extends "get_thread_lifecycle_settings" | "set_thread_lifecycle_settings"
+                        ? Extract<ResponseBody, { type: "thread_lifecycle_settings" }>
+                        : T extends "terminal_shells"
+                          ? Extract<ResponseBody, { type: "terminal_shells" }>
+                          : ResponseOfRest<T>;
 
 /**
  * Events that carry no durable position: `seq` is the daemon's current
@@ -633,6 +651,8 @@ export class ReinClient {
   private usagePricesSupported = false;
   /** Whether the daemon keeps hidden usage models (`hello.usage_hidden_models`). */
   private usageHiddenModelsSupported = false;
+  /** Whether the daemon speaks the memory protocol (`hello.memory`). */
+  private memorySupported = false;
   private snapshot: ConnectionSnapshot;
   private readonly transportFactory: (context: {
     url: string;
@@ -792,6 +812,9 @@ export class ReinClient {
     }
     if (USAGE_HIDDEN_MODEL_REQUESTS.has(body.type) && !this.usageHiddenModelsSupported) {
       throw new ReinRequestError(clientProto("unsupported", "usageHiddenModelsUnsupported"));
+    }
+    if (MEMORY_REQUESTS.has(body.type) && !this.memorySupported) {
+      throw new ReinRequestError(clientProto("unsupported", "memoryUnsupported"));
     }
     try {
       return await this.dispatch(body, { timeoutMs: Math.max(1, deadline - Date.now()) });
@@ -972,6 +995,7 @@ export class ReinClient {
       this.accountLimitsSupported = hello.account_limits ?? false;
       this.usagePricesSupported = hello.usage_prices ?? false;
       this.usageHiddenModelsSupported = hello.usage_hidden_models ?? false;
+      this.memorySupported = hello.memory ?? false;
 
       const reconnected = this.everReady;
       this.everReady = true;

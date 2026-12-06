@@ -317,6 +317,10 @@
     "noCommit": {
       "message": "请先选择一个要比较的提交。",
       "hint": "从来源选择器中选择一个提交。"
+    },
+    "memoryUnsupported": {
+      "message": "此守护进程没有记忆功能。",
+      "hint": "请更新该机器上的 rein，以使用跨代理共享的记忆。"
     }
   },
   "notifications": {

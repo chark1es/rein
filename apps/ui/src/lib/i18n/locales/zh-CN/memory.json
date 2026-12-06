@@ -1,0 +1,295 @@
+{
+  "title": "记忆",
+  "new": "新建记忆",
+  "search": "搜索记忆",
+  "retry": "重试",
+  "more": "显示更多",
+  "pinned": "已置顶",
+  "loading": "正在加载记忆",
+  "loadingOne": "正在加载这条记忆",
+  "gate": {
+    "off": {
+      "title": "记忆属于实验室功能",
+      "body": "rein 可以从智能体的工作中保留笔记，并把相关的交给下一回合，无论由哪个 harness 运行。此机器上尚未开启。",
+      "action": "打开实验室"
+    },
+    "unsupported": {
+      "title": "此守护进程没有记忆功能",
+      "body": "请更新该机器上的 rein，以在各 harness 之间共享记忆。"
+    },
+    "error": {
+      "title": "无法加载记忆",
+      "body": "守护进程没有响应。"
+    }
+  },
+  "views": {
+    "label": "显示哪些记忆",
+    "active": "使用中",
+    "suggested": "建议",
+    "review": "待核实",
+    "archived": "已归档"
+  },
+  "note": {
+    "suggestions_other": "{{count, number}} 条建议",
+    "reviews_other": "{{count, number}} 条待核实的记忆",
+    "both": "{{suggestions}}和{{reviews}}等待你处理。",
+    "suggestionsWait_other": "{{count, number}} 条来自智能体的建议等待你处理。",
+    "reviewsWait_other": "智能体报告有 {{count, number}} 条记忆有误或已过时。",
+    "review": "查看"
+  },
+  "filters": {
+    "scope": "范围",
+    "allScopes": "全部范围",
+    "category": "类型",
+    "allCategories": "全部类型"
+  },
+  "errors": {
+    "list": "无法加载记忆",
+    "detail": "无法加载这条记忆"
+  },
+  "empty": {
+    "search": "没有与“{{query}}”匹配的记忆。",
+    "active": {
+      "title": "还没有记住任何内容",
+      "body": "智能体在工作时会把笔记存在这里，你也可以自己写。每个回合都会收到适合它的那些。"
+    },
+    "suggested": {
+      "title": "没有建议",
+      "body": "当智能体提议一条关于你的笔记，或修改你写的笔记时，会在这里等你处理。"
+    },
+    "review": {
+      "title": "没有需要核实的内容",
+      "body": "智能体报告有误或已过时的记忆会在这里等你核实。"
+    },
+    "archived": {
+      "title": "没有已归档的记忆",
+      "body": "已归档的记忆会保留，但不再发送给智能体。"
+    }
+  },
+  "row": {
+    "proposesChange": "{{agent}} 提议修改",
+    "proposesForget": "{{agent}} 请求删除",
+    "anAgent": "一个智能体",
+    "suggestedBy": "由 {{agent}} 建议",
+    "suggestedOutside": "由外部智能体建议",
+    "yours": "由你编写",
+    "disputed": "被报告有误"
+  },
+  "category": {
+    "personal": "个人",
+    "project": "项目",
+    "experiential": "经验",
+    "working": "对话笔记"
+  },
+  "scope": {
+    "global": "所有地方",
+    "project": "项目",
+    "thread": "对话",
+    "machine": "此机器",
+    "threadNamed": "对话：{{title}}"
+  },
+  "verification": {
+    "user_stated": "你说过的",
+    "verified": "已核实",
+    "unverified": "未核实",
+    "disputed": "被报告有误或已过时"
+  },
+  "origin": {
+    "user_authored": "由你编写",
+    "user_requested": "应你要求",
+    "consolidated": "由其他记忆合并",
+    "inferredBy": "从 {{agent}} 的工作中推断",
+    "inferred": "从对话中推断",
+    "savedBy": "由 {{agent}} 保存",
+    "outside": "由外部智能体建议"
+  },
+  "status": {
+    "active": "使用中",
+    "suggested": "建议",
+    "archived": "已归档",
+    "superseded": "已替换"
+  },
+  "tier": {
+    "core": "基础",
+    "relevant": "匹配"
+  },
+  "reason": {
+    "pinned": "已置顶",
+    "yours": "由你编写",
+    "keyword": "匹配“{{terms}}”",
+    "scope": {
+      "global": "所有地方",
+      "project": "此项目",
+      "thread": "此对话",
+      "machine": "此机器"
+    }
+  },
+  "editor": {
+    "newTitle": "新建记忆",
+    "editTitle": "编辑记忆",
+    "reviewTitle": "编辑后接受",
+    "description": "一条简短的笔记，在适合时交给智能体。每条记忆只写一个事实效果最好。",
+    "title": "标题",
+    "titlePlaceholder": "用 make check 运行集成测试",
+    "body": "笔记",
+    "bodyPlaceholder": "智能体应该知道什么，以及原因。",
+    "bytes": "{{used}} / {{max}} 字节",
+    "whereLabel": "可见于",
+    "where": {
+      "global": "所有地方",
+      "globalHint": "所有对话、所有项目",
+      "machine": "此机器",
+      "machineHint": "在此机器上运行的对话"
+    },
+    "kind": "类型",
+    "pin": "置顶",
+    "pinHint": "在每个能看到它的会话开始时发送",
+    "secretsNote": "rein 会拒绝包含密钥、令牌或密码的笔记。",
+    "create": "保存记忆",
+    "acceptEdited": "接受"
+  },
+  "detail": {
+    "gone": "这条记忆已不存在",
+    "goneBody": "它已被删除，或智能体的建议已处理。",
+    "updated": "更新于{{age}}",
+    "archived": "已归档，不再发送给智能体。",
+    "superseded": "已被更新的记忆替换，不再发送给智能体。",
+    "noBody": "没有笔记，只有标题。",
+    "tags": "标签",
+    "disputed": "智能体报告这条记忆有误或已过时。它仍会被发送，但排序更靠后。",
+    "markVerified": "标为已核实"
+  },
+  "actions": {
+    "pin": "置顶",
+    "unpin": "取消置顶",
+    "archive": "归档",
+    "restore": "恢复"
+  },
+  "delete": {
+    "title": "删除这条记忆？",
+    "body": "智能体将不再收到它，也无法在此范围内再次保存相同的笔记。对话历史不受影响。"
+  },
+  "suggestion": {
+    "label": "等你处理",
+    "outside": "一个外部智能体",
+    "aMemory": "一条记忆",
+    "create": "{{agent}} 建议记住这条内容。",
+    "update": "{{agent}} 建议把“{{target}}”改成这条内容。",
+    "forget": "{{agent}} 请求删除“{{target}}”。",
+    "reason": "原因：{{reason}}",
+    "now": "当前",
+    "reject": "拒绝",
+    "edit": "编辑",
+    "accept": "接受",
+    "acceptForget": "删除"
+  },
+  "facts": {
+    "category": "类型",
+    "scope": "可见于",
+    "origin": "来源",
+    "source": "对话",
+    "sourceThread": "打开对话",
+    "verification": "可信度",
+    "created": "保存时间",
+    "updated": "修改时间",
+    "used": "发送给智能体",
+    "usedCount_other": "{{count, number}} 次",
+    "neverUsed": "尚未发送",
+    "feedback": "智能体反馈",
+    "feedbackCounts": "有用 {{useful}} · 没用 {{notUseful}}"
+  },
+  "history": {
+    "title": "历史",
+    "revision": "修订 {{n, number}}",
+    "you": "你",
+    "retention": "rein（按保留设置）",
+    "reasons": {
+      "written": "在 rein 中编写",
+      "edited": "在 rein 中编辑",
+      "pinned": "已置顶",
+      "unpinned": "已取消置顶",
+      "archived": "已归档",
+      "restored": "已恢复",
+      "accepted": "已接受",
+      "editedBeforeAccepting": "接受前已编辑",
+      "remembered": "由智能体保存",
+      "outside": "由外部智能体建议",
+      "unused": "因长期未用而归档"
+    }
+  },
+  "thread": {
+    "label": "此对话的记忆",
+    "short": "记忆",
+    "offShort": "记忆已关闭",
+    "off": "此对话的记忆已关闭",
+    "count_other": "记忆：本次会话已发送 {{count, number}} 条笔记",
+    "title": "此对话的记忆",
+    "use": "在此对话中使用记忆",
+    "disabled": "此对话不会收到记忆，其智能体也看不到记忆工具。",
+    "projectExcluded": "已在 设置 → 记忆 中关闭 {{project}} 的记忆。",
+    "sent": "本次会话已发送",
+    "tokens_other": "{{count, number}} 个令牌",
+    "nothingSent": "还没有。笔记会随适合它的提示一起发送。",
+    "earlier_other": "之前的会话中还有 {{count, number}} 条。",
+    "saved": "此对话保存的",
+    "changed": "此对话修改的",
+    "open": "打开记忆",
+    "deleted": "一条已删除的记忆"
+  },
+  "labs": {
+    "title": "记忆",
+    "switch": "跨 harness 记忆",
+    "hint": "rein 从智能体的工作中保留简短笔记，并把相关的交给下一回合，无论由哪个 harness 运行。",
+    "offNote": "关闭时：智能体不会收到记忆，记忆工具会隐藏，记忆页面会关闭。已保存的记忆会一直保留，直到你在 设置 → 记忆 中删除。",
+    "onNote": "开启时：设置、项目和存储位于 设置 → 记忆。"
+  },
+  "settings": {
+    "title": "记忆",
+    "lead": "rein 关于你和你的项目保留的笔记，存放在此机器的 memory.db 中。笔记只会在回合中离开此机器，发送给运行该回合的 harness 的模型提供方。",
+    "offTitle": "记忆已关闭",
+    "offBody": "请在实验室中开启。关闭时，下方的存储、导出和全部删除仍可使用。",
+    "readOnly": "此设备可以查看这些设置，但不能修改。",
+    "retrieval": "发送记忆给智能体",
+    "automatic": "每个回合自动发送相关记忆",
+    "automaticHint": "关闭后，智能体只能通过记忆工具看到记忆。",
+    "core": "基础笔记",
+    "coreHint": "置顶的笔记和你写的笔记，每个会话发送一次",
+    "relevant": "匹配的笔记",
+    "relevantHint": "与提示匹配的笔记，随提示一起发送",
+    "tokens_other": "{{count, number}} 个令牌",
+    "budgetNote": "预算是上限；当 harness 报告模型的上下文窗口时，不会超过其 5%。一个回合最多等待记忆 150 ms，超时则不带记忆继续。",
+    "agents": "智能体可以保存什么",
+    "review": "核实智能体的项目笔记",
+    "reviewHint": "智能体保存的项目笔记会等你核实，而不是立即使用。",
+    "personalNote": "关于你的笔记总是等你处理；智能体不能修改或删除你写的或置顶的内容，只能提出请求。",
+    "projects": "项目",
+    "projectsHint": "一个仓库在其所有 worktree 和克隆中是同一个项目。关闭后，其对话不会收到记忆，也看不到记忆工具。",
+    "noProjects": "对话在项目中运行后，项目会出现在这里。",
+    "projectCount_other": "{{count, number}} 条记忆",
+    "useIn": "在 {{project}} 中使用记忆",
+    "retention": "保留",
+    "working": "对话笔记",
+    "workingHint": "在对话了结后经过这段时间删除",
+    "days_other": "{{count, number}} 天",
+    "archive": "未使用的智能体笔记",
+    "archiveHint": "没人觉得有用且没有变化时归档",
+    "never": "保留",
+    "after_other": "{{count, number}} 天后归档",
+    "storage": "存储",
+    "onDisk": "memory.db",
+    "counts": "使用中 {{active}} · 建议 {{suggested}} · 已归档 {{archived}}",
+    "open": "记忆",
+    "openHint": "查看、编辑和核实所有记忆",
+    "openAction": "打开记忆",
+    "export": "导出",
+    "exportHint": "所有记忆及其历史，JSON 格式",
+    "exportAction": "导出…",
+    "deleteAll": "删除全部记忆",
+    "deleteAllHint": "此机器上所有范围内的全部记忆",
+    "deleteAllAction": "全部删除",
+    "deleteAllTitle": "删除全部记忆？",
+    "deleteAllBody": "此机器上的所有记忆及其历史都会被删除。除非你自己编写，智能体无法再次保存相同的笔记。对话历史不受影响。",
+    "deleted_other": "已删除 {{count, number}} 条记忆。",
+    "lastError": "最近的问题：{{error}}（{{when}}）"
+  }
+}

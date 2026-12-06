@@ -4,6 +4,7 @@
 @import "tailwindcss";
 @import "./tokens.css";
 @import "./quiet.css";
+@import "./memory.css";
 
 #root {
   height: 100dvh;

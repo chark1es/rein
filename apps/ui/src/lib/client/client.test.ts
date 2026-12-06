@@ -314,6 +314,49 @@ describe("ReinClient", () => {
     current.client.stop();
   });
 
+  it("refuses memory requests at once when the daemon has no memory", async () => {
+    // The default hello omits `memory`, like a daemon from before it.
+    const { client, transports } = harness(undefined, { requestTimeoutMs: 60_000 });
+    client.start();
+    const error = await client
+      .request({ type: "memory", request: { type: "get_settings" } })
+      .catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(ReinRequestError);
+    expect(clientSource((error as ReinRequestError).proto)?.kind).toBe("memoryUnsupported");
+    expect((transports[0]?.sent ?? []).map((frame) => frame.body.type)).not.toContain("memory");
+    client.stop();
+
+    const current = harness(
+      () =>
+        new FakeTransport((frame, reply) => {
+          if (frame.body.type === "hello") {
+            reply({
+              type: "hello",
+              protocol_version: 1,
+              server_version: "test",
+              device_id: "dev_test",
+              daemon_machine_id: null,
+              local_host: "host_test",
+              hosts: [],
+              daemon_timezone: "Europe/Berlin",
+              memory: true,
+            });
+            return true;
+          }
+          if (frame.body.type !== "memory") return false;
+          reply({ type: "memory_deleted", count: 0 });
+          return true;
+        }),
+    );
+    current.client.start();
+    const answer = await current.client.request({
+      type: "memory",
+      request: { type: "delete_all", scope: { kind: "all" } },
+    });
+    expect(answer.type).toBe("memory_deleted");
+    current.client.stop();
+  });
+
   it("correlates responses by frame id regardless of arrival order", async () => {
     const pending: Array<{ reply: Reply }> = [];
     const { client, transports } = harness(

@@ -1,0 +1,295 @@
+{
+  "title": "メモリ",
+  "new": "新しいメモリ",
+  "search": "メモリを検索",
+  "retry": "再試行",
+  "more": "さらに表示",
+  "pinned": "ピン留め",
+  "loading": "メモリを読み込み中",
+  "loadingOne": "メモリを読み込み中",
+  "gate": {
+    "off": {
+      "title": "メモリは Labs の機能です",
+      "body": "rein はエージェントの作業からメモを残し、次のターンにどの harness が動いても、関係するものを渡せます。このマシンではオフです。",
+      "action": "Labs を開く"
+    },
+    "unsupported": {
+      "title": "このデーモンにはメモリがありません",
+      "body": "harness 間でメモリを共有するには、そのマシンの rein を更新してください。"
+    },
+    "error": {
+      "title": "メモリを読み込めませんでした",
+      "body": "デーモンが応答しませんでした。"
+    }
+  },
+  "views": {
+    "label": "表示するメモリ",
+    "active": "使用中",
+    "suggested": "提案",
+    "review": "要確認",
+    "archived": "アーカイブ"
+  },
+  "note": {
+    "suggestions_other": "{{count, number}} 件の提案",
+    "reviews_other": "確認が必要なメモリ {{count, number}} 件",
+    "both": "{{suggestions}}と{{reviews}}があなたを待っています。",
+    "suggestionsWait_other": "エージェントからの提案 {{count, number}} 件があなたを待っています。",
+    "reviewsWait_other": "エージェントが {{count, number}} 件のメモリを誤りまたは古いと報告しました。",
+    "review": "確認する"
+  },
+  "filters": {
+    "scope": "範囲",
+    "allScopes": "すべての範囲",
+    "category": "種類",
+    "allCategories": "すべての種類"
+  },
+  "errors": {
+    "list": "メモリを読み込めませんでした",
+    "detail": "このメモリを読み込めませんでした"
+  },
+  "empty": {
+    "search": "「{{query}}」に一致するメモリはありません。",
+    "active": {
+      "title": "まだ何も記憶されていません",
+      "body": "エージェントは作業しながらここにメモを残します。あなたも書けます。各ターンには合うものが渡されます。"
+    },
+    "suggested": {
+      "title": "提案はありません",
+      "body": "エージェントがあなたについてのメモや、あなたが書いたメモの変更を提案すると、ここで待ちます。"
+    },
+    "review": {
+      "title": "確認するものはありません",
+      "body": "エージェントが誤りまたは古いと報告したメモリは、あなたが確認するまでここで待ちます。"
+    },
+    "archived": {
+      "title": "アーカイブはありません",
+      "body": "アーカイブしたメモリは残りますが、エージェントには送られなくなります。"
+    }
+  },
+  "row": {
+    "proposesChange": "{{agent}} が変更を提案",
+    "proposesForget": "{{agent}} が削除を依頼",
+    "anAgent": "エージェント",
+    "suggestedBy": "{{agent}} の提案",
+    "suggestedOutside": "外部エージェントの提案",
+    "yours": "あなたが作成",
+    "disputed": "誤りと報告あり"
+  },
+  "category": {
+    "personal": "個人",
+    "project": "プロジェクト",
+    "experiential": "経験",
+    "working": "スレッドのメモ"
+  },
+  "scope": {
+    "global": "すべて",
+    "project": "プロジェクト",
+    "thread": "スレッド",
+    "machine": "このマシン",
+    "threadNamed": "スレッド: {{title}}"
+  },
+  "verification": {
+    "user_stated": "あなたの発言",
+    "verified": "確認済み",
+    "unverified": "未確認",
+    "disputed": "誤りまたは古いと報告あり"
+  },
+  "origin": {
+    "user_authored": "あなたが作成",
+    "user_requested": "あなたの依頼",
+    "consolidated": "ほかのメモリから統合",
+    "inferredBy": "{{agent}} の作業から推定",
+    "inferred": "スレッドから推定",
+    "savedBy": "{{agent}} が保存",
+    "outside": "外部エージェントの提案"
+  },
+  "status": {
+    "active": "使用中",
+    "suggested": "提案",
+    "archived": "アーカイブ",
+    "superseded": "置き換え済み"
+  },
+  "tier": {
+    "core": "基本",
+    "relevant": "一致"
+  },
+  "reason": {
+    "pinned": "ピン留め",
+    "yours": "あなたが作成",
+    "keyword": "「{{terms}}」に一致",
+    "scope": {
+      "global": "すべて",
+      "project": "このプロジェクト",
+      "thread": "このスレッド",
+      "machine": "このマシン"
+    }
+  },
+  "editor": {
+    "newTitle": "新しいメモリ",
+    "editTitle": "メモリを編集",
+    "reviewTitle": "編集して承認",
+    "description": "作業に合うときにエージェントへ渡される短いメモです。1 件に 1 つの事実がおすすめです。",
+    "title": "タイトル",
+    "titlePlaceholder": "結合テストは make check で実行する",
+    "body": "メモ",
+    "bodyPlaceholder": "エージェントが知っておくべきことと、その理由。",
+    "bytes": "{{used}} / {{max}} バイト",
+    "whereLabel": "表示先",
+    "where": {
+      "global": "すべて",
+      "globalHint": "すべてのスレッドとプロジェクト",
+      "machine": "このマシン",
+      "machineHint": "このマシンで動くスレッド"
+    },
+    "kind": "種類",
+    "pin": "ピン留め",
+    "pinHint": "見られるすべてのセッションの最初に送られます",
+    "secretsNote": "rein はキー、トークン、パスワードを含むメモを保存しません。",
+    "create": "メモリを保存",
+    "acceptEdited": "承認"
+  },
+  "detail": {
+    "gone": "このメモリはもうありません",
+    "goneBody": "削除されたか、エージェントの提案に回答済みです。",
+    "updated": "{{age}}に更新",
+    "archived": "アーカイブ済み。エージェントには送られません。",
+    "superseded": "新しいメモリに置き換えられました。エージェントには送られません。",
+    "noBody": "メモはなく、タイトルだけです。",
+    "tags": "タグ",
+    "disputed": "エージェントがこのメモリを誤りまたは古いと報告しました。送信は続きますが、順位は下がります。",
+    "markVerified": "確認済みにする"
+  },
+  "actions": {
+    "pin": "ピン留め",
+    "unpin": "ピン留めを外す",
+    "archive": "アーカイブ",
+    "restore": "復元"
+  },
+  "delete": {
+    "title": "このメモリを削除しますか？",
+    "body": "エージェントには送られなくなり、この範囲で同じメモを再び保存することもできなくなります。スレッドの履歴は変わりません。"
+  },
+  "suggestion": {
+    "label": "あなたの判断待ち",
+    "outside": "外部エージェント",
+    "aMemory": "メモリ",
+    "create": "{{agent}} がこれを記憶するよう提案しています。",
+    "update": "{{agent}} が「{{target}}」をこの内容に変更するよう提案しています。",
+    "forget": "{{agent}} が「{{target}}」の削除を依頼しています。",
+    "reason": "理由: {{reason}}",
+    "now": "現在",
+    "reject": "却下",
+    "edit": "編集",
+    "accept": "承認",
+    "acceptForget": "削除する"
+  },
+  "facts": {
+    "category": "種類",
+    "scope": "表示先",
+    "origin": "出所",
+    "source": "スレッド",
+    "sourceThread": "スレッドを開く",
+    "verification": "信頼度",
+    "created": "保存日時",
+    "updated": "変更日時",
+    "used": "エージェントへの送信",
+    "usedCount_other": "{{count, number}} 回",
+    "neverUsed": "まだありません",
+    "feedback": "エージェントの評価",
+    "feedbackCounts": "役立った {{useful}} · 役立たなかった {{notUseful}}"
+  },
+  "history": {
+    "title": "履歴",
+    "revision": "リビジョン {{n, number}}",
+    "you": "あなた",
+    "retention": "rein（保持設定による）",
+    "reasons": {
+      "written": "rein で作成",
+      "edited": "rein で編集",
+      "pinned": "ピン留め",
+      "unpinned": "ピン留めを外した",
+      "archived": "アーカイブ",
+      "restored": "復元",
+      "accepted": "承認",
+      "editedBeforeAccepting": "承認前に編集",
+      "remembered": "エージェントが保存",
+      "outside": "外部エージェントの提案",
+      "unused": "使われなかったためアーカイブ"
+    }
+  },
+  "thread": {
+    "label": "このスレッドのメモリ",
+    "short": "メモリ",
+    "offShort": "メモリ オフ",
+    "off": "このスレッドではメモリがオフです",
+    "count_other": "メモリ: このセッションで {{count, number}} 件送信",
+    "title": "このスレッドのメモリ",
+    "use": "このスレッドでメモリを使う",
+    "disabled": "このスレッドにはメモリが送られず、エージェントにメモリツールも表示されません。",
+    "projectExcluded": "設定 → メモリで {{project}} のメモリがオフになっています。",
+    "sent": "このセッションで送信",
+    "tokens_other": "{{count, number}} トークン",
+    "nothingSent": "まだありません。メモは合うプロンプトと一緒に送られます。",
+    "earlier_other": "以前のセッションでほかに {{count, number}} 件。",
+    "saved": "このスレッドが保存",
+    "changed": "このスレッドが変更",
+    "open": "メモリを開く",
+    "deleted": "削除されたメモリ"
+  },
+  "labs": {
+    "title": "メモリ",
+    "switch": "harness 間のメモリ",
+    "hint": "rein はエージェントの作業から短いメモを残し、次のターンにどの harness が動いても、関係するものを渡します。",
+    "offNote": "オフ: エージェントにメモリは送られず、メモリツールは非表示になり、メモリのページは閉じます。保存済みのメモリは、設定 → メモリで削除するまで残ります。",
+    "onNote": "オン: 設定、プロジェクト、保存容量は設定 → メモリにあります。"
+  },
+  "settings": {
+    "title": "メモリ",
+    "lead": "rein があなたとプロジェクトについて残すメモで、このマシンの memory.db に保存されます。メモがマシンの外に出るのはターンの中だけで、そのターンを動かす harness のモデル提供元に送られます。",
+    "offTitle": "メモリはオフです",
+    "offBody": "Labs でオンにしてください。下の保存容量、エクスポート、すべて削除はオフのままでも使えます。",
+    "readOnly": "このデバイスでは設定を表示できますが、変更はできません。",
+    "retrieval": "エージェントへの送信",
+    "automatic": "関係するメモリを各ターンで送る",
+    "automaticHint": "オフにすると、エージェントがメモリを見る方法はメモリツールだけになります。",
+    "core": "基本のメモ",
+    "coreHint": "ピン留めしたメモとあなたが書いたメモ。セッションごとに 1 回送信",
+    "relevant": "一致したメモ",
+    "relevantHint": "プロンプトに一致するメモ。プロンプトと一緒に送信",
+    "tokens_other": "{{count, number}} トークン",
+    "budgetNote": "予算は上限で、harness がモデルのコンテキストウィンドウを報告する場合はその 5% を超えません。ターンがメモリを待つのは最大 150 ms で、それを過ぎるとメモリなしで進みます。",
+    "agents": "エージェントが保存できるもの",
+    "review": "エージェントのプロジェクトメモを確認する",
+    "reviewHint": "エージェントがプロジェクトについて保存したメモは、すぐには使われず、あなたの確認を待ちます。",
+    "personalNote": "あなたについてのメモは常にあなたの確認を待ちます。エージェントはあなたが書いたものやピン留めしたものを変更・削除できず、依頼するだけです。",
+    "projects": "プロジェクト",
+    "projectsHint": "1 つのリポジトリは、worktree やクローンをまたいで 1 つのプロジェクトです。オフにすると、そのスレッドにはメモリが送られず、メモリツールも表示されません。",
+    "noProjects": "スレッドが動くと、ここにプロジェクトが表示されます。",
+    "projectCount_other": "メモリ {{count, number}} 件",
+    "useIn": "{{project}} でメモリを使う",
+    "retention": "保持",
+    "working": "スレッドのメモ",
+    "workingHint": "スレッドが整理されてからこの期間後に削除",
+    "days_other": "{{count, number}} 日",
+    "archive": "使われていないエージェントのメモ",
+    "archiveHint": "誰にも役立たず、変更もされなかった場合にアーカイブ",
+    "never": "残す",
+    "after_other": "{{count, number}} 日後にアーカイブ",
+    "storage": "保存容量",
+    "onDisk": "memory.db",
+    "counts": "使用中 {{active}} · 提案 {{suggested}} · アーカイブ {{archived}}",
+    "open": "メモリ",
+    "openHint": "すべてのメモリを読み、編集し、確認する",
+    "openAction": "メモリを開く",
+    "export": "エクスポート",
+    "exportHint": "すべてのメモリと履歴を JSON で",
+    "exportAction": "エクスポート…",
+    "deleteAll": "すべてのメモリを削除",
+    "deleteAllHint": "このマシンのすべての範囲のメモリ",
+    "deleteAllAction": "すべて削除",
+    "deleteAllTitle": "すべてのメモリを削除しますか？",
+    "deleteAllBody": "このマシンのすべてのメモリが履歴とともに削除されます。あなたが書かない限り、エージェントは同じメモを再び保存できません。スレッドの履歴は変わりません。",
+    "deleted_other": "{{count, number}} 件のメモリを削除しました。",
+    "lastError": "直近の問題: {{error}}（{{when}}）"
+  }
+}

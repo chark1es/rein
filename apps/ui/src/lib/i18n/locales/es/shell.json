@@ -321,6 +321,10 @@
     "noCommit": {
       "message": "Elige primero un commit con el que comparar.",
       "hint": "Elige un commit en el selector de origen."
+    },
+    "memoryUnsupported": {
+      "message": "Este daemon no tiene memoria.",
+      "hint": "Actualiza rein en esa máquina para usar la memoria compartida entre agentes."
     }
   },
   "notifications": {

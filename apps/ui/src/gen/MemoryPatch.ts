@@ -9,28 +9,28 @@ export type MemoryPatch = {
 /**
  * New title.
  */
-title: string | null, 
+title?: string | null, 
 /**
  * New body.
  */
-body: string | null, 
+body?: string | null, 
 /**
  * New category; must suit the memory's scope.
  */
-category: MemoryCategory | null, 
+category?: MemoryCategory | null, 
 /**
  * New tags.
  */
-tags: Array<string> | null, 
+tags?: Array<string> | null, 
 /**
  * New importance, 1 to 5.
  */
-importance: number | null, 
+importance?: number | null, 
 /**
  * New priority, 0 to 10.
  */
-priority: number | null, 
+priority?: number | null, 
 /**
  * Mark it verified (or back to unverified).
  */
-verification: MemoryVerification | null, };
+verification?: MemoryVerification | null, };

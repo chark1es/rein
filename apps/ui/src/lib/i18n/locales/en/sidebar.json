@@ -40,7 +40,8 @@
     "pr": "Pull requests",
     "issues": "Issues",
     "usage": "Usage",
-    "settings": "Settings"
+    "settings": "Settings",
+    "memory": "Memory"
   },
   "status": {
     "connecting": "Connecting…",

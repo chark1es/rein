@@ -153,6 +153,7 @@ pub struct MemoryScope {
     /// A name for the scope the UI can show: the project folder, the thread
     /// title or the machine name. Empty when the daemon knows none.
     #[serde(default)]
+    #[ts(optional, as = "Option<String>")]
     pub label: String,
 }
 
@@ -346,6 +347,7 @@ pub struct Memory {
     pub source_thread_id: Option<ThreadId>,
     /// The title of that thread, when the daemon still has it.
     #[serde(default)]
+    #[ts(optional = nullable)]
     pub source_thread_title: Option<String>,
     /// The turn it came from.
     pub source_turn_id: Option<TurnId>,
@@ -370,21 +372,27 @@ pub struct Memory {
 pub struct MemoryFilter {
     /// Only these scope kinds; all when empty.
     #[serde(default)]
+    #[ts(optional, as = "Option<Vec<MemoryScopeKind>>")]
     pub scopes: Vec<MemoryScopeKind>,
     /// Only this project key.
     #[serde(default)]
+    #[ts(optional = nullable)]
     pub project_key: Option<String>,
     /// Only these categories; all when empty.
     #[serde(default)]
+    #[ts(optional, as = "Option<Vec<MemoryCategory>>")]
     pub categories: Vec<MemoryCategory>,
     /// Only these statuses; active when empty.
     #[serde(default)]
+    #[ts(optional, as = "Option<Vec<MemoryStatus>>")]
     pub statuses: Vec<MemoryStatus>,
     /// Only memories that need the person's review (disputed).
     #[serde(default)]
+    #[ts(optional, as = "Option<bool>")]
     pub needs_review: bool,
     /// Only memories written by this thread.
     #[serde(default)]
+    #[ts(optional = nullable)]
     pub source_thread_id: Option<ThreadId>,
 }
 
@@ -416,12 +424,15 @@ pub struct MemoryDraft {
     pub scope: MemoryScopeInput,
     /// Free-form tags.
     #[serde(default)]
+    #[ts(optional, as = "Option<Vec<String>>")]
     pub tags: Vec<String>,
     /// Always offered to every turn that can see it.
     #[serde(default)]
+    #[ts(optional, as = "Option<bool>")]
     pub pinned: bool,
     /// 1 to 5; 3 when absent.
     #[serde(default)]
+    #[ts(optional = nullable)]
     pub importance: Option<u8>,
 }
 
@@ -455,24 +466,31 @@ pub enum MemoryScopeInput {
 pub struct MemoryPatch {
     /// New title.
     #[serde(default)]
+    #[ts(optional = nullable)]
     pub title: Option<String>,
     /// New body.
     #[serde(default)]
+    #[ts(optional = nullable)]
     pub body: Option<String>,
     /// New category; must suit the memory's scope.
     #[serde(default)]
+    #[ts(optional = nullable)]
     pub category: Option<MemoryCategory>,
     /// New tags.
     #[serde(default)]
+    #[ts(optional = nullable)]
     pub tags: Option<Vec<String>>,
     /// New importance, 1 to 5.
     #[serde(default)]
+    #[ts(optional = nullable)]
     pub importance: Option<u8>,
     /// New priority, 0 to 10.
     #[serde(default)]
+    #[ts(optional = nullable)]
     pub priority: Option<u8>,
     /// Mark it verified (or back to unverified).
     #[serde(default)]
+    #[ts(optional = nullable)]
     pub verification: Option<MemoryVerification>,
 }
 
@@ -705,12 +723,16 @@ pub struct MemoryStats {
     /// Disputed memories that need review.
     pub needs_review: u32,
     /// Bytes `memory.db` and its write-ahead log take on disk.
+    #[ts(type = "number")]
     pub storage_bytes: u64,
     /// Memories handed to turns since the daemon started.
+    #[ts(type = "number")]
     pub injected_since_start: u64,
     /// Injections skipped because retrieval missed its deadline, since start.
+    #[ts(type = "number")]
     pub injection_timeouts: u64,
     /// Injections skipped because retrieval failed, since start.
+    #[ts(type = "number")]
     pub injection_failures: u64,
     /// The last background or retrieval error, redacted.
     pub last_error: Option<String>,
@@ -765,18 +787,23 @@ pub enum MemoryDeleteScope {
 pub struct MemorySettingsUpdate {
     /// Labs switch.
     #[serde(default)]
+    #[ts(optional = nullable)]
     pub enabled: Option<bool>,
     /// Automatic retrieval.
     #[serde(default)]
+    #[ts(optional = nullable)]
     pub automatic_retrieval: Option<bool>,
     /// Core budget.
     #[serde(default)]
+    #[ts(optional = nullable)]
     pub core_budget_tokens: Option<u32>,
     /// Relevant budget.
     #[serde(default)]
+    #[ts(optional = nullable)]
     pub relevant_budget_tokens: Option<u32>,
     /// Working-memory retention.
     #[serde(default)]
+    #[ts(optional = nullable)]
     pub working_retention_days: Option<u32>,
     /// Archive policy: `Some(None)` turns it off.
     #[serde(
@@ -788,6 +815,7 @@ pub struct MemorySettingsUpdate {
     pub archive_unused_after_days: Option<Option<u32>>,
     /// Review agent project memories.
     #[serde(default)]
+    #[ts(optional = nullable)]
     pub review_agent_project_memories: Option<bool>,
 }
 
@@ -838,12 +866,15 @@ pub enum MemoryRequest {
     List {
         /// Which memories.
         #[serde(default)]
+        #[ts(optional, as = "Option<MemoryFilter>")]
         filter: MemoryFilter,
         /// From a previous page.
         #[serde(default)]
+        #[ts(optional = nullable)]
         cursor: Option<String>,
         /// Page size, at most 100.
         #[serde(default)]
+        #[ts(optional = nullable)]
         limit: Option<u32>,
     },
     /// Keyword search, ranked.
@@ -852,9 +883,11 @@ pub enum MemoryRequest {
         query: String,
         /// Which memories.
         #[serde(default)]
+        #[ts(optional, as = "Option<MemoryFilter>")]
         filter: MemoryFilter,
         /// At most 100.
         #[serde(default)]
+        #[ts(optional = nullable)]
         limit: Option<u32>,
     },
     /// One memory.
@@ -876,6 +909,7 @@ pub enum MemoryRequest {
         /// The revision the edit was made on; a newer stored one is a
         /// conflict.
         #[serde(default)]
+        #[ts(optional = nullable)]
         expected_revision: Option<u32>,
     },
     /// Pin or unpin.

@@ -106,7 +106,8 @@
       "autoSettleNever": "No resolver nunca este hilo automáticamente",
       "autoSettleFollow": "Resolver este hilo según los ajustes",
       "snooze": "Posponer: {{choice}}",
-      "snoozeCustom": "Posponer: personalizado…"
+      "snoozeCustom": "Posponer: personalizado…",
+      "memory": "Memoria"
     },
     "footer": {
       "move": "Mover",

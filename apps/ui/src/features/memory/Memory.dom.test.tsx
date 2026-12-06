@@ -1,0 +1,298 @@
+// @vitest-environment jsdom
+
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { MemoryRequest, ResponseBody } from "@/gen";
+import { clientProto, ReinRequestError } from "@/lib/client/errors";
+import { MockMemory } from "@/lib/client/mockMemory";
+
+const navigate = vi.fn();
+
+vi.mock("@/lib/store/appStore", () => ({
+  getClient: () => ({ request: vi.fn(), onEvent: () => () => {}, onReady: () => () => {} }),
+  getState: () => ({ connection: { status: "online" } }),
+  onClientChange: () => () => {},
+  pushToast: vi.fn(),
+  navigate: (route: unknown) => navigate(route),
+  useApp: (selector: (state: unknown) => unknown) =>
+    selector({ connection: { status: "online" }, ui: { route: { kind: "inbox" } } }),
+}));
+
+vi.mock("@/hooks/use-media-query", () => ({ useIsPhone: () => false }));
+
+import { MemoryLabsGroup, MemorySettingsForm } from "./MemorySettings";
+import { MemoryPage } from "./MemoryPage";
+import {
+  applyMemoryEvent,
+  getMemoryState,
+  loadMemorySettings,
+  resetMemoryStoreForTests,
+  saveMemorySettings,
+  setMemoryRequesterForTests,
+} from "./store";
+import { ThreadMemoryPanel } from "./ThreadMemory";
+
+let backend: MockMemory;
+let requests: MemoryRequest[];
+
+/** The mock daemon's memory behind the store, so tests exercise real replies. */
+function useBackend(): void {
+  backend = new MockMemory();
+  requests = [];
+  setMemoryRequesterForTests(
+    (request) =>
+      new Promise<ResponseBody>((resolve, reject) => {
+        requests.push(request);
+        backend.handle(request, {
+          ok: resolve,
+          err: (code, message, hint) => reject(new ReinRequestError({ code, message, hint })),
+          transient: (event) => queueMicrotask(() => applyMemoryEvent(event)),
+          threadTitle: (id) => (id.startsWith("thr_") ? "A thread" : null),
+        });
+      }),
+  );
+}
+
+async function turnOn(): Promise<void> {
+  await act(async () => {
+    await saveMemorySettings({ enabled: true });
+  });
+}
+
+beforeEach(() => {
+  resetMemoryStoreForTests();
+  navigate.mockReset();
+  useBackend();
+});
+
+afterEach(() => {
+  cleanup();
+  setMemoryRequesterForTests(null);
+  resetMemoryStoreForTests();
+});
+
+describe("the Memory page", () => {
+  it("says memory is in Labs while it is off and offers the way there", async () => {
+    render(<MemoryPage path="/memory" />);
+    expect(await screen.findByText("Memory is in Labs")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Open Labs" }));
+    expect(navigate).toHaveBeenCalledWith({
+      kind: "placeholder",
+      surface: "settings",
+      path: "/settings/labs",
+    });
+  });
+
+  it("hides itself on a daemon without memory", async () => {
+    setMemoryRequesterForTests(() =>
+      Promise.reject(new ReinRequestError(clientProto("unsupported", "memoryUnsupported"))),
+    );
+    render(<MemoryPage path="/memory" />);
+    expect(await screen.findByText("This daemon has no memory")).toBeTruthy();
+    expect(getMemoryState().supported).toBe(false);
+  });
+
+  it("lists memories pinned first, with scope, kind and source on line two", async () => {
+    await turnOn();
+    render(<MemoryPage path="/memory" />);
+    const list = await screen.findByRole("list", { name: "In use" });
+    const rows = within(list).getAllByRole("button");
+    expect(rows[0]?.textContent).toContain("Prefers short answers with the command first");
+    expect(rows[0]?.textContent).toContain("Everywhere");
+    expect(within(list).getByText("Auth tests are flaky when the fixture clock is real")).toBeTruthy();
+    expect(list.textContent).toContain("Claude Code");
+    // Suggestions wait for the person: the one blue line on the page.
+    expect(screen.getByText(/wait for you/)).toBeTruthy();
+  });
+
+  it("switches views and shows suggestions with who proposed them", async () => {
+    await turnOn();
+    render(<MemoryPage path="/memory" />);
+    await screen.findByRole("list", { name: "In use" });
+    fireEvent.click(screen.getByRole("radio", { name: /Suggested/ }));
+    const list = await screen.findByRole("list", { name: "Suggested" });
+    expect(list.textContent).toContain("Suggested by Claude Code");
+    expect(list.textContent).toContain("Codex proposes a change");
+  });
+
+  it("searches as the person types and says when nothing matches", async () => {
+    await turnOn();
+    render(<MemoryPage path="/memory" />);
+    await screen.findByRole("list", { name: "In use" });
+    fireEvent.change(screen.getByRole("searchbox", { name: "Search memory" }), {
+      target: { value: "zzzz-nothing" },
+    });
+    expect(await screen.findByText("No memories match “zzzz-nothing”.")).toBeTruthy();
+    expect(requests.some((request) => request.type === "search")).toBe(true);
+  });
+
+  it("opens a row's detail from the keyboard", async () => {
+    await turnOn();
+    render(<MemoryPage path="/memory" />);
+    const list = await screen.findByRole("list", { name: "In use" });
+    const row = within(list).getAllByRole("button")[0] as HTMLButtonElement;
+    row.focus();
+    expect(document.activeElement).toBe(row);
+    fireEvent.click(row);
+    expect(navigate).toHaveBeenCalledWith({
+      kind: "placeholder",
+      surface: "memory",
+      path: "/memory/mem_01",
+    });
+  });
+
+  it("writes a new memory and refuses a credential by kind", async () => {
+    await turnOn();
+    render(<MemoryPage path="/memory" />);
+    await screen.findByRole("list", { name: "In use" });
+    fireEvent.click(screen.getAllByRole("button", { name: "New memory" })[0] as HTMLElement);
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.change(within(dialog).getByLabelText(/Title/), {
+      target: { value: "Deploy" },
+    });
+    const secret = `ghp_${"aB3dE5fG7hJ9kL2mN4pQ6r"}`;
+    fireEvent.change(within(dialog).getByLabelText(/Note/), {
+      target: { value: `token ${secret}` },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save memory" }));
+    const alert = await within(dialog).findByRole("alert");
+    expect(alert.textContent).toContain("API key");
+    expect(alert.textContent).not.toContain(secret);
+
+    fireEvent.change(within(dialog).getByLabelText(/Note/), {
+      target: { value: "Deploys go out on Tuesdays" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save memory" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(await screen.findByText("Deploy")).toBeTruthy();
+  });
+});
+
+describe("a memory's detail", () => {
+  it("shows provenance, facts and history, and links the source thread", async () => {
+    await turnOn();
+    render(<MemoryPage path="/memory/mem_03" />);
+    expect(
+      await screen.findByRole("heading", {
+        name: "Auth tests are flaky when the fixture clock is real",
+      }),
+    ).toBeTruthy();
+    expect(document.body.textContent).toContain("Saved by Claude Code");
+    expect(document.body.textContent).toContain("Experience");
+    expect(await screen.findByRole("heading", { name: "History" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Fix flaky auth test" }));
+    expect(navigate).toHaveBeenCalledWith({ kind: "thread", threadId: "thr_a" });
+  });
+
+  it("deletes after a confirmation that says thread history is untouched", async () => {
+    await turnOn();
+    render(<MemoryPage path="/memory/mem_04" />);
+    await screen.findByRole("heading", { name: "Generated bindings come from the protocol test" });
+    fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+    const confirm = await screen.findByRole("alertdialog");
+    expect(confirm.textContent).toContain("Thread history is not touched.");
+    fireEvent.click(within(confirm).getByRole("button", { name: "Delete" }));
+    await waitFor(() =>
+      expect(requests.some((request) => request.type === "delete")).toBe(true),
+    );
+    expect(getMemoryState().missing.mem_04).toBe(true);
+  });
+
+  it("accepts an agent's proposed change into the person's memory", async () => {
+    await turnOn();
+    render(<MemoryPage path="/memory/mem_08" />);
+    const card = await screen.findByRole("region", { name: "Waiting for you" });
+    await waitFor(() =>
+      expect(card.textContent).toContain(
+        "Codex suggests changing “Run cargo clippy with -D warnings before pushing” to this.",
+      ),
+    );
+    expect(card.textContent).toContain("fmt failed in CI");
+    fireEvent.click(within(card).getByRole("button", { name: "Accept" }));
+    await waitFor(() => expect(getMemoryState().items.mem_02?.body).toContain("cargo fmt"));
+  });
+
+  it("pins and archives from the header", async () => {
+    await turnOn();
+    render(<MemoryPage path="/memory/mem_05" />);
+    await screen.findByRole("heading", { name: /Relay reconnects/ });
+    fireEvent.click(screen.getByRole("button", { name: "Pin" }));
+    await waitFor(() => expect(getMemoryState().items.mem_05?.pinned).toBe(true));
+    fireEvent.click(screen.getByRole("button", { name: "Archive" }));
+    await waitFor(() => expect(getMemoryState().items.mem_05?.status).toBe("archived"));
+    expect(await screen.findByRole("button", { name: "Restore" })).toBeTruthy();
+  });
+});
+
+describe("the thread's memory popover", () => {
+  it("names what was sent, why and at what cost, and turns memory off for the thread", async () => {
+    await turnOn();
+    render(<ThreadMemoryPanel threadId="thr_a" />);
+    await act(async () => {
+      const { loadThreadMemory } = await import("./store");
+      await loadThreadMemory("thr_a");
+    });
+    expect(screen.getByText("Sent this session")).toBeTruthy();
+    expect(document.body.textContent).toContain("Prefers short answers with the command first");
+    expect(document.body.textContent).toContain("Core");
+    expect(document.body.textContent).toContain("Matched “auth, flaky, fixture”");
+    expect(document.body.textContent).toContain("38 tokens");
+    expect(document.body.textContent).toContain("Saved by this thread");
+    fireEvent.click(screen.getByRole("switch", { name: "Use memory in this thread" }));
+    expect(await screen.findByText(/This thread gets no memories/)).toBeTruthy();
+  });
+});
+
+describe("Settings → Memory and Labs", () => {
+  it("turns memory on from Labs and says what off means", async () => {
+    render(<MemoryLabsGroup />);
+    const toggle = await screen.findByRole("switch", { name: "Cross-harness memory" });
+    expect(document.body.textContent).toContain("Off: agents get no memories");
+    fireEvent.click(toggle);
+    await waitFor(() => expect(getMemoryState().settings?.settings.enabled).toBe(true));
+  });
+
+  it("keeps storage, export and delete-all while memory is off", async () => {
+    render(<MemorySettingsForm />);
+    expect(await screen.findByText("Memory is off")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Export…" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Delete all" })).toBeTruthy();
+    expect(await screen.findByText(/in use · /)).toBeTruthy();
+  });
+
+  it("changes retrieval, budgets and a project's exclusion", async () => {
+    await turnOn();
+    render(<MemorySettingsForm />);
+    const automatic = await screen.findByRole("switch", {
+      name: "Send relevant memories with each turn",
+    });
+    fireEvent.click(automatic);
+    await waitFor(() =>
+      expect(getMemoryState().settings?.settings.automatic_retrieval).toBe(false),
+    );
+    const rein = screen.getByRole("switch", { name: "Use memory in rein" });
+    fireEvent.click(rein);
+    await waitFor(() =>
+      expect(getMemoryState().settings?.projects.find((p) => p.display_name === "rein")?.excluded).toBe(
+        true,
+      ),
+    );
+  });
+
+  it("deletes everything only after a confirmation", async () => {
+    await turnOn();
+    render(<MemorySettingsForm />);
+    fireEvent.click(await screen.findByRole("button", { name: "Delete all" }));
+    const confirm = await screen.findByRole("alertdialog");
+    expect(confirm.textContent).toContain("Thread history is not touched.");
+    fireEvent.click(within(confirm).getByRole("button", { name: "Delete all" }));
+    await waitFor(() =>
+      expect(requests.some((request) => request.type === "delete_all")).toBe(true),
+    );
+    await act(async () => {
+      await loadMemorySettings();
+    });
+    expect(getMemoryState().settings?.projects.every((p) => p.memory_count === 0)).toBe(true);
+  });
+});
