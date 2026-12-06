@@ -651,9 +651,12 @@ export class SecureTransport implements Transport {
       this.paths.length > 0 &&
       this.closedPaths.size >= this.paths.length
     ) {
-      this.finishClose(1011, "Every secure path closed.", false, {
-        kind: "allPathsClosed",
-      });
+      this.finishClose(
+        1011,
+        "Every secure path closed.",
+        false,
+        this.failure ?? { kind: "allPathsClosed" },
+      );
     }
   }
 

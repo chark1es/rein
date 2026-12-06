@@ -11,8 +11,10 @@ import {
   kindForEndpoint,
   normalizeSecureUrl,
   noSecurePathClose,
+  RelayMintError,
   remoteSessionKey,
   rotateDeviceIdentity,
+  type SecureTransport,
 } from "./secure";
 
 const secrets = vi.hoisted(() => {
@@ -41,24 +43,48 @@ vi.mock("@/lib/platform/secrets", () => ({
 
 vi.mock("@/lib/client/wasm", () => ({ loadTransportWasm: async () => undefined }));
 
+/**
+ * A stand-in for the wasm core: it records what the adapter told it and lets
+ * a test fire the core's callbacks (status, ticket, re-dial, close).
+ */
+type FakeCore = {
+  config: { sessionId?: string; resumeToken?: string; paths?: Array<{ endpoint: string }> };
+  callbacks: Record<string, (...args: never[]) => void>;
+  calls: Array<[string, ...unknown[]]>;
+};
+
+const cores = vi.hoisted(() => [] as FakeCore[]);
+
 vi.mock("@/gen/transport-wasm/rein_transport_wasm", () => ({
-  connect: () => ({
-    status_json: () => "{}",
-    send: () => undefined,
-    tick: () => undefined,
-    path_open: () => undefined,
-    path_closed: () => undefined,
-    receive: () => undefined,
-    on_packet: () => undefined,
-    on_frame: () => undefined,
-    on_status: () => undefined,
-    on_ticket: () => undefined,
-    on_redial: () => undefined,
-    on_closed: () => undefined,
-    redial_now: () => undefined,
-    close: () => undefined,
-    free: () => undefined,
-  }),
+  connect: (json: string) => {
+    const core: FakeCore = { config: JSON.parse(json), callbacks: {}, calls: [] };
+    cores.push(core);
+    const record =
+      (name: string) =>
+      (...args: unknown[]) => {
+        core.calls.push([name, ...args]);
+      };
+    const on = (name: string) => (callback: (...args: never[]) => void) => {
+      core.callbacks[name] = callback;
+    };
+    return {
+      status_json: () => "{}",
+      send: record("send"),
+      tick: () => undefined,
+      path_open: record("path_open"),
+      path_closed: record("path_closed"),
+      receive: record("receive"),
+      redial_now: record("redial_now"),
+      on_packet: on("packet"),
+      on_frame: on("frame"),
+      on_status: on("status"),
+      on_ticket: on("ticket"),
+      on_redial: on("redial"),
+      on_closed: on("closed"),
+      close: record("close"),
+      free: () => undefined,
+    };
+  },
   generate_identity: () => {
     identities.count += 1;
     return `identity-${identities.count}`;
@@ -172,9 +198,17 @@ class FakeSocket {
     FakeSocket.instances.push(this);
   }
 
-  send(): void {}
+  readonly sent: unknown[] = [];
+  send(data: unknown): void {
+    this.sent.push(data);
+  }
   close(): void {
     this.readyState = FakeSocket.CLOSED;
+  }
+  /** The network accepted the socket. */
+  accept(): void {
+    this.readyState = FakeSocket.OPEN;
+    this.onopen?.();
   }
 }
 
@@ -422,4 +456,322 @@ describe("secure transport admission (ADR-057)", () => {
       transport.close();
     });
   });
+});
+
+type CloseFrame = { code: number; reason: string; error?: { kind: string } };
+
+/** Runs `body` with `FakeSocket` installed as the global WebSocket. */
+async function withSockets(body: () => Promise<void>): Promise<void> {
+  FakeSocket.instances.length = 0;
+  FakeSocket.opened.length = 0;
+  cores.length = 0;
+  const previous = globalThis.WebSocket;
+  Object.defineProperty(globalThis, "WebSocket", {
+    value: FakeSocket,
+    configurable: true,
+    writable: true,
+  });
+  try {
+    await body();
+  } finally {
+    Object.defineProperty(globalThis, "WebSocket", {
+      value: previous,
+      configurable: true,
+      writable: true,
+    });
+  }
+}
+
+function start(options: Parameters<typeof createSecureTransportFactory>[0]) {
+  const frames: CloseFrame[] = [];
+  const errors: Array<{ kind: string }> = [];
+  let opened = 0;
+  const transport = createSecureTransportFactory(options)({
+    url: "ws://daemon.test:47800/secure",
+    token: null,
+    attempt: 0,
+  }) as SecureTransport;
+  transport.connect({
+    onOpen: () => {
+      opened += 1;
+    },
+    onMessage: () => undefined,
+    onClose: (frame) => frames.push(frame),
+    onError: (error) => errors.push(error),
+  });
+  return { transport, frames, errors, opened: () => opened };
+}
+
+function remote(
+  paths: Array<{ kind: "direct" | "tailscale" | "relay"; endpoint: string }>,
+  sessionKey: string,
+  latestPaths?: () => Array<{ kind: "direct" | "tailscale" | "relay"; endpoint: string }> | null,
+) {
+  return {
+    daemonPublic: "aa".repeat(32),
+    paths,
+    machineId: "machine",
+    sessionKey,
+    latestPaths: latestPaths ?? null,
+  };
+}
+
+const status = (state: string, detail: string | null = null) =>
+  JSON.stringify({ session_id: "11".repeat(16), state, active: null, candidates: [], detail });
+
+describe("secure transport while every path is down", () => {
+  it("stays open while degraded, so the client keeps its session, and closes only when offline", async () => {
+    await withSockets(async () => {
+      const { frames, opened } = start({
+        remote: remote(
+          [{ kind: "direct", endpoint: "ws://192.168.1.20:47810/secure" }],
+          "test.degraded",
+        ),
+      });
+      await waitFor(() => cores.length === 1);
+      const core = cores[0] as FakeCore;
+      (core.callbacks.ticket as (token: string) => void)("22".repeat(32));
+      await flush();
+      expect(opened()).toBe(1);
+
+      (core.callbacks.status as (json: string) => void)(status("degraded", "all paths failed"));
+      await flush();
+      expect(frames).toEqual([]);
+
+      (core.callbacks.status as (json: string) => void)(status("offline"));
+      await flush();
+      expect(frames).toHaveLength(1);
+      expect(frames[0]?.code).toBe(1011);
+    });
+  });
+
+  it("replaces a path's socket when the engine re-dials it, ignoring the old socket's late close", async () => {
+    await withSockets(async () => {
+      const { frames } = start({
+        remote: remote(
+          [{ kind: "direct", endpoint: "ws://192.168.1.20:47810/secure" }],
+          "test.redial",
+        ),
+      });
+      await waitFor(() => FakeSocket.instances.length === 1);
+      const core = cores[0] as FakeCore;
+      const first = FakeSocket.instances[0] as FakeSocket;
+      first.accept();
+      (core.callbacks.ticket as (token: string) => void)("22".repeat(32));
+
+      (core.callbacks.redial as (index: number) => void)(0);
+      await waitFor(() => FakeSocket.instances.length === 2);
+      expect(first.readyState).toBe(FakeSocket.CLOSED);
+      expect(FakeSocket.opened).toEqual([
+        "ws://192.168.1.20:47810/secure",
+        "ws://192.168.1.20:47810/secure",
+      ]);
+
+      // The retired socket's close arrives late: it must not fail the new one.
+      core.calls.length = 0;
+      first.onclose?.({ reason: "" });
+      expect(core.calls.filter(([name]) => name === "path_closed")).toEqual([]);
+
+      const second = FakeSocket.instances[1] as FakeSocket;
+      second.accept();
+      expect(core.calls.filter(([name]) => name === "path_open")).toHaveLength(1);
+      expect(frames).toEqual([]);
+    });
+  });
+
+  it("re-dials a direct path at the address the machine advertises now", async () => {
+    await withSockets(async () => {
+      let latest = [{ kind: "direct" as const, endpoint: "ws://192.168.1.20:47810/secure" }];
+      start({
+        remote: remote(latest, "test.latest", () => latest),
+      });
+      await waitFor(() => FakeSocket.instances.length === 1);
+      const core = cores[0] as FakeCore;
+      (core.callbacks.ticket as (token: string) => void)("22".repeat(32));
+      latest = [{ kind: "direct", endpoint: "ws://192.168.1.77:47810/secure" }];
+      (core.callbacks.redial as (index: number) => void)(0);
+      await waitFor(() => FakeSocket.instances.length === 2);
+      expect(FakeSocket.opened[1]).toBe("ws://192.168.1.77:47810/secure");
+    });
+  });
+
+  it("mints a fresh relay URL and connection id for every relay socket", async () => {
+    await withSockets(async () => {
+      let mints = 0;
+      start({
+        remote: remote([{ kind: "relay", endpoint: "relay" }], "test.relay-redial"),
+        mintRelayUrl: async () => {
+          mints += 1;
+          return `wss://relay.invalid/relay?attempt=${mints}`;
+        },
+      });
+      await waitFor(() => FakeSocket.instances.length === 1);
+      const core = cores[0] as FakeCore;
+      // The status label never carries the minted URL's token.
+      expect(core.config.paths?.[0]?.endpoint).toBe("relay");
+      const first = FakeSocket.instances[0] as FakeSocket;
+      first.accept();
+      (core.callbacks.ticket as (token: string) => void)("22".repeat(32));
+
+      (core.callbacks.redial as (index: number) => void)(0);
+      await waitFor(() => FakeSocket.instances.length === 2);
+      const second = FakeSocket.instances[1] as FakeSocket;
+      second.accept();
+      expect(FakeSocket.opened).toEqual([
+        "wss://relay.invalid/relay?attempt=1",
+        "wss://relay.invalid/relay?attempt=2",
+      ]);
+      const connId = (socket: FakeSocket) =>
+        (JSON.parse(String(socket.sent[0])) as { conn_id: string; kind: string }).conn_id;
+      expect(JSON.parse(String(second.sent[0])).kind).toBe("open");
+      expect(connId(second)).not.toBe(connId(first));
+    });
+  });
+
+  it("hands redialNow to the core", async () => {
+    await withSockets(async () => {
+      const { transport } = start({
+        remote: remote(
+          [{ kind: "direct", endpoint: "ws://192.168.1.20:47810/secure" }],
+          "test.wake",
+        ),
+      });
+      await waitFor(() => cores.length === 1);
+      transport.redialNow();
+      expect((cores[0] as FakeCore).calls.some(([name]) => name === "redial_now")).toBe(true);
+    });
+  });
+});
+
+describe("secure transport when the daemon refuses the resume", () => {
+  it("starts a fresh session at once, without closing, when nobody saw it open", async () => {
+    await withSockets(async () => {
+      secrets.store.set(
+        "test.expired",
+        JSON.stringify({ sessionId: "33".repeat(16), resumeToken: "44".repeat(32) }),
+      );
+      const { frames } = start({
+        remote: remote(
+          [{ kind: "direct", endpoint: "ws://192.168.1.20:47810/secure" }],
+          "test.expired",
+        ),
+      });
+      await waitFor(() => cores.length === 1);
+      expect(cores[0]?.config.resumeToken).toBe("44".repeat(32));
+
+      const core = cores[0] as FakeCore;
+      (core.callbacks.status as (json: string) => void)(status("offline", "session expired"));
+      (core.callbacks.closed as (reason: string) => void)("session expired");
+      await waitFor(() => cores.length === 2);
+
+      expect(frames).toEqual([]);
+      expect(cores[1]?.config.resumeToken).toBeUndefined();
+      expect(cores[1]?.config.sessionId).toBe("00".repeat(16));
+    });
+  });
+
+  it("closes for the client to reconnect once it had opened, and drops the ticket", async () => {
+    await withSockets(async () => {
+      secrets.store.set(
+        "test.expired-open",
+        JSON.stringify({ sessionId: "33".repeat(16), resumeToken: "44".repeat(32) }),
+      );
+      const { frames } = start({
+        remote: remote(
+          [{ kind: "direct", endpoint: "ws://192.168.1.20:47810/secure" }],
+          "test.expired-open",
+        ),
+      });
+      await waitFor(() => cores.length === 1);
+      const core = cores[0] as FakeCore;
+      (core.callbacks.ticket as (token: string) => void)("55".repeat(32));
+      await flush();
+      (core.callbacks.closed as (reason: string) => void)("session expired");
+      await flush();
+      expect(frames).toHaveLength(1);
+      expect(frames[0]?.code).toBe(1011);
+      expect(secrets.store.has("test.expired-open")).toBe(false);
+      expect(cores).toHaveLength(1);
+    });
+  });
+});
+
+describe("secure transport and the relay", () => {
+  for (const withConnId of [true, false]) {
+    it(`fails the relay path at once when the host is offline (${withConnId ? "with" : "without"} conn_id)`, async () => {
+      await withSockets(async () => {
+        const { frames, errors } = start({
+          remote: remote([{ kind: "relay", endpoint: "relay" }], `test.offline.${withConnId}`),
+          mintRelayUrl: async () => "wss://relay.invalid/relay",
+        });
+        await waitFor(() => FakeSocket.instances.length === 1);
+        const socket = FakeSocket.instances[0] as FakeSocket;
+        socket.accept();
+        const connId = (JSON.parse(String(socket.sent[0])) as { conn_id: string }).conn_id;
+
+        // An error about another connection is not about this path.
+        socket.onmessage?.({
+          data: JSON.stringify({
+            type: "error",
+            conn_id: "someone-else",
+            error: { code: "daemon_offline", message: "offline" },
+          }),
+        });
+        expect(frames).toEqual([]);
+
+        socket.onmessage?.({
+          data: JSON.stringify({
+            type: "error",
+            ...(withConnId ? { conn_id: connId } : {}),
+            error: { code: withConnId ? "peer_offline" : "daemon_offline", message: "offline" },
+          }),
+        });
+        expect((cores[0] as FakeCore).calls.some(([name]) => name === "path_closed")).toBe(true);
+        expect(errors.some((error) => error.kind === "relayHostOffline")).toBe(true);
+        // Its only path is gone before a session existed: the attempt ends
+        // and says why, instead of waiting out a 10 s handshake.
+        expect(frames).toHaveLength(1);
+        expect(frames[0]?.error?.kind).toBe("relayHostOffline");
+      });
+    });
+  }
+
+  it("keeps a session through a non-fatal relay error such as backpressure", async () => {
+    await withSockets(async () => {
+      const { frames } = start({
+        remote: remote([{ kind: "relay", endpoint: "relay" }], "test.backpressure"),
+        mintRelayUrl: async () => "wss://relay.invalid/relay",
+      });
+      await waitFor(() => FakeSocket.instances.length === 1);
+      const socket = FakeSocket.instances[0] as FakeSocket;
+      socket.accept();
+      socket.onmessage?.({
+        data: JSON.stringify({
+          type: "error",
+          error: { code: "relay_backpressure", message: "slow" },
+        }),
+      });
+      expect((cores[0] as FakeCore).calls.some(([name]) => name === "path_closed")).toBe(false);
+      expect(frames).toEqual([]);
+    });
+  });
+
+  for (const [reason, kind] of [
+    ["signed_out", "relaySignedOut"],
+    ["network", "relayUnreachable"],
+  ] as const) {
+    it(`says ${kind} when the relay was the only way and its URL could not be minted`, async () => {
+      await withSockets(async () => {
+        const { frames } = start({
+          remote: remote([{ kind: "relay", endpoint: "relay" }], `test.mint.${reason}`),
+          mintRelayUrl: async () => {
+            throw new RelayMintError(reason);
+          },
+        });
+        await waitFor(() => frames.length === 1);
+        expect(frames[0]?.error?.kind).toBe(kind);
+        expect(FakeSocket.instances).toHaveLength(0);
+      });
+    });
+  }
 });

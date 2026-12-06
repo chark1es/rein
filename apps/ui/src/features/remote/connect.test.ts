@@ -21,6 +21,14 @@ vi.mock("@/gen/transport-wasm/rein_transport_wasm", () => ({
 
 vi.mock("@/lib/client/secure", () => ({
   ensureDeviceIdentity: async () => "device-identity",
+  RelayMintError: class RelayMintError extends Error {
+    constructor(
+      readonly reason: string,
+      message?: string,
+    ) {
+      super(message ?? reason);
+    }
+  },
 }));
 
 // Lets a test hold a credential write inside the secret store.
@@ -44,6 +52,7 @@ vi.mock("@/lib/client/wasm", () => ({
   loadTransportWasm: async () => undefined,
 }));
 
+import { RelayMintError } from "@/lib/client/secure";
 import {
   base64UrlToHex,
   ConnectClient,
@@ -54,6 +63,7 @@ import {
   requestTimeoutSignal,
   writeCredentials,
 } from "./connect";
+
 import { remoteErrorText, toRemoteError } from "./remoteError";
 
 afterEach(async () => {
@@ -253,6 +263,105 @@ describe("signed request path", () => {
     // The older relay ignored the query and returned the whole account; the
     // caller must not mistake that for this device's links.
     await expect(client.linkedMachines()).resolves.toEqual({ supported: false, machines: [] });
+  });
+});
+
+describe("minting a relay URL", () => {
+  // Built at runtime: credential-shaped fixtures never appear as literals.
+  const token = (name: string) => ["tok", name, "fixture"].join("-");
+
+  function credentials(expiresInMs: number) {
+    return {
+      connectUrl: "https://relay.test",
+      user: { id: "user-1", email: null, display_name: "Dev", avatar_url: null },
+      device: {
+        id: "device-1",
+        kind: "desktop" as const,
+        name: "laptop",
+        machine_id: null,
+        proof_public_key: "proof-key",
+        noise_static_public_key: null,
+        platform: "linux",
+        created_at: new Date(0).toISOString(),
+        last_seen: null,
+        revoked_at: null,
+        scopes: [],
+      },
+      tokens: {
+        access_token: token("old-access"),
+        refresh_token: token("refresh"),
+        expires_in: 600,
+        token_type: "Bearer",
+      },
+      expires_at: Date.now() + expiresInMs,
+    };
+  }
+
+  const refreshed = () =>
+    new Response(
+      JSON.stringify({
+        access_token: token("new-access"),
+        refresh_token: token("new-refresh"),
+        expires_in: 600,
+        token_type: "Bearer",
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+
+  it("signs with the stored token while it is comfortably valid, without a network call", async () => {
+    const fetchMock = vi.fn(async () => refreshed());
+    vi.stubGlobal("fetch", fetchMock);
+    const url = new URL(await new ConnectClient(credentials(5 * 60_000)).mintRelayUrl("mac-1"));
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(url.protocol).toBe("wss:");
+    expect(url.searchParams.get("access_token")).toBe(token("old-access"));
+    expect(url.searchParams.get("machine_id")).toBe("mac-1");
+  });
+
+  it("refreshes a token that expired, or expires within a minute, before minting", async () => {
+    for (const expiresIn of [-60_000, 30_000]) {
+      const fetchMock = vi.fn(async (_input: RequestInfo | URL) => refreshed());
+      vi.stubGlobal("fetch", fetchMock);
+      const url = new URL(await new ConnectClient(credentials(expiresIn)).mintRelayUrl("mac-1"));
+      expect(String(fetchMock.mock.calls[0]?.[0])).toBe("https://relay.test/v1/auth/refresh");
+      expect(url.searchParams.get("access_token")).toBe(token("new-access"));
+    }
+  });
+
+  it("says signed out when rein-connect refuses the refresh", async () => {
+    vi.stubGlobal(
+      "fetch",
+      async () =>
+        new Response(JSON.stringify({ code: "invalid_grant", message: "expired", hint: null }), {
+          status: 401,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+    const failure = await new ConnectClient(credentials(-60_000))
+      .mintRelayUrl("mac-1")
+      .catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(RelayMintError);
+    expect((failure as RelayMintError).reason).toBe("signed_out");
+  });
+
+  it("says network when rein-connect cannot be reached and the token is spent", async () => {
+    vi.stubGlobal("fetch", async () => {
+      throw new TypeError("Failed to fetch");
+    });
+    const failure = await new ConnectClient(credentials(-60_000))
+      .mintRelayUrl("mac-1")
+      .catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(RelayMintError);
+    expect((failure as RelayMintError).reason).toBe("network");
+  });
+
+  it("still tries a token inside its stored safety margin when the refresh cannot be reached", async () => {
+    vi.stubGlobal("fetch", async () => {
+      throw new TypeError("Failed to fetch");
+    });
+    // `expires_at` is stored 30 s early, so 10 s past it the token is live.
+    const url = new URL(await new ConnectClient(credentials(-10_000)).mintRelayUrl("mac-1"));
+    expect(url.searchParams.get("access_token")).toBe(token("old-access"));
   });
 });
 
