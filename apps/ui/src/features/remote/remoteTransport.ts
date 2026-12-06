@@ -1,4 +1,4 @@
-import { remoteSessionKey, SecureTransport } from "@/lib/client/secure";
+import { RelayMintError, remoteSessionKey, SecureTransport } from "@/lib/client/secure";
 import type { TransportFactory } from "@/lib/client/types";
 
 import { pathsFor, readActiveRemote } from "./active";
@@ -8,9 +8,11 @@ import { machineAdmitted, noteMachineRefused } from "./switchGate";
 /**
  * Builds the secure transport for the machine selected in Settings → Hosts.
  *
- * The direct/tailnet addresses are static and come from `/v1/machines`; the
- * relay URL is minted fresh for every reconnect because its access token and
- * DPoP proof are short-lived.
+ * The direct/tailnet addresses come from `/v1/machines` and are read again on
+ * every re-dial (`latestPaths`), so a refresh that learns a new address is
+ * used without a reconnect. The relay URL is minted fresh for every attempt
+ * because its access token and DPoP proof are short-lived; a mint that fails
+ * says why (`RelayMintError`) instead of looking like "no route".
  */
 export function createRemoteTransportFactory(): TransportFactory {
   return (context) => {
@@ -22,6 +24,10 @@ export function createRemoteTransportFactory(): TransportFactory {
             machineId: active.machineId,
             paths: pathsFor(active),
             sessionKey: remoteSessionKey(active.machineId),
+            latestPaths: () => {
+              const current = readActiveRemote();
+              return current?.machineId === active.machineId ? pathsFor(current) : null;
+            },
           }
         : null,
       // A machine switched off for the account is never dialed, not even on
@@ -36,12 +42,18 @@ export function createRemoteTransportFactory(): TransportFactory {
       mintRelayUrl: async () => {
         const current = readActiveRemote();
         if (!current?.relay) return null;
+        let url: string | null;
         try {
-          return await mintRelayUrlFor(current.machineId);
-        } catch {
-          // A direct path may still be reachable while the relay is down.
-          return null;
+          url = await mintRelayUrlFor(current.machineId);
+        } catch (error) {
+          if (error instanceof RelayMintError) throw error;
+          // Signing the proof or reading credentials failed: treat it as
+          // unreachable, a direct path may still work.
+          throw new RelayMintError("network", error instanceof Error ? error.message : undefined);
         }
+        // No credentials on this device: the relay needs a sign-in.
+        if (url === null) throw new RelayMintError("signed_out");
+        return url;
       },
     });
   };

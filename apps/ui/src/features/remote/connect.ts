@@ -34,7 +34,7 @@ import {
   identity_public,
   pairing_sas,
 } from "@/gen/transport-wasm/rein_transport_wasm";
-import { ensureDeviceIdentity } from "@/lib/client/secure";
+import { ensureDeviceIdentity, RelayMintError } from "@/lib/client/secure";
 import { loadTransportWasm } from "@/lib/client/wasm";
 import { MACHINES_FILTER_HEADERS, machinesFilter, PROOF_HEADERS } from "@/lib/legacy";
 
@@ -127,6 +127,25 @@ export const DEVICE_REVOKED = "device_revoked";
 
 export function isDeviceRevoked(error: unknown): boolean {
   return (error as Partial<ConnectError> | null)?.code === DEVICE_REVOKED;
+}
+
+/** Refresh the access token this long before it expires when minting. */
+const RELAY_TOKEN_REFRESH_MARGIN_MS = 60_000;
+
+/** `expires_at` is stored this much before the token's real expiry. */
+const TOKEN_EXPIRY_SLACK_MS = 30_000;
+
+/**
+ * Whether rein-connect answered a refresh by refusing the session (an expired
+ * or revoked refresh token, `invalid_grant`), as opposed to not answering.
+ */
+function isSessionRefusal(error: unknown): boolean {
+  const status = (error as Partial<ConnectError> | null)?.status;
+  return status === 400 || status === 401 || status === 403;
+}
+
+function errorText(error: unknown): string | undefined {
+  return error instanceof Error ? error.message : undefined;
 }
 
 let deviceRevokedHandler: ((client: ConnectClient) => void) | null = null;
@@ -663,8 +682,35 @@ export class ConnectClient {
     return pairing_sas(base64UrlToHex(own.noisePublic), daemonNoiseKeyHex);
   }
 
-  /** Builds an authenticated relay WebSocket URL for one attempt. */
+  /**
+   * Builds an authenticated relay WebSocket URL for one attempt.
+   *
+   * The access token travels in the URL, so a token that is expired or about
+   * to expire is refreshed first: a reconnect after a long idle must not dial
+   * the relay with a token it will refuse. Throws {@link RelayMintError}:
+   * `signed_out` when the session is gone (revoked, refresh refused, signed
+   * out), `network` when rein-connect could not be reached and the token
+   * already expired.
+   */
   async mintRelayUrl(machineId: string): Promise<string> {
+    if (this.closed) throw new RelayMintError("signed_out");
+    if (Date.now() >= this.credentials.expires_at - RELAY_TOKEN_REFRESH_MARGIN_MS) {
+      try {
+        await this.refresh();
+      } catch (error) {
+        if (isDeviceRevoked(error)) {
+          this.revoked(error);
+          throw new RelayMintError("signed_out", errorText(error));
+        }
+        if (isSessionRefusal(error)) throw new RelayMintError("signed_out", errorText(error));
+        // rein-connect was not reachable. `expires_at` is stored 30 s early,
+        // so a token inside that margin is still worth one try.
+        if (Date.now() >= this.credentials.expires_at + TOKEN_EXPIRY_SLACK_MS) {
+          throw new RelayMintError("network", errorText(error));
+        }
+      }
+    }
+    if (this.closed) throw new RelayMintError("signed_out");
     const proof = await this.proof("GET", "/relay");
     const url = new URL(join(this.connectUrl, "/relay"));
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
