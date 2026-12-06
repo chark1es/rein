@@ -49,8 +49,6 @@
   },
   "pane": {
     "loading": "スレッドを読み込み中",
-    "connecting": "接続中…",
-    "connectingTo": "{{host}} に接続中…",
     "waitingFor": "{{host}} の {{harness}} を待っています…",
     "waitingNote": "スレッドはデーモン上にあります。まだ何も届いていません。最初のトークンが届くとこの枠が置き換わります。",
     "loadFailed": "このスレッドを読み込めませんでした",

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
+import { LoadingState, Skeleton, SkeletonFields } from "@/components/ui/skeleton";
 import { useHarnesses, useHarnessVersions } from "@/features/harnesses/harnessStore";
 import { LinearSettings } from "@/features/issues/LinearSettings";
 import {
@@ -47,11 +48,8 @@ function ModePicker({
 }
 
 /** The one-line description under the picker. */
-export function sourceControlSummary(
-  setting: SourceControlModelSetting | null | undefined,
-): string {
+export function sourceControlSummary(setting: SourceControlModelSetting): string {
   const t = i18n.getFixedT(null, "settings", "sourceControl.summary");
-  if (!setting) return t("reading");
   if (setting.mode === "off") return t("off");
   if (setting.mode === "coding_agent") {
     if (setting.harness === "claude_code") return t("claudeCode");
@@ -137,7 +135,13 @@ export function SourceControlSettings() {
       ) : null}
 
       {settingsLoading && !draft ? (
-        <p className="q-faint">{t("sourceControl.readingSetting")}</p>
+        // The Messages group's own shape: heading, summary, then the
+        // who-writes picker and the field under it.
+        <LoadingState label={t("sourceControl.readingSetting")} className="q-group">
+          <Skeleton width={96} height={12} className="mb-2.5" />
+          <Skeleton width="54%" height={10} className="mb-3" />
+          <SkeletonFields rows={2} />
+        </LoadingState>
       ) : null}
 
       {draft ? (

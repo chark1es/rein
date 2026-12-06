@@ -4,15 +4,17 @@ import { cn } from "@/lib/utils";
 /**
  * Placeholders for the Usage page while its first answer is on the way. Each
  * one takes the shape and size of what replaces it, so nothing jumps when the
- * numbers land. They are hidden from assistive tech; the page's own busy
- * state (the refresh button) speaks for them.
+ * numbers land. They are hidden from assistive tech and appear only after the
+ * shared 180 ms wait (`q-skel-wait`), so a fast answer never flashes. The page
+ * names the load once, through its own hidden status (ADR-072), rather than
+ * each region saying it again.
  */
 
 const STATS = ["tokens", "cost", "throughput", "first-token", "active", "runtime"];
 
 export function StatsSkeleton({ phone = false }: { phone?: boolean }) {
   return (
-    <div className="q-stats" style={{ marginBottom: phone ? 0 : 32 }} aria-hidden>
+    <div className="q-stats q-skel-wait" style={{ marginBottom: phone ? 0 : 32 }} aria-hidden>
       {(phone ? STATS.slice(0, 4) : STATS).map((key) => (
         <div className="q-stat" key={key}>
           <Skeleton className="h-2.5 w-16 rounded-sm" />
@@ -27,7 +29,7 @@ export function StatsSkeleton({ phone = false }: { phone?: boolean }) {
 /** The legend's three entries and the plot, at the chart's own height. */
 export function ChartSkeleton({ phone = false }: { phone?: boolean }) {
   return (
-    <div aria-hidden>
+    <div className="q-skel-wait" aria-hidden>
       <div className="q-legend">
         {["a", "b", "c"].map((key, index) => (
           <span key={key} className="inline-flex items-center gap-1.5">
@@ -44,7 +46,7 @@ export function ChartSkeleton({ phone = false }: { phone?: boolean }) {
 /** "Active vs idle": the heading, the split bar, both figures and the note. */
 export function ActiveIdleSkeleton() {
   return (
-    <div className="q-sec" style={{ margin: 0 }} aria-hidden>
+    <div className="q-sec q-skel-wait" style={{ margin: 0 }} aria-hidden>
       <div className="q-sec-h">
         <Skeleton className="h-3 w-24 rounded-sm" />
       </div>
@@ -83,7 +85,7 @@ export function BreakdownSkeleton({
     </td>
   );
   return (
-    <div className="q-sec" aria-hidden>
+    <div className="q-sec q-skel-wait" aria-hidden>
       {phone ? null : (
         <div className="q-sec-h">
           <Skeleton className="h-3 w-20 rounded-sm" />
@@ -133,7 +135,7 @@ export function BreakdownSkeleton({
 /** Limit hits: two rows of name and status, then the reset line. */
 export function LimitsSkeleton() {
   return (
-    <div className="q-list" aria-hidden>
+    <div className="q-list q-skel-wait" aria-hidden>
       {["a", "b"].map((key) => (
         <div className="q-li" key={key} style={{ display: "block", padding: "10px 0" }}>
           <div className="mb-2 flex justify-between">
@@ -150,7 +152,7 @@ export function LimitsSkeleton() {
 /** The reset history table's heading and three rows. */
 export function ResetsSkeleton() {
   return (
-    <div className="q-sec mt-6" aria-hidden>
+    <div className="q-sec q-skel-wait mt-6" aria-hidden>
       <div className="q-sec-h">
         <Skeleton className="h-3 w-28 rounded-sm" />
       </div>

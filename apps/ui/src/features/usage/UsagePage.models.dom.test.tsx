@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { UsagePrices, UsageReport, UsageTotals } from "@/gen";
@@ -454,6 +454,13 @@ describe("the Usage page while it loads", () => {
     const visible = document.body.cloneNode(true) as HTMLElement;
     for (const node of visible.querySelectorAll(".sr-only")) node.remove();
     expect(visible.textContent).not.toMatch(/Loading|Reading/);
-    expect(screen.getByRole("status").textContent).toBe("Loading usage");
+    // Every placeholder region waits the shared 180 ms before it shows.
+    const regions = [...document.querySelectorAll(".q-usage-tbl, .q-stats")].map((node) =>
+      node.closest(".q-skel-wait"),
+    );
+    expect(regions.every(Boolean)).toBe(true);
+    // The status is named after the same wait, so a fast answer says nothing.
+    expect(screen.getByRole("status").textContent).toBe("");
+    await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Loading usage"));
   });
 });

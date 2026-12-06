@@ -141,7 +141,6 @@
     }
   },
   "skills": {
-    "loadingRegistry": "スキルのレジストリを読み取っています…",
     "summaryShort_other": "{{installed, number}} 件インストール済み · harness {{count, number}} 件",
     "summary_other": "{{installed, number}} 件インストール済み · harness を {{count, number}} 件検出 · 好きな場所で利用可能",
     "findExisting": "既存のスキルを探す",

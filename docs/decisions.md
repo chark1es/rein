@@ -3997,6 +3997,27 @@ commits…", "Checking providers…"). The owner asked for skeletons and a clean
   button), because there is no content to stand in for; those buttons keep their label and
   add `aria-busy` or a spinning icon where they did not have one. "Load more" keeps its label
   and placeholder rows appear below the list while the next page loads.
+- **Follow-up sweep.** The surfaces the first pass skipped follow the same rules: the model
+  list's status line and picker, skill folder scans, the Skills summary, Source control, the
+  IDE diff, file and source chips, attachments, the thread header and stream, the terminal's
+  first prompt and the Usage placeholders. A second placeholder that sits beside an announced
+  one (a summary bar over a list, a header over the stream, Usage's regions) only waits
+  (`q-skel-wait` on a wrapper, never on the pulsing bar, whose animation it would replace)
+  and does not announce again. Kept as words: an IDE search the person ran (the orb in the
+  field is its progress, and placeholder rows would promise matches that may not exist),
+  "Fetching the remote…" after Start, upload percentages, connection states ("Connecting…"
+  in the hosts menu), and the reasons in a disabled button's tooltip ("Detecting
+  harnesses…", "Reading git status…"), which explain the button rather than stand in for
+  content.
+- **A placeholder only stands in for what is not known yet.** A value already chosen or a list
+  already on screen stays visible, disabled while it refreshes (the IDE's base-branch and
+  commit chips keep their choice through a reload; a chosen commit with no list is named by
+  its short sha).
+- **One fill on every surface.** A bar is the foreground at 9% over whatever is under it, not
+  the opaque `--fill`, which matched the dark dialog surface almost exactly (1.01:1 at the
+  pulse's dimmest frame). Measured at that frame it is about 1.10–1.13:1 on the page, the
+  sidebar, sunk wells and dialogs in both themes; a test in `skeleton.test.tsx` recomputes this
+  from the tokens and fails below 1.09:1.
 
 Rejected: a JS `useDelayedFlag` hook per region (state and timers in every page for what CSS
 does alone); a shimmer gradient (DESIGN.md allows only the opacity pulse); one generic block

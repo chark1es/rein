@@ -448,7 +448,6 @@
     "instructionsLabel": "コミットとプルリクエストのメッセージ用カスタム指示",
     "instructionsPlaceholder": "例：命令形で書き、ユーザーに見える変更に触れる。",
     "summary": {
-      "reading": "メッセージモデルを読み込み中…",
       "off": "コミットとプルリクエストの文章はあなたが書きます。",
       "claudeCode": "メッセージは Claude Code が書きます。",
       "codex": "Codex はメッセージには使われません。Claude Code かテキスト生成を選んでください。",

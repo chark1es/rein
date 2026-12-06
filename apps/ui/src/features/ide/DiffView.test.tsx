@@ -5,6 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { FsDiff, FsDiffFiles, ThreadId } from "@/gen";
 
+import { expectSkeletonLoad } from "@/test/loading";
+
 import { DiffView, LINE_PAGE } from "./DiffView";
 import { addReviewComment, listReviewComments, resetReviewComments } from "./reviewComments";
 
@@ -746,5 +748,23 @@ describe("diff review", () => {
       }),
     );
     expect(screen.queryByText(/was old-b.txt/)).toBeNull();
+  });
+});
+
+describe("DiffView while it loads", () => {
+  afterEach(cleanup);
+
+  it("draws hunk lines in place of a loading sentence", async () => {
+    render(view({ diff: null, loading: true }));
+    await expectSkeletonLoad("Loading diff");
+    expect(document.querySelector(".q-hunk-skel .q-hunk-skel-line")).not.toBeNull();
+    // Head has no file list, so none is drawn.
+    expect(document.querySelector(".q-diff-files")).toBeNull();
+  });
+
+  it("draws the file list and lines while a branch's files are listed", async () => {
+    render(view({ diff: null, source: "branch", filesLoading: true }));
+    await expectSkeletonLoad("Loading changed files");
+    expect(document.querySelectorAll(".q-diff-files .q-diff-file").length).toBeGreaterThan(2);
   });
 });

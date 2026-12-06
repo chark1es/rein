@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
-import { Skeleton } from "@/components/ui/skeleton";
+import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import type { AccountLimitsInterval, AutoResumePolicy } from "@/gen";
 import { errorWords } from "@/lib/client/errors";
@@ -44,7 +44,7 @@ const INTERVALS: AccountLimitsInterval[] = ["off", "one_minute", "five_minutes",
  * and says why.
  */
 function AccountLimitsCheck() {
-  const { t } = useTranslation("settings");
+  const { t } = useTranslation(["settings", "common"]);
   const settings = useUsage((state) => state.accountLimitsSettings);
   const saving = useUsage((state) => state.accountLimitsSettingsSaving);
   const error = useUsage((state) => state.accountLimitsSettingsError);
@@ -84,7 +84,9 @@ function AccountLimitsCheck() {
               }}
             />
           ) : (
-            <Skeleton className="h-8 w-36 rounded-md" />
+            <LoadingState label={t("common:loading")}>
+              <Skeleton className="h-8 w-36 rounded-md" />
+            </LoadingState>
           )}
         </div>
       </div>
@@ -117,8 +119,10 @@ export function AutoResumeSettings() {
     return (
       <div className="q-form">
         <h1>{t("resume.title")}</h1>
-        <Skeleton className="h-3 w-60 rounded-sm" />
-        <Skeleton className="mt-4 h-30 rounded-md" />
+        <LoadingState label={t("common:loading")}>
+          <Skeleton className="h-3 w-60 rounded-sm" />
+          <Skeleton className="mt-4 h-30 rounded-md" />
+        </LoadingState>
       </div>
     );
   }

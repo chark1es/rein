@@ -382,7 +382,7 @@ describe("ThreadControls", () => {
     expect(mock.actions.setThreadModel).toHaveBeenCalledWith("th_1", "my-alias");
   });
 
-  it("shows placeholder rows while another provider's first list is read", () => {
+  it("shows placeholder rows while another provider's first list is read", async () => {
     resetModelStoreForTests();
     mock.loaded = true;
     mock.rows = [
@@ -396,7 +396,15 @@ describe("ThreadControls", () => {
         name: "OpenCode",
       }),
     );
-    expect(screen.getByRole("status", { name: "Reading OpenCode models" })).toBeTruthy();
+    const listbox = screen.getByRole("dialog");
+    expect(listbox.querySelector('[aria-busy="true"] [data-slot="skeleton"]')).not.toBeNull();
+    await waitFor(() =>
+      expect(
+        screen
+          .getAllByRole("status")
+          .some((node) => node.textContent === "Reading OpenCode models"),
+      ).toBe(true),
+    );
     expect(screen.queryByText(/Detecting/)).toBeNull();
   });
 

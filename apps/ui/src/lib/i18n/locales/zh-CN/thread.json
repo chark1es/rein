@@ -49,8 +49,6 @@
   },
   "pane": {
     "loading": "正在加载对话",
-    "connecting": "正在连接…",
-    "connectingTo": "正在连接 {{host}}…",
     "waitingFor": "正在等待 {{host}} 上的 {{harness}}…",
     "waitingNote": "该对话已在守护进程上创建，但还没有任何输出；第一个 token 会替换这个轮廓。",
     "loadFailed": "无法加载此对话",

@@ -457,7 +457,6 @@
     "instructionsLabel": "Custom instructions for commit and pull request messages",
     "instructionsPlaceholder": "For example: use the imperative mood, and mention the user-visible change.",
     "summary": {
-      "reading": "Reading the message model…",
       "off": "Commit and pull request text is written by you.",
       "claudeCode": "Messages are written by Claude Code.",
       "codex": "Codex is not used for messages; pick Claude Code or a text generator.",

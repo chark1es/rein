@@ -448,7 +448,6 @@
     "instructionsLabel": "提交和拉取请求信息的自定义指令",
     "instructionsPlaceholder": "例如：使用祈使语气，并说明用户可见的变化。",
     "summary": {
-      "reading": "正在读取信息模型…",
       "off": "提交和拉取请求文本由你撰写。",
       "claudeCode": "信息由 Claude Code 撰写。",
       "codex": "Codex 不用于撰写信息；请选择 Claude Code 或文本生成器。",

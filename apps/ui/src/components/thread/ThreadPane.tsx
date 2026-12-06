@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import { AgentGlyph } from "@/components/agent/AgentGlyph";
 import { PhonePanelSheet } from "@/components/panel/PhonePanelSheet";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { Skeleton } from "@/components/ui/skeleton";
 import { toastClearance } from "@/components/ui/sonner";
 import { TerminalPanel } from "@/features/terminal/TerminalPanel";
 import { AutoResumeCards } from "@/features/usage/AutoResumeCard";
@@ -38,16 +39,19 @@ import { ThreadContextBar } from "./ThreadContextBar";
 import { ThreadHeader } from "./ThreadHeader";
 import { ThreadStream, ThreadStreamSkeleton } from "./ThreadStream";
 
-function HeaderSkeleton({ hostName }: { hostName?: string | undefined }) {
-  const { t } = useTranslation("thread");
+/**
+ * The header while the thread is first read: bars for the title, the meta
+ * line and the state on the right. The stream below announces the load.
+ */
+function HeaderSkeleton() {
   return (
     <header className="q-th-head">
-      <div className="q-th-titles">
-        <div className="q-skel mb-2 h-3 w-60" />
-        <div className="q-skel h-2.5 w-90 max-w-full" />
+      <div className="q-th-titles q-skel-wait">
+        <Skeleton height={12} className="mb-2 w-60" />
+        <Skeleton height={10} className="w-90 max-w-full" />
       </div>
-      <div className="q-th-state q-faint" style={{ fontWeight: 400 }}>
-        {hostName ? t("pane.connectingTo", { host: hostName }) : t("pane.connecting")}
+      <div className="q-th-state q-skel-wait">
+        <Skeleton width={72} height={10} />
       </div>
     </header>
   );
@@ -97,7 +101,6 @@ function WaitingForTurn({
 export function ThreadPane({ threadId }: { threadId: string }) {
   const { t } = useTranslation(["thread", "common"]);
   const summary = useApp((state) => state.threads[threadId]);
-  const hosts = useApp((state) => state.hosts);
   const host = useApp((state) => state.hosts[summary?.host ?? ""]);
   const log = useApp((state) => state.logs[threadId]);
   const queued = useApp((state) => state.queues[threadId]?.queued);
@@ -174,12 +177,13 @@ export function ThreadPane({ threadId }: { threadId: string }) {
 
   if (!summary && !log && !threadError) {
     return (
-      <main className="q-main" aria-busy="true" aria-label={t("pane.loading")}>
-        <HeaderSkeleton hostName={Object.values(hosts)[0]?.name} />
+      // Not `aria-busy` itself: the stream's hidden status sits inside it.
+      <main className="q-main" aria-label={t("pane.loading")}>
+        <HeaderSkeleton />
         <ThreadStreamSkeleton />
         <div className="q-dock">
-          <div className="q-col">
-            <div className="q-skel" style={{ height: 84, borderRadius: 12, opacity: 0.6 }} />
+          <div className="q-col q-skel-wait" aria-hidden>
+            <Skeleton shape="block" height={84} style={{ borderRadius: 12, opacity: 0.6 }} />
           </div>
         </div>
       </main>
