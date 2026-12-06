@@ -344,6 +344,43 @@ describe("minting a relay URL", () => {
     expect((failure as RelayMintError).reason).toBe("signed_out");
   });
 
+  it("says network, not signed out, when a refresh fails for any other reason", async () => {
+    for (const [status, code] of [
+      [502, "bad_gateway"],
+      [503, "unavailable"],
+      [429, "rate_limited"],
+      [401, "token_expired"],
+    ] as const) {
+      vi.stubGlobal(
+        "fetch",
+        async () =>
+          new Response(JSON.stringify({ code, message: "nope", hint: null }), {
+            status,
+            headers: { "content-type": "application/json" },
+          }),
+      );
+      const failure = await new ConnectClient(credentials(-60_000))
+        .mintRelayUrl("mac-1")
+        .catch((error: unknown) => error);
+      expect((failure as RelayMintError).reason, `${status} ${code}`).toBe("network");
+    }
+  });
+
+  it("says signed out for an invalid token too", async () => {
+    vi.stubGlobal(
+      "fetch",
+      async () =>
+        new Response(JSON.stringify({ code: "invalid_token", message: "bad", hint: null }), {
+          status: 401,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+    const failure = await new ConnectClient(credentials(-60_000))
+      .mintRelayUrl("mac-1")
+      .catch((error: unknown) => error);
+    expect((failure as RelayMintError).reason).toBe("signed_out");
+  });
+
   it("says network when rein-connect cannot be reached and the token is spent", async () => {
     vi.stubGlobal("fetch", async () => {
       throw new TypeError("Failed to fetch");

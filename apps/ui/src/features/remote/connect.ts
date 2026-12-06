@@ -136,12 +136,16 @@ const RELAY_TOKEN_REFRESH_MARGIN_MS = 60_000;
 const TOKEN_EXPIRY_SLACK_MS = 30_000;
 
 /**
- * Whether rein-connect answered a refresh by refusing the session (an expired
- * or revoked refresh token, `invalid_grant`), as opposed to not answering.
+ * Codes with which rein-connect refuses a refresh for good: the refresh token
+ * is expired, rotated away or revoked. Only these mean "signed out"; any other
+ * failure (a 5xx, a proxy's 502, a rate limit, no answer) is transient.
  */
+const SESSION_REFUSAL_CODES = new Set(["invalid_grant", "invalid_token"]);
+
+/** Whether rein-connect refused the session itself, as opposed to failing. */
 function isSessionRefusal(error: unknown): boolean {
-  const status = (error as Partial<ConnectError> | null)?.status;
-  return status === 400 || status === 401 || status === 403;
+  const code = (error as Partial<ConnectError> | null)?.code;
+  return code !== undefined && SESSION_REFUSAL_CODES.has(code);
 }
 
 function errorText(error: unknown): string | undefined {
