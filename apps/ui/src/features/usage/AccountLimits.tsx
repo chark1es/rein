@@ -1,6 +1,7 @@
 import { Fragment } from "react";
 import { useTranslation } from "react-i18next";
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
+import { Skeleton } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
 import type {
   AccountLimit,
@@ -651,14 +652,14 @@ function AccountLimitsSkeleton({ phone }: { phone: boolean }) {
   const accounts = ["a", "b"].map((key) => (
     <div className="q-acct" key={key}>
       <div className="q-acct-h">
-        <div className="q-skel rounded-full" style={{ width: 16, height: 16 }} />
-        <div className="q-skel" style={{ width: 180, height: 10 }} />
+        <Skeleton className="size-4 rounded-full" />
+        <Skeleton className="h-2.5 w-45 rounded-sm" />
       </div>
       <div className="q-lw-list">
         {["1", "2"].map((row) => (
           <div className="q-lw" key={row}>
-            <div className="q-skel q-lw-n" style={{ width: 64, height: 8 }} />
-            <div className="q-skel" style={{ height: 6 }} />
+            <Skeleton className="q-lw-n h-2 w-16 rounded-sm" />
+            <Skeleton className="h-1.5 rounded-sm" />
           </div>
         ))}
       </div>
@@ -670,7 +671,7 @@ function AccountLimitsSkeleton({ phone }: { phone: boolean }) {
     </div>
   ) : (
     <div className="q-sec" aria-hidden>
-      <div className="q-skel mb-3" style={{ width: 120, height: 12 }} />
+      <Skeleton className="mb-3 h-3 w-30 rounded-sm" />
       <div className="q-list q-acct-list">{accounts}</div>
     </div>
   );

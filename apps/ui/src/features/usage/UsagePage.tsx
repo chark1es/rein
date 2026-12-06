@@ -24,6 +24,7 @@ import { navigate, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 
 import { AccountLimits, AccountLimitsChecked, AccountLimitsRemoteNote } from "./AccountLimits";
+import { HiddenModelsNote, ModelRowMenu } from "./ModelControls";
 import {
   bucketLabel,
   bucketTotal,
@@ -40,9 +41,19 @@ import {
 import { UsageLineChart } from "./UsageLineChart";
 import { UsagePricesDialog } from "./UsagePrices";
 import {
+  ActiveIdleSkeleton,
+  BreakdownSkeleton,
+  ChartSkeleton,
+  LimitsSkeleton,
+  ResetsSkeleton,
+  StatsSkeleton,
+} from "./UsageSkeletons";
+import {
   type ChartMetric,
+  canHideModels,
   type GroupKey,
   getUsageState,
+  hiddenModels,
   loadAccountLimitsIfStale,
   loadPrices,
   loadUsage,
@@ -72,8 +83,6 @@ const GROUPS: GroupKey[] = ["harness", "model"];
 const METRICS: ChartMetric[] = ["tokens", "cost"];
 
 const VIEWS: UsageView[] = ["activity", "limits"];
-
-const SKELETON_STATS = ["tokens", "cost", "throughput", "first-token", "active", "runtime"];
 
 function Spark({ values }: { values: number[] }) {
   if (values.length < 2) return null;
@@ -203,8 +212,11 @@ function ViewSwitch({ compact = false }: { compact?: boolean }) {
 function RefreshButton() {
   const { t } = useTranslation("usage");
   const view = useUsage((state) => state.query.view);
+  // Activity is busy while its report or the hidden list it waits on is read.
   const busy = useUsage((state) =>
-    state.query.view === "limits" ? state.accountLimitsLoading : state.reportLoading,
+    state.query.view === "limits"
+      ? state.accountLimitsLoading
+      : state.reportLoading || state.pricesLoading,
   );
   const label = view === "limits" ? t("accountLimits.refresh") : t("refresh");
   return (
@@ -309,11 +321,8 @@ function SeriesTable({ report, metric }: { report: UsageReport; metric: ChartMet
       </thead>
       <tbody>
         {report.buckets.map((point, index) => {
-          const rowTotal = report.series.reduce(
-            (sum, series) =>
-              sum + (series.points[index] ? bucketTotal(series.points[index], metric) : 0),
-            0,
-          );
+          // The bucket's whole total: a hidden model still counts in it.
+          const rowTotal = bucketTotal(point, metric);
           return (
             <tr key={point.start} className="hov">
               <td>{bucketLabel(point, report.bucket)}</td>
@@ -385,20 +394,36 @@ function Breakdown({
   phone?: boolean;
 }) {
   const { t } = useTranslation("usage");
-  const groupBy = useUsage((state) => state.query.groupBy);
+  // The grouping of the report on screen, not the one asked for: while a
+  // switch to "By model" loads, harness rows never get model actions.
+  const groupBy: GroupKey = report.group_by === "model" ? "model" : "harness";
   const metric = useUsage((state) => state.query.metric);
-  const overrides = useUsage((state) => state.prices?.overrides);
+  const prices = useUsage((state) => state.prices);
+  const overrides = prices?.overrides;
+  const hidden = useHiddenModels();
+  const canHide = canHideModels(prices);
+  const byModel = groupBy === "model";
   // Any model the ledger names can be priced, including one first seen after
   // the prices were read; "unknown" stands for rows with no model at all,
   // which no price would match.
   const priceable = (key: string) => key !== "unknown";
-  // Largest first by what the chart shows, so the table reads as its legend.
-  const order = new Map(report.series.map((series, index) => [series.key, index]));
-  const groups = [...report.groups].sort(
+  // Largest first by what the chart shows, so the table reads as its legend;
+  // each row takes its series' colour from the series the chart draws.
+  const order = new Map(
+    visibleReport(report, hidden).series.map((series, index) => [series.key, index]),
+  );
+  const sorted = [...report.groups].sort(
     (a, b) =>
       totalsValue(b.totals, metric) - totalsValue(a.totals, metric) || a.key.localeCompare(b.key),
   );
-  const whole = groups.reduce((sum, group) => sum + totalsValue(group.totals, metric), 0);
+  // Shares stay of the whole: a hidden model still counts in the totals.
+  const whole = sorted.reduce((sum, group) => sum + totalsValue(group.totals, metric), 0);
+  const groups = byModel ? sorted.filter((group) => !hidden.has(group.key.trim())) : sorted;
+  // A row menu when any row can have one: its price, or whether it is listed.
+  // A row offers a price change only to a device that may make one; the
+  // header's Prices button still opens the editor to read them.
+  const editRow = prices?.editable ? onEditPrices : null;
+  const menus = byModel && (editRow !== null || canHide);
   return (
     <div className="q-sec">
       <div className={cn("q-sec-h", phone && "justify-end")}>
@@ -417,11 +442,13 @@ function Breakdown({
         ) : null}
       </div>
       {groups.length === 0 ? (
-        <p className="q-faint" style={{ margin: 0, fontSize: 13 }}>
-          {t("breakdown.empty")}
-        </p>
+        sorted.length === 0 ? (
+          <p className="q-faint" style={{ margin: 0, fontSize: 13 }}>
+            {t("breakdown.empty")}
+          </p>
+        ) : null
       ) : (
-        <table className="q-tbl q-usage-tbl">
+        <table className={cn("q-tbl q-usage-tbl", menus && "has-menu")}>
           <thead>
             <tr>
               <th>{t(`breakdown.${groupBy}`)}</th>
@@ -431,14 +458,17 @@ function Breakdown({
               <th className="r opt">{t("breakdown.ttft")}</th>
               <th className="r">{t("breakdown.runs")}</th>
               <th className="r opt">{t("breakdown.active")}</th>
+              {menus ? (
+                <th className="q-usage-act">
+                  <span className="sr-only">{t("rowMenu.column")}</span>
+                </th>
+              ) : null}
             </tr>
           </thead>
           <tbody>
             {groups.map((group: UsageGroup, index) => {
               const custom =
-                groupBy === "model" &&
-                overrides !== undefined &&
-                Object.hasOwn(overrides, group.key);
+                byModel && overrides !== undefined && Object.hasOwn(overrides, group.key);
               return (
                 <tr key={group.key} className="hov">
                   <td>
@@ -454,13 +484,13 @@ function Breakdown({
                     {formatTokens(group.totals.input_tokens + group.totals.output_tokens)}
                   </td>
                   <td className="r num" data-label={t("breakdown.cost")}>
-                    {groupBy === "model" && onEditPrices && priceable(group.key) ? (
+                    {groupBy === "model" && editRow && priceable(group.key) ? (
                       <button
                         type="button"
                         className={cn("q-usage-cost", group.totals.cost_micros <= 0 && "q-faint")}
                         aria-label={t("prices.editFor", { model: group.key })}
                         title={t("prices.editFor", { model: group.key })}
-                        onClick={() => onEditPrices(group.key)}
+                        onClick={() => editRow(group.key)}
                       >
                         {formatCost(group.totals.cost_micros)}
                       </button>
@@ -482,14 +512,49 @@ function Breakdown({
                   <td className="r num sub opt" data-label={t("breakdown.active")}>
                     {formatSpan(group.totals.active_ms)}
                   </td>
+                  {menus ? (
+                    <td className="q-usage-act">
+                      {priceable(group.key) ? (
+                        <ModelRowMenu
+                          model={group.key}
+                          custom={custom}
+                          onEditPrice={editRow}
+                          canHide={canHide}
+                        />
+                      ) : null}
+                    </td>
+                  ) : null}
                 </tr>
               );
             })}
           </tbody>
         </table>
       )}
+      {byModel ? <HiddenModelsNote hidden={[...hidden].sort()} canShow={canHide} /> : null}
     </div>
   );
+}
+
+/** Hidden models as the page shows them: confirmed, with changes on their way. */
+function useHiddenModels(): ReadonlySet<string> {
+  const prices = useUsage((state) => state.prices);
+  const pending = useUsage((state) => state.hiddenPending);
+  return useMemo(() => hiddenModels(prices, pending), [prices, pending]);
+}
+
+/**
+ * The report as the chart draws it: a series per hidden model is left out
+ * when the chart is split by model. Totals keep them. Series colours follow
+ * this report's order, so the chart, its legend and the table agree.
+ */
+export function visibleReport(report: UsageReport, hidden: ReadonlySet<string>): UsageReport {
+  if (report.series_group_by !== "model" || hidden.size === 0) return report;
+  return { ...report, series: report.series.filter((series) => !hidden.has(series.key.trim())) };
+}
+
+function useVisibleReport(report: UsageReport | null): UsageReport | null {
+  const hidden = useHiddenModels();
+  return useMemo(() => (report ? visibleReport(report, hidden) : null), [report, hidden]);
 }
 
 /**
@@ -560,15 +625,7 @@ function LimitsPanel() {
   const limits = useUsage((state) => state.limits);
   const loading = useUsage((state) => state.limitsLoading);
   const error = useUsage((state) => state.limitsError);
-  if (loading && !limits) {
-    return (
-      <div className="grid gap-2.5">
-        <div className="q-skel" style={{ height: 10, width: "72%" }} />
-        <div className="q-skel h-1.5" />
-        <div className="q-skel" style={{ height: 10, width: "54%" }} />
-      </div>
-    );
-  }
+  if (loading && !limits) return <LimitsSkeleton />;
   if (error && !limits) {
     return (
       <p className="q-faint" style={{ fontSize: 12, margin: 0 }}>
@@ -596,9 +653,7 @@ function ResetHistory() {
   const { t } = useTranslation("usage");
   const resets = useUsage((state) => state.resets);
   const loading = useUsage((state) => state.resetsLoading);
-  if (loading && !resets) {
-    return <div className="q-skel" style={{ height: 10, width: "60%" }} />;
-  }
+  if (loading && !resets) return <ResetsSkeleton />;
   if (!resets || resets.history.length === 0) return null;
   return (
     <div className="q-sec mt-6">
@@ -654,19 +709,7 @@ function Stats({ report, phone = false }: { report: UsageReport | null; phone?: 
   const { t } = useTranslation("usage");
   const running = useRunning(report);
   const marginBottom = phone ? 0 : 32;
-  if (!report) {
-    return (
-      <div className="q-stats" style={{ marginBottom }} aria-hidden>
-        {(phone ? SKELETON_STATS.slice(0, 4) : SKELETON_STATS).map((key) => (
-          <div className="q-stat" key={key}>
-            <div className="q-skel" style={{ height: 9, width: 64 }} />
-            <div className="q-skel h-4.5 w-21.5 mt-2.5" />
-            <div className="q-skel h-2 w-12 mt-2" />
-          </div>
-        ))}
-      </div>
-    );
-  }
+  if (!report) return <StatsSkeleton phone={phone} />;
   const totals = report.totals;
   const spark = (pick: (point: UsageTotals) => number) =>
     report.buckets.map((point) => pick(point.totals));
@@ -779,6 +822,20 @@ function LimitHits() {
   );
 }
 
+/**
+ * Says, to assistive tech only, that the Activity view is still being read:
+ * its placeholders are hidden from it. Kept outside the placeholders so the
+ * status is announced when it changes.
+ */
+function LoadingStatus({ loading }: { loading: boolean }) {
+  const { t } = useTranslation("usage");
+  return (
+    <span className="sr-only" role="status">
+      {loading ? t("loadingStatus") : ""}
+    </span>
+  );
+}
+
 function OfflineNote() {
   const { t } = useTranslation(["usage", "common"]);
   const status = useApp((state) => state.connection.status);
@@ -799,11 +856,24 @@ function OfflineNote() {
   );
 }
 
-function EmptyOrError({ report }: { report: UsageReport | null }) {
+function EmptyOrError({
+  report,
+  phone = false,
+  waiting = false,
+}: {
+  report: UsageReport | null;
+  phone?: boolean;
+  /** The report is here but which models are hidden is not known yet. */
+  waiting?: boolean;
+}) {
   const { t } = useTranslation(["usage", "common"]);
   const loading = useUsage((state) => state.reportLoading);
   const error = useUsage((state) => state.reportError);
-  if (error && !report) {
+  // Before the first read (still connecting) the chart is drawn as a placeholder too.
+  const connecting = useApp((state) => state.connection.status !== "online");
+  // A read that failed while placeholders wait on it (the first read, or a
+  // grouping switch whose report never came) says so instead of loading forever.
+  if (error && !loading && (!report || waiting)) {
     return (
       <div className="q-empty" style={{ padding: "28px 0" }}>
         <p className="m-0">{error.message}</p>
@@ -816,30 +886,53 @@ function EmptyOrError({ report }: { report: UsageReport | null }) {
       </div>
     );
   }
-  if (!report && loading) {
-    return (
-      <div className="q-sec">
-        <div className="q-skel h-55" />
-      </div>
-    );
-  }
+  if (waiting || (!report && (loading || connecting))) return <ChartSkeleton phone={phone} />;
   return null;
+}
+
+/** Every model in the chart is hidden: say so instead of drawing an empty plot. */
+function AllHidden() {
+  const { t } = useTranslation("usage");
+  return (
+    <p className="q-empty q-faint" style={{ padding: "28px 0", margin: 0 }}>
+      {t("chart.allHidden")}
+    </p>
+  );
 }
 
 export function UsagePage() {
   const { t } = useTranslation("usage");
   const isPhone = useIsPhone();
   const view = useUsage((state) => state.query.view);
+  const connection = useApp((state) => state.connection.status);
   const report = useUsage((state) => state.report);
+  const reportLoading = useUsage((state) => state.reportLoading);
+  const reportError = useUsage((state) => state.reportError);
+  // The first read has not answered: the layout is drawn as placeholders.
+  const firstLoad = !report && !reportError && (reportLoading || connection !== "online");
   const tableView = useUsage((state) => state.query.tableView);
   const metric = useUsage((state) => state.query.metric);
   const groupBy = useUsage((state) => state.query.groupBy);
+  const prices = useUsage((state) => state.prices);
+  const pricesLoading = useUsage((state) => state.pricesLoading);
+  const pricesError = useUsage((state) => state.pricesError);
+  // Which models are hidden is known once the prices are read, or cannot be
+  // (an older daemon, a failed read). Until then a view split by model
+  // waits on placeholders, so a hidden model never flashes in and out.
+  const visibilityKnown = prices !== null || pricesError !== null;
+  // A grouping switch shows placeholders until its report lands, and a view
+  // split by model waits for the hidden list.
+  const regrouping = report !== null && report.group_by !== groupBy;
+  const waiting = report !== null && (regrouping || (groupBy === "model" && !visibilityKnown));
+  const visible = useVisibleReport(report);
+  const shown = waiting ? null : visible;
+  const allHidden =
+    shown !== null && shown.series.length === 0 && report !== null && report.series.length > 0;
   const scope = useUsage((state) => state.query.scope);
   const scopeId = useUsage((state) => state.query.scopeId);
   const thread = useApp((state) =>
     state.ui.selectedThreadId ? state.threads[state.ui.selectedThreadId] : undefined,
   );
-  const connection = useApp((state) => state.connection.status);
   const accountLimitsLoading = useUsage((state) => state.accountLimitsLoading);
   const pricesUnsupported = useUsage((state) => state.pricesUnsupported);
   // The price editor, and the model it was opened for.
@@ -862,6 +955,14 @@ export function UsagePage() {
   }, [connection]);
 
   useEffect(() => usagePageOpened(), []);
+
+  // The report answered and no prices read is under way or done (a machine
+  // switch forgot them): ask, so a view split by model does not wait forever.
+  useEffect(() => {
+    if (connection === "online" && report && prices === null && !pricesLoading && !pricesError) {
+      void loadPrices();
+    }
+  }, [connection, report, prices, pricesLoading, pricesError]);
 
   useEffect(() => {
     if (scope === "global") return;
@@ -916,6 +1017,7 @@ export function UsagePage() {
           )}
           {limits ? <AccountLimitsRemoteNote phone /> : null}
           <OfflineNote />
+          {limits ? null : <LoadingStatus loading={firstLoad || waiting} />}
           {limits ? (
             <>
               <AccountLimits phone />
@@ -934,13 +1036,18 @@ export function UsagePage() {
                   <GroupPicker />
                   <MetricPicker />
                 </div>
-                {report ? <UsageLineChart report={report} metric={metric} /> : null}
-                {report ? <Legend report={report} /> : null}
-                {!report ? <EmptyOrError report={report} /> : null}
+                {shown && allHidden ? <AllHidden /> : null}
+                {shown && !allHidden ? <UsageLineChart report={shown} metric={metric} /> : null}
+                {shown && !allHidden ? <Legend report={shown} /> : null}
+                {!shown ? <EmptyOrError report={report} waiting={waiting} phone /> : null}
               </div>
               <div className="q-ph-gh">{t(`breakdown.title.${groupBy}`)}</div>
               <div className="q-ph-group pt-1 px-4 pb-3">
-                <Breakdown report={report ?? emptyReport()} onEditPrices={editPrices} phone />
+                {firstLoad || waiting ? (
+                  <BreakdownSkeleton phone menu={groupBy === "model"} />
+                ) : (
+                  <Breakdown report={report ?? emptyReport()} onEditPrices={editPrices} phone />
+                )}
               </div>
             </>
           )}
@@ -967,6 +1074,7 @@ export function UsagePage() {
             {limits ? <AccountLimitsChecked /> : context}
           </p>
           <OfflineNote />
+          {limits ? null : <LoadingStatus loading={firstLoad || waiting} />}
           {limits ? (
             <>
               <AccountLimits />
@@ -1004,29 +1112,33 @@ export function UsagePage() {
                     <GroupPicker />
                     <MetricPicker />
                   </div>
-                  {report ? (
+                  {/* The table keeps its day and total columns with every model hidden. */}
+                  {shown && allHidden && !tableView ? <AllHidden /> : null}
+                  {shown && (!allHidden || tableView) ? (
                     <>
-                      <Legend report={report} />
+                      {allHidden ? null : <Legend report={shown} />}
                       {tableView ? (
-                        <SeriesTable report={report} metric={metric} />
+                        <SeriesTable report={shown} metric={metric} />
                       ) : (
-                        <UsageLineChart report={report} metric={metric} />
+                        <UsageLineChart report={shown} metric={metric} />
                       )}
                     </>
                   ) : null}
-                  <EmptyOrError report={report} />
+                  <EmptyOrError report={report} waiting={waiting} />
                 </div>
 
                 {report ? (
                   <ActiveIdle report={report} />
-                ) : (
-                  <div className="q-sec" style={{ margin: 0 }}>
-                    <div className="q-skel h-45" />
-                  </div>
-                )}
+                ) : firstLoad ? (
+                  <ActiveIdleSkeleton />
+                ) : null}
               </div>
 
-              {report ? <Breakdown report={report} onEditPrices={editPrices} /> : null}
+              {report && !waiting ? (
+                <Breakdown report={report} onEditPrices={editPrices} />
+              ) : firstLoad || waiting ? (
+                <BreakdownSkeleton menu={groupBy === "model"} />
+              ) : null}
               <p className="q-usage-foot-note q-faint">
                 <ClockIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
                 <span>{t("footnote")}</span>
@@ -1042,10 +1154,9 @@ export function UsagePage() {
 
 function startPage(): void {
   if (getUsageState().query.scope !== "global" && !selectedThread()) setScope("global");
-  refreshUsage();
-  // Which models have a custom price, for the "By model" table; an older
+  // Also reads which models have a custom price or are hidden; an older
   // daemon says it keeps none and the editor is not offered.
-  void loadPrices();
+  refreshUsage();
   if (getUsageState().query.view === "limits") loadAccountLimitsIfStale();
 }
 

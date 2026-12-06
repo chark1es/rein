@@ -1,6 +1,7 @@
 {
   "title": "用量",
   "refresh": "刷新用量",
+  "loadingStatus": "正在加载用量",
   "allThreads": "所有机器上的全部对话",
   "scope": {
     "label": "范围",
@@ -57,6 +58,7 @@
     "viewTable": "以表格查看",
     "viewChart": "以图表查看",
     "empty": "此时间范围内还没有计量的回合。",
+    "allHidden": "此图表中的模型均已隐藏。它们仍计入合计。",
     "lineLabel": "用量随时间的变化；用方向键逐点查看",
     "pointReadout": "{{label}}：{{values}}",
     "pointValue": "{{name}} {{value}}",
@@ -97,6 +99,26 @@
     "active": "活跃",
     "customPrice": "自定义价格"
   },
+  "rowMenu": {
+    "label": "{{model}} 的操作",
+    "column": "操作",
+    "setPrice": "设置自定义价格…",
+    "editPrice": "编辑自定义价格…",
+    "hide": "在用量中隐藏"
+  },
+  "hidden": {
+    "count_other": "{{count, number}} 个隐藏的模型",
+    "counted": "仍计入合计",
+    "toastBody": "其回合仍计入合计。",
+    "menuTitle": "在用量中隐藏",
+    "showOne": "在用量中显示 {{model}}",
+    "showAll": "全部显示",
+    "hidden": "已隐藏 {{model}}",
+    "hiddenMany_other": "已隐藏 {{count, number}} 个模型",
+    "undo": "撤销",
+    "hideFailed": "无法隐藏该模型",
+    "showFailed": "无法显示该模型"
+  },
   "prices": {
     "open": "价格",
     "title": "模型价格",
@@ -129,6 +151,7 @@
     "close": "关闭",
     "save": "保存价格",
     "saving": "正在保存…",
+    "loadingStatus": "正在加载价格",
     "error": {
       "model": "请输入模型 ID。",
       "duplicate": "该模型已有价格。",

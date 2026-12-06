@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
+import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import type { AccountLimitsInterval, AutoResumePolicy } from "@/gen";
 import { errorWords } from "@/lib/client/errors";
@@ -83,7 +84,7 @@ function AccountLimitsCheck() {
               }}
             />
           ) : (
-            <div className="q-skel h-8 w-36" />
+            <Skeleton className="h-8 w-36 rounded-md" />
           )}
         </div>
       </div>
@@ -116,8 +117,8 @@ export function AutoResumeSettings() {
     return (
       <div className="q-form">
         <h1>{t("resume.title")}</h1>
-        <div className="q-skel h-3 w-60" />
-        <div className="q-skel h-30 mt-4" />
+        <Skeleton className="h-3 w-60 rounded-sm" />
+        <Skeleton className="mt-4 h-30 rounded-md" />
       </div>
     );
   }

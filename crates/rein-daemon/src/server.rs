@@ -1751,6 +1751,7 @@ impl Connection {
                             thread_lifecycle: rein_protocol::THREAD_LIFECYCLE,
                             account_limits: true,
                             usage_prices: true,
+                            usage_hidden_models: true,
                         })
                     }
                 }

@@ -220,6 +220,14 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         usage_prices: bool,
+        /// Whether the daemon answers `SetHiddenUsageModels` and reports
+        /// `UsagePrices::hidden`.
+        ///
+        /// Omitted (`false`) by a daemon that predates hidden models, for the
+        /// same reason as `account_limits`.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        usage_hidden_models: bool,
     },
     /// Host list.
     Hosts {
@@ -1671,6 +1679,7 @@ mod tests {
                 daemon_timezone,
                 thread_lifecycle,
                 account_limits,
+                usage_hidden_models,
                 ..
             } => {
                 assert_eq!(daemon_machine_id, None);
@@ -1679,6 +1688,8 @@ mod tests {
                 assert_eq!(thread_lifecycle, 1);
                 // ... and reads no account limits.
                 assert!(!account_limits);
+                // ... and keeps no hidden models.
+                assert!(!usage_hidden_models);
             }
             other => panic!("unexpected body: {other:?}"),
         }

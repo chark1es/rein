@@ -76,6 +76,23 @@ pub enum PriceError {
     Store(#[from] StoreError),
 }
 
+/// A model id as a price or a hidden model names it: trimmed, not blank and
+/// not longer than [`MAX_PRICE_MODEL_LEN`].
+fn check_model_id(model: &str) -> Result<String, PriceError> {
+    let model = model.trim();
+    if model.is_empty() {
+        return Err(PriceError::Invalid(
+            "a model setting needs a model id".into(),
+        ));
+    }
+    if model.chars().count() > MAX_PRICE_MODEL_LEN {
+        return Err(PriceError::Invalid(format!(
+            "a model id can be at most {MAX_PRICE_MODEL_LEN} characters"
+        )));
+    }
+    Ok(model.to_owned())
+}
+
 struct Inner {
     store: MeterStore,
     /// The built-in table with the person's prices on top.
@@ -134,9 +151,11 @@ impl MeterHub {
     /// The person's prices and the models they can set one for.
     pub async fn usage_prices(&self, editable: bool) -> Result<UsagePrices, StoreError> {
         let overrides = self.inner.store.price_overrides().await?;
+        let hidden = self.inner.store.hidden_models().await?;
         let prices = self.prices();
         let mut models: Vec<String> = self.inner.store.models().await?;
         models.extend(overrides.keys().cloned());
+        models.extend(hidden.iter().cloned());
         models.sort();
         models.dedup();
         Ok(UsagePrices {
@@ -151,7 +170,24 @@ impl MeterHub {
                 .collect(),
             overrides,
             editable,
+            hidden,
         })
+    }
+
+    /// Hides models from the Usage page's model lists or shows them again;
+    /// models not named keep their setting. Totals are not affected.
+    pub async fn set_hidden_models(
+        &self,
+        changes: BTreeMap<String, bool>,
+    ) -> Result<UsagePrices, PriceError> {
+        let mut clean = BTreeMap::new();
+        for (model, hidden) in changes {
+            clean.insert(check_model_id(&model)?, hidden);
+        }
+        let saving = self.inner.saving.lock().await;
+        self.inner.store.set_hidden_models(&clean).await?;
+        drop(saving);
+        Ok(self.usage_prices(true).await?)
     }
 
     /// Sets or clears custom prices; models not named keep theirs.
@@ -164,17 +200,7 @@ impl MeterHub {
     ) -> Result<UsagePrices, PriceError> {
         let mut clean = BTreeMap::new();
         for (model, price) in changes {
-            let model = model.trim().to_owned();
-            if model.is_empty() {
-                return Err(PriceError::Invalid(
-                    "a custom price needs a model id".into(),
-                ));
-            }
-            if model.chars().count() > MAX_PRICE_MODEL_LEN {
-                return Err(PriceError::Invalid(format!(
-                    "a model id can be at most {MAX_PRICE_MODEL_LEN} characters"
-                )));
-            }
+            let model = check_model_id(&model)?;
             if let Some(price) = &price {
                 let rates = [
                     Some(price.input_per_million),
@@ -931,6 +957,73 @@ mod tests {
             restored.totals.cost_micros, 9_000_000,
             "the stored cost again"
         );
+    }
+
+    #[tokio::test]
+    async fn hidden_models_survive_a_restart_and_still_count_in_totals() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("meter.db");
+        let hub = MeterHub::open(&path).await.expect("hub");
+        let mut meter = crate::TurnMeter::new(at(0));
+        meter.add_usage(&rein_protocol::Usage {
+            input_tokens: 1_000,
+            output_tokens: 100,
+            cost_micros: 5_000,
+            ..rein_protocol::Usage::default()
+        });
+        let turn = meter.finish(
+            at(10),
+            rein_protocol::TurnStatus::Completed,
+            &hub.prices(),
+            "team/model-x",
+        );
+        hub.record_turn(
+            TurnContext {
+                model: Some("team/model-x".into()),
+                harness: Some("claude-code".into()),
+                ..TurnContext::default()
+            },
+            &turn,
+        )
+        .await
+        .expect("record");
+
+        let mut hide = BTreeMap::new();
+        hide.insert(" team/model-x ".to_owned(), true);
+        hide.insert("never-ran".to_owned(), true);
+        let saved = hub.set_hidden_models(hide).await.expect("hide");
+        assert_eq!(
+            saved.hidden.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["never-ran", "team/model-x"],
+            "ids are trimmed and sorted"
+        );
+        assert!(
+            saved.models.iter().any(|model| model.model == "never-ran"),
+            "a hidden model is listed so it can be shown again"
+        );
+        let report = hub
+            .global_report(UsageGroupBy::Model)
+            .await
+            .expect("report");
+        assert_eq!(report.totals.cost_micros, 5_000, "hiding is only a view");
+        assert_eq!(report.groups.len(), 1);
+
+        let reopened = MeterHub::open(&path).await.expect("reopen");
+        let mut show = BTreeMap::new();
+        show.insert("team/model-x".to_owned(), false);
+        let shown = reopened.set_hidden_models(show).await.expect("show");
+        assert_eq!(
+            shown.hidden.into_iter().collect::<Vec<_>>(),
+            ["never-ran"],
+            "the other model stays hidden across a restart"
+        );
+
+        let mut blank = BTreeMap::new();
+        blank.insert("  ".to_owned(), true);
+        assert!(matches!(
+            reopened.set_hidden_models(blank).await,
+            Err(PriceError::Invalid(_))
+        ));
     }
 
     #[tokio::test]

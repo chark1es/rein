@@ -24,6 +24,7 @@ pub(super) fn matches(request: &ClientRequest) -> bool {
             | ClientRequest::SetAutoResumePolicy { .. }
             | ClientRequest::GetUsagePrices
             | ClientRequest::SetUsagePrices { .. }
+            | ClientRequest::SetHiddenUsageModels { .. }
     )
 }
 
@@ -135,6 +136,13 @@ pub(super) async fn handle(
             .state
             .manager
             .set_usage_prices(changes)
+            .await
+            .map(|prices| ResponseBody::UsagePrices { prices })
+            .map_err(crate::threads::ManagerError::into_proto),
+        ClientRequest::SetHiddenUsageModels { changes } => conn
+            .state
+            .manager
+            .set_hidden_usage_models(changes)
             .await
             .map(|prices| ResponseBody::UsagePrices { prices })
             .map_err(crate::threads::ManagerError::into_proto),

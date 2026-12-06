@@ -11,10 +11,15 @@ export type UsagePrices = {
  */
 overrides: { [key in string]?: ModelPriceOverride }, 
 /**
- * Models that ran here or have a custom price, sorted by id.
+ * Models that ran here, have a custom price or are hidden, sorted by id.
  */
 models: Array<UsagePriceModel>, 
 /**
  * Whether this connection may change the prices (it holds `admin`).
  */
-editable: boolean, };
+editable: boolean, 
+/**
+ * Models hidden from the Usage page's model lists, sorted. Their turns
+ * still count in every total. Empty from a daemon that predates them.
+ */
+hidden?: Array<string>, };

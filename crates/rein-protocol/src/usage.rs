@@ -590,10 +590,15 @@ pub struct UsagePriceModel {
 pub struct UsagePrices {
     /// Custom prices, keyed by model id.
     pub overrides: std::collections::BTreeMap<String, ModelPriceOverride>,
-    /// Models that ran here or have a custom price, sorted by id.
+    /// Models that ran here, have a custom price or are hidden, sorted by id.
     pub models: Vec<UsagePriceModel>,
     /// Whether this connection may change the prices (it holds `admin`).
     pub editable: bool,
+    /// Models hidden from the Usage page's model lists, sorted. Their turns
+    /// still count in every total. Empty from a daemon that predates them.
+    #[serde(default)]
+    #[ts(optional, as = "Option<Vec<String>>")]
+    pub hidden: std::collections::BTreeSet<String>,
 }
 
 /// This machine's account-limit settings.

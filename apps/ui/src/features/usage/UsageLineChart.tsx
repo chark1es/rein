@@ -184,7 +184,10 @@ export function UsageLineChart({ report, metric }: { report: UsageReport; metric
   };
 
   const at = active ?? count - 1;
-  const total = series.reduce((sum, entry) => sum + (entry.values[at] ?? 0), 0);
+  // The bucket's whole total: a series left out (a hidden model) still counts.
+  const total = seriesValue(report.buckets[at], metric);
+  const drawnSum = series.reduce((sum, entry) => sum + (entry.values[at] ?? 0), 0);
+  const showTotal = series.length > 1 || Math.abs(total - drawnSum) > 1e-9;
   const valueText = t("chart.pointReadout", {
     label: labels[at] ?? "",
     values: formatList(
@@ -301,7 +304,7 @@ export function UsageLineChart({ report, metric }: { report: UsageReport; metric
                   <span className="num">{format(entry.values[active] ?? 0)}</span>
                 </div>
               ))}
-              {series.length > 1 ? (
+              {showTotal ? (
                 <div className="r q-line-chart-total">
                   <span className="q-muted">{t("chart.total")}</span>
                   <b className="num">{format(total)}</b>

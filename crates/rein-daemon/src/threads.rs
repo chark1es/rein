@@ -11086,6 +11086,23 @@ impl ThreadManager {
         Ok(prices)
     }
 
+    /// Hides models from the Usage page's model lists or shows them again.
+    pub async fn set_hidden_usage_models(
+        &self,
+        changes: std::collections::BTreeMap<String, bool>,
+    ) -> Result<rein_protocol::UsagePrices, ManagerError> {
+        let meter = self
+            .meter()
+            .ok_or_else(|| ManagerError::Unsupported("metering is not enabled".into()))?;
+        meter
+            .set_hidden_models(changes)
+            .await
+            .map_err(|error| match error {
+                rein_meter::PriceError::Invalid(message) => ManagerError::InvalidRequest(message),
+                rein_meter::PriceError::Store(error) => ManagerError::Internal(error.to_string()),
+            })
+    }
+
     /// Finishes a thread-cost update a stopped daemon left half done.
     ///
     /// A price save records its models as pending in the same transaction as

@@ -432,6 +432,16 @@ impl MeterStore {
         sqlx::query("CREATE TABLE IF NOT EXISTS meter_price_pending (model TEXT PRIMARY KEY)")
             .execute(&self.pool)
             .await?;
+        // Models the person hid from the Usage page's model lists, one row per
+        // exact model id. Only the view reads it: totals still count them.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS meter_hidden_models (
+                model     TEXT PRIMARY KEY,
+                hidden_at TEXT NOT NULL
+            )",
+        )
+        .execute(&self.pool)
+        .await?;
 
         Ok(())
     }
@@ -544,6 +554,44 @@ impl MeterStore {
                         .execute(&mut *transaction)
                         .await?;
                 }
+            }
+        }
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    /// Models hidden from the Usage page's model lists.
+    pub async fn hidden_models(&self) -> Result<std::collections::BTreeSet<String>, StoreError> {
+        let rows = sqlx::query("SELECT model FROM meter_hidden_models")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter()
+            .map(|row| row.try_get::<String, _>("model").map_err(StoreError::from))
+            .collect()
+    }
+
+    /// Hides (`true`) or shows (`false`) models in one transaction.
+    pub async fn set_hidden_models(
+        &self,
+        changes: &std::collections::BTreeMap<String, bool>,
+    ) -> Result<(), StoreError> {
+        let mut transaction = self.pool.begin().await?;
+        let now = Utc::now().to_rfc3339();
+        for (model, hidden) in changes {
+            if *hidden {
+                sqlx::query(
+                    "INSERT INTO meter_hidden_models (model, hidden_at) VALUES (?, ?)
+                     ON CONFLICT(model) DO NOTHING",
+                )
+                .bind(model)
+                .bind(&now)
+                .execute(&mut *transaction)
+                .await?;
+            } else {
+                sqlx::query("DELETE FROM meter_hidden_models WHERE model = ?")
+                    .bind(model)
+                    .execute(&mut *transaction)
+                    .await?;
             }
         }
         transaction.commit().await?;

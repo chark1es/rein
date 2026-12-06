@@ -78,6 +78,43 @@ Prices are per million tokens and split plain input, output, cached read and
 cached creation. Unknown models are deliberately unpriced rather than silently
 assigned a default.
 
+## Custom prices and hidden models
+
+Both are per-machine settings kept in the meter ledger (`meter_price_overrides`
+and `meter_hidden_models`), so every device connected to that daemon (desktop,
+web, phone) sees the same ones. `GetUsagePrices` answers with both:
+`overrides`, the models the editor can price, and `hidden`.
+
+- **Custom price.** `SetUsagePrices` sets or clears a US$-per-million price per
+  exact model id. It replaces both the built-in table and the harness's own
+  cost for that model, for past turns too. On the Usage page each "By model"
+  row's menu has *Set custom price…* (or *Edit custom price…*), which opens the
+  Model prices editor on that model; the header's *Prices* button opens it for
+  any model. A row with a custom price says "custom price" beside its name.
+- **Hidden model.** `SetHiddenUsageModels` hides (`true`) or shows (`false`)
+  exact model ids; a hidden model can be named before it ever runs. Hiding is
+  only a view: the model leaves the "By model" table and the chart's per-model
+  series and legend, but every total (the stat strip, the harness rows, the
+  shares of the remaining rows, the thread usage line) still counts it. A note
+  under the table says how many models are hidden and that they are still
+  counted, and opens a menu that shows any of them again. The chart's "Total"
+  (table column and tooltip) is each bucket's whole total, hidden models
+  included; when every model in the chart is hidden it says so instead of
+  drawing an empty plot. Until the hidden list is read (or the read fails) a
+  view split by model (or any view whose grouping is still being switched)
+  stays on placeholders, so a hidden model never flashes in and harness rows
+  never get model actions; Refresh reads the list again. Ids match trimmed,
+  as the daemon saves them. Hiding from a row offers Undo, bound to the machine it was hidden on:
+  switching machines dismisses it, and a change in flight to the machine left
+  behind is dropped rather than sent to the new one. A device that can only
+  view prices gets no row actions; the header's *Prices* still opens the
+  editor read-only. Only a daemon that reports `hello.usage_hidden_models` keeps
+  hidden models; an older one sends no `hidden` and the page offers no hiding.
+  Changing either setting needs the `admin` scope.
+
+Hidden models do not touch account limits: a provider's per-model window
+(`seven_day:<model>`) is an account fact, not a ledger row, and stays shown.
+
 ## Limits and resets
 
 A harness limit becomes a `LimitHit` with the harness, provider/account, model,

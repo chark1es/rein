@@ -1058,7 +1058,11 @@ settings: AccountLimitsSettings, } | { "type": "get_usage_prices" } | { "type": 
 /**
  * Model id to its new price, or `None` to remove it.
  */
-changes: { [key in string]?: ModelPriceOverride | null }, } | { "type": "list_resets" } | { "type": "cancel_resume", 
+changes: { [key in string]?: ModelPriceOverride | null }, } | { "type": "set_hidden_usage_models", 
+/**
+ * Model id to `true` to hide it or `false` to show it again.
+ */
+changes: { [key in string]?: boolean }, } | { "type": "list_resets" } | { "type": "cancel_resume", 
 /**
  * Thread whose schedule is cleared.
  */

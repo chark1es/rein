@@ -1,6 +1,7 @@
 {
   "title": "Uso",
   "refresh": "Actualizar uso",
+  "loadingStatus": "Cargando el uso",
   "allThreads": "Todos los hilos de todas las máquinas",
   "scope": {
     "label": "Ámbito",
@@ -57,6 +58,7 @@
     "viewTable": "Ver como tabla",
     "viewChart": "Ver como gráfico",
     "empty": "Aún no hay turnos medidos en este periodo.",
+    "allHidden": "Todos los modelos de este gráfico están ocultos. Siguen contando en los totales.",
     "lineLabel": "Uso a lo largo del tiempo; usa las flechas para leer cada punto",
     "pointReadout": "{{label}}: {{values}}",
     "pointValue": "{{name}} {{value}}",
@@ -101,6 +103,30 @@
     "active": "Activo",
     "customPrice": "precio propio"
   },
+  "rowMenu": {
+    "label": "Acciones para {{model}}",
+    "column": "Acciones",
+    "setPrice": "Definir precio propio…",
+    "editPrice": "Editar precio propio…",
+    "hide": "Ocultar en uso"
+  },
+  "hidden": {
+    "count_one": "{{count, number}} modelo oculto",
+    "count_many": "{{count, number}} modelos ocultos",
+    "count_other": "{{count, number}} modelos ocultos",
+    "counted": "siguen contando en los totales",
+    "toastBody": "Sus turnos siguen contando en los totales.",
+    "menuTitle": "Ocultos en uso",
+    "showOne": "Mostrar {{model}} en uso",
+    "showAll": "Mostrar todos",
+    "hidden": "{{model}} oculto",
+    "hiddenMany_one": "{{count, number}} modelo oculto",
+    "hiddenMany_many": "{{count, number}} modelos ocultos",
+    "hiddenMany_other": "{{count, number}} modelos ocultos",
+    "undo": "Deshacer",
+    "hideFailed": "No se pudo ocultar el modelo",
+    "showFailed": "No se pudo mostrar el modelo"
+  },
   "prices": {
     "open": "Precios",
     "title": "Precios por modelo",
@@ -133,6 +159,7 @@
     "close": "Cerrar",
     "save": "Guardar precios",
     "saving": "Guardando…",
+    "loadingStatus": "Cargando precios",
     "error": {
       "model": "Escribe un ID de modelo.",
       "duplicate": "Este modelo ya tiene un precio.",

@@ -2082,6 +2082,7 @@ class MockDaemon {
   private rewindFilesEnabled = false;
   private accountLimitsInterval: AccountLimitsInterval = "five_minutes";
   private usagePriceOverrides: Record<string, ModelPriceOverride> = {};
+  private usageHiddenModels = new Set<string>();
   /** Bumped on every re-arm, so only the latest background read pushes. */
   private accountLimitsPush = 0;
   private accountLimitsPushArmed = false;
@@ -2455,6 +2456,7 @@ class MockDaemon {
           thread_lifecycle: 4,
           account_limits: true,
           usage_prices: true,
+          usage_hidden_models: true,
         });
         return;
       case "list_hosts":
@@ -3465,6 +3467,21 @@ class MockDaemon {
           else next.delete(id);
         }
         this.usagePriceOverrides = Object.fromEntries(next);
+        this.ok(frame.id, { type: "usage_prices", prices: this.usagePrices() });
+        return;
+      }
+      case "set_hidden_usage_models": {
+        const next = new Set(this.usageHiddenModels);
+        for (const [model, hidden] of Object.entries(body.changes)) {
+          const id = model.trim();
+          if (!id) {
+            this.err(frame.id, "invalid_request", "a model setting needs a model id", null);
+            return;
+          }
+          if (hidden) next.add(id);
+          else next.delete(id);
+        }
+        this.usageHiddenModels = next;
         this.ok(frame.id, { type: "usage_prices", prices: this.usagePrices() });
         return;
       }
@@ -4757,6 +4774,7 @@ class MockDaemon {
   private usagePrices(): UsagePrices {
     const models = new Set<string>(Object.keys(this.usagePriceOverrides));
     for (const thread of this.threads.values()) models.add(thread.summary.model);
+    for (const model of this.usageHiddenModels) models.add(model);
     return {
       overrides: { ...this.usagePriceOverrides },
       models: [...models].sort().map((model) => ({
@@ -4771,6 +4789,7 @@ class MockDaemon {
           : null,
       })),
       editable: true,
+      hidden: [...this.usageHiddenModels].sort(),
     };
   }
 

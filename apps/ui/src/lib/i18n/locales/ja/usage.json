@@ -1,6 +1,7 @@
 {
   "title": "使用量",
   "refresh": "使用量を更新",
+  "loadingStatus": "使用状況を読み込み中",
   "allThreads": "すべてのマシンのすべてのスレッド",
   "scope": {
     "label": "範囲",
@@ -57,6 +58,7 @@
     "viewTable": "表で表示",
     "viewChart": "グラフで表示",
     "empty": "この期間に計測されたターンはまだありません。",
+    "allHidden": "このグラフのモデルはすべて非表示です。合計には含まれます。",
     "lineLabel": "使用量の推移。矢印キーで各時点を読み上げます",
     "pointReadout": "{{label}}：{{values}}",
     "pointValue": "{{name}} {{value}}",
@@ -97,6 +99,26 @@
     "active": "アクティブ",
     "customPrice": "カスタム価格"
   },
+  "rowMenu": {
+    "label": "{{model}} の操作",
+    "column": "操作",
+    "setPrice": "カスタム価格を設定…",
+    "editPrice": "カスタム価格を編集…",
+    "hide": "使用状況で非表示"
+  },
+  "hidden": {
+    "count_other": "非表示のモデル {{count, number}} 件",
+    "counted": "合計には含まれます",
+    "toastBody": "そのターンは合計に含まれたままです。",
+    "menuTitle": "使用状況で非表示",
+    "showOne": "{{model}} を使用状況に表示",
+    "showAll": "すべて表示",
+    "hidden": "{{model}} を非表示にしました",
+    "hiddenMany_other": "{{count, number}} 件のモデルを非表示にしました",
+    "undo": "元に戻す",
+    "hideFailed": "モデルを非表示にできませんでした",
+    "showFailed": "モデルを表示できませんでした"
+  },
   "prices": {
     "open": "価格",
     "title": "モデルの価格",
@@ -129,6 +151,7 @@
     "close": "閉じる",
     "save": "価格を保存",
     "saving": "保存中…",
+    "loadingStatus": "価格を読み込み中",
     "error": {
       "model": "モデル ID を入力してください。",
       "duplicate": "このモデルにはすでに価格があります。",
