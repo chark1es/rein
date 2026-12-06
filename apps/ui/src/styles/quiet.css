@@ -9720,3 +9720,135 @@ button.q-upd-notes:hover {
   color: var(--fg-3);
   text-align: left;
 }
+
+/* Connection banner (ADR-092): one sentence and its action on the strip;
+   Details opens below a hairline inside the same neutral fill. */
+.q-banner.q-conn {
+  flex-wrap: wrap;
+  row-gap: 0;
+}
+.q-banner.q-conn > .ic {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  height: 24px;
+}
+.q-conn-more {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+.q-conn-details {
+  flex-basis: 100%;
+  display: grid;
+  gap: 10px;
+  margin: 4px 0 2px;
+  padding: 10px 0 0 22px;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+  line-height: 17px;
+  color: var(--fg-2);
+}
+.q-conn-steps {
+  margin: 0;
+  padding-left: 14px;
+  list-style: disc;
+  display: grid;
+  gap: 2px;
+  max-width: 72ch;
+}
+.q-conn-steps li::marker {
+  color: var(--fg-3);
+}
+.q-conn-hops {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  margin: 0;
+}
+.q-conn-k {
+  color: var(--fg-3);
+  margin-right: 4px;
+}
+.q-conn-hop {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.q-conn-hop.ok > svg {
+  color: var(--ok);
+}
+.q-conn-hop.failed {
+  color: var(--fg);
+}
+.q-conn-hop.failed > svg {
+  color: var(--danger);
+}
+.q-conn-hop.unchecked {
+  color: var(--fg-3);
+}
+.q-conn-sep {
+  color: var(--fg-3);
+}
+.q-conn-facts {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 2px 16px;
+  margin: 0;
+}
+.q-conn-facts dt {
+  color: var(--fg-3);
+}
+.q-conn-facts dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.q-conn-facts dd.q-mono {
+  font-size: 11.5px;
+}
+.q-conn-foot {
+  display: flex;
+  margin-left: -6px;
+}
+/* The phone's connection line (ADR-092): headline, a quiet second line,
+   then the action and Details as 44px text buttons in thumb reach. */
+.q-home-conn {
+  display: flex;
+  flex-direction: column;
+  padding-bottom: 4px;
+}
+.q-home-conn .q-home-status-text {
+  display: flex;
+  flex-direction: column;
+  white-space: normal;
+}
+.q-home-status-head {
+  color: var(--fg);
+  font-weight: 500;
+}
+.q-home-status-sub {
+  color: var(--fg-2);
+}
+.q-home-status-acts {
+  display: flex;
+  gap: 4px;
+  margin: 0 0 0 -8px;
+}
+.q-home-conn .q-btn.q-home-status-act {
+  height: 44px;
+  padding: 0 8px;
+  font-size: 14px;
+}
+.q-home-conn .q-btn.q-home-status-more {
+  color: var(--fg-2);
+}
+.q-conn-details.q-ph-conn {
+  margin-top: 0;
+  padding: 10px 0 8px;
+  font-size: 13px;
+  line-height: 18px;
+}
+.q-conn-details.q-ph-conn .q-conn-facts dd.q-mono {
+  font-size: 12px;
+}

@@ -1,0 +1,148 @@
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+
+import { refreshPresenceSoon, useRemote } from "@/features/remote/remoteStore";
+import {
+  type ConnectionProblem,
+  diagnoseConnection,
+  problemDelayMs,
+  type RemoteConnectionFacts,
+} from "@/lib/client/connectionStatus";
+import { getClient, useApp } from "@/lib/store/appStore";
+
+/** While the link is down, rein-connect's presence is re-read this often. */
+const PRESENCE_WHILE_DOWN_MS = 15_000;
+
+function subscribeNetwork(onChange: () => void): () => void {
+  if (typeof window === "undefined" || typeof window.addEventListener !== "function") {
+    return () => undefined;
+  }
+  window.addEventListener("online", onChange);
+  window.addEventListener("offline", onChange);
+  return () => {
+    window.removeEventListener("online", onChange);
+    window.removeEventListener("offline", onChange);
+  };
+}
+
+function readNetwork(): boolean {
+  // Only an explicit `false` means offline: browsers report `true` whenever
+  // they cannot tell.
+  return typeof navigator === "undefined" || navigator.onLine !== false;
+}
+
+/** `navigator.onLine`, kept current by the browser's online/offline events. */
+export function useDeviceOnline(): boolean {
+  return useSyncExternalStore(subscribeNetwork, readNetwork, () => true);
+}
+
+function timeOf(value: string | null | undefined): number | null {
+  if (!value) return null;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/** What rein-connect and the account say about the active computer. */
+function useRemoteFacts(): { facts: RemoteConnectionFacts | null; name: string | null } {
+  const active = useRemote((state) => state.active);
+  const phase = useRemote((state) => state.phase);
+  const removed = useRemote((state) => state.error?.kind === "deviceRemoved");
+  const relayReachable = useRemote((state) => state.relayReachable);
+  const machine = useRemote((state) => {
+    const id = state.active?.machineId;
+    if (!id) return null;
+    return (
+      state.linkedMachines.find((each) => each.id === id) ??
+      state.machines.find((each) => each.id === id) ??
+      null
+    );
+  });
+  const approvalPending = useRemote(
+    (state) =>
+      state.sasConfirm?.waiting === true &&
+      state.sasConfirm.active.machineId === state.active?.machineId,
+  );
+  return useMemo(() => {
+    if (!active) return { facts: null, name: null };
+    const extra = machine as (typeof machine & { last_seen_at?: string | null }) | null;
+    return {
+      name: machine?.name ?? active.machineName,
+      facts: {
+        viaRelay: active.relay,
+        signedIn: phase === "signed_out" ? false : phase === "signed_in" ? true : null,
+        deviceRemoved: removed,
+        hostOnline: machine ? machine.online : null,
+        hostLastSeenAt:
+          machine && !machine.online
+            ? (timeOf(extra?.last_seen_at) ?? timeOf(machine.last_seen))
+            : null,
+        relayReachable,
+        approvalPending,
+      },
+    };
+  }, [active, phase, removed, relayReachable, machine, approvalPending]);
+}
+
+/**
+ * The connection problem the shell should show right now, or null.
+ *
+ * A link that heals within about a second never shows anything; a problem
+ * the person must fix, or a device with no network, shows at once
+ * (`problemDelayMs`). While a rein-connect computer is unreachable its
+ * presence is re-read every 15 s, and a computer coming back online wakes
+ * the client at once instead of waiting out its backoff.
+ */
+export function useConnectionProblem(): { problem: ConnectionProblem | null; name: string | null } {
+  const snapshot = useApp((state) => state.connection);
+  const noComputer = useApp((state) => state.noComputer);
+  const localName = useApp((state) =>
+    state.localHostId ? (state.hosts[state.localHostId]?.name ?? null) : null,
+  );
+  const deviceOnline = useDeviceOnline();
+  const remote = useRemoteFacts();
+
+  const problem = useMemo(
+    () =>
+      noComputer ? null : diagnoseConnection({ snapshot, deviceOnline, remote: remote.facts }),
+    [snapshot, deviceOnline, remote.facts, noComputer],
+  );
+
+  // Anti-flicker: count from when the link went down (or when this problem
+  // first appeared, for one the client did not date).
+  const firstSeen = useRef<number | null>(null);
+  if (problem === null) firstSeen.current = null;
+  else if (firstSeen.current === null) firstSeen.current = Date.now();
+  const since = problem ? (problem.downSince ?? firstSeen.current ?? Date.now()) : 0;
+  const dueAt = problem ? since + problemDelayMs(problem) : 0;
+  const [, setTick] = useState(0);
+  const waiting = problem !== null && Date.now() < dueAt;
+  useEffect(() => {
+    if (!waiting) return;
+    const timer = setTimeout(() => setTick((tick) => tick + 1), Math.max(0, dueAt - Date.now()));
+    return () => clearTimeout(timer);
+  }, [waiting, dueAt]);
+
+  // Fresh presence while a rein-connect computer is unreachable.
+  const down = problem !== null && remote.facts !== null && problem.severity === "transient";
+  useEffect(() => {
+    if (!down) return;
+    refreshPresenceSoon();
+    const timer = setInterval(refreshPresenceSoon, PRESENCE_WHILE_DOWN_MS);
+    return () => clearInterval(timer);
+  }, [down]);
+
+  // The computer came back: retry now rather than at the next backoff step.
+  const hostOnline = remote.facts?.hostOnline ?? null;
+  const wasOnline = useRef(hostOnline);
+  useEffect(() => {
+    const before = wasOnline.current;
+    wasOnline.current = hostOnline;
+    if (before === false && hostOnline === true && snapshot.status !== "online") {
+      getClient().wake();
+    }
+  }, [hostOnline, snapshot.status]);
+
+  return {
+    problem: problem && !waiting ? problem : null,
+    name: remote.name ?? localName,
+  };
+}

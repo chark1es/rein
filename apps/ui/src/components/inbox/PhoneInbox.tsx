@@ -4,11 +4,18 @@ import {
   MessageSquareDashedIcon,
   SquarePenIcon,
 } from "lucide-react";
-import { useEffect, useMemo } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { NoComputer } from "@/components/inbox/NoComputer";
 import { ThreadRows, ThreadSections } from "@/components/inbox/ThreadSections";
+import {
+  actionLabel,
+  ConnectionDetails,
+  runConnectionAction,
+} from "@/components/shell/ConnectionDetails";
+import { connectionHeadline, connectionSecondary } from "@/components/shell/connectionCopy";
 import { PhoneLargeTitle } from "@/components/shell/PhoneNav";
+import { useConnectionProblem } from "@/components/shell/useConnectionProblem";
 import { LoadingState } from "@/components/ui/skeleton";
 import {
   loadProjects,
@@ -16,46 +23,78 @@ import {
   sidebarProjects,
   useProjects,
 } from "@/features/projects/store";
-import { useRemote } from "@/features/remote/remoteStore";
 import { useThreadSettings } from "@/features/threads/settings";
 import { useInboxNow } from "@/hooks/use-now";
+import { problemAction } from "@/lib/client/connectionStatus";
 import { monogram } from "@/lib/grouping";
 import { formatNumber } from "@/lib/i18n";
 import { inboxForState, needsAttention, routeThreadId, shelfRows } from "@/lib/inbox";
-import { getClient, openNewThread, toggleProject, useApp } from "@/lib/store/appStore";
+import { openNewThread, toggleProject, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 
 /**
- * One quiet line under the title while the connection is not up, as T3's
- * header reads "Reconnecting to {name}". It reads the client's own status;
- * the first handshake also shows skeleton rows below it.
+ * One quiet line under the title while the connection is not up (ADR-092).
+ * A first connect reads "Connecting to {name}", as T3's header does; once
+ * something has failed for a second it names what is wrong, offers the one
+ * action that helps, and a Details disclosure with the steps and facts.
  */
 function HomeStatus() {
   const { t } = useTranslation(["sidebar", "shell"]);
+  const { t: shell } = useTranslation("shell");
   const status = useApp((state) => state.connection.status);
-  const machine = useRemote((state) => state.active?.machineName ?? null);
-  const host = useApp((state) =>
-    state.localHostId ? (state.hosts[state.localHostId]?.name ?? null) : null,
-  );
+  const lastSyncAt = useApp((state) => state.lastSyncAt);
+  const { problem, name } = useConnectionProblem();
+  const [open, setOpen] = useState(false);
+  const detailsId = useId();
   if (status === "online") return null;
-  const name = machine ?? host;
-  const key =
-    status === "connecting" ? "connecting" : status === "degraded" ? "reconnecting" : "unreachable";
+  if (!problem) {
+    // The first handshake, or a blip still inside its grace second.
+    if (status !== "connecting") return null;
+    return (
+      <p className="q-ph-sub q-home-status" role="status">
+        <span className="q-home-status-text">
+          {name ? t("homeStatus.connecting", { name }) : t("homeStatus.connectingUnnamed")}
+        </span>
+      </p>
+    );
+  }
+  const secondary = connectionSecondary(problem, lastSyncAt, shell);
+  const action = problemAction(problem);
+  const label = actionLabel(action, shell);
   return (
-    <p className="q-ph-sub q-home-status" role="status">
-      <span className="q-home-status-text">
-        {name ? t(`homeStatus.${key}`, { name }) : t(`homeStatus.${key}Unnamed`)}
-      </span>
-      {status === "offline" ? (
+    <div className="q-ph-sub q-home-conn" data-reason={problem.reason}>
+      <p className="q-home-status">
+        <span className="q-home-status-text" role="status">
+          <span className="q-home-status-head">{connectionHeadline(problem, name, shell)}</span>
+          {secondary.length > 0 ? (
+            <span className="q-home-status-sub">{secondary.join(" · ")}</span>
+          ) : null}
+        </span>
+      </p>
+      <div className="q-home-status-acts">
+        {action && label ? (
+          <button
+            type="button"
+            className="q-btn ghost q-home-status-act"
+            onClick={() => runConnectionAction(action)}
+          >
+            {label}
+          </button>
+        ) : null}
         <button
           type="button"
-          className="q-btn ghost q-inline-end q-home-status-act"
-          onClick={() => getClient().reconnectNow()}
+          className="q-btn ghost q-home-status-act q-home-status-more"
+          aria-expanded={open}
+          aria-controls={detailsId}
+          onClick={() => setOpen((value) => !value)}
         >
-          {t("shell:offline.reconnect")}
+          {open ? t("shell:connection.hideDetails") : t("shell:connection.details")}
         </button>
+      </div>
+      {open ? (
+        <ConnectionDetails id={detailsId} problem={problem} name={name} className="q-ph-conn" />
       ) : null}
-    </p>
+    </div>
   );
 }
 
