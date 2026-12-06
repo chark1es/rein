@@ -63,6 +63,16 @@ function isCancelled(error: unknown): boolean {
 }
 
 /**
+ * Whether the permission answer, read after the prompt, means no camera.
+ * Android answers `prompt-with-rationale` when "Don't allow" was pressed
+ * once (it may still ask again) and `denied` once it will not; neither
+ * lets the camera open. `prompt` would mean the prompt never settled.
+ */
+function isRefusal(state: string | undefined): boolean {
+  return state === "denied" || state === "prompt-with-rationale" || state === "prompt";
+}
+
+/**
  * Opens the camera and resolves the text of the first QR code it reads.
  * Rejects with {@link ScanCancelledError} when {@link cancelScan} stops it.
  *
@@ -76,7 +86,7 @@ export async function scanQrCode(options: { onOpen?: () => void } = {}): Promise
     "plugin:barcode-scanner|request_permissions",
   );
   const state = typeof permission === "string" ? permission : permission?.camera;
-  if (state === "denied") throw new CameraDeniedError();
+  if (isRefusal(state)) throw new CameraDeniedError();
   // The page goes see-through now, as the camera opens behind it.
   options.onOpen?.();
   try {
