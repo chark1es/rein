@@ -102,7 +102,7 @@ pub enum Actor {
         /// The name it registered with.
         client: String,
     },
-    /// rein itself (retention, a re-key).
+    /// rein itself (retention).
     System(&'static str),
 }
 
@@ -266,10 +266,6 @@ pub struct ProjectRow {
     pub root_commit: Option<String>,
     /// Excluded from memory.
     pub excluded: bool,
-    /// What the key was derived from (`None` for a row an older build wrote).
-    pub kind: Option<crate::project::IdentityKind>,
-    /// The repository's common dir and its file identity, for a repository.
-    pub anchor: Option<String>,
 }
 
 /// Which memories a bulk delete removes.
@@ -1477,24 +1473,12 @@ impl MemoryStore {
     /// Records a resolved project, keeping its exclusion switch.
     pub async fn upsert_project(&self, row: &ProjectRow, host: &str) -> Result<(), MemoryError> {
         let mut tx = self.begin_write().await?;
-        Self::upsert_project_in(&mut tx, row, host).await?;
-        // A project row names a project; it does not change what any
-        // block holds (the exclusion switch is kept, not written).
-        tx.commit_bookkeeping().await
-    }
-
-    async fn upsert_project_in(
-        tx: &mut sqlx::Transaction<'_, Sqlite>,
-        row: &ProjectRow,
-        host: &str,
-    ) -> Result<(), MemoryError> {
         sqlx::query(
             "INSERT INTO memory_projects (project_key, display_name, last_path, root_commit, \
-             host, identity_kind, anchor, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+             host, updated_at) VALUES (?, ?, ?, ?, ?, ?) \
              ON CONFLICT(project_key) DO UPDATE SET \
              display_name = excluded.display_name, last_path = excluded.last_path, \
              root_commit = excluded.root_commit, host = excluded.host, \
-             identity_kind = excluded.identity_kind, anchor = excluded.anchor, \
              updated_at = excluded.updated_at",
         )
         .bind(&row.key)
@@ -1502,13 +1486,13 @@ impl MemoryStore {
         .bind(&row.last_path)
         .bind(row.root_commit.as_deref())
         .bind(host)
-        .bind(row.kind.map(crate::project::IdentityKind::as_str))
-        .bind(row.anchor.as_deref())
         .bind(ts(Utc::now()))
         .execute(&mut **tx)
         .await
         .map_err(store_error)?;
-        Ok(())
+        // A project row names a project; it does not change what any
+        // block holds (the exclusion switch is kept, not written).
+        tx.commit_bookkeeping().await
     }
 
     fn project_row(row: &SqliteRow) -> ProjectRow {
@@ -1518,11 +1502,6 @@ impl MemoryStore {
             last_path: row.get("last_path"),
             root_commit: row.get("root_commit"),
             excluded: row.get::<i64, _>("excluded") != 0,
-            kind: row
-                .get::<Option<String>, _>("identity_kind")
-                .as_deref()
-                .and_then(crate::project::IdentityKind::parse),
-            anchor: row.get("anchor"),
         }
     }
 
@@ -1530,7 +1509,6 @@ impl MemoryStore {
     pub async fn projects(&self) -> Result<Vec<(ProjectRow, u32)>, MemoryError> {
         let rows = sqlx::query(
             "SELECT p.project_key, p.display_name, p.last_path, p.root_commit, p.excluded, \
-             p.identity_kind, p.anchor, \
              (SELECT COUNT(*) FROM memories m WHERE m.scope_kind = 'project' \
               AND m.scope_id = p.project_key) AS n \
              FROM memory_projects p ORDER BY p.display_name COLLATE NOCASE, p.project_key",
@@ -1552,8 +1530,8 @@ impl MemoryStore {
     /// One project row.
     pub async fn project(&self, key: &str) -> Result<Option<ProjectRow>, MemoryError> {
         let row = sqlx::query(
-            "SELECT project_key, display_name, last_path, root_commit, excluded, \
-             identity_kind, anchor FROM memory_projects WHERE project_key = ?",
+            "SELECT project_key, display_name, last_path, root_commit, excluded \
+             FROM memory_projects WHERE project_key = ?",
         )
         .bind(key)
         .fetch_optional(&self.pool)
@@ -1578,73 +1556,6 @@ impl MemoryStore {
         // Who receives memory changed.
         tx.commit().await?;
         Ok(result.rows_affected() > 0)
-    }
-
-    /// Records `identity` for `path`, moving the path's provisional key to
-    /// the repository key when the first commit gave it one. One write
-    /// transaction, and the decision is made inside it against the stored
-    /// row: only a key recorded for an **unborn** repository at this path,
-    /// with the same common dir and file identity (`anchor`), is moved. A
-    /// plain folder replaced by a clone, a different repository put where an
-    /// unborn one was, or a row an older build wrote never moves notes.
-    /// Returns how many memories moved.
-    pub async fn record_project(&self, row: &ProjectRow, host: &str) -> Result<u64, MemoryError> {
-        let mut tx = self.begin_write().await?;
-        let previous = sqlx::query(
-            "SELECT project_key, display_name, last_path, root_commit, excluded, \
-             identity_kind, anchor FROM memory_projects WHERE last_path = ? \
-             ORDER BY updated_at DESC LIMIT 1",
-        )
-        .bind(&row.last_path)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(store_error)?
-        .as_ref()
-        .map(Self::project_row);
-        Self::upsert_project_in(&mut tx, row, host).await?;
-        let rekey = previous.filter(|old| {
-            row.kind == Some(crate::project::IdentityKind::Repository)
-                && old.key != row.key
-                && old.key.starts_with("path:")
-                && old.kind == Some(crate::project::IdentityKind::Unborn)
-                && old.anchor.is_some()
-                && old.anchor == row.anchor
-        });
-        let Some(old) = rekey else {
-            tx.commit_bookkeeping().await?;
-            return Ok(0);
-        };
-        let moved = sqlx::query(
-            "UPDATE memories SET scope_id = ? WHERE scope_kind = 'project' AND scope_id = ?",
-        )
-        .bind(&row.key)
-        .bind(&old.key)
-        .execute(&mut **tx)
-        .await
-        .map_err(store_error)?
-        .rows_affected();
-        sqlx::query(
-            "UPDATE memory_tombstones SET scope_id = ? WHERE scope_kind = 'project' AND scope_id = ?",
-        )
-        .bind(&row.key)
-        .bind(&old.key)
-        .execute(&mut **tx)
-        .await
-        .map_err(store_error)?;
-        sqlx::query("UPDATE memory_projects SET excluded = MAX(excluded, ?) WHERE project_key = ?")
-            .bind(i64::from(u8::from(old.excluded)))
-            .bind(&row.key)
-            .execute(&mut **tx)
-            .await
-            .map_err(store_error)?;
-        sqlx::query("DELETE FROM memory_projects WHERE project_key = ?")
-            .bind(&old.key)
-            .execute(&mut **tx)
-            .await
-            .map_err(store_error)?;
-        // Memories changed scope.
-        tx.commit().await?;
-        Ok(moved)
     }
 
     /// Thread-scope memories whose thread id is one of `threads` and that

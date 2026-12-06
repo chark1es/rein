@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
+use rein_memory::project::ProjectIdentity;
 use rein_memory::retrieve::{Ranked, assemble, search};
 use rein_memory::store::{
     Change, DeleteScope, Feedback, InjectionRecord, NewMemory, Review, WriteAuthority, WriteOutcome,
@@ -64,8 +65,9 @@ pub struct AgentContext {
     pub thread_id: ThreadId,
     /// Its harness.
     pub harness: HarnessKind,
-    /// Its project key, when it has one.
-    pub project_key: Option<String>,
+    /// Its project, resolved: a thread whose project is not known has no
+    /// context at all.
+    pub project: Arc<ProjectIdentity>,
     /// What it may read: its own and its ancestors' working memory, its
     /// project, its machine and personal memory.
     pub access: Access,
@@ -76,6 +78,11 @@ pub struct AgentContext {
 }
 
 impl AgentContext {
+    /// Its project key.
+    pub fn project_key(&self) -> &str {
+        &self.project.key
+    }
+
     fn authority(&self) -> WriteAuthority {
         WriteAuthority {
             actor: Actor::Agent {
@@ -142,6 +149,9 @@ pub struct MemoryService {
     /// Test hook: memory is turned off right after the next block is read,
     /// before it is handed back. Production never sets it.
     test_off_after_prepare: AtomicBool,
+    /// Test hook: runs right after the next block is read, before it is
+    /// handed back. Production never sets it.
+    test_after_prepare: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Test hook: memory is turned off when the next prompt asks for its
     /// block, after a fresh session took its native instructions.
     /// Production never sets it.
@@ -213,6 +223,7 @@ impl MemoryService {
             test_delay: Mutex::new(None),
             test_fail: AtomicBool::new(false),
             test_off_after_prepare: AtomicBool::new(false),
+            test_after_prepare: Mutex::new(None),
             test_off_before_prompt: AtomicBool::new(false),
         })
     }
@@ -245,6 +256,23 @@ impl MemoryService {
     #[doc(hidden)]
     pub fn turn_off_after_next_prepare_for_tests(&self) {
         self.test_off_after_prepare.store(true, Ordering::SeqCst);
+    }
+
+    /// Runs `hook` right after the next block is read and before the turn
+    /// gets it (tests replace the checkout there).
+    #[doc(hidden)]
+    pub fn after_next_prepare_for_tests(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .test_after_prepare
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Box::new(hook));
+    }
+
+    /// Holds every project resolution that starts from now on until
+    /// released (tests prove an unknown project gets no memory).
+    #[doc(hidden)]
+    pub fn hold_project_resolution_for_tests(&self, hold: bool) {
+        self.resolver.hold_for_tests(hold);
     }
 
     /// Turns memory off when the next prompt asks for its block: what a
@@ -615,7 +643,7 @@ impl MemoryService {
         self.resolver
             .resolve(&project.path)
             .await
-            .map(|identity| identity.key)
+            .map(|identity| identity.key.clone())
             .ok_or_else(|| MemoryError::Store("could not resolve that project".into()))
     }
 
@@ -867,11 +895,8 @@ impl MemoryService {
             ProtoError::plain(ProtoErrorCode::NotFound, format!("no thread {thread_id}"))
         })?;
         let disabled = self.store.thread_disabled(thread_id).await.map_err(proto)?;
-        let project = match self
-            .thread_project_key(thread_id, &meta.workspace_path)
-            .await
-        {
-            Some(key) => self.project_view(&key).await,
+        let project = match self.thread_project(thread_id, &meta.workspace_path).await {
+            Some(identity) => self.project_view(&identity.key).await,
             None => None,
         };
         let rows = self
@@ -1126,9 +1151,13 @@ impl MemoryService {
 
     // ----- scope resolution ------------------------------------------------
 
-    /// The project key a thread's memory uses: its root ancestor's workspace,
-    /// so a subagent shares its parent's project.
-    async fn thread_project_key(&self, thread_id: &ThreadId, workspace: &str) -> Option<String> {
+    /// The project a thread's memory uses: its root ancestor's workspace, so
+    /// a subagent shares its parent's project. `None` while it is not known.
+    async fn thread_project(
+        &self,
+        thread_id: &ThreadId,
+        workspace: &str,
+    ) -> Option<Arc<ProjectIdentity>> {
         let mut root_workspace = workspace.to_owned();
         let mut current = self.manager.thread_meta(thread_id).await?.parent_thread_id;
         for _ in 0..8 {
@@ -1139,14 +1168,13 @@ impl MemoryService {
             root_workspace = meta.workspace_path.clone();
             current = meta.parent_thread_id;
         }
-        self.resolver
-            .resolve(&root_workspace)
-            .await
-            .map(|identity| identity.key)
+        self.resolver.resolve(&root_workspace).await
     }
 
     /// What a harness token bound to `thread_id` may reach, or `None` when
-    /// memory is off for it (Labs off, thread off, project excluded).
+    /// memory is off for it (Labs off, thread off, project excluded) or its
+    /// project is not known (being resolved, or it could not be): then it
+    /// gets nothing of any scope, so an exclusion is never skipped.
     pub async fn agent_context(
         &self,
         thread_id: &ThreadId,
@@ -1160,15 +1188,14 @@ impl MemoryService {
         if self.store.thread_disabled(thread_id).await? {
             return Ok(None);
         }
-        let project_key = self
-            .thread_project_key(thread_id, &meta.workspace_path)
-            .await;
-        if let Some(key) = &project_key
-            && self
-                .store
-                .project(key)
-                .await?
-                .is_some_and(|row| row.excluded)
+        let Some(project) = self.thread_project(thread_id, &meta.workspace_path).await else {
+            return Ok(None);
+        };
+        if self
+            .store
+            .project(&project.key)
+            .await?
+            .is_some_and(|row| row.excluded)
         {
             return Ok(None);
         }
@@ -1190,17 +1217,17 @@ impl MemoryService {
             harness: meta.harness,
             access: Access::Scoped(ScopeSet {
                 global: true,
-                project: project_key.clone(),
+                project: Some(project.key.clone()),
                 threads,
                 machine: machine.clone(),
             }),
             write: ScopeSet {
                 global: true,
-                project: project_key.clone(),
+                project: Some(project.key.clone()),
                 threads: vec![thread_id.as_str().to_owned()],
                 machine,
             },
-            project_key,
+            project,
         }))
     }
 
@@ -1275,11 +1302,7 @@ impl MemoryService {
     ) -> Result<(MemoryScopeKind, String), MemoryError> {
         match scope {
             "personal" => Ok((MemoryScopeKind::Global, "global".into())),
-            "project" => context
-                .project_key
-                .clone()
-                .map(|key| (MemoryScopeKind::Project, key))
-                .ok_or_else(|| MemoryError::Invalid("this thread has no project".into())),
+            "project" => Ok((MemoryScopeKind::Project, context.project_key().to_owned())),
             "thread" => Ok((
                 MemoryScopeKind::Thread,
                 context.thread_id.as_str().to_owned(),
@@ -1730,12 +1753,21 @@ impl MemoryService {
                 ..MemorySettingsUpdate::default()
             });
         }
+        let hook = self
+            .test_after_prepare
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
         Ok(Some(PreparedMemory {
             thread_id: request.thread_id,
             session_key: request.session_key,
             generation: request.generation,
             settings_epoch,
             store_generation,
+            project: context.project,
             block,
             delivery,
             entries: assembly
@@ -1798,6 +1830,8 @@ impl MemoryContextSource for MemoryService {
             && settings.automatic_retrieval
             && self.epoch.load(Ordering::SeqCst) == prepared.settings_epoch
             && self.store.generation() == prepared.store_generation
+            // The checkout it was read for is still the one at that path.
+            && prepared.project.still_current()
     }
 
     fn delivered(&self, prepared: PreparedMemory, turn_id: Option<TurnId>) {

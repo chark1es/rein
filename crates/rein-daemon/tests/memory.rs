@@ -1709,3 +1709,200 @@ async fn a_prompt_the_harness_refused_is_not_recorded_as_injected() {
     );
     daemon.stop().await;
 }
+
+/// A repository with one commit at `path` (which must not exist yet).
+fn repo_at(path: &Path, seed: &str) {
+    std::fs::create_dir(path).expect("mkdir");
+    git(path, &["init", "-q"]);
+    std::fs::write(path.join("README.md"), seed).expect("write");
+    git(path, &["add", "README.md"]);
+    git(path, &["commit", "-q", "-m", seed]);
+}
+
+async fn memory_stats(client: &mut Client) -> rein_protocol::MemoryStats {
+    match client.memory(MemoryRequest::Stats).await.unwrap() {
+        ResponseBody::MemoryStats { stats } => stats,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_checkout_replaced_after_its_block_was_read_gets_no_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    client.enable().await;
+    client
+        .create_memory(global_draft("Prefers terse answers"))
+        .await;
+    let parent = tempfile::tempdir().unwrap();
+    let work = parent.path().join("work");
+    repo_at(&work, "first");
+    // The first thread resolves the checkout and gets memory.
+    client
+        .thread(&daemon.host, &work, HarnessKind::Codex, "warm")
+        .await;
+    assert!(daemon.fakes.codex_prompts.get()[0].contains("<rein_memory>"));
+
+    // The prompt path: another repository takes the path after the block
+    // was read and before the prompt is written.
+    let other = parent.path().join("other");
+    repo_at(&other, "second");
+    let (from, to, aside) = (other.clone(), work.clone(), parent.path().join("aside"));
+    daemon.memory.after_next_prepare_for_tests(move || {
+        std::fs::rename(&to, &aside).unwrap();
+        std::fs::rename(&from, &to).unwrap();
+    });
+    client
+        .thread(&daemon.host, &work, HarnessKind::Codex, "hello")
+        .await;
+    assert_eq!(daemon.fakes.codex_prompts.get()[1], "hello");
+
+    // The native path: a fresh Claude conversation's instructions.
+    let native = parent.path().join("native");
+    repo_at(&native, "third");
+    client
+        .thread(&daemon.host, &native, HarnessKind::Codex, "warm again")
+        .await;
+    assert!(daemon.fakes.codex_prompts.get()[2].contains("<rein_memory>"));
+    let replacement = parent.path().join("replacement");
+    repo_at(&replacement, "fourth");
+    let (from, to, aside) = (replacement, native.clone(), parent.path().join("aside2"));
+    daemon.memory.after_next_prepare_for_tests(move || {
+        std::fs::rename(&to, &aside).unwrap();
+        std::fs::rename(&from, &to).unwrap();
+    });
+    client
+        .thread(&daemon.host, &native, HarnessKind::ClaudeCode, "hi")
+        .await;
+    assert_eq!(daemon.fakes.claude_instructions.get(), vec![None]);
+    // Both blocks were read in time: what stopped them was the check.
+    assert_eq!(memory_stats(&mut client).await.injection_timeouts, 0);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_thread_whose_project_is_not_known_gets_no_memory_and_no_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    client.enable().await;
+    client
+        .create_memory(global_draft("Prefers terse answers"))
+        .await;
+    let work = tempfile::tempdir().unwrap();
+    daemon.memory.hold_project_resolution_for_tests(true);
+    client
+        .thread(&daemon.host, work.path(), HarnessKind::Codex, "hello")
+        .await;
+    // Not even personal memory.
+    assert_eq!(daemon.fakes.codex_prompts.get(), vec!["hello".to_owned()]);
+    let token = last_token(&daemon.fakes.codex_mcp);
+    let tools = tool_names(&daemon.mcp_url(), &token).await;
+    assert!(
+        tools.iter().all(|name| !name.contains("memory_")),
+        "{tools:?}"
+    );
+    tool_failed(
+        &call(
+            &daemon.mcp_url(),
+            &token,
+            "memory_search",
+            json!({"query": "terse"}),
+        )
+        .await,
+    );
+    // Once the project is known, memory is back.
+    daemon.memory.hold_project_resolution_for_tests(false);
+    client
+        .thread(&daemon.host, work.path(), HarnessKind::Codex, "again")
+        .await;
+    assert!(daemon.fakes.codex_prompts.get()[1].contains("<rein_memory>"));
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn an_excluded_project_recloned_at_its_path_gets_nothing_while_it_is_resolved_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    client.enable().await;
+    client
+        .create_memory(global_draft("Prefers terse answers"))
+        .await;
+    let source = repo("excluded");
+    let parent = tempfile::tempdir().unwrap();
+    let work = parent.path().join("work");
+    let clone = |to: &Path| {
+        git(
+            parent.path(),
+            &[
+                "clone",
+                "-q",
+                source.path().to_str().unwrap(),
+                to.to_str().unwrap(),
+            ],
+        );
+    };
+    clone(&work);
+    client
+        .thread(&daemon.host, &work, HarnessKind::Codex, "first")
+        .await;
+    assert!(daemon.fakes.codex_prompts.get()[0].contains("<rein_memory>"));
+    let key = match client.memory(MemoryRequest::GetSettings).await.unwrap() {
+        ResponseBody::MemorySettings { settings } => {
+            settings
+                .projects
+                .into_iter()
+                .find(|row| row.key.starts_with("git:"))
+                .expect("the project row")
+                .key
+        }
+        other => panic!("{other:?}"),
+    };
+    client
+        .memory(MemoryRequest::SetProjectExcluded {
+            key,
+            excluded: true,
+        })
+        .await
+        .expect("exclude the project");
+    // Deleted and cloned again: until git has answered, nothing.
+    std::fs::rename(&work, parent.path().join("old")).unwrap();
+    clone(&work);
+    daemon.memory.hold_project_resolution_for_tests(true);
+    let second = client
+        .thread(&daemon.host, &work, HarnessKind::Codex, "second")
+        .await;
+    assert_eq!(daemon.fakes.codex_prompts.get()[1], "second");
+    let token = last_token(&daemon.fakes.codex_mcp);
+    assert!(
+        tool_names(&daemon.mcp_url(), &token)
+            .await
+            .iter()
+            .all(|name| !name.contains("memory_"))
+    );
+    // Once it has, it is the same excluded project: still nothing.
+    daemon.memory.hold_project_resolution_for_tests(false);
+    client.send_message(&second, "third").await;
+    client
+        .thread(&daemon.host, &work, HarnessKind::Codex, "fourth")
+        .await;
+    let sent = daemon.fakes.codex_prompts.get();
+    assert!(
+        sent[2..]
+            .iter()
+            .all(|prompt| !prompt.contains("<rein_memory>")),
+        "{sent:#?}"
+    );
+    tool_failed(
+        &call(
+            &daemon.mcp_url(),
+            &token,
+            "memory_search",
+            json!({"query": "terse"}),
+        )
+        .await,
+    );
+    daemon.stop().await;
+}

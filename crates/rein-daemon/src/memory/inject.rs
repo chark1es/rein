@@ -10,7 +10,10 @@
 //! the prompt's. A block is re-checked when it is handed over, and recorded
 //! only once the harness took it.
 
+use std::sync::Arc;
 use std::time::Duration;
+
+use rein_memory::project::ProjectIdentity;
 
 use rein_protocol::{HarnessKind, MemoryDelivery, MemoryId, MemoryTier, ThreadId, TurnId};
 
@@ -76,6 +79,10 @@ pub struct PreparedMemory {
     /// thread or project switch, retention, an agent's write) moves it on.
     /// A block read under an older epoch or generation is not sent.
     pub store_generation: u64,
+    /// The project it was read for, with the fingerprint that project was
+    /// resolved from: a checkout replaced (or `HEAD` moved) since then means
+    /// the block is not sent.
+    pub project: Arc<ProjectIdentity>,
     /// The `<rein_memory>` block.
     pub block: String,
     /// How it will be delivered.
@@ -98,8 +105,9 @@ pub trait MemoryContextSource: Send + Sync {
     async fn prompt_context(&self, request: MemoryContextRequest) -> Option<PreparedMemory>;
 
     /// Whether a prepared block may still be sent, checked at the moment
-    /// it is handed to the harness: memory is on and nothing that decides
-    /// who gets memory changed since it was read.
+    /// it is handed to the harness: memory is on, nothing that decides who
+    /// gets memory changed since it was read, and the workspace is still the
+    /// checkout its project was resolved from.
     fn still_valid(&self, prepared: &PreparedMemory) -> bool;
 
     /// Records a block the harness took. Called only after the write (or

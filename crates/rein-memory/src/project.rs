@@ -1,76 +1,34 @@
 //! Stable project identity (ADR-084).
 //!
-//! A project key must be the same for every worktree and clone of one
-//! repository on every machine, and must not depend on a path or on a remote
-//! URL nobody verified. The repository's root commit has both properties:
-//! `git:<sha of the root commit>`, read through the git common dir so linked
-//! worktrees resolve to the same key. A folder that is not a repository (or a
-//! repository with no commit yet) gets `path:<blake3(host, canonical path)>`,
-//! which is machine-local and never synced.
+//! A repository is keyed by its root commit, `git:<sha>`, read through the
+//! git common dir so every worktree and clone of it, on every machine, has
+//! the same key. Everything else (a plain folder, a repository with no commit
+//! yet, a shallow clone, a repository git cannot read) gets a machine-local
+//! `path:<blake3(host, canonical path, anchor)>`, where the anchor is the file
+//! identity (device, inode, birth time) of the folder or of the repository's
+//! common dir. A different folder or repository put at the same path is
+//! therefore a different project, and no key is ever moved to another: a
+//! repository's first commit makes it its `git:` project, and the notes saved
+//! before stay on the folder's key.
 //!
 //! Forks share a root commit and therefore share project memory; the
 //! per-project exclusion switch is the escape hatch.
-//!
-//! Resolution runs `git`, so callers keep it off the turn path: the daemon
-//! resolves when a thread is created and caches by workspace path.
 //!
 //! The key decides which project's memory a thread receives, so git is run
 //! the way rein's worktree tracker runs it: inherited variables that point
 //! git at another repository, object store or config are removed, and
 //! replacement refs and grafts (which can splice another history under
-//! `HEAD`) are ignored. A shallow clone has no true root commit, so it gets
-//! a machine-local path key instead of a guess; so does a repository whose
-//! history git cannot read.
-
+//! `HEAD`) are ignored.
 //!
-//! A cached identity is revalidated on every use without running git: it
-//! carries a fingerprint of what it was derived from (the workspace folder,
-//! its `.git` entry, the git common dir, and for a repository with no commit
-//! yet whether `HEAD` now names one). A checkout replaced at the same path,
-//! a folder turned into a clone, or a first commit all change the
-//! fingerprint, and the daemon withholds project memory until git has
-//! answered again.
+//! An identity carries a [`Fingerprint`] of what it was derived from: the
+//! workspace's and its `.git` entry's file identities, the common dir's, the
+//! commit `HEAD` named and whether the repository was shallow. Checking it
+//! reads files only (no git, except for a repository whose refs are not
+//! plain files). The daemon checks it before every use and again right before
+//! a block is sent.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-
-/// What a key was derived from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum IdentityKind {
-    /// A folder that is not inside a repository: a path key.
-    Folder,
-    /// A repository with no commit yet: a provisional path key, re-keyed to
-    /// the repository key by its first commit.
-    Unborn,
-    /// A repository keyed by its root commit.
-    Repository,
-    /// A repository whose root commit cannot be trusted (shallow,
-    /// unreadable): a machine-local path key that is never re-keyed.
-    LocalRepository,
-}
-
-impl IdentityKind {
-    /// The stored word.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Folder => "folder",
-            Self::Unborn => "unborn",
-            Self::Repository => "repository",
-            Self::LocalRepository => "local_repository",
-        }
-    }
-
-    /// Parses the stored word.
-    pub fn parse(value: &str) -> Option<Self> {
-        Some(match value {
-            "folder" => Self::Folder,
-            "unborn" => Self::Unborn,
-            "repository" => Self::Repository,
-            "local_repository" => Self::LocalRepository,
-            _ => return None,
-        })
-    }
-}
 
 /// A file system object's identity: device, inode and birth time where the
 /// platform has them, so a folder deleted and recreated at the same path is
@@ -114,78 +72,91 @@ impl std::fmt::Display for FileId {
     }
 }
 
-/// What an identity was derived from, cheap to check again without git.
+/// What a repository looked like when an identity was made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RepoMark {
+    /// The workspace's own git dir, where its `HEAD` lives.
+    git_dir: PathBuf,
+    /// The common dir, where branches, `packed-refs` and `shallow` live.
+    common_dir: PathBuf,
+    /// The common dir's file identity: the repository's anchor.
+    common_id: FileId,
+    /// The commit `HEAD` named; `None` before the first commit.
+    head: Option<String>,
+    /// Whether the repository was shallow.
+    shallow: bool,
+}
+
+/// What an identity was derived from, cheap to check again.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fingerprint {
-    /// The workspace folder itself.
-    workspace: Option<FileId>,
-    /// The workspace's own `.git` entry (a directory, or a worktree's file).
+    workspace: FileId,
     dot_git: Option<FileId>,
-    /// The git common dir, for a repository.
-    common_dir: Option<(PathBuf, Option<FileId>)>,
-    /// For a repository with no commit yet: its `HEAD` file, and whether
-    /// `HEAD` named a commit when the identity was made.
-    head: Option<(PathBuf, bool)>,
+    repo: Option<RepoMark>,
+}
+
+/// How a fingerprint compares with the file system now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Check {
+    /// Nothing it depends on changed.
+    Holds,
+    /// The same repository, with `HEAD` on another commit: the key holds
+    /// while the old root is still an ancestor of it.
+    HeadMoved(String),
+    /// Something else changed, or could not be read.
+    Broken,
 }
 
 impl Fingerprint {
-    /// Whether the file system still looks the way it did. `false` when it
-    /// changed or cannot be read.
-    pub fn still_holds(&self, workspace: &Path) -> bool {
-        let Some(now) = FileId::of(workspace) else {
-            return false;
+    /// Takes a fingerprint of `workspace`, with `repo` the repository's git
+    /// dir and common dir when it is one. `None` when anything it needs
+    /// cannot be read.
+    fn take(workspace: &Path, repo: Option<(&Path, &Path)>) -> Option<Self> {
+        let workspace_id = FileId::of(workspace)?;
+        let dot_git = FileId::of(&workspace.join(".git"));
+        let repo = match repo {
+            None => None,
+            Some((git_dir, common_dir)) => Some(RepoMark {
+                git_dir: git_dir.to_path_buf(),
+                common_dir: common_dir.to_path_buf(),
+                common_id: FileId::of(common_dir)?,
+                head: head_commit(git_dir, common_dir).ok()?,
+                shallow: common_dir.join("shallow").exists(),
+            }),
         };
-        if self.workspace != Some(now) {
-            return false;
-        }
-        if FileId::of(&workspace.join(".git")) != self.dot_git {
-            return false;
-        }
-        if let Some((dir, id)) = &self.common_dir
-            && FileId::of(dir) != *id
-        {
-            return false;
-        }
-        if let Some((head, born)) = &self.head
-            && head_names_a_commit(head) != Some(*born)
-        {
-            return false;
-        }
-        true
+        Some(Self {
+            workspace: workspace_id,
+            dot_git,
+            repo,
+        })
     }
-}
 
-/// Whether a `HEAD` file names an existing commit, read without git: a
-/// detached `HEAD` does; a symbolic one does once its branch exists as a
-/// loose ref or in `packed-refs`. `None` when it cannot be read.
-fn head_names_a_commit(head: &Path) -> Option<bool> {
-    let text = std::fs::read_to_string(head).ok()?;
-    let text = text.trim();
-    let Some(reference) = text.strip_prefix("ref:") else {
-        return Some(!text.is_empty());
-    };
-    let reference = reference.trim();
-    let git_dir = head.parent()?;
-    // A linked worktree's HEAD lives in its own git dir; its branches live
-    // in the common dir that `commondir` names.
-    let common = std::fs::read_to_string(git_dir.join("commondir"))
-        .ok()
-        .map(|relative| git_dir.join(relative.trim()))
-        .unwrap_or_else(|| git_dir.to_path_buf());
-    for dir in [git_dir, common.as_path()] {
-        if dir.join(reference).is_file() {
-            return Some(true);
-        }
-        if let Ok(packed) = std::fs::read_to_string(dir.join("packed-refs"))
-            && packed.lines().any(|line| {
-                line.split_once(' ')
-                    .is_some_and(|(_, name)| name == reference)
-            })
+    /// Compares with what `workspace` looks like now.
+    pub fn check(&self, workspace: &Path) -> Check {
+        if FileId::of(workspace) != Some(self.workspace)
+            || FileId::of(&workspace.join(".git")) != self.dot_git
         {
-            return Some(true);
+            return Check::Broken;
+        }
+        let Some(repo) = &self.repo else {
+            return Check::Holds;
+        };
+        if FileId::of(&repo.common_dir) != Some(repo.common_id)
+            || repo.common_dir.join("shallow").exists() != repo.shallow
+        {
+            return Check::Broken;
+        }
+        match head_commit(&repo.git_dir, &repo.common_dir) {
+            Ok(head) if head == repo.head => Check::Holds,
+            // A first commit, or a branch that went away: resolve again.
+            Ok(Some(head)) if repo.head.is_some() => Check::HeadMoved(head),
+            _ => Check::Broken,
         }
     }
-    Some(false)
+
+    fn repo(&self) -> Option<&RepoMark> {
+        self.repo.as_ref()
+    }
 }
 
 /// What one workspace path resolved to.
@@ -197,17 +168,10 @@ pub struct ProjectIdentity {
     pub display_name: String,
     /// The workspace path that was resolved.
     pub path: String,
-    /// The root commit, for a repository with one.
+    /// The root commit the key names, for a `git:` key.
     pub root_commit: Option<String>,
-    /// What the key was derived from.
-    pub kind: IdentityKind,
-    /// The repository's git common dir and its file identity
-    /// (`<path>|<dev:ino:birth>`), for a repository: a provisional key is moved
-    /// to the repository key only when the repository that got its first
-    /// commit is this same one.
-    pub anchor: Option<String>,
-    /// Why a repository got a machine-local path key instead of its root
-    /// commit (a shallow clone, unreadable history), for the log.
+    /// Why a repository got a machine-local key instead of its root commit
+    /// (no commit yet, a shallow clone, unreadable history), for the log.
     pub fallback: Option<&'static str>,
     /// What to check before the identity is used again.
     pub fingerprint: Fingerprint,
@@ -219,52 +183,82 @@ impl ProjectIdentity {
         self.key.starts_with("git:")
     }
 
-    /// Whether this is a path key for a repository that has no commit yet:
-    /// it is re-keyed once the first commit exists.
-    pub fn provisional(&self) -> bool {
-        self.kind == IdentityKind::Unborn
+    /// Compares the identity's fingerprint with the workspace now. Cheap:
+    /// a few `stat` calls and ref reads.
+    pub fn check(&self) -> Check {
+        self.fingerprint.check(Path::new(&self.path))
     }
 
-    /// Whether the file system still looks the way it did when this was
-    /// resolved. Cheap (a few `stat` calls, no git).
+    /// Whether the workspace was inside a repository.
+    pub fn in_repository(&self) -> bool {
+        self.fingerprint.repo.is_some()
+    }
+
+    /// Whether nothing the identity depends on changed.
     pub fn still_current(&self) -> bool {
-        self.fingerprint.still_holds(Path::new(&self.path))
+        self.check() == Check::Holds
     }
 }
 
-fn anchor(common_dir: &Path, id: Option<FileId>) -> Option<String> {
-    id.map(|id| format!("{}|{id}", common_dir.display()))
+/// Resolves `workspace` on `host` from scratch. `None` when it cannot be
+/// established (the folder is gone or unreadable, or it changed while it was
+/// being read): the caller gets no memory at all.
+pub fn resolve(workspace: &Path, host: &str) -> Option<ProjectIdentity> {
+    // A checkout swapped while git reads it makes the fingerprint taken
+    // before git disagree with the one after: try again, then give up.
+    for _ in 0..3 {
+        let identity = resolve_once(workspace, host)?;
+        if identity.still_current() {
+            return Some(identity);
+        }
+    }
+    None
 }
 
-/// Resolves `workspace` on `host`.
-///
-/// The fingerprint is taken before git runs, so a checkout swapped while git
-/// reads it leaves a fingerprint that no longer holds, and the next use
-/// resolves again instead of trusting what git saw halfway.
-pub fn resolve(workspace: &Path, host: &str) -> ProjectIdentity {
-    let canonical = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+/// Resolves `workspace` again after `HEAD` moved to `head` in the same
+/// repository: the cached root still names the project while it is an
+/// ancestor of the new `HEAD`, which costs one `merge-base`, not a walk of
+/// the whole history. Anything else resolves from scratch.
+pub fn revalidate(previous: &ProjectIdentity, head: &str, host: &str) -> Option<ProjectIdentity> {
+    let workspace = Path::new(&previous.path);
+    if let (Some(root), Some(repo)) = (&previous.root_commit, previous.fingerprint.repo()) {
+        let fingerprint = Fingerprint::take(workspace, Some((&repo.git_dir, &repo.common_dir)))?;
+        let same_repo = fingerprint.repo().is_some_and(|now| {
+            now.common_id == repo.common_id && !now.shallow && now.head.as_deref() == Some(head)
+        });
+        if same_repo
+            && fingerprint.workspace == previous.fingerprint.workspace
+            && fingerprint.dot_git == previous.fingerprint.dot_git
+            && is_ancestor(workspace, root, head)
+        {
+            let identity = ProjectIdentity {
+                fingerprint,
+                ..previous.clone()
+            };
+            if identity.still_current() {
+                return Some(identity);
+            }
+        }
+    }
+    resolve(workspace, host)
+}
+
+fn resolve_once(workspace: &Path, host: &str) -> Option<ProjectIdentity> {
+    let canonical = std::fs::canonicalize(workspace).ok()?;
     let path = workspace.display().to_string();
-    let mut fingerprint = Fingerprint {
-        workspace: FileId::of(workspace),
-        dot_git: FileId::of(&workspace.join(".git")),
-        common_dir: None,
-        head: None,
-    };
-    let Some(common_dir) = git_common_dir(&canonical) else {
-        return ProjectIdentity {
-            key: path_key(host, &canonical),
+    let Some((git_dir, common_dir)) = git_dirs(&canonical) else {
+        let fingerprint = Fingerprint::take(workspace, None)?;
+        return Some(ProjectIdentity {
+            key: path_key(host, &canonical, fingerprint.workspace),
             display_name: folder_name(&canonical),
             path,
             root_commit: None,
-            kind: IdentityKind::Folder,
-            anchor: None,
             fallback: None,
             fingerprint,
-        };
+        });
     };
-    let common_id = FileId::of(&common_dir);
-    fingerprint.common_dir = Some((common_dir.clone(), common_id));
-    let anchor = anchor(&common_dir, common_id);
+    let fingerprint = Fingerprint::take(workspace, Some((&git_dir, &common_dir)))?;
+    let repo = fingerprint.repo()?.clone();
     // The main worktree is the common dir's parent for an ordinary
     // repository; a bare repository's common dir is the repository itself.
     let main = if common_dir.file_name().is_some_and(|name| name == ".git") {
@@ -276,57 +270,41 @@ pub fn resolve(workspace: &Path, host: &str) -> ProjectIdentity {
         common_dir.clone()
     };
     let display_name = folder_name(&main);
-    let local = |kind: IdentityKind, fallback: Option<&'static str>, fingerprint: Fingerprint| {
-        ProjectIdentity {
-            key: path_key(host, &main),
-            display_name: display_name.clone(),
-            path: path.clone(),
-            root_commit: None,
-            kind,
-            anchor: anchor.clone(),
-            fallback,
-            fingerprint,
-        }
-    };
-    match root_commit(&canonical) {
-        Root::Commit(root) => ProjectIdentity {
-            key: format!("git:{root}"),
-            display_name: display_name.clone(),
-            path: path.clone(),
-            root_commit: Some(root),
-            kind: IdentityKind::Repository,
-            anchor: anchor.clone(),
-            fallback: None,
-            fingerprint,
-        },
-        Root::Unborn => {
-            // The first commit is noticed without git: HEAD's branch appears.
-            fingerprint.head = git_dir(&canonical).map(|dir| {
-                let head = dir.join("HEAD");
-                let born = head_names_a_commit(&head).unwrap_or(false);
-                (head, born)
-            });
-            local(IdentityKind::Unborn, None, fingerprint)
-        }
-        Root::Shallow => local(
-            IdentityKind::LocalRepository,
+    // The root is read from the commit the fingerprint names, so the two
+    // always describe the same history.
+    let (root, fallback) = match (&repo.head, repo.shallow) {
+        (None, _) => (None, Some("the repository has no commit yet")),
+        (Some(_), true) => (
+            None,
             Some("a shallow clone has no root commit to name it by"),
-            fingerprint,
         ),
-        Root::Unreadable => local(
-            IdentityKind::LocalRepository,
-            Some("git could not read the repository's history"),
-            fingerprint,
-        ),
-    }
+        (Some(head), false) => match root_commit(&canonical, head) {
+            Some(root) => (Some(root), None),
+            None => (None, Some("git could not read the repository's history")),
+        },
+    };
+    Some(ProjectIdentity {
+        key: match &root {
+            Some(root) => format!("git:{root}"),
+            None => path_key(host, &main, repo.common_id),
+        },
+        display_name,
+        path,
+        root_commit: root,
+        fallback,
+        fingerprint,
+    })
 }
 
-/// The machine-local key for a folder.
-pub fn path_key(host: &str, canonical: &Path) -> String {
+/// The machine-local key for a folder (or a repository without a usable
+/// root) at `canonical` whose file identity is `anchor`.
+pub fn path_key(host: &str, canonical: &Path, anchor: FileId) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(host.as_bytes());
     hasher.update(b"\0");
     hasher.update(canonical.display().to_string().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(anchor.to_string().as_bytes());
     format!("path:{}", &hasher.finalize().to_hex()[..32])
 }
 
@@ -334,6 +312,82 @@ fn folder_name(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string())
+}
+
+fn is_hash(text: &str) -> bool {
+    (text.len() == 40 || text.len() == 64) && text.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// The commit `HEAD` names: `Ok(None)` before the first commit, `Err` when
+/// it cannot be read. Read from the ref files; a repository whose refs are
+/// not plain files (reftable) asks git.
+fn head_commit(git_dir: &Path, common_dir: &Path) -> Result<Option<String>, ()> {
+    match head_from_files(git_dir, common_dir) {
+        Some(head) => Ok(head),
+        None => head_from_git(git_dir),
+    }
+}
+
+/// `None` when the files do not answer.
+fn head_from_files(git_dir: &Path, common_dir: &Path) -> Option<Option<String>> {
+    let mut text = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    // A symbolic ref can name another symbolic ref; a few hops at most.
+    for _ in 0..5 {
+        let trimmed = text.trim();
+        let Some(reference) = trimmed.strip_prefix("ref:") else {
+            return is_hash(trimmed).then(|| Some(trimmed.to_ascii_lowercase()));
+        };
+        let reference = reference.trim();
+        if !reference.starts_with("refs/") || reference.contains("..") {
+            return None;
+        }
+        // Per-worktree refs live in the worktree's git dir, branches in the
+        // common dir.
+        let loose = [git_dir.join(reference), common_dir.join(reference)]
+            .into_iter()
+            .find_map(|file| std::fs::read_to_string(file).ok());
+        if let Some(next) = loose {
+            text = next;
+            continue;
+        }
+        let packed = match std::fs::read_to_string(common_dir.join("packed-refs")) {
+            Ok(packed) => packed,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(_) => return None,
+        };
+        let found = packed
+            .lines()
+            .filter(|line| !line.starts_with('#') && !line.starts_with('^'))
+            .find_map(|line| {
+                let (oid, name) = line.split_once(' ')?;
+                (name.trim() == reference && is_hash(oid)).then(|| oid.to_ascii_lowercase())
+            });
+        // A branch nobody has committed to yet.
+        return Some(found);
+    }
+    None
+}
+
+fn head_from_git(git_dir: &Path) -> Result<Option<String>, ()> {
+    let output = git(git_dir)
+        .args(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
+        .output()
+        .map_err(|_| ())?;
+    if output.status.success() {
+        let head = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        return if is_hash(&head) {
+            Ok(Some(head))
+        } else {
+            Err(())
+        };
+    }
+    // `--verify --quiet` fails quietly for an unborn branch; anything else
+    // (a corrupt repository) cannot be read.
+    if output.stderr.is_empty() {
+        Ok(None)
+    } else {
+        Err(())
+    }
 }
 
 /// Inherited variables that would make git read another repository, index,
@@ -386,95 +440,56 @@ fn git(dir: &Path) -> Command {
     command
 }
 
-fn git_common_dir(dir: &Path) -> Option<PathBuf> {
+/// The workspace's git dir and the repository's common dir, both absolute
+/// and canonical; `None` outside a repository.
+fn git_dirs(dir: &Path) -> Option<(PathBuf, PathBuf)> {
     let output = git(dir)
-        .args(["rev-parse", "--git-common-dir"])
+        .args(["rev-parse", "--absolute-git-dir", "--git-common-dir"])
         .output()
         .ok()?;
     if !output.status.success() {
         return None;
     }
-    let raw = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    if raw.is_empty() {
-        return None;
-    }
-    let common = PathBuf::from(&raw);
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut lines = text.lines().map(str::trim);
+    let git_dir = PathBuf::from(lines.next().filter(|line| !line.is_empty())?);
+    let common = PathBuf::from(lines.next().filter(|line| !line.is_empty())?);
     let common = if common.is_absolute() {
         common
     } else {
         dir.join(common)
     };
-    Some(std::fs::canonicalize(&common).unwrap_or(common))
+    Some((
+        std::fs::canonicalize(&git_dir).ok()?,
+        std::fs::canonicalize(&common).ok()?,
+    ))
 }
 
-fn git_dir(dir: &Path) -> Option<PathBuf> {
+/// The lowest root commit reachable from `head`, so a history with several
+/// roots (a merge of unrelated histories) still has one answer.
+fn root_commit(dir: &Path, head: &str) -> Option<String> {
     let output = git(dir)
-        .args(["rev-parse", "--absolute-git-dir"])
+        .args(["rev-list", "--max-parents=0", head, "--"])
         .output()
         .ok()?;
     if !output.status.success() {
         return None;
     }
-    let raw = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    (!raw.is_empty()).then(|| PathBuf::from(raw))
-}
-
-enum Root {
-    /// The lowest root commit reachable from `HEAD`.
-    Commit(String),
-    /// No commit yet.
-    Unborn,
-    /// A shallow clone: its oldest commit is not the root.
-    Shallow,
-    /// git failed for another reason.
-    Unreadable,
-}
-
-/// The lowest root commit reachable from `HEAD`, so a repository with
-/// several roots (a merged history) still has one stable answer.
-fn root_commit(dir: &Path) -> Root {
-    let Ok(head) = git(dir)
-        .args(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
-        .output()
-    else {
-        return Root::Unreadable;
-    };
-    if !head.status.success() {
-        // `--verify --quiet` fails quietly for an unborn branch; anything
-        // else (a corrupt repository) is unreadable.
-        return if head.stderr.is_empty() {
-            Root::Unborn
-        } else {
-            Root::Unreadable
-        };
-    }
-    match git(dir)
-        .args(["rev-parse", "--is-shallow-repository"])
-        .output()
-    {
-        Ok(output) if output.status.success() => {
-            if String::from_utf8_lossy(&output.stdout).trim() != "false" {
-                return Root::Shallow;
-            }
-        }
-        _ => return Root::Unreadable,
-    }
-    let Ok(output) = git(dir)
-        .args(["rev-list", "--max-parents=0", "HEAD"])
-        .output()
-    else {
-        return Root::Unreadable;
-    };
-    if !output.status.success() {
-        return Root::Unreadable;
-    }
     String::from_utf8_lossy(&output.stdout)
         .lines()
         .map(str::trim)
-        .filter(|line| line.len() >= 40 && line.chars().all(|c| c.is_ascii_hexdigit()))
+        .filter(|line| is_hash(line))
         .map(str::to_owned)
         .min()
-        .map_or(Root::Unreadable, Root::Commit)
+}
+
+/// Whether `root` is an ancestor of `head`. Any failure answers no, which
+/// resolves from scratch.
+fn is_ancestor(dir: &Path, root: &str, head: &str) -> bool {
+    git(dir)
+        .args(["merge-base", "--is-ancestor", root, head])
+        .output()
+        .is_ok_and(|output| output.status.success())
 }
 
 #[cfg(test)]
@@ -494,69 +509,21 @@ mod tests {
         assert!(status.success(), "git {args:?}");
     }
 
+    fn commit_in(dir: &Path, file: &str) {
+        std::fs::write(dir.join(file), file).unwrap();
+        run(dir, &["add", file]);
+        run(dir, &["commit", "-q", "-m", file]);
+    }
+
     fn repo() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         run(dir.path(), &["init", "-q"]);
-        std::fs::write(dir.path().join("a"), "a").unwrap();
-        run(dir.path(), &["add", "a"]);
-        run(dir.path(), &["commit", "-q", "-m", "init"]);
+        commit_in(dir.path(), "a");
         dir
     }
 
-    #[test]
-    fn a_repository_is_keyed_by_its_root_commit() {
-        let dir = repo();
-        let identity = resolve(dir.path(), "host_a");
-        assert!(identity.key.starts_with("git:"), "{identity:?}");
-        assert!(!identity.provisional());
-        // Another machine resolves the same repository to the same key.
-        assert_eq!(resolve(dir.path(), "host_b").key, identity.key);
-        // A later commit does not change it.
-        std::fs::write(dir.path().join("b"), "b").unwrap();
-        run(dir.path(), &["add", "b"]);
-        run(dir.path(), &["commit", "-q", "-m", "two"]);
-        assert_eq!(resolve(dir.path(), "host_a").key, identity.key);
-    }
-
-    #[test]
-    fn worktrees_and_clones_share_the_key() {
-        let dir = repo();
-        let key = resolve(dir.path(), "host").key;
-        let worktree = dir.path().join("wt");
-        run(
-            dir.path(),
-            &[
-                "worktree",
-                "add",
-                "-q",
-                "-b",
-                "side",
-                worktree.to_str().unwrap(),
-            ],
-        );
-        assert_eq!(resolve(&worktree, "host").key, key);
-        let clone_parent = tempfile::tempdir().unwrap();
-        let clone = clone_parent.path().join("clone");
-        run(
-            clone_parent.path(),
-            &[
-                "clone",
-                "-q",
-                dir.path().to_str().unwrap(),
-                clone.to_str().unwrap(),
-            ],
-        );
-        assert_eq!(resolve(&clone, "host").key, key);
-    }
-
-    #[test]
-    fn a_plain_folder_gets_a_machine_local_path_key() {
-        let dir = tempfile::tempdir().unwrap();
-        let a = resolve(dir.path(), "host_a");
-        let b = resolve(dir.path(), "host_b");
-        assert!(a.key.starts_with("path:"));
-        assert_ne!(a.key, b.key, "a path key is per machine");
-        assert!(!a.provisional());
+    fn key(path: &Path, host: &str) -> String {
+        resolve(path, host).expect("resolves").key
     }
 
     fn head(dir: &Path) -> String {
@@ -569,18 +536,72 @@ mod tests {
     }
 
     #[test]
+    fn a_repository_is_keyed_by_its_root_commit() {
+        let dir = repo();
+        let identity = resolve(dir.path(), "host_a").unwrap();
+        assert!(identity.is_git(), "{identity:?}");
+        // Another machine resolves the same repository to the same key.
+        assert_eq!(key(dir.path(), "host_b"), identity.key);
+        // A later commit does not change it.
+        commit_in(dir.path(), "b");
+        assert_eq!(key(dir.path(), "host_a"), identity.key);
+    }
+
+    #[test]
+    fn worktrees_and_clones_share_the_key() {
+        let dir = repo();
+        let key_main = key(dir.path(), "host");
+        let worktree = dir.path().join("wt");
+        run(
+            dir.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "side",
+                worktree.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(key(&worktree, "host"), key_main);
+        let clone_parent = tempfile::tempdir().unwrap();
+        let clone = clone_parent.path().join("clone");
+        run(
+            clone_parent.path(),
+            &[
+                "clone",
+                "-q",
+                dir.path().to_str().unwrap(),
+                clone.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(key(&clone, "host"), key_main);
+    }
+
+    #[test]
+    fn a_plain_folder_gets_a_machine_local_path_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = key(dir.path(), "host_a");
+        assert!(a.starts_with("path:"));
+        assert_ne!(a, key(dir.path(), "host_b"), "a path key is per machine");
+        assert_eq!(a, key(dir.path(), "host_a"), "and stable");
+    }
+
+    #[test]
+    fn a_missing_workspace_is_not_resolved() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(resolve(&dir.path().join("gone"), "host"), None);
+    }
+
+    #[test]
     fn replacement_refs_and_grafts_cannot_borrow_another_projects_key() {
         let own = repo();
-        let own_key = resolve(own.path(), "host").key;
+        let own_key = key(own.path(), "host");
         let other = tempfile::tempdir().unwrap();
         run(other.path(), &["init", "-q"]);
-        std::fs::write(other.path().join("b"), "b").unwrap();
-        run(other.path(), &["add", "b"]);
-        run(other.path(), &["commit", "-q", "-m", "other root"]);
-        std::fs::write(other.path().join("c"), "c").unwrap();
-        run(other.path(), &["add", "c"]);
-        run(other.path(), &["commit", "-q", "-m", "other second"]);
-        let other_key = resolve(other.path(), "host").key;
+        commit_in(other.path(), "b");
+        commit_in(other.path(), "c");
+        let other_key = key(other.path(), "host");
         assert_ne!(own_key, other_key);
         let own_root = head(own.path());
         let other_head = head(other.path());
@@ -604,7 +625,7 @@ mod tests {
             String::from_utf8_lossy(&plain.stdout).contains(&other_key["git:".len()..]),
             "the replacement really redirects an unprotected git"
         );
-        assert_eq!(resolve(own.path(), "host").key, own_key);
+        assert_eq!(key(own.path(), "host"), own_key);
         run(own.path(), &["replace", "-d", &own_root]);
         // A graft file does the same through another door.
         let grafts = own.path().join(".git/info/grafts");
@@ -619,7 +640,7 @@ mod tests {
             String::from_utf8_lossy(&plain.stdout).contains(&other_key["git:".len()..]),
             "the graft really redirects an unprotected git"
         );
-        assert_eq!(resolve(own.path(), "host").key, own_key);
+        assert_eq!(key(own.path(), "host"), own_key);
     }
 
     #[test]
@@ -663,10 +684,8 @@ mod tests {
     #[test]
     fn a_shallow_clone_gets_a_machine_local_key_and_says_why() {
         let dir = repo();
-        std::fs::write(dir.path().join("b"), "b").unwrap();
-        run(dir.path(), &["add", "b"]);
-        run(dir.path(), &["commit", "-q", "-m", "two"]);
-        let full = resolve(dir.path(), "host").key;
+        commit_in(dir.path(), "b");
+        let full = key(dir.path(), "host");
         let parent = tempfile::tempdir().unwrap();
         let shallow = parent.path().join("shallow");
         run(
@@ -680,86 +699,157 @@ mod tests {
                 shallow.to_str().unwrap(),
             ],
         );
-        let identity = resolve(&shallow, "host");
+        let identity = resolve(&shallow, "host").unwrap();
         assert!(identity.key.starts_with("path:"), "{identity:?}");
         assert_ne!(identity.key, full);
-        assert!(!identity.provisional());
         assert!(identity.fallback.is_some());
+        // Deepening it changes what the key depends on.
+        run(&shallow, &["fetch", "-q", "--unshallow"]);
+        assert_eq!(identity.check(), Check::Broken);
+        assert_eq!(key(&shallow, "host"), full);
+    }
+
+    /// Moves the checkout at `path` aside and runs `make` to put another one
+    /// there.
+    fn replace(path: &Path, make: impl FnOnce(&Path)) {
+        let aside = path.with_extension(format!(
+            "old{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::rename(path, aside).unwrap();
+        make(path);
     }
 
     #[test]
-    fn an_empty_repository_is_provisional_until_its_first_commit() {
-        let dir = tempfile::tempdir().unwrap();
-        run(dir.path(), &["init", "-q"]);
-        let before = resolve(dir.path(), "host");
-        assert!(before.key.starts_with("path:"));
-        assert!(before.provisional());
-        std::fs::write(dir.path().join("a"), "a").unwrap();
-        run(dir.path(), &["add", "a"]);
-        run(dir.path(), &["commit", "-q", "-m", "init"]);
-        let after = resolve(dir.path(), "host");
-        assert!(after.key.starts_with("git:"));
-        assert!(!after.provisional());
-    }
-
-    fn commit_in(dir: &Path, file: &str) {
-        std::fs::write(dir.join(file), file).unwrap();
-        run(dir, &["add", file]);
-        run(dir, &["commit", "-q", "-m", file]);
+    fn a_checkout_replaced_at_the_same_path_is_another_project() {
+        let parent = tempfile::tempdir().unwrap();
+        let path = parent.path().join("work");
+        // git → unrelated git.
+        std::fs::create_dir(&path).unwrap();
+        run(&path, &["init", "-q"]);
+        commit_in(&path, "a");
+        let first = resolve(&path, "host").unwrap();
+        replace(&path, |path| {
+            std::fs::create_dir(path).unwrap();
+            run(path, &["init", "-q"]);
+            commit_in(path, "b");
+        });
+        assert_eq!(first.check(), Check::Broken);
+        assert_ne!(key(&path, "host"), first.key);
     }
 
     #[test]
-    fn a_checkout_replaced_at_the_same_path_breaks_the_fingerprint() {
+    fn an_unborn_repository_replaced_by_another_is_another_project() {
         let parent = tempfile::tempdir().unwrap();
         let path = parent.path().join("work");
         std::fs::create_dir(&path).unwrap();
         run(&path, &["init", "-q"]);
-        commit_in(&path, "a");
-        let identity = resolve(&path, "host");
-        assert!(identity.still_current());
-        // Another, unrelated repository at the same path (the old checkout
-        // moved aside, as a re-clone does).
-        std::fs::rename(&path, parent.path().join("old")).unwrap();
+        let first = resolve(&path, "host").unwrap();
+        assert!(first.key.starts_with("path:"));
+        assert!(first.fallback.is_some());
+        replace(&path, |path| {
+            std::fs::create_dir(path).unwrap();
+            run(path, &["init", "-q"]);
+        });
+        assert_eq!(first.check(), Check::Broken);
+        let second = resolve(&path, "host").unwrap();
+        assert!(second.key.starts_with("path:"));
+        assert_ne!(second.key, first.key, "same path, another repository");
+    }
+
+    #[test]
+    fn a_folder_replaced_by_another_folder_is_another_project() {
+        let parent = tempfile::tempdir().unwrap();
+        let path = parent.path().join("work");
         std::fs::create_dir(&path).unwrap();
-        run(&path, &["init", "-q"]);
-        commit_in(&path, "b");
-        assert!(!identity.still_current());
-        assert_ne!(resolve(&path, "host").key, identity.key);
+        let first = resolve(&path, "host").unwrap();
+        replace(&path, |path| std::fs::create_dir(path).unwrap());
+        assert_eq!(first.check(), Check::Broken);
+        assert_ne!(key(&path, "host"), first.key);
     }
 
     #[test]
     fn a_folder_that_becomes_a_repository_breaks_the_fingerprint() {
         let dir = tempfile::tempdir().unwrap();
-        let identity = resolve(dir.path(), "host");
-        assert_eq!(identity.kind, IdentityKind::Folder);
+        let identity = resolve(dir.path(), "host").unwrap();
         assert!(identity.still_current());
         run(dir.path(), &["init", "-q"]);
-        assert!(!identity.still_current());
+        assert_eq!(identity.check(), Check::Broken);
     }
 
     #[test]
-    fn a_first_commit_breaks_an_unborn_fingerprint_and_later_commits_do_not() {
+    fn a_first_commit_makes_a_new_git_key_and_later_commits_move_head() {
         let dir = tempfile::tempdir().unwrap();
         run(dir.path(), &["init", "-q"]);
-        let unborn = resolve(dir.path(), "host");
-        assert_eq!(unborn.kind, IdentityKind::Unborn);
+        let unborn = resolve(dir.path(), "host").unwrap();
         assert!(unborn.still_current());
         commit_in(dir.path(), "a");
-        assert!(!unborn.still_current());
-        let born = resolve(dir.path(), "host");
-        assert_eq!(born.kind, IdentityKind::Repository);
-        assert_eq!(born.anchor, unborn.anchor, "the same repository");
+        assert_eq!(unborn.check(), Check::Broken, "resolved from scratch");
+        let born = resolve(dir.path(), "host").unwrap();
+        assert!(born.is_git());
+        assert_ne!(born.key, unborn.key);
         commit_in(dir.path(), "b");
-        assert!(born.still_current());
+        let Check::HeadMoved(moved) = born.check() else {
+            panic!("{:?}", born.check());
+        };
+        assert_eq!(moved, head(dir.path()));
+        let again = revalidate(&born, &moved, "host").unwrap();
+        assert_eq!(again.key, born.key);
+        assert!(again.still_current());
     }
 
     #[test]
-    fn a_missing_workspace_does_not_hold() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("gone");
-        std::fs::create_dir(&path).unwrap();
-        let identity = resolve(&path, "host");
-        std::fs::remove_dir(&path).unwrap();
-        assert!(!identity.still_current());
+    fn a_branch_with_unrelated_history_changes_the_key() {
+        let dir = repo();
+        let first = resolve(dir.path(), "host").unwrap();
+        let branch = Command::new("git")
+            .args(["symbolic-ref", "--short", "HEAD"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        let branch = String::from_utf8_lossy(&branch.stdout).trim().to_owned();
+        run(dir.path(), &["checkout", "-q", "--orphan", "other"]);
+        run(dir.path(), &["rm", "-q", "-r", "-f", "--cached", "."]);
+        commit_in(dir.path(), "z");
+        let Check::HeadMoved(moved) = first.check() else {
+            panic!("{:?}", first.check());
+        };
+        let second = revalidate(&first, &moved, "host").unwrap();
+        assert!(second.is_git());
+        assert_ne!(second.key, first.key);
+        // Switching back is the first project again.
+        run(dir.path(), &["checkout", "-q", "-f", &branch]);
+        let third = revalidate(&second, &head(dir.path()), "host").unwrap();
+        assert_eq!(third.key, first.key);
+    }
+
+    #[test]
+    fn head_is_read_from_loose_and_packed_refs_and_worktrees() {
+        let dir = repo();
+        let identity = resolve(dir.path(), "host").unwrap();
+        let repo = identity.fingerprint.repo().unwrap();
+        assert_eq!(repo.head.as_deref(), Some(head(dir.path()).as_str()));
+        run(dir.path(), &["pack-refs", "--all", "--prune"]);
+        assert!(identity.still_current(), "packed refs read the same");
+        let worktree = dir.path().join("wt");
+        run(
+            dir.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "side",
+                worktree.to_str().unwrap(),
+            ],
+        );
+        let linked = resolve(&worktree, "host").unwrap();
+        assert_eq!(linked.key, identity.key);
+        commit_in(&worktree, "w");
+        assert!(matches!(linked.check(), Check::HeadMoved(_)));
+        assert!(identity.still_current(), "another worktree's commit");
     }
 }

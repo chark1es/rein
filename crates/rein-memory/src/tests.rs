@@ -9,7 +9,7 @@ use rein_protocol::{
 };
 
 use crate::retrieve::{assemble, search};
-use crate::store::{Change, DeleteScope, InjectionRecord, NewMemory, ProjectRow};
+use crate::store::{Change, DeleteScope, InjectionRecord, NewMemory};
 use crate::{Access, Actor, MemoryError, MemoryStore, ScopeSet};
 
 fn new(kind: MemoryScopeKind, id: &str, title: &str, body: &str) -> NewMemory {
@@ -654,128 +654,6 @@ async fn injections_are_recorded_and_counted_without_raising_rank() {
         rows[0].0.reasons.is_empty(),
         "a deleted memory's injection keeps its id, not the reasons that quoted it"
     );
-}
-
-#[tokio::test]
-async fn a_provisional_project_is_rekeyed_with_its_memories() {
-    use crate::project::IdentityKind;
-    let (_dir, store) = file_store().await;
-    let row = ProjectRow {
-        key: "path:abc".into(),
-        display_name: "demo".into(),
-        last_path: "/w/demo".into(),
-        root_commit: None,
-        excluded: true,
-        kind: Some(IdentityKind::Unborn),
-        anchor: Some("/w/demo/.git|1:2:3".into()),
-    };
-    assert_eq!(store.record_project(&row, "host").await.unwrap(), 0);
-    store.set_project_excluded("path:abc", true).await.unwrap();
-    store
-        .insert(
-            new(MemoryScopeKind::Project, "path:abc", "early note", ""),
-            &Actor::User,
-            "",
-        )
-        .await
-        .unwrap();
-    let before = store.generation();
-    assert_eq!(
-        store
-            .record_project(
-                &ProjectRow {
-                    key: "git:root".into(),
-                    root_commit: Some("root".into()),
-                    excluded: false,
-                    kind: Some(IdentityKind::Repository),
-                    ..row.clone()
-                },
-                "host",
-            )
-            .await
-            .unwrap(),
-        1
-    );
-    assert!(store.generation() > before, "a re-key invalidates blocks");
-    let projects = store.projects().await.unwrap();
-    assert_eq!(projects.len(), 1);
-    assert_eq!(projects[0].0.key, "git:root");
-    assert!(projects[0].0.excluded, "the exclusion carried over");
-    assert_eq!(projects[0].1, 1);
-}
-
-#[tokio::test]
-async fn only_an_unborn_repository_with_the_same_anchor_is_rekeyed() {
-    use crate::project::IdentityKind;
-    let (_dir, store) = file_store().await;
-    let base = |key: &str, kind: IdentityKind, anchor: Option<&str>| ProjectRow {
-        key: key.into(),
-        display_name: "demo".into(),
-        last_path: "/w/demo".into(),
-        root_commit: None,
-        excluded: false,
-        kind: Some(kind),
-        anchor: anchor.map(str::to_owned),
-    };
-    let note = |key: &str| new(MemoryScopeKind::Project, key, "early note", "");
-    // A plain folder, then a clone at the same path.
-    store
-        .record_project(&base("path:folder", IdentityKind::Folder, None), "host")
-        .await
-        .unwrap();
-    store
-        .insert(note("path:folder"), &Actor::User, "")
-        .await
-        .unwrap();
-    let moved = store
-        .record_project(
-            &base(
-                "git:a",
-                IdentityKind::Repository,
-                Some("/w/demo/.git|1:1:1"),
-            ),
-            "host",
-        )
-        .await
-        .unwrap();
-    assert_eq!(moved, 0, "a folder's notes never move to a clone");
-    // An unborn repository replaced by another repository (another anchor).
-    store
-        .record_project(
-            &base(
-                "path:unborn",
-                IdentityKind::Unborn,
-                Some("/w/demo/.git|1:2:2"),
-            ),
-            "host",
-        )
-        .await
-        .unwrap();
-    store
-        .insert(note("path:unborn"), &Actor::User, "")
-        .await
-        .unwrap();
-    let moved = store
-        .record_project(
-            &base(
-                "git:b",
-                IdentityKind::Repository,
-                Some("/w/demo/.git|1:3:3"),
-            ),
-            "host",
-        )
-        .await
-        .unwrap();
-    assert_eq!(moved, 0, "another repository's first commit moves nothing");
-    let keys: Vec<String> = store
-        .projects()
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|(row, _)| row.key)
-        .collect();
-    assert!(keys.contains(&"path:folder".to_owned()));
-    assert!(keys.contains(&"path:unborn".to_owned()));
 }
 
 #[tokio::test]
