@@ -2030,11 +2030,26 @@ export async function pairByCode(code: string): Promise<boolean> {
  * withdrawal only touch the state while that attempt is still the one shown:
  * a newer check (Back, then another claim) is never cleared, replaced or
  * reported as paired by an older one, which ends without a word.
+ *
+ * Once approved, the check is cleared and the rest of the success (the
+ * refresh, the toast, the way home) belongs to that same attempt and that
+ * computer: `stillCurrent()` is asked right before every side effect after an
+ * await, and a newer check or another computer in use ends it silently.
  */
 export async function confirmPairingSas(): Promise<boolean> {
   const pending = remoteStore.getState().sasConfirm;
   if (!pending || pending.waiting) return false;
   const isCurrent = () => remoteStore.getState().sasConfirm?.attempt === pending.attempt;
+  let approved = false;
+  const stillCurrent = () => {
+    const state = remoteStore.getState();
+    // No newer claim started, and this check is still shown (or, once
+    // approved, cleared by this attempt and not replaced).
+    const ours =
+      codeCheckAttempts === pending.attempt &&
+      (approved ? state.sasConfirm === null : state.sasConfirm?.attempt === pending.attempt);
+    return ours && state.activeMachineId === pending.active.machineId;
+  };
   if (mockFixtures) {
     writeActiveRemote(pending.active);
     patch({
@@ -2046,6 +2061,7 @@ export async function confirmPairingSas(): Promise<boolean> {
       variant: "success",
       title: i18n.t("pairing:toasts.paired", { name: pending.machineName }),
     });
+    navigate({ kind: "inbox" });
     return true;
   }
   writeActiveRemote(pending.active);
@@ -2070,12 +2086,16 @@ export async function confirmPairingSas(): Promise<boolean> {
     });
     return false;
   }
+  if (!stillCurrent()) return false;
+  approved = true;
   patch({ sasConfirm: null });
   await refresh();
+  if (!stillCurrent()) return false;
   pushToast({
     variant: "success",
     title: i18n.t("pairing:toasts.paired", { name: pending.machineName }),
   });
+  navigate({ kind: "inbox" });
   return true;
 }
 

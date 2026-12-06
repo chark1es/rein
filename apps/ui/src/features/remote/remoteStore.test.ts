@@ -30,6 +30,7 @@ import {
   activateMachine,
   confirmPairingSas,
   continuePairing,
+  forgetMachine,
   getRemoteState,
   machineLink,
   pairByCode,
@@ -676,6 +677,70 @@ describe("a machine with an unfinished code check", () => {
     expect(await picking).toBe("codeCheck");
     expect(getRemoteState().activeMachineId).toBeNull();
     expect(getRemoteState().busy).toBeNull();
+  });
+});
+
+describe("an approved code check's last steps", () => {
+  const NEWER_SAS = "9999 8888 7777";
+
+  /** Confirms a check, has the host approve it, and holds the refresh after it. */
+  async function approvedWithSlowRefresh() {
+    const client = fakeClient();
+    setConnectClient(client as never);
+    await pairByCode("ABCD-EFGH");
+    let answerMe: () => void = () => {};
+    client.me = vi.fn(
+      () =>
+        new Promise<Awaited<ReturnType<ReturnType<typeof fakeClient>["me"]>>>((resolve) => {
+          answerMe = () =>
+            resolve({
+              user: { id: "user-1", email: null, display_name: "Dev", avatar_url: null },
+              devices: [{ id: "phone" }],
+            });
+        }),
+    );
+    const confirming = confirmPairingSas();
+    await vi.advanceTimersByTimeAsync(0);
+    handshake(MACHINE.id);
+    await vi.advanceTimersByTimeAsync(2_000);
+    // Approved: the check is cleared and the refresh is on its way.
+    expect(getRemoteState().sasConfirm).toBeNull();
+    expect(client.me).toHaveBeenCalled();
+    const { navigate } = await import("@/lib/store/appStore");
+    vi.mocked(navigate).mockClear();
+    return { client, confirming, answerMe: () => answerMe(), navigate: vi.mocked(navigate) };
+  }
+
+  it("end silently when a newer code check starts during the refresh", async () => {
+    const { client, confirming, answerMe, navigate } = await approvedWithSlowRefresh();
+    client.pairingSas.mockResolvedValueOnce(NEWER_SAS);
+    await pairByCode("WXYZ-WXYZ");
+    navigate.mockClear();
+    answerMe();
+
+    expect(await confirming).toBe(false);
+    expect(navigate).not.toHaveBeenCalled();
+    expect(host.toasts.some((toast) => toast.title?.includes("Paired with"))).toBe(false);
+    expect(getRemoteState().sasConfirm).toMatchObject({ sas: NEWER_SAS, waiting: false });
+  });
+
+  it("end silently when the computer in use changes during the refresh", async () => {
+    const { confirming, answerMe, navigate } = await approvedWithSlowRefresh();
+    forgetMachine();
+    answerMe();
+
+    expect(await confirming).toBe(false);
+    expect(navigate).not.toHaveBeenCalled();
+    expect(host.toasts.some((toast) => toast.title?.includes("Paired with"))).toBe(false);
+  });
+
+  it("report the pairing and go home when nothing changed", async () => {
+    const { confirming, answerMe, navigate } = await approvedWithSlowRefresh();
+    answerMe();
+
+    expect(await confirming).toBe(true);
+    expect(navigate.mock.calls).toEqual([[{ kind: "inbox" }]]);
+    expect(host.toasts.at(-1)?.title).toContain("Paired with atlas");
   });
 });
 

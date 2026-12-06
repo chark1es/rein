@@ -167,11 +167,7 @@ export function PairingPage() {
             type="button"
             className="q-btn primary"
             disabled={waiting}
-            onClick={() => {
-              void confirmPairingSas().then((ok) => {
-                if (ok) navigate({ kind: "inbox" });
-              });
-            }}
+            onClick={() => void confirmPairingSas()}
           >
             {waiting ? t("sas.waitingHost") : t("sas.match")}
           </button>
