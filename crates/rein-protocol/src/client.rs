@@ -1208,9 +1208,11 @@ pub enum ClientRequest {
         /// The rows this change was built from: each row's name to the
         /// members the sender saw in it (empty: no such row). With it the
         /// daemon saves nothing, and answers with a conflict, when any of
-        /// those rows holds other members now, when a named model is in a row
-        /// not listed here, or when the change would move a model it does not
-        /// name (other than one joining or leaving the row named after it).
+        /// those rows holds other members now or a named model is in a row
+        /// not listed here (both checked before any rule), or when the
+        /// planned change would move a model it does not name. The only
+        /// model that may move unnamed is a row's namesake leaving as its row
+        /// dissolves; a namesake that would join the row must be named.
         /// The Usage page sends it with every change, an Undo included.
         #[serde(default)]
         #[ts(
