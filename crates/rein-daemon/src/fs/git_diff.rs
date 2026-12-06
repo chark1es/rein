@@ -705,7 +705,9 @@ fn bom_paths(repo: &Path, rev: Option<&str>, paths: &[&str]) -> BTreeSet<String>
             .iter()
             .map(|path| format!(":(literal){path}"))
             .collect();
-        let mut args = vec!["grep", "-l", "-z", "-I", "-F", "-e", "\u{feff}"];
+        // Anchored to a line start: a mark in the middle of a line is text the
+        // pane keeps, so only one that can open the file is a candidate.
+        let mut args = vec!["grep", "-l", "-z", "-I", "-e", "^\u{feff}"];
         args.extend(rev);
         args.push("--");
         args.extend(literal.iter().map(String::as_str));
