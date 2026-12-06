@@ -22,7 +22,7 @@ describe("hostStatus", () => {
 
   it("reads a phone with no computer as empty, not offline (ADR-083)", () => {
     expect(hostStatus({ loading: false, offline: true, rows: [], noComputer: true })).toEqual({
-      text: "No computer connected",
+      text: "No computer",
       icon: "off",
     });
   });

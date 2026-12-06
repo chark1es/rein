@@ -911,11 +911,9 @@ function startOrPark(app: ReinClient): void {
   const noComputer = needsComputer(readBootConfig());
   const state = getState();
   if (state.noComputer !== noComputer || noComputer) {
-    setState({
-      ...state,
-      noComputer,
-      ...(noComputer ? { loadingThreads: false } : {}),
-    });
+    // A computer that just appeared has sent no threads yet: home shows them
+    // loading until its first list, not "No projects yet".
+    setState({ ...state, noComputer, loadingThreads: !noComputer });
   }
   // A phone with no computer opens on the empty home; dialing the loopback
   // default would only fail and be shown as offline. The client is stopped

@@ -146,6 +146,8 @@ describe("a computer added after the app started", () => {
     rememberSecret("rein.token", "tok");
     store.restartConnection();
     expect(store.getState().noComputer).toBe(false);
+    // Its threads are on their way: home shows them loading, not an empty list.
+    expect(store.getState().loadingThreads).toBe(true);
 
     forgetSecret("rein.token");
     store.restartConnection();

@@ -31,7 +31,8 @@ export function hostStatus(input: {
   noComputer?: boolean;
 }): HostStatus {
   const { loading, offline, rows } = input;
-  if (input.noComputer) return { text: i18n.t("sidebar:noComputer.title"), icon: "off" };
+  // The footer shares a 240px rail with four buttons: the short form fits.
+  if (input.noComputer) return { text: i18n.t("sidebar:noComputer.footer"), icon: "off" };
   if (loading) return { text: i18n.t("sidebar:status.connecting"), icon: "orb" };
   if (offline) return { text: i18n.t("sidebar:status.offline"), icon: "off" };
   if (rows.length === 0) return { text: i18n.t("sidebar:status.none"), icon: "off" };

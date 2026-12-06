@@ -271,6 +271,7 @@
   },
   "noComputer": {
     "title": "No computer connected",
+    "footer": "No computer",
     "body": "Add a computer to see its threads here and start new ones from this phone.",
     "add": "Add a computer"
   },

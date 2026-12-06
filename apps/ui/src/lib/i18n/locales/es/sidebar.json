@@ -280,6 +280,7 @@
   },
   "noComputer": {
     "title": "Ningún ordenador conectado",
+    "footer": "Sin ordenador",
     "body": "Añade un ordenador para ver aquí sus hilos y empezar otros nuevos desde este teléfono.",
     "add": "Añadir un ordenador"
   },
