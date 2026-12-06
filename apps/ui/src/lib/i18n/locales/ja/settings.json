@@ -537,6 +537,29 @@
       "harnesses": "Harness",
       "latency": "レイテンシ",
       "enabled": "有効"
+    },
+    "relayLink": {
+      "title": "rein-connect",
+      "hint": "同じネットワークにいないとき、ほかのデバイスはここを通ってこのコンピューターに接続します。",
+      "connected": "接続済み",
+      "connectedSince": "{{time}} から接続中",
+      "reconnecting": "再接続中",
+      "connecting": "rein-connect に接続しています。",
+      "nextTry": "次の試行は {{time}} です。",
+      "notSignedIn": "未サインイン",
+      "notSignedInHint": "ほかのデバイスから接続できるように、このコンピューターで <code>reind login</code> を実行してください。",
+      "signedOut": "サインアウト済み",
+      "signedOutHint": "rein-connect はこのコンピューターのサインインを受け付けなくなりました。<code>reind login</code> をもう一度実行してください。",
+      "reason": {
+        "unreachable": "このコンピューターから rein-connect に接続できません。",
+        "timeout": "rein-connect が時間内に応答しませんでした。",
+        "refused": "rein-connect が接続を拒否しました。",
+        "refusedStatus": "rein-connect が接続を拒否しました（HTTP {{status}}）。",
+        "silent": "接続が応答しなくなったため切断しました。",
+        "closed": "rein-connect が接続を閉じました。",
+        "restarting": "rein-connect を再起動しています。",
+        "refresh_failed": "このコンピューターのサインインを更新できませんでした。"
+      }
     }
   },
   "network": {
