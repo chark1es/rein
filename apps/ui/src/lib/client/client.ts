@@ -1703,7 +1703,9 @@ export class ReinClient {
    * its resume grace) and probes once more; only when that also goes
    * unanswered, or the transport cannot re-dial, is the socket replaced.
    * `redialBefore` re-dials first, for a network change or an app resume,
-   * where the old paths are probably gone already.
+   * where the old paths are probably gone already. A frame of any kind
+   * since the probe went out proves the link, and a deadline that passed
+   * while the device slept is retried, never judged (ADR-092).
    */
   private probeLink(deadlineMs: number, redialBefore = false, afterRedial = false): void {
     if (this.probing || !this.socketOpen || !this.handshaken) return;
@@ -1727,8 +1729,17 @@ export class ReinClient {
         // A daemon's own refusal is an answer; a dropped socket is already
         // being handled by its close.
         if (kind !== "requestTimeout") return;
+        // Any frame since the probe went out proves the link, whatever
+        // happened to this one request.
+        if (this.lastInboundAt > started) return;
         // The transport is re-dialing on its own: its own close ends it.
         if (this.transportDegraded) return;
+        // The deadline passed while this device slept: the silence was ours,
+        // so ask again rather than judging the link by it.
+        if (Date.now() - (started + deadlineMs) > SLEEP_GAP_MS) {
+          this.probeLink(WAKE_PROBE_MS, true, afterRedial);
+          return;
+        }
         if (!redialed && transport.redialNow) {
           this.probeLink(WAKE_PROBE_MS, true, true);
           return;

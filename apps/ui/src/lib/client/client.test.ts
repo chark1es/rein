@@ -1751,3 +1751,60 @@ describe("recovery (ADR-092)", () => {
     expect(transports.length).toBe(1);
   });
 });
+
+describe("probe evidence (ADR-092, council r1)", () => {
+  function probes(transport: FakeTransport | undefined): number {
+    return transport?.sent.filter((frame) => frame.body.type === "list_hosts").length ?? 0;
+  }
+
+  it("keeps a link that sent anything after the probe went out", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, transports } = harness(() => new FakeTransport(), {
+        reconnect: { baseMs: 4_000, jitter: 0, maxAttempts: 4 },
+      });
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      const first = transports[0];
+      if (first) first.answerAll = false;
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(probes(first)).toBe(1);
+      // The probe itself goes unanswered, but an event arrives meanwhile.
+      await vi.advanceTimersByTimeAsync(2_000);
+      first?.emit(1, approvalEvent("a1"));
+      await vi.advanceTimersByTimeAsync(3_100);
+      expect(first?.closed).toBe(false);
+      expect(client.getSnapshot().status).toBe("online");
+      client.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("asks again when the probe's deadline passed while the device slept", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, transports } = harness(() => new FakeTransport(), {
+        reconnect: { baseMs: 4_000, jitter: 0, maxAttempts: 4 },
+      });
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      const first = transports[0];
+      if (first) first.answerAll = false;
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(probes(first)).toBe(1);
+      // The device sleeps for a minute with the probe in flight, then wakes
+      // to a link that answers.
+      if (first) first.answerAll = true;
+      vi.setSystemTime(Date.now() + 60_000);
+      await vi.advanceTimersByTimeAsync(5_000);
+      // The late deadline asks again (the late liveness check may as well).
+      expect(probes(first)).toBeGreaterThanOrEqual(2);
+      expect(first?.closed).toBe(false);
+      expect(client.getSnapshot().status).toBe("online");
+      client.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
