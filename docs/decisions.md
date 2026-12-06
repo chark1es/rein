@@ -5311,3 +5311,97 @@ Rejected: letting agents name scope ids (a prompt injection could aim a write at
 project); letting agents edit the person's memories directly and relying on revisions to undo
 (the edited text would already have reached other turns); a separate review table (a suggestion
 is a memory row with a `proposal`, so search, export and deletion treat it like any other).
+
+## ADR-085: Desktop updates install silently, and any rein can update other machines
+
+**Status:** Accepted
+
+Two problems, one feature. On Windows every desktop update showed the stock NSIS installer window,
+because the updater ran in `passive` mode (`/P`). And a person with rein on several machines had
+to visit each one to update it, where T3 Code's "Update everything" does it from one place.
+
+**Silent NSIS installs.** The updater plugin takes its Windows install mode from its config only,
+and reads it once when it is built. So the shell writes `plugins.updater.windows.installMode` into
+the context's config before the plugin exists, from the bundle the running build was installed
+with (`tauri::utils::platform::bundle_type()`): `quiet` for NSIS (`/S /UPDATE /R /ARGS`), which is
+per-user, so the installer runs with no window and `/R` relaunches rein from `.onInstSuccess`, as
+T3 Code's `quitAndInstall({ isSilent: true, isForceRunAfter: true })` does; `passive` for MSI and
+anything unknown, because an MSI is per-machine and `msiexec /quiet` started from an unelevated app
+cannot raise the UAC prompt. Each install type downloads its own entry of `latest.json`, so the
+mode always matches the file. Under `/S` Tauri's template kills a running rein without a message
+box and skips every page, and rein's hooks show none; the ADR-043 handoff (stop the daemon, verify
+`reind.exe` unlocked, the install record) is unchanged. Neither `tauri.conf.json` nor the release
+overlay names a mode any more.
+
+**What a daemon says.** `Hello` carries `self_update`: the method (`daemon`, `desktop` or `none`),
+why not when `none` (`dev_build`, `no_service`, `service_no_restart`, `desktop_not_attached`),
+whether this connection holds the admin scope, whether an update runs, and a version that did not
+apply. Every field defaults, so an older daemon reads as "update it on that machine".
+
+- `daemon`: a standalone `reind` built with the signing key whose service started it and starts
+  it again after a failure exit. Linux asks `systemctl --user show -p MainPID -p Restart` (this
+  process must be the unit's main process, and `Restart=` must be `on-failure` or `always`);
+  macOS checks that `XPC_SERVICE_NAME` is the launch agent's label and that its `KeepAlive` restarts
+  on a failure exit; Windows checks `REIN_SERVICE_LAUNCHER=restart-loop`, set by the task's
+  launcher, which now runs the daemon in a loop while it exits with code 75. A task registered
+  before this launcher reports `service_no_restart` until `reind service install` (or the next
+  `reind update`) rewrites it. A daemon started by hand reports `no_service`: nothing would bring
+  it back.
+- `desktop`: the bundled sidecar of a desktop app that holds its control channel (below). A
+  daemon the app did not start has no channel and reports `desktop_not_attached` once it was told
+  to expect one, `no_service` otherwise.
+
+**The control channel.** Like T3 Code's control fd, the shell starts `reind serve` with
+`REIN_DESKTOP_CONTROL=stdio` and keeps the child's pipes: the daemon reads one JSON object per
+line on stdin (`hello` with whether the app can update itself and any version that did not apply,
+then `report`s), and writes requests on stdout behind a record-separator prefix
+(`\u001erein-control {"type":"prepare",...}`) that no log line starts with. Only the process that
+started the daemon can write its stdin or read its stdout, so nothing else on the machine can drive
+the app's updater. The daemon offers `desktop` only after the app's hello and stops at EOF. The
+variables are read once at startup and removed, so harnesses do not inherit them. The shell and the
+daemon each define the messages (the shell is outside the workspace) and test the same lines.
+
+**Two phases, as T3 Code.** `PrepareHostUpdate {request_id}` (admin scope) is answered with
+`HostUpdate {refused}` and followed by `HostUpdateEvent` frames on the `hosts` topic: `checking`,
+`downloading {percent}`, then `ready_to_install {target_version}`, `up_to_date` or `failed`. A
+standalone daemon reads the latest release, downloads the archive and the signed `SHA256SUMS` and
+verifies both against the compiled key as `reind update` does, and keeps the binary in memory; the
+desktop app runs a port of T3 Code's `remoteUpdateFlow` over its own updater (re-check a stale
+up-to-date or error state, at most two checks and three downloads, wait on a running check or
+download, ready once the download is installable). `CommitHostUpdate {request_id,
+stop_running_turns}` installs only the preparation it names, within five minutes; a stale,
+replaced, cancelled or unknown one is refused (`not_prepared`), and running turns refuse it unless
+the person agreed to stop them. The standalone daemon then takes the installation lock, records
+`{fromVersion, targetVersion}`, replaces its binary like `reind update`, reports `restarting`,
+shuts down and exits with 75 so its service starts the new binary; the desktop app installs the
+download through the ADR-043 handoff and relaunches. `CancelHostUpdate` drops a preparation that
+was not committed. One update per machine at a time (`busy`), and a new preparation replaces one
+nobody committed.
+
+**Proofs and refusals.** A commit's success is never reported by the machine that is about to
+stop: the client proves it by the machine dropping and answering again on the target version or
+newer (four minutes), and a machine that comes back on its old version failed. A version that did
+not apply on that machine (the desktop app's install record, or the daemon's own
+`host-update.json`) is not installed again from elsewhere, only after that request's own check
+still offers it (T3 Code's `offersNotAppliedVersion`); someone retries it there. Every wait on the
+app is bounded: no first report within 30 seconds, no terminal stage within twenty minutes, or no
+install result within two minutes fails the request (`app_unresponsive`), so an app that never
+answers cannot hang it.
+
+**The client.** The hosts list reads each machine's version and capability from its hello: the
+machine in use from the app's own handshake, any other through a short-lived encrypted client over
+the same transport and relay a switch would use. A machine behind this app (or the newest release
+the app knows of) offers **Update**, or says why not, with T3 Code's skip reasons (offline, turned
+off, no permission, already updating, update on that machine, reinstall its service, development
+build). **Update all** (in the Machines heading and Settings → About) updates every other machine
+at once and this app's own downloaded update last, because it restarts the app. One question names
+the machines with running turns before anything restarts. The phone updates computers too; it is
+itself updated by its store. `rein-connect` forwards the frames unchanged, as it forwards every
+encrypted frame.
+
+Rejected: restarting a standalone daemon with `systemctl restart`/`schtasks /End` from inside it,
+which ends the caller's own process tree halfway; a separate updater process per platform, which
+the service managers already are; trusting the daemon's "installed" frame as success; letting any
+local process drive the app's updater through a loopback socket or an environment secret instead
+of the pipes only the parent holds; choosing the install mode in the release config, where one file
+serves both installers.

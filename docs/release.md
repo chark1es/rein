@@ -190,6 +190,13 @@ An MSI install is per-machine and needs an administrator, so it keeps the
 startup from the bundle it was installed with; neither `tauri.conf.json` nor
 the release overlay sets `plugins.updater.windows.installMode` (ADR-085).
 
+Another rein (a desktop app or the phone, with the admin scope on that
+machine) can update this app from Settings → Hosts: its bundled daemon asks
+the app over the control channel the app opened when it started it, the app
+downloads the release and installs it the same way as **Restart to update**,
+and the asking rein sees the machine come back on the new version (ADR-085).
+A version that did not apply here is not installed again from elsewhere.
+
 - **No placeholder key in releases.** The committed `__REIN_UPDATER_PUBKEY__` is
   deliberately invalid: a development build fails its check quietly (it is
   logged, never shown). A release must be built through
@@ -348,6 +355,23 @@ download, verify and restart steps instead. A release needs the signed
 Release metadata requests have a short total timeout (20 s). Asset downloads do
 not: a large archive may legitimately take minutes, so they are bounded by a
 30 s idle/read timeout and give up only when the transfer stops making progress.
+
+#### From another rein (ADR-085)
+
+A standalone daemon can also be updated from another rein's hosts list, when
+its service started it and starts it again after a failure exit: the systemd
+unit with `Restart=on-failure` (the shipped one), the launch agent with
+`KeepAlive { SuccessfulExit = false }` (the shipped one), or the Windows task
+written by this release's `reind service install`, whose launcher runs the
+daemon again when it exits with code 75. It downloads and verifies the release
+exactly like `reind update`, keeps it for five minutes, and on the commit
+replaces its binary under the same lock, writes `host-update.json` in the data
+directory, and exits with 75 so the service starts the new binary. A task from
+an older release reports that its service must be reinstalled, a daemon started
+by hand says to update it on that machine, and a build without
+`REIN_UPDATER_PUBKEY` never offers it. A release that started on the old
+version again is not installed from elsewhere a second time; run `reind update`
+on that machine.
 
 ## 4. Repository secrets and variables
 

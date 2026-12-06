@@ -17,6 +17,17 @@ All notable changes to rein are recorded here. The format follows
   and edits every note with its history, the thread footer shows what a turn received and why, and
   Settings → Memory holds budgets, per-project switches, retention, export and delete-all. Notes
   that look like credentials are refused (ADR-085 to ADR-088, docs/memory.md).
+
+- **Update your other machines from here.** Settings → Hosts shows each machine's rein version,
+  and a machine behind this app has an **Update** button; one that can't be updated from here says
+  why (offline, no permission, update on that machine, and so on). **Update all**, in the Machines
+  heading and in Settings → About, updates every other machine at once and this app last, because it
+  restarts. If turns are running on a machine, rein asks before stopping them. Each machine shows
+  Downloading, Installing, Restarting and **Updated to** the new version once it is back, or why it
+  failed with **Retry**. Works from the phone too. A desktop app is updated through the daemon it
+  started; a standalone `reind` needs its service (`reind service install`) so it comes back after
+  the update (ADR-085).
+
 - **Merge models on the Usage page.** The same model reached through different routes
   (`claude-opus-5-5`, `cliproxy/claude-opus-5-5`, `opencode-go/claude-opus-5-5`) can be one row
   under By model: a row's menu has *Merge with…*, where you pick the models and name the row after
@@ -36,6 +47,10 @@ All notable changes to rein are recorded here. The format follows
   (ADR-083). Demo mode starts from Add a computer → Server → `demo.example.com`.
 
 ### Fixed
+
+- **Windows updates no longer show the installer.** The usual install (`rein_…_x64-setup.exe`)
+  now updates silently and rein starts again by itself. An MSI install still shows a progress bar,
+  because it needs an administrator (ADR-085).
 
 - **Undoing a hide on the Usage page leaves alone what another device changed since.** If a model
   you hid was shown or hidden again elsewhere before you pressed Undo, the Undo does nothing and
