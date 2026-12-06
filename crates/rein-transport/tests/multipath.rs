@@ -823,3 +823,85 @@ fn a_late_packet_on_a_failed_path_is_ignored() {
         Ok(Vec::new())
     );
 }
+
+#[test]
+fn frames_beyond_the_window_during_an_outage_arrive_once_in_order() {
+    // The in-memory harness answers packets recursively; a burst of 1 300
+    // frames needs more than the default test stack.
+    std::thread::Builder::new()
+        .stack_size(256 * 1024 * 1024)
+        .spawn(overflow_survives_an_outage)
+        .expect("spawn")
+        .join()
+        .expect("overflow test");
+}
+
+fn overflow_survives_an_outage() {
+    let (mut harness, path) = single_path_harness(TransportPathKind::Direct);
+    harness.down.insert(path);
+    let effects = harness.engine.on_path_closed(path, harness.now);
+    harness.apply(effects, harness.now);
+
+    // More than the 1024-record window: the rest waits in the overflow queue.
+    let total = rein_transport::session::DEFAULT_WINDOW_RECORDS + 300;
+    for index in 0..total {
+        harness.send(&format!("frame-{index}"));
+    }
+    assert!(harness.engine.queued_frames() >= 300);
+
+    harness.down.remove(&path);
+    tick_until(&mut harness, 6_000, |h| {
+        h.engine.active_path() == Some(path)
+    });
+    let mut guard = 0;
+    while harness.peer_texts().len() < total {
+        harness.tick(harness.now + 25);
+        guard += 1;
+        assert!(
+            guard < 2_000,
+            "only {} frames arrived",
+            harness.peer_texts().len()
+        );
+    }
+    let expected: Vec<String> = (0..total).map(|index| format!("frame-{index}")).collect();
+    assert_eq!(harness.peer_texts(), expected);
+    assert_eq!(harness.engine.queued_frames(), 0);
+}
+
+#[test]
+fn a_full_overflow_queue_refuses_the_send_with_backpressure() {
+    let (client, daemon) = identities();
+    let peer = Peer::new(daemon.clone(), client.public().noise_public);
+    let mut config = config(&client, &daemon, None);
+    config.max_queued_bytes = 1_000;
+    let mut harness = Harness::start(config, &[TransportPathKind::Direct], peer);
+    harness.establish();
+    let path = harness.active();
+    harness.down.insert(path);
+    let effects = harness.engine.on_path_closed(path, harness.now);
+    harness.apply(effects, harness.now);
+
+    let payload = "x".repeat(100);
+    let mut accepted = 0;
+    let refused = loop {
+        match harness.engine.send(AppFrame::text(&payload), harness.now) {
+            Ok(effects) => {
+                harness.apply(effects, harness.now);
+                accepted += 1;
+                assert!(accepted < 5_000, "the overflow is not bounded");
+            }
+            Err(error) => break error,
+        }
+    };
+    assert_eq!(
+        refused,
+        rein_transport::engine::EngineError::Session(
+            rein_transport::session::SessionError::Backpressure
+        )
+    );
+    // The window (1024 records) plus 1 000 bytes of 100-byte frames.
+    assert_eq!(
+        accepted,
+        rein_transport::session::DEFAULT_WINDOW_RECORDS + 10
+    );
+}

@@ -66,8 +66,13 @@ pub struct EngineConfig {
     pub resume: Option<ResumeTicket>,
     /// Rekey policy.
     pub rekey: RekeyLimits,
-    /// Maximum application frames held while no path is established.
+    /// Maximum application frames held outside the session's retransmit
+    /// window: before the session is established, and while the window is
+    /// full (every path down, or the peer slow to acknowledge).
     pub max_queued_frames: usize,
+    /// The same limit in payload bytes. A send beyond either limit is refused
+    /// with backpressure; a frame it accepted is never dropped.
+    pub max_queued_bytes: usize,
     /// Retransmit timeout.
     pub rto_ms: u64,
     /// How often a ready path is pinged.
@@ -121,6 +126,7 @@ impl EngineConfig {
             resume: None,
             rekey: RekeyLimits::default(),
             max_queued_frames: 1024,
+            max_queued_bytes: 8 * 1024 * 1024,
             rto_ms: 250,
             probe_interval_ms: 250,
             path_timeout_ms: 1_500,
@@ -227,6 +233,7 @@ pub struct TransportEngine {
     established: bool,
     closed: bool,
     queued: VecDeque<AppFrame>,
+    queued_bytes: usize,
     ticket: Option<ResumeTicket>,
     next_nonce: u64,
     last_status_key: String,
@@ -275,6 +282,7 @@ impl TransportEngine {
             established: false,
             closed: false,
             queued: VecDeque::new(),
+            queued_bytes: 0,
             ticket,
             next_nonce: 1,
             last_status_key: String::new(),
@@ -526,31 +534,66 @@ impl TransportEngine {
     }
 
     /// Queues one application frame, sending it when a path is active.
+    ///
+    /// Frames enter the session in the order they were accepted. A frame that
+    /// does not fit the retransmit window waits in a bounded overflow queue
+    /// and moves into the window, still in order, as acknowledgements free
+    /// it. Once the overflow is full the send is refused with
+    /// `SessionError::Backpressure`; an accepted frame is never dropped.
     pub fn send(&mut self, frame: AppFrame, now_ms: u64) -> Result<Vec<Effect>, EngineError> {
         if self.closed {
             return Err(EngineError::Closed);
         }
+        if frame.payload.len() > crate::DEFAULT_MAX_FRAME_BYTES {
+            return Err(EngineError::Session(SessionError::FrameTooLarge {
+                got: frame.payload.len(),
+                max: crate::DEFAULT_MAX_FRAME_BYTES,
+            }));
+        }
         let mut effects = Vec::new();
-        if !self.established {
-            if self.queued.len() >= self.config.max_queued_frames {
-                return Err(EngineError::Session(SessionError::Backpressure));
-            }
-            self.queued.push_back(frame);
-            return Ok(effects);
-        }
-        match self.session.enqueue(frame.clone(), now_ms) {
-            Ok(()) => {
-                self.flush(now_ms, false, &mut effects);
-            }
-            Err(SessionError::Backpressure) => {
-                if self.queued.len() >= self.config.max_queued_frames {
-                    return Err(EngineError::Session(SessionError::Backpressure));
+        self.drain_queued(now_ms);
+        if self.established && self.queued.is_empty() {
+            match self.session.enqueue(frame.clone(), now_ms) {
+                Ok(()) => {
+                    self.flush(now_ms, false, &mut effects);
+                    return Ok(effects);
                 }
-                self.queued.push_back(frame);
+                Err(SessionError::Backpressure) => {}
+                Err(error) => return Err(EngineError::Session(error)),
             }
-            Err(error) => return Err(EngineError::Session(error)),
         }
+        if self.queued.len() >= self.config.max_queued_frames
+            || self.queued_bytes + frame.payload.len() > self.config.max_queued_bytes
+        {
+            return Err(EngineError::Session(SessionError::Backpressure));
+        }
+        self.queued_bytes += frame.payload.len();
+        self.queued.push_back(frame);
         Ok(effects)
+    }
+
+    /// Moves overflow frames into the session window, in order, while they fit.
+    fn drain_queued(&mut self, now_ms: u64) {
+        if !self.established {
+            return;
+        }
+        while let Some(front) = self.queued.front() {
+            match self.session.enqueue(front.clone(), now_ms) {
+                Ok(()) => {}
+                Err(SessionError::Backpressure) => return,
+                // Checked at `send`; a frame that cannot ever fit is dropped
+                // rather than blocking everything behind it.
+                Err(_) => {}
+            }
+            if let Some(frame) = self.queued.pop_front() {
+                self.queued_bytes -= frame.payload.len();
+            }
+        }
+    }
+
+    /// Frames accepted but not yet in the session window.
+    pub fn queued_frames(&self) -> usize {
+        self.queued.len()
     }
 
     /// Periodic work: liveness probes, retransmits, acks and path selection.
@@ -894,6 +937,8 @@ impl TransportEngine {
         if !self.established {
             return;
         }
+        // Acknowledgements may have freed window space since the last flush.
+        self.drain_queued(now_ms);
         let Some(active) = self.active else {
             return;
         };
