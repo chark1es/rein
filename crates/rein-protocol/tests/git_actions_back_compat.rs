@@ -24,11 +24,13 @@ fn git_commit_without_optional_fields_keeps_its_defaults() {
             message,
             include_unstaged,
             paths,
+            expect,
         } => {
             assert_eq!(thread_id.as_str(), "th_1");
             assert_eq!(message, "Fix it");
             assert!(!include_unstaged);
             assert_eq!(paths, None);
+            assert_eq!(expect, None, "an older client pins nothing");
         }
         other => panic!("unexpected request: {other:?}"),
     }
@@ -108,15 +110,51 @@ fn a_client_that_names_the_commit_and_pr_mode_still_turns_it_off() {
     );
 }
 
+/// A settings file from before the Commit & PR mode follows the thread's
+/// coding agent, the same default titles use, so the git button commits in
+/// one click out of the box (ADR-077).
 #[test]
-fn an_older_text_generation_settings_file_has_source_control_off() {
+fn an_older_text_generation_settings_file_follows_the_threads_agent() {
     let settings: TextGenerationSettings = serde_json::from_str(
         r#"{"title":{"mode":"coding_agent","harness":null,"generator_id":null,"model":null}}"#,
     )
     .expect("older settings parse");
     assert_eq!(settings.title.mode, TitleModelMode::CodingAgent);
-    assert_eq!(settings.source_control.mode, SourceControlModelMode::Off);
+    assert_eq!(
+        settings.source_control.mode,
+        SourceControlModelMode::CodingAgent
+    );
+    assert_eq!(
+        settings.source_control.harness, None,
+        "the thread's own agent"
+    );
     assert_eq!(settings.source_control.instructions, None);
+}
+
+/// Off is still a choice: a file that saved it keeps it.
+#[test]
+fn a_saved_off_stays_off() {
+    let settings: TextGenerationSettings = serde_json::from_str(
+        r#"{"title":{"mode":"coding_agent","harness":null,"generator_id":null,"model":null},"source_control":{"mode":"off","harness":null,"generator_id":null,"model":null,"instructions":null}}"#,
+    )
+    .expect("settings parse");
+    assert_eq!(settings.source_control.mode, SourceControlModelMode::Off);
+}
+
+/// A request from a client built before the one-click git button carries no
+/// pinned target and asks for no fallback; both read as absent.
+#[test]
+fn an_older_git_request_has_no_pinned_target_or_fallback() {
+    match request(r#"{"id":1,"body":{"type":"git_push","thread_id":"th_1","set_upstream":true}}"#) {
+        ClientRequest::GitPush { expect, .. } => assert_eq!(expect, None),
+        other => panic!("unexpected request: {other:?}"),
+    }
+    match request(
+        r#"{"id":1,"body":{"type":"generate_git_commit_message","thread_id":"th_1","include_unstaged":true}}"#,
+    ) {
+        ClientRequest::GenerateGitCommitMessage { fallback, .. } => assert!(!fallback),
+        other => panic!("unexpected request: {other:?}"),
+    }
 }
 
 /// Protocol 1 named the pushed branch's target `upstream`. A reply written by

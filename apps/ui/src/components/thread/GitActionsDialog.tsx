@@ -23,28 +23,16 @@ import {
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
 import { ForgeApi, forgeLabel } from "@/features/forge/store";
+import { describeError, NO_MESSAGE } from "@/features/git-actions/chain";
 import { gitActionsApi, type PullRequestText } from "@/features/git-actions/store";
 import type { ForgeRepoRef, GitThreadStatus, ThreadSummary } from "@/gen";
 import { getClient, pushToast } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 
 /**
- * Stands in for an error that carried no text of its own. The dialog words it
- * when it renders (`shownError`), so it follows a language switch; the NUL
- * keeps it from ever matching a message the daemon sent.
+ * The error as shown: the daemon's own text, or the dialog's fallback in the
+ * active language (`NO_MESSAGE` stands in for an error with no text).
  */
-const NO_MESSAGE = "\u0000git.failed";
-
-function describeError(cause: unknown): string {
-  if (cause instanceof Error) return cause.message;
-  if (typeof cause === "string") return cause;
-  if (typeof cause === "object" && cause !== null && "message" in cause) {
-    return String((cause as { message: unknown }).message);
-  }
-  return NO_MESSAGE;
-}
-
-/** The error as shown: the daemon's own text, or the dialog's fallback in the active language. */
 function shownError(error: string, t: (key: "git.failed") => string): string {
   return error === NO_MESSAGE ? t("git.failed") : error;
 }
@@ -95,10 +83,22 @@ export function GitActionsDialog({
   summary,
   open,
   onOpenChange,
+  chain,
 }: {
   summary: ThreadSummary;
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  /**
+   * A one-click chain that stopped for a message: the panel says why, and its
+   * primary button carries on with the message written here.
+   */
+  chain?: {
+    label: string;
+    notice: string;
+    run: (message: string, includeUnstaged: boolean) => void;
+    /** Opens Settings → Source control, where generation is switched on. */
+    openSettings?: () => void;
+  };
 }) {
   const { t } = useTranslation(["dialogs", "common"]);
   const [status, setStatus] = useState<GitThreadStatus | null>(null);
@@ -126,6 +126,12 @@ export function GitActionsDialog({
       setLoading(false);
     }
   }, [api, threadId]);
+
+  // The chain stages everything, so the panel continuing it starts the same way.
+  const continuing = chain !== undefined;
+  useEffect(() => {
+    if (open) setIncludeUnstaged(continuing);
+  }, [open, continuing]);
 
   useEffect(() => {
     if (!open) {
@@ -349,7 +355,9 @@ export function GitActionsDialog({
                 onKeyDown={(event) => {
                   if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
                     event.preventDefault();
-                    if (canCommit) void commit();
+                    if (!canCommit) return;
+                    if (chain) chain.run(message.trim(), includeUnstaged);
+                    else void commit();
                   }
                 }}
               />
@@ -373,6 +381,20 @@ export function GitActionsDialog({
                 {t("git.generationOff")}
               </p>
             ) : null}
+            {chain ? (
+              <div className="q-git-notice" role="status">
+                <p className="q-faint q-git-notice-text">{chain.notice}</p>
+                {chain.openSettings ? (
+                  <button
+                    type="button"
+                    className="q-btn ghost q-git-notice-go"
+                    onClick={chain.openSettings}
+                  >
+                    {t("gitButton.openSettings")}
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
             {error ? (
               <div className="q-banner err wrap" role="alert">
                 {shownError(error, t)}
@@ -388,13 +410,29 @@ export function GitActionsDialog({
             <Button variant="secondary" onClick={() => void push()} disabled={!canPush}>
               {busy === "push" ? t("git.pushing") : t("git.push")}
             </Button>
-            <Button variant="secondary" onClick={() => void commitAndPush()} disabled={!canCommit}>
-              {busy === "both" ? t("git.committingAndPushing") : t("git.commitAndPush")}
-            </Button>
-            <Button onClick={() => void commit()} disabled={!canCommit}>
-              <GitCommitHorizontalIcon className="q-icon s14" aria-hidden />
-              {busy === "commit" ? t("git.committing") : t("git.commit")}
-            </Button>
+            {chain ? (
+              <Button
+                onClick={() => chain.run(message.trim(), includeUnstaged)}
+                disabled={!canCommit}
+              >
+                <GitCommitHorizontalIcon className="q-icon s14" aria-hidden />
+                {chain.label}
+              </Button>
+            ) : (
+              <>
+                <Button
+                  variant="secondary"
+                  onClick={() => void commitAndPush()}
+                  disabled={!canCommit}
+                >
+                  {busy === "both" ? t("git.committingAndPushing") : t("git.commitAndPush")}
+                </Button>
+                <Button onClick={() => void commit()} disabled={!canCommit}>
+                  <GitCommitHorizontalIcon className="q-icon s14" aria-hidden />
+                  {busy === "commit" ? t("git.committing") : t("git.commit")}
+                </Button>
+              </>
+            )}
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -431,14 +469,15 @@ export function CreatePullRequestDialog({
   const api = useMemo(gitActionsApi, []);
   // Only a fresh open seeds the fields. A title that changes, or a status that
   // arrives, must not rewrite text the person is editing.
-  const opening = useRef({
-    title: summary.title,
-    base: status?.default_branch ?? "",
-  });
-  opening.current = {
-    title: summary.title,
-    base: status?.default_branch ?? "",
-  };
+  // With a push target (every daemon that sends one), the request opens on
+  // the repository the branch is pushed to, against that remote's default
+  // branch, and the open is pinned to that branch and remote: the same
+  // record the git button decides from. A daemon without it falls back to
+  // the first detected forge remote, as before.
+  const target = status?.push_target ?? null;
+  const defaultBase = target ? (target.default_branch ?? "") : (status?.default_branch ?? "");
+  const opening = useRef({ title: summary.title, base: defaultBase });
+  opening.current = { title: summary.title, base: defaultBase };
   const [title, setTitle] = useState(opening.current.title);
   const [body, setBody] = useState("");
   const [base, setBase] = useState(opening.current.base);
@@ -466,8 +505,15 @@ export function CreatePullRequestDialog({
     setNoRemote(false);
   }, [open]);
 
+  const targetRepo = target?.repo ?? null;
+  const hasTarget = target !== null;
   useEffect(() => {
     if (!open) return;
+    if (hasTarget) {
+      setRepo(targetRepo);
+      setNoRemote(targetRepo === null);
+      return;
+    }
     let cancelled = false;
     void (async () => {
       try {
@@ -485,7 +531,7 @@ export function CreatePullRequestDialog({
     return () => {
       cancelled = true;
     };
-  }, [open, summary.workspace_path]);
+  }, [open, summary.workspace_path, hasTarget, targetRepo]);
 
   const generate = async () => {
     setGenerating(true);
@@ -522,6 +568,7 @@ export function CreatePullRequestDialog({
         body,
         base.trim(),
         draft,
+        target ? { branch: target.branch, push_remote: target.remote, push_url: target.url } : null,
       );
       pushToast({
         title: t("pullRequest.opened", {
@@ -604,7 +651,7 @@ export function CreatePullRequestDialog({
                 onChange={(event) => setBase(event.target.value)}
               />
               <span className="s">
-                {status !== null && !status.default_branch
+                {status !== null && !defaultBase
                   ? t("pullRequest.baseNoDefault")
                   : t("pullRequest.baseHint")}
               </span>

@@ -202,8 +202,8 @@ pub struct TextGenerationSettings {
     /// Which model writes commit messages and pull request text.
     ///
     /// Older daemons wrote only `title`; a file without this field reads as
-    /// [`SourceControlModelSetting::off`], so nothing starts generating until
-    /// the person picks a mode.
+    /// the default, the thread's own coding agent, the same default titles
+    /// use. A person who saved Off keeps Off: it is written in the file.
     #[serde(default)]
     pub source_control: SourceControlModelSetting,
 }
@@ -242,9 +242,11 @@ pub const MAX_SOURCE_CONTROL_INSTRUCTIONS: usize = 2_000;
 #[serde(rename_all = "snake_case")]
 pub enum SourceControlModelMode {
     /// Leave the fields empty; Generate does nothing and no model runs.
-    #[default]
     Off,
-    /// Run an installed coding-agent CLI once.
+    /// Run an installed coding-agent CLI once. The default, with the thread's
+    /// own agent, as for titles: the git button commits in one click out of
+    /// the box (ADR-077).
+    #[default]
     CodingAgent,
     /// Call a configured text generator.
     TextGenerator,
@@ -271,8 +273,11 @@ pub struct SourceControlModelSetting {
 }
 
 impl SourceControlModelSetting {
-    /// Commit and PR text stay empty until the person asks for a model.
+    /// Commit and PR text stay empty: no model runs.
     pub fn off() -> Self {
-        Self::default()
+        Self {
+            mode: SourceControlModelMode::Off,
+            ..Self::default()
+        }
     }
 }

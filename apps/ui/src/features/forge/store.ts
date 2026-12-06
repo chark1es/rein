@@ -25,6 +25,7 @@ import type {
   ForgeReviewComment,
   ForgeReviewState,
   ForgeReviewThread,
+  GitTarget,
   PrLinkedThread,
   ResponseBody,
   ThreadPullRequest,
@@ -190,11 +191,21 @@ export class ForgeApi {
     body: string,
     base: string,
     draft = false,
+    expect: GitTarget | null = null,
   ): Promise<ForgePullRequest> {
     // The daemon pushes the branch before it asks the forge, so this waits as
     // long as a push may take rather than timing out while the work continues.
     const response = await this.call(
-      { type: "forge_open_pr", thread_id: threadId, repo, title, body, base, draft },
+      {
+        type: "forge_open_pr",
+        thread_id: threadId,
+        repo,
+        title,
+        body,
+        base,
+        draft,
+        ...(expect ? { expect } : {}),
+      },
       "forge_pr_opened",
       { timeoutMs: OPEN_PR_TIMEOUT_MS },
     );

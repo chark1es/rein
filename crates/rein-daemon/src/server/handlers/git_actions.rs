@@ -46,7 +46,12 @@ pub(super) async fn handle(
 ) -> Result<ResponseBody, ProtoError> {
     match request {
         ClientRequest::GitStatus { thread_id } => {
-            let status = git_actions::status(&conn.state.manager, &thread_id).await?;
+            let status = git_actions::status_with_repo(
+                &conn.state.manager,
+                &thread_id,
+                conn.state.forge.hosts(),
+            )
+            .await?;
             Ok(ResponseBody::GitStatus { status })
         }
         // The read loop defers these; handling one here is the same work.
@@ -71,7 +76,9 @@ async fn run(
 ) -> Result<ResponseBody, ProtoError> {
     match request {
         ClientRequest::GitStatus { thread_id } => {
-            let status = git_actions::status(&state.manager, &thread_id).await?;
+            let status =
+                git_actions::status_with_repo(&state.manager, &thread_id, state.forge.hosts())
+                    .await?;
             Ok(ResponseBody::GitStatus { status })
         }
         ClientRequest::GitCommit {
@@ -79,10 +86,18 @@ async fn run(
             message,
             include_unstaged,
             paths,
+            expect,
         } => {
-            let result =
-                git_actions::commit(&state.manager, &thread_id, message, include_unstaged, paths)
-                    .await?;
+            let result = git_actions::commit(
+                &state.manager,
+                &thread_id,
+                message,
+                include_unstaged,
+                paths,
+                expect,
+                Some(state.forge.hosts()),
+            )
+            .await?;
             crate::server::record_audit(
                 state,
                 origin,
@@ -99,8 +114,16 @@ async fn run(
         ClientRequest::GitPush {
             thread_id,
             set_upstream,
+            expect,
         } => {
-            let result = git_actions::push(&state.manager, &thread_id, set_upstream).await?;
+            let result = git_actions::push(
+                &state.manager,
+                &thread_id,
+                set_upstream,
+                expect,
+                Some(state.forge.hosts()),
+            )
+            .await?;
             crate::server::record_audit(
                 state,
                 origin,
@@ -119,20 +142,50 @@ async fn run(
             thread_id,
             include_unstaged,
             paths,
+            fallback,
         } => {
-            if !state.text_generation.source_control_enabled().await {
+            let enabled = state.text_generation.source_control_enabled().await;
+            if !enabled && !fallback {
                 return Ok(ResponseBody::GeneratedCommitMessage {
                     message: String::new(),
+                    fallback: false,
                 });
             }
-            let harness = thread_harness(state, &thread_id).await?;
-            let input =
-                git_actions::commit_input(&state.manager, &thread_id, include_unstaged, paths)
-                    .await?;
-            let message = state
-                .text_generation
-                .commit_message(harness, &input.diff, &input.recent_subjects)
-                .await?;
+            let input = git_actions::commit_input(
+                &state.manager,
+                &thread_id,
+                include_unstaged,
+                paths.clone(),
+            )
+            .await?;
+            let generated = if enabled {
+                let harness = thread_harness(state, &thread_id).await?;
+                match state
+                    .text_generation
+                    .commit_message(harness, &input.diff, &input.recent_subjects)
+                    .await
+                {
+                    Ok(message) => Some(message),
+                    Err(error) if fallback && no_model_can_write(&error) => None,
+                    Err(error) => return Err(error.into()),
+                }
+            } else {
+                None
+            };
+            let (message, used_fallback) = match generated {
+                Some(message) => (message, false),
+                None => (
+                    git_actions::fallback_commit_message(
+                        &state.manager,
+                        &thread_id,
+                        include_unstaged,
+                        paths,
+                    )
+                    .await?
+                    .unwrap_or_default(),
+                    true,
+                ),
+            };
             crate::server::record_audit(
                 state,
                 origin,
@@ -142,23 +195,54 @@ async fn run(
                 serde_json::json!({
                     "kind": "commit_message",
                     "chars": message.len(),
+                    "fallback": used_fallback,
                 }),
             );
-            Ok(ResponseBody::GeneratedCommitMessage { message })
+            Ok(ResponseBody::GeneratedCommitMessage {
+                message,
+                fallback: used_fallback,
+            })
         }
-        ClientRequest::GeneratePullRequestText { thread_id, base } => {
-            if !state.text_generation.source_control_enabled().await {
+        ClientRequest::GeneratePullRequestText {
+            thread_id,
+            base,
+            fallback,
+        } => {
+            let enabled = state.text_generation.source_control_enabled().await;
+            if !enabled && !fallback {
                 return Ok(ResponseBody::GeneratedPullRequestText {
                     title: String::new(),
                     body: String::new(),
+                    fallback: false,
                 });
             }
-            let harness = thread_harness(state, &thread_id).await?;
             let input = git_actions::pull_request_input(&state.manager, &thread_id, base).await?;
-            let text = state
-                .text_generation
-                .pull_request(harness, &input.commits, &input.diff_stat)
-                .await?;
+            let generated = if enabled {
+                let harness = thread_harness(state, &thread_id).await?;
+                match state
+                    .text_generation
+                    .pull_request(harness, &input.commits, &input.diff_stat)
+                    .await
+                {
+                    Ok(text) => Some((text.title, text.body)),
+                    Err(error) if fallback && no_model_can_write(&error) => None,
+                    Err(error) => return Err(error.into()),
+                }
+            } else {
+                None
+            };
+            let ((title, body), used_fallback) = match generated {
+                Some(text) => (text, false),
+                None => {
+                    let thread_title = state
+                        .manager
+                        .get_thread(&thread_id, 0)
+                        .await
+                        .map(|snapshot| snapshot.summary.title)
+                        .unwrap_or_default();
+                    (input.fallback_text(&thread_title), true)
+                }
+            };
             crate::server::record_audit(
                 state,
                 origin,
@@ -168,12 +252,14 @@ async fn run(
                 serde_json::json!({
                     "kind": "pull_request",
                     "base": input.base,
-                    "chars": text.body.len(),
+                    "chars": body.len(),
+                    "fallback": used_fallback,
                 }),
             );
             Ok(ResponseBody::GeneratedPullRequestText {
-                title: text.title,
-                body: text.body,
+                title,
+                body,
+                fallback: used_fallback,
             })
         }
         other => Err(ProtoError::new(
@@ -182,6 +268,18 @@ async fn run(
             "Reload the client; this daemon does not serve that request here.",
         )),
     }
+}
+
+/// Whether a generation failure means no model can write this text here (off,
+/// an agent rein does not run for text, none installed, or nothing usable
+/// back), as opposed to a model that was asked and failed (a timeout, a
+/// refused key), which is reported rather than papered over.
+fn no_model_can_write(error: &crate::text_generation::TextGenerationError) -> bool {
+    use crate::text_generation::TextGenerationError as E;
+    matches!(
+        error,
+        E::Disabled | E::NotConfigured(_) | E::UnsupportedHarness(_) | E::EmptyOutput
+    )
 }
 
 /// The thread's own harness, so the default backend follows the thread.
@@ -195,4 +293,36 @@ async fn thread_harness(
         .await
         .map_err(|error| error.into_proto())?;
     Ok(snapshot.summary.harness)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::no_model_can_write;
+    use crate::text_generation::TextGenerationError as E;
+
+    /// Only "no model can write this here" falls back to plain words; a
+    /// model that was asked and failed is reported.
+    #[test]
+    fn only_an_unavailable_model_falls_back() {
+        for error in [
+            E::Disabled,
+            E::NotConfigured("no agent installed".into()),
+            E::UnsupportedHarness("Codex".into()),
+            E::EmptyOutput,
+        ] {
+            assert!(no_model_can_write(&error), "{error:?}");
+        }
+        for error in [
+            E::Timeout,
+            E::Unauthorized,
+            E::Provider("overloaded".into()),
+            E::OversizedOutput,
+            E::LeakedKey,
+            E::InvalidRequest("bad".into()),
+            E::NotFound("gone".into()),
+            E::Local("disk".into()),
+        ] {
+            assert!(!no_model_can_write(&error), "{error:?}");
+        }
+    }
 }

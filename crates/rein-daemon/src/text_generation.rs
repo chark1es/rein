@@ -3090,7 +3090,20 @@ mod tests {
             .with_file_keys()
             .expect("file keys")
             .with_agent_install(HarnessKind::ClaudeCode, &script);
-        // The default is Off: no mode was ever picked.
+        // The default follows the thread's agent (ADR-077); Off is a choice
+        // the person makes, and once made it starts nothing.
+        assert!(service.source_control_enabled().await);
+        assert_eq!(
+            service.settings().await.source_control.mode,
+            SourceControlModelMode::CodingAgent
+        );
+        service
+            .set_settings(TextGenerationSettings {
+                title: TitleModelSetting::default(),
+                source_control: SourceControlModelSetting::off(),
+            })
+            .await
+            .expect("turn messages off");
         assert!(!service.source_control_enabled().await);
         let error = service
             .commit_message(HarnessKind::ClaudeCode, "+ a diff\n", &[])

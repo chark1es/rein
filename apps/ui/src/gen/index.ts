@@ -133,6 +133,8 @@ export type * from "./GitCommitResult";
 export type * from "./GitFileStatus";
 export type * from "./GitOperation";
 export type * from "./GitPushResult";
+export type * from "./GitPushTarget";
+export type * from "./GitTarget";
 export type * from "./GitThreadStatus";
 export type * from "./GuestAttachment";
 export type * from "./GuestLink";

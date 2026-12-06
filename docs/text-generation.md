@@ -28,8 +28,9 @@ setting **Off**; it never falls back to a coding agent the person did not choose
 ## Commit and pull request messages
 
 A separate setting, **Settings → Source control → Commit & PR messages**, writes commit messages
-and pull request text: **Off** (the default), **Coding agent** or **Text generator**, with optional
-custom instructions. It uses the same backends, the same isolation flags and the same generator
+and pull request text: **Off**, **Coding agent** (the default, following the thread's own agent, as
+titles do) or **Text generator**, with optional custom instructions. A settings file written before
+the setting existed, or never saved, reads as the default; a saved **Off** stays Off. It uses the same backends, the same isolation flags and the same generator
 list as titles. Off starts nothing: **Generate** leaves the field empty and no job runs. With
 **Follow the thread's agent**, Claude Code threads run Claude Code; every other harness has no
 supported coding agent for messages, so it needs a configured text generator — without one,
@@ -47,7 +48,13 @@ Only the request's own data is sent:
 Both are wrapped once in `<untrusted_request>` tags with the closing tag escaped, exactly as a
 title prompt is. Custom instructions are trusted text appended to the instruction, never spliced
 into the repository data. A failure is shown in the panel and leaves the field as it was; nothing
-is committed, pushed or opened by generation. See [git-actions.md](git-actions.md).
+is committed, pushed or opened by generation. The header's git button runs the same generation for
+its commit and pull request steps and asks for a fallback: when no model can write the text (Off,
+an agent rein does not run for text, none installed, or an empty answer), the daemon writes plain
+words from the change itself (the changed files; the commits and diff stat) and says so, so one
+click still commits and opens the request. Nothing extra leaves the machine for that: the
+fallback is written locally. A model that was asked and failed is reported, not replaced. See
+[git-actions.md](git-actions.md).
 
 ## What a title request sends
 

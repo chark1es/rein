@@ -135,6 +135,37 @@ describe("GitActionsDialog", () => {
     expect(field.value).toBe("Mine, typed by hand");
   });
 
+  it("continues a one-click chain with the message written here", async () => {
+    respond((body) => {
+      if (body.type === "git_status") return { type: "git_status", status: STATUS };
+      throw new Error(`unexpected ${body.type}`);
+    });
+    const run = vi.fn();
+    render(
+      <GitActionsDialog
+        summary={THREAD}
+        open
+        onOpenChange={vi.fn()}
+        chain={{ label: "Commit, push & PR", notice: "Write the message here.", run }}
+      />,
+    );
+    await screen.findByText("feature/widget");
+    expect(screen.getByText("Write the message here.")).toBeTruthy();
+    // The chain stages everything, so the panel starts that way too.
+    expect((screen.getByLabelText("Include unstaged changes") as HTMLInputElement).checked).toBe(
+      true,
+    );
+    expect(screen.queryByRole("button", { name: "Commit" })).toBeNull();
+    const primary = screen.getByRole("button", { name: "Commit, push & PR" });
+    expect((primary as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.change(screen.getByLabelText("Commit message"), {
+      target: { value: "  Add the widget  " },
+    });
+    fireEvent.click(primary);
+    expect(run).toHaveBeenCalledWith("Add the widget", true);
+    expect(request.mock.calls.some(([body]) => body.type === "git_commit")).toBe(false);
+  });
+
   it("uses the live status: a detached HEAD disables push and the PR dialog", async () => {
     respond((body) => {
       if (body.type === "git_status") {
