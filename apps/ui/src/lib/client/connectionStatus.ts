@@ -246,8 +246,8 @@ export type ConnectionAction = "retry" | "signIn" | "settings" | null;
 
 export function problemAction(problem: ConnectionProblem): ConnectionAction {
   switch (problem.reason) {
+    // Nothing to retry until the network is back; the client retries then.
     case "network":
-    case "unsupported_version":
       return null;
     case "signed_out":
       return "signIn";
