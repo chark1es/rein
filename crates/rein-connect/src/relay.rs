@@ -1031,7 +1031,12 @@ impl RelayHub {
 
     fn drop_data(&self, conn_id: &str, cost: usize) -> DataDelivery {
         let total = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
-        tracing::debug!(conn_id, bytes = cost, total, "relay dropped a data frame for a slow peer");
+        tracing::debug!(
+            conn_id,
+            bytes = cost,
+            total,
+            "relay dropped a data frame for a slow peer"
+        );
         DataDelivery::Dropped
     }
 
@@ -1041,7 +1046,12 @@ impl RelayHub {
     }
 
     /// Sends an event to one socket, waiting up to `wait` for room.
-    async fn deliver(&self, connection: Uuid, event: RelayServerEvent, wait: Duration) -> Result<()> {
+    async fn deliver(
+        &self,
+        connection: Uuid,
+        event: RelayServerEvent,
+        wait: Duration,
+    ) -> Result<()> {
         let tx = self.sender(connection).await?;
         match tokio::time::timeout(wait, tx.send(event)).await {
             Ok(Ok(())) => Ok(()),
@@ -1461,7 +1471,10 @@ pub struct RelayAuthQuery {
 /// The largest WebSocket message a relay socket accepts: one frame whose
 /// payload is `max_frame_bytes`, base64 in JSON, plus room for its envelope.
 pub fn max_message_bytes(max_frame_bytes: usize) -> usize {
-    max_frame_bytes.div_ceil(3).saturating_mul(4).saturating_add(64 * 1024)
+    max_frame_bytes
+        .div_ceil(3)
+        .saturating_mul(4)
+        .saturating_add(64 * 1024)
 }
 
 /// Applies the relay's message size limit to an upgrade (ADR-089).
@@ -1607,7 +1620,15 @@ async fn upgrade_inner(
     Ok(ws.on_upgrade(move |socket| async move {
         let _counted = counted;
         let (sink, stream) = socket.split();
-        serve_peer(state, sink, stream, authed, announces_hello, Liveness::RELAY).await;
+        serve_peer(
+            state,
+            sink,
+            stream,
+            authed,
+            announces_hello,
+            Liveness::RELAY,
+        )
+        .await;
     }))
 }
 
@@ -1749,10 +1770,8 @@ where
 {
     fn new(stream: St, writer: tokio::task::JoinHandle<SocketEnd>, liveness: Liveness) -> Self {
         let now = Instant::now();
-        let mut heartbeat = tokio::time::interval_at(
-            now + liveness.heartbeat_every,
-            liveness.heartbeat_every,
-        );
+        let mut heartbeat =
+            tokio::time::interval_at(now + liveness.heartbeat_every, liveness.heartbeat_every);
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         Self {
             stream,
@@ -2024,7 +2043,12 @@ async fn handle_text(state: &AppState, authed: &Authed, connection: Uuid, text: 
     let Ok(frame) = serde_json::from_str::<RelayFrame>(text) else {
         state
             .relay
-            .send_error_to(connection, None, "invalid_frame", "relay frames must be JSON")
+            .send_error_to(
+                connection,
+                None,
+                "invalid_frame",
+                "relay frames must be JSON",
+            )
             .await;
         return;
     };
@@ -3706,10 +3730,7 @@ mod tests {
         assert_eq!(online.machine_id, machine.to_string());
         let since = online.online_since.expect("an online push says since when");
         assert!(since >= before_connect);
-        assert_eq!(
-            state.relay.machine_online_since(machine).await,
-            Some(since)
-        );
+        assert_eq!(state.relay.machine_online_since(machine).await, Some(since));
         assert_eq!(connection_of(&state.relay, device).await, {
             state.relay.link(device).await.unwrap().connection_id
         });
@@ -3727,7 +3748,9 @@ mod tests {
         let offline = next_presence(&mut watcher_rx).await;
         assert!(!offline.online);
         assert_eq!(offline.online_since, None);
-        let last = offline.last_seen_at.expect("an offline push says since when");
+        let last = offline
+            .last_seen_at
+            .expect("an offline push says since when");
         assert!(
             last >= before && last <= after,
             "offline since {last}, but the last frame arrived between {before} and {after}"
@@ -3739,7 +3762,8 @@ mod tests {
     async fn a_slow_peer_loses_frames_never_its_session() {
         let hub = RelayHub::new();
         let user = Uuid::now_v7();
-        let (mut daemon_peer, mut daemon_rx) = peer(Uuid::now_v7(), user, Some(Uuid::now_v7()), 1024);
+        let (mut daemon_peer, mut daemon_rx) =
+            peer(Uuid::now_v7(), user, Some(Uuid::now_v7()), 1024);
         daemon_peer.budget = SendBudget::new(MIN_QUEUE_BYTES);
         let budget = Arc::clone(&daemon_peer.budget);
         let (client_peer, mut client_rx) = peer(Uuid::now_v7(), user, None, 8);
@@ -3765,9 +3789,12 @@ mod tests {
         // budget many times over.
         let started = Instant::now();
         for _ in 0..20 {
-            hub.route(client_connection, RelayFrame::data("c1", vec![7; 16 * 1024]))
-                .await
-                .expect("a slow peer is never an error for the sender");
+            hub.route(
+                client_connection,
+                RelayFrame::data("c1", vec![7; 16 * 1024]),
+            )
+            .await
+            .expect("a slow peer is never an error for the sender");
         }
         let took = started.elapsed();
         assert!(
@@ -3775,7 +3802,11 @@ mod tests {
             "the sender waited {took:?}: one wait per congestion, not one per frame"
         );
         assert!(budget.congested());
-        assert!(hub.dropped_frames() >= 17, "{} dropped", hub.dropped_frames());
+        assert!(
+            hub.dropped_frames() >= 17,
+            "{} dropped",
+            hub.dropped_frames()
+        );
         assert!(
             hub.sessions.read().await.contains_key("c1"),
             "backpressure ended the session"
@@ -3834,7 +3865,11 @@ mod tests {
         assert!(hub.sessions.read().await.contains_key("c1"));
         let event = daemon_rx.recv().await.unwrap();
         daemon_peer.budget.release(charged_cost(&event));
-        assert_eq!(daemon_peer.budget.queued(), 0, "a dropped frame kept its bytes");
+        assert_eq!(
+            daemon_peer.budget.queued(),
+            0,
+            "a dropped frame kept its bytes"
+        );
     }
 
     #[tokio::test]
@@ -3913,7 +3948,10 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.body().code, "daemon_offline");
-        assert!(hub.sessions.read().await.is_empty(), "a failed open was kept");
+        assert!(
+            hub.sessions.read().await.is_empty(),
+            "a failed open was kept"
+        );
     }
 
     #[tokio::test]

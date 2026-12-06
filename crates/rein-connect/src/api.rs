@@ -1666,7 +1666,12 @@ async fn set_host_enabled(
                 .await
                 .ok()
                 .and_then(|device| device.last_seen),
-            state.store.presence_last_seen(device_id).await.ok().flatten(),
+            state
+                .store
+                .presence_last_seen(device_id)
+                .await
+                .ok()
+                .flatten(),
         ),
         None => (None, None),
     };

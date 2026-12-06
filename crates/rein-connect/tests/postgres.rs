@@ -5198,7 +5198,11 @@ fn is_snapshot(event: &rein_protocol::RelayServerEvent) -> bool {
 }
 
 async fn listed_machine(state: &AppState, actor: &Actor, machine_id: Uuid) -> serde_json::Value {
-    let (status, body) = send(state, request(Method::GET, "/v1/machines", Some(actor), None)).await;
+    let (status, body) = send(
+        state,
+        request(Method::GET, "/v1/machines", Some(actor), None),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     body.as_array()
         .unwrap()
@@ -5247,13 +5251,12 @@ async fn machines_say_since_when_a_daemon_is_online_and_when_it_was_last_seen() 
     let machine = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let machine = listed_machine(&state, &phone, machine_id).await;
-            let stored: Option<String> = sqlx::query_scalar(
-                "SELECT status FROM presence WHERE device_id = $1",
-            )
-            .bind(daemon.device.id)
-            .fetch_optional(state.store.pool())
-            .await
-            .unwrap();
+            let stored: Option<String> =
+                sqlx::query_scalar("SELECT status FROM presence WHERE device_id = $1")
+                    .bind(daemon.device.id)
+                    .fetch_optional(state.store.pool())
+                    .await
+                    .unwrap();
             if stored.as_deref() == Some("offline") {
                 return machine;
             }

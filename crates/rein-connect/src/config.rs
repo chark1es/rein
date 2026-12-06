@@ -572,8 +572,7 @@ impl Config {
                 parse_u64("REIN_CONNECT_GUEST_ANSWER_TIMEOUT_SECS", &value)?;
         }
         if let Some(value) = env("REIN_CONNECT_RELAY_MAX_FRAME_BYTES") {
-            self.relay_max_frame_bytes =
-                parse_usize("REIN_CONNECT_RELAY_MAX_FRAME_BYTES", &value)?;
+            self.relay_max_frame_bytes = parse_usize("REIN_CONNECT_RELAY_MAX_FRAME_BYTES", &value)?;
         }
         if let Some(value) = env("REIN_CONNECT_RELAY_QUEUE_DEPTH") {
             self.relay_queue_depth = parse_usize("REIN_CONNECT_RELAY_QUEUE_DEPTH", &value)?;
@@ -930,6 +929,30 @@ mod tests {
         assert_eq!(config.retention_sweep_secs, 0);
         assert_eq!(config.audit_retention_days, 90);
         assert_eq!(config.usage_retention_days, 400);
+    }
+
+    #[test]
+    fn relay_queue_and_frame_limits_come_from_the_environment() {
+        let defaults = Config::default();
+        assert_eq!(defaults.relay_queue_bytes, 4 * 1024 * 1024);
+        assert_eq!(defaults.relay_queue_depth, 1024);
+        // SAFETY: this is the only test that touches these variables.
+        unsafe {
+            std::env::set_var("REIN_CONNECT_RELAY_QUEUE_BYTES", "131072");
+            std::env::set_var("REIN_CONNECT_RELAY_QUEUE_DEPTH", "32");
+            std::env::set_var("REIN_CONNECT_RELAY_MAX_FRAME_BYTES", "65536");
+        }
+        let mut config = base();
+        let applied = config.apply_env();
+        unsafe {
+            std::env::remove_var("REIN_CONNECT_RELAY_QUEUE_BYTES");
+            std::env::remove_var("REIN_CONNECT_RELAY_QUEUE_DEPTH");
+            std::env::remove_var("REIN_CONNECT_RELAY_MAX_FRAME_BYTES");
+        }
+        applied.expect("apply env");
+        assert_eq!(config.relay_queue_bytes, 131_072);
+        assert_eq!(config.relay_queue_depth, 32);
+        assert_eq!(config.relay_max_frame_bytes, 65_536);
     }
 
     #[test]
