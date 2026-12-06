@@ -1053,6 +1053,8 @@ export class ReinClient {
   }
 
   private async performHello(): Promise<void> {
+    // The socket this hello runs on; a later attempt may replace it.
+    const transport = this.transport;
     try {
       const hello = await this.request(
         {
@@ -1140,14 +1142,18 @@ export class ReinClient {
       ) {
         this.fatal = true;
         this.settleHandshakeWaiters(new ReinRequestError(proto));
-        this.setSnapshot({ status: "offline", error: proto });
-        this.transport?.close();
+        // Through the close path, so the next Retry opens a new socket
+        // instead of saying hello again on this closed one.
+        this.abandonTransport(transport, 1000, proto.message);
+        this.setSnapshot({ status: "offline", error: proto, nextRetryAt: null });
         return;
       }
       this.patchSnapshot({
         error: proto ?? clientProto("internal", "helloFailed"),
       });
-      this.transport?.close();
+      // A hello that timed out or failed leaves a socket nobody can use:
+      // close it the way a drop would, which schedules the reconnect.
+      this.abandonTransport(transport, 1000, "hello failed");
     }
   }
 
@@ -1751,11 +1757,25 @@ export class ReinClient {
 
   /** Replaces a socket that stopped answering, as if it had closed. */
   private dropDeadLink(): void {
-    const transport = this.transport;
-    if (!transport) return;
+    this.abandonTransport(this.transport, 4000, "no answer", { kind: "noAnswer" });
+  }
+
+  /**
+   * Closes `transport` and runs the close path for it, as if it had closed
+   * on its own: our own `close()` reports nothing, so without this the
+   * client would keep a closed socket as its open one. Does nothing when a
+   * newer attempt already replaced it.
+   */
+  private abandonTransport(
+    transport: Transport | null,
+    code: number,
+    reason: string,
+    source?: ClientErrorSource,
+  ): void {
+    if (!transport || this.transport !== transport) return;
     this.transport = null;
     transport.close();
-    this.handleClose(4000, "no answer", { kind: "noAnswer" });
+    this.handleClose(code, reason, source);
   }
 
   private rejectPending(error: ReinRequestError): void {

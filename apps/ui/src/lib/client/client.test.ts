@@ -1808,3 +1808,57 @@ describe("probe evidence (ADR-092, council r1)", () => {
     }
   });
 });
+
+describe("a failed hello (council r1)", () => {
+  it("lets Retry open a new socket after an unsupported hello", async () => {
+    let opened = 0;
+    const { client, transports } = harness(() =>
+      opened++ === 0
+        ? new FakeTransport((frame) => {
+            if (frame.body.type !== "hello") return false;
+            transports[0]?.fail(frame.id, "unsupported");
+            return true;
+          })
+        : new FakeTransport(),
+    );
+    client.start();
+    await settle();
+    expect(client.getSnapshot()).toMatchObject({
+      status: "offline",
+      error: { code: "unsupported" },
+    });
+    expect(transports[0]?.closed).toBe(true);
+    expect(transports.length).toBe(1);
+
+    client.reconnectNow();
+    await settle();
+    expect(transports.length).toBe(2);
+    expect(client.getSnapshot().status).toBe("online");
+    client.stop();
+  });
+
+  it("reconnects after a hello that never answers", async () => {
+    vi.useFakeTimers();
+    try {
+      let opened = 0;
+      const { client, transports } = harness(
+        () => {
+          const transport = new FakeTransport();
+          if (opened++ === 0) transport.replyHello = false;
+          return transport;
+        },
+        { reconnect: { baseMs: 4_000, jitter: 0, maxAttempts: 4 } },
+      );
+      client.start();
+      await vi.advanceTimersByTimeAsync(6_000);
+      expect(transports[0]?.closed).toBe(true);
+      expect(client.getSnapshot().status).toBe("degraded");
+      await vi.advanceTimersByTimeAsync(250);
+      expect(transports.length).toBe(2);
+      expect(client.getSnapshot().status).toBe("online");
+      client.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
