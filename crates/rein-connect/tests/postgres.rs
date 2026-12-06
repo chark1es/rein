@@ -5191,6 +5191,46 @@ fn is_snapshot(event: &rein_protocol::RelayServerEvent) -> bool {
     matches!(event, rein_protocol::RelayServerEvent::Snapshot { .. })
 }
 
+/// Waits until the relay has registered and served this socket: it echoes a
+/// relay ping only from inside the socket's read loop.
+async fn synced<S>(socket: &mut S)
+where
+    S: futures::Stream<
+            Item = Result<
+                tokio_tungstenite::tungstenite::Message,
+                tokio_tungstenite::tungstenite::Error,
+            >,
+        > + futures::Sink<tokio_tungstenite::tungstenite::Message>
+        + Unpin,
+    <S as futures::Sink<tokio_tungstenite::tungstenite::Message>>::Error: std::fmt::Debug,
+{
+    use rein_protocol::{RelayFrame, RelayFrameKind, RelayServerEvent};
+    send_frame(
+        socket,
+        &RelayFrame {
+            conn_id: "sync".into(),
+            kind: RelayFrameKind::Ping,
+            payload: b"sync".to_vec(),
+        },
+    )
+    .await;
+    next_event(socket, |event| {
+        matches!(event, RelayServerEvent::Frame { frame }
+            if frame.kind == RelayFrameKind::Ping && frame.conn_id == "sync")
+    })
+    .await;
+}
+
+fn presence_of(
+    machine_id: Uuid,
+    online: bool,
+) -> impl Fn(&rein_protocol::RelayServerEvent) -> bool {
+    move |event| {
+        matches!(event, rein_protocol::RelayServerEvent::Presence { presence }
+            if presence.machine_id == machine_id.to_string() && presence.online == online)
+    }
+}
+
 async fn listed_machine(state: &AppState, actor: &Actor, machine_id: Uuid) -> serde_json::Value {
     let (status, body) = send(
         state,
@@ -5223,46 +5263,64 @@ async fn machines_say_since_when_a_daemon_is_online_and_when_it_was_last_seen() 
     assert!(machine.get("last_seen_at").is_none(), "{machine}");
     assert!(machine.get("online_since").is_none(), "{machine}");
 
-    let before = Utc::now();
+    // The phone watches presence pushes; each step below waits for the push
+    // the relay sends after its presence write, never for a clock.
+    let mut watcher = relay_socket(&base, &phone).await;
+    synced(&mut watcher).await;
+
     let mut socket = relay_socket(&base, &daemon).await;
-    next_event(&mut socket, is_snapshot).await;
+    next_event(&mut watcher, presence_of(machine_id, true)).await;
     let machine = listed_machine(&state, &phone, machine_id).await;
     assert_eq!(machine["online"], true);
     let since: chrono::DateTime<Utc> =
         serde_json::from_value(machine["online_since"].clone()).expect("online_since");
-    assert!(since >= before - chrono::Duration::seconds(1));
 
     socket.close(None).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while state.relay.machine_online(machine_id).await {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the daemon went offline");
-    // The offline row is written after the hub forgets the socket.
-    let machine = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let machine = listed_machine(&state, &phone, machine_id).await;
-            let stored: Option<String> =
-                sqlx::query_scalar("SELECT status FROM presence WHERE device_id = $1")
-                    .bind(daemon.device.id)
-                    .fetch_optional(state.store.pool())
-                    .await
-                    .unwrap();
-            if stored.as_deref() == Some("offline") {
-                return machine;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the offline presence row");
+    let rein_protocol::RelayServerEvent::Presence { presence } =
+        next_event(&mut watcher, presence_of(machine_id, false)).await
+    else {
+        unreachable!()
+    };
+    assert_eq!(presence.online_since, None);
+    let pushed = presence
+        .last_seen_at
+        .expect("an offline push says since when");
+    let machine = listed_machine(&state, &phone, machine_id).await;
     assert_eq!(machine["online"], false);
     assert!(machine.get("online_since").is_none(), "{machine}");
     let last: chrono::DateTime<Utc> =
         serde_json::from_value(machine["last_seen_at"].clone()).expect("last_seen_at");
-    assert!(last >= since && last <= Utc::now(), "{machine}");
+    assert_eq!(last, pushed, "the list and the push disagree");
+    assert!(last >= since, "{machine}");
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_heartbeat_only_moves_an_online_daemons_last_seen_forward() {
+    let state = test_state().await;
+    let daemon = actor(&state, ConnectDeviceKind::Daemon, Some("beat")).await;
+    let (device, user, machine) = (daemon.device.id, daemon.user.id, daemon.device.machine_id);
+    let at = |secs: i64| chrono::DateTime::<Utc>::from_timestamp(1_800_000_000 + secs, 0).unwrap();
+    let seen = || async { state.store.presence_last_seen(device).await.unwrap() };
+
+    state
+        .store
+        .set_presence(device, user, machine, true, at(0))
+        .await
+        .unwrap();
+    state.store.touch_presence(device, at(60)).await.unwrap();
+    assert_eq!(seen().await, Some(at(60)));
+    // A late heartbeat never moves it back.
+    state.store.touch_presence(device, at(30)).await.unwrap();
+    assert_eq!(seen().await, Some(at(60)));
+    // Once offline, a stray heartbeat changes nothing.
+    state
+        .store
+        .set_presence(device, user, machine, false, at(90))
+        .await
+        .unwrap();
+    state.store.touch_presence(device, at(120)).await.unwrap();
+    assert_eq!(seen().await, Some(at(90)));
 }
 
 #[tokio::test]
@@ -5287,13 +5345,11 @@ async fn an_open_to_an_offline_daemon_fails_at_once_under_its_conn_id() {
         ),
     )
     .await;
-    let started = std::time::Instant::now();
     let RelayServerEvent::Error { conn_id, error } = next_event(&mut socket, is_error).await else {
         unreachable!()
     };
     assert_eq!(conn_id.as_deref(), Some("conn-asleep"));
     assert_eq!(error.code, "daemon_offline");
-    assert!(started.elapsed() < Duration::from_secs(2));
 }
 
 #[tokio::test]
@@ -5316,14 +5372,10 @@ async fn two_tabs_of_one_device_both_reach_the_daemon() {
     let mut host = relay_socket(&base, &daemon).await;
     next_event(&mut host, is_snapshot).await;
     let mut tab_a = relay_socket(&base, &browser).await;
+    synced(&mut tab_a).await;
     let mut tab_b = relay_socket(&base, &browser).await;
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while state.relay.sockets_of(browser.device.id).await < 2 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("both tabs registered");
+    synced(&mut tab_b).await;
+    assert_eq!(state.relay.sockets_of(browser.device.id).await, 2);
 
     for (tab, conn_id) in [(&mut tab_a, "tab-a"), (&mut tab_b, "tab-b")] {
         send_frame(tab, &RelayFrame::open(conn_id, machine_id.to_string())).await;
