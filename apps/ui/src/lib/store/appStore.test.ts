@@ -16,6 +16,8 @@ const fake = vi.hoisted(() => {
     },
     start: () => undefined,
     stop: () => undefined,
+    seedCursor: () => undefined,
+    cursor: () => ({ journalId: null, seq: 0 }),
   };
   // The rein-connect machine in use, as `features/remote/active` reads it.
   const active: { current: { machineId: string } | null } = { current: null };

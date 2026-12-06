@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import { isDemoMode } from "@/features/demo/demoMode";
 import { isPlacementMove, noteManualPlacement } from "@/features/notifications/placement";
 import { readActiveRemote } from "@/features/remote/active";
 import { leftAloneList } from "@/features/rewind/left-alone";
@@ -31,7 +32,7 @@ import type { ReinClient } from "@/lib/client/client";
 import { outcomeUnknown } from "@/lib/client/client";
 import { createClientFromEnv, readBootConfig } from "@/lib/client/config";
 import { clientSource, toProtoError } from "@/lib/client/errors";
-import type { ConnectionSnapshot, EventEnvelope } from "@/lib/client/types";
+import type { ConnectionSnapshot, CursorSeed, EventEnvelope, ReadyInfo } from "@/lib/client/types";
 import { drafts, moveLocalThreadDraft } from "@/lib/drafts";
 import { type HostSwitches, onHostSwitchNews, withConnectSwitches } from "@/lib/host-switch";
 import { i18n } from "@/lib/i18n";
@@ -67,6 +68,8 @@ import {
   undoLatestThreadAction,
 } from "@/lib/threadUndo";
 import { dismissToast, pushToast, type ToastId } from "@/lib/toast";
+import { indexedDbBackend } from "./cache/backend";
+import { hostKeyFor, type SavedLog, ThreadCache } from "./cache/threadCache";
 import { createThreadLog, foldEvent, isRealTurn, type ThreadLog } from "./projection";
 
 export type Theme = "light" | "dark" | "system";
@@ -291,7 +294,22 @@ export type AppState = {
    * back where the daemon says they are.
    */
   dropOverlay: DropOverlay | null;
+  /**
+   * The thread list on screen came from this device's saved threads, not yet
+   * from the daemon (ADR-094). Set at boot when a saved list is shown, cleared
+   * by the first list the daemon sends. Status copy reads it to say "showing
+   * saved threads"; `lastSyncAt` holds when they were saved.
+   */
+  savedData: SavedDataState | null;
   ui: UiState;
+};
+
+/** Where the saved list on screen came from. */
+export type SavedDataState = {
+  /** When the list was saved from a live connection. */
+  savedAt: number;
+  /** The saved host it belongs to (the daemon's journal or machine id). */
+  hostKey: string;
 };
 
 /** Threads shown where a drop put them, until the daemon's summaries catch up. */
@@ -347,6 +365,7 @@ function createInitialState(): AppState {
     pendingCreates: [],
     pendingActions: {},
     dropOverlay: null,
+    savedData: null,
     ui: {
       route,
       query: "",
@@ -891,6 +910,10 @@ export function getClient(): ReinClient {
  */
 export function restartConnection(): void {
   const previous = client;
+  // What the old connection showed is saved before it goes, so switching
+  // back opens on it.
+  void saveToCache();
+  resetCacheSession();
   client = null;
   started = false;
   try {
@@ -1033,6 +1056,12 @@ export function startConnection(): void {
 
   app.onStatus((connection) => {
     setState({ ...getState(), connection });
+    // The daemon refused this device (a revoked pairing or token): what was
+    // saved from it is forgotten, and no longer shown.
+    const code = connection.error?.code;
+    if (connection.status === "offline" && (code === "unauthorized" || code === "forbidden")) {
+      forgetRefusedHost(app);
+    }
   });
 
   app.onEvent((envelope) => {
@@ -1045,6 +1074,7 @@ export function startConnection(): void {
   });
 
   app.onReady((info) => {
+    adoptLiveHost(info);
     const state = getState();
     setState({
       ...state,
@@ -1071,15 +1101,19 @@ export function startConnection(): void {
     resetThreadUndo();
     void loadThreads().then(() => {
       const current = getState();
-      if (info.reconnected) {
-        for (const [threadId, log] of Object.entries(current.logs)) {
-          if (log.loaded) void loadThread(threadId, log.nextSeq);
+      for (const [threadId, log] of Object.entries(current.logs)) {
+        // A saved log catches up from where it was saved (ADR-094); a log
+        // that was live before the drop asks for the gap the same way.
+        if (log.cached) void catchUpSavedLog(threadId, log);
+        else if ((info.reconnected || info.snapshotRequired) && log.loaded) {
+          void loadThread(threadId, log.nextSeq);
         }
       }
       if (current.ui.route.kind === "thread") {
         const threadId = current.ui.route.threadId;
         const log = current.logs[threadId];
-        if (!log?.loaded) void loadThread(threadId, log?.nextSeq ?? 0);
+        if (!log && mayHaveSavedLog(threadId)) ensureThread(threadId);
+        else if (!log?.loaded) void loadThread(threadId, log?.nextSeq ?? 0);
       }
     });
   });
@@ -1113,7 +1147,322 @@ export function startConnection(): void {
 
   applyTheme(getState().ui.theme);
   applyTerminalTheme();
+  installCacheSaving();
+  // Saved threads render while the socket opens; their cursor lets the first
+  // subscribe ask only for the gap since they were saved.
+  cacheTargetKey = needsComputer(readBootConfig()) ? null : cacheTarget();
+  app.seedCursor(showSavedThreads(app, cacheTargetKey));
   startOrPark(app);
+}
+
+// ---------------------------------------------------------------------------
+// Saved threads (ADR-094)
+//
+// The thread list and recently opened logs are saved per daemon, so a cold
+// start renders at once (offline too) and a reconnect reads only the gap.
+// ---------------------------------------------------------------------------
+
+/** How often a live connection writes what changed to the saved copy. */
+const CACHE_SAVE_INTERVAL_MS = 5_000;
+
+/** The saved-threads store; `undefined` until first asked for. */
+let threadCache: ThreadCache | null | undefined;
+/** The target this connection was started for (`cacheTarget`). */
+let cacheTargetKey: string | null = null;
+/** The saved host the live connection reached, once its `hello` names one. */
+let liveHostKey: string | null = null;
+/** The rein-connect machine that daemon belongs to, when known. */
+let liveMachineId: string | null = null;
+/** Threads whose saved log this connection already looked for. */
+const savedLogLookups = new Set<ThreadId>();
+/** What was last written, by identity: unchanged state is never rewritten. */
+let savedThreadsRef: Record<ThreadId, ThreadSummary> | null = null;
+let savedCursor = -1;
+const savedLogRefs = new Map<ThreadId, ThreadLog>();
+let saveTimer: ReturnType<typeof setTimeout> | null = null;
+let cacheSavingInstalled = false;
+
+function savedThreads(): ThreadCache | null {
+  if (threadCache === undefined) {
+    const backend = indexedDbBackend();
+    threadCache = backend ? new ThreadCache(backend) : null;
+  }
+  return threadCache;
+}
+
+/** Replaces the saved-threads store (tests); `null` turns saving off. */
+export function setThreadCacheForTests(cache: ThreadCache | null): void {
+  threadCache = cache;
+  resetCacheSession();
+  cacheTargetKey = null;
+}
+
+function resetCacheSession(): void {
+  liveHostKey = null;
+  liveMachineId = null;
+  savedLogLookups.clear();
+  savedThreadsRef = null;
+  savedCursor = -1;
+  savedLogRefs.clear();
+  if (saveTimer !== null) clearTimeout(saveTimer);
+  saveTimer = null;
+}
+
+/**
+ * Which saved host boot shows: the one the configured connection reached
+ * last. A rein-connect machine, a direct pairing or this computer's daemon;
+ * never an address. The daemon's `hello` confirms it or replaces it. Demo
+ * and mock sessions save nothing.
+ */
+export function cacheTarget(): string | null {
+  if (isDemoMode()) return null;
+  const config = readBootConfig();
+  if (config.mock) return null;
+  if (config.remote) {
+    const machine = activeMachineId();
+    return machine ? `machine:${machine}` : null;
+  }
+  return config.secure ? "paired" : "local";
+}
+
+/**
+ * Shows the saved list for `target` while `app` connects, and resolves the
+ * cursor it was saved at for the first subscribe.
+ */
+async function showSavedThreads(
+  app: ReinClient,
+  target: string | null,
+): Promise<CursorSeed | null> {
+  const cache = savedThreads();
+  if (!cache || target === null) return null;
+  let saved: Awaited<ReturnType<ThreadCache["loadTarget"]>>;
+  try {
+    saved = await cache.loadTarget(target);
+  } catch {
+    return null;
+  }
+  // The daemon answered first, or the connection was replaced: its own list
+  // is (or will be) on screen, and nothing saved may cover it.
+  if (!saved || app !== client || liveHostKey !== null) return null;
+  const state = getState();
+  if (state.savedData === null && state.lastSyncAt !== null && state.daemonMachineId !== null) {
+    return null;
+  }
+  const threads: Record<ThreadId, ThreadSummary> = {};
+  for (const summary of saved.threads) threads[summary.thread_id] = summary;
+  for (const pending of state.pendingCreates) {
+    const optimistic = state.threads[pending.tempId];
+    if (optimistic) threads[pending.tempId] = optimistic;
+  }
+  setState({
+    ...state,
+    ...hostsFrom(state, saved.hosts, saved.machineId),
+    threads,
+    threadSeqs: saved.threadSeqs,
+    localHostId: state.localHostId ?? saved.localHostId,
+    loadingThreads: false,
+    threadsError: null,
+    lastSyncAt: saved.savedAt,
+    savedData: { savedAt: saved.savedAt, hostKey: saved.hostKey },
+  });
+  const route = getState().ui.route;
+  if (route.kind === "thread") ensureThread(route.threadId);
+  return saved.journalId ? { journalId: saved.journalId, seq: saved.cursor } : null;
+}
+
+/** The saved host whose logs apply to what is on screen now. */
+function shownHostKey(): string | null {
+  return liveHostKey ?? getState().savedData?.hostKey ?? null;
+}
+
+/** Whether a saved log for `threadId` may exist and was not looked for yet. */
+function mayHaveSavedLog(threadId: ThreadId): boolean {
+  return savedThreads() !== null && shownHostKey() !== null && !savedLogLookups.has(threadId);
+}
+
+/** Puts `threadId`'s saved log on screen, marked as not yet caught up. */
+async function showSavedLog(threadId: ThreadId): Promise<void> {
+  const cache = savedThreads();
+  const hostKey = shownHostKey();
+  savedLogLookups.add(threadId);
+  if (!cache || hostKey === null) return;
+  let saved: SavedLog | null;
+  try {
+    saved = await cache.loadLog(hostKey, threadId);
+  } catch {
+    return;
+  }
+  if (!saved || shownHostKey() !== hostKey) return;
+  const state = getState();
+  const current = state.logs[threadId];
+  // A live load got there first; it is newer than anything saved.
+  if (current?.loaded || current?.loading) return;
+  const { truncated, ...transcript } = saved;
+  setState({
+    ...state,
+    logs: {
+      ...state.logs,
+      [threadId]: {
+        ...createThreadLog(),
+        ...transcript,
+        loaded: true,
+        loading: false,
+        cached: true,
+        ...(truncated ? { truncated: true } : {}),
+      },
+    },
+  });
+}
+
+/** Reads what a saved log is missing: the gap after it, or all of it when trimmed. */
+function catchUpSavedLog(threadId: ThreadId, log: ThreadLog): Promise<void> {
+  return log.truncated
+    ? loadThread(threadId, 0, { fresh: true })
+    : loadThread(threadId, log.nextSeq);
+}
+
+/**
+ * Records which saved host the live connection reached, and drops whatever
+ * on screen belongs to another one: saved logs of a different daemon, or
+ * every log when the daemon's journal changed under this connection.
+ */
+function adoptLiveHost(info: ReadyInfo): void {
+  const hostKey = hostKeyFor(info.journalId, info.daemonMachineId);
+  const previous = liveHostKey;
+  liveHostKey = hostKey;
+  liveMachineId = info.daemonMachineId ?? (activeMachineId() || null);
+  const state = getState();
+  let logs = state.logs;
+  if (previous !== null && hostKey !== previous) {
+    // Same connection, another journal: its sequence numbers start over, so
+    // no log on screen can be caught up from its cursor.
+    logs = {};
+    savedLogLookups.clear();
+  } else if (state.savedData !== null && state.savedData.hostKey !== hostKey) {
+    logs = Object.fromEntries(Object.entries(logs).filter(([, log]) => !log.cached));
+    savedLogLookups.clear();
+  }
+  if (logs !== state.logs) setState({ ...state, logs });
+}
+
+/** Forgets what was saved from a daemon that refused this device. */
+function forgetRefusedHost(app: ReinClient): void {
+  if (app !== client) return;
+  const cache = savedThreads();
+  const hostKey = shownHostKey();
+  if (cache) {
+    if (cacheTargetKey !== null) void cache.clearTarget(cacheTargetKey).catch(() => undefined);
+    if (hostKey !== null) void cache.clearHost(hostKey).catch(() => undefined);
+  }
+  const state = getState();
+  if (state.savedData !== null) {
+    setState({
+      ...state,
+      threads: {},
+      threadSeqs: {},
+      logs: Object.fromEntries(Object.entries(state.logs).filter(([, log]) => !log.cached)),
+      lastSyncAt: null,
+      savedData: null,
+    });
+  }
+  resetCacheSession();
+}
+
+/**
+ * Forgets every saved thread on this device. Signing out calls it: nothing
+ * from an account stays readable after leaving it.
+ */
+export async function forgetSavedThreads(): Promise<void> {
+  resetCacheSession();
+  const cache = savedThreads();
+  if (!cache) return;
+  try {
+    await cache.clearAll();
+  } catch {
+    // Storage that refuses the delete refused the writes too.
+  }
+}
+
+/**
+ * Forgets saved threads of rein-connect machines no longer in the account,
+ * after a fresh machine list: a removed computer takes its threads with it.
+ */
+export function forgetRemovedMachines(machineIds: Iterable<string>): void {
+  const cache = savedThreads();
+  if (!cache) return;
+  void cache.keepMachines(new Set(machineIds)).catch(() => undefined);
+}
+
+/**
+ * Writes what changed since the last save: the list and cursor, and each
+ * loaded log that moved. Only a reconciled, live view is saved; a list still
+ * showing saved data has nothing new to write.
+ */
+async function saveToCache(): Promise<void> {
+  const cache = savedThreads();
+  const hostKey = liveHostKey;
+  const app = client;
+  if (!cache || hostKey === null || app === null) return;
+  const state = getState();
+  if (state.savedData !== null || state.lastSyncAt === null) return;
+  const cursor = app.cursor();
+  const pendingIds = new Set(state.pendingCreates.map((pending) => pending.tempId));
+  const target = cacheTargetKey;
+  const writes: Array<Promise<void>> = [];
+  if (state.threads !== savedThreadsRef || cursor.seq !== savedCursor) {
+    savedThreadsRef = state.threads;
+    savedCursor = cursor.seq;
+    writes.push(
+      cache.saveHost(target, {
+        hostKey,
+        journalId: cursor.journalId,
+        machineId: liveMachineId,
+        cursor: cursor.seq,
+        threads: Object.values(state.threads).filter(
+          (summary) => !pendingIds.has(summary.thread_id),
+        ),
+        threadSeqs: state.threadSeqs,
+        hosts: state.daemonHosts,
+        localHostId: state.localHostId,
+      }),
+    );
+  }
+  const logs: Array<{ threadId: ThreadId; log: ThreadLog }> = [];
+  for (const [threadId, log] of Object.entries(state.logs)) {
+    if (!log.loaded || log.loading || log.cached || pendingIds.has(threadId)) continue;
+    if (savedLogRefs.get(threadId) === log) continue;
+    savedLogRefs.set(threadId, log);
+    logs.push({ threadId, log });
+  }
+  if (logs.length > 0) writes.push(cache.saveLogs(hostKey, logs));
+  try {
+    await Promise.all(writes);
+  } catch {
+    // A full or refused store keeps what it had; the next change tries again.
+  }
+}
+
+function scheduleCacheSave(): void {
+  if (saveTimer !== null || liveHostKey === null) return;
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    void saveToCache();
+  }, CACHE_SAVE_INTERVAL_MS);
+}
+
+/** Saves what changed, at most every few seconds, and at once when the app is put away. */
+function installCacheSaving(): void {
+  if (cacheSavingInstalled) return;
+  cacheSavingInstalled = true;
+  store.subscribe(scheduleCacheSave);
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") void saveToCache();
+    });
+  }
+  if (typeof window !== "undefined") {
+    window.addEventListener("pagehide", () => void saveToCache());
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1153,6 +1502,8 @@ export async function loadThreads(): Promise<void> {
       loadingThreads: false,
       threadsError: null,
       lastSyncAt: Date.now(),
+      // The daemon's own list replaces the saved one.
+      savedData: null,
     });
     // A reload clears the cached rows (the daemon's revision counter starts
     // over), so every thread that still has queued messages fetches them now.
@@ -1171,7 +1522,11 @@ export async function loadThreads(): Promise<void> {
   }
 }
 
-export async function loadThread(threadId: ThreadId, sinceSeq = 0): Promise<void> {
+export async function loadThread(
+  threadId: ThreadId,
+  sinceSeq = 0,
+  options: { fresh?: boolean } = {},
+): Promise<void> {
   const state = getState();
   const existing = state.logs[threadId] ?? createThreadLog();
   if (existing.loading) return;
@@ -1182,7 +1537,11 @@ export async function loadThread(threadId: ThreadId, sinceSeq = 0): Promise<void
   });
 
   try {
-    let log = getState().logs[threadId] ?? createThreadLog();
+    // A fresh load builds the log from nothing while the saved copy stays on
+    // screen, then replaces it whole.
+    let log = options.fresh
+      ? { ...createThreadLog(), loading: true }
+      : (getState().logs[threadId] ?? createThreadLog());
     let pages = 0;
     // A paired session receives a long replay in pages that each fit one
     // transport frame. Keep asking from the last sequence until the daemon
@@ -1203,7 +1562,9 @@ export async function loadThread(threadId: ThreadId, sinceSeq = 0): Promise<void
       log = { ...log, nextSeq: Math.max(log.nextSeq, page.next_seq) };
       pages += 1;
       if (!page.more || pages > 10_000) {
-        log = { ...log, loading: false, loaded: true };
+        // Caught up: whatever was saved is now the daemon's own log.
+        const { cached: _cached, truncated: _truncated, ...live } = log;
+        log = { ...live, loading: false, loaded: true };
         const current = getState();
         setState({
           ...current,
@@ -1238,7 +1599,20 @@ export async function loadThread(threadId: ThreadId, sinceSeq = 0): Promise<void
 export function ensureThread(threadId: ThreadId): void {
   const state = getState();
   const log = state.logs[threadId];
+  if (log?.cached) {
+    // A saved log is on screen; once connected, read what it is missing.
+    if (!log.loading && state.connection.status === "online" && liveHostKey !== null) {
+      void catchUpSavedLog(threadId, log);
+    }
+    return;
+  }
   if (log?.loaded || log?.loading) return;
+  if (!log && mayHaveSavedLog(threadId)) {
+    // Show the saved copy first (even offline), then come back to load or
+    // catch it up. The lookup happens once per thread per connection.
+    void showSavedLog(threadId).then(() => ensureThread(threadId));
+    return;
+  }
   // ThreadPane mounts before the first hello; onReady loads the active thread.
   if (state.connection.status !== "online") return;
   if (state.threadErrors[threadId]) return;
@@ -1393,8 +1767,10 @@ export function applyEvent(state: AppState, envelope: EventEnvelope): AppState {
   // Do not materialise a partial transcript for a thread that was never
   // loaded: `ensureThread` asks for its full history and the sequence numbers
   // keep that load idempotent.
+  // A saved log may stop short of this event's predecessor: it is caught up
+  // by sequence when its thread is opened, never folded into here.
   const folded =
-    currentLog.loaded || currentLog.loading
+    (currentLog.loaded && !currentLog.cached) || currentLog.loading
       ? {
           ...foldEvent(currentLog, event),
           nextSeq: Math.max(currentLog.nextSeq, envelope.seq),

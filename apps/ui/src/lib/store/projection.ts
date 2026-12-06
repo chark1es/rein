@@ -171,6 +171,16 @@ export type ThreadLog = {
    * in flight — must not reopen a turn the person already removed.
    */
   cutTurns: TurnId[];
+  /**
+   * Shown from this device's saved threads (ADR-094), not yet caught up.
+   *
+   * Live events are not folded into it: it may stop short of the cursor
+   * they continue from. Opening the thread while connected reads the gap
+   * after `nextSeq` (or the whole log when `truncated`) and clears this.
+   */
+  cached?: boolean;
+  /** The saved copy kept only the newest turns, so it reloads whole. */
+  truncated?: boolean;
 };
 
 export function createThreadLog(): ThreadLog {
@@ -196,6 +206,8 @@ function cloneLog(log: ThreadLog): ThreadLog {
     pending: [...log.pending],
     guestRequests: [...log.guestRequests],
     cutTurns: [...log.cutTurns],
+    ...(log.cached ? { cached: true } : {}),
+    ...(log.truncated ? { truncated: true } : {}),
   };
 }
 
