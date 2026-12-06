@@ -120,7 +120,7 @@ export function skillsHost(): HostId | null {
 }
 
 /**
- * Fills the fields a daemon from before managed mode (ADR-073) leaves out, so
+ * Fills the fields a daemon from before managed mode (ADR-076) leaves out, so
  * the page can read them without guarding each one.
  */
 function normalise(inventory: SkillInventory): SkillInventory {

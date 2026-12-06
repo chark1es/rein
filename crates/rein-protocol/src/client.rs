@@ -898,12 +898,12 @@ pub enum ClientRequest {
     /// Push local changes to connect and apply remote changes.
     SkillsSyncNow,
     /// List the skill folders rein does not manage, for the managed-mode
-    /// review (ADR-073). Reads only.
+    /// review (ADR-076). Reads only.
     SkillsManagedPreview {
         /// Host whose harness directories to scan.
         host: HostId,
     },
-    /// Turn managed mode on or off (ADR-073).
+    /// Turn managed mode on or off (ADR-076).
     ///
     /// On: each reviewed folder gets its choice, and any folder without a
     /// valid choice (including one that changed since the review, whose id

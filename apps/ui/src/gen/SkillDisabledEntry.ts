@@ -2,7 +2,7 @@
 import type { HarnessKind } from "./HarnessKind";
 
 /**
- * A skill folder rein moved out of a harness directory (ADR-073).
+ * A skill folder rein moved out of a harness directory (ADR-076).
  *
  * The files are kept under the daemon's data directory, so disabling is
  * reversible; only [`SkillDisabledAction::Delete`] removes them.

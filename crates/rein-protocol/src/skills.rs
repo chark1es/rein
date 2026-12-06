@@ -168,7 +168,7 @@ pub struct SkillInventory {
     #[serde(default)]
     pub sync: Option<SkillSyncStatus>,
     /// Whether rein manages the harness skill directories on this machine:
-    /// each harness sees exactly the skills selected for it (ADR-073).
+    /// each harness sees exactly the skills selected for it (ADR-076).
     /// Always false while [`Self::managed_labs`] is off.
     #[serde(default)]
     pub managed: bool,
@@ -183,7 +183,7 @@ pub struct SkillInventory {
     pub disabled: Vec<SkillDisabledEntry>,
 }
 
-/// A skill folder rein moved out of a harness directory (ADR-073).
+/// A skill folder rein moved out of a harness directory (ADR-076).
 ///
 /// The files are kept under the daemon's data directory, so disabling is
 /// reversible; only [`SkillDisabledAction::Delete`] removes them.

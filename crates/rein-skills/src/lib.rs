@@ -10,7 +10,7 @@
 //! - [`secret`] refuses to upload credentials;
 //! - [`sync`] speaks the connect push/pull protocol;
 //! - [`managed`] moves folders rein does not manage aside when managed mode
-//!   is on (ADR-073).
+//!   is on (ADR-076).
 //!
 //! [`SkillsService`] is the object the daemon holds. It is the only place that
 //! mutates the registry and installed copies, so every change emits exactly one
@@ -188,7 +188,7 @@ impl SkillsService {
 
     /// Whether managed mode is on for this machine.
     ///
-    /// Managed mode is a Labs feature (ADR-073): it is on only while both the
+    /// Managed mode is a Labs feature (ADR-076): it is on only while both the
     /// Labs switch and the mode itself are on.
     pub async fn managed(&self) -> Result<bool, SkillError> {
         Ok(self.managed_labs().await?
@@ -918,7 +918,7 @@ impl SkillsService {
     }
 
     // ------------------------------------------------------------------
-    // Managed mode (ADR-073)
+    // Managed mode (ADR-076)
     // ------------------------------------------------------------------
 
     /// Every skill folder in the harness user roots and what managed mode

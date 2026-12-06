@@ -1312,7 +1312,7 @@ impl Daemon {
         remote_tasks.push(tokio::spawn(mcp.peers().run_retries()));
         remote_tasks.push(self.account_limits.start_polling());
         // Follows sign-in changes for the Skills screen and, in managed mode,
-        // keeps each harness's skill folder to the selected skills (ADR-073).
+        // keeps each harness's skill folder to the selected skills (ADR-076).
         remote_tasks.push(tokio::spawn(
             Arc::clone(&self.skills).run_maintenance(std::time::Duration::from_secs(15)),
         ));

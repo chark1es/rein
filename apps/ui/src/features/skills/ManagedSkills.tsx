@@ -1,5 +1,5 @@
 /**
- * Managed mode (ADR-073): rein decides exactly which skills each harness
+ * Managed mode (ADR-076): rein decides exactly which skills each harness
  * sees. Folders rein does not manage are moved aside, never deleted unless
  * the person confirms a delete for that folder by name.
  */

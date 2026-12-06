@@ -24,7 +24,7 @@ harnesses: Array<SkillHarnessAvailability>,
 sync: SkillSyncStatus | null, 
 /**
  * Whether rein manages the harness skill directories on this machine:
- * each harness sees exactly the skills selected for it (ADR-073).
+ * each harness sees exactly the skills selected for it (ADR-076).
  * Always false while [`Self::managed_labs`] is off.
  */
 managed: boolean, 

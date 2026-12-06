@@ -182,7 +182,7 @@ and installed copies still work locally either way.
 The daemon always gives the skill service its connect client. The client
 re-reads `connect-credentials.json` before each sync and on each status check,
 because `reind login` and `reind logout` run in a separate process while the
-daemon keeps serving (before ADR-073 the session was read once at startup, so a
+daemon keeps serving (before ADR-076 the session was read once at startup, so a
 sign-in after the daemon started still showed "not signed in"). When the
 session changes it also re-reads the proof key: a `reind login` after connect
 revoked the device rotates that key first. `SkillsList`
@@ -197,12 +197,12 @@ default and per machine. While the switch is off the Skills page has no managed
 controls, the daemon runs no sweep and refuses `SkillsManagedPreview` and
 `SkillsSetManaged`; `SkillsSetManagedLabs` turns it on or off, and off also
 turns managed mode off and puts set-aside folders back. See
-[ADR-073](decisions.md#adr-073-managed-skills-rein-decides-what-each-harness-sees-and-moves-the-rest-aside)
+[ADR-076](decisions.md#adr-076-managed-skills-rein-decides-what-each-harness-sees-and-moves-the-rest-aside)
 for why it is Labs-only.
 
 When it is on, each harness's user skill folder
 holds exactly the skills selected for that harness in rein
-([ADR-073](decisions.md#adr-073-managed-skills-rein-decides-what-each-harness-sees-and-moves-the-rest-aside)).
+([ADR-076](decisions.md#adr-076-managed-skills-rein-decides-what-each-harness-sees-and-moves-the-rest-aside)).
 
 ### How rein removes files
 

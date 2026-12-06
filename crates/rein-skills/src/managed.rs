@@ -1,5 +1,5 @@
 //! Managed mode and the one way rein removes a folder it did not create
-//! (ADR-073).
+//! (ADR-076).
 //!
 //! The rule every path in this crate follows:
 //!

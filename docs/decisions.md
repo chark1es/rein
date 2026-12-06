@@ -4148,7 +4148,7 @@ payload (its start id must replay the same request); syncing trays between tabs 
 adopts another tab's edit, attachments do not: a tray opened in two tabs keeps each tab's own
 until a reload, and both uploads land on the same blob).
 
-## ADR-073: Managed skills: rein decides what each harness sees, and moves the rest aside
+## ADR-076: Managed skills: rein decides what each harness sees, and moves the rest aside
 
 **Status:** Accepted
 
