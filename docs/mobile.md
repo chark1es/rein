@@ -172,8 +172,11 @@ choice: a computer is reached over its LAN or tailnet address whenever it can be
    never paired with reads **Not paired with this phone**: rein-connect only opens sessions to
    paired devices. Tapping it says how to pair: run `reind pair` on that computer, then scan its
    QR code or type its code (steps 2 and 3), compare the code, and approve the phone on the
-   computer. If you opened a pairing link before signing in, it is kept, and after sign-in this
-   section offers **Continue**.
+   computer. If rein-connect cannot say whether this phone is paired with a computer, nothing is
+   saved: the screen reads **Couldn't check {name}** and offers the same pairing steps and
+   **Retry**. The computer in use reads **In use** in green only while it is connected. If you
+   opened a pairing link before signing in, it is kept, and after sign-in this section offers
+   **Continue**; a sign-in that fails meanwhile still says why.
 2. **Scan a QR code.** Accepts the QR a computer shows under Settings → Hosts → **Pair through
    relay** (`rein://pair?c=&m=`, which needs rein-connect sign-in and ends on the code check), the
    QR `reind pair --direct` prints for a LAN or tailnet computer (`rein://pair?e=&d=&p=`, no account
@@ -184,8 +187,19 @@ choice: a computer is reached over its LAN or tailnet address whenever it can be
    8-character code under a rein-connect QR (`ABCD-EFGH`) is claimed with your rein-connect
    session, so it asks you to sign in first when you have not.
 
+Every link and code is decoded in full before anything changes: a rein-connect QR whose daemon
+key is cut short, or a direct link the transport's own decoder (`parse_pairing`) refuses, is
+reported and leaves the computer in use, any pairing and any token as they were.
+
+A claim opens the code check (`/pairing`) once. Its **Back** only leaves: the code stays pending,
+nothing is revoked, and Add a computer shows **Finish pairing with {name}** with **Compare code**
+and **Not now** (nothing was saved yet, so setting it aside changes nothing). Once you confirm
+the code, the computer is saved and waits for the host's approval; Back still leaves, and the
+note reads **Waiting for {name}**.
+
 Once a computer is set, the app goes back to home, where the line under the title shows it
-connecting. In demo mode, direct pairings and **Connect by URL** are refused: the demo keeps
+connecting. Picking a computer and a direct pairing rebuild the client in place, with no page
+reload. In demo mode, direct pairings and **Connect by URL** are refused: the demo keeps
 nothing, and pairings live in the Keychain or Keystore.
 
 **Connect by URL** (a daemon URL plus the token `reind token` prints) appears under the same
@@ -202,8 +216,17 @@ rein://connect?daemon=ws%3A%2F%2F127.0.0.1%3A47800%2Fws&token=<token>
 - Cold start: `am start -a android.intent.action.VIEW -d 'rein://connect?…' dev.spwnd.rein` (what
   the script does).
 - Warm start: the deep-link plugin delivers the URL; the shell forwards it to the WebView as a
-  `rein-deep-link` DOM event. A link that cannot be used is reported in a toast.
+  `rein-deep-link` DOM event. A link that cannot be used is reported in a toast, cold or warm
+  (a cold-start failure waits until the app is up to show it).
 - Reused from the Android Keystore on later launches.
+
+Each native link is acted on once. The plugin keeps answering `getCurrent` with the launching
+link (and on Android with each newer one) for as long as the activity lives, and a reload, such as
+leaving demo mode, does not end it. `lib/platform/deliveredLinks.ts` records a fingerprint of each
+link read at boot or delivered warm in `sessionStorage`, which lives exactly as long as the
+webview, and boot skips those. So a reload never retries a burned direct-pairing secret or puts
+back a computer the person has since replaced, while a fresh start of the app reads its link
+again.
 
 A rein-connect computer in use keeps precedence over a daemon link: the link is stored, and takes
 effect once that computer is disconnected.

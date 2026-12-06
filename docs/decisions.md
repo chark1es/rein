@@ -4707,7 +4707,8 @@ the first screen can simply be home.
   Hosts reads "No computer connected" in muted text, not a red Offline. Desktop and the browser
   are unchanged; they always have a daemon. A phone app wider than the phone breakpoint (rotated,
   or a tablet) gets the same empty state in the wide layout's main pane, and its sidebar reads
-  No computer connected instead of Offline and Reconnect.
+  No computer connected instead of Offline and Reconnect, with no New thread button and no Add a
+  project prompt (both need a computer).
 - **Reconnecting is one quiet line.** Under home's title, from the client's own
   `ConnectionSnapshot`: "Connecting to atlas", "Reconnecting to atlas", or "Can't reach atlas"
   with Reconnect once retries stop, as T3's header reads "Reconnecting to {name}". The name is the
@@ -4720,8 +4721,9 @@ the first screen can simply be home.
      a **Server** row that still changes the relay, so `demo.example.com` starts the demo from a
      fresh install. Signed in: the account's computers with their status. **Nothing is picked for
      the person, not even the only computer** (the owner's decision; T3 does the same): a tap
-     calls `activateMachine`, and a claimed QR or typed code goes on to the existing code check
-     (`/pairing`, ADR-030).
+     calls `pickMachine` (what `activateMachine` wraps), and a claimed QR or typed code goes on
+     to the existing code check (`/pairing`, ADR-030). The computer in use reads **In use** in
+     green only while the client is connected.
      **Only a computer this device is paired with can be picked.** rein-connect lists every
      machine on the account but opens a session only to one the device is linked to
      (`machine_forbidden`, "this device is not paired with the machine"), and the daemon's
@@ -4730,10 +4732,12 @@ the first screen can simply be home.
      computer says **Not paired with this phone**, and tapping it explains how to pair (run
      `reind pair` on it, then scan its QR code or type its code) with **Scan QR code** and **Type
      code** going into the steps below, which end on the code check and the host's approval.
-     `activateMachine` refuses an unlinked machine for every caller. When the relay's linked list
-     is unknown (not read yet, or a relay too old to filter), the pick goes ahead and the relay
-     decides. An offline computer that is paired can be picked: presence can lag, and it may
-     answer on its LAN or tailnet address.
+     `pickMachine` refuses an unlinked machine for every caller. When the linked list has not
+     been read, the pick asks rein-connect again before saving anything; if that fails too,
+     nothing is saved and Add a computer reads **Couldn't check {name}** with the pairing steps
+     and Retry (other callers get a toast). Only a relay too old to filter (`supported: false`)
+     leaves the decision to the relay. An offline computer that is paired can be picked:
+     presence can lag, and it may answer on its LAN or tailnet address.
   2. **Scan a QR code.** A connect QR (`rein://pair?c=&m=`), a direct QR from
      `reind pair --direct` (`rein://pair?e=&d=&p=`), and in debug builds a daemon-token link. The
      scanner runs windowed: the plugin puts the camera behind the webview, the page goes
@@ -4748,10 +4752,34 @@ the first screen can simply be home.
      over Tailscale when it can be and through the relay otherwise (`direct < tailscale < relay`,
      ADR-009). Tailscale is not a separate choice.
 - **Every hand-off lands on home.** A direct pairing, the debug URL form and a computer picked
-  from the list replace Add a computer's history entry with home (a reload starts on `/`), where
-  the connection line shows the computer coming up; a rein-connect QR or code goes through the
-  code check and then home. A rein-connect link opened while signed out is kept: after sign-in,
-  Add a computer offers **Continue** into the claim screen instead of asking for a new scan.
+  from the list replace Add a computer's history entry with home, where the connection line
+  shows the computer coming up; a rein-connect QR or code goes through the code check and then
+  home. A pick and a direct pairing rebuild the client in place (`restartConnection`), and every
+  restart decides `noComputer` again, so home moves between the empty state and a computer's
+  threads with no page reload. A rein-connect link opened while signed out is kept: after
+  sign-in, Add a computer offers **Continue** into the claim screen instead of asking for a new
+  scan, and a sign-in that fails meanwhile still says why.
+- **Decoded before anything changes.** A pasted, scanned or opened link is decoded in full
+  before the computer in use, a pairing or a token is touched: a direct link with
+  `rein-transport-wasm`'s `parse_pairing` (`decodeDirectPairing`, the decoder the transport's
+  first handshake uses), a rein-connect link with `parseConnectPairing`, which now also requires
+  a whole 32-byte daemon key (a truncated one could only produce a code that cannot match, and
+  "They differ" revokes the device).
+- **The code check is entered once and left freely.** The claim opens it (`openCodeCheck`); no
+  screen redirects there because a code is pending. Its **Back** only leaves, and Add a computer
+  offers **Compare code**, plus **Not now** before the code is confirmed (nothing is pinned until
+  then, so setting it aside changes nothing and revokes nothing).
+- **Native links are consumed once per delivery.** The deep-link plugin answers `getCurrent`
+  with the launching link, and on Android with each newer intent's, for the activity's whole
+  life; a page reload (leaving demo mode, a new daemon address) would act on it again, retrying
+  a burned one-time secret or replacing the computer the person chose since. Boot reads the
+  shell's links once and `lib/platform/deliveredLinks.ts` drops those this activity already
+  delivered, cold or warm, keeping only fingerprints in `sessionStorage` (no secret there,
+  ADR-038), which lives as long as the webview. Considered instead: only restarting the client
+  in place, which removes this screen's reloads but not the demo's or the system's, and a
+  native take-once command in the shell, which would work as well but moves the rule out of the
+  boot path the UI tests cover into code only device builds run; the consumed-once record
+  closes the replay at its one reader.
 - **Demo mode writes no pairing.** The demo puts its `localStorage` back when it ends (ADR-069),
   but pairings live in the Keychain or Keystore, so a direct pairing or daemon URL entered in the
   demo is refused ("Not available in demo mode") before anything is written.
@@ -4767,7 +4795,9 @@ the first screen can simply be home.
   person already has; nothing on the phone is sent anywhere by it, and a rein-connect machine in
   use keeps precedence over it, so a link opened by another app cannot quietly move a connected
   phone (it takes effect once that machine is disconnected). A malformed link is a toast, not a
-  screen.
+  screen; one that opened the app is reported once the app is up, since a toast raised before
+  the toaster mounts is lost. A direct link opened cold or warm is the person's choice, like one
+  scanned on Add a computer: it is decoded first, then replaces a rein-connect machine in use.
 - **`mobile.ts` keeps** cold-start and warm deep links (a connect link now opens Add a computer,
   where its outcome shows), the platform secret store, the safe-area CSS, cold-start thread links
   and push taps.
