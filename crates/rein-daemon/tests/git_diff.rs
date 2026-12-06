@@ -583,6 +583,61 @@ fn recounts_stop_at_the_byte_budget_and_keep_gits_count_past_it() {
 }
 
 #[test]
+fn a_byte_order_mark_alone_lists_as_no_changed_lines() {
+    let repo = Repo::new("main");
+    repo.write("bom.txt", "a\nb\n");
+    repo.commit("initial");
+    repo.git(&["checkout", "-q", "-b", "feature"]);
+    repo.write("bom.txt", "\u{feff}a\nb\n");
+    let sha = repo.commit("add a BOM");
+
+    // git counts the first line as changed; the pane decodes the BOM away and
+    // draws no change. The list follows the pane, in both scopes.
+    for against in [base(Some("main")), commit_against(&sha)] {
+        let files = repo
+            .service
+            .diff_files(repo.workspace(), &against)
+            .expect("list");
+        let bom = files
+            .files
+            .iter()
+            .find(|file| file.path == "bom.txt")
+            .expect("listed");
+        assert_eq!((bom.added, bom.removed), (0, 0), "{against:?}");
+    }
+}
+
+#[test]
+fn list_counts_ignore_a_configured_diff_algorithm() {
+    let repo = Repo::new("main");
+    repo.git(&["config", "diff.algorithm", "histogram"]);
+    let before = "U\nx\nx\nx\n";
+    let after = "x\nx\nx\nU\n";
+    repo.write("moved.txt", before);
+    repo.commit("initial");
+    repo.git(&["checkout", "-q", "-b", "feature"]);
+    repo.write("moved.txt", after);
+    let sha = repo.commit("move the unique line");
+
+    // histogram anchors on the unique line and reports +3 −3; the pane counts
+    // the shortest diff, +1 −1.
+    let pane = count_lines(Some(before), Some(after));
+    assert_eq!(pane, (1, 1));
+    for against in [base(Some("main")), commit_against(&sha)] {
+        let files = repo
+            .service
+            .diff_files(repo.workspace(), &against)
+            .expect("list");
+        let moved = files
+            .files
+            .iter()
+            .find(|file| file.path == "moved.txt")
+            .expect("listed");
+        assert_eq!((moved.added, moved.removed), pane, "{against:?}");
+    }
+}
+
+#[test]
 fn commit_diff_reads_the_root_commit_and_the_first_parent() {
     let repo = Repo::new("main");
     repo.write("a.txt", "one\n");

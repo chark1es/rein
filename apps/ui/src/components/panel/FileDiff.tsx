@@ -4,7 +4,7 @@ import { useTranslation } from "react-i18next";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
 import { collapseDiff, computeDiff, type DiffLine, type DiffRow } from "@/features/ide/diff";
-import { diffSummary } from "@/features/ide/diffNotes";
+import { diffBaseline, diffSummary } from "@/features/ide/diffNotes";
 import { renderTokens, useDiffTokens } from "@/features/ide/highlight";
 import type { FsDiff } from "@/gen";
 import { cn } from "@/lib/utils";
@@ -42,9 +42,11 @@ export function FileDiff({
     row.kind === "removed"
       ? tokens.before?.[(row.oldLine ?? 0) - 1]
       : tokens.after?.[(row.newLine ?? 0) - 1];
+  // No earlier side to compare: no rows and no counts, only the reason.
+  const unknownBaseline = diff !== null && diffBaseline(diff) === "unavailable";
   const flat = useMemo(
-    () => (diff ? computeDiff(diff.before ?? "", diff.after ?? "") : []),
-    [diff],
+    () => (diff && !unknownBaseline ? computeDiff(diff.before ?? "", diff.after ?? "") : []),
+    [diff, unknownBaseline],
   );
   // The IDE pane's words for what the lines do not show: why there are none
   // (endings only, an empty file, nothing changed), and a line-ending change
@@ -75,9 +77,11 @@ export function FileDiff({
             {name}
           </span>
           <span className="grow" />
-          <span className="q-num q-pm">
-            <span className="q-add">+{added}</span> <span className="q-del">−{removed}</span>
-          </span>
+          {unknownBaseline ? null : (
+            <span className="q-num q-pm">
+              <span className="q-add">+{added}</span> <span className="q-del">−{removed}</span>
+            </span>
+          )}
           <Tip label={t("changes.openInIde")}>
             <button
               type="button"
@@ -132,7 +136,8 @@ export function FileDiff({
       ) : (
         <div className="q-hunk">
           <div className="hh">
-            {diff?.note ??
+            {(unknownBaseline ? summary?.empty?.join(" ") : null) ??
+              diff?.note ??
               summary?.empty?.join(" ") ??
               t("changes.diff.collapsed", { count: added + removed })}
           </div>

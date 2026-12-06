@@ -29,7 +29,7 @@ import { absoluteTime } from "@/lib/format";
 import { formatNumber, i18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { collapseDiff, computeDiff, type DiffLine, diffStats } from "./diff";
-import { diffSummary } from "./diffNotes";
+import { diffBaseline, diffSummary } from "./diffNotes";
 import { renderTokens, useDiffTokens } from "./highlight";
 import {
   addReviewComment,
@@ -328,7 +328,14 @@ export function DiffView({
   const isPhone = useIsPhone();
   const context = source === "agent" ? 10 : 3;
   const sourceText = describeSource(source, scopeLabel);
-  const flat = useMemo(() => computeDiff(diff?.before ?? "", diff?.after ?? ""), [diff]);
+  // With no earlier side to compare (a turn that started before snapshots),
+  // there is no diff: drawing the file as all added would claim an addition
+  // nothing confirms. No rows and no counts; the body says why.
+  const unknownBaseline = diff !== null && diffBaseline(diff) === "unavailable";
+  const flat = useMemo(
+    () => (unknownBaseline ? [] : computeDiff(diff?.before ?? "", diff?.after ?? "")),
+    [diff, unknownBaseline],
+  );
   const rows = useMemo(() => {
     let index = 0;
     return collapseDiff(flat, context).map((row, offset) => {
@@ -392,7 +399,7 @@ export function DiffView({
       : diff?.too_large
         ? (fileChange ?? null)
         : null;
-  const shownCounts = textDiff ? stats : listedCounts;
+  const shownCounts = unknownBaseline ? null : textDiff ? stats : listedCounts;
 
   // A new file or scope is a new set of line numbers; stale selections would
   // point at the wrong lines.
@@ -649,7 +656,11 @@ export function DiffView({
   // twice.
   // The diff names its own rename (every source, Uncommitted included); a
   // matching file list is the fallback for a daemon that does not.
-  const renamedFrom = diff.old_path ?? activeFile?.old_path ?? null;
+  // A daemon that sends `baseline` resolved the rename itself, and its answer
+  // is newer than any list on screen (the move may have been undone since).
+  // Only an older daemon's diff falls back to the list's rename.
+  const renamedFrom =
+    diff.old_path ?? (diff.baseline !== undefined ? null : (activeFile?.old_path ?? null));
   const summary = blocked ? null : diffSummary(diff, flat, renamedFrom);
   const emptyFacts = summary?.empty ?? null;
   const endingNote = summary?.endings ?? null;

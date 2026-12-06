@@ -678,4 +678,50 @@ describe("diff review", () => {
     fireEvent.click(within(lines).getByRole("button", { name: /^Show more/ }));
     expect(mounted()).toBe(before + belowCount + LINE_PAGE);
   });
+
+  it("draws no rows and no counts for a turn's file with no earlier version", () => {
+    render(
+      view({
+        source: "agent",
+        diff: {
+          ...diff,
+          against: { kind: "agent_turn", thread_id: thread, turn_id: "turn_1" as never },
+          label: "Turn 1",
+          before: null,
+          after: "line\n",
+          baseline: "unavailable",
+          note: "No pre-turn snapshot for this file.",
+        },
+      }),
+    );
+    expect(screen.queryByRole("region", { name: "Diff lines" })).toBeNull();
+    expect(
+      screen.getByText("There is no earlier version of this file to compare with."),
+    ).toBeTruthy();
+    const bar = screen.getByText("Turn 1").closest(".q-diff-bar") as HTMLElement;
+    expect(within(bar).queryByText("+1")).toBeNull();
+  });
+
+  it("trusts a fresh diff over a stale list's rename", () => {
+    // The list was read while b.txt was a rename of old-b.txt; the move was
+    // undone since, and the daemon now reports b.txt as added.
+    render(
+      view({
+        source: "branch",
+        path: "b.txt",
+        files,
+        scopeLabel: "vs main",
+        diff: {
+          ...diff,
+          path: "b.txt",
+          against: { kind: "base", base: "main" },
+          label: "vs main",
+          before: null,
+          after: "x\n",
+          baseline: "absent",
+        },
+      }),
+    );
+    expect(screen.queryByText(/was old-b.txt/)).toBeNull();
+  });
 });

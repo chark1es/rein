@@ -74,4 +74,26 @@ describe("the Changes panel's file diff", () => {
     ).toBeTruthy();
     expect(screen.getByText("B")).toBeTruthy();
   });
+
+  it("shows no rows and no counts for a file with no earlier version", () => {
+    const { container } = render(
+      <FileDiff
+        path="a.txt"
+        diff={{
+          ...diff(null, "line\n"),
+          baseline: "unavailable",
+          note: "No pre-turn snapshot for this file.",
+        }}
+        added={1}
+        removed={0}
+        loading={false}
+        onOpen={() => undefined}
+      />,
+    );
+    expect(
+      screen.getByText("There is no earlier version of this file to compare with."),
+    ).toBeTruthy();
+    expect(container.querySelector(".q-ln")).toBeNull();
+    expect(screen.queryByText("+1")).toBeNull();
+  });
 });

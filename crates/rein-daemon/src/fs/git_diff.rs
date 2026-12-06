@@ -386,7 +386,15 @@ fn num_stat(
     range: &[&str],
     ignore_cr: bool,
 ) -> Result<BTreeMap<String, (u32, u32, bool)>, FsError> {
-    let mut args = vec!["diff", "--numstat", "-z", "--find-renames"];
+    // The pane counts a shortest diff; git's own algorithm (or one the user
+    // configured, such as histogram) may not find one, so ask for it.
+    let mut args = vec![
+        "diff",
+        "--numstat",
+        "-z",
+        "--find-renames",
+        "--diff-algorithm=minimal",
+    ];
     if ignore_cr {
         args.push("--ignore-cr-at-eol");
     }
@@ -469,6 +477,10 @@ fn tracked_changes(repo: &Path, range: &[&str], prefix: &str) -> Result<Vec<RawC
     let loose = num_stat(repo, range, true)?;
     let base = range.first().copied().unwrap_or("HEAD");
     let commit = range.get(1).copied();
+    // git counts a byte-order mark as part of the first line; the pane decodes
+    // it away. A file with one on either side is always re-counted.
+    let mut with_bom = bom_paths(repo, Some(base), prefix);
+    with_bom.extend(bom_paths(repo, commit, prefix));
 
     let mut pending = Vec::new();
     for (path, mut status, old_path) in statuses {
@@ -535,21 +547,32 @@ fn tracked_changes(repo: &Path, range: &[&str], prefix: &str) -> Result<Vec<RawC
         let sizes = (before_sizes[index], after_sizes[index]);
         let git = match (exact.get(&item.path), loose.get(&item.path)) {
             (Some(exact), _) if exact.2 => Some(*exact),
-            (Some(exact), Some(loose)) if exact == loose && item.earlier.is_some() => match sizes {
-                (Size::Absent | Size::Bytes(_), Size::Absent | Size::Bytes(_)) => {
-                    let bytes = |size: Size| match size {
-                        Size::Bytes(bytes) => bytes,
-                        _ => 0,
-                    };
-                    let edits = u64::from(exact.0) + u64::from(exact.1);
-                    // A new or deleted file is one-sided: the pane counts its
-                    // lines without aligning, so no budget applies.
-                    let one_sided = sizes.0 == Size::Absent || sizes.1 == Size::Absent;
-                    (one_sided || line_count::within_budget(edits, bytes(sizes.0), bytes(sizes.1)))
+            (Some(exact), Some(loose))
+                if exact == loose
+                    && item.earlier.is_some()
+                    && !with_bom.contains(&item.path)
+                    && !item
+                        .earlier
+                        .as_ref()
+                        .is_some_and(|old| with_bom.contains(old)) =>
+            {
+                match sizes {
+                    (Size::Absent | Size::Bytes(_), Size::Absent | Size::Bytes(_)) => {
+                        let bytes = |size: Size| match size {
+                            Size::Bytes(bytes) => bytes,
+                            _ => 0,
+                        };
+                        let edits = u64::from(exact.0) + u64::from(exact.1);
+                        // A new or deleted file is one-sided: the pane counts its
+                        // lines without aligning, so no budget applies.
+                        let one_sided = sizes.0 == Size::Absent || sizes.1 == Size::Absent;
+                        (one_sided
+                            || line_count::within_budget(edits, bytes(sizes.0), bytes(sizes.1)))
                         .then_some(*exact)
+                    }
+                    _ => None,
                 }
-                _ => None,
-            },
+            }
             _ => None,
         };
         let readable = |size: Size| match size {
@@ -632,6 +655,36 @@ fn tracked_changes(repo: &Path, range: &[&str], prefix: &str) -> Result<Vec<RawC
             }
         })
         .collect())
+}
+
+/// Repository paths of text files in `rev` (or the working tree for `None`)
+/// that contain a UTF-8 byte-order mark, under `prefix`. One `git grep`.
+///
+/// Containing one anywhere is a superset of starting with one, which is what
+/// matters; such files are rare and are simply re-counted.
+fn bom_paths(repo: &Path, rev: Option<&str>, prefix: &str) -> BTreeSet<String> {
+    let scope = if prefix.is_empty() { "." } else { prefix };
+    let mut args = vec!["grep", "-l", "-z", "-I", "-F", "-e", "\u{feff}"];
+    args.extend(rev);
+    args.extend(["--", scope]);
+    // `git grep` exits 1 when nothing matches; either way no file is listed.
+    let Some(out) = run_git_ok(repo, &args) else {
+        return BTreeSet::new();
+    };
+    let strip = rev.map(|rev| format!("{rev}:"));
+    out.split(|byte| *byte == 0)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            let entry = String::from_utf8_lossy(entry).into_owned();
+            match &strip {
+                Some(strip) => entry
+                    .strip_prefix(strip.as_str())
+                    .map(str::to_owned)
+                    .unwrap_or(entry),
+                None => entry,
+            }
+        })
+        .collect()
 }
 
 /// Runs one `git cat-file` batch over `specs`, one per line.

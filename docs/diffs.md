@@ -141,7 +141,10 @@ until you press Send. The comments then leave the pane.
   use git's numstat only where it provably is the pane's count: the run that counts a CR change
   and the run that ignores it (which also hides a final-newline change) agree, and the total is
   within the pane's edit budget for the file's size (past it the pane draws every middle line
-  removed and added). Every other text file is re-counted from its two sides, streamed one file
+  removed and added). Both runs ask git for a shortest diff (`--diff-algorithm=minimal`), whatever
+  algorithm the user configured, and a file with a UTF-8 byte-order mark on either side (found
+  with one `git grep` per side; git counts the mark, the pane decodes it away) is never taken from
+  git. Every other text file is re-counted from its two sides, streamed one file
   at a time from a single `git cat-file --batch` per listing. Every work-tree path the list stats
   or reads is looked up one component at a time without following a symlink, so a tracked
   directory replaced by a link never lets the list read what it points to.
@@ -150,8 +153,8 @@ until you press Send. The comments then leave the pane.
   whose CRLF and LF lines swapped) in the body when nothing else changed and above the lines
   otherwise; `No changes` for sides that read the same; an empty file that was added or deleted;
   a rename that kept every line (with its line-ending change, if any); and, for a turn with no
-  pre-turn snapshot, that there is no earlier version to compare with — never that the file was
-  added.
+  pre-turn snapshot, that there is no earlier version to compare with — with no rows and no
+  counts, never drawn as an added file.
 - The counts in the diff bar are the lines of the diff on screen. A list's counts (a turn's, read
   when the turn was listed) stand in only for a file with no text diff to count. A Branch or
   Commits list kept after switching to Uncommitted or Turn lends nothing to that diff: its rename
@@ -166,7 +169,9 @@ until you press Send. The comments then leave the pane.
 - **One identity per file.** Each comparison resolves a file once: the path it was renamed from
   (inside the workspace, or none), and whether its earlier side exists, did not exist, or is not
   known (`baseline`: present, absent, unavailable). The diff carries that record (`old_path`,
-  `baseline`) and the file list applies the same rename rule, so the two never disagree. An old
+  `baseline`) and the file list applies the same rename rule, so the two never disagree. A diff
+  that carries this record is believed over a list read earlier (the move may have been undone
+  since); only an older daemon's diff falls back to the list's rename. An old
   path outside the workspace is never followed: a file moved in from elsewhere in the repository
   is listed and shown as added, counted as a new file, and nothing outside the workspace is read.
   In Uncommitted, a rename staged with `git mv` is followed from the working tree, or from the
