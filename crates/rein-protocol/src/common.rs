@@ -626,6 +626,69 @@ pub struct ForkRef {
     pub turn_id: TurnId,
 }
 
+/// What kind of background task a thread waits on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitTaskKind {
+    /// A shell command the agent left running (Claude Code's background Bash).
+    Command,
+    /// A monitor that reports a command's output line by line.
+    Monitor,
+    /// A background agent or workflow the harness runs for the thread.
+    Agent,
+    /// Work the agent named with `background_wait` that rein cannot see.
+    Other,
+}
+
+/// One thing a thread waits on after its turn ended (ADR-078).
+///
+/// While a thread has any wait it is not finished: the daemon keeps it
+/// Working (ADR-056 background work), clients word it as Waiting, and no
+/// "finished" notification is sent for the turn that ended into it. Each wait
+/// ends by itself (the PR settles, the task reports, the wake-up runs, the
+/// session ends, or its deadline passes), so a thread cannot stay Waiting
+/// forever.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ThreadWait {
+    /// A watched pull request: a change to its checks, reviews or state
+    /// starts a turn.
+    PullRequest {
+        /// `owner/name`.
+        repository: String,
+        /// Pull request number.
+        number: u32,
+    },
+    /// Subagent threads this thread started that are still working.
+    Subagents {
+        /// How many.
+        count: u32,
+    },
+    /// A background task the harness runs for this thread.
+    Task {
+        /// The harness's own task id.
+        task_id: String,
+        /// What kind of task it is.
+        task: WaitTaskKind,
+        /// The harness's or the agent's description, when one was given.
+        #[serde(default)]
+        label: Option<String>,
+        /// When the wait gives up by itself, when it has a deadline.
+        #[serde(default)]
+        until: Option<DateTime<Utc>>,
+    },
+    /// A wake-up: a turn starts in this thread at `at`.
+    Wakeup {
+        /// When the thread wakes.
+        at: DateTime<Utc>,
+        /// The scheduled task behind it, when rein's scheduler runs it; `None`
+        /// for a wake-up the harness keeps itself (Claude Code's
+        /// `ScheduleWakeup`).
+        #[serde(default)]
+        scheduled_task_id: Option<crate::ids::ScheduleTaskId>,
+    },
+}
+
 /// A thread as projected for the list pane.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ThreadSummary {
@@ -861,6 +924,14 @@ pub struct ThreadSummary {
     /// this is true and a turn is running.
     #[serde(default)]
     pub steer: bool,
+    /// What the thread waits on now that its turn ended (ADR-078).
+    ///
+    /// Non-empty only while background work holds the thread: a client shows
+    /// a finished thread with waits as Waiting, not Done. An older daemon
+    /// does not send it, so it is optional in TypeScript.
+    #[serde(default)]
+    #[ts(as = "Option<Vec<ThreadWait>>", optional)]
+    pub waits: Vec<ThreadWait>,
 }
 
 /// The ADR-056 lifecycle facts of one thread, flattened into
@@ -1353,6 +1424,7 @@ mod tests {
             lifecycle: Box::default(),
             chat: false,
             start_id: None,
+            waits: Vec::new(),
         }
     }
 

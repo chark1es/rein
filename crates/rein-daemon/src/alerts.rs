@@ -225,6 +225,12 @@ pub fn completion_alert(status: TurnStatus) -> Option<AgentAlertState> {
     }
 }
 
+/// Whether a thread whose turn ended is waiting on something rather than
+/// finished (ADR-078).
+pub fn is_waiting(summary: &ThreadSummary) -> bool {
+    summary.active_turn_id.is_none() && summary.lifecycle.working && !summary.waits.is_empty()
+}
+
 /// Which alertable state a provider pause is, if any.
 ///
 /// Auto-resume means the daemon will continue by itself, so the person is not
@@ -270,6 +276,11 @@ pub trait ThreadLookup: Send + Sync {
     async fn thread_summary(&self, thread_id: &ThreadId) -> Option<ThreadSummary>;
     /// The thread event stream the watcher follows.
     fn subscribe(&self) -> broadcast::Receiver<WireEvent>;
+    /// Whether the person ended the thread's wait with Stop since this was
+    /// last asked; asking clears it (ADR-078).
+    fn take_wait_stopped(&self, _thread_id: &ThreadId) -> bool {
+        false
+    }
 }
 
 #[async_trait::async_trait]
@@ -280,6 +291,10 @@ impl ThreadLookup for ThreadManager {
 
     fn subscribe(&self) -> broadcast::Receiver<WireEvent> {
         ThreadManager::subscribe(self)
+    }
+
+    fn take_wait_stopped(&self, thread_id: &ThreadId) -> bool {
+        ThreadManager::take_wait_stopped(self, thread_id)
     }
 }
 
@@ -304,6 +319,10 @@ struct ThreadAlerts {
     /// The phone was told this turn is waiting on the person, so answering
     /// the last open hand must tell it the agent is working again.
     told_waiting: bool,
+    /// The last turn finished into a wait (ADR-078): its `completed` alert is
+    /// held until the wait ends with no new turn, because the thread is not
+    /// done while it waits.
+    deferred_finish: bool,
 }
 
 impl ThreadAlerts {
@@ -408,6 +427,7 @@ impl AgentAlertService {
         }
         match wire.event {
             Event::ThreadUpserted(summary) => {
+                self.release_deferred_finish(&summary).await;
                 if summary.lifecycle.working {
                     // A new turn is a new set of transitions: its result can
                     // alert even when it repeats the previous one. The turn id
@@ -429,6 +449,13 @@ impl AgentAlertService {
                     let mut published = self.published.lock().await;
                     let alerts = published.entry(thread_id.clone()).or_default();
                     alerts.reset_turn(true);
+                    // The wait woke the thread: this turn ends with its own
+                    // completion, and an older Stop of a wait says nothing
+                    // about it.
+                    alerts.deferred_finish = false;
+                    if let Some(manager) = self.manager.as_ref() {
+                        manager.take_wait_stopped(&thread_id);
+                    }
                     if alerts.working_turn.as_ref() == Some(&turn_id) {
                         false
                     } else {
@@ -547,6 +574,24 @@ impl AgentAlertService {
                 let Some(state) = completion_alert(status) else {
                     return;
                 };
+                // A turn that ended into a wait (a watched PR, a background
+                // task, a wake-up) did not finish the work: say nothing now,
+                // and say it once the wait ends without waking the thread.
+                if state == AgentAlertState::Completed
+                    && let Some(manager) = self.manager.as_ref()
+                    && manager
+                        .thread_summary(&thread_id)
+                        .await
+                        .is_some_and(|summary| is_waiting(&summary))
+                {
+                    self.published
+                        .lock()
+                        .await
+                        .entry(thread_id)
+                        .or_default()
+                        .deferred_finish = true;
+                    return;
+                }
                 let Some(thread) = self.alertable_thread(&thread_id).await else {
                     return;
                 };
@@ -557,6 +602,43 @@ impl AgentAlertService {
             }
             _ => {}
         }
+    }
+
+    /// Publishes a held `completed` alert once its thread stops waiting with
+    /// no new turn (ADR-078): the last wait was cleared or expired. A thread
+    /// the person settled or moved meanwhile says nothing.
+    async fn release_deferred_finish(&self, summary: &ThreadSummary) {
+        if summary.lifecycle.working || summary.active_turn_id.is_some() || is_waiting(summary) {
+            return;
+        }
+        {
+            let mut published = self.published.lock().await;
+            let Some(alerts) = published.get_mut(&summary.thread_id) else {
+                return;
+            };
+            if !std::mem::take(&mut alerts.deferred_finish) {
+                return;
+            }
+        }
+        // The person ended the wait with Stop: they know, and nothing finished.
+        if self
+            .manager
+            .as_ref()
+            .is_some_and(|manager| manager.take_wait_stopped(&summary.thread_id))
+        {
+            return;
+        }
+        if summary.placed_by_user
+            || summary.lifecycle.settled_override == Some(rein_protocol::SettledOverride::Settled)
+            || summary.agent_state != rein_protocol::AgentState::Done
+        {
+            return;
+        }
+        let Some(thread) = self.alertable_thread(&summary.thread_id).await else {
+            return;
+        };
+        self.publish(&thread, AgentAlertState::Completed, Utc::now())
+            .await;
     }
 
     /// The thread an alert may name, or `None` for a subagent's thread or a
@@ -653,6 +735,8 @@ mod tests {
     #[derive(Default)]
     struct Lookup {
         summaries: HashMap<ThreadId, ThreadSummary>,
+        /// Threads whose wait the person ended with Stop.
+        stopped: std::sync::Mutex<HashSet<ThreadId>>,
     }
 
     #[async_trait::async_trait]
@@ -664,6 +748,10 @@ mod tests {
         fn subscribe(&self) -> broadcast::Receiver<WireEvent> {
             // These tests call `observe` directly; no watcher is started.
             broadcast::channel(1).0.subscribe()
+        }
+
+        fn take_wait_stopped(&self, thread_id: &ThreadId) -> bool {
+            self.stopped.lock().expect("stopped").remove(thread_id)
         }
     }
 
@@ -718,6 +806,7 @@ mod tests {
             file_rewind: false,
             chat: false,
             start_id: None,
+            waits: Vec::new(),
         }
     }
 
@@ -1094,6 +1183,114 @@ mod tests {
             sent.iter()
                 .all(|activity| activity.state == AgentAlertState::Completed)
         );
+    }
+
+    fn waiting_summary() -> ThreadSummary {
+        let thread_id = ThreadId::new("th_test");
+        let mut waiting = summary(&thread_id, None);
+        waiting.waits = vec![rein_protocol::ThreadWait::PullRequest {
+            repository: "o/r".into(),
+            number: 7,
+        }];
+        waiting
+    }
+
+    fn waiting_service(recorder: Arc<Recorder>) -> Arc<AgentAlertService> {
+        let mut lookup = Lookup::default();
+        lookup
+            .summaries
+            .insert(ThreadId::new("th_test"), waiting_summary());
+        Arc::new(AgentAlertService::new(
+            Arc::new(AgentAlertSettingsStore::in_memory()),
+            Some(Arc::new(lookup) as Arc<dyn ThreadLookup>),
+            recorder as Arc<dyn ActivityPublisher>,
+            None,
+        ))
+    }
+
+    fn finished_summary() -> ThreadSummary {
+        let mut done = summary(&ThreadId::new("th_test"), None);
+        done.lifecycle.working = false;
+        done
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_ends_into_a_wait_is_not_announced_as_finished() {
+        let recorder = Arc::new(Recorder::default());
+        let service = waiting_service(Arc::clone(&recorder));
+        service.set_enabled(true).await.expect("enable");
+
+        observe(&service, completion(TurnStatus::Completed)).await;
+        observe(&service, Event::ThreadUpserted(waiting_summary())).await;
+        assert!(
+            recorder.sent.lock().await.is_empty(),
+            "the thread waits on its PR, so it is not done"
+        );
+
+        // The wait ended with no new turn (the watch was removed): now it is.
+        observe(&service, Event::ThreadUpserted(finished_summary())).await;
+        observe(&service, Event::ThreadUpserted(finished_summary())).await;
+        let sent = recorder.sent.lock().await;
+        assert_eq!(sent.len(), 1, "announced once: {sent:?}");
+        assert_eq!(sent[0].state, AgentAlertState::Completed);
+    }
+
+    #[tokio::test]
+    async fn a_wait_that_wakes_the_thread_leaves_the_new_turn_to_announce() {
+        let recorder = Arc::new(Recorder::default());
+        let service = waiting_service(Arc::clone(&recorder));
+        service.set_enabled(true).await.expect("enable");
+
+        observe(&service, completion(TurnStatus::Completed)).await;
+        observe(&service, turn_started("turn_2")).await;
+        observe(&service, Event::ThreadUpserted(finished_summary())).await;
+        let sent = recorder.sent.lock().await;
+        assert!(
+            sent.iter()
+                .all(|activity| activity.state == AgentAlertState::Working),
+            "the held finish was dropped for the woken turn: {sent:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_wait_the_person_stopped_is_not_announced_as_finished() {
+        let recorder = Arc::new(Recorder::default());
+        let mut lookup = Lookup::default();
+        lookup
+            .summaries
+            .insert(ThreadId::new("th_test"), waiting_summary());
+        let lookup = Arc::new(lookup);
+        let service = Arc::new(AgentAlertService::new(
+            Arc::new(AgentAlertSettingsStore::in_memory()),
+            Some(Arc::clone(&lookup) as Arc<dyn ThreadLookup>),
+            Arc::clone(&recorder) as Arc<dyn ActivityPublisher>,
+            None,
+        ));
+        service.set_enabled(true).await.expect("enable");
+
+        observe(&service, completion(TurnStatus::Completed)).await;
+        // The person pressed Stop on the waiting thread, which released it.
+        lookup
+            .stopped
+            .lock()
+            .expect("stopped")
+            .insert(ThreadId::new("th_test"));
+        observe(&service, Event::ThreadUpserted(finished_summary())).await;
+        assert!(
+            recorder.sent.lock().await.is_empty(),
+            "they ended it themselves; nothing finished"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_turn_still_alerts_while_waiting() {
+        let recorder = Arc::new(Recorder::default());
+        let service = waiting_service(Arc::clone(&recorder));
+        service.set_enabled(true).await.expect("enable");
+        observe(&service, completion(TurnStatus::Failed)).await;
+        let sent = recorder.sent.lock().await;
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].state, AgentAlertState::Failed);
     }
 
     fn approval(id: &str) -> Event {

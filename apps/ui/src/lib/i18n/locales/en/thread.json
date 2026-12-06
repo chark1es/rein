@@ -18,7 +18,8 @@
     "idle": "Idle",
     "idlePinned": "Idle · pinned",
     "settled": "Settled",
-    "lastSeenRunning": "Last seen running"
+    "lastSeenRunning": "Last seen running",
+    "waiting": "Waiting"
   },
   "header": {
     "view": "View",
@@ -43,7 +44,8 @@
       "openInIde": "Open in IDE",
       "toggleTheme": "Toggle theme",
       "started": "Started {{time}}"
-    }
+    },
+    "waitingOn": "Waiting · {{what}}"
   },
   "pane": {
     "loading": "Loading thread",
@@ -405,5 +407,19 @@
     "failed": "The terminal failed.",
     "failedHint": "Check that the working directory exists and the daemon is still running.",
     "streamFailed": "The terminal stream failed."
+  },
+  "wait": {
+    "pullRequest": "#{{number}}",
+    "subagents_one": "{{count, number}} subagent",
+    "subagents_other": "{{count, number}} subagents",
+    "task": {
+      "command": "background command",
+      "monitor": "monitor",
+      "agent": "background agent",
+      "other": "background work"
+    },
+    "wakeup": "wakes {{time}}",
+    "more": "{{what}} +{{count, number}}",
+    "title": "Waiting on {{what}}"
   }
 }

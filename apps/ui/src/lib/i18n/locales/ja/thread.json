@@ -18,7 +18,8 @@
     "idle": "待機中",
     "idlePinned": "待機中 · 固定",
     "settled": "整理済み",
-    "lastSeenRunning": "最後に確認したときは実行中"
+    "lastSeenRunning": "最後に確認したときは実行中",
+    "waiting": "待機中"
   },
   "header": {
     "view": "表示",
@@ -43,7 +44,8 @@
       "openInIde": "IDE で開く",
       "toggleTheme": "テーマを切り替え",
       "started": "{{time}} に開始"
-    }
+    },
+    "waitingOn": "待機中 · {{what}}"
   },
   "pane": {
     "loading": "スレッドを読み込み中",
@@ -390,5 +392,18 @@
     "failed": "ターミナルでエラーが発生しました。",
     "failedHint": "作業ディレクトリが存在し、デーモンが動作しているか確認してください。",
     "streamFailed": "ターミナルのストリームでエラーが発生しました。"
+  },
+  "wait": {
+    "pullRequest": "#{{number}}",
+    "subagents_other": "サブエージェント {{count, number}} 件",
+    "task": {
+      "command": "バックグラウンドコマンド",
+      "monitor": "モニター",
+      "agent": "バックグラウンドエージェント",
+      "other": "バックグラウンド作業"
+    },
+    "wakeup": "{{time}} に再開",
+    "more": "{{what}} +{{count, number}}",
+    "title": "待機中: {{what}}"
   }
 }

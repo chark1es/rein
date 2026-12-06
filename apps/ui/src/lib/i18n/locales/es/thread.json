@@ -18,7 +18,8 @@
     "idle": "Inactivo",
     "idlePinned": "Inactivo · fijado",
     "settled": "Resuelto",
-    "lastSeenRunning": "Visto en marcha por última vez"
+    "lastSeenRunning": "Visto en marcha por última vez",
+    "waiting": "Esperando"
   },
   "header": {
     "view": "Vista",
@@ -43,7 +44,8 @@
       "openInIde": "Abrir en el IDE",
       "toggleTheme": "Cambiar tema",
       "started": "Iniciado: {{time}}"
-    }
+    },
+    "waitingOn": "Esperando · {{what}}"
   },
   "pane": {
     "loading": "Cargando el hilo",
@@ -420,5 +422,20 @@
     "failed": "La terminal falló.",
     "failedHint": "Comprueba que el directorio de trabajo existe y que el daemon sigue en marcha.",
     "streamFailed": "Falló el flujo de la terminal."
+  },
+  "wait": {
+    "pullRequest": "#{{number}}",
+    "subagents_one": "{{count, number}} subagente",
+    "subagents_many": "{{count, number}} subagentes",
+    "subagents_other": "{{count, number}} subagentes",
+    "task": {
+      "command": "comando en segundo plano",
+      "monitor": "monitor",
+      "agent": "agente en segundo plano",
+      "other": "trabajo en segundo plano"
+    },
+    "wakeup": "despierta a las {{time}}",
+    "more": "{{what}} +{{count, number}}",
+    "title": "Esperando: {{what}}"
   }
 }

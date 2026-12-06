@@ -221,6 +221,32 @@ The thread-scoped PR tools and `thread_status` are the `AgentToolsProvider` in
 `crates/rein-daemon/src/mcp_server/agent_tools.rs`. Outside agents use the same `/mcp` route with
 an OAuth token and a smaller tool set; see [outside-agents.md](outside-agents.md).
 
+### Waiting tools
+
+An agent can end its turn without its thread reading as finished
+([ADR-078](decisions.md#adr-078-a-turn-that-ends-into-a-wait-leaves-the-thread-waiting-not-done)).
+Each of these leaves a wait in `ThreadSummary.waits`; while one is pending, the thread shows
+Waiting instead of Done and no "finished" notification is sent. All of them act on the calling
+thread only.
+
+| Tool | What it does |
+| --- | --- |
+| `watch_pull_request` / `unwatch_pull_request` | A watched PR is polled every two minutes; a change to its checks, reviews, comments or state starts a turn. The watch ends on merge or close. |
+| `background_wait` | Marks background tasks the agent waits for: Claude Code's background commands and Monitors by the task id it reports (background agents count without a mark), or a name of the agent's own with a `label` for work rein cannot see (on Claude Code an unknown id without a label is refused, so a mistyped task id cannot hold the thread). A mark ends when the harness reports the task gone, after `timeout_minutes` (default 60, at most 1440), or with `waiting: false`. |
+| `schedule_wakeup` | Sends `prompt` into this thread after `delay_minutes` or at `at`, rounded up to the minute and at most a week ahead. It is a once task in Settings → Scheduled tasks. |
+| `schedule_task` | A scheduled task on any clock schedule (not a webhook) that sends into this thread with its harness, model and permissions. A recurring task does not hold the thread. |
+| `list_scheduled_tasks`, `delete_scheduled_task`, `run_scheduled_task_now` | The tasks that send into this thread; another thread's tasks are not visible. |
+| `thread_status` | Also lists the thread's waits. |
+
+Claude Code's own waits count too: a background agent or workflow, a background command or
+Monitor the agent marked, and a `ScheduleWakeup`. When one finishes or comes due, Claude starts a
+turn by itself; rein opens a turn for it so the output appears in the thread. A turn an outside
+agent started cannot schedule tasks or wake-ups.
+
+Stop on a waiting thread (no turn running) ends the agent's marks, the hold of Claude's own work
+and wake-up, and the thread's pull request watches. A scheduled wake-up stays until it is deleted
+and subagents until they are stopped, so a thread waiting only on those offers no Stop.
+
 ## Tests
 
 - `crates/rein-mcp/tests/mcp_stdio.rs` starts a real stdio MCP fixture process behind the HTTP hub

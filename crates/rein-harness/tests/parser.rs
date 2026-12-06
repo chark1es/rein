@@ -3,7 +3,11 @@
 //! The `basic` and `tool_use` fixtures were recorded from Claude Code 2.1.323
 //! with `--max-turns`; session ids, workspace paths and MCP inventories were
 //! redacted. The limit, error and interrupt fixtures are hand-written from the
-//! frames the CLI produces for those paths.
+//! frames the CLI produces for those paths. `background_wake_queued_prompt` is
+//! assembled from two probes of Claude Code with `--replay-user-messages`
+//! (2026-12-05): a background Bash that finishes after its turn ended (the CLI
+//! starts a turn by itself, with no echoed prompt), and a prompt written while
+//! a turn runs (echoed only after that turn's `result`).
 
 use rein_harness::{ClaudeStreamParser, HarnessEvent};
 use rein_protocol::{AgentState, ToolCallStatus, TurnStatus};
@@ -18,6 +22,9 @@ fn fixture(name: &str) -> String {
 
 fn replay(name: &str) -> (ClaudeStreamParser, Vec<HarnessEvent>) {
     let mut parser = ClaudeStreamParser::new();
+    // Each fixture is the reply to one prompt, which the adapter writes (and
+    // counts) before any of the reply is read.
+    parser.note_prompt_sent();
     let mut events = Vec::new();
     for line in fixture(name).lines() {
         events.extend(parser.push_line(line));
@@ -243,4 +250,55 @@ fn malformed_lines_do_not_stop_the_stream() {
             ..
         })
     ));
+}
+
+#[test]
+fn a_background_task_finishing_while_a_prompt_is_queued_keeps_each_result_with_its_turn() {
+    let mut parser = ClaudeStreamParser::new();
+    let mut events = Vec::new();
+    let mut inits = 0;
+    parser.note_prompt_sent();
+    for line in fixture("background_wake_queued_prompt.ndjson").lines() {
+        events.extend(parser.push_line(line));
+        if line.contains("\"subtype\": \"init\"") {
+            inits += 1;
+            // rein writes the person's prompt while Claude's own turn runs.
+            if inits == 2 {
+                parser.note_prompt_sent();
+            }
+        }
+    }
+    let order: Vec<&str> = events
+        .iter()
+        .filter_map(|event| match event {
+            HarnessEvent::ProviderTurnStarted => Some("provider-start"),
+            HarnessEvent::ProviderTurnCompleted { .. } => Some("provider-end"),
+            HarnessEvent::TurnCompleted { .. } => Some("rein-end"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        order,
+        vec!["rein-end", "provider-start", "provider-end", "rein-end"],
+        "{events:?}"
+    );
+    let texts: Vec<&str> = events
+        .iter()
+        .filter_map(|event| match event {
+            HarnessEvent::TextDelta { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts, vec!["started.", "saw it.", "two"]);
+    // The task was reported started and then gone.
+    let rosters: Vec<usize> = events
+        .iter()
+        .filter_map(|event| match event {
+            HarnessEvent::BackgroundWork { tasks, .. } => Some(tasks.len()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rosters.first(), Some(&1));
+    assert_eq!(rosters.last(), Some(&0));
+    assert_eq!(parser.queued_prompts(), 0);
 }

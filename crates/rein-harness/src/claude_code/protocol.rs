@@ -210,6 +210,8 @@ pub struct ClaudeStreamParser {
     last_assistant_uuid: Option<String>,
     limit_seen: bool,
     error_seen: bool,
+    /// Background work and the open-turn gate (ADR-078).
+    background: super::background::BackgroundTracker,
 }
 
 #[derive(Clone, Debug)]
@@ -243,7 +245,24 @@ impl ClaudeStreamParser {
             last_assistant_uuid: None,
             limit_seen: false,
             error_seen: false,
+            background: super::background::BackgroundTracker::default(),
         }
+    }
+
+    /// Records that rein wrote a prompt: the output that follows belongs to
+    /// that prompt's turn, not to a turn the provider started by itself.
+    pub fn note_prompt_sent(&mut self) {
+        self.background.note_prompt_sent();
+    }
+
+    /// How many prompts rein wrote that Claude has not taken up yet.
+    pub fn queued_prompts(&self) -> u32 {
+        self.background.queued_prompts()
+    }
+
+    /// How many turns of rein's prompts have started (echoes seen).
+    pub fn prompt_turns_started(&self) -> u64 {
+        self.background.prompt_turns_started()
     }
 
     /// Feeds one stdout line and returns the events it produced.
@@ -270,7 +289,31 @@ impl ClaudeStreamParser {
             }
         };
 
-        match frame {
+        // Root output with no turn open is a turn Claude started by itself
+        // (a finished background task, a Monitor line, a due wake-up). It is
+        // announced before its first event so the daemon can open a turn.
+        let root_output = match &frame {
+            Frame::StreamEvent(frame) => frame.parent_tool_use_id.is_none(),
+            Frame::Assistant(frame) => frame.parent_tool_use_id.is_none(),
+            _ => false,
+        };
+        let ends_turn = matches!(frame, Frame::Result(_));
+        // rein's own prompt, echoed as Claude takes it up: that prompt's turn
+        // starts here (`--replay-user-messages`). A control request's local
+        // command echo is not a prompt.
+        if let Frame::User(user) = &frame
+            && user.is_replay
+            && user.parent_tool_use_id.is_none()
+            && !is_local_command_echo(&user.message.content)
+        {
+            self.background.note_prompt_echo();
+        }
+        let mut events = if root_output {
+            self.background.root_output(Utc::now())
+        } else {
+            Vec::new()
+        };
+        events.extend(match frame {
             Frame::System(frame) => self.on_system(frame),
             Frame::StreamEvent(frame) => self.on_stream_event(frame),
             Frame::Assistant(frame) => self.on_assistant(frame),
@@ -278,7 +321,21 @@ impl ClaudeStreamParser {
             Frame::Result(frame) => self.on_result(frame),
             Frame::RateLimit(frame) => self.on_rate_limit(frame),
             Frame::ControlResponse | Frame::Other => Vec::new(),
+        });
+        if ends_turn && self.background.turn_ended() == super::background::TurnOwner::Provider {
+            // The result of a turn Claude started by itself must not settle a
+            // prompt of rein's that waits behind it.
+            for event in &mut events {
+                if let HarnessEvent::TurnCompleted { status, usage } = event {
+                    *event = HarnessEvent::ProviderTurnCompleted {
+                        status: *status,
+                        usage: std::mem::take(usage),
+                    };
+                }
+            }
         }
+        events.extend(self.background.observe_line(line));
+        events
     }
 
     /// The harness-native session id, once the init frame arrived.
@@ -923,6 +980,24 @@ struct UserFrame {
     tool_use_result: Value,
     #[serde(default)]
     parent_tool_use_id: Option<String>,
+    /// Set on the CLI's echo of a user frame rein wrote.
+    #[serde(default, rename = "isReplay")]
+    is_replay: bool,
+}
+
+/// Whether a replayed user frame is a control request's local command output
+/// (`/model` and the like) rather than one of rein's prompts.
+fn is_local_command_echo(content: &Value) -> bool {
+    let text = match content {
+        Value::String(text) => text.as_str(),
+        Value::Array(blocks) => blocks
+            .first()
+            .and_then(|block| block.get("text"))
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+        _ => "",
+    };
+    text.trim_start().starts_with("<local-command-")
 }
 
 #[derive(Debug, Deserialize)]

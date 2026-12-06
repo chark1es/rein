@@ -1052,6 +1052,15 @@
   flex: none;
   margin-left: auto;
 }
+/* A waiting row names what it waits on, which can be long: it gives way to
+   the title and is cut with an ellipsis rather than pushing the row wider. */
+.q-row-status.wait {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .q-row-status.you {
   color: var(--accent-tx);
   font-weight: 500;

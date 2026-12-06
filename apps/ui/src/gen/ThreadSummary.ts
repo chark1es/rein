@@ -10,6 +10,7 @@ import type { SettledOverride } from "./SettledOverride";
 import type { ThreadId } from "./ThreadId";
 import type { ThreadSection } from "./ThreadSection";
 import type { ThreadTab } from "./ThreadTab";
+import type { ThreadWait } from "./ThreadWait";
 import type { TurnId } from "./TurnId";
 import type { Usage } from "./Usage";
 
@@ -282,6 +283,14 @@ active_turn_id?: TurnId,
  * this is true and a turn is running.
  */
 steer: boolean, 
+/**
+ * What the thread waits on now that its turn ended (ADR-078).
+ *
+ * Non-empty only while background work holds the thread: a client shows
+ * a finished thread with waits as Waiting, not Done. An older daemon
+ * does not send it, so it is optional in TypeScript.
+ */
+waits?: Array<ThreadWait>, 
 /**
  * The section the thread belongs in (ADR-056).
  *

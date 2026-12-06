@@ -78,6 +78,7 @@ pub mod terminal;
 pub mod text_generation;
 pub mod thread_lifecycle;
 pub mod thread_starts;
+pub mod thread_waits;
 pub mod threads;
 pub mod update;
 pub mod worktrees;

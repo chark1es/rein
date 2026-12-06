@@ -1,4 +1,4 @@
-import { Check, CircleCheck, CircleX, Clock, Pause, WifiOff } from "lucide-react";
+import { Check, CircleCheck, CircleX, Clock, Hourglass, Pause, WifiOff } from "lucide-react";
 import { ThinkingOrb } from "thinking-orbs";
 
 import type { AgentGlyphSpec } from "@/lib/agent";
@@ -67,7 +67,9 @@ export function AgentGlyph({
           ? Clock
           : glyph.kind === "pause"
             ? Pause
-            : CircleX;
+            : glyph.kind === "waiting"
+              ? Hourglass
+              : CircleX;
 
   return (
     <span
@@ -77,6 +79,7 @@ export function AgentGlyph({
         glyph.kind === "strike" && "q-danger",
         glyph.kind === "limit" && "q-warn",
         glyph.kind === "pause" && "q-warn",
+        glyph.kind === "waiting" && "q-muted",
         glyph.kind === "offline" && "q-danger",
         className,
       )}

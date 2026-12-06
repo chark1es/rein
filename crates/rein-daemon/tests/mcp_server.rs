@@ -36,6 +36,7 @@ struct TestDaemon {
     host: HostId,
     mcp: SessionMcp,
     settings: rein_harness::SessionSettings,
+    schedules: Arc<rein_daemon::schedules::ScheduleService>,
     shutdown: Option<oneshot::Sender<()>>,
     task: JoinHandle<anyhow::Result<()>>,
 }
@@ -139,6 +140,7 @@ async fn boot_on(
     let manager = daemon.manager();
     let subagents = daemon.subagents();
     let mcp_service = daemon.mcp();
+    let schedules = daemon.schedules();
     let bound: BoundDaemon = daemon.bind().await.expect("bind daemon");
     let addr = bound.local_addr();
     let addrs = bound.addrs().to_vec();
@@ -176,6 +178,7 @@ async fn boot_on(
         host,
         mcp,
         settings,
+        schedules,
         shutdown: Some(shutdown),
         task,
     }
@@ -4767,5 +4770,508 @@ async fn a_title_cut_inside_a_token_returns_no_fragment() {
             .contains("ghp"),
         "thread_status' structured form carries the fragment"
     );
+    daemon.stop().await;
+}
+
+/// Polls the thread's summary until `done` holds, or fails after a while.
+async fn summary_until(
+    daemon: &TestDaemon,
+    thread_id: &rein_protocol::ThreadId,
+    what: &str,
+    done: impl Fn(&rein_protocol::ThreadSummary) -> bool,
+) -> rein_protocol::ThreadSummary {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let summary = daemon
+            .manager
+            .thread_summary(thread_id)
+            .await
+            .expect("summary");
+        if done(&summary) {
+            return summary;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {what}: {summary:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// ADR-078: a turn that ends into a wait leaves the thread Waiting, and every
+/// wait ends by itself.
+#[tokio::test]
+async fn a_thread_waits_on_its_background_work_and_wakeups_until_they_end() {
+    use rein_daemon::mcp_server::{AgentToolsProvider, settings::AgentToolSettingsStore};
+    use rein_harness::{HarnessEvent, NativeBackgroundTask};
+    use rein_mcp::provider::ToolProvider;
+    use rein_mcp::session::McpScope;
+    use rein_protocol::{AgentState, ThreadWait, WaitTaskKind};
+
+    let (fake, injector) = FakeHarness::new().with_event_injector();
+    let daemon = boot_with(fake, None, None).await;
+    let workspace = git_repo_with_remote();
+    let thread = daemon
+        .manager
+        .create_thread(new_thread(&daemon.host, workspace.path(), "start a build"))
+        .await
+        .expect("create thread");
+    let thread_id = thread.thread_id.clone();
+    wait_for_turn_end(&daemon, &thread_id).await;
+
+    let journal = Arc::new(
+        rein_daemon::journal::SqliteJournal::in_memory()
+            .await
+            .expect("journal"),
+    );
+    let links = rein_daemon::pr_links::PrLinkService::new(
+        journal,
+        Arc::new(MockSource),
+        Arc::new(MockSink),
+    );
+    let forge = rein_daemon::forge::ForgeService::open(daemon.data_dir()).expect("forge");
+    let settings = Arc::new(AgentToolSettingsStore::open(
+        daemon.data_dir(),
+        daemon.host.clone(),
+    ));
+    let provider = AgentToolsProvider::new(
+        Arc::clone(&daemon.manager),
+        links,
+        forge,
+        settings,
+        Arc::new(rein_daemon::mcp_server::Redactor::new()),
+        daemon.host.clone(),
+    )
+    .with_schedules(Arc::clone(&daemon.schedules));
+    let scope = McpScope::harness(
+        HarnessKind::ClaudeCode,
+        daemon.host.clone(),
+        Some(thread_id.clone()),
+    );
+    let context = rein_mcp::provider::ToolCallContext::new(scope, "rein", Duration::from_secs(5));
+    let tools = provider.list_tools(&context.scope).await;
+    for name in ["background_wait", "schedule_wakeup", "list_scheduled_tasks"] {
+        assert!(
+            tools.iter().any(|tool| tool.name == name),
+            "{name} is listed"
+        );
+    }
+
+    // Claude Code reports its tasks, so an id it never reported is refused.
+    let unknown = provider
+        .call_tool("background_wait", json!({"task_ids": ["b1"]}), &context)
+        .await
+        .expect("background_wait");
+    assert_eq!(
+        unknown.structured_content.as_ref().expect("json")["unmatched"],
+        json!(["b1"])
+    );
+    // Work rein cannot see is marked with a label instead (a deploy), and
+    // holds the thread until it is cleared.
+    let deploy = provider
+        .call_tool(
+            "background_wait",
+            json!({"task_ids": ["deploy"], "label": "production deploy"}),
+            &context,
+        )
+        .await
+        .expect("mark a deploy");
+    assert_eq!(
+        deploy.structured_content.as_ref().expect("json")["matched"],
+        json!(["deploy"])
+    );
+    summary_until(
+        &daemon,
+        &thread_id,
+        "the deploy to hold the thread",
+        |summary| {
+            summary.lifecycle.working
+            && summary.waits.iter().any(|wait| matches!(
+                wait,
+                ThreadWait::Task { task_id, task: WaitTaskKind::Other, .. } if task_id == "deploy"
+            ))
+        },
+    )
+    .await;
+    provider
+        .call_tool(
+            "background_wait",
+            json!({"task_ids": ["deploy"], "waiting": false}),
+            &context,
+        )
+        .await
+        .expect("clear the deploy");
+    summary_until(
+        &daemon,
+        &thread_id,
+        "the cleared deploy to release it",
+        |summary| summary.waits.is_empty() && !summary.lifecycle.working,
+    )
+    .await;
+
+    // The harness reports a background command and a background agent: the
+    // agent holds the thread at once, the command only once it is marked.
+    injector.emit(HarnessEvent::BackgroundWork {
+        tasks: vec![
+            NativeBackgroundTask {
+                task_id: "b1".into(),
+                kind: WaitTaskKind::Command,
+                label: Some("npm run build".into()),
+            },
+            NativeBackgroundTask {
+                task_id: "a1".into(),
+                kind: WaitTaskKind::Agent,
+                label: Some("review".into()),
+            },
+        ],
+        wakeup_at: None,
+    });
+    let waiting = summary_until(
+        &daemon,
+        &thread_id,
+        "the agent to hold the thread",
+        |summary| summary.waits.len() == 1 && summary.lifecycle.working,
+    )
+    .await;
+    assert_eq!(waiting.agent_state, AgentState::Done);
+    assert!(waiting.active_turn_id.is_none());
+
+    let marked = provider
+        .call_tool(
+            "background_wait",
+            json!({"task_ids": ["b1"], "label": "the build"}),
+            &context,
+        )
+        .await
+        .expect("mark");
+    assert_eq!(
+        marked.structured_content.as_ref().expect("json")["matched"],
+        json!(["b1"])
+    );
+    let waiting = summary_until(&daemon, &thread_id, "the marked command", |summary| {
+        summary.waits.len() == 2
+    })
+    .await;
+    assert!(waiting.waits.iter().any(|wait| matches!(
+        wait,
+        ThreadWait::Task { task_id, label: Some(label), .. } if task_id == "b1" && label == "the build"
+    )));
+    let status = provider
+        .call_tool("thread_status", json!({}), &context)
+        .await
+        .expect("status");
+    assert!(
+        status.text_output().contains("waiting on"),
+        "{}",
+        status.text_output()
+    );
+
+    // Both tasks finish: nothing is pending, so the thread is released.
+    injector.emit(HarnessEvent::BackgroundWork {
+        tasks: Vec::new(),
+        wakeup_at: None,
+    });
+    summary_until(
+        &daemon,
+        &thread_id,
+        "the thread to be released",
+        |summary| summary.waits.is_empty() && !summary.lifecycle.working,
+    )
+    .await;
+
+    // A wake-up holds the thread until it is deleted.
+    let scheduled = provider
+        .call_tool(
+            "schedule_wakeup",
+            json!({"delay_minutes": 30, "prompt": "check the deploy", "reason": "deploy"}),
+            &context,
+        )
+        .await
+        .expect("schedule a wake-up");
+    assert!(!scheduled.is_error, "{}", scheduled.text_output());
+    let task_id = scheduled.structured_content.as_ref().expect("json")["scheduled_task_id"]
+        .as_str()
+        .expect("task id")
+        .to_owned();
+    summary_until(
+        &daemon,
+        &thread_id,
+        "the wake-up to hold the thread",
+        |summary| {
+            summary.lifecycle.working && summary.waits.iter().any(|wait| {
+                matches!(
+                    wait,
+                    ThreadWait::Wakeup { scheduled_task_id: Some(id), .. } if id.as_str() == task_id
+                )
+            })
+        },
+    )
+    .await;
+    let listed = provider
+        .call_tool("list_scheduled_tasks", json!({}), &context)
+        .await
+        .expect("list");
+    assert!(
+        listed.text_output().contains("Wake-up: deploy"),
+        "{}",
+        listed.text_output()
+    );
+    provider
+        .call_tool(
+            "delete_scheduled_task",
+            json!({"scheduled_task_id": task_id}),
+            &context,
+        )
+        .await
+        .expect("delete");
+    summary_until(
+        &daemon,
+        &thread_id,
+        "the deleted wake-up to release it",
+        |summary| summary.waits.is_empty() && !summary.lifecycle.working,
+    )
+    .await;
+
+    // The harness starts a turn by itself (a finished task woke it): the
+    // daemon opens a turn for it, shows its output and settles it.
+    let before = daemon
+        .manager
+        .thread_summary(&thread_id)
+        .await
+        .expect("summary");
+    injector.emit(HarnessEvent::ProviderTurnStarted);
+    injector.emit(HarnessEvent::TextDelta {
+        text: "The build finished.".into(),
+    });
+    let woke = summary_until(
+        &daemon,
+        &thread_id,
+        "the provider's turn to open",
+        |summary| summary.active_turn_id.is_some(),
+    )
+    .await;
+    injector.emit(HarnessEvent::TurnCompleted {
+        status: rein_protocol::TurnStatus::Completed,
+        usage: rein_protocol::Usage::default(),
+    });
+    summary_until(
+        &daemon,
+        &thread_id,
+        "the provider's turn to settle",
+        |summary| summary.active_turn_id.is_none() && summary.agent_state == AgentState::Done,
+    )
+    .await;
+    assert!(woke.last_activity >= before.last_activity);
+    daemon.stop().await;
+}
+
+/// Builds the agent tools for one thread of a test daemon.
+async fn wait_tools(
+    daemon: &TestDaemon,
+    thread_id: &rein_protocol::ThreadId,
+) -> (
+    rein_daemon::mcp_server::AgentToolsProvider,
+    rein_mcp::provider::ToolCallContext,
+) {
+    use rein_daemon::mcp_server::{AgentToolsProvider, settings::AgentToolSettingsStore};
+    let journal = Arc::new(
+        rein_daemon::journal::SqliteJournal::in_memory()
+            .await
+            .expect("journal"),
+    );
+    let links = rein_daemon::pr_links::PrLinkService::new(
+        journal,
+        Arc::new(MockSource),
+        Arc::new(MockSink),
+    );
+    let forge = rein_daemon::forge::ForgeService::open(daemon.data_dir()).expect("forge");
+    let settings = Arc::new(AgentToolSettingsStore::open(
+        daemon.data_dir(),
+        daemon.host.clone(),
+    ));
+    let provider = AgentToolsProvider::new(
+        Arc::clone(&daemon.manager),
+        links,
+        forge,
+        settings,
+        Arc::new(rein_daemon::mcp_server::Redactor::new()),
+        daemon.host.clone(),
+    )
+    .with_schedules(Arc::clone(&daemon.schedules));
+    let scope = rein_mcp::session::McpScope::harness(
+        HarnessKind::ClaudeCode,
+        daemon.host.clone(),
+        Some(thread_id.clone()),
+    );
+    let context = rein_mcp::provider::ToolCallContext::new(scope, "rein", Duration::from_secs(5));
+    (provider, context)
+}
+
+/// A wait that changes while the thread stays Waiting still publishes, and
+/// Stop ends what it can of the wait (ADR-078).
+#[tokio::test]
+async fn a_wait_only_change_publishes_and_stop_ends_the_wait() {
+    use rein_mcp::provider::ToolProvider;
+    use rein_protocol::ThreadWait;
+
+    let daemon = boot(None).await;
+    let workspace = git_repo_with_remote();
+    let thread_id = daemon
+        .manager
+        .create_thread(new_thread(&daemon.host, workspace.path(), "deploy it"))
+        .await
+        .expect("create thread")
+        .thread_id;
+    wait_for_turn_end(&daemon, &thread_id).await;
+    let (provider, context) = wait_tools(&daemon, &thread_id).await;
+
+    // Nothing to stop yet.
+    assert!(daemon.manager.interrupt(&thread_id).await.is_err());
+
+    provider
+        .call_tool(
+            "background_wait",
+            json!({"task_ids": ["deploy"], "label": "deploy"}),
+            &context,
+        )
+        .await
+        .expect("mark");
+    summary_until(&daemon, &thread_id, "the first wait", |summary| {
+        summary.waits.len() == 1 && summary.lifecycle.working
+    })
+    .await;
+
+    // A second wait changes only `waits`: the thread was already Working.
+    let mut events = daemon.manager.subscribe();
+    provider
+        .call_tool(
+            "background_wait",
+            json!({"task_ids": ["migration"], "label": "migration"}),
+            &context,
+        )
+        .await
+        .expect("mark again");
+    let published = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let wire = events.recv().await.expect("event");
+            if let rein_protocol::Event::ThreadUpserted(summary) = wire.event
+                && summary.thread_id == thread_id
+                && summary.waits.len() == 2
+            {
+                return summary;
+            }
+        }
+    })
+    .await
+    .expect("a wait-only change is published");
+    assert!(published.lifecycle.working);
+
+    // Stop with no turn running ends the agent's marks.
+    daemon
+        .manager
+        .interrupt(&thread_id)
+        .await
+        .expect("stop the wait");
+    summary_until(
+        &daemon,
+        &thread_id,
+        "Stop to release the thread",
+        |summary| summary.waits.is_empty() && !summary.lifecycle.working,
+    )
+    .await;
+
+    // A wake-up is not ended by Stop: it stays until deleted.
+    provider
+        .call_tool(
+            "schedule_wakeup",
+            json!({"delay_minutes": 30, "prompt": "check"}),
+            &context,
+        )
+        .await
+        .expect("wake-up");
+    summary_until(&daemon, &thread_id, "the wake-up", |summary| {
+        summary
+            .waits
+            .iter()
+            .any(|wait| matches!(wait, ThreadWait::Wakeup { .. }))
+    })
+    .await;
+    assert!(
+        daemon.manager.interrupt(&thread_id).await.is_err(),
+        "nothing Stop can end"
+    );
+
+    // A settled thread waits on nothing, whatever is still scheduled.
+    let settled = daemon
+        .manager
+        .settle_thread(&thread_id)
+        .await
+        .expect("settle");
+    assert!(settled.waits.is_empty(), "{:?}", settled.waits);
+    assert!(!settled.lifecycle.working);
+    daemon.stop().await;
+}
+
+/// A turn Claude starts by itself while a prompt of the person's is still
+/// being written does not settle that prompt's turn (ADR-078).
+#[tokio::test]
+async fn a_provider_turn_never_settles_a_send_that_raced_it() {
+    use rein_harness::HarnessEvent;
+    use rein_protocol::AgentState;
+
+    let (fake, gate) = FakeHarness::new().with_send_gate();
+    let (fake, injector) = fake.with_event_injector();
+    let daemon = boot_with(fake, None, None).await;
+    let workspace = git_repo_with_remote();
+    let thread_id = daemon
+        .manager
+        .create_thread(new_thread(&daemon.host, workspace.path(), "first"))
+        .await
+        .expect("create thread")
+        .thread_id;
+    wait_for_turn_end(&daemon, &thread_id).await;
+
+    // The person sends; its write is held, so the prompt is not accepted.
+    daemon
+        .manager
+        .send_message(&thread_id, "second".into(), Vec::new())
+        .await
+        .expect("send");
+    let sent = summary_until(&daemon, &thread_id, "the Send's turn", |summary| {
+        summary.active_turn_id.is_some()
+    })
+    .await;
+    let turn = sent.active_turn_id.clone();
+
+    // Claude wakes by itself first and finishes that turn.
+    injector.emit(HarnessEvent::ProviderTurnStarted);
+    injector.emit(HarnessEvent::TextDelta {
+        text: "The build finished.".into(),
+    });
+    injector.emit(HarnessEvent::ProviderTurnCompleted {
+        status: rein_protocol::TurnStatus::Completed,
+        usage: rein_protocol::Usage::default(),
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let during = daemon
+        .manager
+        .thread_summary(&thread_id)
+        .await
+        .expect("summary");
+    assert_eq!(
+        during.active_turn_id, turn,
+        "the provider's result did not settle the person's turn"
+    );
+
+    // The person's prompt is then taken up and answered.
+    gate.release();
+    let after = summary_until(
+        &daemon,
+        &thread_id,
+        "the Send's own completion",
+        |summary| summary.active_turn_id.is_none() && summary.agent_state == AgentState::Done,
+    )
+    .await;
+    assert!(after.active_turn_id.is_none());
     daemon.stop().await;
 }

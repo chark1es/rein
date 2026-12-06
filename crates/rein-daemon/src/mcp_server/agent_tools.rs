@@ -4,17 +4,25 @@
 //! whose scope names the thread. Every tool therefore acts on the calling
 //! thread and accepts no thread id: a token minted for thread A cannot name
 //! thread B even if a model tries. The tools read the daemon's real state
-//! (`PrLinkService`, the thread journal and the forge), never a cache of their
-//! own.
+//! (`PrLinkService`, the thread journal, the forge and the scheduler), never a
+//! cache of their own.
+//!
+//! The wait tools (ADR-078) let an agent end its turn without the thread
+//! reading as finished: `watch_pull_request`, `background_wait` and
+//! `schedule_wakeup` each leave a wait that keeps the thread Waiting until the
+//! thing it waits on wakes it, is cleared, or expires.
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use chrono::{DateTime, Datelike, Duration, Timelike, Utc};
 use rein_mcp::provider::{ToolCallContext, ToolError, ToolProvider};
 use rein_mcp::session::McpScope;
 use rein_mcp::types::{CallToolResult, Content, ToolAnnotations, ToolDefinition};
 use rein_protocol::{
-    ForgePrFilter, ForgeRepoRef, HarnessKind, HostId, ThreadId, ThreadPullRequest,
+    ForgePrFilter, ForgeRepoRef, HarnessKind, HostId, ScheduleDestination, ScheduleDraft,
+    ScheduleSpec, ScheduleTask, ScheduleTaskId, ThreadId, ThreadPullRequest, ThreadWait,
+    WaitTaskKind,
 };
 use serde_json::{Value, json};
 
@@ -22,6 +30,7 @@ use super::redact::Redactor;
 use super::settings::AgentToolSettingsStore;
 use crate::forge::{ForgeService, ForgeServiceError};
 use crate::pr_links::{PrLinkError, PrLinkService, WatchGrant};
+use crate::schedules::ScheduleService;
 use crate::threads::ThreadManager;
 
 /// Tools every harness session can use against its own thread.
@@ -33,7 +42,26 @@ pub const TOOL_NAMES: &[&str] = &[
     "unwatch_pull_request",
     "thread_status",
     "list_forge_pull_requests",
+    "background_wait",
+    "schedule_wakeup",
+    "schedule_task",
+    "list_scheduled_tasks",
+    "delete_scheduled_task",
+    "run_scheduled_task_now",
 ];
+
+/// The scheduler tools; listed only when the provider has the scheduler.
+#[cfg(test)]
+const SCHEDULE_TOOLS: &[&str] = &[
+    "schedule_wakeup",
+    "schedule_task",
+    "list_scheduled_tasks",
+    "delete_scheduled_task",
+    "run_scheduled_task_now",
+];
+
+/// The longest wake-up delay an agent may ask for: one week.
+const MAX_WAKEUP_MINUTES: u64 = 7 * 24 * 60;
 
 /// The built-in `rein` provider.
 pub struct AgentToolsProvider {
@@ -44,6 +72,8 @@ pub struct AgentToolsProvider {
     /// The daemon-wide redactor, shared with the outside-agent seat.
     redactor: Arc<Redactor>,
     host: HostId,
+    /// The scheduler behind the wake-up and scheduled-task tools.
+    schedules: Option<Arc<ScheduleService>>,
 }
 
 impl AgentToolsProvider {
@@ -63,7 +93,14 @@ impl AgentToolsProvider {
             settings,
             redactor,
             host,
+            schedules: None,
         }
+    }
+
+    /// Adds the wake-up and scheduled-task tools, backed by `schedules`.
+    pub fn with_schedules(mut self, schedules: Arc<ScheduleService>) -> Self {
+        self.schedules = Some(schedules);
+        self
     }
 
     fn calling_thread(scope: &McpScope) -> Result<ThreadId, ToolError> {
@@ -159,6 +196,92 @@ fn write_tool(name: &str, description: &str, schema: Value) -> ToolDefinition {
     ToolDefinition::new(name, Some(description.into()), schema)
 }
 
+/// A tool that only records what the thread waits on. It changes nothing in
+/// the workspace, so a harness in a read-only (plan) mode may still call it.
+fn wait_tool(name: &str, description: &str, schema: Value) -> ToolDefinition {
+    let mut tool = ToolDefinition::new(name, Some(description.into()), schema);
+    tool.annotations = Some(ToolAnnotations {
+        read_only_hint: Some(true),
+        destructive_hint: Some(false),
+        ..ToolAnnotations::default()
+    });
+    tool
+}
+
+fn schedule_tools() -> Vec<ToolDefinition> {
+    let schedule_schema = json!({
+        "type": "object",
+        "description": "When it runs. kind once {date YYYY-MM-DD, time HH:MM}, every {count, unit minutes|hours}, daily {time}, weekly {days [1-7, Monday=1], time}, or cron {expression}.",
+        "properties": {
+            "kind": {"type": "string", "enum": ["once", "every", "daily", "weekly", "cron"]},
+            "date": {"type": "string"},
+            "time": {"type": "string"},
+            "count": {"type": "integer", "minimum": 1},
+            "unit": {"type": "string", "enum": ["minutes", "hours"]},
+            "days": {"type": "array", "items": {"type": "integer", "minimum": 1, "maximum": 7}},
+            "expression": {"type": "string"}
+        },
+        "required": ["kind"]
+    });
+    vec![
+        write_tool(
+            "schedule_wakeup",
+            "Wake this thread later: after `delay_minutes` (rounded up to the minute, at most one week) or at `at` (RFC 3339), rein sends `prompt` into this thread as a new turn. Until then the thread shows Waiting, not done. Use it instead of sleeping or polling. Report the wake-up time. Delete it with delete_scheduled_task.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "prompt": {"type": "string", "minLength": 1, "description": "What to do when the thread wakes."},
+                    "delay_minutes": {"type": "integer", "minimum": 1, "maximum": MAX_WAKEUP_MINUTES},
+                    "at": {"type": "string", "description": "RFC 3339 time, instead of delay_minutes."},
+                    "reason": {"type": "string", "maxLength": 80, "description": "A short name shown in Scheduled tasks."}
+                },
+                "required": ["prompt"],
+                "additionalProperties": false
+            }),
+        ),
+        write_tool(
+            "schedule_task",
+            "Create a scheduled task that sends `prompt` into this thread on `schedule`, with this thread's model and permissions, also when no one is at the computer. It appears in Settings → Scheduled tasks. A recurring task does not hold the thread in Waiting; a one-off `schedule_wakeup` does. Report the next run time.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "prompt": {"type": "string", "minLength": 1},
+                    "schedule": schedule_schema,
+                    "name": {"type": "string", "maxLength": 80},
+                    "timezone": {"type": "string", "description": "IANA zone for the schedule. Defaults to the computer's zone."}
+                },
+                "required": ["prompt", "schedule"],
+                "additionalProperties": false
+            }),
+        ),
+        read_tool(
+            "list_scheduled_tasks",
+            "List the scheduled tasks and wake-ups that send into this thread, with their next run.",
+            json!({"type": "object", "properties": {}, "additionalProperties": false}),
+        ),
+        write_tool(
+            "delete_scheduled_task",
+            "Delete one of this thread's scheduled tasks or wake-ups by `scheduled_task_id`. It stops at once, and a wake-up no longer holds the thread.",
+            json!({
+                "type": "object",
+                "properties": {"scheduled_task_id": {"type": "string", "minLength": 1}},
+                "required": ["scheduled_task_id"],
+                "additionalProperties": false
+            }),
+        ),
+        write_tool(
+            "run_scheduled_task_now",
+            "Run one of this thread's scheduled tasks now, outside its schedule. The schedule itself is unchanged.",
+            json!({
+                "type": "object",
+                "properties": {"scheduled_task_id": {"type": "string", "minLength": 1}},
+                "required": ["scheduled_task_id"],
+                "additionalProperties": false
+            }),
+        ),
+    ]
+}
+
 fn structured(text: impl Into<String>, value: Value) -> CallToolResult {
     CallToolResult {
         content: vec![Content::text(text.into())],
@@ -183,7 +306,7 @@ impl ToolProvider for AgentToolsProvider {
         {
             return Vec::new();
         }
-        vec![
+        let mut tools = vec![
             write_tool(
                 "link_pull_request",
                 "Link a pull request to this thread. The daemon reads it once from the forge so the result names its current state.",
@@ -263,7 +386,31 @@ impl ToolProvider for AgentToolsProvider {
                     "additionalProperties": false
                 }),
             ),
-        ]
+            wait_tool(
+                "background_wait",
+                "Keep this thread Waiting, not done, while background work you started runs. Pass the task IDs of background commands or Monitors you are waiting for (background agents already count). For work rein cannot see, such as a deploy, pass a name of your own and a `label`. The mark ends when the harness reports the task finished, after `timeout_minutes` (default 60, at most 1440), or with `waiting=false`. Not for work you leave running, such as a dev server or a watcher. Does not stop tasks.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "task_ids": {
+                            "type": "array",
+                            "items": {"type": "string", "minLength": 1, "maxLength": 200},
+                            "minItems": 1,
+                            "maxItems": 20
+                        },
+                        "waiting": {"type": "boolean", "description": "false clears the marks. Defaults to true."},
+                        "label": {"type": "string", "maxLength": 200, "description": "What the thread waits for, shown beside it."},
+                        "timeout_minutes": {"type": "integer", "minimum": 1, "maximum": 1440}
+                    },
+                    "required": ["task_ids"],
+                    "additionalProperties": false
+                }),
+            ),
+        ];
+        if self.schedules.is_some() {
+            tools.extend(schedule_tools());
+        }
+        tools
     }
 
     async fn call_tool(
@@ -375,17 +522,30 @@ impl ToolProvider for AgentToolsProvider {
                     })?;
                 let running = self.manager.turn_in_flight(&thread_id).await;
                 let queued = self.manager.thread_queue_len(&thread_id).await.unwrap_or(0);
+                let waits = self
+                    .manager
+                    .thread_waits(&thread_id)
+                    .await
+                    .unwrap_or_default();
                 // The title is the person's first prompt and can hold anything
                 // they pasted. Redact it before either form is built.
                 let title = self.redactor.title(&summary.title);
                 let text = format!(
-                    "\"{title}\" is {:?}{}{}.",
+                    "\"{title}\" is {:?}{}{}{}.",
                     summary.agent_state,
                     if running { "; a turn is running" } else { "" },
                     match queued {
                         0 => String::new(),
                         1 => "; 1 message queued".into(),
                         count => format!("; {count} messages queued"),
+                    },
+                    if waits.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            "; waiting on {}",
+                            waits.iter().map(wait_text).collect::<Vec<_>>().join(", ")
+                        )
                     }
                 );
                 Ok(structured(
@@ -405,6 +565,7 @@ impl ToolProvider for AgentToolsProvider {
                         "needs_attention": summary.needs_attention,
                         "unread": summary.unread,
                         "last_activity": summary.last_activity,
+                        "waits": waits,
                     }),
                 ))
             }
@@ -464,6 +625,152 @@ impl ToolProvider for AgentToolsProvider {
                     }),
                 ))
             }
+            "background_wait" => {
+                let task_ids = string_list(&arguments, "task_ids")?;
+                let waiting = arguments
+                    .get("waiting")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let label = optional_text(&arguments, "label", 200)?;
+                let minutes = arguments.get("timeout_minutes").and_then(Value::as_u64);
+                let outcome = self
+                    .manager
+                    .mark_background_wait(&thread_id, &task_ids, waiting, label, minutes)
+                    .await
+                    .ok_or_else(|| {
+                        ToolError::tool(format!("thread {thread_id} was not found on this daemon"))
+                    })?;
+                let text = match (waiting, outcome.matched.is_empty()) {
+                    (true, false) => format!(
+                        "This thread waits for {} and stays Waiting until it finishes or the mark expires.",
+                        outcome.matched.join(", ")
+                    ),
+                    (false, false) => format!("Stopped waiting for {}.", outcome.matched.join(", ")),
+                    (true, true) => "No task matched: the harness reports no background task with that ID. Pass the ID it reported, or, for work rein cannot see, a name of your own with a `label`.".into(),
+                    (false, true) => "No mark matched; nothing changed.".into(),
+                };
+                let text = if outcome.unmatched.is_empty() || outcome.matched.is_empty() {
+                    text
+                } else {
+                    format!("{text} Not matched: {}.", outcome.unmatched.join(", "))
+                };
+                Ok(structured(
+                    text,
+                    json!({"matched": outcome.matched, "unmatched": outcome.unmatched}),
+                ))
+            }
+            "schedule_wakeup" => {
+                let schedules = self.schedules()?;
+                Self::refuse_outside_grant(context, "schedule a wake-up")?;
+                let prompt = required_text(&arguments, "prompt")?;
+                let reason = optional_text(&arguments, "reason", 80)?;
+                let now = Utc::now();
+                let at = wakeup_time(&arguments, now)?;
+                let mut draft = self.thread_draft(&thread_id, prompt).await?;
+                draft.name = format!(
+                    "Wake-up: {}",
+                    reason.unwrap_or_else(|| first_words(&draft.prompt, 60))
+                );
+                draft.schedule = ScheduleSpec::Once {
+                    date: format!("{:04}-{:02}-{:02}", at.year(), at.month(), at.day()),
+                    time: format!("{:02}:{:02}", at.hour(), at.minute()),
+                };
+                draft.timezone = "UTC".into();
+                draft.destination = ScheduleDestination::ContinueThread;
+                let task = schedules
+                    .create_for_thread(draft, thread_id.clone())
+                    .await
+                    .map_err(|error| ToolError::tool(error.into_proto().message))?;
+                let when = task.next_run_at.unwrap_or(at);
+                Ok(structured(
+                    format!(
+                        "This thread wakes at {} UTC (scheduled task {}). It shows Waiting until then.",
+                        when.format("%Y-%m-%d %H:%M"),
+                        task.task_id
+                    ),
+                    json!({"scheduled_task_id": task.task_id, "wakes_at": when}),
+                ))
+            }
+            "schedule_task" => {
+                let schedules = self.schedules()?;
+                Self::refuse_outside_grant(context, "schedule a task")?;
+                let prompt = required_text(&arguments, "prompt")?;
+                let schedule: ScheduleSpec = arguments
+                    .get("schedule")
+                    .cloned()
+                    .ok_or_else(|| ToolError::invalid("`schedule` is required"))
+                    .and_then(|value| {
+                        serde_json::from_value(value).map_err(|error| {
+                            ToolError::invalid(format!("`schedule` is not valid: {error}"))
+                        })
+                    })?;
+                if schedule.is_webhook() {
+                    return Err(ToolError::invalid(
+                        "a webhook task is created in Settings → Scheduled tasks, where its secret URL is shown",
+                    ));
+                }
+                let name = optional_text(&arguments, "name", 80)?;
+                let timezone = optional_text(&arguments, "timezone", 64)?.unwrap_or_default();
+                let mut draft = self.thread_draft(&thread_id, prompt).await?;
+                draft.name = name.unwrap_or_else(|| first_words(&draft.prompt, 60));
+                draft.schedule = schedule;
+                draft.timezone = timezone;
+                draft.destination = ScheduleDestination::ContinueThread;
+                let task = schedules
+                    .create_for_thread(draft, thread_id.clone())
+                    .await
+                    .map_err(|error| ToolError::tool(error.into_proto().message))?;
+                Ok(structured(task_text("Created", &task), task_json(&task)))
+            }
+            "list_scheduled_tasks" => {
+                let schedules = self.schedules()?;
+                let tasks: Vec<ScheduleTask> = schedules
+                    .list()
+                    .await
+                    .into_iter()
+                    .filter(|task| task.thread_id.as_ref() == Some(&thread_id))
+                    .collect();
+                if tasks.is_empty() {
+                    return Ok(structured(
+                        "No scheduled task sends into this thread.",
+                        json!({"scheduled_tasks": []}),
+                    ));
+                }
+                let text = tasks
+                    .iter()
+                    .map(|task| task_text("", task))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                Ok(structured(
+                    text,
+                    json!({"scheduled_tasks": tasks.iter().map(task_json).collect::<Vec<_>>()}),
+                ))
+            }
+            "delete_scheduled_task" => {
+                let schedules = self.schedules()?;
+                let task = self.own_task(schedules, &thread_id, &arguments).await?;
+                schedules
+                    .delete(&task.task_id)
+                    .await
+                    .map_err(|error| ToolError::tool(error.into_proto().message))?;
+                Ok(structured(
+                    format!("Deleted scheduled task {} ({}).", task.task_id, task.name),
+                    json!({"scheduled_task_id": task.task_id, "deleted": true}),
+                ))
+            }
+            "run_scheduled_task_now" => {
+                let schedules = self.schedules()?;
+                Self::refuse_outside_grant(context, "run a scheduled task")?;
+                let task = self.own_task(schedules, &thread_id, &arguments).await?;
+                let run = schedules
+                    .run_now(&task.task_id)
+                    .await
+                    .map_err(|error| ToolError::tool(error.into_proto().message))?;
+                Ok(structured(
+                    format!("Ran scheduled task {}: {:?}.", task.task_id, run.outcome),
+                    json!({"scheduled_task_id": task.task_id, "run": run}),
+                ))
+            }
             other => Err(ToolError::protocol(
                 rein_mcp::jsonrpc::INVALID_PARAMS,
                 format!("rein has no tool named `{other}`"),
@@ -473,6 +780,77 @@ impl ToolProvider for AgentToolsProvider {
 }
 
 impl AgentToolsProvider {
+    fn schedules(&self) -> Result<&Arc<ScheduleService>, ToolError> {
+        self.schedules
+            .as_ref()
+            .ok_or_else(|| ToolError::tool("scheduled tasks are not available on this daemon"))
+    }
+
+    /// A scheduled run starts long after the turn that asked for it, with no
+    /// outside grant to carry, so a turn an outside agent started cannot
+    /// create one (the run would not be bounded by that grant's ceiling).
+    fn refuse_outside_grant(context: &ToolCallContext, what: &str) -> Result<(), ToolError> {
+        if context.admission.grant.is_some() {
+            return Err(ToolError::tool(format!(
+                "a turn an outside agent started cannot {what}; ask the person to do it in rein"
+            )));
+        }
+        Ok(())
+    }
+
+    /// A draft that continues this thread with its own harness, model and
+    /// permissions.
+    async fn thread_draft(
+        &self,
+        thread_id: &ThreadId,
+        prompt: String,
+    ) -> Result<ScheduleDraft, ToolError> {
+        let summary = self
+            .manager
+            .thread_summary(thread_id)
+            .await
+            .ok_or_else(|| {
+                ToolError::tool(format!("thread {thread_id} was not found on this daemon"))
+            })?;
+        Ok(ScheduleDraft {
+            name: String::new(),
+            host: self.host.clone(),
+            workspace_path: summary.workspace_path,
+            harness: summary.harness,
+            agent_id: summary.agent_id,
+            model: summary.model,
+            runtime_mode: summary.runtime_mode,
+            prompt,
+            schedule: ScheduleSpec::Webhook,
+            timezone: String::new(),
+            destination: ScheduleDestination::ContinueThread,
+            enabled: true,
+        })
+    }
+
+    /// A task that sends into the calling thread, named by the call.
+    ///
+    /// An agent manages only its own thread's tasks: another thread's task, or
+    /// one the person made for a new thread each run, is not found.
+    async fn own_task(
+        &self,
+        schedules: &ScheduleService,
+        thread_id: &ThreadId,
+        arguments: &Value,
+    ) -> Result<ScheduleTask, ToolError> {
+        let raw = required_text(arguments, "scheduled_task_id")?;
+        let task_id = ScheduleTaskId::from(raw.as_str());
+        schedules
+            .task(&task_id)
+            .await
+            .filter(|task| task.thread_id.as_ref() == Some(thread_id))
+            .ok_or_else(|| {
+                ToolError::tool(format!(
+                    "no scheduled task {raw} sends into this thread; list_scheduled_tasks names them"
+                ))
+            })
+    }
+
     /// Finds the repository of a link the thread really holds.
     async fn linked_repo(
         &self,
@@ -501,6 +879,189 @@ impl AgentToolsProvider {
                     "{number} is not linked to this thread; link it before watching or unlinking it"
                 ))
             })
+    }
+}
+
+fn required_text(arguments: &Value, key: &str) -> Result<String, ToolError> {
+    arguments
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| ToolError::invalid(format!("`{key}` is required")))
+}
+
+fn optional_text(
+    arguments: &Value,
+    key: &str,
+    max_chars: usize,
+) -> Result<Option<String>, ToolError> {
+    let Some(value) = arguments.get(key) else {
+        return Ok(None);
+    };
+    let text = value
+        .as_str()
+        .ok_or_else(|| ToolError::invalid(format!("`{key}` must be a string")))?
+        .trim();
+    if text.chars().count() > max_chars {
+        return Err(ToolError::invalid(format!(
+            "`{key}` is at most {max_chars} characters"
+        )));
+    }
+    Ok((!text.is_empty()).then(|| text.replace(['\n', '\r'], " ")))
+}
+
+fn string_list(arguments: &Value, key: &str) -> Result<Vec<String>, ToolError> {
+    let items = arguments
+        .get(key)
+        .and_then(Value::as_array)
+        .ok_or_else(|| ToolError::invalid(format!("`{key}` must be a list")))?;
+    if items.is_empty() || items.len() > crate::thread_waits::MAX_MARKED {
+        return Err(ToolError::invalid(format!(
+            "`{key}` holds 1 to {} entries",
+            crate::thread_waits::MAX_MARKED
+        )));
+    }
+    let mut list = Vec::with_capacity(items.len());
+    for item in items {
+        let text = item
+            .as_str()
+            .map(str::trim)
+            .filter(|text| !text.is_empty() && text.chars().count() <= 200)
+            .ok_or_else(|| {
+                ToolError::invalid(format!("each `{key}` entry is 1 to 200 characters"))
+            })?;
+        if !list.iter().any(|known: &String| known == text) {
+            list.push(text.to_string());
+        }
+    }
+    Ok(list)
+}
+
+/// When a wake-up fires: `delay_minutes` from now, or `at`, rounded up to the
+/// next whole minute (the scheduler's resolution), and never in the past.
+fn wakeup_time(arguments: &Value, now: DateTime<Utc>) -> Result<DateTime<Utc>, ToolError> {
+    let target = match (arguments.get("delay_minutes"), arguments.get("at")) {
+        (Some(_), Some(_)) => {
+            return Err(ToolError::invalid(
+                "pass either `delay_minutes` or `at`, not both",
+            ));
+        }
+        (Some(delay), None) => {
+            let minutes = delay
+                .as_u64()
+                .filter(|minutes| (1..=MAX_WAKEUP_MINUTES).contains(minutes))
+                .ok_or_else(|| {
+                    ToolError::invalid(format!("`delay_minutes` is 1 to {MAX_WAKEUP_MINUTES}"))
+                })?;
+            now + Duration::minutes(minutes as i64)
+        }
+        (None, Some(at)) => {
+            let at = at
+                .as_str()
+                .and_then(|text| DateTime::parse_from_rfc3339(text.trim()).ok())
+                .map(|at| at.with_timezone(&Utc))
+                .ok_or_else(|| ToolError::invalid("`at` must be an RFC 3339 time"))?;
+            if at <= now {
+                return Err(ToolError::invalid("`at` is in the past"));
+            }
+            if at > now + Duration::minutes(MAX_WAKEUP_MINUTES as i64) {
+                return Err(ToolError::invalid("`at` is more than a week away"));
+            }
+            at
+        }
+        (None, None) => {
+            return Err(ToolError::invalid("pass `delay_minutes` or `at`"));
+        }
+    };
+    let truncated = target
+        .with_second(0)
+        .and_then(|at| at.with_nanosecond(0))
+        .unwrap_or(target);
+    let rounded = if truncated < target {
+        truncated + Duration::minutes(1)
+    } else {
+        truncated
+    };
+    // The scheduler runs a once task only at a minute still ahead of it.
+    Ok(rounded.max(
+        now.with_second(0)
+            .and_then(|at| at.with_nanosecond(0))
+            .unwrap_or(now)
+            + Duration::minutes(1),
+    ))
+}
+
+fn first_words(text: &str, max_chars: usize) -> String {
+    let line = text.lines().next().unwrap_or_default().trim();
+    if line.chars().count() <= max_chars {
+        return line.to_string();
+    }
+    let cut: String = line.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{}…", cut.trim_end())
+}
+
+fn task_text(prefix: &str, task: &ScheduleTask) -> String {
+    let lead = if prefix.is_empty() {
+        String::new()
+    } else {
+        format!("{prefix} ")
+    };
+    let next = match task.next_run_at {
+        Some(at) => format!("next run {} UTC", at.format("%Y-%m-%d %H:%M")),
+        None if !task.enabled => "paused".into(),
+        None => "no further runs".into(),
+    };
+    format!(
+        "{lead}scheduled task {} \"{}\": {} ({}), {next}",
+        task.task_id,
+        task.name,
+        crate::schedules::describe(&task.schedule),
+        task.timezone,
+    )
+}
+
+fn task_json(task: &ScheduleTask) -> Value {
+    json!({
+        "scheduled_task_id": task.task_id,
+        "name": task.name,
+        "schedule": task.schedule,
+        "timezone": task.timezone,
+        "enabled": task.enabled,
+        "next_run_at": task.next_run_at,
+        "last_run": task.last_run,
+    })
+}
+
+/// One wait, in words an agent can act on.
+fn wait_text(wait: &ThreadWait) -> String {
+    match wait {
+        ThreadWait::PullRequest { repository, number } => {
+            format!("watching {repository}#{number}")
+        }
+        ThreadWait::Subagents { count: 1 } => "1 subagent still working".into(),
+        ThreadWait::Subagents { count } => format!("{count} subagents still working"),
+        ThreadWait::Task {
+            task_id,
+            task,
+            label,
+            ..
+        } => {
+            let kind = match task {
+                WaitTaskKind::Command => "background command",
+                WaitTaskKind::Monitor => "monitor",
+                WaitTaskKind::Agent => "background agent",
+                WaitTaskKind::Other => "background work",
+            };
+            match label {
+                Some(label) => format!("{kind} {task_id} ({label})"),
+                None => format!("{kind} {task_id}"),
+            }
+        }
+        ThreadWait::Wakeup { at, .. } => {
+            format!("a wake-up at {} UTC", at.format("%Y-%m-%d %H:%M"))
+        }
     }
 }
 
@@ -560,6 +1121,57 @@ mod tests {
 
     #[test]
     fn every_tool_has_a_schema_and_description() {
-        assert_eq!(TOOL_NAMES.len(), 7);
+        assert_eq!(TOOL_NAMES.len(), 13);
+        assert!(
+            SCHEDULE_TOOLS.iter().all(|name| TOOL_NAMES.contains(name)),
+            "every scheduler tool is a rein tool"
+        );
+        let defined: Vec<String> = schedule_tools().into_iter().map(|tool| tool.name).collect();
+        assert_eq!(defined, SCHEDULE_TOOLS);
+    }
+
+    fn at(text: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(text)
+            .expect("time")
+            .with_timezone(&Utc)
+    }
+
+    #[test]
+    fn a_wakeup_rounds_up_to_the_next_minute_and_never_lands_now() {
+        let now = at("2026-12-05T10:00:30Z");
+        assert_eq!(
+            wakeup_time(&json!({"delay_minutes": 5}), now).expect("delay"),
+            at("2026-12-05T10:06:00Z")
+        );
+        assert_eq!(
+            wakeup_time(&json!({"at": "2026-12-05T10:00:45Z"}), now).expect("soon"),
+            at("2026-12-05T10:01:00Z")
+        );
+        assert_eq!(
+            wakeup_time(&json!({"at": "2026-12-05T12:00:40+02:00"}), now).expect("offset"),
+            at("2026-12-05T10:01:00Z")
+        );
+        assert!(wakeup_time(&json!({"at": "2026-12-05T09:00:00Z"}), now).is_err());
+        assert!(wakeup_time(&json!({"delay_minutes": 0}), now).is_err());
+        assert!(wakeup_time(&json!({}), now).is_err());
+        assert!(
+            wakeup_time(
+                &json!({"delay_minutes": 5, "at": "2026-12-05T11:00:00Z"}),
+                now
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn wait_lists_are_trimmed_deduplicated_and_bounded() {
+        assert_eq!(
+            string_list(&json!({"t": [" a ", "a", "b"]}), "t").expect("list"),
+            vec!["a".to_string(), "b".to_string()]
+        );
+        assert!(string_list(&json!({"t": []}), "t").is_err());
+        assert!(string_list(&json!({"t": [""]}), "t").is_err());
+        let many: Vec<String> = (0..21).map(|index| index.to_string()).collect();
+        assert!(string_list(&json!({"t": many}), "t").is_err());
     }
 }

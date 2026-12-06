@@ -163,7 +163,8 @@
       "thinking": "Thinking",
       "searching": "Searching",
       "reading": "Reading",
-      "editing": "Editing"
+      "editing": "Editing",
+      "waiting": "Waiting · {{what}}"
     },
     "pinned": "Pinned",
     "settleTitle": "Settle {{title}}",

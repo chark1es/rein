@@ -280,6 +280,36 @@ pub enum HarnessEvent {
         /// Whether the daemon should arm auto-resume.
         auto_resume: bool,
     },
+    /// The provider started a turn by itself, with no prompt from rein.
+    ///
+    /// Claude Code does this when a background task it runs finishes, when a
+    /// Monitor reports a line, or when a `ScheduleWakeup` comes due. The
+    /// daemon opens a turn for it so its output is shown and its completion
+    /// settles like any other turn (ADR-078). Only an adapter that can tell a
+    /// provider-started turn apart from late output reports this.
+    ProviderTurnStarted,
+    /// A turn the provider started by itself ([`Self::ProviderTurnStarted`])
+    /// finished.
+    ///
+    /// Kept apart from [`Self::TurnCompleted`]: a prompt of rein's can be
+    /// queued in the provider behind such a turn, and this result must never
+    /// settle it.
+    ProviderTurnCompleted {
+        /// How it ended.
+        status: TurnStatus,
+        /// Final usage for the turn.
+        usage: Usage,
+    },
+    /// The harness's own background work for this session changed (ADR-078).
+    ///
+    /// Carries the full current set, not a delta: the daemon replaces what it
+    /// held. An adapter that runs no background work never sends it.
+    BackgroundWork {
+        /// Tasks the harness still runs for the session.
+        tasks: Vec<NativeBackgroundTask>,
+        /// When the harness will start a turn by itself, when it scheduled one.
+        wakeup_at: Option<DateTime<Utc>>,
+    },
     /// The turn finished.
     TurnCompleted {
         /// How it ended.
@@ -334,6 +364,17 @@ pub enum HarnessEvent {
         #[serde(default)]
         reset_at: Option<DateTime<Utc>>,
     },
+}
+
+/// One background task a harness runs for a session (ADR-078).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeBackgroundTask {
+    /// The harness's own task id.
+    pub task_id: String,
+    /// What kind of task it is.
+    pub kind: rein_protocol::WaitTaskKind,
+    /// The harness's description, when it gave one.
+    pub label: Option<String>,
 }
 
 /// Which part of a session's transport reported its death.

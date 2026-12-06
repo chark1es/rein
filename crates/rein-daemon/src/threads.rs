@@ -245,6 +245,17 @@ pub trait LinkFactsSource: Send + Sync {
     /// Working (T3 Code's `backgroundWorkHoldsCompletion`).
     fn is_watched(&self, thread_id: &ThreadId) -> bool;
 
+    /// The pull requests watched for the thread, as `owner/name` and number,
+    /// so a waiting thread can say what it waits on (ADR-078).
+    fn watched_pull_requests(&self, _thread_id: &ThreadId) -> Vec<(String, u32)> {
+        Vec::new()
+    }
+
+    /// Stops every watch the thread holds and saves that, for a person's Stop
+    /// on a thread that waits on its pull requests (ADR-078). Called outside
+    /// every record lock.
+    async fn stop_watching(&self, _thread_id: &ThreadId) {}
+
     /// Ends the thread's watches in memory, now.
     ///
     /// Called under the thread's record lock right after its `settled` event
@@ -253,6 +264,19 @@ pub trait LinkFactsSource: Send + Sync {
     /// caught by this, and none from before the settle survives it. The
     /// settle hook persists the change afterwards.
     fn end_watches(&self, _thread_id: &ThreadId) {}
+}
+
+/// One-shot wake-ups rein's scheduler will deliver into threads (ADR-078).
+///
+/// Read under a thread's record lock, so it must answer from memory and never
+/// wait on anything that can take that lock.
+pub trait WakeupSource: Send + Sync {
+    /// The thread's pending wake-ups: when, and the scheduled task that
+    /// delivers each, earliest first.
+    fn wakeups_for(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Vec<(DateTime<Utc>, rein_protocol::ScheduleTaskId)>;
 }
 
 /// How often the auto-settle sweep runs without a nudge (T3 Code sweeps every
@@ -836,6 +860,14 @@ struct Inner {
         std::sync::RwLock<Arc<crate::thread_lifecycle::ThreadLifecycleSettingsStore>>,
     /// Pull-request link facts for the sweep, installed once by the daemon.
     link_facts: std::sync::OnceLock<Arc<dyn LinkFactsSource>>,
+    /// Scheduled wake-ups, installed once by the daemon (ADR-078).
+    wakeups: std::sync::OnceLock<Arc<dyn WakeupSource>>,
+    /// How many working subagent children each parent has, by thread id, as
+    /// the last tick counted them.
+    working_children: std::sync::Mutex<HashMap<String, u32>>,
+    /// Threads whose wait the person ended with Stop, until the phone alert
+    /// reads it.
+    waits_stopped: std::sync::Mutex<HashSet<String>>,
     /// When the auto-settle sweep last ran.
     last_settlement_sweep: std::sync::Mutex<Option<DateTime<Utc>>>,
     /// Set when something the sweep reads changed (a turn ended, a setting
@@ -1517,6 +1549,10 @@ struct ThreadRecord {
     /// releases the turn for delivery.
     restored_parked: bool,
     closed: bool,
+    /// What the thread waits on after its turn (ADR-078): the harness's own
+    /// background work, the tasks the agent marked, and the waits last
+    /// worked out for the summary.
+    waits: crate::thread_waits::ThreadWaits,
 }
 
 struct ActiveTurn {
@@ -1581,6 +1617,14 @@ struct ActiveTurn {
     /// turn's report even when it names the same reset, so it must not consume
     /// the live generation's own first report.
     applied_limit_reset: Option<(u64, Option<DateTime<Utc>>)>,
+    /// The provider started this turn by itself (ADR-078): only a
+    /// `ProviderTurnCompleted` settles it.
+    provider: bool,
+    /// A turn the provider started by itself is running inside this one: the
+    /// provider took it up before this turn's prompt, which waits in the
+    /// provider behind it. Its output is shown here, and its result does not
+    /// settle this turn.
+    provider_inside: bool,
 }
 
 impl ActiveTurn {
@@ -1960,6 +2004,8 @@ fn is_held_lifecycle(event: &HarnessEvent) -> bool {
             | HarnessEvent::LimitHit { .. }
             | HarnessEvent::TurnCompleted { .. }
             | HarnessEvent::TransportClosed { .. }
+            | HarnessEvent::ProviderTurnStarted
+            | HarnessEvent::BackgroundWork { .. }
     )
 }
 
@@ -2738,6 +2784,9 @@ struct SummarySignature {
     /// stale.
     rewind: rein_protocol::RewindMethod,
     file_rewind: bool,
+    /// What the thread waits on (ADR-078): a wait that starts or ends while
+    /// the thread stays Working changes nothing else, and must still publish.
+    waits: Vec<rein_protocol::ThreadWait>,
 }
 
 impl SummarySignature {
@@ -2755,6 +2804,7 @@ impl SummarySignature {
             limit: summary.limit.clone(),
             rewind: summary.rewind,
             file_rewind: summary.file_rewind,
+            waits: summary.waits.clone(),
         }
     }
 }
@@ -3269,6 +3319,7 @@ impl ThreadRecord {
             queue_revision: self.queue_revision,
             active_turn_id: self.active.as_ref().map(|active| active.turn_id.clone()),
             steer: rein_harness::capabilities(self.meta.harness).steer,
+            waits: self.waits.current().to_vec(),
         }
     }
 
@@ -3487,6 +3538,8 @@ impl ThreadRecord {
             dispatch: Arc::clone(&dispatch),
             promoted: false,
             applied_limit_reset: None,
+            provider: false,
+            provider_inside: false,
         });
         self.last_turn_id = Some(turn_id);
         dispatch
@@ -4678,6 +4731,9 @@ impl ThreadManager {
                 ),
             )),
             link_facts: std::sync::OnceLock::new(),
+            wakeups: std::sync::OnceLock::new(),
+            working_children: std::sync::Mutex::new(HashMap::new()),
+            waits_stopped: std::sync::Mutex::new(HashSet::new()),
             last_settlement_sweep: std::sync::Mutex::new(None),
             settlement_sweep_requested: AtomicBool::new(false),
             pull_request_refresh: std::sync::Mutex::new(None),
@@ -4923,6 +4979,11 @@ impl ThreadManager {
     /// Names the source of pull-request link facts for the auto-settle sweep.
     pub fn set_link_facts_source(&self, source: Arc<dyn LinkFactsSource>) {
         let _ = self.inner.link_facts.set(source);
+    }
+
+    /// Installs the scheduler's wake-ups; later calls are ignored.
+    pub fn set_wakeup_source(&self, source: Arc<dyn WakeupSource>) {
+        let _ = self.inner.wakeups.set(source);
     }
 
     /// Adds a hook told whenever a thread settles (guest links, watches).
@@ -5223,6 +5284,60 @@ impl ThreadManager {
         let handle = self.inner.handle(thread_id).await.ok()?;
         let record = handle.lock().await;
         Some(record.summary(&self.inner.options.settings, self.now()))
+    }
+
+    /// Marks or clears background tasks the thread's agent waits on
+    /// (`background_wait`, ADR-078).
+    ///
+    /// A harness that reports its background tasks (Claude Code) can only
+    /// mark a task it reported; another harness's agent is taken at its word
+    /// and the mark ends at its deadline. Returns `None` when the thread does
+    /// not exist.
+    pub async fn mark_background_wait(
+        &self,
+        thread_id: &ThreadId,
+        task_ids: &[String],
+        waiting: bool,
+        label: Option<String>,
+        minutes: Option<u64>,
+    ) -> Option<crate::thread_waits::MarkOutcome> {
+        let handle = self.inner.handle(thread_id).await.ok()?;
+        let mut record = handle.lock().await;
+        let now = self.now();
+        let live = match &record.session {
+            SessionSlot::Live { generation, .. } => Some(*generation),
+            _ => None,
+        };
+        let reports =
+            record.meta.harness == HarnessKind::ClaudeCode || record.waits.reports_tasks(live);
+        let until = crate::thread_waits::mark_deadline(now, minutes);
+        let outcome = record
+            .waits
+            .mark(task_ids, waiting, label, until, live, reports);
+        if self.inner.compose_waits(&mut record, now) {
+            self.inner.request_settlement_sweep();
+        }
+        Some(outcome)
+    }
+
+    /// Whether the person ended the thread's wait with Stop since this was
+    /// last asked; asking clears it (the phone alert's read, ADR-078).
+    pub fn take_wait_stopped(&self, thread_id: &ThreadId) -> bool {
+        self.inner
+            .waits_stopped
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(thread_id.as_str())
+    }
+
+    /// What the thread waits on, as its summary last published it.
+    pub async fn thread_waits(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Option<Vec<rein_protocol::ThreadWait>> {
+        let handle = self.inner.handle(thread_id).await.ok()?;
+        let record = handle.lock().await;
+        Some(record.waits.current().to_vec())
     }
 
     /// How many user messages are waiting behind the running turn.
@@ -5873,6 +5988,7 @@ impl ThreadManager {
             branch: None,
             restored_parked: false,
             closed: false,
+            waits: crate::thread_waits::ThreadWaits::default(),
         };
         let dispatch = record.begin_turn_for_work(
             now,
@@ -6135,6 +6251,7 @@ impl ThreadManager {
             restored_parked: false,
             closed: false,
             switch_lock: Arc::new(Mutex::new(())),
+            waits: crate::thread_waits::ThreadWaits::default(),
         };
         let summary = record.summary(&self.inner.options.settings, now);
         wire.push(Event::ThreadUpserted(summary));
@@ -6645,6 +6762,7 @@ impl ThreadManager {
             branch: crate::fs::git::branch(std::path::Path::new(&meta.workspace_path)),
             restored_parked: false,
             closed: false,
+            waits: crate::thread_waits::ThreadWaits::default(),
         };
         let summary = record.summary(&self.inner.options.settings, self.now());
         // The tick snapshots handles without the emit lock, so a handle that is
@@ -8926,10 +9044,14 @@ impl ThreadManager {
     ///
     /// A thread whose previous turn is still running is refused rather than
     /// queued, so two scheduled runs can never overlap.
+    ///
+    /// `ceiling` caps the turn's permission mode like a queued message's
+    /// (a scheduled task's saved mode).
     pub async fn send_message_fresh(
         &self,
         thread_id: &ThreadId,
         text: String,
+        ceiling: Option<RuntimeMode>,
     ) -> Result<AcceptedMessage, ManagerError> {
         let handle = self.inner.handle(thread_id).await?;
         let detached = {
@@ -8962,7 +9084,7 @@ impl ThreadManager {
         {
             tracing::warn!(%thread_id, %error, "harness shutdown before a fresh scheduled run failed");
         }
-        self.send_automatic_message(thread_id, text, Vec::new(), None, None)
+        self.send_automatic_message(thread_id, text, Vec::new(), ceiling, None)
             .await
     }
 
@@ -9132,9 +9254,10 @@ impl ThreadManager {
         let (turn_id, dispatch) = {
             let record = handle.lock().await;
             let Some(active) = record.active.as_ref() else {
-                return Err(ManagerError::Conflict(format!(
-                    "thread {thread_id} has no running turn"
-                )));
+                // No turn runs, but the thread may be Waiting: Stop then ends
+                // what it can of the wait (ADR-078).
+                drop(record);
+                return self.stop_waiting(&handle, thread_id).await;
             };
             (active.turn_id.clone(), Arc::clone(&active.dispatch))
         };
@@ -9148,6 +9271,44 @@ impl ThreadManager {
             StopOutcome::AlreadyStopped => Ok(()),
             StopOutcome::AlreadySent => self.cancel_claimed_turn(handle, turn_id).await,
         }
+    }
+
+    /// Ends a waiting thread's wait, for a Stop with no turn running: the
+    /// agent's marks, the hold of the harness's own work, and its pull request
+    /// watches. A scheduled wake-up stays until it is deleted, and subagents
+    /// until they are stopped, so a thread waiting only on those still waits.
+    async fn stop_waiting(
+        &self,
+        handle: &ThreadHandle,
+        thread_id: &ThreadId,
+    ) -> Result<(), ManagerError> {
+        let watched = self
+            .inner
+            .link_facts
+            .get()
+            .is_some_and(|source| source.is_watched(thread_id));
+        let released = handle.lock().await.waits.release();
+        if !released && !watched {
+            return Err(ManagerError::Conflict(format!(
+                "thread {thread_id} has no running turn and nothing to stop waiting for"
+            )));
+        }
+        // Noted before the release is published, so the phone alert that the
+        // release would trigger knows the person ended the wait.
+        self.inner
+            .waits_stopped
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(thread_id.as_str().to_owned());
+        if watched && let Some(source) = self.inner.link_facts.get() {
+            source.stop_watching(thread_id).await;
+        }
+        let mut record = handle.lock().await;
+        let now = self.now();
+        if self.inner.compose_waits(&mut record, now) {
+            self.inner.request_settlement_sweep();
+        }
+        Ok(())
     }
 
     /// Sends the harness cancel for a turn whose prompt is on the wire.
@@ -12262,6 +12423,12 @@ impl Inner {
         }) {
             self.request_settlement_sweep();
         }
+        // The waits this commit publishes are worked out now, from every
+        // source, so a turn that ends right after scheduling a wake-up or
+        // watching a PR is published (and alerted) as waiting (ADR-078).
+        if self.compose_waits(record, self.now()) {
+            self.request_settlement_sweep();
+        }
         let summary = record.summary(&self.options.settings, self.now());
         wire.push(Event::ThreadUpserted(summary.clone()));
         // The signature is cached only after the append succeeds. A failed
@@ -12788,6 +12955,7 @@ impl Inner {
                 branch,
                 restored_parked: false,
                 closed: false,
+                waits: crate::thread_waits::ThreadWaits::default(),
             };
 
             // A claim written before a steer outlived the daemon. One the
@@ -12917,6 +13085,8 @@ impl Inner {
                     dispatch,
                     promoted: false,
                     applied_limit_reset: None,
+                    provider: false,
+                    provider_inside: false,
                 });
                 record.last_turn_id = Some(parked.turn_id);
                 record.restored_parked = true;
@@ -16130,8 +16300,10 @@ impl Inner {
             // length of a turn, waiting for a reply this pump's draining is what
             // unblocks. Only a completion needs it; every transport failure is
             // tagged where it happens.
-            let session_closed = matches!(&event, HarnessEvent::TurnCompleted { .. })
-                && health.as_ref().is_some_and(|health| health.is_closed());
+            let session_closed = matches!(
+                &event,
+                HarnessEvent::TurnCompleted { .. } | HarnessEvent::ProviderTurnCompleted { .. }
+            ) && health.as_ref().is_some_and(|health| health.is_closed());
             if session_closed && !completion_waited {
                 // A transport that closed under the turn can still report its
                 // exit (status, stderr and the provider's reset) on this
@@ -16168,7 +16340,10 @@ impl Inner {
                 pending.push_back(event);
                 continue;
             }
-            if matches!(&event, HarnessEvent::TurnCompleted { .. }) {
+            if matches!(
+                &event,
+                HarnessEvent::TurnCompleted { .. } | HarnessEvent::ProviderTurnCompleted { .. }
+            ) {
                 completion_waited = false;
             }
             let mut record = handle.lock().await;
@@ -16192,6 +16367,28 @@ impl Inner {
                 drop(record);
                 break;
             }
+            // A result of a turn the provider started by itself settles only
+            // that turn (ADR-078). When it ran inside a turn of rein's, whose
+            // prompt waits behind it in the provider, that turn goes on.
+            let event = match event {
+                HarnessEvent::ProviderTurnCompleted { status, usage } => {
+                    match record.active.as_mut() {
+                        Some(active) if active.provider => {
+                            HarnessEvent::TurnCompleted { status, usage }
+                        }
+                        Some(active) => {
+                            active.provider_inside = false;
+                            tracing::debug!(
+                                thread_id = %record.meta.thread_id,
+                                "a turn the provider started ended inside a turn of rein's"
+                            );
+                            continue;
+                        }
+                        None => continue,
+                    }
+                }
+                other => other,
+            };
             // A native fork's copy is over when its session reports
             // `SessionStarted`, or when a provider that never reports one starts
             // producing output: it can only answer after it has read the
@@ -16427,6 +16624,10 @@ impl Inner {
             // fails: nothing it collected can be its own then
             // (`RequeueReason::WriteFailed`).
             if record.active_turn_prompt_not_on_the_wire()
+                && !record
+                    .active
+                    .as_ref()
+                    .is_some_and(|active| active.provider_inside)
                 && matches!(
                     &event,
                     HarnessEvent::TextDelta { .. }
@@ -16570,6 +16771,66 @@ impl Inner {
                     // that turn still has to carry the journaled history. It is
                     // cleared only once the harness accepts the handoff prompt
                     // (see `Inner::deliver`).
+                }
+                HarnessEvent::ProviderTurnStarted => {
+                    // The provider started a turn by itself: a background task
+                    // it ran finished, a Monitor reported, or a wake-up came
+                    // due (ADR-078). Open a turn for it so its output is shown
+                    // and its completion settles like any other. A turn rein
+                    // already has open owns whatever arrives.
+                    if let Some(active) = record.active.as_mut() {
+                        // The provider took up its own turn before the prompt
+                        // of this one, which now waits behind it in the
+                        // provider. The provider's result will say it is its
+                        // own, so this turn is not settled by it.
+                        if !active.provider {
+                            active.provider_inside = true;
+                        }
+                    } else {
+                        let dispatch = record.begin_turn_for_work(
+                            now,
+                            UserInput {
+                                text: String::new(),
+                                attachments: Vec::new(),
+                            },
+                            None,
+                            None,
+                        );
+                        // Nothing is written for this turn: the provider holds
+                        // its prompt already, so the turn is on the wire and
+                        // accepted from the start.
+                        dispatch.claim();
+                        let attempt = dispatch.begin_write();
+                        dispatch.accept_write(attempt);
+                        dispatch.note_write_durable(attempt);
+                        if let Some(active) = record.active.as_mut() {
+                            active.saw_work = true;
+                            active.provider = true;
+                        }
+                        domain.extend([
+                            ThreadEvent::TurnQueued { at: now },
+                            ThreadEvent::TurnStarted { at: now },
+                        ]);
+                        wire.push(Event::TurnStarted {
+                            thread_id: thread_id.clone(),
+                            turn_id: dispatch.turn_id.clone(),
+                            started_at: now,
+                            harness: Some(record.meta.harness),
+                        });
+                    }
+                }
+                // Turned into a completion of the provider's own turn, or
+                // dropped, before this match.
+                HarnessEvent::ProviderTurnCompleted { .. } => {}
+                HarnessEvent::BackgroundWork { tasks, wakeup_at } => {
+                    // The harness's own background work, for this session only
+                    // (ADR-078). The tick works out the waits from it; doing it
+                    // here as well keeps a turn that ends right now from
+                    // reading as finished.
+                    record.waits.set_native(generation, tasks, wakeup_at);
+                    if self.compose_waits(&mut record, now) {
+                        self.request_settlement_sweep();
+                    }
                 }
                 HarnessEvent::NativeTurnId { turn_id } => {
                     // The provider's own name for this turn, kept so a fork can
@@ -18933,10 +19194,58 @@ impl Inner {
         }
     }
 
-    /// Works out which threads background work holds (ADR-056): a watched
-    /// pull request, or a subagent child that is itself working, at any
-    /// depth. Read one record lock at a time.
-    async fn background_work(&self, handles: &[ThreadHandle]) -> HashSet<String> {
+    /// The one place a thread's waits are worked out (ADR-078, extending
+    /// ADR-056's background work). Called under the record lock, from the tick
+    /// and from every commit, so the summary a commit publishes, its signature
+    /// and the alert decision that reads it all see the same waits.
+    ///
+    /// Every source is read here, synchronously: the PR watch registry, the
+    /// scheduler's wake-up snapshot, the agent's marks and the harness's own
+    /// work on the record, and the working children the tick counted. Returns
+    /// whether the thread was just released.
+    fn compose_waits(&self, record: &mut ThreadRecord, now: DateTime<Utc>) -> bool {
+        let thread_id = record.meta.thread_id.clone();
+        let live = match &record.session {
+            SessionSlot::Live { generation, .. } => Some(*generation),
+            _ => None,
+        };
+        let source = self.link_facts.get();
+        let pull_requests = source
+            .map(|source| source.watched_pull_requests(&thread_id))
+            .unwrap_or_default();
+        let watched = source.is_some_and(|source| source.is_watched(&thread_id));
+        let wakeups = self
+            .wakeups
+            .get()
+            .map(|wakeups| wakeups.wakeups_for(&thread_id))
+            .unwrap_or_default();
+        let mut waits = record.waits.own_waits(now, live, &pull_requests, &wakeups);
+        let children = self
+            .working_children
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(thread_id.as_str())
+            .copied()
+            .unwrap_or(0);
+        if children > 0 {
+            waits.push(rein_protocol::ThreadWait::Subagents { count: children });
+        }
+        // A settled thread waits on nothing: the person said it is done, and
+        // its watches are ending.
+        let settled = record.state.is_settled();
+        if settled {
+            waits.clear();
+        }
+        let held = !settled && (watched || !waits.is_empty());
+        record.waits.publish(waits);
+        record.state.set_background_work(held, now) && !held
+    }
+
+    /// Works out which threads wait on their own (a watch, a mark, the
+    /// harness's work, a wake-up) and which are held by a working subagent
+    /// child at any depth, and stores each parent's count of working children
+    /// for [`Self::compose_waits`]. Reads one record lock at a time.
+    async fn count_working_children(&self, handles: &[ThreadHandle]) {
         struct Node {
             id: String,
             parent: Option<String>,
@@ -18944,16 +19253,27 @@ impl Inner {
             held_working: bool,
         }
         let source = self.link_facts.get();
+        let now = self.now();
         let mut held: HashSet<String> = HashSet::new();
         let mut nodes = Vec::with_capacity(handles.len());
         for handle in handles {
-            let record = handle.lock().await;
+            let mut record = handle.lock().await;
             let id = record.meta.thread_id.as_str().to_owned();
-            // A settled thread's watches are ending (a restored watch waits
-            // for the first tick's settle hook); they hold nothing.
-            if !record.state.is_settled()
-                && source.is_some_and(|source| source.is_watched(&record.meta.thread_id))
-            {
+            let live = match &record.session {
+                SessionSlot::Live { generation, .. } => Some(*generation),
+                _ => None,
+            };
+            let pull_requests = source
+                .map(|source| source.watched_pull_requests(&record.meta.thread_id))
+                .unwrap_or_default();
+            let wakeups = self
+                .wakeups
+                .get()
+                .map(|wakeups| wakeups.wakeups_for(&record.meta.thread_id))
+                .unwrap_or_default();
+            let own = record.waits.own_waits(now, live, &pull_requests, &wakeups);
+            let watched = source.is_some_and(|source| source.is_watched(&record.meta.thread_id));
+            if !record.state.is_settled() && (watched || !own.is_empty()) {
                 held.insert(id.clone());
             }
             nodes.push(Node {
@@ -18967,28 +19287,42 @@ impl Inner {
                 id,
             });
         }
+        let working = |node: &Node, held: &HashSet<String>| {
+            if held.contains(&node.id) {
+                node.held_working
+            } else {
+                node.idle_working
+            }
+        };
         // A working child holds its parent; a child held by its own child or
         // watch is working too, so repeat until nothing changes (at most the
         // lineage depth).
         loop {
             let mut changed = false;
             for node in &nodes {
-                let Some(parent) = &node.parent else {
-                    continue;
-                };
-                let working = if held.contains(&node.id) {
-                    node.held_working
-                } else {
-                    node.idle_working
-                };
-                if working && held.insert(parent.clone()) {
+                if let Some(parent) = &node.parent
+                    && working(node, &held)
+                    && held.insert(parent.clone())
+                {
                     changed = true;
                 }
             }
             if !changed {
-                return held;
+                break;
             }
         }
+        let mut children: HashMap<String, u32> = HashMap::new();
+        for node in &nodes {
+            if let Some(parent) = &node.parent
+                && working(node, &held)
+            {
+                *children.entry(parent.clone()).or_default() += 1;
+            }
+        }
+        *self
+            .working_children
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = children;
     }
 
     async fn tick(self: &Arc<Self>) {
@@ -19011,18 +19345,16 @@ impl Inner {
         let after_restart = self
             .settle_hooks_after_restart
             .swap(false, Ordering::Relaxed);
-        let background = self.background_work(&handles).await;
+        self.count_working_children(&handles).await;
 
         for handle in handles {
             if self.closed.load(Ordering::Relaxed) {
                 return;
             }
             let mut record = handle.lock().await;
-            let held = background.contains(record.meta.thread_id.as_str());
-            // A watch or child that ended releases the thread: sweep now so
-            // a thread its last watch held settles promptly, not a minute
-            // later.
-            if record.state.set_background_work(held, self.now()) && !held {
+            // A wait that ended releases the thread: sweep now so a thread
+            // its last watch held settles promptly, not a minute later.
+            if self.compose_waits(&mut record, self.now()) {
                 self.request_settlement_sweep();
             }
             let summary = record.summary(&self.options.settings, self.now());

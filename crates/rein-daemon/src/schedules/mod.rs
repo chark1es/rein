@@ -210,6 +210,11 @@ struct Inner {
     /// Consecutive failed recordings per task, for the retry backoff.
     retries: Mutex<HashMap<ScheduleTaskId, u32>>,
     events: broadcast::Sender<ScheduleEvent>,
+    /// Every pending wake-up, by task: the thread it wakes and when (ADR-078).
+    ///
+    /// Kept beside `tasks` and updated from every change announcement, so a
+    /// thread's record lock can read it without waiting on `tasks`.
+    wakeups: Mutex<HashMap<ScheduleTaskId, (rein_protocol::ThreadId, DateTime<Utc>)>>,
     wake: Notify,
     closed: AtomicBool,
     runner: Mutex<Option<JoinHandle<()>>>,
@@ -312,6 +317,10 @@ impl ScheduleService {
                 started_threads.insert(task.task_id.clone(), thread_id);
             }
         }
+        let mut wakeups = HashMap::new();
+        for task in &stored {
+            note_wakeup(&mut wakeups, task);
+        }
         let tasks = stored
             .into_iter()
             .map(|task| (task.task_id.clone(), task))
@@ -330,6 +339,7 @@ impl ScheduleService {
                 pending: Mutex::new(HashMap::new()),
                 retries: Mutex::new(HashMap::new()),
                 events,
+                wakeups: Mutex::new(wakeups),
                 wake: Notify::new(),
                 closed: AtomicBool::new(false),
                 runner: Mutex::new(None),
@@ -407,7 +417,7 @@ impl ScheduleService {
             .lock()
             .await
             .insert(task.task_id.clone(), task.clone());
-        let _ = self.inner.events.send(ScheduleEvent::Upserted {
+        self.inner.announce(ScheduleEvent::Upserted {
             task: Box::new(task.clone()),
         });
         self.wake();
@@ -437,7 +447,7 @@ impl ScheduleService {
             .lock()
             .await
             .insert(task.task_id.clone(), task.clone());
-        let _ = self.inner.events.send(ScheduleEvent::Upserted {
+        self.inner.announce(ScheduleEvent::Upserted {
             task: Box::new(task.clone()),
         });
         self.wake();
@@ -454,7 +464,7 @@ impl ScheduleService {
         self.inner.started_threads.lock().await.remove(task_id);
         lock(&self.inner.pending).remove(task_id);
         lock(&self.inner.retries).remove(task_id);
-        let _ = self.inner.events.send(ScheduleEvent::Removed {
+        self.inner.announce(ScheduleEvent::Removed {
             task_id: task_id.clone(),
         });
         self.wake();
@@ -506,7 +516,7 @@ impl ScheduleService {
             .lock()
             .await
             .insert(task.task_id.clone(), task.clone());
-        let _ = self.inner.events.send(ScheduleEvent::Upserted {
+        self.inner.announce(ScheduleEvent::Upserted {
             task: Box::new(task.clone()),
         });
         self.wake();
@@ -544,7 +554,7 @@ impl ScheduleService {
             .lock()
             .await
             .insert(task.task_id.clone(), task.clone());
-        let _ = self.inner.events.send(ScheduleEvent::Upserted {
+        self.inner.announce(ScheduleEvent::Upserted {
             task: Box::new(task.clone()),
         });
         Ok((task.clone(), task.webhook_path))
@@ -567,7 +577,11 @@ impl ScheduleService {
                 "A webhook task only runs when its URL is called.".into(),
             ));
         }
-        if let Some(thread_id) = self.busy_thread(&task).await
+        // A run that continues its thread queues behind a turn that is still
+        // running there, so asking for one now never collides with it (an
+        // agent asking from inside that very turn included).
+        if !queues_behind_turn(&task)
+            && let Some(thread_id) = self.busy_thread(&task).await
             && self.inner.manager.thread_is_busy(&thread_id).await
         {
             return Err(ScheduleServiceError::Conflict(
@@ -805,6 +819,53 @@ impl ScheduleService {
         }
     }
 
+    /// Creates a task whose runs continue `thread_id` from the first run on
+    /// (ADR-078).
+    ///
+    /// This is how an agent schedules work into its own thread: a one-shot
+    /// wake-up, or a recurring task that reports back to the conversation that
+    /// asked for it. The destination must keep one thread.
+    pub async fn create_for_thread(
+        &self,
+        draft: ScheduleDraft,
+        thread_id: rein_protocol::ThreadId,
+    ) -> Result<ScheduleTask, ScheduleServiceError> {
+        if draft.destination == ScheduleDestination::NewThread {
+            return Err(ScheduleServiceError::Invalid(
+                "A task bound to a thread must continue that thread.".into(),
+            ));
+        }
+        let now = self.inner.clock.now();
+        let task_id = ScheduleTaskId::new_uuid_v7();
+        let mut task = self.prepare(task_id, draft, now, None)?;
+        task.thread_id = Some(thread_id);
+        self.inner.journal.upsert_schedule(&task).await?;
+        self.inner
+            .tasks
+            .lock()
+            .await
+            .insert(task.task_id.clone(), task.clone());
+        self.inner.announce(ScheduleEvent::Upserted {
+            task: Box::new(task.clone()),
+        });
+        self.wake();
+        Ok(task)
+    }
+
+    /// A thread's pending wake-ups, earliest first (ADR-078).
+    pub fn wakeups_for(
+        &self,
+        thread_id: &rein_protocol::ThreadId,
+    ) -> Vec<(DateTime<Utc>, ScheduleTaskId)> {
+        let mut wakeups: Vec<(DateTime<Utc>, ScheduleTaskId)> = lock(&self.inner.wakeups)
+            .iter()
+            .filter(|(_, (thread, _))| thread == thread_id)
+            .map(|(task_id, (_, at))| (*at, task_id.clone()))
+            .collect();
+        wakeups.sort();
+        wakeups
+    }
+
     /// Threads an enabled task continues, so worktree cleanup can keep them.
     pub async fn kept_threads(&self) -> HashSet<rein_protocol::ThreadId> {
         self.inner
@@ -918,8 +979,11 @@ impl ScheduleService {
         }
         // A previous run's thread may still be working even though this task
         // has no run in flight. Check it under the same admission so a webhook
-        // answer can say "skipped" instead of "accepted".
-        if let Some(thread_id) = self.busy_thread(&task).await
+        // answer can say "skipped" instead of "accepted". A wake-up queues
+        // behind the running turn instead: skipping would lose its one slot.
+        if !is_wakeup(&task)
+            && !(matches!(trigger, Trigger::Manual) && queues_behind_turn(&task))
+            && let Some(thread_id) = self.busy_thread(&task).await
             && self.inner.manager.thread_is_busy(&thread_id).await
         {
             lock(&self.inner.in_flight).remove(task_id);
@@ -931,7 +995,10 @@ impl ScheduleService {
         // and the write must not make the same slot run twice. The marker is
         // the slot's identity, so an edit to a different date, time or zone
         // arms a new slot and the repeated fall-back hour is still one slot.
-        if matches!(trigger, Trigger::Scheduled)
+        // A wake-up run by hand spends its one slot too: it already woke the
+        // thread, and its clock run must not wake it a second time.
+        let manual_wakeup = matches!(trigger, Trigger::Manual) && is_wakeup(&task);
+        if (matches!(trigger, Trigger::Scheduled) || manual_wakeup)
             && let Some(slot_id) = task.schedule.once_slot(&task.timezone)
         {
             if task.once_consumed_slot.as_deref() == Some(slot_id.as_str()) {
@@ -947,11 +1014,19 @@ impl ScheduleService {
                 if let Err(error) = self.inner.journal.upsert_schedule(&task).await {
                     tracing::warn!(task = %task_id, %error, "could not clear a spent once slot");
                 }
+                // The wake-up snapshot must drop it too, or its thread keeps
+                // waiting on a slot that will never run.
+                self.inner.announce(ScheduleEvent::Upserted {
+                    task: Box::new(task.clone()),
+                });
                 lock(&self.inner.in_flight).remove(task_id);
                 return Err(AdmissionError::StaleSlot);
             }
             let previous_slot = task.once_consumed_slot.replace(slot_id);
             let previous_consumed = std::mem::replace(&mut task.once_consumed, true);
+            if manual_wakeup {
+                task.next_run_at = None;
+            }
             task.updated_at = self.inner.clock.now();
             self.inner
                 .tasks
@@ -978,7 +1053,7 @@ impl ScheduleService {
                     .await
                     .insert(task_id.clone(), task.clone());
                 let _ = self.persist_task(&task).await;
-                let _ = self.inner.events.send(ScheduleEvent::Upserted {
+                self.inner.announce(ScheduleEvent::Upserted {
                     task: Box::new(task),
                 });
                 lock(&self.inner.in_flight).remove(task_id);
@@ -1012,7 +1087,9 @@ impl ScheduleService {
             Trigger::Scheduled => task.next_run_at,
             Trigger::Manual | Trigger::Webhook => None,
         };
-        if let Some(thread_id) = self.busy_thread(&task).await
+        if !is_wakeup(&task)
+            && !(matches!(trigger, Trigger::Manual) && queues_behind_turn(&task))
+            && let Some(thread_id) = self.busy_thread(&task).await
             && self.inner.manager.thread_is_busy(&thread_id).await
         {
             let run = ScheduleRun {
@@ -1120,7 +1197,13 @@ impl ScheduleService {
                     self.reconcile_thread(thread_id, task).await?;
                     self.inner
                         .manager
-                        .send_automatic_message(thread_id, prompt, Vec::new(), None, None)
+                        .send_automatic_message(
+                            thread_id,
+                            prompt,
+                            Vec::new(),
+                            Some(task.runtime_mode),
+                            None,
+                        )
                         .await
                         .map(|accepted| Some(accepted.thread_id))
                         .map_err(|error| error.to_string())
@@ -1138,7 +1221,7 @@ impl ScheduleService {
                     self.reconcile_thread(thread_id, task).await?;
                     self.inner
                         .manager
-                        .send_message_fresh(thread_id, prompt)
+                        .send_message_fresh(thread_id, prompt, Some(task.runtime_mode))
                         .await
                         .map(|accepted| Some(accepted.thread_id))
                         .map_err(|error| error.to_string())
@@ -1163,13 +1246,10 @@ impl ScheduleService {
         let Some(meta) = self.inner.manager.thread_meta(thread_id).await else {
             return Ok(());
         };
-        if meta.runtime_mode != task.runtime_mode {
-            self.inner
-                .manager
-                .set_thread_runtime_mode(thread_id, task.runtime_mode)
-                .await
-                .map_err(|error| error.to_string())?;
-        }
+        // The permission mode is left as the person set it on the thread: the
+        // run is capped by the task's mode instead (its ceiling), so it runs
+        // with the stricter of the two and a downgrade made after the task was
+        // saved always holds.
         if meta.model != task.model {
             self.inner
                 .manager
@@ -1383,7 +1463,7 @@ impl ScheduleService {
             let reason = format!("The run could not be saved: {error}");
             self.enqueue_retry(task_id.clone(), run, now, &reason, pausing);
             if !pausing {
-                let _ = self.inner.events.send(ScheduleEvent::Upserted {
+                self.inner.announce(ScheduleEvent::Upserted {
                     task: Box::new(task),
                 });
             }
@@ -1405,7 +1485,7 @@ impl ScheduleService {
             .lock()
             .await
             .insert(task.task_id.clone(), task.clone());
-        let _ = self.inner.events.send(ScheduleEvent::Upserted {
+        self.inner.announce(ScheduleEvent::Upserted {
             task: Box::new(task),
         });
         Ok(run)
@@ -1508,7 +1588,7 @@ impl ScheduleService {
                         .lock()
                         .await
                         .insert(task_id.clone(), live.clone());
-                    let _ = self.inner.events.send(ScheduleEvent::Upserted {
+                    self.inner.announce(ScheduleEvent::Upserted {
                         task: Box::new(live),
                     });
                 }
@@ -1600,7 +1680,7 @@ impl ScheduleService {
         if let Err(error) = self.inner.journal.upsert_schedule(&task).await {
             tracing::warn!(task = %task.task_id, %error, "could not persist the backoff");
         }
-        let _ = self.inner.events.send(ScheduleEvent::Upserted {
+        self.inner.announce(ScheduleEvent::Upserted {
             task: Box::new(task),
         });
         ScheduleServiceError::Internal(reason)
@@ -1918,6 +1998,71 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Whether a task's runs continue a thread it already has, so a run asked
+/// for while a turn is running there queues behind that turn.
+fn queues_behind_turn(task: &ScheduleTask) -> bool {
+    task.destination == ScheduleDestination::ContinueThread && task.thread_id.is_some()
+}
+
+/// Whether a task is a wake-up: an enabled once task that continues a thread
+/// it already has (ADR-078).
+///
+/// Its prompt queues behind a turn that is running when it comes due instead
+/// of skipping the slot, because a once task has no later slot to run in, and
+/// it holds its thread in Waiting until it runs.
+fn is_wakeup(task: &ScheduleTask) -> bool {
+    task.enabled
+        && matches!(task.schedule, ScheduleSpec::Once { .. })
+        && task.destination == ScheduleDestination::ContinueThread
+        && task.thread_id.is_some()
+}
+
+impl crate::threads::WakeupSource for ScheduleService {
+    fn wakeups_for(
+        &self,
+        thread_id: &rein_protocol::ThreadId,
+    ) -> Vec<(DateTime<Utc>, ScheduleTaskId)> {
+        ScheduleService::wakeups_for(self, thread_id)
+    }
+}
+
+impl Inner {
+    /// Records a task change in the wake-up snapshot, then announces it.
+    fn announce(&self, event: ScheduleEvent) {
+        {
+            let mut wakeups = lock(&self.wakeups);
+            match &event {
+                ScheduleEvent::Upserted { task } => note_wakeup(&mut wakeups, task),
+                ScheduleEvent::Removed { task_id } => {
+                    wakeups.remove(task_id);
+                }
+            }
+        }
+        let _ = self.events.send(event);
+    }
+}
+
+/// Puts a task's pending wake-up in the snapshot, or takes it out.
+fn note_wakeup(
+    wakeups: &mut HashMap<ScheduleTaskId, (rein_protocol::ThreadId, DateTime<Utc>)>,
+    task: &ScheduleTask,
+) {
+    // A once task whose slot was already spent (a crash after admission
+    // left its next run armed) wakes nothing.
+    match (
+        is_wakeup(task) && !task.once_consumed,
+        task.thread_id.clone(),
+        task.next_run_at,
+    ) {
+        (true, Some(thread_id), Some(at)) => {
+            wakeups.insert(task.task_id.clone(), (thread_id, at));
+        }
+        _ => {
+            wakeups.remove(&task.task_id);
+        }
+    }
 }
 
 #[cfg(test)]

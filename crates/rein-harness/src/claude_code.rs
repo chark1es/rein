@@ -6,7 +6,8 @@
 //!
 //! ```text
 //! claude -p --input-format stream-json --output-format stream-json \
-//!        --verbose --include-partial-messages [--model <m>] [--resume <id>] \
+//!        --verbose --include-partial-messages --replay-user-messages \
+//!        [--model <m>] [--resume <id>] \
 //!        [--mcp-config <0600 tempfile> --strict-mcp-config] \
 //!        [--permission-mode <m>] [--permission-prompt-tool <mcp tool>]
 //! ```
@@ -67,6 +68,7 @@ use crate::{
     SessionSpec, UserInput,
 };
 
+mod background;
 mod limit;
 pub(crate) mod process;
 mod protocol;
@@ -255,6 +257,10 @@ impl Harness for ClaudeCodeHarness {
                 "stream-json",
                 "--verbose",
                 "--include-partial-messages",
+                // The CLI echoes each prompt as it takes it up, which is how a
+                // turn of rein's is told from one Claude starts by itself
+                // (ADR-078).
+                "--replay-user-messages",
             ])
             .current_dir(&spec.workspace)
             .stdin(std::process::Stdio::piped())
@@ -322,6 +328,7 @@ impl Harness for ClaudeCodeHarness {
             shared.clone(),
             interrupt_requested.clone(),
             events_tx.clone(),
+            stdin_tx.downgrade(),
         );
         spawn_stderr_reader(stderr, stderr_ring.clone());
         let writer = spawn_stdin_writer(stdin, stdin_rx, events_tx.clone());
@@ -421,6 +428,9 @@ struct SharedState {
     /// arrives after the CLI is gone fails at once instead of waiting out its
     /// timeout.
     control_closed: bool,
+    /// How many prompts rein has written, so the stdout task can tell its
+    /// parser a turn of rein's is open before that turn's output arrives.
+    prompts_sent: u64,
 }
 
 impl SharedState {
@@ -436,6 +446,7 @@ impl SharedState {
             last_assistant_uuid: None,
             last_chain_uuid: None,
             control_closed: false,
+            prompts_sent: 0,
         }
     }
 }
@@ -616,6 +627,10 @@ impl ClaudeCodeSession {
             if let Some(prompt_id) = prompt_id.filter(|id| !id.trim().is_empty()) {
                 state.last_chain_uuid = Some(prompt_id.to_string());
             }
+            // Counted before the write: the reply can be on stdout before
+            // the write returns, and it must not read as a turn Claude
+            // started by itself.
+            state.prompts_sent = state.prompts_sent.wrapping_add(1);
         }
         self.write_frame(frame).await?;
         self.interrupt_requested.store(false, Ordering::SeqCst);
@@ -816,9 +831,13 @@ fn spawn_stdout_reader(
     shared: Arc<Mutex<SharedState>>,
     interrupt_requested: Arc<AtomicBool>,
     events_tx: mpsc::Sender<HarnessEvent>,
+    stdin: mpsc::WeakSender<Vec<u8>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut parser = ClaudeStreamParser::new();
+        let mut prompts_seen = 0u64;
+        let mut carry = InterruptCarry::default();
+        let mut reinterrupts = 0u64;
         let mut lines = BufReader::new(stdout).lines();
         'read: loop {
             let line = match lines.next_line().await {
@@ -835,7 +854,30 @@ fn spawn_stdout_reader(
                 }
             };
 
+            let prompts_sent = lock(&shared).prompts_sent;
+            if prompts_sent != prompts_seen {
+                prompts_seen = prompts_sent;
+                parser.note_prompt_sent();
+            }
+            let echoes_before = parser.prompt_turns_started();
             let mut events = parser.push_line(&line);
+            let prompt_turn_started = parser.prompt_turns_started() > echoes_before;
+            // A Stop that landed on a turn Claude started by itself, while a
+            // prompt of rein's waited behind it, was meant for that prompt:
+            // send it again as the prompt's turn starts.
+            if carry.on_prompt_turn(prompt_turn_started)
+                && let Some(sender) = stdin.upgrade()
+            {
+                reinterrupts += 1;
+                let frame = json!({
+                    "type": "control_request",
+                    "request_id": format!("rein-carried-interrupt-{reinterrupts}"),
+                    "request": { "subtype": "interrupt" }
+                });
+                if let Ok(bytes) = encode_frame(&frame) {
+                    let _ = sender.try_send(bytes);
+                }
+            }
             // A control reply is not a turn event; it answers the request that
             // is waiting in `send_control_request`.
             if let Some(reply) = parse_control_response(&line)
@@ -863,18 +905,7 @@ fn spawn_stdout_reader(
                 }
             }
 
-            let completed = events
-                .iter()
-                .any(|event| matches!(event, HarnessEvent::TurnCompleted { .. }));
-            if completed && interrupt_requested.swap(false, Ordering::SeqCst) {
-                for event in &mut events {
-                    if let HarnessEvent::TurnCompleted { status, .. } = event {
-                        // The CLI reports an interrupted turn as an error
-                        // result; the user's intent wins on the wire.
-                        *status = TurnStatus::Interrupted;
-                    }
-                }
-            }
+            carry.on_events(&mut events, &interrupt_requested, parser.queued_prompts());
 
             for event in events {
                 if events_tx.send(event).await.is_err() {
@@ -894,6 +925,56 @@ fn spawn_stdout_reader(
             state.pending_controls.clear();
         }
     })
+}
+
+/// What happens to a Stop when a turn's result arrives.
+///
+/// The CLI reports an interrupted turn as an error result; the person's Stop
+/// wins on the wire, so that result is reported as interrupted and the Stop is
+/// spent. One case keeps it: a turn Claude started by itself ended while a
+/// prompt of rein's waited behind it in the CLI. The daemon's Stop was for
+/// that prompt's turn (the turn it shows), so the Stop stays armed for that
+/// turn's result and the interrupt is sent again as that turn starts.
+#[derive(Debug, Default)]
+struct InterruptCarry {
+    /// The Stop was carried past a provider turn; interrupt the next turn of
+    /// rein's when it starts.
+    pending: bool,
+}
+
+impl InterruptCarry {
+    /// Applies a requested Stop to the results among `events`.
+    fn on_events(
+        &mut self,
+        events: &mut [HarnessEvent],
+        interrupt_requested: &AtomicBool,
+        queued_prompts: u32,
+    ) {
+        if !interrupt_requested.load(Ordering::SeqCst) {
+            return;
+        }
+        for event in events.iter_mut() {
+            match event {
+                HarnessEvent::ProviderTurnCompleted { status, .. } if queued_prompts > 0 => {
+                    // Interrupted, but the Stop belongs to the prompt behind it.
+                    *status = TurnStatus::Interrupted;
+                    self.pending = true;
+                }
+                HarnessEvent::TurnCompleted { status, .. }
+                | HarnessEvent::ProviderTurnCompleted { status, .. } => {
+                    *status = TurnStatus::Interrupted;
+                    interrupt_requested.store(false, Ordering::SeqCst);
+                    self.pending = false;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Whether to send the carried interrupt now: a turn of rein's started.
+    fn on_prompt_turn(&mut self, started: bool) -> bool {
+        started && std::mem::take(&mut self.pending)
+    }
 }
 
 fn spawn_stderr_reader(
@@ -1275,6 +1356,79 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_stop_on_a_provider_turn_with_a_prompt_behind_it_carries_to_that_prompt() {
+        let requested = AtomicBool::new(true);
+        let mut carry = InterruptCarry::default();
+        let mut events = vec![HarnessEvent::ProviderTurnCompleted {
+            status: TurnStatus::Failed,
+            usage: rein_protocol::Usage::default(),
+        }];
+        carry.on_events(&mut events, &requested, 1);
+        assert!(matches!(
+            events[0],
+            HarnessEvent::ProviderTurnCompleted {
+                status: TurnStatus::Interrupted,
+                ..
+            }
+        ));
+        assert!(requested.load(Ordering::SeqCst), "the Stop stays armed");
+        assert!(!carry.on_prompt_turn(false));
+        assert!(
+            carry.on_prompt_turn(true),
+            "sent again as the prompt's turn starts"
+        );
+        assert!(!carry.on_prompt_turn(true), "once");
+
+        let mut events = vec![HarnessEvent::TurnCompleted {
+            status: TurnStatus::Failed,
+            usage: rein_protocol::Usage::default(),
+        }];
+        carry.on_events(&mut events, &requested, 0);
+        assert!(matches!(
+            events[0],
+            HarnessEvent::TurnCompleted {
+                status: TurnStatus::Interrupted,
+                ..
+            }
+        ));
+        assert!(
+            !requested.load(Ordering::SeqCst),
+            "spent on the prompt's result"
+        );
+    }
+
+    #[test]
+    fn a_stop_on_a_lone_provider_turn_is_spent_there() {
+        let requested = AtomicBool::new(true);
+        let mut carry = InterruptCarry::default();
+        let mut events = vec![HarnessEvent::ProviderTurnCompleted {
+            status: TurnStatus::Failed,
+            usage: rein_protocol::Usage::default(),
+        }];
+        carry.on_events(&mut events, &requested, 0);
+        assert!(!requested.load(Ordering::SeqCst));
+        assert!(!carry.on_prompt_turn(true));
+    }
+
+    #[test]
+    fn no_stop_leaves_results_alone() {
+        let requested = AtomicBool::new(false);
+        let mut carry = InterruptCarry::default();
+        let mut events = vec![HarnessEvent::TurnCompleted {
+            status: TurnStatus::Completed,
+            usage: rein_protocol::Usage::default(),
+        }];
+        carry.on_events(&mut events, &requested, 0);
+        assert!(matches!(
+            events[0],
+            HarnessEvent::TurnCompleted {
+                status: TurnStatus::Completed,
+                ..
+            }
+        ));
+    }
     use super::*;
     use rein_protocol::AttachmentId;
 
