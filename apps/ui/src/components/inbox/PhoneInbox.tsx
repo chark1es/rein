@@ -1,13 +1,12 @@
 import {
   ChevronDownIcon,
   FolderPlusIcon,
-  LaptopIcon,
   MessageSquareDashedIcon,
-  PlusIcon,
   SquarePenIcon,
 } from "lucide-react";
 import { useEffect, useMemo } from "react";
 import { useTranslation } from "react-i18next";
+import { NoComputer } from "@/components/inbox/NoComputer";
 import { ThreadRows, ThreadSections } from "@/components/inbox/ThreadSections";
 import { PhoneLargeTitle } from "@/components/shell/PhoneNav";
 import { LoadingState } from "@/components/ui/skeleton";
@@ -23,36 +22,8 @@ import { useInboxNow } from "@/hooks/use-now";
 import { monogram } from "@/lib/grouping";
 import { formatNumber } from "@/lib/i18n";
 import { inboxForState, needsAttention, routeThreadId, shelfRows } from "@/lib/inbox";
-import { ADD_COMPUTER_ROUTE } from "@/lib/router";
-import { getClient, navigate, openNewThread, toggleProject, useApp } from "@/lib/store/appStore";
+import { getClient, openNewThread, toggleProject, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
-
-/**
- * The phone's home with no computer to connect to (ADR-083). It is the whole
- * first run, as in T3 Code: no wizard, no error, one way forward.
- */
-function NoComputer() {
-  const { t } = useTranslation("sidebar");
-  return (
-    <section className="q-home-empty" aria-labelledby="no-computer-title">
-      <span className="q-home-empty-ic" aria-hidden>
-        <LaptopIcon className="q-icon s20" strokeWidth={1.5} />
-      </span>
-      <h2 id="no-computer-title" className="q-home-empty-title">
-        {t("noComputer.title")}
-      </h2>
-      <p className="q-home-empty-body">{t("noComputer.body")}</p>
-      <button
-        type="button"
-        className="q-btn primary lg q-home-empty-act"
-        onClick={() => navigate(ADD_COMPUTER_ROUTE)}
-      >
-        <PlusIcon className="q-icon" strokeWidth={1.75} aria-hidden />
-        {t("noComputer.add")}
-      </button>
-    </section>
-  );
-}
 
 /**
  * One quiet line under the title while the connection is not up, as T3's

@@ -1,0 +1,72 @@
+// @vitest-environment jsdom
+import { cleanup, render, screen } from "@testing-library/react";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+
+import { installPopupStubs } from "@/test/popups";
+
+// Nothing answers: a phone with no computer has no daemon to ask.
+vi.mock("@/lib/store/appStore", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/store/appStore")>();
+  return {
+    ...actual,
+    getClient: () =>
+      new Proxy(
+        { request: () => new Promise(() => {}) },
+        {
+          get: (target, key) =>
+            key in target ? target[key as keyof typeof target] : () => () => {},
+        },
+      ),
+  };
+});
+
+import { LiveHostsForm } from "@/features/remote/SettingsRemote";
+import "@/lib/i18n";
+import { getState, store } from "@/lib/store/appStore";
+import { AppShell } from "./AppShell";
+import { OfflineBanner } from "./OfflineBanner";
+
+const initial = getState();
+
+/** A phone app with nothing to connect to; the client never dialed. */
+function noComputer(): void {
+  store.setState({
+    ...getState(),
+    noComputer: true,
+    loadingThreads: false,
+    connection: { ...getState().connection, status: "offline", attempt: 0, error: null },
+    ui: { ...getState().ui, route: { kind: "inbox" } },
+  });
+}
+
+beforeAll(installPopupStubs);
+afterEach(() => {
+  cleanup();
+  store.setState(initial);
+});
+
+describe("a phone with no computer (ADR-083)", () => {
+  it("shows the empty state in the wide layout too (rotated phone, tablet)", () => {
+    // The popup stubs answer every media query with false: wider than 639px.
+    expect(window.matchMedia("(max-width: 639px)").matches).toBe(false);
+    noComputer();
+    render(<AppShell />);
+    expect(screen.getByRole("heading", { name: "No computer connected" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Add a computer" })).toBeTruthy();
+  });
+
+  it("is not reported as offline", () => {
+    noComputer();
+    const { container } = render(<OfflineBanner />);
+    expect(container.textContent).toBe("");
+    expect(screen.queryByRole("button", { name: "Reconnect" })).toBeNull();
+  });
+
+  it("reads as a quiet line in Settings → Hosts, not a red Offline", () => {
+    noComputer();
+    render(<LiveHostsForm />);
+    const line = screen.getByText("No computer connected");
+    expect(line.className).toContain("q-muted");
+    expect(screen.queryByText("Offline")).toBeNull();
+  });
+});
