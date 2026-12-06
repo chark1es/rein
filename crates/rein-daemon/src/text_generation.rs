@@ -3090,7 +3090,7 @@ mod tests {
             .with_file_keys()
             .expect("file keys")
             .with_agent_install(HarnessKind::ClaudeCode, &script);
-        // The default follows the thread's agent (ADR-072); Off is a choice
+        // The default follows the thread's agent (ADR-077); Off is a choice
         // the person makes, and once made it starts nothing.
         assert!(service.source_control_enabled().await);
         assert_eq!(

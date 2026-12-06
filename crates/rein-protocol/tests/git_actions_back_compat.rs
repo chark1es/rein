@@ -112,7 +112,7 @@ fn a_client_that_names_the_commit_and_pr_mode_still_turns_it_off() {
 
 /// A settings file from before the Commit & PR mode follows the thread's
 /// coding agent, the same default titles use, so the git button commits in
-/// one click out of the box (ADR-072).
+/// one click out of the box (ADR-077).
 #[test]
 fn an_older_text_generation_settings_file_follows_the_threads_agent() {
     let settings: TextGenerationSettings = serde_json::from_str(

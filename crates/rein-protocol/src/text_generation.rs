@@ -245,7 +245,7 @@ pub enum SourceControlModelMode {
     Off,
     /// Run an installed coding-agent CLI once. The default, with the thread's
     /// own agent, as for titles: the git button commits in one click out of
-    /// the box (ADR-072).
+    /// the box (ADR-077).
     #[default]
     CodingAgent,
     /// Call a configured text generator.
