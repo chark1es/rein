@@ -74,8 +74,8 @@ pub use codex::{
 pub use fake::{
     EventInjector, FAKE_CONTEXT_WINDOW, FakeAccountLimits, FakeHarness, FakeModels, FakeSession,
     Gate, InterruptCount, McpInjection, RewindSpecs, SendCount, SentPrompts, SessionCount,
-    SessionEfforts, SessionMcp, SessionModels, SessionSettings, SessionStarts, SettingChange,
-    StartSpec, SteerCount, test_spec,
+    SessionEfforts, SessionInstructions, SessionMcp, SessionModels, SessionSettings, SessionStarts,
+    SettingChange, StartSpec, SteerCount, test_spec,
 };
 pub use homes::{HomeError, harness_home, home_variable, resolve_home};
 pub use opencode::{
@@ -198,6 +198,16 @@ pub struct SessionSpec {
     /// turns (Codex) restores that configuration on a resumed conversation
     /// only when this is set. A fresh session ignores it.
     pub effort_named: bool,
+    /// Text the harness should keep as session-level instructions, beside
+    /// its own system prompt, when it has such a channel
+    /// ([`HarnessCapabilities::session_instructions`]).
+    ///
+    /// rein's memory block (ADR-087) is the only writer. It is untrusted data
+    /// framed as such, never a command, and an adapter must not put it in
+    /// argv: Claude Code reads it from a `0600` temp file. An adapter without
+    /// the channel ignores it; the daemon then sends the block with the first
+    /// prompt instead.
+    pub session_instructions: Option<String>,
 }
 
 /// One message from the user or daemon to the harness.
@@ -725,6 +735,17 @@ pub trait HarnessSession: Send {
         self.send(input).await
     }
 
+    /// Whether this session's harness received
+    /// [`SessionSpec::session_instructions`].
+    ///
+    /// An adapter that could not hand them over (Claude Code's instructions
+    /// file could not be written) starts anyway and answers `false`, so the
+    /// daemon counts a failed injection and sends the block with the first
+    /// prompt instead. Adapters without the channel keep the default.
+    fn session_instructions_applied(&self) -> bool {
+        false
+    }
+
     /// What the prompt just accepted means to the provider's own history.
     ///
     /// The daemon records this beside the turn so a later rewind can name the
@@ -907,6 +928,9 @@ pub struct HarnessCapabilities {
     /// The adapter can take a user message into the turn that is already
     /// running, without starting a new turn.
     pub steer: bool,
+    /// The adapter delivers [`SessionSpec::session_instructions`] through the
+    /// harness's own session instructions (ADR-087).
+    pub session_instructions: bool,
 }
 
 /// What one harness adapter can do beyond the common trait.
@@ -932,6 +956,12 @@ pub fn capabilities(kind: HarnessKind) -> HarnessCapabilities {
         // follow-up, so Claude advertises no steer. OpenCode's HTTP prompt
         // starts a queued message and ACP has one prompt at a time.
         steer: matches!(kind, HarnessKind::Codex),
+        // Claude Code appends a file to its system prompt
+        // (`--append-system-prompt-file`, checked against 2.1.333). Codex's
+        // `developer_instructions` and OpenCode's prompt `system` field are
+        // Phase 3; ACP has no such channel. Everyone else gets the memory
+        // block in front of the prompt.
+        session_instructions: matches!(kind, HarnessKind::ClaudeCode),
     }
 }
 

@@ -106,7 +106,8 @@
       "autoSettleNever": "このスレッドを自動整理しない",
       "autoSettleFollow": "このスレッドを設定どおり自動整理する",
       "snooze": "スヌーズ：{{choice}}",
-      "snoozeCustom": "スヌーズ：カスタム…"
+      "snoozeCustom": "スヌーズ：カスタム…",
+      "memory": "メモリ"
     },
     "footer": {
       "move": "選択",

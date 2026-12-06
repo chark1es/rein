@@ -36,7 +36,8 @@
       "forges": "Forjas",
       "labs": "Labs",
       "account": "Cuenta y relay",
-      "access": "Compartir y acceso"
+      "access": "Compartir y acceso",
+      "memory": "Memoria"
     },
     "addMcp": "Añadir servidor MCP",
     "mcpServers": "Servidores MCP",

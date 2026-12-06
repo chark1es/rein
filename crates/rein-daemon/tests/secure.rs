@@ -2957,3 +2957,39 @@ async fn a_view_only_device_never_sees_a_webhook_path() {
     client.close().await;
     daemon.stop().await;
 }
+
+#[tokio::test]
+async fn saving_memory_settings_answers_with_the_devices_own_reach() {
+    // A view + admin device may change settings but not memories: the view
+    // a save returns says so, as `GetSettings` does.
+    let identity = device_identity();
+    let key = identity.public().noise_public;
+    let service = Arc::new(secure(
+        SecureOptions::new(device_identity()).with_policy(PairingPolicy::new([key])),
+    ));
+    let devices = Arc::new(DeviceRegistry::in_memory());
+    devices
+        .insert_scoped("settings", key, vec![PairScope::View, PairScope::Admin])
+        .expect("persist");
+    let daemon = boot_with(Arc::clone(&service), devices).await;
+    let mut client = SecureClient::connect(&daemon, identity, None).await;
+    client.hello().await;
+    let saved = client
+        .request(ClientRequest::Memory {
+            request: rein_protocol::MemoryRequest::SetSettings {
+                update: rein_protocol::MemorySettingsUpdate {
+                    enabled: Some(true),
+                    ..rein_protocol::MemorySettingsUpdate::default()
+                },
+            },
+        })
+        .await
+        .expect("admin may change memory settings");
+    let ResponseBody::MemorySettings { settings } = saved else {
+        panic!("{saved:?}");
+    };
+    assert!(settings.editable);
+    assert!(!settings.can_write, "no approve scope: {settings:?}");
+    client.close().await;
+    daemon.stop().await;
+}

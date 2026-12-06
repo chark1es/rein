@@ -38,6 +38,8 @@ the calling thread and accept no thread id:
 | `unwatch_pull_request` | Stops the watch; the link stays. |
 | `thread_status` | The thread's state and how many messages wait behind the running turn. |
 | `list_forge_pull_requests` | Open, mine or review-requested PRs in the workspace repository. |
+| `memory_search`, `memory_get`, `memory_list`, `memory_context` | Read rein's memory in the thread's own scopes: personal, its project, the thread (and its parents), this machine. Listed only while Settings → Labs → Memory is on ([memory.md](memory.md)). |
+| `memory_remember`, `memory_update`, `memory_forget`, `memory_feedback` | Save, correct, archive or rate a memory. Update, forget and feedback take the `revision` the agent read; a parent thread's notes can be read but not changed. Personal notes and changes to the person's own or pinned notes become suggestions they review (ADR-088). |
 
 `link_pull_request` names a repository only when the workspace has more than one forge remote;
 otherwise it uses the one remote. A failed forge read is reported as exactly that, never cached as
@@ -190,6 +192,8 @@ never spends a rate-limit hit.
 | `list_providers` | read (harnesses, models recent threads used, proxy models) |
 | `start_thread` | supervised, full |
 | `send_thread_message` | supervised, full |
+| `memory_search`, `memory_get`, `memory_list`, `memory_context` | read; personal memory plus the registered project named by `project_id`, while Labs → Memory is on |
+| `memory_remember` | supervised, full; always saved as a suggestion the person accepts or rejects |
 
 `start_thread` needs a project id or an absolute workspace, plus a harness and a model from
 `list_providers`. It never creates a worktree. A thread it starts cannot run with more permission

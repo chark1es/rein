@@ -18,6 +18,7 @@ const SURFACES: Record<string, string> = {
   issues: "issues",
   settings: "settings",
   pairing: "pairing",
+  memory: "memory",
   add: "add",
 };
 

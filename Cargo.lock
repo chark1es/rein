@@ -3449,6 +3449,7 @@ dependencies = [
  "rein-forge",
  "rein-harness",
  "rein-mcp",
+ "rein-memory",
  "rein-meter",
  "rein-protocol",
  "rein-proxy",
@@ -3546,6 +3547,23 @@ dependencies = [
  "tokio",
  "tokio-util",
  "toml",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "rein-memory"
+version = "2.2.0"
+dependencies = [
+ "blake3",
+ "chrono",
+ "rein-protocol",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
  "tracing",
  "uuid",
 ]

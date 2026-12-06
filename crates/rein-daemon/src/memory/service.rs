@@ -1,0 +1,2024 @@
+//! The daemon's memory service (ADR-085).
+//!
+//! It owns `memory.db` and `memory-settings.json`, decides every caller's
+//! scope, applies the write rules (who may change what), hands memory to turns
+//! and runs retention. Clients and agents never name another thread's or
+//! project's scope id: the daemon maps a thread to the scopes it may see.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, Utc};
+use rein_memory::project::{ProjectIdentity, Unresolved};
+use rein_memory::retrieve::{Ranked, assemble, search};
+use rein_memory::store::{
+    Change, DeleteScope, Feedback, InjectionRecord, NewMemory, Review, WriteAuthority, WriteOutcome,
+};
+use rein_memory::{Access, Actor, MemoryError, MemoryStore, ScopeSet};
+use rein_protocol::{
+    HarnessKind, HostId, Memory, MemoryCategory, MemoryChangeReason, MemoryDeleteScope,
+    MemoryDelivery, MemoryDraft, MemoryExport, MemoryExportRevision, MemoryFilter, MemoryId,
+    MemoryInjection, MemoryOrigin, MemoryPage, MemoryPatch, MemoryProject, MemoryProposal,
+    MemoryReviewDecision, MemoryRevision, MemoryScopeInput, MemoryScopeKind, MemorySettingsUpdate,
+    MemorySettingsView, MemoryStats, MemoryStatus, MemoryThreadView, MemoryVerification,
+    ProtoError, ProtoErrorCode, ThreadId, ThreadSection, TurnId,
+};
+use tokio::sync::{Notify, broadcast};
+use tokio::task::JoinHandle;
+
+use super::inject::{
+    MEMORY_DEADLINE, MemoryContextRequest, MemoryContextSource, PreparedEntry, PreparedMemory,
+};
+use super::scope::{ProjectResolver, RESOLVE_WAIT};
+use super::settings::MemorySettingsStore;
+use crate::projects::ProjectService;
+use crate::threads::ThreadManager;
+
+/// The database file inside the data directory.
+pub const DB_FILE: &str = "memory.db";
+
+/// Agent writes allowed per thread per window.
+pub const AGENT_WRITES_PER_HOUR: usize = 30;
+const AGENT_WRITE_WINDOW: Duration = Duration::from_secs(3600);
+
+/// How often retention runs.
+const RETENTION_INTERVAL: Duration = Duration::from_secs(3600);
+/// How long after start retention first runs.
+const RETENTION_FIRST_RUN: Duration = Duration::from_secs(60);
+
+/// One change for the protocol forwarder.
+#[derive(Clone, Debug)]
+pub struct MemoryEvent {
+    /// Changed memories.
+    pub ids: Vec<MemoryId>,
+    /// What happened.
+    pub reason: MemoryChangeReason,
+    /// The thread involved.
+    pub thread_id: Option<ThreadId>,
+}
+
+/// Who an agent caller is and what it may reach.
+#[derive(Clone, Debug)]
+pub struct AgentContext {
+    /// The calling thread.
+    pub thread_id: ThreadId,
+    /// Its harness.
+    pub harness: HarnessKind,
+    /// Its project, resolved: a thread whose project is not known has no
+    /// context at all.
+    pub project: Arc<ProjectIdentity>,
+    /// What it may read: its own and its ancestors' working memory, its
+    /// project, its machine and personal memory.
+    pub access: Access,
+    /// What it may change: its own thread's working memory (never an
+    /// ancestor's), its project, its machine, and personal memory as
+    /// suggestions. Enforced by the store inside the write transaction.
+    pub write: ScopeSet,
+}
+
+impl AgentContext {
+    /// Its project key.
+    pub fn project_key(&self) -> &str {
+        &self.project.key
+    }
+
+    fn authority(&self) -> WriteAuthority {
+        WriteAuthority {
+            actor: Actor::Agent {
+                harness: self.harness,
+                thread_id: self.thread_id.clone(),
+            },
+            read: self.access.clone(),
+            write: self.write.clone(),
+            thread_id: Some(self.thread_id.clone()),
+            suggest_only: false,
+        }
+    }
+}
+
+/// An outside OAuth agent's reach.
+#[derive(Clone, Debug)]
+pub struct OutsideContext {
+    /// The client's registered name.
+    pub client: String,
+    /// The project it named, resolved.
+    pub project_key: Option<String>,
+    /// What it may read.
+    pub access: Access,
+}
+
+/// One thread's live memory session key and the (memory, revision) pairs it
+/// received.
+type SessionSent = (String, HashSet<(MemoryId, u32)>);
+
+/// A test hook run inside a pre-send check.
+type CheckHook = Box<dyn FnOnce(&MemoryService) + Send>;
+
+#[derive(Default)]
+struct Counters {
+    injected: AtomicU64,
+    /// Retrievals (and project resolutions for them or a tool call) that
+    /// missed their deadline.
+    timeouts: AtomicU64,
+    /// Pre-send checks that missed their own deadline.
+    check_timeouts: AtomicU64,
+    failures: AtomicU64,
+    last_error: Mutex<Option<(String, DateTime<Utc>)>>,
+}
+
+/// The memory service.
+pub struct MemoryService {
+    store: MemoryStore,
+    settings: MemorySettingsStore,
+    manager: Arc<ThreadManager>,
+    projects: Option<Arc<ProjectService>>,
+    host: HostId,
+    host_label: String,
+    resolver: Arc<ProjectResolver>,
+    events: broadcast::Sender<MemoryEvent>,
+    /// Per thread: the live session key and what it received.
+    sessions: Mutex<HashMap<ThreadId, SessionSent>>,
+    counters: Counters,
+    rate: Mutex<HashMap<ThreadId, VecDeque<Instant>>>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+    /// Moves on whenever the settings file changes. Everything in
+    /// `memory.db` (a delete, an archive, a thread or project switch, an
+    /// agent's write, retention) moves the store's own generation as it
+    /// commits; a block prepared under an older pair is not sent.
+    epoch: AtomicU64,
+    closed: AtomicBool,
+    wake: Notify,
+    /// Test hook: retrieval sleeps this long first. Production never sets it.
+    test_delay: Mutex<Option<Duration>>,
+    /// Test hook: retrieval fails. Production never sets it.
+    test_fail: AtomicBool,
+    /// Test hook: memory is turned off right after the next block is read,
+    /// before it is handed back. Production never sets it.
+    test_off_after_prepare: AtomicBool,
+    /// Test hook: runs right after the next block is read, before it is
+    /// handed back. Production never sets it.
+    test_after_prepare: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Test hook: memory is turned off when the next prompt asks for its
+    /// block, after a fresh session took its native instructions.
+    /// Production never sets it.
+    test_off_before_prompt: AtomicBool,
+    /// The turn's memory budget and the pre-send check's, in milliseconds:
+    /// [`MEMORY_DEADLINE`] unless a test widened it.
+    budget_ms: AtomicU64,
+    /// Test hook: runs inside the next pre-send check of a prompt's block,
+    /// while its git probe is answering. Production never sets it.
+    test_during_prompt_check: Mutex<Option<CheckHook>>,
+}
+
+/// The "memory is off" refusal.
+pub fn memory_off() -> ProtoError {
+    ProtoError::new(
+        ProtoErrorCode::Unsupported,
+        "Memory is off on this machine",
+        "Turn it on in Settings → Labs → Memory.",
+    )
+}
+
+/// Maps a store error to the protocol.
+pub fn proto(error: MemoryError) -> ProtoError {
+    let code = match &error {
+        MemoryError::Invalid(_) | MemoryError::Secret(_) => ProtoErrorCode::InvalidRequest,
+        MemoryError::NotFound(_) => ProtoErrorCode::NotFound,
+        MemoryError::Conflict(_) => ProtoErrorCode::Conflict,
+        MemoryError::Forbidden(_) => ProtoErrorCode::Forbidden,
+        MemoryError::Store(_) => ProtoErrorCode::Internal,
+    };
+    ProtoError::plain(code, error.to_string())
+}
+
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn truncate_chars(value: &str, max: usize) -> String {
+    if value.chars().count() <= max {
+        return value.to_owned();
+    }
+    let mut out: String = value.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+impl MemoryService {
+    /// Opens `memory.db` and the settings file.
+    pub async fn open(
+        data_dir: &Path,
+        manager: Arc<ThreadManager>,
+        projects: Option<Arc<ProjectService>>,
+        host: HostId,
+        host_label: String,
+    ) -> Result<Self, MemoryError> {
+        let store = MemoryStore::open(data_dir.join(DB_FILE)).await?;
+        let settings = MemorySettingsStore::open(data_dir);
+        let resolver = Arc::new(ProjectResolver::new(
+            host.as_str().to_owned(),
+            store.clone(),
+        ));
+        let (events, _) = broadcast::channel(256);
+        Ok(Self {
+            store,
+            settings,
+            manager,
+            projects,
+            host,
+            host_label,
+            resolver,
+            events,
+            sessions: Mutex::new(HashMap::new()),
+            counters: Counters::default(),
+            rate: Mutex::new(HashMap::new()),
+            worker: Mutex::new(None),
+            epoch: AtomicU64::new(0),
+            closed: AtomicBool::new(false),
+            wake: Notify::new(),
+            test_delay: Mutex::new(None),
+            test_fail: AtomicBool::new(false),
+            test_off_after_prepare: AtomicBool::new(false),
+            test_after_prepare: Mutex::new(None),
+            test_off_before_prompt: AtomicBool::new(false),
+            test_during_prompt_check: Mutex::new(None),
+            budget_ms: AtomicU64::new(millis(MEMORY_DEADLINE)),
+        })
+    }
+
+    /// The store, for tests.
+    #[doc(hidden)]
+    pub fn store(&self) -> &MemoryStore {
+        &self.store
+    }
+
+    /// Makes every retrieval for a turn wait `delay` first (tests prove the
+    /// turn's deadline).
+    #[doc(hidden)]
+    pub fn delay_retrieval_for_tests(&self, delay: Option<Duration>) {
+        *self
+            .test_delay
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = delay;
+    }
+
+    /// Makes every retrieval for a turn fail (tests prove the turn goes on).
+    #[doc(hidden)]
+    pub fn fail_retrieval_for_tests(&self, fail: bool) {
+        self.test_fail.store(fail, Ordering::SeqCst);
+    }
+
+    /// Turns memory off right after the next block is read and before the
+    /// turn gets it: what a person switching Labs off mid-turn does (tests
+    /// prove the block is not sent).
+    #[doc(hidden)]
+    pub fn turn_off_after_next_prepare_for_tests(&self) {
+        self.test_off_after_prepare.store(true, Ordering::SeqCst);
+    }
+
+    /// Runs `hook` right after the next block is read and before the turn
+    /// gets it (tests replace the checkout there).
+    #[doc(hidden)]
+    pub fn after_next_prepare_for_tests(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .test_after_prepare
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Box::new(hook));
+    }
+
+    /// Holds every project resolution that starts from now on until
+    /// released (tests prove an unknown project gets no memory).
+    #[doc(hidden)]
+    pub fn hold_project_resolution_for_tests(&self, hold: bool) {
+        self.resolver.hold_for_tests(hold);
+    }
+
+    /// Makes memory run `program` instead of `git` to establish projects
+    /// (tests use one that hangs).
+    #[doc(hidden)]
+    pub fn use_git_for_project_tests(&self, program: std::path::PathBuf) {
+        self.resolver.use_git_for_tests(program);
+    }
+
+    /// How many git probes started while the resolver held one of its
+    /// locks: always zero.
+    #[doc(hidden)]
+    pub fn project_probes_under_lock_for_tests(&self) -> u64 {
+        self.resolver.probes_under_lock_for_tests()
+    }
+
+    /// Turns memory off when the next prompt asks for its block: what a
+    /// person switching Labs off between a fresh session's start and its
+    /// first prompt does (tests prove the native instructions never reach a
+    /// request).
+    #[doc(hidden)]
+    pub fn turn_off_before_next_prompt_for_tests(&self) {
+        self.test_off_before_prompt.store(true, Ordering::SeqCst);
+    }
+
+    /// Sets the turn's memory budget and the pre-send check's (production:
+    /// [`MEMORY_DEADLINE`]). Functional tests widen it so a loaded machine
+    /// does not race 150 ms; deadline tests keep the production value.
+    #[doc(hidden)]
+    pub fn set_budget_for_tests(&self, budget: Duration) {
+        self.budget_ms.store(millis(budget), Ordering::SeqCst);
+    }
+
+    /// Turns memory off inside the next pre-send check of a prompt's block,
+    /// while git is answering it: what a person switching Labs off during
+    /// that probe does (tests prove a fresh session's native instructions
+    /// are not sent either).
+    #[doc(hidden)]
+    pub fn turn_off_during_next_prompt_check_for_tests(&self) {
+        *self
+            .test_during_prompt_check
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Box::new(|service| {
+            let _ = service.apply_settings(&MemorySettingsUpdate {
+                enabled: Some(false),
+                ..MemorySettingsUpdate::default()
+            });
+        }));
+    }
+
+    /// Change events.
+    pub fn subscribe(&self) -> broadcast::Receiver<MemoryEvent> {
+        self.events.subscribe()
+    }
+
+    /// Invalidates every prepared block.
+    fn bump_epoch(&self) {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn emit(&self, ids: Vec<MemoryId>, reason: MemoryChangeReason, thread_id: Option<ThreadId>) {
+        let _ = self.events.send(MemoryEvent {
+            ids,
+            reason,
+            thread_id,
+        });
+    }
+
+    /// Whether Labs → Memory is on.
+    pub fn enabled(&self) -> bool {
+        self.settings.enabled()
+    }
+
+    fn note_error(&self, message: impl Into<String>) {
+        let message = message.into();
+        tracing::warn!(error = %message, "memory");
+        *self
+            .counters
+            .last_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((message, Utc::now()));
+    }
+
+    // ----- lifecycle -------------------------------------------------------
+
+    /// Starts retention and warms every known workspace.
+    pub fn start(self: &Arc<Self>) {
+        let this = Arc::clone(self);
+        let handle = tokio::spawn(async move {
+            if this.enabled() {
+                for path in this.manager.workspace_paths().await {
+                    this.resolver.warm(&path);
+                }
+            }
+            let mut delay = RETENTION_FIRST_RUN;
+            loop {
+                tokio::select! {
+                    () = tokio::time::sleep(delay) => {}
+                    () = this.wake.notified() => {}
+                }
+                if this.closed.load(Ordering::SeqCst) {
+                    return;
+                }
+                if this.enabled() {
+                    this.run_retention().await;
+                }
+                delay = RETENTION_INTERVAL;
+            }
+        });
+        *self
+            .worker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handle);
+    }
+
+    /// Stops the worker and closes the store.
+    pub async fn shutdown(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.wake.notify_waiters();
+        let handle = self
+            .worker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(handle) = handle {
+            handle.abort();
+            let _ = handle.await;
+        }
+        self.store.close().await;
+    }
+
+    /// Removes expired working memory, past-due memories and (when the policy
+    /// is on) unused agent memories. Returns how many were touched.
+    ///
+    /// Each candidate is re-checked inside its own write transaction against
+    /// the row as it is then: a memory edited, pinned, verified, restored or
+    /// given a later expiry after the list was read is left alone. Every
+    /// change commits through the store, which invalidates prepared blocks.
+    pub async fn run_retention(&self) -> usize {
+        let settings = self.settings.get();
+        let now = Utc::now();
+        let mut removed = Vec::new();
+        let mut archived = Vec::new();
+        let actor = Actor::System("retention");
+        let cutoff = now - chrono::TimeDelta::days(i64::from(settings.working_retention_days));
+        match self.store.working_memories_before(cutoff).await {
+            Ok(rows) => {
+                for (id, thread) in rows {
+                    let settled = match self.manager.thread_summary(&ThreadId::new(&thread)).await {
+                        Some(summary) => summary.lifecycle.section == Some(ThreadSection::Settled),
+                        // A thread that no longer exists keeps no working memory.
+                        None => true,
+                    };
+                    if !settled {
+                        continue;
+                    }
+                    let still = |memory: &Memory| {
+                        Ok(memory.scope.kind == MemoryScopeKind::Thread
+                            && memory.scope.id == thread
+                            && memory.updated_at < cutoff)
+                    };
+                    if let Ok(Some(_)) = self.store.delete_checked(&id, &actor, still).await {
+                        removed.push(id);
+                    }
+                }
+            }
+            Err(error) => self.note_error(format!("retention: {error}")),
+        }
+        match self.store.expired(now).await {
+            Ok(ids) => {
+                for id in ids {
+                    let still = |memory: &Memory| Ok(memory.expires_at.is_some_and(|at| at <= now));
+                    if let Ok(Some(_)) = self.store.delete_checked(&id, &actor, still).await {
+                        removed.push(id);
+                    }
+                }
+            }
+            Err(error) => self.note_error(format!("retention: {error}")),
+        }
+        if let Some(days) = settings.archive_unused_after_days {
+            let before = now - chrono::TimeDelta::days(i64::from(days));
+            match self.store.unused_agent_memories(before).await {
+                Ok(ids) => {
+                    for id in ids {
+                        let still = |memory: &Memory| {
+                            let unused = memory.status == MemoryStatus::Active
+                                && !memory.pinned
+                                && matches!(
+                                    memory.origin,
+                                    MemoryOrigin::AgentProposed | MemoryOrigin::Inferred
+                                )
+                                && memory.useful_count == 0
+                                && !matches!(
+                                    memory.verification,
+                                    MemoryVerification::Verified | MemoryVerification::UserStated
+                                )
+                                && memory.updated_at < before;
+                            Ok(unused.then(|| {
+                                (
+                                    Change {
+                                        status: Some(MemoryStatus::Archived),
+                                        ..Change::default()
+                                    },
+                                    "unused for too long".to_owned(),
+                                )
+                            }))
+                        };
+                        if let Ok((_, true)) = self.store.update_checked(&id, &actor, still).await {
+                            archived.push(id);
+                        }
+                    }
+                }
+                Err(error) => self.note_error(format!("retention: {error}")),
+            }
+        }
+        let total = removed.len() + archived.len();
+        if total > 0 {
+            removed.extend(archived);
+            self.emit(removed, MemoryChangeReason::Expired, None);
+        }
+        total
+    }
+
+    // ----- labels ----------------------------------------------------------
+
+    async fn decorate(&self, mut memories: Vec<Memory>) -> Vec<Memory> {
+        let mut projects: HashMap<String, String> = HashMap::new();
+        if memories
+            .iter()
+            .any(|memory| memory.scope.kind == MemoryScopeKind::Project)
+            && let Ok(rows) = self.store.projects().await
+        {
+            for (row, _) in rows {
+                projects.insert(row.key, row.display_name);
+            }
+        }
+        let mut titles: HashMap<ThreadId, Option<String>> = HashMap::new();
+        for memory in &mut memories {
+            match memory.scope.kind {
+                MemoryScopeKind::Global => {}
+                MemoryScopeKind::Project => {
+                    memory.scope.label =
+                        projects.get(&memory.scope.id).cloned().unwrap_or_default();
+                }
+                MemoryScopeKind::Thread => {
+                    let id = ThreadId::new(&memory.scope.id);
+                    if !titles.contains_key(&id) {
+                        let title = self.manager.thread_meta(&id).await.map(|meta| meta.title);
+                        titles.insert(id.clone(), title);
+                    }
+                    memory.scope.label = titles.get(&id).cloned().flatten().unwrap_or_default();
+                }
+                MemoryScopeKind::Machine => {
+                    if memory.scope.id == self.host.as_str() {
+                        memory.scope.label = self.host_label.clone();
+                    }
+                }
+            }
+            if let Some(thread) = memory.source_thread_id.clone() {
+                if !titles.contains_key(&thread) {
+                    let title = self
+                        .manager
+                        .thread_meta(&thread)
+                        .await
+                        .map(|meta| meta.title);
+                    titles.insert(thread.clone(), title);
+                }
+                memory.source_thread_title = titles.get(&thread).cloned().flatten();
+            }
+        }
+        memories
+    }
+
+    async fn decorate_one(&self, memory: Memory) -> Memory {
+        self.decorate(vec![memory])
+            .await
+            .pop()
+            .expect("one memory in, one out")
+    }
+
+    // ----- the person's operations (UI) -------------------------------------
+
+    fn require_on(&self) -> Result<(), ProtoError> {
+        if self.enabled() {
+            Ok(())
+        } else {
+            Err(memory_off())
+        }
+    }
+
+    /// One page for the Memory page.
+    pub async fn list(
+        &self,
+        filter: MemoryFilter,
+        cursor: Option<String>,
+        limit: Option<u32>,
+    ) -> Result<MemoryPage, ProtoError> {
+        self.require_on()?;
+        let (memories, next_cursor) = self
+            .store
+            .list(
+                &Access::Everything,
+                &filter,
+                cursor.as_deref(),
+                limit.unwrap_or(50),
+            )
+            .await
+            .map_err(proto)?;
+        let (suggested_count, needs_review_count) = self
+            .store
+            .review_counts(&Access::Everything)
+            .await
+            .map_err(proto)?;
+        Ok(MemoryPage {
+            memories: self.decorate(memories).await,
+            next_cursor,
+            suggested_count,
+            needs_review_count,
+        })
+    }
+
+    /// Ranked keyword search for the Memory page.
+    pub async fn search(
+        &self,
+        query: String,
+        filter: MemoryFilter,
+        limit: Option<u32>,
+    ) -> Result<MemoryPage, ProtoError> {
+        self.require_on()?;
+        let limit = limit
+            .unwrap_or(50)
+            .clamp(1, rein_protocol::memory::MEMORY_PAGE_MAX);
+        let mut hits = search(&self.store, &Access::Everything, &query, &filter, limit)
+            .await
+            .map_err(proto)?;
+        // Pinned first, then by rank.
+        hits.sort_by_key(|hit| std::cmp::Reverse(hit.memory.pinned));
+        let (suggested_count, needs_review_count) = self
+            .store
+            .review_counts(&Access::Everything)
+            .await
+            .map_err(proto)?;
+        Ok(MemoryPage {
+            memories: self
+                .decorate(hits.into_iter().map(|hit| hit.memory).collect())
+                .await,
+            next_cursor: None,
+            suggested_count,
+            needs_review_count,
+        })
+    }
+
+    /// One memory.
+    pub async fn get(&self, id: &MemoryId) -> Result<Memory, ProtoError> {
+        self.require_on()?;
+        let memory = self
+            .store
+            .get(id, &Access::Everything)
+            .await
+            .map_err(proto)?
+            .ok_or_else(|| proto(MemoryError::NotFound(id.clone())))?;
+        Ok(self.decorate_one(memory).await)
+    }
+
+    async fn resolve_scope_input(
+        &self,
+        input: &MemoryScopeInput,
+    ) -> Result<(MemoryScopeKind, String), MemoryError> {
+        Ok(match input {
+            MemoryScopeInput::Global => (MemoryScopeKind::Global, "global".into()),
+            MemoryScopeInput::Machine => (MemoryScopeKind::Machine, self.host.as_str().to_owned()),
+            MemoryScopeInput::Project { key } => {
+                if self.store.project(key).await?.is_none() {
+                    return Err(MemoryError::Invalid(
+                        "memory has not seen that project; pick one from the list".into(),
+                    ));
+                }
+                (MemoryScopeKind::Project, key.clone())
+            }
+            MemoryScopeInput::RegisteredProject { project_id } => {
+                let key = self.registered_project_key(project_id).await?;
+                (MemoryScopeKind::Project, key)
+            }
+            MemoryScopeInput::Thread { thread_id } => {
+                if self.manager.thread_meta(thread_id).await.is_none() {
+                    return Err(MemoryError::Invalid(format!(
+                        "thread {thread_id} does not exist"
+                    )));
+                }
+                (MemoryScopeKind::Thread, thread_id.as_str().to_owned())
+            }
+        })
+    }
+
+    /// The project key behind a project in the sidebar.
+    pub async fn registered_project_key(&self, project_id: &str) -> Result<String, MemoryError> {
+        let projects = self
+            .projects
+            .as_ref()
+            .ok_or_else(|| MemoryError::Invalid("this daemon has no project list".into()))?;
+        let project = projects
+            .list()
+            .await
+            .into_iter()
+            .find(|project| project.id == project_id)
+            .ok_or_else(|| MemoryError::Invalid(format!("no registered project {project_id}")))?;
+        self.workspace_project(&project.path)
+            .await
+            .map(|identity| identity.key.clone())
+            .ok_or_else(|| MemoryError::Store("could not resolve that project".into()))
+    }
+
+    /// Writes a memory as the person.
+    pub async fn create(&self, draft: MemoryDraft) -> Result<Memory, ProtoError> {
+        self.require_on()?;
+        let (kind, scope_id) = self
+            .resolve_scope_input(&draft.scope)
+            .await
+            .map_err(proto)?;
+        rein_memory::model::check_category(draft.category, kind).map_err(proto)?;
+        let clean = rein_memory::model::clean_content(&draft.title, &draft.body, &draft.tags)
+            .map_err(proto)?;
+        let importance =
+            rein_memory::model::check_importance(draft.importance.unwrap_or(3)).map_err(proto)?;
+        let memory = self
+            .store
+            .insert(
+                NewMemory {
+                    category: draft.category,
+                    scope_kind: kind,
+                    scope_id,
+                    title: clean.title,
+                    body: clean.body,
+                    details: None,
+                    tags: clean.tags,
+                    origin: MemoryOrigin::UserAuthored,
+                    status: MemoryStatus::Active,
+                    verification: MemoryVerification::UserStated,
+                    importance,
+                    priority: 0,
+                    pinned: draft.pinned,
+                    proposal: None,
+                    source_harness: None,
+                    source_thread_id: None,
+                    source_turn_id: None,
+                    expires_at: None,
+                },
+                &Actor::User,
+                "written in rein",
+            )
+            .await
+            .map_err(proto)?;
+        self.emit(vec![memory.id.clone()], MemoryChangeReason::Created, None);
+        Ok(self.decorate_one(memory).await)
+    }
+
+    fn patch_to_change(current: &Memory, patch: &MemoryPatch) -> Result<Change, MemoryError> {
+        let mut change = Change::default();
+        if patch.title.is_some() || patch.body.is_some() || patch.tags.is_some() {
+            let clean = rein_memory::model::clean_content(
+                patch.title.as_deref().unwrap_or(&current.title),
+                patch.body.as_deref().unwrap_or(&current.body),
+                patch.tags.as_deref().unwrap_or(&current.tags),
+            )?;
+            if patch.title.is_some() {
+                change.title = Some(clean.title);
+            }
+            if patch.body.is_some() {
+                change.body = Some(clean.body);
+            }
+            if patch.tags.is_some() {
+                change.tags = Some(clean.tags);
+            }
+        }
+        if let Some(category) = patch.category {
+            rein_memory::model::check_category(category, current.scope.kind)?;
+            change.category = Some(category);
+        }
+        if let Some(importance) = patch.importance {
+            change.importance = Some(rein_memory::model::check_importance(importance)?);
+        }
+        if let Some(priority) = patch.priority {
+            change.priority = Some(rein_memory::model::check_priority(priority)?);
+        }
+        if let Some(verification) = patch.verification {
+            change.verification = Some(verification);
+        }
+        Ok(change)
+    }
+
+    /// Edits a memory as the person. The patch is checked and applied
+    /// against the row inside the write transaction.
+    pub async fn update(
+        &self,
+        id: &MemoryId,
+        patch: MemoryPatch,
+        expected_revision: Option<u32>,
+    ) -> Result<Memory, ProtoError> {
+        self.require_on()?;
+        let (memory, _) = self
+            .store
+            .update_checked(id, &Actor::User, |current| {
+                if let Some(expected) = expected_revision
+                    && expected != current.revision
+                {
+                    return Err(MemoryError::Conflict(format!(
+                        "this memory changed since you opened it (revision {} is newer than \
+                         {expected}); reload it and edit again",
+                        current.revision
+                    )));
+                }
+                Ok(Some((
+                    Self::patch_to_change(current, &patch)?,
+                    "edited in rein".to_owned(),
+                )))
+            })
+            .await
+            .map_err(proto)?;
+        self.emit(vec![memory.id.clone()], MemoryChangeReason::Updated, None);
+        Ok(self.decorate_one(memory).await)
+    }
+
+    async fn get_raw(&self, id: &MemoryId) -> Result<Memory, ProtoError> {
+        self.store
+            .get(id, &Access::Everything)
+            .await
+            .map_err(proto)?
+            .ok_or_else(|| proto(MemoryError::NotFound(id.clone())))
+    }
+
+    /// Pins or unpins, decided against the row inside the write transaction.
+    pub async fn set_pinned(&self, id: &MemoryId, pinned: bool) -> Result<Memory, ProtoError> {
+        self.require_on()?;
+        let (memory, changed) = self
+            .store
+            .update_checked(id, &Actor::User, |current| {
+                if current.status == MemoryStatus::Suggested {
+                    return Err(MemoryError::Conflict(
+                        "a suggestion is accepted or rejected, not pinned".into(),
+                    ));
+                }
+                Ok((current.pinned != pinned).then(|| {
+                    (
+                        Change {
+                            pinned: Some(pinned),
+                            ..Change::default()
+                        },
+                        if pinned { "pinned" } else { "unpinned" }.to_owned(),
+                    )
+                }))
+            })
+            .await
+            .map_err(proto)?;
+        if changed {
+            self.emit(vec![memory.id.clone()], MemoryChangeReason::Updated, None);
+        }
+        Ok(self.decorate_one(memory).await)
+    }
+
+    /// Archives or restores, decided against the row inside the write
+    /// transaction.
+    pub async fn set_archived(&self, id: &MemoryId, archived: bool) -> Result<Memory, ProtoError> {
+        self.require_on()?;
+        let status = if archived {
+            MemoryStatus::Archived
+        } else {
+            MemoryStatus::Active
+        };
+        let (memory, changed) = self
+            .store
+            .update_checked(id, &Actor::User, |current| {
+                if current.status == MemoryStatus::Suggested {
+                    return Err(MemoryError::Conflict(
+                        "a suggestion is accepted or rejected, not archived".into(),
+                    ));
+                }
+                Ok((current.status != status).then(|| {
+                    (
+                        Change {
+                            status: Some(status),
+                            ..Change::default()
+                        },
+                        if archived { "archived" } else { "restored" }.to_owned(),
+                    )
+                }))
+            })
+            .await
+            .map_err(proto)?;
+        if changed {
+            self.emit(
+                vec![memory.id.clone()],
+                if archived {
+                    MemoryChangeReason::Archived
+                } else {
+                    MemoryChangeReason::Restored
+                },
+                None,
+            );
+        }
+        Ok(self.decorate_one(memory).await)
+    }
+
+    /// Deletes one memory. Thread history is not touched.
+    pub async fn delete(&self, id: &MemoryId) -> Result<(), ProtoError> {
+        self.require_on()?;
+        self.store.delete(id, &Actor::User).await.map_err(proto)?;
+        self.emit(vec![id.clone()], MemoryChangeReason::Deleted, None);
+        Ok(())
+    }
+
+    /// Stored versions, newest first.
+    pub async fn revisions(&self, id: &MemoryId) -> Result<Vec<MemoryRevision>, ProtoError> {
+        self.require_on()?;
+        self.get_raw(id).await?;
+        self.store.revisions(id).await.map_err(proto)
+    }
+
+    /// Accepts, rejects or edits a suggestion. The store decides inside one
+    /// write transaction, against the suggestion and its target as they are
+    /// then; a suggestion another client already decided, or a target that
+    /// changed since the agent read it, is a conflict and nothing changes.
+    pub async fn review(
+        &self,
+        id: &MemoryId,
+        decision: MemoryReviewDecision,
+    ) -> Result<Option<Memory>, ProtoError> {
+        self.require_on()?;
+        let decision = match decision {
+            MemoryReviewDecision::Reject => Review::Reject,
+            MemoryReviewDecision::Accept => Review::Accept(None),
+            MemoryReviewDecision::Edit { patch } => {
+                // Cleaned and checked against the suggestion as shown; the
+                // store applies it only if the suggestion is still waiting.
+                let suggestion = self.get_raw(id).await?;
+                Review::Accept(Some(
+                    Self::patch_to_change(&suggestion, &patch).map_err(proto)?,
+                ))
+            }
+        };
+        let reviewed = self
+            .store
+            .review_suggestion(id, decision, &Actor::User)
+            .await
+            .map_err(proto)?;
+        let mut ids = vec![id.clone()];
+        ids.extend(reviewed.target);
+        self.emit(ids, MemoryChangeReason::Reviewed, None);
+        match reviewed.memory {
+            Some(memory) => Ok(Some(self.decorate_one(memory).await)),
+            None => Ok(None),
+        }
+    }
+
+    /// What memory did in one thread.
+    pub async fn thread_view(&self, thread_id: &ThreadId) -> Result<MemoryThreadView, ProtoError> {
+        self.require_on()?;
+        let meta = self.manager.thread_meta(thread_id).await.ok_or_else(|| {
+            ProtoError::plain(ProtoErrorCode::NotFound, format!("no thread {thread_id}"))
+        })?;
+        let disabled = self.store.thread_disabled(thread_id).await.map_err(proto)?;
+        let project = match self.thread_project(thread_id, &meta.workspace_path).await {
+            Some(identity) => self.project_view(&identity.key).await,
+            None => None,
+        };
+        let rows = self
+            .store
+            .thread_injections(thread_id, 200)
+            .await
+            .map_err(proto)?;
+        let current = rows.first().map(|(row, _)| row.session_key.clone());
+        let mut injections = Vec::new();
+        let mut earlier = 0u32;
+        for (row, title) in rows {
+            if Some(&row.session_key) == current.as_ref() {
+                injections.push(MemoryInjection {
+                    memory_id: row.memory_id,
+                    title,
+                    revision: row.revision,
+                    tier: row.tier,
+                    delivery: row.delivery,
+                    tokens: row.tokens,
+                    reasons: row.reasons,
+                    turn_id: row.turn_id,
+                    at: row.at,
+                });
+            } else {
+                earlier += 1;
+            }
+        }
+        let filter = MemoryFilter {
+            source_thread_id: Some(thread_id.clone()),
+            statuses: vec![
+                MemoryStatus::Active,
+                MemoryStatus::Suggested,
+                MemoryStatus::Archived,
+            ],
+            ..MemoryFilter::default()
+        };
+        let (created, _) = self
+            .store
+            .list(&Access::Everything, &filter, None, 50)
+            .await
+            .map_err(proto)?;
+        let updated = self
+            .store
+            .updated_by_thread(thread_id, 50)
+            .await
+            .map_err(proto)?
+            .into_iter()
+            .filter(|memory| memory.source_thread_id.as_ref() != Some(thread_id))
+            .collect();
+        Ok(MemoryThreadView {
+            thread_id: thread_id.clone(),
+            disabled,
+            project,
+            injections,
+            earlier_injections: earlier,
+            created: self.decorate(created).await,
+            updated: self.decorate(updated).await,
+        })
+    }
+
+    async fn project_view(&self, key: &str) -> Option<MemoryProject> {
+        let rows = self.store.projects().await.ok()?;
+        rows.into_iter()
+            .find(|(row, _)| row.key == key)
+            .map(|(row, count)| MemoryProject {
+                key: row.key,
+                display_name: row.display_name,
+                last_path: row.last_path,
+                excluded: row.excluded,
+                memory_count: count,
+            })
+    }
+
+    /// Turns memory off (or on) for a thread.
+    pub async fn set_thread_disabled(
+        &self,
+        thread_id: &ThreadId,
+        disabled: bool,
+    ) -> Result<MemoryThreadView, ProtoError> {
+        self.require_on()?;
+        if self.manager.thread_meta(thread_id).await.is_none() {
+            return Err(ProtoError::plain(
+                ProtoErrorCode::NotFound,
+                format!("no thread {thread_id}"),
+            ));
+        }
+        self.store
+            .set_thread_disabled(thread_id, disabled)
+            .await
+            .map_err(proto)?;
+        self.emit(
+            Vec::new(),
+            MemoryChangeReason::Settings,
+            Some(thread_id.clone()),
+        );
+        self.thread_view(thread_id).await
+    }
+
+    /// Settings and projects. `editable` is what the connection may do to
+    /// settings, exports and bulk deletes (admin); `can_write` is what it may
+    /// do to memories themselves (approve).
+    pub async fn settings_view(
+        &self,
+        editable: bool,
+        can_write: bool,
+    ) -> Result<MemorySettingsView, ProtoError> {
+        let projects = self
+            .store
+            .projects()
+            .await
+            .map_err(proto)?
+            .into_iter()
+            .map(|(row, count)| MemoryProject {
+                key: row.key,
+                display_name: row.display_name,
+                last_path: row.last_path,
+                excluded: row.excluded,
+                memory_count: count,
+            })
+            .collect();
+        Ok(MemorySettingsView {
+            settings: self.settings.get(),
+            projects,
+            editable,
+            can_write,
+        })
+    }
+
+    /// Changes settings, answering with the view the caller may see.
+    pub async fn set_settings(
+        &self,
+        update: MemorySettingsUpdate,
+        editable: bool,
+        can_write: bool,
+    ) -> Result<MemorySettingsView, ProtoError> {
+        let was_on = self.enabled();
+        self.apply_settings(&update)
+            .map_err(|message| ProtoError::plain(ProtoErrorCode::InvalidRequest, message))?;
+        if !was_on && self.enabled() {
+            // Warm what the first turns will need.
+            for path in self.manager.workspace_paths().await {
+                self.resolver.warm(&path);
+            }
+        }
+        self.emit(Vec::new(), MemoryChangeReason::Settings, None);
+        self.settings_view(editable, can_write).await
+    }
+
+    /// Saves a settings change and invalidates every prepared block; turning
+    /// memory off also forgets what each session received.
+    fn apply_settings(&self, update: &MemorySettingsUpdate) -> Result<(), String> {
+        let was_on = self.enabled();
+        self.settings.update(update)?;
+        self.bump_epoch();
+        if was_on && !self.enabled() {
+            self.sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
+        }
+        Ok(())
+    }
+
+    /// Turns memory off (or on) for one project, answering with the view
+    /// the caller may see.
+    pub async fn set_project_excluded(
+        &self,
+        key: &str,
+        excluded: bool,
+        editable: bool,
+        can_write: bool,
+    ) -> Result<MemorySettingsView, ProtoError> {
+        if !self
+            .store
+            .set_project_excluded(key, excluded)
+            .await
+            .map_err(proto)?
+        {
+            return Err(ProtoError::plain(
+                ProtoErrorCode::NotFound,
+                "memory has not seen that project",
+            ));
+        }
+        self.emit(Vec::new(), MemoryChangeReason::Settings, None);
+        self.settings_view(editable, can_write).await
+    }
+
+    /// Counts and storage.
+    pub async fn stats(&self) -> Result<MemoryStats, ProtoError> {
+        let counts = self.store.status_counts().await.map_err(proto)?;
+        let last = self
+            .counters
+            .last_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        Ok(MemoryStats {
+            active: counts.active,
+            suggested: counts.suggested,
+            archived: counts.archived,
+            superseded: counts.superseded,
+            needs_review: counts.needs_review,
+            storage_bytes: self.store.storage_bytes().await,
+            injected_since_start: self.counters.injected.load(Ordering::Relaxed),
+            injection_timeouts: self.counters.timeouts.load(Ordering::Relaxed),
+            check_timeouts: self.counters.check_timeouts.load(Ordering::Relaxed),
+            injection_failures: self.counters.failures.load(Ordering::Relaxed),
+            last_error_at: last.as_ref().map(|(_, at)| *at),
+            last_error: last.map(|(message, _)| message),
+        })
+    }
+
+    /// Everything, for a download.
+    pub async fn export(&self) -> Result<MemoryExport, ProtoError> {
+        let (memories, revisions) = self.store.export().await.map_err(proto)?;
+        Ok(MemoryExport {
+            version: 1,
+            exported_at: Utc::now(),
+            memories: self.decorate(memories).await,
+            revisions: revisions
+                .into_iter()
+                .map(|(memory_id, revision)| MemoryExportRevision {
+                    memory_id,
+                    revision,
+                })
+                .collect(),
+        })
+    }
+
+    /// Deletes every memory in a scope.
+    pub async fn delete_all(&self, scope: MemoryDeleteScope) -> Result<u32, ProtoError> {
+        let scope = match scope {
+            MemoryDeleteScope::All => DeleteScope::All,
+            MemoryDeleteScope::Global => DeleteScope::Global,
+            MemoryDeleteScope::Project { key } => DeleteScope::Scope(MemoryScopeKind::Project, key),
+            MemoryDeleteScope::Thread { thread_id } => {
+                DeleteScope::Scope(MemoryScopeKind::Thread, thread_id.into_inner())
+            }
+        };
+        let ids = self
+            .store
+            .delete_where(&scope, &Actor::User)
+            .await
+            .map_err(proto)?;
+        let count = u32::try_from(ids.len()).unwrap_or(u32::MAX);
+        self.sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.emit(ids, MemoryChangeReason::Deleted, None);
+        Ok(count)
+    }
+
+    // ----- scope resolution ------------------------------------------------
+
+    /// The project a thread's memory uses: its root ancestor's workspace, so
+    /// a subagent shares its parent's project. `None` while it is not known.
+    async fn thread_project(
+        &self,
+        thread_id: &ThreadId,
+        workspace: &str,
+    ) -> Option<Arc<ProjectIdentity>> {
+        let mut root_workspace = workspace.to_owned();
+        let mut current = self.manager.thread_meta(thread_id).await?.parent_thread_id;
+        for _ in 0..8 {
+            let Some(parent) = current else { break };
+            let Some(meta) = self.manager.thread_meta(&parent).await else {
+                break;
+            };
+            root_workspace = meta.workspace_path.clone();
+            current = meta.parent_thread_id;
+        }
+        self.workspace_project(&root_workspace).await
+    }
+
+    /// A workspace's project for one use, asked of git within
+    /// [`RESOLVE_WAIT`] (a turn's own deadline cuts it shorter). A use that
+    /// cannot establish it is counted and goes without memory.
+    async fn workspace_project(&self, workspace: &str) -> Option<Arc<ProjectIdentity>> {
+        let deadline = tokio::time::Instant::now() + RESOLVE_WAIT;
+        match self.resolver.resolve(workspace, deadline).await {
+            Ok(identity) => Some(identity),
+            Err(why) => {
+                self.note_unresolved(why, false);
+                None
+            }
+        }
+    }
+
+    /// Counts a use that went without memory because its project could not
+    /// be established: a timeout as a timeout (a pre-send check's apart from
+    /// a retrieval's), anything else as a failure.
+    fn note_unresolved(&self, why: Unresolved, check: bool) {
+        match why {
+            Unresolved::TimedOut if check => {
+                self.counters.check_timeouts.fetch_add(1, Ordering::Relaxed)
+            }
+            Unresolved::TimedOut => self.counters.timeouts.fetch_add(1, Ordering::Relaxed),
+            Unresolved::Failed(_) => self.counters.failures.fetch_add(1, Ordering::Relaxed),
+        };
+        self.note_error(format!("memory could not establish a project: {why}"));
+    }
+
+    /// What a harness token bound to `thread_id` may reach, or `None` when
+    /// memory is off for it (Labs off, thread off, project excluded) or its
+    /// project is not known (being resolved, or it could not be): then it
+    /// gets nothing of any scope, so an exclusion is never skipped.
+    pub async fn agent_context(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Result<Option<AgentContext>, MemoryError> {
+        if !self.enabled() {
+            return Ok(None);
+        }
+        let Some(meta) = self.manager.thread_meta(thread_id).await else {
+            return Ok(None);
+        };
+        if self.store.thread_disabled(thread_id).await? {
+            return Ok(None);
+        }
+        let Some(project) = self.thread_project(thread_id, &meta.workspace_path).await else {
+            return Ok(None);
+        };
+        if self
+            .store
+            .project(&project.key)
+            .await?
+            .is_some_and(|row| row.excluded)
+        {
+            return Ok(None);
+        }
+        // Own working memory, plus the ancestors' (read, never write).
+        let mut threads = vec![thread_id.as_str().to_owned()];
+        let mut current = meta.parent_thread_id.clone();
+        for _ in 0..8 {
+            let Some(parent) = current else { break };
+            threads.push(parent.as_str().to_owned());
+            current = self
+                .manager
+                .thread_meta(&parent)
+                .await
+                .and_then(|meta| meta.parent_thread_id);
+        }
+        let machine = Some(self.host.as_str().to_owned());
+        Ok(Some(AgentContext {
+            thread_id: thread_id.clone(),
+            harness: meta.harness,
+            access: Access::Scoped(ScopeSet {
+                global: true,
+                project: Some(project.key.clone()),
+                threads,
+                machine: machine.clone(),
+            }),
+            write: ScopeSet {
+                global: true,
+                project: Some(project.key.clone()),
+                threads: vec![thread_id.as_str().to_owned()],
+                machine,
+            },
+            project,
+        }))
+    }
+
+    /// What an outside agent may reach: personal memory plus a registered
+    /// project it names.
+    pub async fn outside_context(
+        &self,
+        client: &str,
+        project_id: Option<&str>,
+    ) -> Result<Option<OutsideContext>, MemoryError> {
+        if !self.enabled() {
+            return Ok(None);
+        }
+        let project_key = match project_id {
+            Some(id) => {
+                let key = self.registered_project_key(id).await?;
+                if self
+                    .store
+                    .project(&key)
+                    .await?
+                    .is_some_and(|row| row.excluded)
+                {
+                    return Err(MemoryError::Forbidden(
+                        "memory is turned off for that project".into(),
+                    ));
+                }
+                Some(key)
+            }
+            None => None,
+        };
+        Ok(Some(OutsideContext {
+            client: client.to_owned(),
+            access: Access::Scoped(ScopeSet {
+                global: true,
+                project: project_key.clone(),
+                threads: Vec::new(),
+                machine: None,
+            }),
+            project_key,
+        }))
+    }
+
+    // ----- agent operations (MCP) ------------------------------------------
+
+    fn check_rate(&self, thread_id: &ThreadId) -> Result<(), MemoryError> {
+        let mut rate = self
+            .rate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now = Instant::now();
+        let hits = rate.entry(thread_id.clone()).or_default();
+        while hits
+            .front()
+            .is_some_and(|at| now.duration_since(*at) >= AGENT_WRITE_WINDOW)
+        {
+            hits.pop_front();
+        }
+        if hits.len() >= AGENT_WRITES_PER_HOUR {
+            return Err(MemoryError::Forbidden(format!(
+                "this thread has written {AGENT_WRITES_PER_HOUR} memories in the last hour; wait before writing more"
+            )));
+        }
+        hits.push_back(now);
+        Ok(())
+    }
+
+    /// Maps a tool's `scope` word to the caller's own scope.
+    fn agent_scope(
+        &self,
+        context: &AgentContext,
+        scope: &str,
+    ) -> Result<(MemoryScopeKind, String), MemoryError> {
+        match scope {
+            "personal" => Ok((MemoryScopeKind::Global, "global".into())),
+            "project" => Ok((MemoryScopeKind::Project, context.project_key().to_owned())),
+            "thread" => Ok((
+                MemoryScopeKind::Thread,
+                context.thread_id.as_str().to_owned(),
+            )),
+            "machine" => Ok((MemoryScopeKind::Machine, self.host.as_str().to_owned())),
+            other => Err(MemoryError::Invalid(format!(
+                "scope is personal, project, thread or machine, not `{other}`"
+            ))),
+        }
+    }
+
+    /// A filter for a tool's optional `scope` and `category`.
+    pub fn agent_filter(
+        &self,
+        context: &AgentContext,
+        scope: Option<&str>,
+        category: Option<MemoryCategory>,
+        statuses: Vec<MemoryStatus>,
+    ) -> Result<MemoryFilter, MemoryError> {
+        let mut filter = MemoryFilter {
+            categories: category.into_iter().collect(),
+            statuses,
+            ..MemoryFilter::default()
+        };
+        if let Some(scope) = scope {
+            let (kind, id) = self.agent_scope(context, scope)?;
+            filter.scopes = vec![kind];
+            if kind == MemoryScopeKind::Project {
+                filter.project_key = Some(id);
+            }
+        }
+        Ok(filter)
+    }
+
+    /// Search inside an access set.
+    pub async fn search_in(
+        &self,
+        access: &Access,
+        query: &str,
+        filter: &MemoryFilter,
+        limit: u32,
+    ) -> Result<Vec<Ranked>, MemoryError> {
+        let hits = search(&self.store, access, query, filter, limit).await?;
+        let ids: Vec<MemoryId> = hits.iter().map(|hit| hit.memory.id.clone()).collect();
+        let _ = self.store.touch(&ids).await;
+        Ok(hits)
+    }
+
+    /// A list page inside an access set.
+    pub async fn list_in(
+        &self,
+        access: &Access,
+        filter: &MemoryFilter,
+        cursor: Option<&str>,
+        limit: u32,
+    ) -> Result<(Vec<Memory>, Option<String>), MemoryError> {
+        let (memories, next) = self.store.list(access, filter, cursor, limit).await?;
+        Ok((self.decorate(memories).await, next))
+    }
+
+    /// One memory inside an access set; outside it is "not found".
+    pub async fn get_in(&self, access: &Access, id: &MemoryId) -> Result<Memory, MemoryError> {
+        let memory = self
+            .store
+            .get(id, access)
+            .await?
+            .ok_or_else(|| MemoryError::NotFound(id.clone()))?;
+        let _ = self.store.touch(std::slice::from_ref(id)).await;
+        Ok(self.decorate_one(memory).await)
+    }
+
+    /// A rendered context block inside an access set, for `memory_context`.
+    pub async fn context_in(
+        &self,
+        access: &Access,
+        query: Option<&str>,
+        budget: u32,
+    ) -> Result<Option<String>, MemoryError> {
+        let settings = self.settings.get();
+        let core_budget = settings
+            .core_budget_tokens
+            .min(budget / 3)
+            .max(budget.min(100));
+        let relevant_budget = budget.saturating_sub(core_budget);
+        let core = self.store.core_candidates(access, 50).await?;
+        let relevant = match query {
+            Some(query) => search(&self.store, access, query, &MemoryFilter::default(), 20).await?,
+            None => Vec::new(),
+        };
+        Ok(assemble(
+            core,
+            relevant,
+            &HashSet::new(),
+            core_budget,
+            relevant_budget,
+        )
+        .block)
+    }
+
+    /// Cleans and checks a new agent or outside memory, then hands it to the
+    /// store, which authorizes it inside the write transaction.
+    #[allow(clippy::too_many_arguments)]
+    async fn write_new(
+        &self,
+        authority: &WriteAuthority,
+        kind: MemoryScopeKind,
+        scope_id: String,
+        category: MemoryCategory,
+        title: &str,
+        body: &str,
+        tags: &[String],
+        details: Option<serde_json::Value>,
+        status: MemoryStatus,
+        turn_id: Option<TurnId>,
+        reason: &str,
+    ) -> Result<(Memory, WriteOutcome), MemoryError> {
+        rein_memory::model::check_category(category, kind)?;
+        let clean = rein_memory::model::clean_content(title, body, tags)?;
+        if let Some(details) = &details
+            && details.to_string().len() > 2048
+        {
+            return Err(MemoryError::Invalid("details are at most 2 KiB".into()));
+        }
+        let harness = match &authority.actor {
+            Actor::Agent { harness, .. } => Some(*harness),
+            _ => None,
+        };
+        let (memory, outcome) = self
+            .store
+            .agent_insert(
+                NewMemory {
+                    category,
+                    scope_kind: kind,
+                    scope_id,
+                    title: clean.title,
+                    body: clean.body,
+                    details,
+                    tags: clean.tags,
+                    origin: MemoryOrigin::AgentProposed,
+                    proposal: (status == MemoryStatus::Suggested).then_some(MemoryProposal::Create),
+                    status,
+                    verification: MemoryVerification::Unverified,
+                    importance: 3,
+                    priority: 0,
+                    pinned: false,
+                    source_harness: harness,
+                    source_thread_id: authority.thread_id.clone(),
+                    source_turn_id: turn_id,
+                    expires_at: None,
+                },
+                authority,
+                reason,
+            )
+            .await?;
+        if outcome != WriteOutcome::Duplicate {
+            self.emit(
+                vec![memory.id.clone()],
+                MemoryChangeReason::Created,
+                authority.thread_id.clone(),
+            );
+        }
+        Ok((memory, outcome))
+    }
+
+    /// `memory_remember` from a harness session.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn agent_remember(
+        &self,
+        context: &AgentContext,
+        title: &str,
+        body: &str,
+        category: Option<MemoryCategory>,
+        scope: &str,
+        tags: &[String],
+        details: Option<serde_json::Value>,
+        turn_id: Option<TurnId>,
+    ) -> Result<(Memory, WriteOutcome), MemoryError> {
+        let (kind, scope_id) = self.agent_scope(context, scope)?;
+        let category = category.unwrap_or(match kind {
+            MemoryScopeKind::Global => MemoryCategory::Personal,
+            MemoryScopeKind::Project => MemoryCategory::Project,
+            MemoryScopeKind::Thread => MemoryCategory::Working,
+            MemoryScopeKind::Machine => MemoryCategory::Experiential,
+        });
+        self.check_rate(&context.thread_id)?;
+        // Personal memory is about the person: an agent only proposes it.
+        let review = kind == MemoryScopeKind::Global
+            || (kind == MemoryScopeKind::Project
+                && self.settings.get().review_agent_project_memories);
+        let status = if review {
+            MemoryStatus::Suggested
+        } else {
+            MemoryStatus::Active
+        };
+        self.write_new(
+            &context.authority(),
+            kind,
+            scope_id,
+            category,
+            title,
+            body,
+            tags,
+            details,
+            status,
+            turn_id,
+            "remembered by an agent",
+        )
+        .await
+    }
+
+    /// `memory_update` from a harness session, against the revision the
+    /// agent read. A memory the person wrote or pinned, or a personal one,
+    /// becomes a review item carrying only the changed fields.
+    pub async fn agent_update(
+        &self,
+        context: &AgentContext,
+        id: &MemoryId,
+        title: Option<&str>,
+        body: Option<&str>,
+        revision: u32,
+        reason: &str,
+    ) -> Result<(Memory, WriteOutcome), MemoryError> {
+        if title.is_none() && body.is_none() {
+            return Err(MemoryError::Invalid("give a new title or body".into()));
+        }
+        // Only the fields the agent changed are cleaned and carried; the
+        // rest stay as stored.
+        let title = title.map(rein_memory::model::clean_title).transpose()?;
+        let body = body.map(rein_memory::model::clean_body).transpose()?;
+        self.check_rate(&context.thread_id)?;
+        let reason = truncate_chars(reason.trim(), 280);
+        let (memory, outcome) = self
+            .store
+            .agent_update(id, title, body, revision, &context.authority(), &reason)
+            .await?;
+        if outcome != WriteOutcome::Duplicate {
+            self.emit(
+                vec![memory.id.clone()],
+                if outcome == WriteOutcome::Suggested {
+                    MemoryChangeReason::Created
+                } else {
+                    MemoryChangeReason::Updated
+                },
+                Some(context.thread_id.clone()),
+            );
+        }
+        Ok((memory, outcome))
+    }
+
+    /// `memory_forget` from a harness session, against the revision the
+    /// agent read. An agent may archive only what its own thread saved;
+    /// anything else becomes a review item.
+    pub async fn agent_forget(
+        &self,
+        context: &AgentContext,
+        id: &MemoryId,
+        revision: u32,
+        reason: &str,
+    ) -> Result<(Memory, WriteOutcome), MemoryError> {
+        self.check_rate(&context.thread_id)?;
+        let reason = truncate_chars(reason.trim(), 280);
+        let (memory, outcome) = self
+            .store
+            .agent_forget(id, revision, &context.authority(), &reason)
+            .await?;
+        if outcome != WriteOutcome::Duplicate {
+            self.emit(
+                vec![memory.id.clone()],
+                if outcome == WriteOutcome::Archived {
+                    MemoryChangeReason::Archived
+                } else {
+                    MemoryChangeReason::Created
+                },
+                Some(context.thread_id.clone()),
+            );
+        }
+        Ok((memory, outcome))
+    }
+
+    /// `memory_feedback` from a harness session, against the revision the
+    /// agent read.
+    pub async fn agent_feedback(
+        &self,
+        context: &AgentContext,
+        id: &MemoryId,
+        verdict: &str,
+        revision: u32,
+        note: Option<&str>,
+    ) -> Result<(Memory, WriteOutcome), MemoryError> {
+        let verdict = Feedback::parse(verdict).ok_or_else(|| {
+            MemoryError::Invalid(format!(
+                "verdict is useful, not_useful, incorrect or outdated, not `{verdict}`"
+            ))
+        })?;
+        self.check_rate(&context.thread_id)?;
+        let note = note
+            .map(|note| truncate_chars(note.trim(), 280))
+            .unwrap_or_default();
+        let reason = if note.is_empty() {
+            format!("feedback: {}", verdict.as_str())
+        } else {
+            format!("feedback: {}. {note}", verdict.as_str())
+        };
+        let (memory, outcome) = self
+            .store
+            .agent_feedback(id, verdict, revision, &context.authority(), &reason)
+            .await?;
+        match outcome {
+            WriteOutcome::Saved => self.emit(
+                vec![memory.id.clone()],
+                MemoryChangeReason::Updated,
+                Some(context.thread_id.clone()),
+            ),
+            WriteOutcome::Suggested => self.emit(
+                vec![memory.id.clone()],
+                MemoryChangeReason::Created,
+                Some(context.thread_id.clone()),
+            ),
+            WriteOutcome::Duplicate | WriteOutcome::Ignored | WriteOutcome::Archived => {}
+        }
+        Ok((memory, outcome))
+    }
+
+    /// `memory_remember` from an outside agent: always a suggestion, only in
+    /// personal memory or the project it named.
+    pub async fn outside_remember(
+        &self,
+        context: &OutsideContext,
+        title: &str,
+        body: &str,
+        category: Option<MemoryCategory>,
+        tags: &[String],
+    ) -> Result<(Memory, WriteOutcome), MemoryError> {
+        let (kind, scope_id) = match &context.project_key {
+            Some(key) => (MemoryScopeKind::Project, key.clone()),
+            None => (MemoryScopeKind::Global, "global".to_owned()),
+        };
+        let category = category.unwrap_or(match kind {
+            MemoryScopeKind::Project => MemoryCategory::Project,
+            _ => MemoryCategory::Personal,
+        });
+        let authority = WriteAuthority {
+            actor: Actor::Outside {
+                client: context.client.clone(),
+            },
+            read: context.access.clone(),
+            write: ScopeSet {
+                global: true,
+                project: context.project_key.clone(),
+                threads: Vec::new(),
+                machine: None,
+            },
+            thread_id: None,
+            suggest_only: true,
+        };
+        self.write_new(
+            &authority,
+            kind,
+            scope_id,
+            category,
+            title,
+            body,
+            tags,
+            None,
+            MemoryStatus::Suggested,
+            None,
+            "proposed by an outside agent",
+        )
+        .await
+    }
+
+    // ----- injection --------------------------------------------------------
+
+    fn already_sent(&self, thread_id: &ThreadId, session_key: &str) -> HashSet<(MemoryId, u32)> {
+        let sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match sessions.get(thread_id) {
+            Some((key, sent)) if key == session_key => sent.clone(),
+            _ => HashSet::new(),
+        }
+    }
+
+    async fn prepare(
+        &self,
+        request: MemoryContextRequest,
+        with_relevant: bool,
+        delivery: MemoryDelivery,
+    ) -> Result<Option<PreparedMemory>, MemoryError> {
+        // Read before anything else: a change from here on invalidates the
+        // block.
+        let settings_epoch = self.epoch.load(Ordering::SeqCst);
+        let store_generation = self.store.generation();
+        let settings = self.settings.get();
+        if !settings.enabled || !settings.automatic_retrieval {
+            return Ok(None);
+        }
+        let delay = *self
+            .test_delay
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
+        if self.test_fail.load(Ordering::SeqCst) {
+            return Err(MemoryError::Store("retrieval failed (test hook)".into()));
+        }
+        let Some(context) = self.agent_context(&request.thread_id).await? else {
+            return Ok(None);
+        };
+        let mut already = self.already_sent(&request.thread_id, &request.session_key);
+        already.extend(request.exclude.iter().cloned());
+        let core_budget = rein_memory::budget::clamp_to_window(
+            settings.core_budget_tokens,
+            request.context_window,
+        );
+        let relevant_budget = rein_memory::budget::clamp_to_window(
+            settings.relevant_budget_tokens,
+            request.context_window,
+        );
+        let core = self.store.core_candidates(&context.access, 50).await?;
+        let relevant = if with_relevant && !request.prompt.trim().is_empty() {
+            search(
+                &self.store,
+                &context.access,
+                &request.prompt,
+                &MemoryFilter::default(),
+                20,
+            )
+            .await?
+        } else {
+            Vec::new()
+        };
+        let assembly = assemble(
+            core,
+            relevant,
+            &already,
+            core_budget,
+            if with_relevant { relevant_budget } else { 0 },
+        );
+        let Some(block) = assembly.block else {
+            return Ok(None);
+        };
+        if self.test_off_after_prepare.swap(false, Ordering::SeqCst) {
+            let _ = self.apply_settings(&MemorySettingsUpdate {
+                enabled: Some(false),
+                ..MemorySettingsUpdate::default()
+            });
+        }
+        let hook = self
+            .test_after_prepare
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        Ok(Some(PreparedMemory {
+            thread_id: request.thread_id,
+            session_key: request.session_key,
+            generation: request.generation,
+            settings_epoch,
+            store_generation,
+            project: context.project,
+            block,
+            delivery,
+            entries: assembly
+                .chosen
+                .into_iter()
+                .map(|item| PreparedEntry {
+                    memory_id: item.memory.id,
+                    revision: item.memory.revision,
+                    tier: item.tier,
+                    tokens: item.tokens,
+                    reasons: item.reasons,
+                })
+                .collect(),
+        }))
+    }
+
+    fn record_failure(&self, error: MemoryError) {
+        self.counters.failures.fetch_add(1, Ordering::Relaxed);
+        self.note_error(format!("retrieval failed: {error}"));
+    }
+}
+
+#[async_trait::async_trait]
+impl MemoryContextSource for MemoryService {
+    fn budget(&self) -> Duration {
+        Duration::from_millis(self.budget_ms.load(Ordering::SeqCst))
+    }
+
+    fn warm(&self, workspace_path: &str) {
+        if self.enabled() {
+            self.resolver.warm(workspace_path);
+        }
+    }
+
+    async fn session_context(&self, request: MemoryContextRequest) -> Option<PreparedMemory> {
+        match self.prepare(request, false, MemoryDelivery::Session).await {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                self.record_failure(error);
+                None
+            }
+        }
+    }
+
+    async fn prompt_context(&self, request: MemoryContextRequest) -> Option<PreparedMemory> {
+        if self.test_off_before_prompt.swap(false, Ordering::SeqCst) {
+            let _ = self.apply_settings(&MemorySettingsUpdate {
+                enabled: Some(false),
+                ..MemorySettingsUpdate::default()
+            });
+        }
+        match self.prepare(request, true, MemoryDelivery::Prompt).await {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                self.record_failure(error);
+                None
+            }
+        }
+    }
+
+    async fn still_valid(&self, prepared: &PreparedMemory) -> bool {
+        if !self.still_fresh(prepared) {
+            return false;
+        }
+        // Git is asked again, within the check's own deadline, and must
+        // describe the checkout the block was read for: same top level, git
+        // and common dir, anchor, HEAD commit and shallowness.
+        let deadline = tokio::time::Instant::now() + self.budget();
+        let current = self
+            .resolver
+            .still_current(&prepared.project, deadline)
+            .await;
+        if prepared.delivery == MemoryDelivery::Prompt {
+            let hook = self
+                .test_during_prompt_check
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            if let Some(hook) = hook {
+                hook(self);
+            }
+        }
+        match current {
+            // Settings or memory could have changed while git ran.
+            Ok(current) => current && self.still_fresh(prepared),
+            Err(why) => {
+                self.note_unresolved(why, true);
+                false
+            }
+        }
+    }
+
+    fn still_fresh(&self, prepared: &PreparedMemory) -> bool {
+        let settings = self.settings.get();
+        settings.enabled
+            && settings.automatic_retrieval
+            && self.epoch.load(Ordering::SeqCst) == prepared.settings_epoch
+            && self.store.generation() == prepared.store_generation
+    }
+
+    fn delivered(&self, prepared: PreparedMemory, turn_id: Option<TurnId>) {
+        {
+            let mut sessions = self
+                .sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let entry = sessions
+                .entry(prepared.thread_id.clone())
+                .or_insert_with(|| (prepared.session_key.clone(), HashSet::new()));
+            if entry.0 != prepared.session_key {
+                *entry = (prepared.session_key.clone(), HashSet::new());
+            }
+            for item in &prepared.entries {
+                entry.1.insert((item.memory_id.clone(), item.revision));
+            }
+        }
+        self.counters
+            .injected
+            .fetch_add(prepared.entries.len() as u64, Ordering::Relaxed);
+        let at = Utc::now();
+        let records: Vec<InjectionRecord> = prepared
+            .entries
+            .iter()
+            .map(|item| InjectionRecord {
+                thread_id: prepared.thread_id.clone(),
+                session_key: prepared.session_key.clone(),
+                memory_id: item.memory_id.clone(),
+                revision: item.revision,
+                tier: item.tier,
+                delivery: prepared.delivery,
+                tokens: item.tokens,
+                reasons: item.reasons.clone(),
+                turn_id: turn_id.clone(),
+                at,
+            })
+            .collect();
+        let ids: Vec<MemoryId> = prepared
+            .entries
+            .iter()
+            .map(|item| item.memory_id.clone())
+            .collect();
+        let store = self.store.clone();
+        let events = self.events.clone();
+        let thread_id = prepared.thread_id.clone();
+        tokio::spawn(async move {
+            if let Err(error) = store.record_injections(&records).await {
+                tracing::warn!(%error, "memory could not record an injection");
+            }
+            let _ = events.send(MemoryEvent {
+                ids,
+                reason: MemoryChangeReason::Injected,
+                thread_id: Some(thread_id),
+            });
+        });
+    }
+
+    fn note_timeout(&self) {
+        self.counters.timeouts.fetch_add(1, Ordering::Relaxed);
+        self.note_error("retrieval missed its 150 ms deadline; the turn went without memory");
+    }
+
+    fn note_failure(&self, message: &str) {
+        self.counters.failures.fetch_add(1, Ordering::Relaxed);
+        self.note_error(format!("injection failed: {message}"));
+    }
+}

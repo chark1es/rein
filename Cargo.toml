@@ -19,6 +19,7 @@ rein-daemon = { path = "crates/rein-daemon" }
 rein-forge = { path = "crates/rein-forge" }
 rein-harness = { path = "crates/rein-harness" }
 rein-mcp = { path = "crates/rein-mcp" }
+rein-memory = { path = "crates/rein-memory" }
 rein-meter = { path = "crates/rein-meter" }
 rein-protocol = { path = "crates/rein-protocol" }
 rein-proxy = { path = "crates/rein-proxy" }

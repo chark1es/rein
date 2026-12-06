@@ -24,6 +24,7 @@ import type { IssueScope } from "./IssueScope";
 import type { LinearProjectTeam } from "./LinearProjectTeam";
 import type { McpRequest } from "./McpRequest";
 import type { McpServerInput } from "./McpServerInput";
+import type { MemoryRequest } from "./MemoryRequest";
 import type { ModelPriceOverride } from "./ModelPriceOverride";
 import type { PairScope } from "./PairScope";
 import type { ProjectSource } from "./ProjectSource";
@@ -807,7 +808,11 @@ name: string, } | { "type": "mcp",
 /**
  * Operation to perform.
  */
-request: McpRequest, } | { "type": "skills_list", 
+request: McpRequest, } | { "type": "memory", 
+/**
+ * Operation to perform.
+ */
+request: MemoryRequest, } | { "type": "skills_list", 
 /**
  * Host to inspect.
  */

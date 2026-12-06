@@ -17,6 +17,8 @@ import type { Item } from "./Item";
 import type { McpCaller } from "./McpCaller";
 import type { McpServerStatusKind } from "./McpServerStatusKind";
 import type { McpShareApproval } from "./McpShareApproval";
+import type { MemoryChangeReason } from "./MemoryChangeReason";
+import type { MemoryId } from "./MemoryId";
 import type { PlanStep } from "./PlanStep";
 import type { SkillSyncStatus } from "./SkillSyncStatus";
 import type { SubagentId } from "./SubagentId";
@@ -341,7 +343,20 @@ host: HostId,
 /**
  * When the daemon observed it.
  */
-at: string, } | { "type": "sync_status" } & SkillSyncStatus | { "type": "transport_status" } & TransportStatus | { "type": "mcp_server_status", 
+at: string, } | { "type": "sync_status" } & SkillSyncStatus | { "type": "transport_status" } & TransportStatus | { "type": "memory_changed", 
+/**
+ * The memories that changed; empty when settings changed.
+ */
+ids: Array<MemoryId>, 
+/**
+ * What happened.
+ */
+reason: MemoryChangeReason, 
+/**
+ * The thread involved: the one a memory was injected into, or whose
+ * agent wrote it.
+ */
+thread_id: ThreadId | null, } | { "type": "mcp_server_status", 
 /**
  * Server name.
  */

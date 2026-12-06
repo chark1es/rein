@@ -31,6 +31,7 @@ pure views over a single Rust daemon and one typed WebSocket protocol.
 | `crates/rein-vt` | Terminal (VT) handling for PTY output. |
 | `crates/rein-mcp`, `rein-skills` | The in-tree MCP hub with cross-machine sharing, and skill bundles with registry sync. |
 | `crates/rein-proxy`, `rein-meter` | CLIProxyAPI routing and failover, and the durable usage ledger. |
+| `crates/rein-memory` | Cross-harness memory: the `memory.db` store with FTS5 search, ranking, budgets, the `<rein_memory>` renderer and secret refusal. |
 | `crates/rein-forge` | Forge integration (branches, PRs). |
 | `apps/ui` | React 19 + Vite + Tailwind v4 shell; shadcn primitives, design tokens from `DESIGN.md`. |
 | `apps/desktop`, `apps/mobile` | Tauri v2 shells. Excluded from the Cargo workspace; they consume `apps/ui/dist`. |
@@ -44,7 +45,8 @@ line comments are in [docs/diffs.md](docs/diffs.md); scheduled tasks and webhook
 in [docs/text-generation.md](docs/text-generation.md). Packaging and the tag-driven release process
 are in [docs/release.md](docs/release.md); relay deployment is in
 [docs/self-hosting.md](docs/self-hosting.md). Tools for agents rein runs, and OAuth access for
-outside agents, are in [docs/outside-agents.md](docs/outside-agents.md).
+outside agents, are in [docs/outside-agents.md](docs/outside-agents.md). Cross-harness memory (a
+Labs feature) is in [docs/memory.md](docs/memory.md).
 
 ## Known limits
 

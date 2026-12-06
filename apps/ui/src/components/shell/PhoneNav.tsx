@@ -1,4 +1,5 @@
 import {
+  BookMarkedIcon,
   ChartNoAxesColumnIcon,
   GitPullRequestIcon,
   InboxIcon,
@@ -9,6 +10,7 @@ import type * as React from "react";
 import { useTranslation } from "react-i18next";
 
 import { pendingMcpApprovals, useMcp } from "@/features/mcp/store";
+import { useMemoryOn } from "@/features/memory/store";
 import { useNow } from "@/hooks/use-now";
 import { formatNumber } from "@/lib/i18n";
 import { needsAttention } from "@/lib/inbox";
@@ -33,6 +35,12 @@ const TABS = [
     labelKey: "footer.usage",
     icon: ChartNoAxesColumnIcon,
     route: { kind: "placeholder", surface: "usage", path: "/usage" } as Route,
+  },
+  {
+    key: "memory",
+    labelKey: "footer.memory",
+    icon: BookMarkedIcon,
+    route: { kind: "placeholder", surface: "memory", path: "/memory" } as Route,
   },
   {
     key: "pairing",
@@ -68,6 +76,8 @@ export function PhoneNav() {
   const route = useApp((state) => state.ui.route);
   const threads = useApp((state) => state.threads);
   const approvals = useMcp((state) => state.approvals);
+  // Memory is a Labs feature; its tab shows only while it is on.
+  const memoryOn = useMemoryOn();
   const now = useNow();
   const needsYou =
     Object.values(threads).filter((thread) => needsAttention(thread, now)).length +
@@ -75,7 +85,7 @@ export function PhoneNav() {
 
   return (
     <nav className="q-ph-tabbar" aria-label={t("phoneNav.label")}>
-      {TABS.map((tab) => (
+      {TABS.filter((tab) => tab.key !== "memory" || memoryOn).map((tab) => (
         <button
           key={tab.key}
           type="button"

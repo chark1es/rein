@@ -788,7 +788,7 @@ impl DaemonBuilder {
                 Arc::clone(&manager),
                 Arc::clone(&pr_links),
                 Arc::clone(&forge),
-                agent_tool_settings,
+                Arc::clone(&agent_tool_settings),
                 Arc::clone(&redactor),
                 hosts.local_id().clone(),
             )
@@ -807,6 +807,38 @@ impl DaemonBuilder {
             hosts.local_id().clone(),
         ));
         mcp.set_outside_agents(Arc::clone(&outside));
+
+        // Cross-harness memory (ADR-085): its own SQLite file beside the
+        // journal, so a memory write never blocks a thread write. It is a
+        // Labs feature, off by default; the store opens either way so export,
+        // stats and delete-all work while it is off.
+        let host_label = hosts
+            .summaries()
+            .into_iter()
+            .find(|summary| summary.host_id == hosts.local_id())
+            .map(|summary| summary.name)
+            .unwrap_or_default();
+        let memory = Arc::new(
+            crate::memory::MemoryService::open(
+                &self.config.data_dir,
+                Arc::clone(&manager),
+                Some(Arc::clone(&projects)),
+                hosts.local_id().clone(),
+                host_label,
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!("open memory: {error}"))?,
+        );
+        manager
+            .set_memory_source(Arc::clone(&memory) as Arc<dyn crate::memory::MemoryContextSource>);
+        mcp.hub()
+            .register_provider(Arc::new(crate::memory::tools::MemoryToolsProvider::new(
+                Arc::clone(&memory),
+                Arc::clone(&agent_tool_settings),
+                hosts.local_id().clone(),
+            )));
+        outside.set_memory(Arc::clone(&memory));
+        memory.start();
 
         // Delegation rides the same hub and namespace as the diagnostic tools;
         // each session's bearer token scopes a call to its own thread.
@@ -930,6 +962,7 @@ impl DaemonBuilder {
             text_generation,
             guest,
             schedules,
+            memory,
         })
     }
 }
@@ -978,6 +1011,8 @@ pub struct Daemon {
     text_generation: Arc<crate::text_generation::TextGenerationService>,
     guest: Arc<crate::guest::GuestService>,
     schedules: Arc<ScheduleService>,
+    /// Cross-harness memory (ADR-085).
+    memory: Arc<crate::memory::MemoryService>,
     /// The network-listener setting resolved at build time.
     network_access_enabled: bool,
 }
@@ -1123,6 +1158,11 @@ impl Daemon {
     /// Scheduled tasks (tests and diagnostics).
     pub fn schedules(&self) -> Arc<ScheduleService> {
         Arc::clone(&self.schedules)
+    }
+
+    /// Cross-harness memory (tests and diagnostics).
+    pub fn memory(&self) -> Arc<crate::memory::MemoryService> {
+        Arc::clone(&self.memory)
     }
 
     /// Binds the primary and optional extra listener.
@@ -1273,6 +1313,7 @@ impl Daemon {
             guest: Arc::clone(&self.guest),
             alerts: Arc::clone(&self.alerts),
             schedules: Arc::clone(&self.schedules),
+            memory: Arc::clone(&self.memory),
         };
 
         // The network listener serves a restricted router: liveness and the
@@ -1561,6 +1602,9 @@ impl BoundDaemon {
         worktrees.shutdown().await;
         subagents.shutdown().await;
         manager.shutdown().await;
+        // After the manager: a turn that was still being delivered may record
+        // its injection on the way out.
+        state.memory.shutdown().await;
         // Every create whose thread never started rolls back here; the wait
         // keeps a shutdown from losing that cleanup with the process. A thread
         // that committed while admission drained keeps its checkout.

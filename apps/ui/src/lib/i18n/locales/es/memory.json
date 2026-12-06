@@ -1,0 +1,323 @@
+{
+  "title": "Memoria",
+  "new": "Nueva memoria",
+  "search": "Buscar en la memoria",
+  "retry": "Reintentar",
+  "more": "Mostrar más",
+  "pinned": "Fijada",
+  "loading": "Cargando la memoria",
+  "loadingOne": "Cargando la memoria seleccionada",
+  "gate": {
+    "off": {
+      "title": "La memoria está en Labs",
+      "body": "rein puede guardar notas del trabajo de tus agentes y pasar las relevantes al siguiente turno, lo ejecute el harness que lo ejecute. Está desactivada en esta máquina.",
+      "action": "Abrir Labs"
+    },
+    "unsupported": {
+      "title": "Este daemon no tiene memoria",
+      "body": "Actualiza rein en esa máquina para compartir memoria entre harnesses."
+    },
+    "error": {
+      "title": "No se pudo cargar la memoria",
+      "body": "El daemon no respondió."
+    }
+  },
+  "views": {
+    "label": "Qué memorias",
+    "active": "En uso",
+    "suggested": "Sugeridas",
+    "review": "Por revisar",
+    "archived": "Archivadas"
+  },
+  "note": {
+    "suggestions_one": "{{count, number}} sugerencia",
+    "suggestions_many": "{{count, number}} sugerencias",
+    "suggestions_other": "{{count, number}} sugerencias",
+    "reviews_one": "{{count, number}} memoria por comprobar",
+    "reviews_many": "{{count, number}} memorias por comprobar",
+    "reviews_other": "{{count, number}} memorias por comprobar",
+    "both": "{{suggestions}} y {{reviews}} te esperan.",
+    "suggestionsWait_one": "{{count, number}} sugerencia de un agente te espera.",
+    "suggestionsWait_many": "{{count, number}} sugerencias de agentes te esperan.",
+    "suggestionsWait_other": "{{count, number}} sugerencias de agentes te esperan.",
+    "reviewsWait_one": "Un agente marcó {{count, number}} memoria como errónea o desactualizada.",
+    "reviewsWait_many": "Los agentes marcaron {{count, number}} memorias como erróneas o desactualizadas.",
+    "reviewsWait_other": "Los agentes marcaron {{count, number}} memorias como erróneas o desactualizadas.",
+    "review": "Revisar"
+  },
+  "filters": {
+    "scope": "Ámbito",
+    "allScopes": "Todos los ámbitos",
+    "category": "Tipo",
+    "allCategories": "Todos los tipos"
+  },
+  "errors": {
+    "list": "No se pudieron cargar las memorias",
+    "detail": "No se pudo cargar esta memoria"
+  },
+  "empty": {
+    "search": "Ninguna memoria coincide con «{{query}}».",
+    "active": {
+      "title": "Todavía no hay nada guardado",
+      "body": "Los agentes guardan notas aquí mientras trabajan, y tú también puedes. Cada turno recibe las que le encajan."
+    },
+    "suggested": {
+      "title": "No hay sugerencias",
+      "body": "Cuando un agente propone una nota sobre ti, o un cambio en una que escribiste, te espera aquí."
+    },
+    "review": {
+      "title": "Nada que revisar",
+      "body": "Una memoria que un agente marca como errónea o desactualizada espera aquí hasta que la compruebes."
+    },
+    "archived": {
+      "title": "Nada archivado",
+      "body": "Las memorias archivadas se conservan, pero ya no se envían a los agentes."
+    }
+  },
+  "row": {
+    "proposesChange": "{{agent}} propone un cambio",
+    "proposesForget": "{{agent}} pide olvidarla",
+    "anAgent": "Un agente",
+    "suggestedBy": "Sugerida por {{agent}}",
+    "suggestedOutside": "Sugerida por un agente externo",
+    "yours": "Escrita por ti",
+    "disputed": "Marcada como errónea"
+  },
+  "category": {
+    "personal": "Personal",
+    "project": "Proyecto",
+    "experiential": "Experiencia",
+    "working": "Nota del hilo"
+  },
+  "scope": {
+    "global": "En todas partes",
+    "project": "Proyecto",
+    "thread": "Hilo",
+    "machine": "Esta máquina",
+    "threadNamed": "Hilo: {{title}}"
+  },
+  "verification": {
+    "user_stated": "Dicho por ti",
+    "verified": "Verificada",
+    "unverified": "Sin verificar",
+    "disputed": "Marcada como errónea o desactualizada"
+  },
+  "origin": {
+    "user_authored": "Escrita por ti",
+    "user_requested": "Pedida por ti",
+    "consolidated": "Combinada a partir de otras memorias",
+    "inferredBy": "Deducida del trabajo de {{agent}}",
+    "inferred": "Deducida de un hilo",
+    "savedBy": "Guardada por {{agent}}",
+    "outside": "Sugerida por un agente externo"
+  },
+  "status": {
+    "active": "En uso",
+    "suggested": "Sugerida",
+    "archived": "Archivada",
+    "superseded": "Reemplazada"
+  },
+  "tier": {
+    "core": "Básica",
+    "relevant": "Relevante"
+  },
+  "reason": {
+    "pinned": "Fijada",
+    "yours": "Escrita por ti",
+    "keyword": "Palabras clave: {{terms}}",
+    "scope": {
+      "global": "En todas partes",
+      "project": "Este proyecto",
+      "thread": "Este hilo",
+      "machine": "Esta máquina"
+    }
+  },
+  "editor": {
+    "newTitle": "Nueva memoria",
+    "editTitle": "Editar memoria",
+    "reviewTitle": "Editar y aceptar",
+    "description": "Una nota breve que los agentes reciben cuando encaja con su trabajo. Funciona mejor un dato por memoria.",
+    "title": "Título",
+    "titlePlaceholder": "Ejecuta la suite de integración con make check",
+    "body": "Nota",
+    "bodyPlaceholder": "Lo que un agente debería saber, y por qué.",
+    "bytes": "{{used}} / {{max}} bytes",
+    "whereLabel": "Visible en",
+    "where": {
+      "global": "En todas partes",
+      "globalHint": "Todos los hilos y proyectos",
+      "machine": "Esta máquina",
+      "machineHint": "Hilos que se ejecutan en esta máquina"
+    },
+    "kind": "Tipo",
+    "pin": "Fijar",
+    "pinHint": "Se envía al inicio de cada sesión que puede verla",
+    "secretsNote": "rein rechaza notas que contengan claves, tokens o contraseñas.",
+    "reviewUpdateNote": "Al aceptar solo cambian el título y el texto de la memoria a la que se refiere.",
+    "create": "Guardar memoria",
+    "acceptEdited": "Aceptar"
+  },
+  "detail": {
+    "gone": "Esta memoria ya no existe",
+    "goneBody": "Se eliminó, o ya se respondió a la sugerencia de un agente.",
+    "updated": "Actualizada {{age}}",
+    "archived": "Archivada. Los agentes ya no la reciben.",
+    "superseded": "Reemplazada por una memoria más nueva. Los agentes ya no la reciben.",
+    "noBody": "Sin nota, solo el título.",
+    "tags": "Etiquetas",
+    "disputed": "Un agente marcó esta memoria como errónea o desactualizada. Se sigue enviando, con menos prioridad.",
+    "markVerified": "Marcar como verificada",
+    "readOnly": "Este dispositivo puede ver la memoria, pero no cambiarla."
+  },
+  "actions": {
+    "pin": "Fijar",
+    "unpin": "Desfijar",
+    "archive": "Archivar",
+    "restore": "Restaurar"
+  },
+  "delete": {
+    "title": "¿Eliminar esta memoria?",
+    "body": "Los agentes dejan de recibirla y ninguno puede volver a guardar la misma nota en este ámbito. El historial de los hilos no se toca."
+  },
+  "suggestion": {
+    "label": "Te espera",
+    "outside": "Un agente externo",
+    "aMemory": "una memoria",
+    "create": "{{agent}} sugiere recordar esto.",
+    "update": "{{agent}} sugiere cambiar «{{target}}» por esto.",
+    "forget": "{{agent}} pide olvidar «{{target}}».",
+    "reason": "Motivo: {{reason}}",
+    "now": "Ahora",
+    "reject": "Rechazar",
+    "edit": "Editar",
+    "accept": "Aceptar",
+    "acceptForget": "Olvidarla"
+  },
+  "facts": {
+    "category": "Tipo",
+    "scope": "Visible en",
+    "origin": "Origen",
+    "source": "Hilo",
+    "sourceThread": "Abrir el hilo",
+    "verification": "Confianza",
+    "created": "Guardada",
+    "updated": "Modificada",
+    "used": "Enviada a agentes",
+    "usedCount_one": "{{count, number}} vez",
+    "usedCount_many": "{{count, number}} veces",
+    "usedCount_other": "{{count, number}} veces",
+    "neverUsed": "Todavía no",
+    "feedback": "Opinión de los agentes",
+    "feedbackCounts": "{{useful}} útil · {{notUseful}} no útil"
+  },
+  "history": {
+    "title": "Historial",
+    "revision": "Revisión {{n, number}}",
+    "you": "Tú",
+    "retention": "rein, según la retención",
+    "reasons": {
+      "written": "Escrita en rein",
+      "edited": "Editada en rein",
+      "pinned": "Fijada",
+      "unpinned": "Desfijada",
+      "archived": "Archivada",
+      "restored": "Restaurada",
+      "accepted": "Aceptada",
+      "editedBeforeAccepting": "Editada antes de aceptarla",
+      "remembered": "Guardada por un agente",
+      "outside": "Sugerida por un agente externo",
+      "unused": "Archivada por no usarse"
+    }
+  },
+  "thread": {
+    "label": "Memoria en este hilo",
+    "short": "Memoria",
+    "offShort": "Memoria desactivada",
+    "off": "La memoria está desactivada en este hilo",
+    "count_one": "Memoria: {{count, number}} nota enviada en esta sesión",
+    "count_many": "Memoria: {{count, number}} notas enviadas en esta sesión",
+    "count_other": "Memoria: {{count, number}} notas enviadas en esta sesión",
+    "title": "Memoria en este hilo",
+    "use": "Usar memoria en este hilo",
+    "disabled": "Este hilo no recibe memorias y su agente no ve las herramientas de memoria.",
+    "projectExcluded": "La memoria está desactivada para {{project}} en Ajustes → Memoria.",
+    "sent": "Enviado en esta sesión",
+    "tokens_one": "{{count, number}} token",
+    "tokens_many": "{{count, number}} tokens",
+    "tokens_other": "{{count, number}} tokens",
+    "nothingSent": "Nada todavía. Las notas se envían con el mensaje al que encajan.",
+    "earlier_one": "{{count, number}} más en sesiones anteriores.",
+    "earlier_many": "{{count, number}} más en sesiones anteriores.",
+    "earlier_other": "{{count, number}} más en sesiones anteriores.",
+    "saved": "Guardadas por este hilo",
+    "changed": "Modificadas por este hilo",
+    "open": "Abrir Memoria",
+    "deleted": "Una memoria eliminada"
+  },
+  "labs": {
+    "title": "Memoria",
+    "switch": "Memoria entre harnesses",
+    "hint": "rein guarda notas breves del trabajo de tus agentes y pasa las relevantes al siguiente turno, lo ejecute el harness que lo ejecute.",
+    "offNote": "Desactivada: los agentes no reciben memorias, las herramientas de memoria se ocultan y la página Memoria se cierra. Las memorias guardadas se conservan hasta que las elimines en Ajustes → Memoria.",
+    "onNote": "Activada: los ajustes, proyectos y almacenamiento están en Ajustes → Memoria."
+  },
+  "settings": {
+    "title": "Memoria",
+    "lead": "Notas que rein guarda sobre ti y tus proyectos, almacenadas en memory.db en esta máquina. Una nota solo sale de la máquina dentro de un turno, enviada al proveedor del modelo del harness que lo ejecuta.",
+    "offTitle": "La memoria está desactivada",
+    "offBody": "Actívala en Labs. El almacenamiento, la exportación y la eliminación total funcionan aunque esté desactivada.",
+    "readOnly": "Este dispositivo puede ver estos ajustes, pero no cambiarlos.",
+    "retrieval": "Enviar memorias a los agentes",
+    "automatic": "Enviar las memorias relevantes con cada turno",
+    "automaticHint": "Desactivado, las herramientas de memoria son la única forma de que un agente las vea.",
+    "core": "Notas básicas",
+    "coreHint": "Notas fijadas y las que escribiste tú, enviadas una vez por sesión",
+    "relevant": "Notas coincidentes",
+    "relevantHint": "Notas que coinciden con el mensaje, enviadas con él",
+    "tokens_one": "{{count, number}} token",
+    "tokens_many": "{{count, number}} tokens",
+    "tokens_other": "{{count, number}} tokens",
+    "budgetNote": "Los presupuestos son un límite superior, y nunca superan el 5 % de la ventana de contexto del modelo cuando el harness la indica. Un turno espera como mucho 150 ms a la memoria y luego sigue sin ella.",
+    "agents": "Qué pueden guardar los agentes",
+    "review": "Revisar las notas de proyecto de los agentes",
+    "reviewHint": "Las notas que un agente guarda sobre un proyecto te esperan en lugar de usarse enseguida.",
+    "personalNote": "Las notas sobre ti siempre te esperan, y los agentes no pueden cambiar ni eliminar lo que escribiste o fijaste; lo piden.",
+    "projects": "Proyectos",
+    "projectsHint": "Un repositorio es un solo proyecto en todos sus worktrees y clones. Desactivado, sus hilos no reciben memorias ni ven las herramientas de memoria.",
+    "noProjects": "Los proyectos aparecen aquí cuando un hilo se ejecuta en ellos.",
+    "projectCount_one": "{{count, number}} memoria",
+    "projectCount_many": "{{count, number}} memorias",
+    "projectCount_other": "{{count, number}} memorias",
+    "useIn": "Usar memoria en {{project}}",
+    "retention": "Retención",
+    "working": "Notas de hilos",
+    "workingHint": "Se eliminan este tiempo después de que su hilo se resuelve",
+    "days_one": "{{count, number}} día",
+    "days_many": "{{count, number}} días",
+    "days_other": "{{count, number}} días",
+    "archive": "Notas de agentes sin usar",
+    "archiveHint": "Se archivan cuando nadie las encontró útiles y no cambiaron",
+    "never": "Conservar",
+    "after_one": "Archivar tras {{count, number}} día",
+    "after_many": "Archivar tras {{count, number}} días",
+    "after_other": "Archivar tras {{count, number}} días",
+    "storage": "Almacenamiento",
+    "onDisk": "memory.db",
+    "counts": "{{active}} en uso · {{suggested}} sugeridas · {{archived}} archivadas",
+    "open": "Memorias",
+    "openHint": "Lee, edita y revisa todas las memorias",
+    "openAction": "Abrir Memoria",
+    "export": "Exportar",
+    "exportHint": "Todas las memorias y su historial, en JSON",
+    "exportAction": "Exportar…",
+    "deleteAll": "Eliminar toda la memoria",
+    "deleteAllHint": "Todas las memorias de todos los ámbitos en esta máquina",
+    "deleteAllAction": "Eliminar todo",
+    "deleteAllTitle": "¿Eliminar todas las memorias?",
+    "deleteAllBody": "Se eliminan todas las memorias de esta máquina, con su historial. Los agentes no pueden volver a guardar las mismas notas salvo que las escribas tú. El historial de los hilos no se toca.",
+    "deleted_one": "Se eliminó {{count, number}} memoria.",
+    "deleted_many": "Se eliminaron {{count, number}} memorias.",
+    "deleted_other": "Se eliminaron {{count, number}} memorias.",
+    "lastError": "Último problema: {{error}} ({{when}})"
+  }
+}

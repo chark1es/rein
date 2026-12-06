@@ -42,7 +42,8 @@
     "pr": "Pull requests",
     "issues": "Issues",
     "usage": "Uso",
-    "settings": "Ajustes"
+    "settings": "Ajustes",
+    "memory": "Memoria"
   },
   "status": {
     "connecting": "Conectando…",

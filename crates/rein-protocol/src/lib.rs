@@ -44,6 +44,7 @@ pub mod import;
 pub mod issues;
 pub mod legacy;
 pub mod mcp;
+pub mod memory;
 mod notifications;
 pub mod projects;
 mod proxy;
@@ -119,6 +120,14 @@ pub use mcp::{
     McpSharePolicy, McpShareView, McpTestCallResult, McpToolInfo, McpTransportInput,
     McpTransportView, OutsideAgentLevel, OutsideAgentSettings, OutsideAgentSignIn,
     OutsideAgentView,
+};
+pub use memory::{
+    Memory, MemoryCategory, MemoryChangeReason, MemoryDeleteScope, MemoryDelivery, MemoryDraft,
+    MemoryExport, MemoryExportRevision, MemoryFilter, MemoryId, MemoryInjection, MemoryOrigin,
+    MemoryPage, MemoryPatch, MemoryProject, MemoryProposal, MemoryRequest, MemoryReviewDecision,
+    MemoryRevision, MemoryScope, MemoryScopeInput, MemoryScopeKind, MemorySettings,
+    MemorySettingsUpdate, MemorySettingsView, MemoryStats, MemoryStatus, MemoryThreadView,
+    MemoryTier, MemoryVerification,
 };
 pub use notifications::{AgentActivity, AgentAlertSettings, AgentAlertState};
 pub use projects::{

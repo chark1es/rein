@@ -106,7 +106,8 @@
       "autoSettleNever": "此对话从不自动了结",
       "autoSettleFollow": "此对话按设置自动了结",
       "snooze": "稍后提醒：{{choice}}",
-      "snoozeCustom": "稍后提醒：自定义…"
+      "snoozeCustom": "稍后提醒：自定义…",
+      "memory": "记忆"
     },
     "footer": {
       "move": "移动",

@@ -97,6 +97,7 @@ import type {
 import { sameIds, trimModelId } from "@/lib/model-id";
 import { decodeBinaryFrame, encodeBinaryFrame, BinaryKind as TerminalBinaryKind } from "./binary";
 import { MockForge } from "./mockForge";
+import { MockMemory } from "./mockMemory";
 import type { Transport, TransportHandlers } from "./types";
 
 type MockThread = {
@@ -2206,6 +2207,7 @@ class MockDaemon {
   private adoptedSkillPaths = new Set<string>();
   private syncEmitted = false;
   private readonly forge = new MockForge();
+  private readonly memory = new MockMemory();
   private created = 0;
   private nextTerminal = 0;
   private readonly failLists: boolean;
@@ -2520,6 +2522,7 @@ class MockDaemon {
           account_limits: true,
           usage_prices: true,
           usage_hidden_models: true,
+          memory: true,
           usage_model_merges: true,
         });
         return;
@@ -3279,6 +3282,14 @@ class MockDaemon {
         this.handlers.onMessage(wire({ kind: "terminal_event", event: notice }));
         return;
       }
+      case "memory":
+        this.memory.handle(body.request, {
+          ok: (response) => this.ok(frame.id, response),
+          err: (code, message, hint) => this.err(frame.id, code, message, hint),
+          transient: (event) => this.sendTransient(event),
+          threadTitle: (threadId) => this.threads.get(threadId)?.summary.title ?? null,
+        });
+        return;
       case "subagent": {
         const request = body.request;
         if (request.type === "list_subagents") {

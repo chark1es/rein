@@ -411,6 +411,11 @@ pub struct FakeHarness {
     session_efforts: Option<SessionEfforts>,
     /// Every startup's resume and fork intent, when a test asked for it.
     session_starts: Option<SessionStarts>,
+    /// Every startup's session instructions, when a test asked for them.
+    session_instructions: Option<SessionInstructions>,
+    /// Sessions start without their instructions, as Claude Code does when
+    /// its instructions file cannot be written.
+    drop_session_instructions: bool,
     /// Every prompt a session was asked to write, when a test asked for it.
     sent_prompts: Option<SentPrompts>,
     /// A test-only latch between a `send`'s prompt and its completion.
@@ -452,6 +457,8 @@ pub struct FakeHarness {
     /// A test-only switch: prompts after the first `n` fail with this
     /// (possibly untyped) error instead of being answered.
     send_failure_after: Option<(usize, SendFailure)>,
+    /// Only the first send past `send_failure_after` fails.
+    send_failure_once: bool,
     /// A test-only latch before a session's event stream ends.
     stream_end_gate: Option<Gate>,
     /// A test-only latch before a dead send's trailing `TurnCompleted`.
@@ -739,6 +746,21 @@ impl SessionStarts {
     }
 }
 
+/// The session instructions each startup of one fake harness carried, in
+/// order (`None` for a startup without any).
+#[derive(Clone, Debug, Default)]
+pub struct SessionInstructions(Arc<Mutex<Vec<Option<String>>>>);
+
+impl SessionInstructions {
+    /// Every startup so far, oldest first.
+    pub fn get(&self) -> Vec<Option<String>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
 /// The prompts one fake harness was asked to write, in order.
 #[derive(Clone, Debug, Default)]
 pub struct SentPrompts(Arc<Mutex<Vec<String>>>);
@@ -953,6 +975,8 @@ impl Default for FakeHarness {
             start_attempts: None,
             session_models: None,
             session_starts: None,
+            session_instructions: None,
+            drop_session_instructions: false,
             sent_prompts: None,
             session_settings: None,
             session_mcp: None,
@@ -972,6 +996,7 @@ impl Default for FakeHarness {
             dead_sends_after: None,
             close_on_limit_failure: false,
             send_failure_after: None,
+            send_failure_once: false,
             stream_end_gate: None,
             trailing_completion_gate: None,
             stderr: None,
@@ -1411,6 +1436,20 @@ impl FakeHarness {
         (self, starts)
     }
 
+    /// Records each startup's session instructions.
+    pub fn with_session_instructions(mut self) -> (Self, SessionInstructions) {
+        let log = SessionInstructions::default();
+        self.session_instructions = Some(log.clone());
+        (self, log)
+    }
+
+    /// Starts every session without its session instructions, reporting
+    /// that it did not receive them.
+    pub fn with_session_instructions_dropped(mut self) -> Self {
+        self.drop_session_instructions = true;
+        self
+    }
+
     /// Records every prompt the daemon writes to a session.
     pub fn with_sent_prompts(mut self) -> (Self, SentPrompts) {
         let prompts = SentPrompts::default();
@@ -1702,6 +1741,19 @@ impl FakeHarness {
         self
     }
 
+    /// Lets the first `ok_sends` prompts of a session succeed, refuses the
+    /// next one with the definite pre-write error `NotSent`, and lets every
+    /// later one succeed again.
+    pub fn with_send_not_sent_once_after(
+        mut self,
+        ok_sends: usize,
+        message: impl Into<String>,
+    ) -> Self {
+        self.send_failure_after = Some((ok_sends, SendFailure::NotSent(message.into())));
+        self.send_failure_once = true;
+        self
+    }
+
     /// Lets the first `ok_sends` prompts succeed, then fails every later send
     /// with the typed limit signal an adapter parses for itself.
     ///
@@ -1970,6 +2022,16 @@ impl Harness for FakeHarness {
                 token: spec.env_overrides.get(crate::ENV_MCP_AUTH_TOKEN).cloned(),
             });
         }
+        if let Some(log) = &self.session_instructions {
+            log.0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(if self.drop_session_instructions {
+                    None
+                } else {
+                    spec.session_instructions.clone()
+                });
+        }
         if let Some(starts) = &self.session_starts {
             starts
                 .0
@@ -2166,7 +2228,10 @@ impl Harness for FakeHarness {
         let delay = self.send_delay.unwrap_or(env_delay);
 
         let names_session = !(self.text_without_session_started && spec.native_fork);
+        let instructions_applied =
+            spec.session_instructions.is_some() && !self.drop_session_instructions;
         Ok(Box::new(FakeSession {
+            instructions_applied,
             kind: self.kind,
             workspace: spec.workspace,
             session_id,
@@ -2206,6 +2271,7 @@ impl Harness for FakeHarness {
             dead_sends_after: self.dead_sends_after,
             close_on_limit_failure: self.close_on_limit_failure,
             send_failure_after: self.send_failure_after.clone(),
+            send_failure_once: self.send_failure_once,
             sends: 0,
             has_answered: false,
             write_gate: self.write_gate.clone(),
@@ -2233,6 +2299,8 @@ impl Harness for FakeHarness {
 
 /// The session returned by [`FakeHarness`].
 pub struct FakeSession {
+    /// Whether the session received its session instructions.
+    instructions_applied: bool,
     kind: HarnessKind,
     workspace: PathBuf,
     /// The id this session reported, so the daemon can tag provider boundaries
@@ -2296,6 +2364,8 @@ pub struct FakeSession {
     close_on_limit_failure: bool,
     /// Sends after this many fail with this test-only failure.
     send_failure_after: Option<(usize, SendFailure)>,
+    /// Only the first send past `send_failure_after` fails.
+    send_failure_once: bool,
     /// Prompts this session has been asked to write.
     sends: usize,
     /// Whether this session has already answered one send, so the gate only
@@ -2354,6 +2424,10 @@ pub struct FakeSession {
 impl HarnessSession for FakeSession {
     fn kind(&self) -> HarnessKind {
         self.kind
+    }
+
+    fn session_instructions_applied(&self) -> bool {
+        self.instructions_applied
     }
 
     fn session_id(&self) -> Option<String> {
@@ -2551,7 +2625,7 @@ impl HarnessSession for FakeSession {
         }
 
         if let Some((after, failure)) = self.send_failure_after.clone()
-            && self.sends > after
+            && (self.sends > after && (!self.send_failure_once || self.sends == after + 1))
         {
             if self.close_on_limit_failure && matches!(failure, SendFailure::RateLimited(_)) {
                 self.closed = true;
@@ -3054,6 +3128,7 @@ fn uuid_like(path: &std::path::Path) -> String {
 /// A minimal spec for tests.
 pub fn test_spec() -> SessionSpec {
     SessionSpec {
+        session_instructions: None,
         effort_named: false,
         workspace: PathBuf::from("/tmp/rein-workspace"),
         model: "test-model".into(),

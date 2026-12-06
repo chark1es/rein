@@ -2,6 +2,7 @@ import type { TFunction } from "i18next";
 import type { LucideIcon } from "lucide-react";
 import {
   BlocksIcon,
+  BookMarkedIcon,
   ChartNoAxesColumnIcon,
   CheckIcon,
   ChevronDownIcon,
@@ -53,6 +54,7 @@ import {
 } from "@/features/harnesses/harnessStore";
 import { serverStatus } from "@/features/mcp/labels";
 import { loadMcpServers, pendingMcpApprovals, useMcp } from "@/features/mcp/store";
+import { useMemory, useMemoryOn } from "@/features/memory/store";
 import {
   ProjectGroupSection,
   ProjectsHeader,
@@ -65,7 +67,6 @@ import { forgetMachine, pickMachine, shellKind, useRemote } from "@/features/rem
 import { loadSkills, useSkills } from "@/features/skills/store";
 import { useThreadSettings } from "@/features/threads/settings";
 import { SidebarUpdatePill } from "@/features/updates/SidebarUpdatePill";
-
 import { useInboxNow, useNow } from "@/hooks/use-now";
 import { errorWords } from "@/lib/client/errors";
 import { harnessLabel, machineSeed } from "@/lib/entities";
@@ -431,14 +432,14 @@ function HostsMenuContent({
 const NO_SKILLS: never[] = [];
 
 /** MCP servers and skills live under Settings, so the library has no button of its own. */
-type Destination = "pr" | "issues" | "usage" | "settings";
+type Destination = "pr" | "issues" | "usage" | "memory" | "settings";
 
 /** Each destination's name is `sidebar:footer.<key>`. */
 const DESTINATIONS: Array<{
   key: Destination;
   icon: LucideIcon;
   path: string;
-  command: CommandId;
+  command?: CommandId;
 }> = [
   {
     key: "pr",
@@ -457,6 +458,11 @@ const DESTINATIONS: Array<{
     icon: ChartNoAxesColumnIcon,
     path: "/usage",
     command: "nav.usage",
+  },
+  {
+    key: "memory",
+    icon: BookMarkedIcon,
+    path: "/memory",
   },
   {
     key: "settings",
@@ -483,6 +489,8 @@ function SidebarFooter({
   const [popoverOpen, setPopoverOpen] = useState(false);
   const noComputer = useApp((state) => state.noComputer);
   const hostLine = hostStatus({ loading, offline, rows, noComputer });
+  // Memory is a Labs feature: its button appears only while it is on.
+  const memoryOn = useMemoryOn();
 
   return (
     <div className="q-side-ft">
@@ -516,8 +524,12 @@ function SidebarFooter({
           onClose={() => setPopoverOpen(false)}
         />
       </Menu>
-      {DESTINATIONS.map((item) => (
-        <Tip key={item.key} label={t(`footer.${item.key}`)} command={item.command}>
+      {DESTINATIONS.filter((item) => item.key !== "memory" || memoryOn).map((item) => (
+        <Tip
+          key={item.key}
+          label={t(`footer.${item.key}`)}
+          {...(item.command ? { command: item.command } : {})}
+        >
           <button
             type="button"
             className={cn("q-ibtn q-side-dest", destination === item.key && "on")}
@@ -533,7 +545,9 @@ function SidebarFooter({
                       ? "issues"
                       : item.key === "usage"
                         ? "usage"
-                        : "settings",
+                        : item.key === "memory"
+                          ? "memory"
+                          : "settings",
                 path: item.path,
               })
             }
@@ -671,9 +685,11 @@ function ThreadsSidebar() {
         ? "pr"
         : route.surface === "usage"
           ? "usage"
-          : route.surface === "settings"
-            ? "settings"
-            : null
+          : route.surface === "memory"
+            ? "memory"
+            : route.surface === "settings"
+              ? "settings"
+              : null
       : null;
 
   return (
@@ -828,6 +844,8 @@ function SettingsSidebar() {
   const skills = skillInventory?.skills ?? NO_SKILLS;
   const daemonHost = useApp((state) => state.localHostId);
   const deviceCount = useRemote((state) => state.devices.length);
+  // Settings → Memory exists only on a daemon that has memory.
+  const memorySupported = useMemory((state) => state.supported === true);
   useHarnessVersions();
   const harnessUpdates = useHarnesses(harnessUpdateCount);
   // The Tools group shows counts for both halves, so read them once the daemon
@@ -880,125 +898,127 @@ function SettingsSidebar() {
       </div>
 
       <div className="q-side-list setnav">
-        {SETTINGS_SECTIONS.map((item) => {
-          const header = item.group && item.group !== group ? item.group : null;
-          group = item.group ?? group;
-          return (
-            <div key={item.key} style={{ display: "contents" }}>
-              {header ? (
-                <div className="q-side-h">
-                  <span>{t(`nav.groups.${header}`)}</span>
-                </div>
-              ) : null}
-              <button
-                type="button"
-                className="q-nav"
-                aria-current={
-                  !library && (section === "devices" ? "hosts" : section) === item.key
-                    ? "page"
-                    : undefined
-                }
-                onClick={() => go(settingsPath(item.key))}
-              >
-                <item.icon className="q-icon" strokeWidth={1.5} aria-hidden />
-                <span className="lbl">{t(`nav.sections.${item.key}`)}</span>
-                {item.key === "harnesses" && harnessUpdates > 0 ? (
-                  <Tip label={t("nav.harnessUpdates")}>
-                    <span className="ct q-num inline-flex items-center gap-1">
-                      <CircleArrowUpIcon
-                        className="size-3.5 shrink-0"
-                        strokeWidth={1.5}
-                        aria-hidden
-                      />
-                      {harnessUpdates}
-                    </span>
-                  </Tip>
-                ) : null}
-                {item.key === "hosts" ? (
-                  <span
-                    className="ct q-num"
-                    title={t("nav.hostsCount", {
-                      hosts: t("nav.hostCount", { count: rows.length }),
-                      devices: t("nav.deviceCount", { count: deviceCount }),
-                    })}
-                  >
-                    {rows.length}
-                  </span>
-                ) : null}
-              </button>
-              {item.key === "providers" ? (
-                <>
+        {SETTINGS_SECTIONS.filter((item) => item.key !== "memory" || memorySupported).map(
+          (item) => {
+            const header = item.group && item.group !== group ? item.group : null;
+            group = item.group ?? group;
+            return (
+              <div key={item.key} style={{ display: "contents" }}>
+                {header ? (
                   <div className="q-side-h">
-                    <span>{t("nav.tools")}</span>
-                    <Tip label={t("nav.addMcp")}>
-                      {/* Its hover pad hangs past the edge so the + ends with the counts below. */}
-                      <Button
-                        variant="ghost"
-                        size="icon-sm"
-                        className="-me-1"
-                        aria-label={t("nav.addMcp")}
-                        onClick={() => {
-                          setLibrarySelected("__new");
-                          goLibrary("/library");
-                        }}
-                      >
-                        <PlusIcon strokeWidth={1.5} aria-hidden />
-                      </Button>
-                    </Tip>
+                    <span>{t(`nav.groups.${header}`)}</span>
                   </div>
-                  <button
-                    type="button"
-                    className={cn("q-nav", library && !skillsActive && "parent")}
-                    aria-current={library && !skillsActive ? "page" : undefined}
-                    onClick={() => {
-                      setLibrarySelected(mcpServers[0]?.name ?? "");
-                      goLibrary("/library");
-                    }}
-                  >
-                    <PlugIcon className="q-icon" strokeWidth={1.5} aria-hidden />
-                    <span className="lbl">{t("nav.mcpServers")}</span>
-                    <span className="ct q-num">{mcpServers.length}</span>
-                  </button>
-                  {/* Empty, the list would still add its padding and a flex gap and nudge Skills down. */}
-                  {library && !skillsActive && mcpServers.length > 0 ? (
-                    <div className="q-set-sub">
-                      {mcpServers.map((server) => {
-                        const status = serverStatus(server);
-                        return (
-                          <button
-                            key={server.name}
-                            type="button"
-                            className="q-set-subrow"
-                            aria-current={
-                              layout.librarySelected === server.name ? "true" : undefined
-                            }
-                            onClick={() => openMcp(server.name)}
-                          >
-                            <span>{server.name}</span>
-                            <McpHealthGlyph status={status} />
-                          </button>
-                        );
-                      })}
-                    </div>
+                ) : null}
+                <button
+                  type="button"
+                  className="q-nav"
+                  aria-current={
+                    !library && (section === "devices" ? "hosts" : section) === item.key
+                      ? "page"
+                      : undefined
+                  }
+                  onClick={() => go(settingsPath(item.key))}
+                >
+                  <item.icon className="q-icon" strokeWidth={1.5} aria-hidden />
+                  <span className="lbl">{t(`nav.sections.${item.key}`)}</span>
+                  {item.key === "harnesses" && harnessUpdates > 0 ? (
+                    <Tip label={t("nav.harnessUpdates")}>
+                      <span className="ct q-num inline-flex items-center gap-1">
+                        <CircleArrowUpIcon
+                          className="size-3.5 shrink-0"
+                          strokeWidth={1.5}
+                          aria-hidden
+                        />
+                        {harnessUpdates}
+                      </span>
+                    </Tip>
                   ) : null}
-                  <button
-                    type="button"
-                    className="q-nav"
-                    aria-current={skillsActive ? "page" : undefined}
-                    onClick={() => {
-                      setLibrarySelected("skills");
-                      goLibrary("/library/skills");
-                    }}
-                  >
-                    <BlocksIcon className="q-icon" strokeWidth={1.5} aria-hidden />
-                    <span className="lbl">{t("nav.skills")}</span>
-                    <span className="ct q-num">{skills.length}</span>
-                  </button>
-                </>
-              ) : null}
-            </div>
-          );
-        })}
+                  {item.key === "hosts" ? (
+                    <span
+                      className="ct q-num"
+                      title={t("nav.hostsCount", {
+                        hosts: t("nav.hostCount", { count: rows.length }),
+                        devices: t("nav.deviceCount", { count: deviceCount }),
+                      })}
+                    >
+                      {rows.length}
+                    </span>
+                  ) : null}
+                </button>
+                {item.key === "providers" ? (
+                  <>
+                    <div className="q-side-h">
+                      <span>{t("nav.tools")}</span>
+                      <Tip label={t("nav.addMcp")}>
+                        {/* Its hover pad hangs past the edge so the + ends with the counts below. */}
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
+                          className="-me-1"
+                          aria-label={t("nav.addMcp")}
+                          onClick={() => {
+                            setLibrarySelected("__new");
+                            goLibrary("/library");
+                          }}
+                        >
+                          <PlusIcon strokeWidth={1.5} aria-hidden />
+                        </Button>
+                      </Tip>
+                    </div>
+                    <button
+                      type="button"
+                      className={cn("q-nav", library && !skillsActive && "parent")}
+                      aria-current={library && !skillsActive ? "page" : undefined}
+                      onClick={() => {
+                        setLibrarySelected(mcpServers[0]?.name ?? "");
+                        goLibrary("/library");
+                      }}
+                    >
+                      <PlugIcon className="q-icon" strokeWidth={1.5} aria-hidden />
+                      <span className="lbl">{t("nav.mcpServers")}</span>
+                      <span className="ct q-num">{mcpServers.length}</span>
+                    </button>
+                    {/* Empty, the list would still add its padding and a flex gap and nudge Skills down. */}
+                    {library && !skillsActive && mcpServers.length > 0 ? (
+                      <div className="q-set-sub">
+                        {mcpServers.map((server) => {
+                          const status = serverStatus(server);
+                          return (
+                            <button
+                              key={server.name}
+                              type="button"
+                              className="q-set-subrow"
+                              aria-current={
+                                layout.librarySelected === server.name ? "true" : undefined
+                              }
+                              onClick={() => openMcp(server.name)}
+                            >
+                              <span>{server.name}</span>
+                              <McpHealthGlyph status={status} />
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ) : null}
+                    <button
+                      type="button"
+                      className="q-nav"
+                      aria-current={skillsActive ? "page" : undefined}
+                      onClick={() => {
+                        setLibrarySelected("skills");
+                        goLibrary("/library/skills");
+                      }}
+                    >
+                      <BlocksIcon className="q-icon" strokeWidth={1.5} aria-hidden />
+                      <span className="lbl">{t("nav.skills")}</span>
+                      <span className="ct q-num">{skills.length}</span>
+                    </button>
+                  </>
+                ) : null}
+              </div>
+            );
+          },
+        )}
       </div>
 
       <SidebarFooter

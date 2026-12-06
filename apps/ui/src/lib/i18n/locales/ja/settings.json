@@ -32,7 +32,8 @@
       "forges": "Forge",
       "labs": "Labs",
       "account": "アカウントとリレー",
-      "access": "共有とアクセス"
+      "access": "共有とアクセス",
+      "memory": "メモリ"
     },
     "addMcp": "MCP サーバーを追加",
     "mcpServers": "MCP サーバー",

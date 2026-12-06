@@ -70,6 +70,9 @@ pub struct OutsideAgents {
     /// Production never installs one, so this costs one option check per MCP
     /// request.
     admission_pause: Mutex<Option<Arc<AdmissionPause>>>,
+    /// Memory, when the daemon has it (ADR-088). Its read tools are listed
+    /// while Labs → Memory is on.
+    memory: std::sync::OnceLock<Arc<crate::memory::MemoryService>>,
 }
 
 /// A test-only stop between an MCP request's admission and its tool call.
@@ -122,7 +125,17 @@ impl OutsideAgents {
             redactor,
             admission: AsyncRwLock::new(()),
             admission_pause: Mutex::new(None),
+            memory: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Adds the memory tools (ADR-088).
+    pub fn set_memory(&self, memory: Arc<crate::memory::MemoryService>) {
+        let _ = self.memory.set(memory);
+    }
+
+    fn memory_on(&self) -> Option<&Arc<crate::memory::MemoryService>> {
+        self.memory.get().filter(|memory| memory.enabled())
     }
 
     /// Arms a stop on the next admitted MCP request.
@@ -447,11 +460,55 @@ impl OutsideAgents {
                 }))
             }
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({"tools": self.tool_definitions(grant.level)})),
+            "tools/list" => {
+                let mut tools = self.tool_definitions(grant.level);
+                if self.memory_on().is_some() {
+                    tools.extend(crate::memory::tools::outside_tools(grant.level.can_write()));
+                }
+                Ok(json!({"tools": tools}))
+            }
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).ok_or_else(|| {
                     RpcErrorObject::new(jsonrpc::INVALID_PARAMS, "tools/call needs a name")
                 })?;
+                let memory_write = crate::memory::tools::OUTSIDE_WRITE_TOOLS.contains(&name);
+                let memory_read = crate::memory::tools::OUTSIDE_READ_TOOLS.contains(&name);
+                if (memory_write || memory_read) && self.memory_on().is_none() {
+                    return Err(RpcErrorObject::new(
+                        jsonrpc::METHOD_NOT_FOUND,
+                        format!("rein has no outside tool named `{name}`"),
+                    ));
+                }
+                if !grant.level.can_write() && memory_write {
+                    return Err(RpcErrorObject::new(
+                        jsonrpc::INVALID_PARAMS,
+                        format!(
+                            "`{name}` needs a supervised or full-access grant; this one is read-only"
+                        ),
+                    ));
+                }
+                if memory_write || memory_read {
+                    let arguments = params
+                        .get("arguments")
+                        .cloned()
+                        .unwrap_or_else(|| json!({}));
+                    let memory = self.memory_on().expect("checked above");
+                    let outcome = crate::memory::tools::call_outside(
+                        memory,
+                        &grant.client_name,
+                        name,
+                        &arguments,
+                    )
+                    .await
+                    .unwrap_or_else(|| Err(format!("rein has no outside tool named `{name}`")));
+                    return match outcome {
+                        Ok(result) => Ok(serde_json::to_value(result)
+                            .unwrap_or_else(|_| json!({"content": [], "isError": true}))),
+                        Err(error) => {
+                            Ok(serde_json::to_value(CallToolResult::error(error)).unwrap())
+                        }
+                    };
+                }
                 if !grant.level.can_write() && WRITE_TOOLS.contains(&name) {
                     return Err(RpcErrorObject::new(
                         jsonrpc::INVALID_PARAMS,

@@ -68,6 +68,14 @@ import type { McpServerView } from "./McpServerView";
 import type { McpShareApproval } from "./McpShareApproval";
 import type { McpTestCallResult } from "./McpTestCallResult";
 import type { McpToolInfo } from "./McpToolInfo";
+import type { Memory } from "./Memory";
+import type { MemoryExport } from "./MemoryExport";
+import type { MemoryId } from "./MemoryId";
+import type { MemoryPage } from "./MemoryPage";
+import type { MemoryRevision } from "./MemoryRevision";
+import type { MemorySettingsView } from "./MemorySettingsView";
+import type { MemoryStats } from "./MemoryStats";
+import type { MemoryThreadView } from "./MemoryThreadView";
 import type { ModelMergeChange } from "./ModelMergeChange";
 import type { OutsideAgentSettings } from "./OutsideAgentSettings";
 import type { OutsideAgentSignIn } from "./OutsideAgentSignIn";
@@ -208,6 +216,15 @@ usage_prices?: boolean,
  * same reason as `account_limits`.
  */
 usage_hidden_models?: boolean, 
+/**
+ * Whether the daemon answers `Memory` requests (ADR-085).
+ *
+ * This says the daemon speaks the memory protocol, not that memory is
+ * on: `MemoryRequest::GetSettings` reports the Labs switch. Omitted
+ * (`false`) by a daemon that predates memory, for the same reason as
+ * `account_limits`.
+ */
+memory?: boolean, 
 /**
  * Whether the daemon answers `SetUsageModelMerges`, reports
  * `UsagePrices::merged` and merges a report that asks for
@@ -906,7 +923,43 @@ subagents: Array<SubagentView>, } | { "type": "subagent",
 /**
  * Current view.
  */
-subagent: SubagentView, } | { "type": "harness_versions", 
+subagent: SubagentView, } | { "type": "memory_item", 
+/**
+ * The memory.
+ */
+memory: Memory, } | { "type": "memory_page", 
+/**
+ * The page.
+ */
+page: MemoryPage, } | { "type": "memory_revisions", 
+/**
+ * The memory.
+ */
+id: MemoryId, 
+/**
+ * Its revisions.
+ */
+revisions: Array<MemoryRevision>, } | { "type": "memory_thread", 
+/**
+ * The view.
+ */
+thread: MemoryThreadView, } | { "type": "memory_settings", 
+/**
+ * The settings.
+ */
+settings: MemorySettingsView, } | { "type": "memory_stats", 
+/**
+ * The stats.
+ */
+stats: MemoryStats, } | { "type": "memory_export", 
+/**
+ * The export.
+ */
+export: MemoryExport, } | { "type": "memory_deleted", 
+/**
+ * How many.
+ */
+count: number, } | { "type": "harness_versions", 
 /**
  * One row per harness, in stable order.
  */

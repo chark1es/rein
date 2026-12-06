@@ -38,7 +38,8 @@
     "pr": "拉取请求",
     "issues": "议题",
     "usage": "用量",
-    "settings": "设置"
+    "settings": "设置",
+    "memory": "记忆"
   },
   "status": {
     "connecting": "正在连接…",

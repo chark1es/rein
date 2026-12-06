@@ -3,4 +3,4 @@
 /**
  * A subscribed event topic.
  */
-export type Topic = "threads" | "hosts" | "usage" | "mcp" | "skills" | "forge" | "proxy" | "all";
+export type Topic = "threads" | "hosts" | "usage" | "mcp" | "skills" | "forge" | "proxy" | "memory" | "all";

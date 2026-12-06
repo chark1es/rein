@@ -28,6 +28,7 @@ fn spec(workspace: &std::path::Path, resume_id: Option<String>) -> SessionSpec {
     let mut env_overrides = BTreeMap::new();
     env_overrides.insert(ENV_AGY_TRANSPORT.to_string(), "acp".to_string());
     SessionSpec {
+        session_instructions: None,
         effort_named: false,
         workspace: workspace.to_path_buf(),
         model: "default".into(),

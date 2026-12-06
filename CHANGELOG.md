@@ -7,6 +7,16 @@ All notable changes to rein are recorded here. The format follows
 
 ### Added
 
+- **Cross-harness memory (Labs).** Settings → Labs → Memory, off by default. rein keeps short
+  notes about you, each project (the same for every worktree and clone of a repository) and what
+  worked, and hands the relevant ones to whichever harness runs the next turn: a note Claude Code
+  saves reaches a Codex thread in the same project. Core notes go once per session (Claude Code
+  takes them as its appended system prompt), matched notes with each prompt, inside budgets and a
+  150 ms limit; the transcript keeps only what you typed. Agents get `memory_*` tools; notes about
+  you, and changes to notes you wrote or pinned, wait for your review. A Memory page lists, searches
+  and edits every note with its history, the thread footer shows what a turn received and why, and
+  Settings → Memory holds budgets, per-project switches, retention, export and delete-all. Notes
+  that look like credentials are refused (ADR-085 to ADR-088, docs/memory.md).
 - **Merge models on the Usage page.** The same model reached through different routes
   (`claude-opus-5-5`, `cliproxy/claude-opus-5-5`, `opencode-go/claude-opus-5-5`) can be one row
   under By model: a row's menu has *Merge with…*, where you pick the models and name the row after

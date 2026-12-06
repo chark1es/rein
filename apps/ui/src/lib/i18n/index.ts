@@ -9,6 +9,7 @@ import enDialogs from "./locales/en/dialogs.json";
 import enIde from "./locales/en/ide.json";
 import enIssues from "./locales/en/issues.json";
 import enLibrary from "./locales/en/library.json";
+import enMemory from "./locales/en/memory.json";
 import enPairing from "./locales/en/pairing.json";
 import enPreview from "./locales/en/preview.json";
 import enPullRequests from "./locales/en/pullRequests.json";
@@ -42,6 +43,7 @@ export const NAMESPACES = [
   "ide",
   "issues",
   "library",
+  "memory",
   "pairing",
   "preview",
   "pullRequests",
@@ -71,6 +73,7 @@ export const englishResources = {
   ide: enIde,
   issues: enIssues,
   library: enLibrary,
+  memory: enMemory,
   pairing: enPairing,
   preview: enPreview,
   pullRequests: enPullRequests,

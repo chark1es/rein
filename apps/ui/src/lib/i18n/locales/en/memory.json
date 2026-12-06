@@ -1,0 +1,310 @@
+{
+  "title": "Memory",
+  "new": "New memory",
+  "search": "Search memory",
+  "retry": "Try again",
+  "more": "Show more",
+  "pinned": "Pinned",
+  "loading": "Loading memory",
+  "loadingOne": "Loading the memory",
+  "gate": {
+    "off": {
+      "title": "Memory is in Labs",
+      "body": "rein can keep notes from your agents' work and hand the relevant ones to the next turn, whichever harness runs it. It is off on this machine.",
+      "action": "Open Labs"
+    },
+    "unsupported": {
+      "title": "This daemon has no memory",
+      "body": "Update rein on that machine to keep memory across harnesses."
+    },
+    "error": {
+      "title": "Memory could not load",
+      "body": "The daemon did not answer."
+    }
+  },
+  "views": {
+    "label": "Which memories",
+    "active": "In use",
+    "suggested": "Suggested",
+    "review": "Needs review",
+    "archived": "Archived"
+  },
+  "note": {
+    "suggestions_one": "{{count, number}} suggestion",
+    "suggestions_other": "{{count, number}} suggestions",
+    "reviews_one": "{{count, number}} memory to check",
+    "reviews_other": "{{count, number}} memories to check",
+    "both": "{{suggestions}} and {{reviews}} wait for you.",
+    "suggestionsWait_one": "{{count, number}} suggestion from an agent waits for you.",
+    "suggestionsWait_other": "{{count, number}} suggestions from agents wait for you.",
+    "reviewsWait_one": "An agent reported {{count, number}} memory as wrong or outdated.",
+    "reviewsWait_other": "Agents reported {{count, number}} memories as wrong or outdated.",
+    "review": "Review"
+  },
+  "filters": {
+    "scope": "Scope",
+    "allScopes": "All scopes",
+    "category": "Kind",
+    "allCategories": "All kinds"
+  },
+  "errors": {
+    "list": "Memories could not load",
+    "detail": "This memory could not load"
+  },
+  "empty": {
+    "search": "No memories match “{{query}}”.",
+    "active": {
+      "title": "Nothing remembered yet",
+      "body": "Agents save notes here as they work, and so can you. Each turn gets the ones that fit it."
+    },
+    "suggested": {
+      "title": "No suggestions",
+      "body": "When an agent proposes a note about you, or a change to one you wrote, it waits here for you."
+    },
+    "review": {
+      "title": "Nothing to review",
+      "body": "A memory an agent reports as wrong or outdated waits here until you check it."
+    },
+    "archived": {
+      "title": "Nothing archived",
+      "body": "Archived memories are kept but no longer sent to agents."
+    }
+  },
+  "row": {
+    "proposesChange": "{{agent}} proposes a change",
+    "proposesForget": "{{agent}} asks to forget",
+    "anAgent": "An agent",
+    "suggestedBy": "Suggested by {{agent}}",
+    "suggestedOutside": "Suggested by an outside agent",
+    "yours": "Written by you",
+    "disputed": "Reported wrong"
+  },
+  "category": {
+    "personal": "Personal",
+    "project": "Project",
+    "experiential": "Experience",
+    "working": "Thread note"
+  },
+  "scope": {
+    "global": "Everywhere",
+    "project": "Project",
+    "thread": "Thread",
+    "machine": "This machine",
+    "threadNamed": "Thread: {{title}}"
+  },
+  "verification": {
+    "user_stated": "Stated by you",
+    "verified": "Verified",
+    "unverified": "Unverified",
+    "disputed": "Reported wrong or outdated"
+  },
+  "origin": {
+    "user_authored": "Written by you",
+    "user_requested": "Asked for by you",
+    "consolidated": "Merged from other memories",
+    "inferredBy": "Inferred from {{agent}}'s work",
+    "inferred": "Inferred from a thread",
+    "savedBy": "Saved by {{agent}}",
+    "outside": "Suggested by an outside agent"
+  },
+  "status": {
+    "active": "In use",
+    "suggested": "Suggested",
+    "archived": "Archived",
+    "superseded": "Replaced"
+  },
+  "tier": {
+    "core": "Core",
+    "relevant": "Relevant"
+  },
+  "reason": {
+    "pinned": "Pinned",
+    "yours": "Written by you",
+    "keyword": "Keywords: {{terms}}",
+    "scope": {
+      "global": "Everywhere",
+      "project": "This project",
+      "thread": "This thread",
+      "machine": "This machine"
+    }
+  },
+  "editor": {
+    "newTitle": "New memory",
+    "editTitle": "Edit memory",
+    "reviewTitle": "Edit, then accept",
+    "description": "A short note agents get when it fits their work. One fact per memory works best.",
+    "title": "Title",
+    "titlePlaceholder": "Run the integration suite with make check",
+    "body": "Note",
+    "bodyPlaceholder": "What an agent should know, and why.",
+    "bytes": "{{used}} / {{max}} bytes",
+    "whereLabel": "Visible in",
+    "where": {
+      "global": "Everywhere",
+      "globalHint": "Every thread, every project",
+      "machine": "This machine",
+      "machineHint": "Threads that run on this machine"
+    },
+    "kind": "Kind",
+    "pin": "Pin",
+    "pinHint": "Sent at the start of every session that can see it",
+    "secretsNote": "rein refuses notes that hold keys, tokens or passwords.",
+    "reviewUpdateNote": "Accepting changes only the title and body of the memory it is about.",
+    "create": "Save memory",
+    "acceptEdited": "Accept"
+  },
+  "detail": {
+    "gone": "This memory is gone",
+    "goneBody": "It was deleted, or an agent's suggestion was answered.",
+    "updated": "Updated {{age}}",
+    "archived": "Archived. Agents no longer get it.",
+    "superseded": "Replaced by a newer memory. Agents no longer get it.",
+    "noBody": "No note, only the title.",
+    "tags": "Tags",
+    "disputed": "An agent reported this memory as wrong or outdated. It is still sent, ranked lower.",
+    "markVerified": "Mark as verified",
+    "readOnly": "This device can read memory but not change it."
+  },
+  "actions": {
+    "pin": "Pin",
+    "unpin": "Unpin",
+    "archive": "Archive",
+    "restore": "Restore"
+  },
+  "delete": {
+    "title": "Delete this memory?",
+    "body": "Agents stop getting it, and none can save the same note again in this scope. Thread history is not touched."
+  },
+  "suggestion": {
+    "label": "Waiting for you",
+    "outside": "An outside agent",
+    "aMemory": "a memory",
+    "create": "{{agent}} suggests remembering this.",
+    "update": "{{agent}} suggests changing “{{target}}” to this.",
+    "forget": "{{agent}} asks to forget “{{target}}”.",
+    "reason": "Why: {{reason}}",
+    "now": "Now",
+    "reject": "Reject",
+    "edit": "Edit",
+    "accept": "Accept",
+    "acceptForget": "Forget it"
+  },
+  "facts": {
+    "category": "Kind",
+    "scope": "Visible in",
+    "origin": "From",
+    "source": "Thread",
+    "sourceThread": "Open the thread",
+    "verification": "Trust",
+    "created": "Saved",
+    "updated": "Changed",
+    "used": "Sent to agents",
+    "usedCount_one": "{{count, number}} time",
+    "usedCount_other": "{{count, number}} times",
+    "neverUsed": "Not yet",
+    "feedback": "Agent feedback",
+    "feedbackCounts": "{{useful}} useful · {{notUseful}} not useful"
+  },
+  "history": {
+    "title": "History",
+    "revision": "Revision {{n, number}}",
+    "you": "You",
+    "retention": "rein, by the retention setting",
+    "reasons": {
+      "written": "Written in rein",
+      "edited": "Edited in rein",
+      "pinned": "Pinned",
+      "unpinned": "Unpinned",
+      "archived": "Archived",
+      "restored": "Restored",
+      "accepted": "Accepted",
+      "editedBeforeAccepting": "Edited before accepting",
+      "remembered": "Saved by an agent",
+      "outside": "Suggested by an outside agent",
+      "unused": "Archived after going unused"
+    }
+  },
+  "thread": {
+    "label": "Memory in this thread",
+    "short": "Memory",
+    "offShort": "Memory off",
+    "off": "Memory is off for this thread",
+    "count_one": "Memory: {{count, number}} note sent this session",
+    "count_other": "Memory: {{count, number}} notes sent this session",
+    "title": "Memory in this thread",
+    "use": "Use memory in this thread",
+    "disabled": "This thread gets no memories and its agent sees no memory tools.",
+    "projectExcluded": "Memory is off for {{project}} in Settings → Memory.",
+    "sent": "Sent this session",
+    "tokens_one": "{{count, number}} token",
+    "tokens_other": "{{count, number}} tokens",
+    "nothingSent": "Nothing yet. Notes are sent with a prompt they fit.",
+    "earlier_one": "{{count, number}} more in earlier sessions.",
+    "earlier_other": "{{count, number}} more in earlier sessions.",
+    "saved": "Saved by this thread",
+    "changed": "Changed by this thread",
+    "open": "Open Memory",
+    "deleted": "A deleted memory"
+  },
+  "labs": {
+    "title": "Memory",
+    "switch": "Cross-harness memory",
+    "hint": "rein keeps short notes from your agents' work and hands the relevant ones to the next turn, whichever harness runs it.",
+    "offNote": "Off: agents get no memories, the memory tools are hidden and the Memory page is closed. Saved memories stay until you delete them in Settings → Memory.",
+    "onNote": "On: settings, projects and storage are in Settings → Memory."
+  },
+  "settings": {
+    "title": "Memory",
+    "lead": "Notes rein keeps about you and your projects, stored in memory.db on this machine. A note leaves the machine only inside a turn, sent to the model provider of the harness that runs it.",
+    "offTitle": "Memory is off",
+    "offBody": "Turn it on in Labs. Storage, export and delete-all below work while it is off.",
+    "readOnly": "This device can see these settings but not change them.",
+    "retrieval": "Sending memories to agents",
+    "automatic": "Send relevant memories with each turn",
+    "automaticHint": "Off leaves the memory tools as the only way an agent sees them.",
+    "core": "Core notes",
+    "coreHint": "Pinned notes and ones you wrote, sent once per session",
+    "relevant": "Matched notes",
+    "relevantHint": "Notes that match the prompt, sent with it",
+    "tokens_one": "{{count, number}} token",
+    "tokens_other": "{{count, number}} tokens",
+    "budgetNote": "Budgets are an upper bound, and never more than 5% of the model's context window when the harness reports one. A turn waits at most 150 ms for memory, then goes without.",
+    "agents": "What agents may save",
+    "review": "Review agents' project notes",
+    "reviewHint": "Notes an agent saves about a project wait for you instead of being used at once.",
+    "personalNote": "Notes about you always wait for you, and agents cannot change or delete what you wrote or pinned; they ask instead.",
+    "projects": "Projects",
+    "projectsHint": "A repository is one project across its worktrees and clones. Off means its threads get no memories and see no memory tools.",
+    "noProjects": "Projects appear here once a thread runs in them.",
+    "projectCount_one": "{{count, number}} memory",
+    "projectCount_other": "{{count, number}} memories",
+    "useIn": "Use memory in {{project}}",
+    "retention": "Retention",
+    "working": "Thread notes",
+    "workingHint": "Removed this long after their thread settles",
+    "days_one": "{{count, number}} day",
+    "days_other": "{{count, number}} days",
+    "archive": "Unused agent notes",
+    "archiveHint": "Archived when no one found them useful and they did not change",
+    "never": "Keep",
+    "after_one": "Archive after {{count, number}} day",
+    "after_other": "Archive after {{count, number}} days",
+    "storage": "Storage",
+    "onDisk": "memory.db",
+    "counts": "{{active}} in use · {{suggested}} suggested · {{archived}} archived",
+    "open": "Memories",
+    "openHint": "Read, edit and review every memory",
+    "openAction": "Open Memory",
+    "export": "Export",
+    "exportHint": "Every memory and its history, as JSON",
+    "exportAction": "Export…",
+    "deleteAll": "Delete all memory",
+    "deleteAllHint": "Every memory in every scope on this machine",
+    "deleteAllAction": "Delete all",
+    "deleteAllTitle": "Delete every memory?",
+    "deleteAllBody": "Every memory on this machine is removed, with its history. Agents cannot save the same notes again unless you write them. Thread history is not touched.",
+    "deleted_one": "Deleted {{count, number}} memory.",
+    "deleted_other": "Deleted {{count, number}} memories.",
+    "lastError": "Last problem: {{error}} ({{when}})"
+  }
+}

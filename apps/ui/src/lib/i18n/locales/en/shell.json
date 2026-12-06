@@ -323,6 +323,10 @@
     "noCommit": {
       "message": "Choose a commit to compare against first.",
       "hint": "Pick a commit from the source picker."
+    },
+    "memoryUnsupported": {
+      "message": "This daemon has no memory.",
+      "hint": "Update rein on that machine to use cross-harness memory."
     }
   },
   "notifications": {

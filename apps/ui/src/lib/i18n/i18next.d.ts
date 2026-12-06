@@ -7,6 +7,7 @@ import type enDialogs from "./locales/en/dialogs.json";
 import type enIde from "./locales/en/ide.json";
 import type enIssues from "./locales/en/issues.json";
 import type enLibrary from "./locales/en/library.json";
+import type enMemory from "./locales/en/memory.json";
 import type enPairing from "./locales/en/pairing.json";
 import type enPreview from "./locales/en/preview.json";
 import type enPullRequests from "./locales/en/pullRequests.json";
@@ -29,6 +30,7 @@ declare module "i18next" {
       ide: typeof enIde;
       issues: typeof enIssues;
       library: typeof enLibrary;
+      memory: typeof enMemory;
       pairing: typeof enPairing;
       preview: typeof enPreview;
       pullRequests: typeof enPullRequests;
