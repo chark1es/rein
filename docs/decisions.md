@@ -5347,8 +5347,10 @@ a daemon's refusal ends a reply; after the composer cleared, it stays as a
 *Not sent* row with the text, Retry and Discard. A reply still unsent two
 minutes after it first waited is kept the same way: long enough for a sleep or
 a network change, short enough that it never lands long after the person
-stopped expecting it. Each thread holds at most 20 waiting replies. An outbox
-reply is never sent to a different computer than the one it was written for.
+stopped expecting it. Each thread holds at most 20 waiting replies. When the
+client knows which rein-connect machine it reached (`daemon_machine_id`), an
+outbox reply written for one machine is kept as Not sent rather than sent to
+another.
 Against an older daemon the id is ignored, so a reply whose answer was lost is
 never resent and fails as before, while one that never left the client is still
 held and sent.
