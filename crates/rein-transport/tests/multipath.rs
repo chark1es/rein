@@ -4,10 +4,14 @@
 //! `ServerSession` types the daemon uses, so these tests exercise path probing,
 //! failover, hysteresis and resume without opening sockets or reading a clock.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use rein_protocol::TransportPathKind;
-use rein_transport::engine::{Effect, EngineConfig, PathId, PathSpec, TransportEngine};
+use rein_protocol::{TransportPathState, TransportSessionState};
+use rein_transport::engine::{
+    Effect, EngineConfig, PathId, PathSpec, RESUME_GRACE_EXPIRED_REASON, SESSION_EXPIRED_REASON,
+    TransportEngine,
+};
 use rein_transport::keys::DeviceIdentity;
 use rein_transport::noise::RekeyLimits;
 use rein_transport::server_session::{
@@ -218,6 +222,13 @@ struct Harness {
     paths: Vec<PathId>,
     pending: VecDeque<(u64, PathId, Vec<u8>)>,
     delays: HashMap<PathId, u64>,
+    /// Paths whose network is gone: packets are lost and re-dials fail.
+    down: HashSet<PathId>,
+    /// Re-dials the engine asked for, in order.
+    redials: Vec<(u64, PathId)>,
+    /// The close the engine reported, when a test allows one.
+    closed: Option<String>,
+    allow_close: bool,
     frames: Vec<AppFrame>,
     now: u64,
 }
@@ -242,6 +253,10 @@ impl Harness {
             paths,
             pending: VecDeque::new(),
             delays: HashMap::new(),
+            down: HashSet::new(),
+            redials: Vec::new(),
+            closed: None,
+            allow_close: false,
             frames: Vec::new(),
             now: 0,
         }
@@ -263,18 +278,43 @@ impl Harness {
     }
 
     fn apply(&mut self, effects: Vec<Effect>, now: u64) {
+        let mut redials = Vec::new();
         for effect in effects {
             match effect {
                 Effect::Send { path, packet } => {
+                    if self.down.contains(&path) {
+                        continue;
+                    }
                     let at = now + self.delays.get(&path).copied().unwrap_or(0);
                     self.pending.push_back((at, path, packet));
                 }
                 Effect::Frame(frame) => self.frames.push(frame),
                 Effect::Established(_) | Effect::Status(_) => {}
-                Effect::Closed { reason } => panic!("session closed unexpectedly: {reason}"),
+                Effect::Redial { path } => redials.push(path),
+                Effect::Closed { reason } => {
+                    assert!(self.allow_close, "session closed unexpectedly: {reason}");
+                    self.closed = Some(reason);
+                }
             }
         }
+        for path in redials {
+            self.redials.push((now, path));
+            // The adapter replaces the socket: anything still in flight on the
+            // old one is gone, and the daemon sees a brand-new path.
+            self.pending.retain(|(_, pending, _)| *pending != path);
+            self.peer.paths.remove(&path);
+            let effects = if self.down.contains(&path) {
+                self.engine.on_path_closed(path, now)
+            } else {
+                self.engine.on_path_open(path, now).expect("re-dial opens")
+            };
+            self.apply(effects, now);
+        }
         self.pump(now);
+    }
+
+    fn state(&self) -> TransportSessionState {
+        self.engine.status().state
     }
 
     fn pump(&mut self, limit: u64) {
@@ -535,4 +575,251 @@ fn resume_reconnects_without_replaying_delivered_frames() {
         "a delivered frame must not be replayed after resume"
     );
     assert_eq!(resumed.engine.session_id(), &CLIENT_SESSION);
+}
+
+/// A direct path, the daemon's view of it, and nothing else.
+fn single_path_harness(kind: TransportPathKind) -> (Harness, PathId) {
+    let (client, daemon) = identities();
+    let peer = Peer::new(daemon.clone(), client.public().noise_public);
+    let mut harness = Harness::start(config(&client, &daemon, None), &[kind], peer);
+    harness.establish();
+    let path = harness.active();
+    (harness, path)
+}
+
+/// Ticks until `done` holds, failing after `limit_ms` of virtual time.
+fn tick_until(harness: &mut Harness, limit_ms: u64, mut done: impl FnMut(&Harness) -> bool) -> u64 {
+    let started = harness.now;
+    while !done(harness) {
+        assert!(
+            harness.now - started <= limit_ms,
+            "condition not reached within {limit_ms} ms"
+        );
+        harness.tick(harness.now + 25);
+    }
+    harness.now - started
+}
+
+#[test]
+fn path_timeouts_depend_on_the_kind_of_path() {
+    let defaults = EngineConfig::new(
+        CLIENT_SESSION,
+        DeviceIdentity::generate().unwrap(),
+        DeviceIdentity::generate().unwrap().public().noise_public,
+    );
+    assert!(defaults.path_timeout_for(TransportPathKind::Direct) <= 2_000);
+    assert_eq!(
+        defaults.path_timeout_for(TransportPathKind::Tailscale),
+        3_000
+    );
+    assert_eq!(defaults.path_timeout_for(TransportPathKind::Relay), 4_000);
+
+    // A relay that stalls for three seconds (cellular, a busy relay) keeps the
+    // session on it; a direct path silent for as long is declared dead.
+    for (kind, survives) in [
+        (TransportPathKind::Relay, true),
+        (TransportPathKind::Tailscale, true),
+        (TransportPathKind::Direct, false),
+    ] {
+        let (mut harness, path) = single_path_harness(kind);
+        harness.down.insert(path);
+        let stalled_at = harness.now;
+        harness.advance(stalled_at + 2_900);
+        let state = harness.engine.path_state(path);
+        if survives {
+            assert_eq!(
+                state,
+                Some(TransportPathState::Active),
+                "{kind:?} gave up too early"
+            );
+        } else {
+            assert_ne!(
+                state,
+                Some(TransportPathState::Active),
+                "{kind:?} should have failed"
+            );
+        }
+    }
+
+    // ...but the relay is not trusted forever.
+    let (mut harness, path) = single_path_harness(TransportPathKind::Relay);
+    harness.down.insert(path);
+    let waited = tick_until(&mut harness, 5_000, |h| h.engine.active_path().is_none());
+    assert!(
+        (4_000..=4_300).contains(&waited),
+        "relay failed after {waited} ms"
+    );
+}
+
+#[test]
+fn a_closed_socket_fails_its_path_at_once_whatever_the_timeout() {
+    let (client, daemon) = identities();
+    let peer = Peer::new(daemon.clone(), client.public().noise_public);
+    let mut harness = Harness::start(
+        config(&client, &daemon, None),
+        &[TransportPathKind::Relay, TransportPathKind::Relay],
+        peer,
+    );
+    harness.establish();
+    let active = harness.active();
+    let effects = harness.engine.on_path_closed(active, harness.now);
+    harness.apply(effects, harness.now);
+    assert_ne!(harness.engine.active_path(), Some(active));
+    assert!(
+        harness.engine.active_path().is_some(),
+        "the standby took over at once"
+    );
+}
+
+#[test]
+fn losing_every_path_re_dials_and_resumes_without_a_new_session() {
+    let (mut harness, path) = single_path_harness(TransportPathKind::Direct);
+    harness.send("before");
+    assert_eq!(harness.peer_texts(), vec!["before"]);
+    let ticket = harness.engine.ticket().expect("ticket");
+
+    // The network goes away: the socket closes and every re-dial fails.
+    harness.down.insert(path);
+    let effects = harness.engine.on_path_closed(path, harness.now);
+    harness.apply(effects, harness.now);
+    assert_eq!(harness.state(), TransportSessionState::Degraded);
+
+    // Frames sent while degraded are queued in the session, not refused.
+    harness.send("while-down");
+    harness.advance(harness.now + 20_000);
+    assert_eq!(
+        harness.state(),
+        TransportSessionState::Degraded,
+        "the session stays resumable, it is not reported offline"
+    );
+    assert!(harness.closed.is_none());
+
+    // Re-dials back off from 250 ms to a 5 s ceiling, with jitter.
+    let gaps: Vec<u64> = harness
+        .redials
+        .windows(2)
+        .map(|pair| pair[1].0 - pair[0].0)
+        .collect();
+    assert!(gaps.len() >= 5, "expected several re-dials, got {gaps:?}");
+    assert!(gaps[0] <= 500, "first retry should be quick: {gaps:?}");
+    assert!(
+        gaps.iter().all(|gap| *gap <= 5_025),
+        "backoff exceeded the cap: {gaps:?}"
+    );
+    assert!(
+        gaps.iter().rev().take(2).all(|gap| *gap >= 2_500),
+        "backoff never grew: {gaps:?}"
+    );
+
+    // The network returns. The next re-dial resumes the same logical session:
+    // no `Closed`, same ticket, and the queued frame arrives exactly once.
+    harness.down.remove(&path);
+    tick_until(&mut harness, 6_000, |h| {
+        h.engine.active_path() == Some(path)
+    });
+    harness.advance(harness.now + 500);
+    assert_eq!(harness.state(), TransportSessionState::Online);
+    assert_eq!(harness.engine.ticket(), Some(ticket));
+    assert_eq!(harness.peer_texts(), vec!["before", "while-down"]);
+}
+
+#[test]
+fn no_path_back_within_the_resume_grace_reports_offline() {
+    let (mut harness, path) = single_path_harness(TransportPathKind::Relay);
+    harness.allow_close = true;
+    harness.down.insert(path);
+    let effects = harness.engine.on_path_closed(path, harness.now);
+    harness.apply(effects, harness.now);
+    let lost_at = harness.now;
+    harness.advance(lost_at + 119_000);
+    assert!(harness.closed.is_none(), "gave up before the grace ran out");
+    harness.advance(lost_at + 121_000);
+    assert_eq!(harness.closed.as_deref(), Some(RESUME_GRACE_EXPIRED_REASON));
+    assert_eq!(harness.state(), TransportSessionState::Offline);
+}
+
+#[test]
+fn redial_now_skips_the_backoff_and_checks_live_paths() {
+    let (mut harness, path) = single_path_harness(TransportPathKind::Relay);
+    harness.down.insert(path);
+    let effects = harness.engine.on_path_closed(path, harness.now);
+    harness.apply(effects, harness.now);
+    // Let the backoff grow to its ceiling.
+    harness.advance(harness.now + 30_000);
+    harness.down.remove(&path);
+    let before = harness.redials.len();
+    let effects = harness.engine.redial_now(harness.now);
+    harness.apply(effects, harness.now);
+    assert_eq!(harness.redials.len(), before + 1, "a wake re-dials at once");
+    harness.advance(harness.now + 200);
+    assert_eq!(harness.engine.active_path(), Some(path));
+
+    // On a live but silently dead socket a wake probe fails the path well
+    // before the relay's four-second timeout.
+    harness.down.insert(path);
+    let effects = harness.engine.redial_now(harness.now);
+    harness.apply(effects, harness.now);
+    let waited = tick_until(&mut harness, 2_000, |h| h.engine.active_path().is_none());
+    assert!(waited <= 1_600, "wake probe took {waited} ms");
+}
+
+#[test]
+fn a_refused_resume_ends_the_session_at_once() {
+    let (client, daemon) = identities();
+    let peer = Peer::new(daemon.clone(), client.public().noise_public);
+    let mut config = config(&client, &daemon, None);
+    config.resume = Some(rein_transport::session::ResumeTicket {
+        session_id: CLIENT_SESSION,
+        token: [0x11; TOKEN_LEN],
+    });
+    let mut harness = Harness::start(
+        config,
+        &[TransportPathKind::Direct, TransportPathKind::Relay],
+        peer,
+    );
+    harness.allow_close = true;
+    let paths = harness.paths.clone();
+    for path in &paths {
+        let effects = harness.engine.on_path_open(*path, 0).expect("open");
+        // Hold the handshakes: the daemon refuses before answering them.
+        drop(effects);
+    }
+    let reject = Packet {
+        kind: PacketKind::Reject,
+        session_id: CLIENT_SESSION,
+        body: vec![rein_transport::wire::RejectReason::SessionExpired as u8],
+    }
+    .encode();
+    let effects = harness
+        .engine
+        .on_packet(paths[0], &reject, 10)
+        .expect("reject");
+    harness.apply(effects, 10);
+    assert_eq!(
+        harness.closed.as_deref(),
+        Some(SESSION_EXPIRED_REASON),
+        "one refusal is enough: the other path would get the same answer"
+    );
+}
+
+#[test]
+fn a_late_packet_on_a_failed_path_is_ignored() {
+    let (mut harness, path) = single_path_harness(TransportPathKind::Direct);
+    harness.down.insert(path);
+    tick_until(&mut harness, 3_000, |h| h.engine.active_path().is_none());
+    // A packet the old socket still delivers must not be an error.
+    let stale = Packet {
+        kind: PacketKind::Record,
+        session_id: CLIENT_SESSION,
+        body: vec![0u8; 64],
+    }
+    .encode();
+    assert_eq!(
+        harness.engine.path_state(path),
+        Some(TransportPathState::Failed)
+    );
+    assert_eq!(
+        harness.engine.on_packet(path, &stale, harness.now),
+        Ok(Vec::new())
+    );
 }

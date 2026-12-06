@@ -18,7 +18,11 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+// Tokio's clock is the real monotonic clock outside a paused test runtime, and
+// lets tests advance the resume grace deterministically.
+use tokio::time::Instant;
 
 use async_trait::async_trait;
 use tokio::sync::{mpsc, watch};
@@ -79,23 +83,36 @@ pub struct SecureOptions {
     /// How long the socket may stay silent after a `NotPaired` reject before
     /// the server gives up waiting for the client's `IKpsk2` restart.
     pub restart_timeout: Duration,
+    /// How long a session with no attached path stays resumable, counted from
+    /// its last authenticated record. Long enough to outlast a phone in the
+    /// background or a tunnel blip; the retransmit buffer (1024 records /
+    /// 16 MiB) still bounds what one detached session can hold, and a session
+    /// whose buffer fills is closed early.
+    pub resume_grace: Duration,
+    /// How many detached sessions one device may hold at once. Older ones are
+    /// reclaimed first, so a device that keeps starting fresh sessions cannot
+    /// pin `resume_grace` worth of buffers per attempt.
+    pub max_detached_per_device: usize,
 }
 
 impl SecureOptions {
-    /// Shipping defaults: pairing closed, a two-second path timeout and a
-    /// 25 ms tick (matching the client's failover budget).
+    /// Shipping defaults: pairing closed, a five-second path timeout (longer
+    /// than any client path timeout, so the client decides when a path is
+    /// dead), a two-minute resume grace and a 25 ms tick.
     pub fn new(identity: DeviceIdentity) -> Self {
         Self {
             identity,
             policy: PairingPolicy::default(),
             psk: None,
             rekey: RekeyLimits::default(),
-            path_timeout: Duration::from_secs(2),
+            path_timeout: Duration::from_secs(5),
             ack_delay_ms: 40,
             tick: Duration::from_millis(25),
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
             handshake_timeout: Duration::from_secs(10),
             restart_timeout: Duration::from_secs(5),
+            resume_grace: Duration::from_secs(120),
+            max_detached_per_device: 4,
         }
     }
 
@@ -736,7 +753,7 @@ impl SecureService {
             mpsc::Receiver<AppFrame>,
             mpsc::UnboundedReceiver<SessionCommand>,
         );
-        let (endpoint, app_channels, welcome, pending, ticket) = {
+        let attached = 'attach: {
             let mut sessions = self
                 .sessions
                 .lock()
@@ -745,14 +762,17 @@ impl SecureService {
             let (endpoint, app_channels): (Arc<SessionEndpoint>, Option<AppChannels>) = match token
             {
                 Some(token) => {
-                    let endpoint = sessions
-                        .get(&session_id)
-                        .cloned()
-                        .ok_or(SecureError::NotPaired)?;
+                    // The device is authenticated and allowed, so telling it
+                    // that its session is gone leaks nothing: it lets the
+                    // client start a fresh session at once instead of waiting
+                    // for every path to time out.
+                    let Some(endpoint) = sessions.get(&session_id).cloned() else {
+                        break 'attach None;
+                    };
                     {
                         let mut guard = lock(&endpoint.session);
                         if !guard.token_matches(&token) {
-                            return Err(SecureError::NotPaired);
+                            break 'attach None;
                         }
                         match guard.device {
                             Some(existing) if existing != device => {
@@ -796,13 +816,17 @@ impl SecureService {
                 token: guard.token,
             };
             drop(guard);
-            (
+            Some((
                 Arc::clone(&endpoint),
                 app_channels,
                 (welcome, ack, ack_bits),
                 pending,
                 ticket,
-            )
+            ))
+        };
+        let Some((endpoint, app_channels, welcome, pending, ticket)) = attached else {
+            let _ = reject(&mut *link, session_id, RejectReason::SessionExpired).await;
+            return Err(SecureError::NotPaired);
         };
 
         let (welcome, ack, ack_bits) = welcome;
@@ -1214,14 +1238,54 @@ impl SecureService {
         // Keep a detached session long enough for a client to resume it, then
         // reclaim it. The application protocol replays its own gap if the
         // resume arrives too late.
-        let grace = self.options.path_timeout.as_millis() as u64 * 4;
+        let grace = self.resume_grace_ms();
         sessions.retain(|_, endpoint| {
-            if endpoint.closed.load(Ordering::SeqCst) {
-                return false;
+            let keep = if endpoint.closed.load(Ordering::SeqCst) {
+                false
+            } else {
+                let guard = lock(&endpoint.session);
+                !guard.attached.is_empty() || now.saturating_sub(guard.last_seen_ms) < grace
+            };
+            if !keep {
+                // Ends the application loop of a session nobody can resume.
+                endpoint.closed.store(true, Ordering::SeqCst);
+                endpoint.notify.notify_waiters();
             }
-            let guard = lock(&endpoint.session);
-            !guard.attached.is_empty() || now.saturating_sub(guard.last_seen_ms) < grace
+            keep
         });
+        // Bound the detached sessions each device holds, newest first.
+        let cap = self.options.max_detached_per_device.max(1);
+        let mut detached: HashMap<[u8; KEY_LEN], Vec<(u64, SessionId)>> = HashMap::new();
+        for (id, endpoint) in sessions.iter() {
+            let guard = lock(&endpoint.session);
+            if let Some(device) = guard.device
+                && guard.attached.is_empty()
+            {
+                detached
+                    .entry(device)
+                    .or_default()
+                    .push((guard.last_seen_ms, *id));
+            }
+        }
+        for (_, mut list) in detached {
+            if list.len() <= cap {
+                continue;
+            }
+            list.sort_by_key(|entry| std::cmp::Reverse(entry.0));
+            for (_, id) in list.into_iter().skip(cap) {
+                if let Some(endpoint) = sessions.remove(&id) {
+                    endpoint.closed.store(true, Ordering::SeqCst);
+                    endpoint.notify.notify_waiters();
+                }
+            }
+        }
+    }
+
+    /// The effective resume grace in milliseconds. Never shorter than four
+    /// path timeouts, the window a failover needs.
+    fn resume_grace_ms(&self) -> u64 {
+        let grace = self.options.resume_grace.as_millis() as u64;
+        grace.max(self.options.path_timeout.as_millis() as u64 * 4)
     }
 
     fn now_ms(&self) -> u64 {
@@ -1861,5 +1925,168 @@ mod tests {
             Some(secret),
             "an already-paired device must not consume the secret"
         );
+    }
+
+    // ---- ADR-091: a long resume grace, and a refused resume says so ----
+
+    fn allowed_service(device: &DeviceIdentity) -> Arc<SecureService> {
+        let service = Arc::new(SecureService::new(SecureOptions::new(
+            DeviceIdentity::generate().unwrap(),
+        )));
+        service.allow(device.public().noise_public);
+        service
+    }
+
+    /// Attaches one path for `session` and returns the client side, the
+    /// accept outcome and the ticket token from the daemon's `Welcome`.
+    async fn attach(
+        service: &Arc<SecureService>,
+        device: &DeviceIdentity,
+        session: SessionId,
+        token: Option<[u8; TOKEN_LEN]>,
+    ) -> (
+        MemLink,
+        SecureChannel,
+        Result<AcceptOutcome, SecureError>,
+        Option<Vec<u8>>,
+    ) {
+        let (mut client, server) = mem_pair();
+        let task = tokio::spawn({
+            let service = Arc::clone(service);
+            async move { service.accept(Box::new(server)).await }
+        });
+        let mut channel = client_handshake(&mut client, service, device, session, None).await;
+        client
+            .send_packet(open_with_token(&mut channel, session, token))
+            .await
+            .unwrap();
+        let answer = client.recv_packet().await.unwrap();
+        let outcome = task.await.unwrap();
+        (client, channel, outcome, answer)
+    }
+
+    fn welcome_token(channel: &mut SecureChannel, packet: &[u8]) -> [u8; TOKEN_LEN] {
+        let packet = Packet::decode(packet).unwrap();
+        assert_eq!(packet.kind, PacketKind::Record);
+        let plaintext = channel.open(&packet.body).unwrap();
+        let record = Record::decode_plaintext(&plaintext).unwrap();
+        match Control::decode(&record.payload).unwrap() {
+            Control::Welcome { token, .. } => token,
+            other => panic!("expected Welcome, got {other:?}"),
+        }
+    }
+
+    /// Lets the path task notice its link closed and detach.
+    async fn settle() {
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_detached_for_a_minute_resumes_its_application_loop() {
+        let device = DeviceIdentity::generate().unwrap();
+        let service = allowed_service(&device);
+        let session = [30u8; SESSION_ID_LEN];
+        let (client, mut channel, outcome, welcome) =
+            attach(&service, &device, session, None).await;
+        let Ok(AcceptOutcome::New(handle)) = outcome else {
+            panic!("the first path must start a new session");
+        };
+        let token = welcome_token(&mut channel, &welcome.unwrap());
+        drop(client);
+        settle().await;
+        assert_eq!(service.attached_path_count(&session), Some(0));
+
+        // A phone in the background for a minute: far beyond the old 8 s.
+        tokio::time::advance(Duration::from_secs(60)).await;
+        let (_client, _channel, outcome, answer) =
+            attach(&service, &device, session, Some(token)).await;
+        assert!(
+            matches!(outcome, Ok(AcceptOutcome::Resumed { session_id }) if session_id == session),
+            "a resume within the grace must attach to the running session"
+        );
+        assert_ne!(
+            answer.as_deref().and_then(reject_reason),
+            Some(RejectReason::SessionExpired)
+        );
+        assert!(!handle.closed.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_resume_after_the_grace_is_refused_as_expired() {
+        let device = DeviceIdentity::generate().unwrap();
+        let service = allowed_service(&device);
+        let session = [31u8; SESSION_ID_LEN];
+        let (client, mut channel, outcome, welcome) =
+            attach(&service, &device, session, None).await;
+        let Ok(AcceptOutcome::New(handle)) = outcome else {
+            panic!("the first path must start a new session");
+        };
+        let token = welcome_token(&mut channel, &welcome.unwrap());
+        drop(client);
+        settle().await;
+
+        tokio::time::advance(Duration::from_secs(121)).await;
+        let (_client, _channel, outcome, answer) =
+            attach(&service, &device, session, Some(token)).await;
+        assert!(outcome.is_err());
+        assert_eq!(
+            answer.as_deref().and_then(reject_reason),
+            Some(RejectReason::SessionExpired),
+            "the client must learn the session is gone, not just see a closed socket"
+        );
+        assert!(
+            handle.closed.load(Ordering::SeqCst),
+            "an evicted session's application loop is told to stop"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_wrong_token_is_refused_as_expired() {
+        let device = DeviceIdentity::generate().unwrap();
+        let service = allowed_service(&device);
+        let session = [32u8; SESSION_ID_LEN];
+        let (client, _channel, outcome, _welcome) = attach(&service, &device, session, None).await;
+        assert!(matches!(outcome, Ok(AcceptOutcome::New(_))));
+        drop(client);
+        // A stale ticket for a session id the daemon still holds, and a
+        // ticket for one it never knew, get the same answer.
+        for session in [session, [33u8; SESSION_ID_LEN]] {
+            let (_client, _channel, outcome, answer) =
+                attach(&service, &device, session, Some([0x42; TOKEN_LEN])).await;
+            assert!(outcome.is_err());
+            assert_eq!(
+                answer.as_deref().and_then(reject_reason),
+                Some(RejectReason::SessionExpired)
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_device_holds_a_bounded_number_of_detached_sessions() {
+        let device = DeviceIdentity::generate().unwrap();
+        let service = allowed_service(&device);
+        let cap = service.options().max_detached_per_device;
+        let mut handles = Vec::new();
+        for index in 0..(cap + 3) {
+            let session = [40 + index as u8; SESSION_ID_LEN];
+            let (client, _channel, outcome, _welcome) =
+                attach(&service, &device, session, None).await;
+            let Ok(AcceptOutcome::New(handle)) = outcome else {
+                panic!("new session");
+            };
+            handles.push(handle);
+            drop(client);
+            settle().await;
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        // One more attach runs the eviction; it is live, so it does not count.
+        let (_client, _channel, _outcome, _welcome) =
+            attach(&service, &device, [90u8; SESSION_ID_LEN], None).await;
+        assert_eq!(service.session_count(), cap + 1);
+        // The oldest were reclaimed, the newest kept.
+        assert!(handles[0].closed.load(Ordering::SeqCst));
+        assert!(!handles[cap + 2].closed.load(Ordering::SeqCst));
     }
 }

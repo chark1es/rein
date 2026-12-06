@@ -16,7 +16,13 @@
 //! - losing the active path fails over immediately (the session layer
 //!   retransmits every unacknowledged record on the new path);
 //! - switching back to a better path requires a sustained margin for
-//!   `switch_confirmations` probes, so a 2 ms RTT wobble cannot flap the path.
+//!   `switch_confirmations` probes, so a 2 ms RTT wobble cannot flap the path;
+//! - how long a path may stay silent depends on its kind: a LAN socket answers
+//!   in milliseconds, a relay over cellular can stall for seconds (ADR-091);
+//! - once the session is established, a failed path is re-dialed with a
+//!   jittered backoff ([`Effect::Redial`]). While no path is left the session
+//!   is `degraded`, not over: the engine keeps re-dialing for the daemon's
+//!   resume grace and only then reports `offline`.
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -66,9 +72,29 @@ pub struct EngineConfig {
     pub rto_ms: u64,
     /// How often a ready path is pinged.
     pub probe_interval_ms: u64,
-    /// How long a path may go without any authenticated packet before it is
-    /// declared dead.
+    /// How long a direct path may go without any authenticated packet before
+    /// it is declared dead. Also the floor for the other kinds, so raising it
+    /// raises every path's limit.
     pub path_timeout_ms: u64,
+    /// The same limit for a Tailscale path (never below `path_timeout_ms`).
+    pub tailscale_path_timeout_ms: u64,
+    /// The same limit for a relay path (never below `path_timeout_ms`).
+    pub relay_path_timeout_ms: u64,
+    /// How long the daemon keeps a detached session resumable. While no path
+    /// is usable the engine re-dials for this long, counted from the last
+    /// authenticated packet, before it reports the session offline.
+    pub resume_grace_ms: u64,
+    /// First re-dial delay after a path fails.
+    pub redial_initial_ms: u64,
+    /// Longest re-dial delay while no path is usable.
+    pub redial_max_ms: u64,
+    /// Longest re-dial delay for a failed standby while another path carries
+    /// the session, so a better path comes back without hammering a dead one.
+    pub standby_redial_max_ms: u64,
+    /// After [`TransportEngine::redial_now`], how long a ready path has to
+    /// answer before it is treated as dead (a socket that silently died while
+    /// the device slept).
+    pub wake_probe_timeout_ms: u64,
     /// How long a path whose handshake finished may wait for the daemon's first
     /// reply (`Welcome`) before it is declared dead. The daemon records a new
     /// pairing durably between the handshake and `Welcome`, which on a slow or
@@ -97,11 +123,29 @@ impl EngineConfig {
             max_queued_frames: 1024,
             rto_ms: 250,
             probe_interval_ms: 250,
-            path_timeout_ms: 1_000,
+            path_timeout_ms: 1_500,
+            tailscale_path_timeout_ms: 3_000,
+            relay_path_timeout_ms: 4_000,
+            resume_grace_ms: 120_000,
+            redial_initial_ms: 250,
+            redial_max_ms: 5_000,
+            standby_redial_max_ms: 30_000,
+            wake_probe_timeout_ms: 1_500,
             establish_timeout_ms: 10_000,
             ack_delay_ms: 40,
             switch_margin_ms: 40,
             switch_confirmations: 2,
+        }
+    }
+
+    /// How long a path of `kind` may stay silent before it is declared dead.
+    pub fn path_timeout_for(&self, kind: TransportPathKind) -> u64 {
+        match kind {
+            TransportPathKind::Direct => self.path_timeout_ms,
+            TransportPathKind::Tailscale => {
+                self.tailscale_path_timeout_ms.max(self.path_timeout_ms)
+            }
+            TransportPathKind::Relay => self.relay_path_timeout_ms.max(self.path_timeout_ms),
         }
     }
 }
@@ -122,12 +166,29 @@ pub enum Effect {
     Status(TransportStatus),
     /// The session is established and the resume token should be persisted.
     Established(ResumeTicket),
+    /// Open a fresh socket for this path, replacing any socket it still has,
+    /// then call [`TransportEngine::on_path_open`] once it opens (or
+    /// [`TransportEngine::on_path_closed`] if it cannot). A relay path mints a
+    /// new relay URL and connection id for the new socket. The logical session
+    /// is resumed with its ticket, so no application state is replayed.
+    Redial {
+        /// Path to re-dial.
+        path: PathId,
+    },
     /// The session is over and cannot recover.
     Closed {
         /// Human-readable reason.
         reason: String,
     },
 }
+
+/// The close reason the engine reports when the daemon refused its resume
+/// ticket because the session is gone. The caller should start a fresh
+/// session at once (new session id, no ticket) instead of backing off.
+pub const SESSION_EXPIRED_REASON: &str = "session expired";
+
+/// The close reason when no path came back within the resume grace.
+pub const RESUME_GRACE_EXPIRED_REASON: &str = "no path came back within the resume grace";
 
 struct PathRuntime {
     spec: PathSpec,
@@ -144,6 +205,15 @@ struct PathRuntime {
     /// Whether an authenticated record has arrived on the current channel.
     /// Until then the longer `establish_timeout_ms` applies.
     confirmed: bool,
+    /// When a scheduled re-dial is due.
+    redial_at: Option<u64>,
+    /// When the engine asked the caller to re-dial and is waiting for the
+    /// socket to open.
+    dialing_since: Option<u64>,
+    /// Consecutive re-dials that did not reach `Welcome`.
+    redial_attempts: u32,
+    /// A wake probe's deadline; see [`TransportEngine::redial_now`].
+    wake_deadline: Option<u64>,
 }
 
 /// One client transport session across several paths.
@@ -160,6 +230,10 @@ pub struct TransportEngine {
     ticket: Option<ResumeTicket>,
     next_nonce: u64,
     last_status_key: String,
+    /// When the last authenticated packet arrived on any path.
+    last_authenticated_ms: u64,
+    /// Jitter source, seeded from the session id.
+    rng: u64,
 }
 
 impl std::fmt::Debug for TransportEngine {
@@ -193,7 +267,6 @@ impl TransportEngine {
         }
         let ticket = config.resume;
         Ok(Self {
-            config,
             session: SessionLayer::new(),
             paths: BTreeMap::new(),
             next_path_id: 1,
@@ -205,6 +278,9 @@ impl TransportEngine {
             ticket,
             next_nonce: 1,
             last_status_key: String::new(),
+            last_authenticated_ms: 0,
+            rng: seed_from(&config.session_id),
+            config,
         })
     }
 
@@ -238,6 +314,10 @@ impl TransportEngine {
                 failure: None,
                 used_psk: false,
                 confirmed: false,
+                redial_at: None,
+                dialing_since: None,
+                redial_attempts: 0,
+                wake_deadline: None,
             },
         );
         id
@@ -302,6 +382,9 @@ impl TransportEngine {
         };
         runtime.used_psk = psk.is_some();
         runtime.confirmed = false;
+        runtime.dialing_since = None;
+        runtime.redial_at = None;
+        runtime.wake_deadline = None;
         let handshake_config = HandshakeConfig {
             session_id: &self.config.session_id,
             local_static: self.config.identity.noise_secret(),
@@ -332,13 +415,19 @@ impl TransportEngine {
     pub fn on_path_closed(&mut self, path: PathId, now_ms: u64) -> Vec<Effect> {
         let mut effects = Vec::new();
         if let Some(runtime) = self.paths.get_mut(&path) {
+            if runtime.state == TransportPathState::Disabled {
+                return effects;
+            }
             runtime.state = TransportPathState::Failed;
             runtime.channel = None;
             runtime.handshake = None;
             runtime.pending_ping = None;
+            runtime.dialing_since = None;
+            runtime.wake_deadline = None;
             runtime.failure = Some("socket closed".into());
         }
         self.recover(now_ms, &mut effects);
+        self.schedule_redials(now_ms, &mut effects);
         self.maybe_emit_status(&mut effects, false, None, true);
         effects
     }
@@ -352,6 +441,18 @@ impl TransportEngine {
     ) -> Result<Vec<Effect>, EngineError> {
         if self.closed {
             return Err(EngineError::Closed);
+        }
+        // A socket the engine already gave up on (it timed out and is waiting
+        // to be re-dialed) may still deliver a late packet. That is not a new
+        // failure: drop it instead of failing the path again or erroring.
+        if self.paths.get(&path).is_some_and(|runtime| {
+            matches!(
+                runtime.state,
+                TransportPathState::Failed | TransportPathState::Disabled
+            ) && runtime.handshake.is_none()
+                && runtime.channel.is_none()
+        }) {
+            return Ok(Vec::new());
         }
         let packet = match Packet::decode(bytes) {
             Ok(packet) => packet,
@@ -367,13 +468,27 @@ impl TransportEngine {
         match packet.kind {
             PacketKind::Handshake => self.on_handshake(path, &packet.body, now_ms),
             PacketKind::Reject => {
-                let reason = packet
-                    .body
-                    .first()
-                    .copied()
-                    .and_then(RejectReason::from_u8)
+                let parsed = packet.body.first().copied().and_then(RejectReason::from_u8);
+                let reason = parsed
                     .map(RejectReason::as_str)
                     .unwrap_or("peer rejected the path");
+                // The daemon no longer holds the session this ticket names,
+                // or the device was revoked. Every path would get the same
+                // answer, so end the session now: the caller starts a fresh
+                // one at once (expired) or stops (revoked).
+                if matches!(
+                    parsed,
+                    Some(RejectReason::SessionExpired | RejectReason::Revoked)
+                ) {
+                    let reason = if parsed == Some(RejectReason::SessionExpired) {
+                        SESSION_EXPIRED_REASON
+                    } else {
+                        reason
+                    };
+                    let mut effects = Vec::new();
+                    self.end(&mut effects, reason);
+                    return Ok(effects);
+                }
                 let retry_with_psk = packet.body.first().copied().and_then(RejectReason::from_u8)
                     == Some(RejectReason::NotPaired)
                     && self.config.psk.is_some()
@@ -390,6 +505,7 @@ impl TransportEngine {
                 self.fail_path(path, reason.to_owned());
                 let mut effects = Vec::new();
                 self.recover(now_ms, &mut effects);
+                self.schedule_redials(now_ms, &mut effects);
                 self.maybe_emit_status(&mut effects, false, Some(reason), true);
                 if !self.established
                     && self.paths.values().all(|runtime| {
@@ -444,10 +560,60 @@ impl TransportEngine {
             return effects;
         }
         self.check_liveness(now_ms, &mut effects);
+        if self.closed {
+            return effects;
+        }
         self.evaluate_active(now_ms, &mut effects);
         self.flush(now_ms, false, &mut effects);
         self.probe(now_ms, &mut effects);
+        self.schedule_redials(now_ms, &mut effects);
+        if self.closed {
+            return effects;
+        }
         self.maybe_emit_status(&mut effects, false, None, false);
+        effects
+    }
+
+    /// Checks every path now and re-dials the failed ones without waiting for
+    /// their backoff. For a wake from sleep, an app returning to the
+    /// foreground or the network coming back.
+    ///
+    /// A ready path is probed at once and must answer within
+    /// `wake_probe_timeout_ms` (or its normal timeout, if shorter); a socket
+    /// that silently died while the device slept is then failed and re-dialed
+    /// instead of being trusted for another few seconds. Before the session is
+    /// established this only probes: the first connection is the caller's to
+    /// retry.
+    pub fn redial_now(&mut self, now_ms: u64) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        if self.closed {
+            return effects;
+        }
+        let timeout = self.config.wake_probe_timeout_ms;
+        let established = self.established;
+        let mut probe = Vec::new();
+        for (id, runtime) in &mut self.paths {
+            match runtime.state {
+                TransportPathState::Ready | TransportPathState::Active => {
+                    let limit = self.config.path_timeout_for(runtime.spec.kind);
+                    runtime.wake_deadline = Some(now_ms + timeout.min(limit));
+                    // A probe already in flight is as good as a new one; its
+                    // answer clears the deadline too.
+                    if runtime.pending_ping.is_none() {
+                        probe.push(*id);
+                    }
+                }
+                TransportPathState::Failed if established && runtime.dialing_since.is_none() => {
+                    runtime.redial_attempts = 0;
+                    runtime.redial_at = Some(now_ms);
+                }
+                _ => {}
+            }
+        }
+        for path in probe {
+            self.send_probe(path, now_ms, &mut effects);
+        }
+        effects.extend(self.tick(now_ms));
         effects
     }
 
@@ -472,11 +638,34 @@ impl TransportEngine {
             runtime.state = TransportPathState::Disabled;
             runtime.channel = None;
             runtime.handshake = None;
+            runtime.redial_at = None;
+            runtime.dialing_since = None;
         }
         self.closed = true;
         self.active = None;
         self.maybe_emit_status(&mut effects, false, Some("client closed the session"), true);
         effects
+    }
+
+    /// Ends the session from this side without notifying the daemon, because
+    /// the daemon already refused it or no path can reach it.
+    fn end(&mut self, effects: &mut Vec<Effect>, reason: &str) {
+        for runtime in self.paths.values_mut() {
+            runtime.state = TransportPathState::Disabled;
+            runtime.channel = None;
+            runtime.handshake = None;
+            runtime.pending_ping = None;
+            runtime.redial_at = None;
+            runtime.dialing_since = None;
+            runtime.wake_deadline = None;
+        }
+        self.closed = true;
+        self.active = None;
+        self.better_candidate = None;
+        self.maybe_emit_status(effects, false, Some(reason), true);
+        effects.push(Effect::Closed {
+            reason: reason.to_owned(),
+        });
     }
 
     /// A snapshot for the UI.
@@ -559,6 +748,8 @@ impl TransportEngine {
             match channel.open(ciphertext) {
                 Ok(plaintext) => {
                     runtime.confirmed = true;
+                    runtime.wake_deadline = None;
+                    self.last_authenticated_ms = now_ms;
                     plaintext
                 }
                 Err(error) => {
@@ -646,7 +837,9 @@ impl TransportEngine {
                 if let Some(runtime) = self.paths.get_mut(&path) {
                     runtime.state = TransportPathState::Ready;
                     runtime.failure = None;
+                    runtime.redial_attempts = 0;
                 }
+                self.last_authenticated_ms = now_ms;
                 if first {
                     effects.push(Effect::Established(ticket));
                 }
@@ -679,19 +872,7 @@ impl TransportEngine {
                 // (the device was revoked, or the daemon is shutting down), so
                 // this is final and not a path-local failure: ending the session
                 // immediately is what tells the app a revocation happened.
-                for runtime in self.paths.values_mut() {
-                    runtime.state = TransportPathState::Disabled;
-                    runtime.channel = None;
-                    runtime.handshake = None;
-                    runtime.pending_ping = None;
-                }
-                self.closed = true;
-                self.active = None;
-                self.better_candidate = None;
-                self.maybe_emit_status(effects, false, Some("the daemon closed the session"), true);
-                effects.push(Effect::Closed {
-                    reason: format!("the daemon closed the session ({code})"),
-                });
+                self.end(effects, &format!("the daemon closed the session ({code})"));
             }
             Control::Open { .. } => {
                 return Err(EngineError::Protocol("client received Open"));
@@ -814,24 +995,95 @@ impl TransportEngine {
             if !should_probe {
                 continue;
             }
-            let nonce = self.next_nonce;
-            self.next_nonce += 1;
-            if self
-                .send_control(
-                    path,
-                    &Control::Ping {
-                        nonce,
-                        sent_ms: now_ms,
-                    },
-                    effects,
-                )
-                .is_ok()
-                && let Some(runtime) = self.paths.get_mut(&path)
-            {
-                runtime.pending_ping = Some((nonce, now_ms));
-                runtime.last_probe_ms = now_ms;
+            self.send_probe(path, now_ms, effects);
+        }
+    }
+
+    fn send_probe(&mut self, path: PathId, now_ms: u64, effects: &mut Vec<Effect>) {
+        let nonce = self.next_nonce;
+        self.next_nonce += 1;
+        if self
+            .send_control(
+                path,
+                &Control::Ping {
+                    nonce,
+                    sent_ms: now_ms,
+                },
+                effects,
+            )
+            .is_ok()
+            && let Some(runtime) = self.paths.get_mut(&path)
+        {
+            runtime.pending_ping = Some((nonce, now_ms));
+            runtime.last_probe_ms = now_ms;
+        }
+    }
+
+    /// Schedules and emits re-dials for failed paths of an established
+    /// session, and ends the session once no path came back within the
+    /// resume grace.
+    fn schedule_redials(&mut self, now_ms: u64, effects: &mut Vec<Effect>) {
+        if !self.established || self.closed {
+            return;
+        }
+        let degraded = self.ranked_ready_paths().is_empty();
+        if degraded
+            && now_ms.saturating_sub(self.last_authenticated_ms) >= self.config.resume_grace_ms
+        {
+            self.end(effects, RESUME_GRACE_EXPIRED_REASON);
+            return;
+        }
+        let cap = if degraded {
+            self.config.redial_max_ms
+        } else {
+            self.config.standby_redial_max_ms
+        };
+        let initial = self.config.redial_initial_ms.max(1);
+        let mut due = Vec::new();
+        let ids: Vec<PathId> = self.paths.keys().copied().collect();
+        for id in ids {
+            let jitter = self.next_random();
+            let Some(runtime) = self.paths.get_mut(&id) else {
+                continue;
+            };
+            if runtime.state != TransportPathState::Failed || runtime.dialing_since.is_some() {
+                continue;
+            }
+            let delay = backoff_delay(initial, cap, runtime.redial_attempts, jitter);
+            let at = match runtime.redial_at {
+                // Losing the last path pulls a slow standby re-dial forward.
+                Some(at) => at.min(now_ms + delay),
+                None => {
+                    runtime.redial_attempts = runtime.redial_attempts.saturating_add(1);
+                    now_ms + delay
+                }
+            };
+            runtime.redial_at = Some(at);
+            if at <= now_ms {
+                runtime.redial_at = None;
+                runtime.dialing_since = Some(now_ms);
+                runtime.state = TransportPathState::Probing;
+                runtime.failure = None;
+                due.push(id);
             }
         }
+        if due.is_empty() {
+            return;
+        }
+        for path in due {
+            effects.push(Effect::Redial { path });
+        }
+        self.maybe_emit_status(effects, false, Some("re-dialing"), true);
+    }
+
+    fn next_random(&mut self) -> u64 {
+        // xorshift64*: jitter only, never security.
+        let mut x = self.rng;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.rng = x;
+        x.wrapping_mul(0x2545_f491_4f6c_dd1d)
     }
 
     fn check_liveness(&mut self, now_ms: u64, effects: &mut Vec<Effect>) {
@@ -845,14 +1097,27 @@ impl TransportEngine {
                 {
                     return None;
                 }
+                let path_limit = self.config.path_timeout_for(runtime.spec.kind);
+                let establish_limit = self.config.establish_timeout_ms.max(path_limit);
+                if let Some(since) = runtime.dialing_since {
+                    // The caller is opening a socket for a re-dial. Bound it,
+                    // so a dial that never resolves cannot stall recovery.
+                    return (now_ms.saturating_sub(since) > establish_limit).then_some(*id);
+                }
+                if runtime
+                    .wake_deadline
+                    .is_some_and(|deadline| now_ms > deadline)
+                {
+                    return Some(*id);
+                }
                 let limit = if runtime.confirmed {
-                    self.config.path_timeout_ms
+                    path_limit
                 } else {
-                    self.config
-                        .establish_timeout_ms
-                        .max(self.config.path_timeout_ms)
+                    establish_limit
                 };
-                if runtime.channel.is_some() && silent > limit {
+                // A handshake in flight is bounded too: a peer that accepts
+                // the socket and never answers must not hold the path.
+                if (runtime.channel.is_some() || runtime.handshake.is_some()) && silent > limit {
                     Some(*id)
                 } else {
                     None
@@ -1010,10 +1275,15 @@ impl TransportEngine {
 
     fn fail_path(&mut self, path: PathId, reason: String) {
         if let Some(runtime) = self.paths.get_mut(&path) {
+            if runtime.state == TransportPathState::Disabled {
+                return;
+            }
             runtime.state = TransportPathState::Failed;
             runtime.channel = None;
             runtime.handshake = None;
             runtime.pending_ping = None;
+            runtime.dialing_since = None;
+            runtime.wake_deadline = None;
             runtime.failure = Some(reason);
         }
         if self.active == Some(path) {
@@ -1103,6 +1373,27 @@ impl TransportEngine {
         self.last_status_key = key;
         effects.push(Effect::Status(status));
     }
+}
+
+/// Half-jittered exponential backoff: `initial * 2^attempt`, capped, then a
+/// random point in its upper half.
+fn backoff_delay(initial: u64, cap: u64, attempt: u32, random: u64) -> u64 {
+    let nominal = initial
+        .saturating_mul(1u64 << attempt.min(20))
+        .min(cap.max(initial));
+    let half = nominal / 2;
+    half + random % (nominal - half + 1)
+}
+
+fn seed_from(session_id: &SessionId) -> u64 {
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    for chunk in session_id.chunks(8) {
+        let mut bytes = [0u8; 8];
+        bytes[..chunk.len()].copy_from_slice(chunk);
+        seed ^= u64::from_le_bytes(bytes);
+        seed = seed.rotate_left(29).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    }
+    if seed == 0 { 1 } else { seed }
 }
 
 fn status_key(status: &TransportStatus) -> String {
@@ -1291,5 +1582,71 @@ mod tests {
             )),
             "a second reject must not trigger another handshake"
         );
+    }
+
+    #[test]
+    fn redial_backoff_is_half_jittered_and_capped() {
+        for attempt in 0..12 {
+            let nominal = (250u64 << attempt).min(5_000);
+            for random in [0u64, 1, 7, 12_345, u64::MAX] {
+                let delay = backoff_delay(250, 5_000, attempt, random);
+                assert!(
+                    delay >= nominal / 2 && delay <= nominal,
+                    "{attempt}: {delay}"
+                );
+            }
+        }
+        assert!(backoff_delay(250, 5_000, 63, 3) <= 5_000);
+    }
+
+    #[test]
+    fn nothing_is_re_dialed_before_the_first_welcome() {
+        // Before a session exists the caller owns the retry (with its own
+        // backoff and status), so the engine reports offline instead.
+        let daemon = DeviceIdentity::generate().unwrap();
+        let identity = DeviceIdentity::generate().unwrap();
+        let mut engine = TransportEngine::new(EngineConfig::new(
+            [5u8; SESSION_ID_LEN],
+            identity,
+            daemon.public().noise_public,
+        ))
+        .unwrap();
+        let path = engine.add_path(PathSpec {
+            kind: TransportPathKind::Direct,
+            endpoint: "127.0.0.1:1".into(),
+        });
+        engine.on_path_open(path, 0).unwrap();
+        let mut effects = engine.on_path_closed(path, 10);
+        for now in (10..30_000).step_by(50) {
+            effects.extend(engine.tick(now));
+            effects.extend(engine.redial_now(now));
+        }
+        assert!(
+            effects
+                .iter()
+                .all(|effect| !matches!(effect, Effect::Redial { .. }))
+        );
+        assert_eq!(engine.status().state, TransportSessionState::Offline);
+    }
+
+    #[test]
+    fn a_handshake_that_never_answers_fails_its_path() {
+        let daemon = DeviceIdentity::generate().unwrap();
+        let identity = DeviceIdentity::generate().unwrap();
+        let mut engine = TransportEngine::new(EngineConfig::new(
+            [6u8; SESSION_ID_LEN],
+            identity,
+            daemon.public().noise_public,
+        ))
+        .unwrap();
+        let path = engine.add_path(PathSpec {
+            kind: TransportPathKind::Relay,
+            endpoint: "relay".into(),
+        });
+        engine.on_path_open(path, 1_000).unwrap();
+        engine.tick(10_900);
+        assert_eq!(engine.path_state(path), Some(TransportPathState::Probing));
+        engine.tick(11_100);
+        assert_eq!(engine.path_state(path), Some(TransportPathState::Failed));
     }
 }

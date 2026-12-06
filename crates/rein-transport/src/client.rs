@@ -182,6 +182,16 @@ impl Client {
         self.events.try_recv()
     }
 
+    /// Probes every path now and re-dials failed ones without waiting for
+    /// their backoff; see [`TransportEngine::redial_now`]. Call it when the
+    /// device wakes or its network changes.
+    pub async fn redial_now(&self) -> Result<(), ClientError> {
+        self.commands
+            .send(ClientCommand::RedialNow)
+            .await
+            .map_err(|_| ClientError::Closed)
+    }
+
     /// Closes the session and waits for the supervisor to finish.
     pub async fn close(mut self) {
         let _ = self.commands.send(ClientCommand::Close).await;
@@ -205,6 +215,7 @@ pub enum ClientError {
 
 enum ClientCommand {
     Send(AppFrame),
+    RedialNow,
     Close,
 }
 
@@ -213,10 +224,48 @@ enum PathCommand {
     Close,
 }
 
+/// Which socket of a path an event came from. A re-dial replaces the socket
+/// and bumps the generation, so a late event from the old one is ignored.
+type Generation = u64;
+
 enum PathEvent {
-    Opened(PathId),
-    Message(PathId, Vec<u8>),
-    Closed(PathId, String),
+    Opened(PathId, Generation),
+    Message(PathId, Generation, Vec<u8>),
+    Closed(PathId, Generation, String),
+}
+
+/// One path's current socket task.
+struct PathTask {
+    spec: ClientPath,
+    generation: Generation,
+    sender: mpsc::Sender<PathCommand>,
+    task: JoinHandle<()>,
+}
+
+impl PathTask {
+    fn spawn(
+        id: PathId,
+        generation: Generation,
+        session_id: SessionId,
+        spec: ClientPath,
+        events: mpsc::Sender<PathEvent>,
+    ) -> Self {
+        let (sender, receiver) = mpsc::channel(64);
+        let task = tokio::spawn(run_path(
+            id,
+            generation,
+            session_id,
+            spec.clone(),
+            receiver,
+            events,
+        ));
+        Self {
+            spec,
+            generation,
+            sender,
+            task,
+        }
+    }
 }
 
 async fn supervise(
@@ -228,26 +277,20 @@ async fn supervise(
 ) {
     let start = Instant::now();
     let now = || start.elapsed().as_millis() as u64;
+    let session_id = *engine.session_id();
     let (path_tx, mut path_rx) = mpsc::channel(256);
-    let mut senders: BTreeMap<PathId, mpsc::Sender<PathCommand>> = BTreeMap::new();
-    let mut tasks: Vec<JoinHandle<()>> = Vec::new();
+    let mut tasks: BTreeMap<PathId, PathTask> = BTreeMap::new();
 
     for path in paths {
         let id = engine.add_path(PathSpec {
             kind: path.kind,
             endpoint: path.endpoint.clone(),
         });
-        let (tx, rx) = mpsc::channel(64);
-        senders.insert(id, tx);
-        tasks.push(tokio::spawn(run_path(
+        tasks.insert(
             id,
-            *engine.session_id(),
-            path,
-            rx,
-            path_tx.clone(),
-        )));
+            PathTask::spawn(id, 0, session_id, path, path_tx.clone()),
+        );
     }
-    drop(path_tx);
 
     let mut interval = tokio::time::interval(tick);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -262,10 +305,17 @@ async fn supervise(
             event = path_rx.recv() => {
                 let Some(event) = event else { break; };
                 let now = now();
+                let current = |id: PathId, generation: Generation| {
+                    tasks.get(&id).is_some_and(|task| task.generation == generation)
+                };
                 let result = match event {
-                    PathEvent::Opened(id) => engine.on_path_open(id, now),
-                    PathEvent::Message(id, bytes) => engine.on_packet(id, &bytes, now),
-                    PathEvent::Closed(id, reason) => {
+                    PathEvent::Opened(id, generation) if current(id, generation) => {
+                        engine.on_path_open(id, now)
+                    }
+                    PathEvent::Message(id, generation, bytes) if current(id, generation) => {
+                        engine.on_packet(id, &bytes, now)
+                    }
+                    PathEvent::Closed(id, generation, reason) if current(id, generation) => {
                         if !reason.is_empty() {
                             let _ = events.try_send(ClientEvent::Error {
                                 path: Some(id),
@@ -274,9 +324,13 @@ async fn supervise(
                         }
                         Ok(engine.on_path_closed(id, now))
                     }
+                    // An event from a socket a re-dial already replaced.
+                    _ => Ok(Vec::new()),
                 };
                 match result {
-                    Ok(effects) => open = apply(effects, &mut senders, &events).await,
+                    Ok(effects) => {
+                        open = apply(effects, &mut tasks, session_id, &path_tx, &events).await;
+                    }
                     Err(error) => {
                         let _ = events
                             .try_send(ClientEvent::Error {
@@ -291,7 +345,10 @@ async fn supervise(
                 match command {
                     Some(ClientCommand::Send(frame)) => {
                         match engine.send(frame, now()) {
-                            Ok(effects) => open = apply(effects, &mut senders, &events).await,
+                            Ok(effects) => {
+                                open = apply(effects, &mut tasks, session_id, &path_tx, &events)
+                                    .await;
+                            }
                             Err(error) => {
                                 let _ = events.try_send(ClientEvent::Error {
                                     path: None,
@@ -300,25 +357,29 @@ async fn supervise(
                             }
                         }
                     }
+                    Some(ClientCommand::RedialNow) => {
+                        let effects = engine.redial_now(now());
+                        open = apply(effects, &mut tasks, session_id, &path_tx, &events).await;
+                    }
                     Some(ClientCommand::Close) | None => {
                         let effects = engine.close(now());
-                        let _ = apply(effects, &mut senders, &events).await;
+                        let _ = apply(effects, &mut tasks, session_id, &path_tx, &events).await;
                         break;
                     }
                 }
             }
             _ = interval.tick() => {
                 let effects = engine.tick(now());
-                open = apply(effects, &mut senders, &events).await;
+                open = apply(effects, &mut tasks, session_id, &path_tx, &events).await;
             }
         }
     }
 
-    for (_, sender) in senders {
-        let _ = sender.send(PathCommand::Close).await;
+    for task in tasks.values() {
+        let _ = task.sender.send(PathCommand::Close).await;
     }
-    for task in tasks {
-        task.abort();
+    for (_, task) in tasks {
+        task.task.abort();
     }
     let _ = events
         .send(ClientEvent::Closed {
@@ -337,18 +398,38 @@ async fn emit_status(engine: &mut TransportEngine, events: &mpsc::Sender<ClientE
 /// Applies engine effects. Returns `false` when the session is over.
 async fn apply(
     effects: Vec<Effect>,
-    senders: &mut BTreeMap<PathId, mpsc::Sender<PathCommand>>,
+    tasks: &mut BTreeMap<PathId, PathTask>,
+    session_id: SessionId,
+    path_events: &mpsc::Sender<PathEvent>,
     events: &mpsc::Sender<ClientEvent>,
 ) -> bool {
     let mut open = true;
     for effect in effects {
         match effect {
             Effect::Send { path, packet } => {
-                if let Some(sender) = senders.get(&path)
-                    && sender.send(PathCommand::Send(packet)).await.is_err()
+                if let Some(task) = tasks.get(&path)
+                    && task.sender.send(PathCommand::Send(packet)).await.is_err()
                 {
                     // The path task already exited; its `Closed` event will make
                     // the engine fail the path.
+                }
+            }
+            Effect::Redial { path } => {
+                if let Some(old) = tasks.remove(&path) {
+                    // Replace the socket: stop the old task first so it can
+                    // never write a packet for the new channel.
+                    old.task.abort();
+                    let generation = old.generation + 1;
+                    tasks.insert(
+                        path,
+                        PathTask::spawn(
+                            path,
+                            generation,
+                            session_id,
+                            old.spec,
+                            path_events.clone(),
+                        ),
+                    );
                 }
             }
             Effect::Frame(frame) => {
@@ -377,16 +458,20 @@ async fn apply(
 
 async fn run_path(
     id: PathId,
+    generation: Generation,
     session_id: SessionId,
     path: ClientPath,
     mut commands: mpsc::Receiver<PathCommand>,
     events: mpsc::Sender<PathEvent>,
 ) {
     let reason = match path.link {
-        PathLink::WebSocket { url } => run_websocket(id, url, &mut commands, &events).await,
+        PathLink::WebSocket { url } => {
+            run_websocket(id, generation, url, &mut commands, &events).await
+        }
         PathLink::Relay { connector, token } => {
             run_relay(
                 id,
+                generation,
                 session_id,
                 connector,
                 token,
@@ -397,11 +482,12 @@ async fn run_path(
             .await
         }
     };
-    let _ = events.send(PathEvent::Closed(id, reason)).await;
+    let _ = events.send(PathEvent::Closed(id, generation, reason)).await;
 }
 
 async fn run_websocket(
     id: PathId,
+    generation: Generation,
     url: String,
     commands: &mut mpsc::Receiver<PathCommand>,
     events: &mpsc::Sender<PathEvent>,
@@ -411,7 +497,11 @@ async fn run_websocket(
         Err(error) => return format!("WebSocket {url} failed: {error}"),
     };
     let (mut sink, mut stream) = socket.split();
-    if events.send(PathEvent::Opened(id)).await.is_err() {
+    if events
+        .send(PathEvent::Opened(id, generation))
+        .await
+        .is_err()
+    {
         return "transport stopped".into();
     }
     loop {
@@ -432,7 +522,7 @@ async fn run_websocket(
             message = stream.next() => {
                 match message {
                     Some(Ok(Message::Binary(bytes))) => {
-                        if events.send(PathEvent::Message(id, bytes.to_vec())).await.is_err() {
+                        if events.send(PathEvent::Message(id, generation, bytes.to_vec())).await.is_err() {
                             return "transport stopped".into();
                         }
                     }
@@ -447,8 +537,10 @@ async fn run_websocket(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_relay(
     id: PathId,
+    generation: Generation,
     session_id: SessionId,
     connector: Arc<dyn RelayConnector>,
     token: Option<[u8; TOKEN_LEN]>,
@@ -468,7 +560,11 @@ async fn run_relay(
         Ok(link) => link,
         Err(error) => return format!("relay {endpoint} failed: {error}"),
     };
-    if events.send(PathEvent::Opened(id)).await.is_err() {
+    if events
+        .send(PathEvent::Opened(id, generation))
+        .await
+        .is_err()
+    {
         return "transport stopped".into();
     }
     loop {
@@ -495,7 +591,7 @@ async fn run_relay(
             frame = link.recv() => {
                 match frame {
                     Ok(Some(RelayFrame::Data { packet, .. })) => {
-                        if events.send(PathEvent::Message(id, packet)).await.is_err() {
+                        if events.send(PathEvent::Message(id, generation, packet)).await.is_err() {
                             return "transport stopped".into();
                         }
                     }
