@@ -87,6 +87,7 @@ flowchart TD
 | Settings | `/settings/:tab` | Account, devices, notifications, appearance, shortcuts. | Save |
 | Pair (host side) | `/pair` | Mint a one-time pairing link/QR. | Generate / copy link |
 | Pair (device side) | `/pair/:token` | Scan/enter, sign in, grant scopes. | Pair device |
+| Add a computer (phone) | `/add` | Pick a rein-connect computer, scan a QR, or paste a link or code (ADR-083). | Pick a computer |
 
 The command palette (`⌘K`) is an overlay, not a route. Every route above is deep-linkable and restores its pane selection when the app reopens.
 

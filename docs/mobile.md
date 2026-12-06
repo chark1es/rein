@@ -13,17 +13,28 @@ cannot do on its own:
 | Android back button | `MainActivity` maps back onto WebView history, which the React router already owns |
 | Edge-to-edge | `enableEdgeToEdge()` + `windowLayoutInDisplayCutoutMode=shortEdges` + `viewport-fit=cover`; the UI can read `env(safe-area-inset-*)` (also exposed as `--rein-safe-area-*`) |
 | Cleartext dev traffic | Noise end-to-end encryption with the daemon key pinned; the release network security config and iOS ATS allow ws:// to LAN, `.local`, MagicDNS and CGNAT/Tailscale candidates (see below) |
-| Pairing screen | `apps/ui/src/lib/platform/mobile.ts`, the only mobile branch in the shared UI |
+| First run | Home's **No computer connected** state and the **Add a computer** screen (`apps/ui/src/features/remote/AddComputerPage.tsx`); `apps/ui/src/lib/platform/mobile.ts` consumes deep links and secrets before React mounts (ADR-083) |
 
 Notifications are not sent by the mobile build yet. Settings → Notifications says so instead of
 showing switches that would do nothing; the desktop app and the browser send them through the
 Tauri notification plugin and the Web Notification API. Wiring the same choices to Android and
 iOS needs the notification plugin and its platform permission flow, which is a later pass.
 
-The pairing screen is a small DOM overlay rather than a React route because the UI is a pure view
-over the daemon and its first screen assumes it already knows where the daemon is. The adapter
-runs before React and only activates inside a Tauri mobile WebView (`__TAURI_INTERNALS__` plus a
-mobile user-agent), so desktop and browser builds are unchanged.
+The phone opens on its thread list every time, the way T3 Code's app does (ADR-083). There is no
+setup screen in front of it:
+
+- A phone with a rein-connect computer in use, a direct LAN/Tailscale pairing or a stored daemon
+  pairing goes straight to home. The transport reconnects on its own, and one quiet line under the
+  title says what it is doing: "Connecting to atlas", "Reconnecting to atlas", or "Can't reach
+  atlas" with **Reconnect**.
+- A phone with none of them shows **No computer connected** on home, one sentence and **Add a
+  computer**. No socket is opened, and nothing calls it offline or an error.
+
+`apps/ui/src/lib/platform/phoneStart.ts` makes that decision from the boot configuration, and
+`apps/ui/src/lib/platform/mobile.ts` runs before React to consume deep links and load the secret
+store. Both only act inside a Tauri mobile WebView (`__TAURI_INTERNALS__` plus a mobile
+user-agent), so desktop and browser builds are unchanged. In development, `?shell=phone` makes a
+browser stand in for the phone app.
 
 ## Why the Android build runs in WSL
 
@@ -148,39 +159,64 @@ test instead of quietly breaking direct mobile access.
 
 ## Pairing
 
-The app needs two values: a WebSocket URL and the daemon's 256-bit access token
-(`reind token`). They can arrive through any of these paths:
+**Add a computer** (home's empty state, or Settings → Hosts → **Add a computer**) offers three
+ways in, in this order, as T3 Code's Add environment screen does. Tailscale is not a separate
+choice: a computer is reached over its LAN or tailnet address whenever it can be.
+
+1. **rein-connect.** Sign in (the provider opens in the system browser and returns through
+   `rein://callback`, as on the desktop app), then tap the computer this phone should use. The
+   account's computers are listed with their status, and none is picked for you, even when there
+   is only one. A computer signed in to rein-connect is reached directly or over Tailscale when it
+   can be and through the relay otherwise (`direct < tailscale < relay`, see `transport.md`). The
+   **Server** row changes the relay before sign-in.
+2. **Scan a QR code.** Accepts the QR a computer shows under Settings → Hosts → **Pair through
+   relay** (`rein://pair?c=&m=`, which needs rein-connect sign-in and ends on the code check), the
+   QR `reind pair --direct` prints for a LAN or tailnet computer (`rein://pair?e=&d=&p=`, no account
+   needed), and in debug builds a daemon-token link. If the camera permission was refused, the
+   screen says so and offers **Open Settings**.
+3. **Paste a link or type a code.** One field: a `rein://` link is handled like a scan, and the
+   8-character code under a rein-connect QR (`ABCD-EFGH`) is claimed with your rein-connect
+   session, so it asks you to sign in first when you have not.
+
+**Connect by URL** (a daemon URL plus the token `reind token` prints) appears under the same
+screen only in debug builds: `bun run dev`, and the debug APKs `scripts/mobile-android.sh build`
+makes with `VITE_REIN_DEV_CONNECT=1`. Release builds never show it and refuse a daemon link
+pasted or scanned there.
+
+The emulator workflow still launches with a deep link, which every build accepts:
 
 ```text
 rein://connect?daemon=ws%3A%2F%2F127.0.0.1%3A47800%2Fws&token=<token>
-rein://pair?daemon=...&token=...
 ```
 
 - Cold start: `am start -a android.intent.action.VIEW -d 'rein://connect?…' dev.spwnd.rein` (what
   the script does).
 - Warm start: the deep-link plugin delivers the URL; the shell forwards it to the WebView as a
-  `rein-deep-link` DOM event.
-- Typed or scanned in the pairing screen.
+  `rein-deep-link` DOM event. A link that cannot be used is reported in a toast.
 - Reused from the Android Keystore on later launches.
+
+A rein-connect computer in use keeps precedence over a daemon link: the link is stored, and takes
+effect once that computer is disconnected.
 
 The token is not kept in the URL: the adapter writes it to the platform secret store (Android
 Keystore / iOS Keychain behind `secret_*`) and rewrites the URL with only the non-secret
 `?daemon=`. A `?token=` bootstrap value is consumed on boot and stripped from the address bar;
 legacy `localStorage` copies are migrated and deleted (ADR-041). OIDC callbacks are registered
-under the same scheme and forwarded to the remote store; the app always signs in with
-`rein://callback`, as the desktop app does. Sign-in opens the provider in the system browser through the opener plugin, so the
-webview keeps the app bundle and the deep link returns the authorization code.
+under the same scheme and forwarded to the remote store. A direct pairing link is kept in the
+secret store until the Noise transport pairs and pins the daemon key.
 
 ### QR format
 
-A pairing QR is just the deep link, for example:
+A pairing QR is the deep link itself. The three shapes:
 
 ```text
-rein://connect?daemon=ws%3A%2F%2F10.0.2.2%3A47800%2Fws&token=<token>
+rein://pair?c=<relay>&m=<machine>&k=<daemon key>&p=<scopes>&e=<expiry>   rein-connect
+rein://pair?e=<endpoint>&d=<daemon key>&p=<one-time secret>                direct (reind pair --direct)
+rein://connect?daemon=<ws url>&token=<token>                              daemon (debug builds only)
 ```
 
-The scanner accepts QR codes only and repopulates the same form, so a scanned link is never
-trusted differently from a typed one.
+The scanner accepts QR codes only and hands the text to the same parser as the paste field, so a
+scanned link is never trusted differently from a typed one.
 
 ## Demo mode (app review)
 
@@ -191,9 +227,9 @@ registration.
 
 To enter it from a fresh install:
 
-1. On **Connect this phone**, tap **Use a rein-connect server**. The **Account & relay**
-   settings page opens.
-2. In the **Relay** field, replace the URL with `demo.example.com` and tap **Use**.
+1. On home (**No computer connected**), tap **Add a computer**.
+2. Under **rein-connect**, tap **Change** on the **Server** row, replace the URL with
+   `demo.example.com` and tap **Use**.
 
 The app restarts signed in as **Demo reviewer** (`demo@example.com`) with one online computer
 (`atlas`), one project (`demo-app`) and five sample threads. Sending a message gets a streamed
@@ -203,7 +239,7 @@ names that relay, or `?connect=demo.example.com` in a browser, starts the demo t
 
 A **Demo mode** strip stays at the top of every screen. **Exit demo** (or **Sign out** in
 Settings → Account & relay) restarts the app where it was before: the relay URL that was in
-the field, and the first-run **Connect this phone** screen on a fresh install. Entering the
+the field, and home's **No computer connected** on a fresh install. Entering the
 demo saves a copy of the app's local storage, and leaving it puts that copy back, so drafts,
 layout and anything else the demo wrote are gone. The demo never reads or writes the secret
 store. Device notifications say "Not available in demo mode." and their switch is off;

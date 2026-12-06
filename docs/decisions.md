@@ -3877,7 +3877,8 @@ Demo mode reuses both. The switch is the rein-connect URL: typing `demo.example.
 relay field (with or without `https://`, any case, trailing slashes) enters it.
 `example.com` is reserved by IANA (RFC 2606), so no real relay can have that name, and the
 relay field is reachable without an account: the phone's first-run **Connect this phone**
-screen gained a **Use a rein-connect server** link to Settings → Account & relay. The same
+screen gained a **Use a rein-connect server** link to Settings → Account & relay (superseded by
+ADR-083: the field is now the **Server** row of Add a computer, reached from home). The same
 switch works in the desktop app and the browser. Detection lives in
 `apps/ui/src/features/demo/demoMode.ts` (`isDemoConnectUrl`); `setConnectUrl`, a `rein://pair`
 link naming that relay and a `?connect=` boot link all route to it, and none of them ever
@@ -3898,8 +3899,8 @@ probes the URL.
   action on the persistent **Demo mode** strip, or Sign out) marks it, restarts, and the next
   start puts the copy back exactly, dropping everything the demo wrote. Doing both at start-up
   means the page being left has already flushed its own writes. Demo mode never touches the
-  secret store, and the phone's first-run screen skips every stored or linked pairing while it
-  is on. The relay URL in the field before the demo comes back once after it.
+  secret store, and the phone's start skips every stored or linked pairing while it is on
+  (ADR-083 removed the first-run screen this sentence named). The relay URL in the field before the demo comes back once after it.
 
 Rejected: a "Try the demo" button (the owner wanted the switch to be the relay URL, which is
 easy to describe in review notes and invisible to everyone else); a hidden gesture (hard to
@@ -4683,3 +4684,73 @@ Rejected: choosing the base from local remotes alone (round one of this change: 
 `upstream` or a collaborator's fork became the base); asking the forge in every status read (the
 status stays offline; the answer is cached per repository for the session); keeping `origin`
 first for pushes (it publishes to the main project when git would push to the fork).
+
+## ADR-083: The phone opens on home; Add a computer follows T3 Code, rein-connect first
+
+**Status:** Accepted. Supersedes the phone's first-run **Connect this phone** overlay
+(`renderConnect` in `apps/ui/src/lib/platform/mobile.ts`) and the parts of ADR-069 that reached
+the relay field through it.
+
+The phone app drew a DOM overlay asking for a daemon URL (pre-filled `ws://127.0.0.1:47800/ws`)
+and an access token on every cold start unless a daemon-token or direct pairing was stored. It
+never looked for a rein-connect machine, so a phone that used only rein-connect saw the form on
+every launch, above a React app that `readBootConfig` had already pointed at the relay. The
+overlay existed because the UI's first screen assumed a daemon; T3 Code's phone app shows that
+the first screen can simply be home.
+
+- **Always home.** `preparePlatform` draws nothing. `lib/platform/phoneStart.ts` reads the boot
+  configuration: demo or the dev mock, then a rein-connect machine in use (`readActiveRemote`),
+  then a direct LAN/Tailscale pairing waiting or pinned, then a daemon token. With none of them on
+  the phone (`needsComputer`), the app store marks `noComputer`, stops the client without dialing
+  the loopback default, and home shows **No computer connected**, one sentence and **Add a
+  computer**. Not being paired is never an error: the offline banner stays hidden and Settings →
+  Hosts reads "No computer connected" in muted text, not a red Offline. Desktop and the browser
+  are unchanged; they always have a daemon.
+- **Reconnecting is one quiet line.** Under home's title, from the client's own
+  `ConnectionSnapshot`: "Connecting to atlas", "Reconnecting to atlas", or "Can't reach atlas"
+  with Reconnect once retries stop, as T3's header reads "Reconnecting to {name}". The name is the
+  rein-connect machine's or the daemon's host name. There is no second status system.
+- **Add a computer** is a route (`/add`, `features/remote/AddComputerPage.tsx`), opened from
+  home's empty state and from Settings → Hosts, where the phone's **Add a computer** replaces
+  the desktop's Add host hint. A route rather than a sheet, so a cold-start link can land on it
+  and the system back gesture leaves it. Its order is T3's, with the managed relay first:
+  1. **rein-connect.** Signed out: a sign-in that reuses `signIn` and `signInWithDeviceCode`, with
+     a **Server** row that still changes the relay, so `demo.example.com` starts the demo from a
+     fresh install. Signed in: the account's computers with their status. **Nothing is picked for
+     the person, not even the only computer** (the owner's decision; T3 does the same): a tap
+     calls `activateMachine`, and a claimed QR or typed code goes on to the existing code check
+     (`/pairing`, ADR-030).
+  2. **Scan a QR code.** A connect QR (`rein://pair?c=&m=`), a direct QR from
+     `reind pair --direct` (`rein://pair?e=&d=&p=`), and in debug builds a daemon-token link. The
+     scanner's preview is no longer windowed: windowed mode puts the camera behind a transparent
+     webview, and every surface of the app is opaque. A refused camera says how to allow it and
+     offers Open Settings.
+  3. **Paste a link or type a code.** One field: a `rein://` link routes like a scan; an
+     8-character code uses `pairByCode`, which needs rein-connect sign-in, and says so when signed
+     out. The helper text says a LAN or tailnet computer works without an account through
+     `reind pair --direct`, and that a computer signed in to rein-connect is reached directly or
+     over Tailscale when it can be and through the relay otherwise (`direct < tailscale < relay`,
+     ADR-009). Tailscale is not a separate choice.
+- **The daemon URL and token form is for debug builds only**, under **Connect by URL** on the
+  same screen. `DEV_CONNECT` is `import.meta.env.DEV || VITE_REIN_DEV_CONNECT === "1"`, both
+  build-time constants: `bun run dev` and the debug APKs `scripts/mobile-android.sh build` makes
+  (it sets the variable) keep it, and a release `vite build` drops it. A daemon link pasted or
+  scanned in a release build is refused with a reason.
+- **The `rein://connect?daemon=&token=` deep link stays accepted in release builds.** It is how
+  `scripts/mobile-android.sh run` launches the app, and refusing it would break that workflow and
+  every link already printed for a phone. The link only carries a daemon address and a token the
+  person already has; nothing on the phone is sent anywhere by it, and a rein-connect machine in
+  use keeps precedence over it, so a link opened by another app cannot quietly move a connected
+  phone (it takes effect once that machine is disconnected). A malformed link is a toast, not a
+  screen.
+- **`mobile.ts` keeps** cold-start and warm deep links (a connect link now opens Add a computer,
+  where its outcome shows), the platform secret store, the safe-area CSS, cold-start thread links
+  and push taps.
+- **Development.** `?shell=phone` makes a dev browser stand in for the phone app, and the mock
+  account takes `?account=signed-out|one|three`; release builds ignore both.
+
+Rejected: a setup wizard in front of home (T3 has none, and it hid the app from returning
+users); selecting the only machine automatically (the owner wants a deliberate pick, as in T3);
+Tailscale as its own option (it is a route, not a kind of computer); keeping the daemon form in
+release builds behind a disclosure (it invites a pairing path that has no host approval or code
+check); a sheet for Add a computer (no deep-link target, no back gesture).
