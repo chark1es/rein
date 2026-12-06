@@ -27,22 +27,8 @@ pub fn clean_content(
     body: &str,
     tags: &[String],
 ) -> Result<CleanContent, MemoryError> {
-    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
-    if title.is_empty() {
-        return Err(MemoryError::Invalid("a memory needs a title".into()));
-    }
-    if title.chars().count() > MEMORY_TITLE_MAX_CHARS {
-        return Err(MemoryError::Invalid(format!(
-            "a memory title is at most {MEMORY_TITLE_MAX_CHARS} characters"
-        )));
-    }
-    let body = body.trim().to_owned();
-    if body.len() > MEMORY_BODY_MAX_BYTES {
-        return Err(MemoryError::Invalid(format!(
-            "a memory body is at most {} KiB",
-            MEMORY_BODY_MAX_BYTES / 1024
-        )));
-    }
+    let title = clean_title(title)?;
+    let body = clean_body(body)?;
     if tags.len() > MEMORY_MAX_TAGS {
         return Err(MemoryError::Invalid(format!(
             "a memory has at most {MEMORY_MAX_TAGS} tags"
@@ -63,11 +49,8 @@ pub fn clean_content(
             clean_tags.push(tag);
         }
     }
-    for text in [title.as_str(), body.as_str()]
-        .into_iter()
-        .chain(clean_tags.iter().map(String::as_str))
-    {
-        if let Some(kind) = crate::secrets::detect(text) {
+    for tag in &clean_tags {
+        if let Some(kind) = crate::secrets::detect(tag) {
             return Err(MemoryError::Secret(kind));
         }
     }
@@ -76,6 +59,38 @@ pub fn clean_content(
         body,
         tags: clean_tags,
     })
+}
+
+/// Checks and cleans a title on its own (an edit that keeps the body).
+pub fn clean_title(title: &str) -> Result<String, MemoryError> {
+    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    if title.is_empty() {
+        return Err(MemoryError::Invalid("a memory needs a title".into()));
+    }
+    if title.chars().count() > MEMORY_TITLE_MAX_CHARS {
+        return Err(MemoryError::Invalid(format!(
+            "a memory title is at most {MEMORY_TITLE_MAX_CHARS} characters"
+        )));
+    }
+    if let Some(kind) = crate::secrets::detect(&title) {
+        return Err(MemoryError::Secret(kind));
+    }
+    Ok(title)
+}
+
+/// Checks and cleans a body on its own (an edit that keeps the title).
+pub fn clean_body(body: &str) -> Result<String, MemoryError> {
+    let body = body.trim().to_owned();
+    if body.len() > MEMORY_BODY_MAX_BYTES {
+        return Err(MemoryError::Invalid(format!(
+            "a memory body is at most {} KiB",
+            MEMORY_BODY_MAX_BYTES / 1024
+        )));
+    }
+    if let Some(kind) = crate::secrets::detect(&body) {
+        return Err(MemoryError::Secret(kind));
+    }
+    Ok(body)
 }
 
 /// Checks that `category` may live in `scope`.

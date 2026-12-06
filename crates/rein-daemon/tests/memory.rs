@@ -849,7 +849,7 @@ async fn tokens_reach_only_their_own_project_and_thread() {
         &url,
         &token_b,
         "memory_forget",
-        json!({"id": project_id, "reason": "x"}),
+        json!({"id": project_id, "revision": 1, "reason": "x"}),
     )
     .await;
     assert!(tool_failed(&forget).contains("no memory"), "{forget}");
@@ -907,7 +907,7 @@ async fn agents_cannot_change_the_persons_memory_and_deleted_memory_stays_delete
         &url,
         &token,
         "memory_update",
-        json!({"id": mine.id, "body": "Prefers long commit messages", "reason": "saw a long one"}),
+        json!({"id": mine.id, "revision": mine.revision, "body": "Prefers long commit messages", "reason": "saw a long one"}),
     )
     .await;
     assert_eq!(tool_ok(&edit)["outcome"], "suggested");
@@ -1260,5 +1260,204 @@ async fn after_a_harness_switch_memory_comes_first_then_the_handoff_then_the_req
         client.journaled_user_messages(&thread).await,
         vec!["Implement the parser".to_owned(), request.to_owned()]
     );
+    daemon.stop().await;
+}
+
+/// A credential-shaped string, built at runtime.
+fn fake_token() -> String {
+    format!("{}{}", "ghp_", "Ab3dE6gH9jK2mN5pQ8sT1vW4yZ7".repeat(2))
+}
+
+#[tokio::test]
+async fn a_subagent_reads_its_parents_working_memory_but_cannot_change_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    client.enable().await;
+    let project = repo("family");
+    let url = daemon.mcp_url();
+    client
+        .thread(
+            &daemon.host,
+            project.path(),
+            HarnessKind::ClaudeCode,
+            "parent work",
+        )
+        .await;
+    let parent_token = last_token(&daemon.fakes.claude_mcp);
+    let saved = call(
+        &url,
+        &parent_token,
+        "memory_remember",
+        json!({"title": "Parent scratch: the parser plan", "scope": "thread"}),
+    )
+    .await;
+    let note_id = tool_ok(&saved)["id"].as_str().unwrap().to_owned();
+    let before = daemon.fakes.claude_mcp.get().len();
+    let spawned = call(
+        &url,
+        &parent_token,
+        "spawn_subagent",
+        json!({"task": "read the tests"}),
+    )
+    .await;
+    tool_ok(&spawned);
+    let started = Instant::now();
+    while daemon.fakes.claude_mcp.get().len() == before {
+        assert!(started.elapsed() < WAIT, "the subagent never started");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let child_token = last_token(&daemon.fakes.claude_mcp);
+    assert_ne!(child_token, parent_token);
+
+    // It reads the parent's note...
+    let read = call(&url, &child_token, "memory_get", json!({"id": note_id})).await;
+    assert_eq!(tool_ok(&read)["revision"], 1);
+    // ...and cannot rewrite, archive or dispute it.
+    for (tool, arguments) in [
+        (
+            "memory_update",
+            json!({"id": note_id, "revision": 1, "body": "the child's plan", "reason": "x"}),
+        ),
+        (
+            "memory_forget",
+            json!({"id": note_id, "revision": 1, "reason": "x"}),
+        ),
+        (
+            "memory_feedback",
+            json!({"id": note_id, "revision": 1, "verdict": "incorrect"}),
+        ),
+    ] {
+        let answer = call(&url, &child_token, tool, arguments).await;
+        assert!(
+            tool_failed(&answer).contains("another thread"),
+            "{tool}: {answer}"
+        );
+    }
+    let note = daemon
+        .memory
+        .store()
+        .get(
+            &rein_protocol::MemoryId::new(&note_id),
+            &rein_memory::Access::Everything,
+        )
+        .await
+        .unwrap()
+        .expect("the note");
+    assert_eq!(note.revision, 1, "the parent's note is untouched");
+    assert_eq!(note.verification, rein_protocol::MemoryVerification::Unverified);
+    // The parent itself still can.
+    let own = call(
+        &url,
+        &parent_token,
+        "memory_feedback",
+        json!({"id": note_id, "revision": 1, "verdict": "useful"}),
+    )
+    .await;
+    tool_ok(&own);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_credential_in_a_feedback_note_or_reason_is_refused_and_never_exported() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    client.enable().await;
+    let project = repo("secrets");
+    let url = daemon.mcp_url();
+    client
+        .thread(
+            &daemon.host,
+            project.path(),
+            HarnessKind::ClaudeCode,
+            "start",
+        )
+        .await;
+    let token = last_token(&daemon.fakes.claude_mcp);
+    let saved = call(
+        &url,
+        &token,
+        "memory_remember",
+        json!({"title": "Deploy with make release", "scope": "project"}),
+    )
+    .await;
+    let id = tool_ok(&saved)["id"].as_str().unwrap().to_owned();
+    let secret = fake_token();
+    for (tool, arguments) in [
+        (
+            "memory_feedback",
+            json!({"id": id, "revision": 1, "verdict": "useful", "note": format!("worked with {secret}")}),
+        ),
+        (
+            "memory_update",
+            json!({"id": id, "revision": 1, "body": "make release", "reason": format!("used {secret}")}),
+        ),
+        (
+            "memory_forget",
+            json!({"id": id, "revision": 1, "reason": secret.clone()}),
+        ),
+    ] {
+        let answer = call(&url, &token, tool, arguments).await;
+        let message = tool_failed(&answer);
+        assert!(message.contains("API key"), "{tool}: {message}");
+        assert!(!message.contains(&secret), "{tool}: {message}");
+    }
+    match client.memory(MemoryRequest::Export).await.unwrap() {
+        ResponseBody::MemoryExport { export } => {
+            let text = serde_json::to_string(&export).unwrap();
+            assert!(!text.contains(&secret));
+            assert_eq!(export.memories.len(), 1);
+            assert_eq!(export.memories[0].revision, 1, "nothing was written");
+        }
+        other => panic!("{other:?}"),
+    }
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn an_excluded_project_gets_no_memory_block_and_no_memory_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = boot(dir.path()).await;
+    let mut client = Client::connect(&daemon).await;
+    client.enable().await;
+    client
+        .create_memory(global_draft("Prefers terse answers"))
+        .await;
+    let project = repo("excluded");
+    // The first thread resolves the project and gets memory.
+    client
+        .thread(&daemon.host, project.path(), HarnessKind::Codex, "first")
+        .await;
+    assert!(daemon.fakes.codex_prompts.get()[0].contains("<rein_memory>"));
+    let key = match client.memory(MemoryRequest::GetSettings).await.unwrap() {
+        ResponseBody::MemorySettings { settings } => settings
+            .projects
+            .into_iter()
+            .find(|row| row.key.starts_with("git:"))
+            .expect("the project row")
+            .key,
+        other => panic!("{other:?}"),
+    };
+    client
+        .memory(MemoryRequest::SetProjectExcluded {
+            key,
+            excluded: true,
+        })
+        .await
+        .expect("exclude the project");
+    client
+        .thread(&daemon.host, project.path(), HarnessKind::Codex, "second")
+        .await;
+    let sent = daemon.fakes.codex_prompts.get();
+    assert_eq!(sent[1], "second", "no memory block: {}", sent[1]);
+    let token = last_token(&daemon.fakes.codex_mcp);
+    let tools = tool_names(&daemon.mcp_url(), &token).await;
+    assert!(
+        tools.iter().all(|name| !name.contains("memory_")),
+        "{tools:?}"
+    );
+    let called = call(&daemon.mcp_url(), &token, "memory_search", json!({"query": "terse"})).await;
+    tool_failed(&called);
     daemon.stop().await;
 }

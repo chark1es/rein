@@ -12,7 +12,19 @@ target: MemoryId,
 /**
  * Why the agent wants the change.
  */
-reason: string, } | { "kind": "forget", 
+reason: string, 
+/**
+ * The revision of `target` the agent read.
+ */
+target_revision: number, 
+/**
+ * The new title, when the agent changed it.
+ */
+title?: string | null, 
+/**
+ * The new body, when the agent changed it.
+ */
+body?: string | null, } | { "kind": "forget", 
 /**
  * The memory the agent wants removed.
  */

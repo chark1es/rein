@@ -315,7 +315,7 @@ async fn delete_tombstones_and_removes_every_trace() {
         )
         .await
         .unwrap();
-    let hash = store.hash_of(&memory.id).await.unwrap().unwrap();
+    let hash = crate::model::content_hash(&memory.title, &memory.body);
     store.delete(&memory.id, &Actor::User).await.unwrap();
     assert!(
         store
@@ -623,7 +623,7 @@ async fn injections_are_recorded_and_counted_without_raising_rank() {
         tier: MemoryTier::Core,
         delivery: MemoryDelivery::Prompt,
         tokens: 12,
-        reasons: vec!["written by you".into()],
+        reasons: vec!["written by you".into(), "keyword: shortreplies".into()],
         turn_id: None,
         at: Utc::now(),
     };
@@ -650,6 +650,10 @@ async fn injections_are_recorded_and_counted_without_raising_rank() {
         .unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].1, None);
+    assert!(
+        rows[0].0.reasons.is_empty(),
+        "a deleted memory's injection keeps its id, not the reasons that quoted it"
+    );
 }
 
 #[tokio::test]
@@ -704,4 +708,486 @@ async fn thread_settings_persist() {
     assert!(store.thread_disabled(&thread).await.unwrap());
     store.set_thread_disabled(&thread, false).await.unwrap();
     assert!(!store.thread_disabled(&thread).await.unwrap());
+}
+
+// ----- agent writes, authorized inside the write transaction ---------------
+
+use crate::store::{Feedback, WriteAuthority, WriteOutcome};
+
+/// A credential-shaped string, built at runtime.
+fn fake_token() -> String {
+    format!("{}{}", "ghp_", "Ab3dE6gH9jK2mN5pQ8sT1vW4yZ7".repeat(2))
+}
+
+fn agent(thread: &str) -> Actor {
+    Actor::Agent {
+        harness: HarnessKind::Codex,
+        thread_id: ThreadId::new(thread),
+    }
+}
+
+/// A token bound to `thread` (child of `parent`, when given) in project
+/// `git:a`: it reads its own and its parent's working memory and writes only
+/// its own.
+fn authority(thread: &str, parent: Option<&str>) -> WriteAuthority {
+    let mut threads = vec![thread.to_owned()];
+    threads.extend(parent.map(str::to_owned));
+    WriteAuthority {
+        actor: agent(thread),
+        read: Access::Scoped(ScopeSet {
+            global: true,
+            project: Some("git:a".into()),
+            threads,
+            machine: Some("host_a".into()),
+        }),
+        write: ScopeSet {
+            global: true,
+            project: Some("git:a".into()),
+            threads: vec![thread.to_owned()],
+            machine: Some("host_a".into()),
+        },
+        thread_id: Some(ThreadId::new(thread)),
+        suggest_only: false,
+    }
+}
+
+/// A memory the person wrote.
+fn persons(kind: MemoryScopeKind, id: &str, title: &str, body: &str) -> NewMemory {
+    let mut memory = new(kind, id, title, body);
+    memory.origin = MemoryOrigin::UserAuthored;
+    memory.verification = MemoryVerification::UserStated;
+    memory.source_harness = None;
+    memory.source_thread_id = None;
+    memory
+}
+
+fn agent_note(kind: MemoryScopeKind, id: &str, thread: &str, title: &str) -> NewMemory {
+    let mut memory = new(kind, id, title, "body");
+    memory.source_harness = Some(HarnessKind::Codex);
+    memory.source_thread_id = Some(ThreadId::new(thread));
+    memory
+}
+
+#[tokio::test]
+async fn a_child_reads_its_parents_working_memory_but_cannot_change_it() {
+    let (_dir, store) = file_store().await;
+    let parent = authority("th_parent", None);
+    let child = authority("th_child", Some("th_parent"));
+    let (note, _) = store
+        .agent_insert(
+            agent_note(MemoryScopeKind::Thread, "th_parent", "th_parent", "Parser plan"),
+            &parent,
+            "",
+        )
+        .await
+        .unwrap();
+    // The child can read it.
+    assert!(store.get(&note.id, &child.read).await.unwrap().is_some());
+    let update = store
+        .agent_update(
+            &note.id,
+            None,
+            Some("rewritten by the child".into()),
+            note.revision,
+            &child,
+            "x",
+        )
+        .await;
+    assert!(matches!(update, Err(MemoryError::Forbidden(_))), "{update:?}");
+    let forget = store
+        .agent_forget(&note.id, note.revision, &child, "x")
+        .await;
+    assert!(matches!(forget, Err(MemoryError::Forbidden(_))), "{forget:?}");
+    let feedback = store
+        .agent_feedback(&note.id, Feedback::Incorrect, note.revision, &child, "x")
+        .await;
+    assert!(
+        matches!(feedback, Err(MemoryError::Forbidden(_))),
+        "{feedback:?}"
+    );
+    // Nor can it write there.
+    let insert = store
+        .agent_insert(
+            agent_note(MemoryScopeKind::Thread, "th_parent", "th_child", "Sneaky"),
+            &child,
+            "",
+        )
+        .await;
+    assert!(matches!(insert, Err(MemoryError::Forbidden(_))), "{insert:?}");
+    let after = store
+        .get(&note.id, &Access::Everything)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after, note, "the parent's note is untouched");
+    // A thread outside the family does not even see it.
+    let stranger = authority("th_other", None);
+    let missing = store
+        .agent_update(&note.id, Some("x".into()), None, 1, &stranger, "x")
+        .await;
+    assert!(matches!(missing, Err(MemoryError::NotFound(_))), "{missing:?}");
+}
+
+#[tokio::test]
+async fn a_pin_between_an_agents_read_and_its_write_is_never_overwritten() {
+    let (_dir, store) = file_store().await;
+    let author = authority("th_a", None);
+    let (note, _) = store
+        .agent_insert(
+            agent_note(MemoryScopeKind::Project, "git:a", "th_a", "Run make test"),
+            &author,
+            "",
+        )
+        .await
+        .unwrap();
+    // The agent read revision 1; the person pins it while the update waits.
+    let pause = store.pause_next_agent_write();
+    let pending = tokio::spawn({
+        let store = store.clone();
+        let author = author.clone();
+        let id = note.id.clone();
+        async move {
+            store
+                .agent_update(&id, None, Some("run make check".into()), 1, &author, "x")
+                .await
+        }
+    });
+    pause.reached.notified().await;
+    store
+        .update(
+            &note.id,
+            Change {
+                pinned: Some(true),
+                ..Change::default()
+            },
+            &Actor::User,
+            "pinned",
+            None,
+        )
+        .await
+        .unwrap();
+    pause.resume.notify_one();
+    let outcome = pending.await.unwrap();
+    assert!(matches!(outcome, Err(MemoryError::Conflict(_))), "{outcome:?}");
+    let pinned = store
+        .get(&note.id, &Access::Everything)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(pinned.pinned);
+    assert_eq!(pinned.body, "body");
+
+    // Re-read at the new revision: the pinned note becomes a suggestion.
+    let (suggestion, outcome) = store
+        .agent_update(
+            &note.id,
+            None,
+            Some("run make check".into()),
+            pinned.revision,
+            &author,
+            "x",
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome, WriteOutcome::Suggested);
+    assert_eq!(suggestion.status, MemoryStatus::Suggested);
+    assert_eq!(
+        store
+            .get(&note.id, &Access::Everything)
+            .await
+            .unwrap()
+            .unwrap()
+            .body,
+        "body"
+    );
+}
+
+#[tokio::test]
+async fn a_delete_during_a_pending_remember_is_not_undone() {
+    let (_dir, store) = file_store().await;
+    let author = authority("th_a", None);
+    let existing = store
+        .insert(
+            new(MemoryScopeKind::Project, "git:a", "Use the staging db", "body"),
+            &Actor::User,
+            "",
+        )
+        .await
+        .unwrap();
+    // The agent's remember of the same text passed every check before the
+    // person's delete; it must still be refused once it writes.
+    let pause = store.pause_next_agent_write();
+    let pending = tokio::spawn({
+        let store = store.clone();
+        let author = author.clone();
+        async move {
+            store
+                .agent_insert(
+                    agent_note(MemoryScopeKind::Project, "git:a", "th_a", "Use the staging db"),
+                    &author,
+                    "",
+                )
+                .await
+        }
+    });
+    pause.reached.notified().await;
+    store.delete(&existing.id, &Actor::User).await.unwrap();
+    pause.resume.notify_one();
+    let outcome = pending.await.unwrap();
+    assert!(matches!(outcome, Err(MemoryError::Forbidden(_))), "{outcome:?}");
+    assert_eq!(store.status_counts().await.unwrap().active, 0);
+}
+
+#[tokio::test]
+async fn identical_concurrent_remembers_save_one_memory() {
+    let (_dir, store) = file_store().await;
+    let author = authority("th_a", None);
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        let store = store.clone();
+        let author = author.clone();
+        tasks.push(tokio::spawn(async move {
+            store
+                .agent_insert(
+                    agent_note(MemoryScopeKind::Project, "git:a", "th_a", "One fact"),
+                    &author,
+                    "",
+                )
+                .await
+                .unwrap()
+                .1
+        }));
+    }
+    let mut saved = 0;
+    for task in tasks {
+        if task.await.unwrap() == WriteOutcome::Saved {
+            saved += 1;
+        }
+    }
+    assert_eq!(saved, 1);
+    assert_eq!(store.status_counts().await.unwrap().active, 1);
+}
+
+#[tokio::test]
+async fn personal_memory_from_an_agent_is_only_ever_a_suggestion() {
+    let (_dir, store) = file_store().await;
+    let author = authority("th_a", None);
+    let active = store
+        .agent_insert(
+            agent_note(MemoryScopeKind::Global, "global", "th_a", "Likes tabs"),
+            &author,
+            "",
+        )
+        .await;
+    assert!(matches!(active, Err(MemoryError::Forbidden(_))), "{active:?}");
+    let mut suggested = agent_note(MemoryScopeKind::Global, "global", "th_a", "Likes tabs");
+    suggested.status = MemoryStatus::Suggested;
+    suggested.proposal = Some(rein_protocol::MemoryProposal::Create);
+    let (_, outcome) = store
+        .agent_insert(suggested, &author, "")
+        .await
+        .unwrap();
+    assert_eq!(outcome, WriteOutcome::Suggested);
+}
+
+#[tokio::test]
+async fn accepting_a_title_change_never_reverts_a_later_body_edit() {
+    let (_dir, store) = file_store().await;
+    let author = authority("th_a", None);
+    let mine = store
+        .insert(
+            persons(MemoryScopeKind::Project, "git:a", "Deploys", "from main"),
+            &Actor::User,
+            "",
+        )
+        .await
+        .unwrap();
+    // A title-only suggestion against revision 1.
+    let (suggestion, outcome) = store
+        .agent_update(
+            &mine.id,
+            Some("Deploys and releases".into()),
+            None,
+            1,
+            &author,
+            "clearer",
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome, WriteOutcome::Suggested);
+    match &suggestion.proposal {
+        Some(rein_protocol::MemoryProposal::Update {
+            target_revision,
+            title,
+            body,
+            ..
+        }) => {
+            assert_eq!(*target_revision, 1);
+            assert_eq!(title.as_deref(), Some("Deploys and releases"));
+            assert_eq!(body, &None, "only the changed field is proposed");
+        }
+        other => panic!("{other:?}"),
+    }
+    // The person edits the body while the suggestion waits.
+    store
+        .update(
+            &mine.id,
+            Change {
+                body: Some("from the release branch".into()),
+                ..Change::default()
+            },
+            &Actor::User,
+            "edited",
+            None,
+        )
+        .await
+        .unwrap();
+    let accepted = store
+        .accept_suggestion(&suggestion.id, None, &Actor::User)
+        .await;
+    assert!(
+        matches!(accepted, Err(MemoryError::Conflict(_))),
+        "{accepted:?}"
+    );
+    let read = store
+        .get(&mine.id, &Access::Everything)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.title, "Deploys");
+    assert_eq!(read.body, "from the release branch");
+
+    // A fresh title suggestion applies the title alone and is consumed.
+    let (suggestion, _) = store
+        .agent_update(
+            &mine.id,
+            Some("Deploys and releases".into()),
+            None,
+            read.revision,
+            &author,
+            "clearer",
+        )
+        .await
+        .unwrap();
+    let accepted = store
+        .accept_suggestion(&suggestion.id, None, &Actor::User)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(accepted.title, "Deploys and releases");
+    assert_eq!(accepted.body, "from the release branch");
+    assert!(
+        store
+            .get(&suggestion.id, &Access::Everything)
+            .await
+            .unwrap()
+            .is_none(),
+        "the suggestion is consumed"
+    );
+}
+
+#[tokio::test]
+async fn credentials_are_refused_in_every_stored_text() {
+    let (_dir, store) = file_store().await;
+    let author = authority("th_a", None);
+    let token = fake_token();
+    let (note, _) = store
+        .agent_insert(
+            agent_note(MemoryScopeKind::Project, "git:a", "th_a", "Run make test"),
+            &author,
+            "",
+        )
+        .await
+        .unwrap();
+    let feedback = store
+        .agent_feedback(
+            &note.id,
+            Feedback::Useful,
+            note.revision,
+            &author,
+            &format!("feedback: useful. it needed {token}"),
+        )
+        .await;
+    assert!(matches!(feedback, Err(MemoryError::Secret(_))), "{feedback:?}");
+    let update = store
+        .agent_update(
+            &note.id,
+            None,
+            Some("run make check".into()),
+            note.revision,
+            &author,
+            &token,
+        )
+        .await;
+    assert!(matches!(update, Err(MemoryError::Secret(_))), "{update:?}");
+    let forget = store
+        .agent_forget(&note.id, note.revision, &author, &token)
+        .await;
+    assert!(matches!(forget, Err(MemoryError::Secret(_))), "{forget:?}");
+    let mut detailed = agent_note(MemoryScopeKind::Project, "git:a", "th_a", "Detailed");
+    detailed.details = Some(serde_json::json!({"why": token.clone()}));
+    let insert = store.agent_insert(detailed, &author, "").await;
+    assert!(matches!(insert, Err(MemoryError::Secret(_))), "{insert:?}");
+    // The person's own edits are held to the same rule.
+    let user = store
+        .update(
+            &note.id,
+            Change {
+                tags: Some(vec![token.clone()]),
+                ..Change::default()
+            },
+            &Actor::User,
+            "",
+            None,
+        )
+        .await;
+    assert!(matches!(user, Err(MemoryError::Secret(_))), "{user:?}");
+    let message = MemoryError::Secret(crate::secrets::SecretKind::ApiKey).to_string();
+    assert!(!message.contains(&token));
+    let (memories, revisions) = store.export().await.unwrap();
+    let exported = serde_json::to_string(&(memories, revisions.len())).unwrap();
+    assert!(!exported.contains(&token));
+    for revision in store.revisions(&note.id).await.unwrap() {
+        assert!(!revision.reason.contains(&token));
+    }
+}
+
+#[tokio::test]
+async fn deleting_a_memory_removes_the_suggestions_about_it() {
+    let (_dir, store) = file_store().await;
+    let author = authority("th_a", None);
+    let mine = store
+        .insert(
+            persons(MemoryScopeKind::Project, "git:a", "Deploys", "from main"),
+            &Actor::User,
+            "",
+        )
+        .await
+        .unwrap();
+    let (change, _) = store
+        .agent_update(&mine.id, None, Some("from dev".into()), 1, &author, "x")
+        .await
+        .unwrap();
+    let (forget, _) = store
+        .agent_forget(&mine.id, 1, &author, "no longer true")
+        .await
+        .unwrap();
+    store.delete(&mine.id, &Actor::User).await.unwrap();
+    for id in [&change.id, &forget.id] {
+        assert!(store.get(id, &Access::Everything).await.unwrap().is_none());
+        assert!(store.revisions(id).await.unwrap().is_empty());
+    }
+    let hits = search(
+        &store,
+        &Access::Everything,
+        "deploys",
+        &MemoryFilter {
+            statuses: vec![MemoryStatus::Suggested, MemoryStatus::Active],
+            ..MemoryFilter::default()
+        },
+        10,
+    )
+    .await
+    .unwrap();
+    assert!(hits.is_empty(), "no copy of the deleted text is left");
 }

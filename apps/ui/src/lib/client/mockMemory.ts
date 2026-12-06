@@ -198,6 +198,8 @@ function seeds(): Memory[] {
         kind: "update",
         target: "mem_02",
         reason: "fmt failed in CI after clippy passed",
+        target_revision: 1,
+        body: "CI fails on any warning. Also run `cargo fmt --all --check` first; it is cheaper.",
       },
       source_harness: "codex",
       source_thread_id: "thr_d",
@@ -698,13 +700,24 @@ export class MockMemory {
         const proposal = suggestion.proposal;
         if (proposal?.kind === "update") {
           const target = this.memories.get(proposal.target);
+          if (target && target.revision !== proposal.target_revision) {
+            hooks.err(
+              "conflict",
+              `“${target.title}” changed after ${this.agentName(entry)} proposed this.`,
+              null,
+            );
+            return;
+          }
           this.memories.delete(entry.id);
           if (!target) {
             hooks.ok({ type: "memory_deleted", count: 1 });
           } else {
+            const edited = decision.decision === "edit" ? decision.patch : null;
+            const title = edited?.title ?? proposal.title;
+            const body = edited?.body ?? proposal.body;
             const next = this.bump(
               target,
-              { title: suggestion.title, body: suggestion.body },
+              { ...(title != null ? { title } : {}), ...(body != null ? { body } : {}) },
               `accepted a change ${this.agentName(entry)} proposed`,
             );
             hooks.ok({ type: "memory_item", memory: next });

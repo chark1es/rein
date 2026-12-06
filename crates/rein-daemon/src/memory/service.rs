@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use rein_memory::retrieve::{Ranked, assemble, search};
-use rein_memory::store::{Change, DeleteScope, InjectionRecord, NewMemory};
+use rein_memory::store::{
+    Change, DeleteScope, Feedback, InjectionRecord, NewMemory, WriteAuthority, WriteOutcome,
+};
 use rein_memory::{Access, Actor, MemoryError, MemoryStore, ScopeSet};
 use rein_protocol::{
     HarnessKind, HostId, Memory, MemoryCategory, MemoryChangeReason, MemoryDeleteScope,
@@ -64,8 +66,28 @@ pub struct AgentContext {
     pub harness: HarnessKind,
     /// Its project key, when it has one.
     pub project_key: Option<String>,
-    /// What it may read.
+    /// What it may read: its own and its ancestors' working memory, its
+    /// project, its machine and personal memory.
     pub access: Access,
+    /// What it may change: its own thread's working memory (never an
+    /// ancestor's), its project, its machine, and personal memory as
+    /// suggestions. Enforced by the store inside the write transaction.
+    pub write: ScopeSet,
+}
+
+impl AgentContext {
+    fn authority(&self) -> WriteAuthority {
+        WriteAuthority {
+            actor: Actor::Agent {
+                harness: self.harness,
+                thread_id: self.thread_id.clone(),
+            },
+            read: self.access.clone(),
+            write: self.write.clone(),
+            thread_id: Some(self.thread_id.clone()),
+            suggest_only: false,
+        }
+    }
 }
 
 /// An outside OAuth agent's reach.
@@ -77,19 +99,6 @@ pub struct OutsideContext {
     pub project_key: Option<String>,
     /// What it may read.
     pub access: Access,
-}
-
-/// What an agent write did.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum WriteOutcome {
-    /// Saved and in use.
-    Saved,
-    /// Saved as a suggestion the person reviews.
-    Suggested,
-    /// The same memory already exists; nothing new was written.
-    Duplicate,
-    /// Archived (an agent's forget of its own memory).
-    Archived,
 }
 
 /// One thread's live memory session key and the (memory, revision) pairs it
@@ -146,10 +155,6 @@ pub fn proto(error: MemoryError) -> ProtoError {
         MemoryError::Store(_) => ProtoErrorCode::Internal,
     };
     ProtoError::plain(code, error.to_string())
-}
-
-fn is_protected(memory: &Memory) -> bool {
-    memory.pinned || memory.origin.is_from_person()
 }
 
 fn truncate_chars(value: &str, max: usize) -> String {
@@ -757,13 +762,13 @@ impl MemoryService {
         decision: MemoryReviewDecision,
     ) -> Result<Option<Memory>, ProtoError> {
         self.require_on()?;
-        let mut suggestion = self.get_raw(id).await?;
+        let suggestion = self.get_raw(id).await?;
         if suggestion.status != MemoryStatus::Suggested {
             return Err(proto(MemoryError::Conflict(
                 "that memory is not waiting for review".into(),
             )));
         }
-        let accept = match decision {
+        let edit = match decision {
             MemoryReviewDecision::Reject => {
                 // The same text is not proposed again in this scope.
                 self.store
@@ -773,76 +778,28 @@ impl MemoryService {
                 self.emit(vec![id.clone()], MemoryChangeReason::Reviewed, None);
                 return Ok(None);
             }
-            MemoryReviewDecision::Accept => true,
-            MemoryReviewDecision::Edit { patch } => {
-                let change = self
-                    .patch_to_change(&suggestion, &patch)
+            MemoryReviewDecision::Accept => None,
+            MemoryReviewDecision::Edit { patch } => Some(
+                self.patch_to_change(&suggestion, &patch)
                     .await
-                    .map_err(proto)?;
-                suggestion = self
-                    .store
-                    .update(id, change, &Actor::User, "edited before accepting", None)
-                    .await
-                    .map_err(proto)?;
-                true
-            }
+                    .map_err(proto)?,
+            ),
         };
-        debug_assert!(accept);
-        let agent = suggestion
-            .source_harness
-            .map(rein_memory::store::harness_label)
-            .unwrap_or("an agent");
-        let result = match suggestion.proposal.clone() {
-            None | Some(MemoryProposal::Create) => {
-                let change = Change {
-                    status: Some(MemoryStatus::Active),
-                    verification: Some(MemoryVerification::Verified),
-                    proposal: Some(None),
-                    ..Change::default()
-                };
-                let memory = self
-                    .store
-                    .update(id, change, &Actor::User, "accepted", None)
-                    .await
-                    .map_err(proto)?;
-                Some(memory)
-            }
-            Some(MemoryProposal::Update { target, .. }) => {
-                let change = Change {
-                    title: Some(suggestion.title.clone()),
-                    body: Some(suggestion.body.clone()),
-                    ..Change::default()
-                };
-                let memory = self
-                    .store
-                    .update(
-                        &target,
-                        change,
-                        &Actor::User,
-                        &format!("accepted a change {agent} proposed"),
-                        None,
-                    )
-                    .await
-                    .map_err(proto)?;
-                self.store
-                    .discard(id, false, &Actor::User)
-                    .await
-                    .map_err(proto)?;
-                Some(memory)
-            }
-            Some(MemoryProposal::Forget { target, .. }) => {
-                match self.store.delete(&target, &Actor::User).await {
-                    Ok(_) | Err(MemoryError::NotFound(_)) => {}
-                    Err(error) => return Err(proto(error)),
-                }
-                self.store
-                    .discard(id, false, &Actor::User)
-                    .await
-                    .map_err(proto)?;
-                None
-            }
-        };
-        self.emit(vec![id.clone()], MemoryChangeReason::Reviewed, None);
+        // One transaction: a proposed change applies only its own fields,
+        // and only while its target is at the revision the agent read.
+        let result = self
+            .store
+            .accept_suggestion(id, edit, &Actor::User)
+            .await
+            .map_err(proto)?;
+        let mut ids = vec![id.clone()];
+        if let Some(
+            MemoryProposal::Update { target, .. } | MemoryProposal::Forget { target, .. },
+        ) = &suggestion.proposal
+        {
+            ids.push(target.clone());
+        }
+        self.emit(ids, MemoryChangeReason::Reviewed, None);
         match result {
             Some(memory) => Ok(Some(self.decorate_one(memory).await)),
             None => Ok(None),
@@ -1141,7 +1098,7 @@ impl MemoryService {
         {
             return Ok(None);
         }
-        // Own working memory, plus the ancestors' (read-only).
+        // Own working memory, plus the ancestors' (read, never write).
         let mut threads = vec![thread_id.as_str().to_owned()];
         let mut current = meta.parent_thread_id.clone();
         for _ in 0..8 {
@@ -1153,6 +1110,7 @@ impl MemoryService {
                 .await
                 .and_then(|meta| meta.parent_thread_id);
         }
+        let machine = Some(self.host.as_str().to_owned());
         Ok(Some(AgentContext {
             thread_id: thread_id.clone(),
             harness: meta.harness,
@@ -1160,8 +1118,14 @@ impl MemoryService {
                 global: true,
                 project: project_key.clone(),
                 threads,
-                machine: Some(self.host.as_str().to_owned()),
+                machine: machine.clone(),
             }),
+            write: ScopeSet {
+                global: true,
+                project: project_key.clone(),
+                threads: vec![thread_id.as_str().to_owned()],
+                machine,
+            },
             project_key,
         }))
     }
@@ -1341,9 +1305,12 @@ impl MemoryService {
         .block)
     }
 
+    /// Cleans and checks a new agent or outside memory, then hands it to the
+    /// store, which authorizes it inside the write transaction.
     #[allow(clippy::too_many_arguments)]
     async fn write_new(
         &self,
+        authority: &WriteAuthority,
         kind: MemoryScopeKind,
         scope_id: String,
         category: MemoryCategory,
@@ -1352,39 +1319,23 @@ impl MemoryService {
         tags: &[String],
         details: Option<serde_json::Value>,
         status: MemoryStatus,
-        proposal: Option<MemoryProposal>,
-        actor: &Actor,
-        source: (Option<HarnessKind>, Option<ThreadId>, Option<TurnId>),
+        turn_id: Option<TurnId>,
         reason: &str,
     ) -> Result<(Memory, WriteOutcome), MemoryError> {
         rein_memory::model::check_category(category, kind)?;
         let clean = rein_memory::model::clean_content(title, body, tags)?;
-        if let Some(details) = &details {
-            let text = details.to_string();
-            if text.len() > 2048 {
-                return Err(MemoryError::Invalid("details are at most 2 KiB".into()));
-            }
-            if let Some(kind) = rein_memory::secrets::detect(&text) {
-                return Err(MemoryError::Secret(kind));
-            }
+        if let Some(details) = &details
+            && details.to_string().len() > 2048
+        {
+            return Err(MemoryError::Invalid("details are at most 2 KiB".into()));
         }
-        let hash = rein_memory::model::content_hash(&clean.title, &clean.body);
-        if self.store.is_tombstoned(&hash, kind, &scope_id).await? {
-            return Err(MemoryError::Forbidden(
-                "the person deleted this memory; it will not be saved again".into(),
-            ));
-        }
-        if let Some(existing) = self.store.find_duplicate(&hash, kind, &scope_id).await? {
-            return Ok((existing, WriteOutcome::Duplicate));
-        }
-        let outcome = if status == MemoryStatus::Suggested {
-            WriteOutcome::Suggested
-        } else {
-            WriteOutcome::Saved
+        let harness = match &authority.actor {
+            Actor::Agent { harness, .. } => Some(*harness),
+            _ => None,
         };
-        let memory = self
+        let (memory, outcome) = self
             .store
-            .insert(
+            .agent_insert(
                 NewMemory {
                     category,
                     scope_kind: kind,
@@ -1394,26 +1345,29 @@ impl MemoryService {
                     details,
                     tags: clean.tags,
                     origin: MemoryOrigin::AgentProposed,
+                    proposal: (status == MemoryStatus::Suggested)
+                        .then_some(MemoryProposal::Create),
                     status,
                     verification: MemoryVerification::Unverified,
                     importance: 3,
                     priority: 0,
                     pinned: false,
-                    proposal,
-                    source_harness: source.0,
-                    source_thread_id: source.1.clone(),
-                    source_turn_id: source.2,
+                    source_harness: harness,
+                    source_thread_id: authority.thread_id.clone(),
+                    source_turn_id: turn_id,
                     expires_at: None,
                 },
-                actor,
+                authority,
                 reason,
             )
             .await?;
-        self.emit(
-            vec![memory.id.clone()],
-            MemoryChangeReason::Created,
-            source.1,
-        );
+        if outcome != WriteOutcome::Duplicate {
+            self.emit(
+                vec![memory.id.clone()],
+                MemoryChangeReason::Created,
+                authority.thread_id.clone(),
+            );
+        }
         Ok((memory, outcome))
     }
 
@@ -1442,12 +1396,13 @@ impl MemoryService {
         let review = kind == MemoryScopeKind::Global
             || (kind == MemoryScopeKind::Project
                 && self.settings.get().review_agent_project_memories);
-        let (status, proposal) = if review {
-            (MemoryStatus::Suggested, Some(MemoryProposal::Create))
+        let status = if review {
+            MemoryStatus::Suggested
         } else {
-            (MemoryStatus::Active, None)
+            MemoryStatus::Active
         };
         self.write_new(
+            &context.authority(),
             kind,
             scope_id,
             category,
@@ -1456,233 +1411,115 @@ impl MemoryService {
             tags,
             details,
             status,
-            proposal,
-            &Actor::Agent {
-                harness: context.harness,
-                thread_id: context.thread_id.clone(),
-            },
-            (
-                Some(context.harness),
-                Some(context.thread_id.clone()),
-                turn_id,
-            ),
+            turn_id,
             "remembered by an agent",
         )
         .await
     }
 
-    /// `memory_update` from a harness session. A memory the person wrote or
-    /// pinned becomes a review item instead.
+    /// `memory_update` from a harness session, against the revision the
+    /// agent read. A memory the person wrote or pinned, or a personal one,
+    /// becomes a review item carrying only the changed fields.
     pub async fn agent_update(
         &self,
         context: &AgentContext,
         id: &MemoryId,
         title: Option<&str>,
         body: Option<&str>,
+        revision: u32,
         reason: &str,
     ) -> Result<(Memory, WriteOutcome), MemoryError> {
-        let current = self
-            .store
-            .get(id, &context.access)
-            .await?
-            .ok_or_else(|| MemoryError::NotFound(id.clone()))?;
         if title.is_none() && body.is_none() {
             return Err(MemoryError::Invalid("give a new title or body".into()));
         }
-        if current.status == MemoryStatus::Suggested {
-            return Err(MemoryError::Conflict(
-                "that memory is waiting for the person's review".into(),
-            ));
-        }
+        // Only the fields the agent changed are cleaned and carried; the
+        // rest stay as stored.
+        let title = title.map(rein_memory::model::clean_title).transpose()?;
+        let body = body.map(rein_memory::model::clean_body).transpose()?;
         self.check_rate(&context.thread_id)?;
-        let actor = Actor::Agent {
-            harness: context.harness,
-            thread_id: context.thread_id.clone(),
-        };
         let reason = truncate_chars(reason.trim(), 280);
-        if is_protected(&current) {
-            return self
-                .write_new(
-                    current.scope.kind,
-                    current.scope.id.clone(),
-                    current.category,
-                    title.unwrap_or(&current.title),
-                    body.unwrap_or(&current.body),
-                    &current.tags,
-                    None,
-                    MemoryStatus::Suggested,
-                    Some(MemoryProposal::Update {
-                        target: current.id.clone(),
-                        reason: reason.clone(),
-                    }),
-                    &actor,
-                    (Some(context.harness), Some(context.thread_id.clone()), None),
-                    &reason,
-                )
-                .await
-                .map(|(memory, outcome)| {
-                    (
-                        memory,
-                        if outcome == WriteOutcome::Duplicate {
-                            WriteOutcome::Duplicate
-                        } else {
-                            WriteOutcome::Suggested
-                        },
-                    )
-                });
-        }
-        let clean = rein_memory::model::clean_content(
-            title.unwrap_or(&current.title),
-            body.unwrap_or(&current.body),
-            &current.tags,
-        )?;
-        let hash = rein_memory::model::content_hash(&clean.title, &clean.body);
-        if self
+        let (memory, outcome) = self
             .store
-            .is_tombstoned(&hash, current.scope.kind, &current.scope.id)
-            .await?
-        {
-            return Err(MemoryError::Forbidden(
-                "the person deleted a memory with that text; it will not be saved again".into(),
-            ));
-        }
-        let memory = self
-            .store
-            .update(
+            .agent_update(
                 id,
-                Change {
-                    title: Some(clean.title),
-                    body: Some(clean.body),
-                    ..Change::default()
-                },
-                &actor,
+                title,
+                body,
+                revision,
+                &context.authority(),
                 &reason,
-                None,
             )
             .await?;
-        self.emit(
-            vec![memory.id.clone()],
-            MemoryChangeReason::Updated,
-            Some(context.thread_id.clone()),
-        );
-        Ok((memory, WriteOutcome::Saved))
+        if outcome != WriteOutcome::Duplicate {
+            self.emit(
+                vec![memory.id.clone()],
+                if outcome == WriteOutcome::Suggested {
+                    MemoryChangeReason::Created
+                } else {
+                    MemoryChangeReason::Updated
+                },
+                Some(context.thread_id.clone()),
+            );
+        }
+        Ok((memory, outcome))
     }
 
-    /// `memory_forget` from a harness session. An agent may archive only what
-    /// its own thread wrote; anything else becomes a review item.
+    /// `memory_forget` from a harness session, against the revision the
+    /// agent read. An agent may archive only what its own thread saved;
+    /// anything else becomes a review item.
     pub async fn agent_forget(
         &self,
         context: &AgentContext,
         id: &MemoryId,
+        revision: u32,
         reason: &str,
     ) -> Result<(Memory, WriteOutcome), MemoryError> {
-        let current = self
-            .store
-            .get(id, &context.access)
-            .await?
-            .ok_or_else(|| MemoryError::NotFound(id.clone()))?;
         self.check_rate(&context.thread_id)?;
-        let actor = Actor::Agent {
-            harness: context.harness,
-            thread_id: context.thread_id.clone(),
-        };
         let reason = truncate_chars(reason.trim(), 280);
-        let own = current.source_thread_id.as_ref() == Some(&context.thread_id);
-        if own && !is_protected(&current) && current.status != MemoryStatus::Suggested {
-            let memory = self
-                .store
-                .update(
-                    id,
-                    Change {
-                        status: Some(MemoryStatus::Archived),
-                        ..Change::default()
-                    },
-                    &actor,
-                    &reason,
-                    None,
-                )
-                .await?;
+        let (memory, outcome) = self
+            .store
+            .agent_forget(id, revision, &context.authority(), &reason)
+            .await?;
+        if outcome != WriteOutcome::Duplicate {
             self.emit(
                 vec![memory.id.clone()],
-                MemoryChangeReason::Archived,
+                if outcome == WriteOutcome::Archived {
+                    MemoryChangeReason::Archived
+                } else {
+                    MemoryChangeReason::Created
+                },
                 Some(context.thread_id.clone()),
             );
-            return Ok((memory, WriteOutcome::Archived));
         }
-        let title = truncate_chars(&format!("Forget: {}", current.title), 120);
-        self.write_new(
-            current.scope.kind,
-            current.scope.id.clone(),
-            current.category,
-            &title,
-            &reason,
-            &[],
-            None,
-            MemoryStatus::Suggested,
-            Some(MemoryProposal::Forget {
-                target: current.id.clone(),
-                reason: reason.clone(),
-            }),
-            &actor,
-            (Some(context.harness), Some(context.thread_id.clone()), None),
-            &reason,
-        )
-        .await
-        .map(|(memory, _)| (memory, WriteOutcome::Suggested))
+        Ok((memory, outcome))
     }
 
-    /// `memory_feedback` from a harness session.
+    /// `memory_feedback` from a harness session, against the revision the
+    /// agent read.
     pub async fn agent_feedback(
         &self,
         context: &AgentContext,
         id: &MemoryId,
         verdict: &str,
+        revision: u32,
         note: Option<&str>,
     ) -> Result<Memory, MemoryError> {
-        let current = self
-            .store
-            .get(id, &context.access)
-            .await?
-            .ok_or_else(|| MemoryError::NotFound(id.clone()))?;
+        let verdict = Feedback::parse(verdict).ok_or_else(|| {
+            MemoryError::Invalid(format!(
+                "verdict is useful, not_useful, incorrect or outdated, not `{verdict}`"
+            ))
+        })?;
         self.check_rate(&context.thread_id)?;
-        let actor = Actor::Agent {
-            harness: context.harness,
-            thread_id: context.thread_id.clone(),
-        };
         let note = note
             .map(|note| truncate_chars(note.trim(), 280))
             .unwrap_or_default();
-        let change = match verdict {
-            "useful" => Change {
-                add_useful: 1,
-                ..Change::default()
-            },
-            "not_useful" => Change {
-                add_not_useful: 1,
-                ..Change::default()
-            },
-            "incorrect" | "outdated" => Change {
-                add_not_useful: 1,
-                // The person's own memory is only counted; the agent cannot
-                // demote it.
-                verification: (!is_protected(&current)).then_some(MemoryVerification::Disputed),
-                ..Change::default()
-            },
-            other => {
-                return Err(MemoryError::Invalid(format!(
-                    "verdict is useful, not_useful, incorrect or outdated, not `{other}`"
-                )));
-            }
+        let reason = if note.is_empty() {
+            format!("feedback: {}", verdict.as_str())
+        } else {
+            format!("feedback: {}. {note}", verdict.as_str())
         };
         let memory = self
             .store
-            .update(
-                id,
-                change,
-                &actor,
-                &format!("feedback: {verdict}. {note}"),
-                None,
-            )
+            .agent_feedback(id, verdict, revision, &context.authority(), &reason)
             .await?;
         self.emit(
             vec![memory.id.clone()],
@@ -1692,7 +1529,8 @@ impl MemoryService {
         Ok(memory)
     }
 
-    /// `memory_remember` from an outside agent: always a suggestion.
+    /// `memory_remember` from an outside agent: always a suggestion, only in
+    /// personal memory or the project it named.
     pub async fn outside_remember(
         &self,
         context: &OutsideContext,
@@ -1709,7 +1547,22 @@ impl MemoryService {
             MemoryScopeKind::Project => MemoryCategory::Project,
             _ => MemoryCategory::Personal,
         });
+        let authority = WriteAuthority {
+            actor: Actor::Outside {
+                client: context.client.clone(),
+            },
+            read: context.access.clone(),
+            write: ScopeSet {
+                global: true,
+                project: context.project_key.clone(),
+                threads: Vec::new(),
+                machine: None,
+            },
+            thread_id: None,
+            suggest_only: true,
+        };
         self.write_new(
+            &authority,
             kind,
             scope_id,
             category,
@@ -1718,22 +1571,10 @@ impl MemoryService {
             tags,
             None,
             MemoryStatus::Suggested,
-            Some(MemoryProposal::Create),
-            &Actor::Outside {
-                client: context.client.clone(),
-            },
-            (None, None, None),
+            None,
             "proposed by an outside agent",
         )
         .await
-        .map(|(memory, outcome)| {
-            let outcome = if outcome == WriteOutcome::Duplicate {
-                outcome
-            } else {
-                WriteOutcome::Suggested
-            };
-            (memory, outcome)
-        })
     }
 
     // ----- injection --------------------------------------------------------

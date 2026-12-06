@@ -23,7 +23,9 @@ use rein_memory::retrieve::Ranked;
 use rein_protocol::{HostId, Memory, MemoryCategory, MemoryId, MemoryStatus};
 use serde_json::{Value, json};
 
-use super::service::{AgentContext, MemoryService, OutsideContext, WriteOutcome};
+use rein_memory::store::WriteOutcome;
+
+use super::service::{AgentContext, MemoryService, OutsideContext};
 use crate::mcp_server::AgentToolSettingsStore;
 
 /// Every memory tool a harness session can see.
@@ -50,6 +52,14 @@ pub const OUTSIDE_READ_TOOLS: &[&str] = &[
 pub const OUTSIDE_WRITE_TOOLS: &[&str] = &["memory_remember"];
 
 const MAX_SEARCH: u64 = 20;
+
+fn revision_schema() -> Value {
+    json!({
+        "type": "integer",
+        "minimum": 1,
+        "description": "The revision you read (memory_get, memory_search and memory_list return it). If the memory changed since, nothing is written and you are told to read it again."
+    })
+}
 const MAX_CONTEXT_TOKENS: u64 = 4000;
 const SNIPPET_CHARS: usize = 240;
 
@@ -140,16 +150,17 @@ pub fn harness_tools() -> Vec<ToolDefinition> {
         ),
         write_tool(
             "memory_update",
-            "Correct a memory. A memory the person wrote or pinned is not changed; your change is sent to them for review.",
+            "Correct a memory. A memory the person wrote or pinned, or a personal one, is not changed; your change is sent to them for review. You can change this thread's own notes, not a parent thread's.",
             json!({
                 "type": "object",
                 "properties": {
                     "id": {"type": "string", "minLength": 1},
+                    "revision": revision_schema(),
                     "title": {"type": "string", "minLength": 1, "maxLength": 120},
                     "body": {"type": "string", "maxLength": 4096},
                     "reason": {"type": "string", "minLength": 1, "maxLength": 280}
                 },
-                "required": ["id", "reason"],
+                "required": ["id", "revision", "reason"],
                 "additionalProperties": false
             }),
         ),
@@ -160,9 +171,10 @@ pub fn harness_tools() -> Vec<ToolDefinition> {
                 "type": "object",
                 "properties": {
                     "id": {"type": "string", "minLength": 1},
+                    "revision": revision_schema(),
                     "reason": {"type": "string", "minLength": 1, "maxLength": 280}
                 },
-                "required": ["id", "reason"],
+                "required": ["id", "revision", "reason"],
                 "additionalProperties": false
             }),
         ),
@@ -173,10 +185,11 @@ pub fn harness_tools() -> Vec<ToolDefinition> {
                 "type": "object",
                 "properties": {
                     "id": {"type": "string", "minLength": 1},
+                    "revision": revision_schema(),
                     "verdict": {"type": "string", "enum": ["useful", "not_useful", "incorrect", "outdated"]},
                     "note": {"type": "string", "maxLength": 280}
                 },
-                "required": ["id", "verdict"],
+                "required": ["id", "revision", "verdict"],
                 "additionalProperties": false
             }),
         ),
@@ -344,8 +357,9 @@ fn memory_json(memory: &Memory) -> Value {
 fn memory_line(memory: &Memory) -> String {
     let body = snippet(&memory.body);
     let mut line = format!(
-        "{} — {} [{}, {}{}]",
+        "{} (revision {}) — {} [{}, {}{}]",
         memory.id,
+        memory.revision,
         memory.title,
         scope_word(memory),
         memory.category.as_str(),
@@ -415,6 +429,19 @@ fn category_arg(arguments: &Value) -> Result<Option<MemoryCategory>, ToolError> 
             ToolError::invalid("category is personal, project, experiential or working")
         }),
     }
+}
+
+fn revision_arg(arguments: &Value) -> Result<u32, ToolError> {
+    arguments
+        .get("revision")
+        .and_then(Value::as_u64)
+        .and_then(|revision| u32::try_from(revision).ok())
+        .filter(|revision| *revision >= 1)
+        .ok_or_else(|| {
+            ToolError::invalid(
+                "`revision` is required: the revision you read from memory_get, memory_search or memory_list",
+            )
+        })
 }
 
 fn limit_arg(arguments: &Value, default: u64, max: u64) -> Result<u32, ToolError> {
@@ -649,6 +676,7 @@ impl ToolProvider for MemoryToolsProvider {
                         &id,
                         string_arg(&arguments, "title"),
                         string_arg(&arguments, "body"),
+                        revision_arg(&arguments)?,
                         reason,
                     )
                     .await
@@ -666,7 +694,7 @@ impl ToolProvider for MemoryToolsProvider {
                 let id = MemoryId::new(required(&arguments, "id")?);
                 let reason = required(&arguments, "reason")?;
                 let (memory, outcome) = service
-                    .agent_forget(&agent, &id, reason)
+                    .agent_forget(&agent, &id, revision_arg(&arguments)?, reason)
                     .await
                     .map_err(tool_error)?;
                 Ok(structured(
@@ -678,7 +706,13 @@ impl ToolProvider for MemoryToolsProvider {
                 let id = MemoryId::new(required(&arguments, "id")?);
                 let verdict = required(&arguments, "verdict")?;
                 let memory = service
-                    .agent_feedback(&agent, &id, verdict, string_arg(&arguments, "note"))
+                    .agent_feedback(
+                        &agent,
+                        &id,
+                        verdict,
+                        revision_arg(&arguments)?,
+                        string_arg(&arguments, "note"),
+                    )
                     .await
                     .map_err(tool_error)?;
                 Ok(structured(

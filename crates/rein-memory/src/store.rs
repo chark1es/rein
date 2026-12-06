@@ -25,6 +25,10 @@ use sqlx::{QueryBuilder, Row, Sqlite};
 use crate::MemoryError;
 use crate::search::FtsQuery;
 
+mod authorized;
+
+pub use authorized::{Feedback, WriteAuthority, WriteOutcome};
+
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
 /// Which scopes a caller may read.
@@ -112,7 +116,7 @@ impl Actor {
         }
     }
 
-    fn thread(&self) -> Option<&ThreadId> {
+    pub(crate) fn thread(&self) -> Option<&ThreadId> {
         match self {
             Self::Agent { thread_id, .. } => Some(thread_id),
             _ => None,
@@ -284,9 +288,12 @@ pub struct MemoryStore {
     /// deferred transactions that both read and then try to write deadlock
     /// into `SQLITE_BUSY`, so writers queue here instead.
     writer: std::sync::Arc<tokio::sync::Mutex<()>>,
+    /// A test's hold on the next agent write.
+    #[cfg(test)]
+    pause: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<authorized::WritePause>>>>,
 }
 
-fn ts(at: DateTime<Utc>) -> String {
+pub(crate) fn ts(at: DateTime<Utc>) -> String {
     at.to_rfc3339_opts(SecondsFormat::Micros, true)
 }
 
@@ -316,13 +323,13 @@ fn bad_row(what: &str) -> MemoryError {
 }
 
 /// The columns every memory read selects, prefixed with `m.`.
-const COLUMNS: &str = "m.id, m.category, m.scope_kind, m.scope_id, m.title, m.body, \
+pub(crate) const COLUMNS: &str = "m.id, m.category, m.scope_kind, m.scope_id, m.title, m.body, \
     m.details_json, m.tags_json, m.origin, m.status, m.verification, m.importance, m.priority, \
     m.pinned, m.local_only, m.expires_at, m.superseded_by, m.proposal_json, m.source_harness, \
     m.source_thread_id, m.source_turn_id, m.created_at, m.updated_at, m.last_accessed_at, \
     m.injected_count, m.useful_count, m.not_useful_count, m.revision, m.content_hash";
 
-fn row_to_memory(row: &SqliteRow) -> Result<(Memory, String), MemoryError> {
+pub(crate) fn row_to_memory(row: &SqliteRow) -> Result<(Memory, String), MemoryError> {
     let category: String = row.get("category");
     let scope_kind: String = row.get("scope_kind");
     let origin: String = row.get("origin");
@@ -501,6 +508,8 @@ impl MemoryStore {
             pool,
             path: Some(path.to_path_buf()),
             writer: std::sync::Arc::default(),
+            #[cfg(test)]
+            pause: std::sync::Arc::default(),
         })
     }
 
@@ -519,6 +528,8 @@ impl MemoryStore {
             pool,
             path: None,
             writer: std::sync::Arc::default(),
+            #[cfg(test)]
+            pause: std::sync::Arc::default(),
         })
     }
 
@@ -527,18 +538,34 @@ impl MemoryStore {
         self.pool.close().await;
     }
 
-    /// Inserts a memory and its first revision.
+    /// Inserts a memory and its first revision, as the person or rein.
+    ///
+    /// Agents and outside clients write through [`Self::agent_insert`], which
+    /// checks their scope, tombstones and duplicates in the same transaction.
     pub async fn insert(
         &self,
         new: NewMemory,
         actor: &Actor,
         reason: &str,
     ) -> Result<Memory, MemoryError> {
+        let _writer = self.writer.lock().await;
+        let mut tx = self.pool.begin().await.map_err(store_error)?;
+        let memory = Self::insert_in(&mut tx, new, actor, reason).await?;
+        tx.commit().await.map_err(store_error)?;
+        Ok(memory)
+    }
+
+    /// The insert itself, inside the caller's write transaction.
+    pub(crate) async fn insert_in(
+        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        new: NewMemory,
+        actor: &Actor,
+        reason: &str,
+    ) -> Result<Memory, MemoryError> {
+        guard_new(&new)?;
         let id = MemoryId::generate();
         let now = Utc::now();
         let hash = crate::model::content_hash(&new.title, &new.body);
-        let _writer = self.writer.lock().await;
-        let mut tx = self.pool.begin().await.map_err(store_error)?;
         sqlx::query(
             "INSERT INTO memories (id, category, scope_kind, scope_id, title, body, details_json, \
              tags_json, tags_text, origin, status, verification, importance, priority, pinned, \
@@ -577,7 +604,7 @@ impl MemoryStore {
         .bind(ts(now))
         .bind(ts(now))
         .bind(&hash)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .map_err(store_error)?;
         if let (Some(thread), Some(harness)) = (&new.source_thread_id, new.source_harness) {
@@ -590,19 +617,18 @@ impl MemoryStore {
             .bind(new.source_turn_id.as_ref().map(|id| id.as_str().to_owned()))
             .bind(harness_name(harness))
             .bind(ts(now))
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await
             .map_err(store_error)?;
         }
-        let memory = Self::read_in(&mut tx, &id)
+        let memory = Self::read_in(tx, &id)
             .await?
             .ok_or_else(|| MemoryError::Store("a memory vanished inside its own insert".into()))?;
-        Self::write_revision(&mut tx, &memory, actor, reason, now).await?;
-        tx.commit().await.map_err(store_error)?;
+        Self::write_revision(tx, &memory, actor, reason, now).await?;
         Ok(memory)
     }
 
-    async fn read_in(
+    pub(crate) async fn read_in(
         tx: &mut sqlx::Transaction<'_, Sqlite>,
         id: &MemoryId,
     ) -> Result<Option<Memory>, MemoryError> {
@@ -617,13 +643,16 @@ impl MemoryStore {
             .map(|found| found.map(|(memory, _)| memory))
     }
 
-    async fn write_revision(
+    pub(crate) async fn write_revision(
         tx: &mut sqlx::Transaction<'_, Sqlite>,
         memory: &Memory,
         actor: &Actor,
         reason: &str,
         at: DateTime<Utc>,
     ) -> Result<(), MemoryError> {
+        // The revision log keeps the reason and who wrote it next to the
+        // snapshot, and an export carries all three.
+        guard_texts([reason, actor.label().as_str()])?;
         sqlx::query(
             "INSERT OR REPLACE INTO memory_revisions (memory_id, revision, snapshot_json, actor, \
              actor_thread_id, reason, at) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -658,15 +687,6 @@ impl MemoryStore {
             .map(|found| found.map(|(memory, _)| memory))
     }
 
-    /// The content hash of one memory, if it exists.
-    pub async fn hash_of(&self, id: &MemoryId) -> Result<Option<String>, MemoryError> {
-        sqlx::query_scalar("SELECT content_hash FROM memories WHERE id = ?")
-            .bind(id.as_str())
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(store_error)
-    }
-
     /// Applies a change, bumping the revision. `expected_revision` makes a
     /// stale edit a conflict.
     pub async fn update(
@@ -677,10 +697,25 @@ impl MemoryStore {
         reason: &str,
         expected_revision: Option<u32>,
     ) -> Result<Memory, MemoryError> {
-        let now = Utc::now();
         let _writer = self.writer.lock().await;
         let mut tx = self.pool.begin().await.map_err(store_error)?;
-        let current = Self::read_in(&mut tx, id)
+        let memory = Self::update_in(&mut tx, id, change, actor, reason, expected_revision).await?;
+        tx.commit().await.map_err(store_error)?;
+        Ok(memory)
+    }
+
+    /// The update itself, inside the caller's write transaction.
+    pub(crate) async fn update_in(
+        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        id: &MemoryId,
+        change: Change,
+        actor: &Actor,
+        reason: &str,
+        expected_revision: Option<u32>,
+    ) -> Result<Memory, MemoryError> {
+        guard_change(&change)?;
+        let now = Utc::now();
+        let current = Self::read_in(tx, id)
             .await?
             .ok_or_else(|| MemoryError::NotFound(id.clone()))?;
         if let Some(expected) = expected_revision
@@ -763,14 +798,13 @@ impl MemoryStore {
         builder.push_bind(id.as_str().to_owned());
         builder
             .build()
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await
             .map_err(store_error)?;
-        let memory = Self::read_in(&mut tx, id)
+        let memory = Self::read_in(tx, id)
             .await?
             .ok_or_else(|| MemoryError::NotFound(id.clone()))?;
-        Self::write_revision(&mut tx, &memory, actor, reason, now).await?;
-        tx.commit().await.map_err(store_error)?;
+        Self::write_revision(tx, &memory, actor, reason, now).await?;
         Ok(memory)
     }
 
@@ -813,23 +847,39 @@ impl MemoryStore {
         Ok(())
     }
 
-    async fn delete_rows(
+    /// Removes one memory and everything that carries its text: evidence,
+    /// revisions, the suggestions that propose changing or deleting it (they
+    /// copied its title and body) with their own revisions, and the reasons
+    /// on its injection rows (the id-only audit stays).
+    pub(crate) async fn delete_rows(
         tx: &mut sqlx::Transaction<'_, Sqlite>,
         memory: &Memory,
         hash: &str,
         actor: &Actor,
         tombstone: bool,
     ) -> Result<(), MemoryError> {
-        for statement in [
-            "DELETE FROM memory_evidence WHERE memory_id = ?",
-            "DELETE FROM memory_revisions WHERE memory_id = ?",
-            "DELETE FROM memories WHERE id = ?",
-        ] {
-            sqlx::query(statement)
-                .bind(memory.id.as_str())
-                .execute(&mut **tx)
-                .await
-                .map_err(store_error)?;
+        let dependents: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM memories WHERE status = 'suggested' AND proposal_json IS NOT NULL \
+             AND json_extract(proposal_json, '$.target') = ? AND id <> ?",
+        )
+        .bind(memory.id.as_str())
+        .bind(memory.id.as_str())
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(store_error)?;
+        for id in dependents.iter().map(String::as_str).chain([memory.id.as_str()]) {
+            for statement in [
+                "DELETE FROM memory_evidence WHERE memory_id = ?",
+                "DELETE FROM memory_revisions WHERE memory_id = ?",
+                "UPDATE memory_injections SET reason_json = '[]' WHERE memory_id = ?",
+                "DELETE FROM memories WHERE id = ?",
+            ] {
+                sqlx::query(statement)
+                    .bind(id)
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(store_error)?;
+            }
         }
         if tombstone {
             sqlx::query(
@@ -893,40 +943,8 @@ impl MemoryStore {
         kind: MemoryScopeKind,
         scope_id: &str,
     ) -> Result<bool, MemoryError> {
-        let found: Option<i64> = sqlx::query_scalar(
-            "SELECT 1 FROM memory_tombstones WHERE content_hash = ? AND scope_kind = ? \
-             AND scope_id = ? LIMIT 1",
-        )
-        .bind(hash)
-        .bind(kind.as_str())
-        .bind(scope_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(store_error)?;
-        Ok(found.is_some())
-    }
-
-    /// A live (not archived) memory with this content in this scope.
-    pub async fn find_duplicate(
-        &self,
-        hash: &str,
-        kind: MemoryScopeKind,
-        scope_id: &str,
-    ) -> Result<Option<Memory>, MemoryError> {
-        let row = sqlx::query(&format!(
-            "SELECT {COLUMNS} FROM memories m WHERE m.content_hash = ? AND m.scope_kind = ? \
-             AND m.scope_id = ? AND m.status IN ('active', 'suggested') LIMIT 1"
-        ))
-        .bind(hash)
-        .bind(kind.as_str())
-        .bind(scope_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(store_error)?;
-        row.as_ref()
-            .map(row_to_memory)
-            .transpose()
-            .map(|found| found.map(|(memory, _)| memory))
+        let mut conn = self.pool.acquire().await.map_err(store_error)?;
+        tombstoned(&mut conn, hash, kind, scope_id).await
     }
 
     /// Stored versions, newest first.
@@ -1176,7 +1194,16 @@ impl MemoryStore {
             .bind(record.tier.as_str())
             .bind(record.delivery.as_str())
             .bind(i64::from(record.tokens))
-            .bind(serde_json::to_string(&record.reasons).unwrap_or_else(|_| "[]".into()))
+            .bind(
+                serde_json::to_string(
+                    &record
+                        .reasons
+                        .iter()
+                        .filter(|reason| crate::secrets::detect(reason).is_none())
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap_or_else(|_| "[]".into()),
+            )
             .bind(record.turn_id.as_ref().map(|id| id.as_str().to_owned()))
             .bind(ts(record.at))
             .execute(&mut *tx)
@@ -1534,6 +1561,106 @@ impl MemoryStore {
     }
 }
 
-fn store_error(error: sqlx::Error) -> MemoryError {
+pub(crate) fn store_error(error: sqlx::Error) -> MemoryError {
     MemoryError::Store(error.to_string())
+}
+
+/// Refuses credential-shaped text in anything about to be stored.
+///
+/// Every persisted free-text field passes here at the write point, so no
+/// caller can store one by skipping a check upstream. The error names the
+/// kind of secret only, never the value.
+pub(crate) fn guard_texts<'a>(texts: impl IntoIterator<Item = &'a str>) -> Result<(), MemoryError> {
+    for text in texts {
+        if let Some(kind) = crate::secrets::detect(text) {
+            return Err(MemoryError::Secret(kind));
+        }
+    }
+    Ok(())
+}
+
+fn proposal_texts(proposal: &MemoryProposal) -> Vec<&str> {
+    match proposal {
+        MemoryProposal::Create => Vec::new(),
+        MemoryProposal::Update {
+            reason,
+            title,
+            body,
+            ..
+        } => [Some(reason.as_str()), title.as_deref(), body.as_deref()]
+            .into_iter()
+            .flatten()
+            .collect(),
+        MemoryProposal::Forget { reason, .. } => vec![reason.as_str()],
+    }
+}
+
+fn guard_new(new: &NewMemory) -> Result<(), MemoryError> {
+    let details = new.details.as_ref().map(serde_json::Value::to_string);
+    guard_texts(
+        [new.title.as_str(), new.body.as_str()]
+            .into_iter()
+            .chain(new.tags.iter().map(String::as_str))
+            .chain(details.as_deref())
+            .chain(new.proposal.iter().flat_map(proposal_texts)),
+    )
+}
+
+fn guard_change(change: &Change) -> Result<(), MemoryError> {
+    guard_texts(
+        change
+            .title
+            .as_deref()
+            .into_iter()
+            .chain(change.body.as_deref())
+            .chain(change.tags.iter().flatten().map(String::as_str))
+            .chain(change.proposal.iter().flatten().flat_map(proposal_texts)),
+    )
+}
+
+/// Whether a memory with this content was deleted from this scope.
+pub(crate) async fn tombstoned(
+    conn: &mut sqlx::SqliteConnection,
+    hash: &str,
+    kind: MemoryScopeKind,
+    scope_id: &str,
+) -> Result<bool, MemoryError> {
+    let found: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM memory_tombstones WHERE content_hash = ? AND scope_kind = ? \
+         AND scope_id = ? LIMIT 1",
+    )
+    .bind(hash)
+    .bind(kind.as_str())
+    .bind(scope_id)
+    .fetch_optional(conn)
+    .await
+    .map_err(store_error)?;
+    Ok(found.is_some())
+}
+
+/// A live (active or suggested) memory with this content in this scope,
+/// other than `except`.
+pub(crate) async fn live_duplicate(
+    conn: &mut sqlx::SqliteConnection,
+    hash: &str,
+    kind: MemoryScopeKind,
+    scope_id: &str,
+    except: Option<&MemoryId>,
+) -> Result<Option<Memory>, MemoryError> {
+    let row = sqlx::query(&format!(
+        "SELECT {COLUMNS} FROM memories m WHERE m.content_hash = ? AND m.scope_kind = ? \
+         AND m.scope_id = ? AND m.status IN ('active', 'suggested') AND m.id <> ? \
+         ORDER BY m.created_at ASC LIMIT 1"
+    ))
+    .bind(hash)
+    .bind(kind.as_str())
+    .bind(scope_id)
+    .bind(except.map_or("", MemoryId::as_str))
+    .fetch_optional(conn)
+    .await
+    .map_err(store_error)?;
+    row.as_ref()
+        .map(row_to_memory)
+        .transpose()
+        .map(|found| found.map(|(memory, _)| memory))
 }

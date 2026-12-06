@@ -14,8 +14,9 @@ pub use inject::{
     MEMORY_DEADLINE, MemoryContextRequest, MemoryContextSource, PreparedEntry, PreparedMemory,
 };
 pub use scope::ProjectResolver;
+pub use rein_memory::store::WriteOutcome;
 pub use service::{
     AGENT_WRITES_PER_HOUR, AgentContext, DB_FILE, MemoryEvent, MemoryService, OutsideContext,
-    WriteOutcome, memory_off, proto,
+    memory_off, proto,
 };
 pub use settings::MemorySettingsStore;

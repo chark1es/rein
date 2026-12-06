@@ -285,13 +285,27 @@ pub enum MemoryProposal {
     /// Save this memory (an agent wrote it to personal scope, or an outside
     /// agent wrote it).
     Create,
-    /// Change `target` to this suggestion's title and body. An agent may not
-    /// edit a memory the person wrote or pinned, so it proposes instead.
+    /// Change `target`'s fields named here. An agent may not edit a memory
+    /// the person wrote or pinned, so it proposes instead. The suggestion's
+    /// own title and body show the result; accepting applies only the
+    /// fields set here, and only while `target` is still at
+    /// `target_revision` (otherwise the person is told it changed).
     Update {
         /// The memory the change is for.
         target: MemoryId,
         /// Why the agent wants the change.
         reason: String,
+        /// The revision of `target` the agent read.
+        #[serde(default)]
+        target_revision: u32,
+        /// The new title, when the agent changed it.
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        title: Option<String>,
+        /// The new body, when the agent changed it.
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        body: Option<String>,
     },
     /// Delete `target`.
     Forget {
