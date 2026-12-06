@@ -594,7 +594,7 @@ pub struct MachineSummary {
     pub last_seen: Option<DateTime<Utc>>,
     /// When the relay last heard from the daemon's socket (any frame, ping or
     /// pong). For an offline machine this is when it went quiet, so a client
-    /// can say "offline since 14:02". Absent from relays before 2.2 and for a
+    /// can say "offline since 14:02". Absent from older relays and for a
     /// machine whose daemon never connected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -678,7 +678,7 @@ pub struct PresenceUpdate {
     pub last_seen: Option<DateTime<Utc>>,
     /// When the relay last heard from the daemon's socket. On an offline
     /// update this is the last frame before the socket went quiet or closed,
-    /// not the moment the relay noticed. Absent from relays before 2.2.
+    /// not the moment the relay noticed. Absent from older relays.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub last_seen_at: Option<DateTime<Utc>>,
