@@ -649,7 +649,15 @@ export function DiffView({
   // A binary or oversized file says so in the diff body. The file list, the
   // source bar and the comment bar stay: another file or source is one click
   // away, and comments already written for this file remain reachable.
-  const blocked = diff.too_large ? t("diff.tooLarge") : diff.binary ? t("diff.binary") : null;
+  // No earlier side says so first, ahead of the binary and size checks, and
+  // only once: the daemon's own note for it is not repeated.
+  const blocked = unknownBaseline
+    ? t("diff.noBaseline")
+    : diff.too_large
+      ? t("diff.tooLarge")
+      : diff.binary
+        ? t("diff.binary")
+        : null;
   // Nothing to draw: the body says why (no changes, only the line endings, an
   // empty file added or deleted, a rename that kept its lines). The ending
   // note above the lines is for a diff that also has lines; it is never said
@@ -787,7 +795,7 @@ export function DiffView({
           />
         </div>
       ) : null}
-      {diff.note ? (
+      {diff.note && !unknownBaseline ? (
         <p
           style={{
             margin: 0,

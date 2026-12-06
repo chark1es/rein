@@ -136,7 +136,7 @@ export function FileDiff({
       ) : (
         <div className="q-hunk">
           <div className="hh">
-            {(unknownBaseline ? summary?.empty?.join(" ") : null) ??
+            {(unknownBaseline ? t("ide:diff.noBaseline") : null) ??
               diff?.note ??
               summary?.empty?.join(" ") ??
               t("changes.diff.collapsed", { count: added + removed })}

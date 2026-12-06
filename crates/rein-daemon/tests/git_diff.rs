@@ -608,6 +608,31 @@ fn a_byte_order_mark_alone_lists_as_no_changed_lines() {
 }
 
 #[test]
+fn a_byte_order_mark_is_found_under_a_path_with_glob_characters() {
+    // The BOM check names changed paths literally: a directory called `lib[1]`
+    // must not be read as the glob `lib1`.
+    let repo = Repo::new("main");
+    repo.write("lib[1]/bom.txt", "a\nb\n");
+    repo.commit("initial");
+    repo.git(&["checkout", "-q", "-b", "feature"]);
+    repo.write("lib[1]/bom.txt", "\u{feff}a\nb\n");
+    let sha = repo.commit("add a BOM");
+
+    for against in [base(Some("main")), commit_against(&sha)] {
+        let files = repo
+            .service
+            .diff_files(repo.workspace(), &against)
+            .expect("list");
+        let bom = files
+            .files
+            .iter()
+            .find(|file| file.path == "lib[1]/bom.txt")
+            .expect("listed");
+        assert_eq!((bom.added, bom.removed), (0, 0), "{against:?}");
+    }
+}
+
+#[test]
 fn list_counts_ignore_a_configured_diff_algorithm() {
     let repo = Repo::new("main");
     repo.git(&["config", "diff.algorithm", "histogram"]);

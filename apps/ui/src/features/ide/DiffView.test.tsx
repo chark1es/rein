@@ -700,6 +700,29 @@ describe("diff review", () => {
     ).toBeTruthy();
     const bar = screen.getByText("Turn 1").closest(".q-diff-bar") as HTMLElement;
     expect(within(bar).queryByText("+1")).toBeNull();
+    // Said once, in the reader's language: the daemon's English note is not repeated.
+    expect(screen.queryByText("No pre-turn snapshot for this file.")).toBeNull();
+  });
+
+  it("says there is no earlier version even for an oversized file", () => {
+    render(
+      view({
+        source: "agent",
+        diff: {
+          ...diff,
+          against: { kind: "agent_turn", thread_id: thread, turn_id: "turn_1" as never },
+          label: "Turn 1",
+          before: null,
+          after: null,
+          too_large: true,
+          baseline: "unavailable",
+          note: "No pre-turn snapshot for this file.",
+        },
+      }),
+    );
+    expect(
+      screen.getAllByText("There is no earlier version of this file to compare with."),
+    ).toHaveLength(1);
   });
 
   it("trusts a fresh diff over a stale list's rename", () => {

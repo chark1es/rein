@@ -96,4 +96,25 @@ describe("the Changes panel's file diff", () => {
     expect(container.querySelector(".q-ln")).toBeNull();
     expect(screen.queryByText("+1")).toBeNull();
   });
+
+  it("says there is no earlier version for an oversized file too", () => {
+    render(
+      <FileDiff
+        path="a.txt"
+        diff={{
+          ...diff(null, null),
+          too_large: true,
+          baseline: "unavailable",
+          note: "No pre-turn snapshot for this file.",
+        }}
+        added={0}
+        removed={0}
+        loading={false}
+        onOpen={() => undefined}
+      />,
+    );
+    expect(
+      screen.getByText("There is no earlier version of this file to compare with."),
+    ).toBeTruthy();
+  });
 });

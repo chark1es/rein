@@ -477,11 +477,6 @@ fn tracked_changes(repo: &Path, range: &[&str], prefix: &str) -> Result<Vec<RawC
     let loose = num_stat(repo, range, true)?;
     let base = range.first().copied().unwrap_or("HEAD");
     let commit = range.get(1).copied();
-    // git counts a byte-order mark as part of the first line; the pane decodes
-    // it away. A file with one on either side is always re-counted.
-    let mut with_bom = bom_paths(repo, Some(base), prefix);
-    with_bom.extend(bom_paths(repo, commit, prefix));
-
     let mut pending = Vec::new();
     for (path, mut status, old_path) in statuses {
         if !in_scope(&path, prefix) {
@@ -538,6 +533,44 @@ fn tracked_changes(repo: &Path, range: &[&str], prefix: &str) -> Result<Vec<RawC
             }
         })
         .collect();
+
+    // git counts a byte-order mark as part of the first line; the pane decodes
+    // it away, so a file with one on either side is re-counted. Only files the
+    // re-count could read are checked, within the same file and byte budget,
+    // so a listing never scans unchanged or oversized files for a BOM.
+    let readable_size = |size: Size| match size {
+        Size::Absent => Some(0),
+        Size::Bytes(bytes) if bytes <= MAX_READ_BYTES => Some(bytes),
+        _ => None,
+    };
+    let mut bom_before: Vec<&str> = Vec::new();
+    let mut bom_after: Vec<&str> = Vec::new();
+    let mut checked_bytes = 0u64;
+    for (index, item) in pending.iter().enumerate() {
+        if bom_before.len().max(bom_after.len()) >= MAX_RECOUNTS {
+            break;
+        }
+        let (Some(before), Some(after)) = (
+            readable_size(before_sizes[index]),
+            readable_size(after_sizes[index]),
+        ) else {
+            continue;
+        };
+        if checked_bytes + before + after > MAX_RECOUNT_BYTES {
+            continue;
+        }
+        checked_bytes += before + after;
+        if let Some(old) = item.earlier.as_deref()
+            && before_sizes[index] != Size::Absent
+        {
+            bom_before.push(old);
+        }
+        if after_sizes[index] != Size::Absent {
+            bom_after.push(&item.path);
+        }
+    }
+    let mut with_bom = bom_paths(repo, Some(base), &bom_before);
+    with_bom.extend(bom_paths(repo, commit, &bom_after));
 
     // Decide which counts git already has right, and which to re-count.
     let mut counts: Vec<Option<(u32, u32, bool)>> = Vec::with_capacity(pending.len());
@@ -657,35 +690,45 @@ fn tracked_changes(repo: &Path, range: &[&str], prefix: &str) -> Result<Vec<RawC
         .collect())
 }
 
-/// Repository paths of text files in `rev` (or the working tree for `None`)
-/// that contain a UTF-8 byte-order mark, under `prefix`. One `git grep`.
-///
-/// Containing one anywhere is a superset of starting with one, which is what
-/// matters; such files are rare and are simply re-counted.
-fn bom_paths(repo: &Path, rev: Option<&str>, prefix: &str) -> BTreeSet<String> {
-    let scope = if prefix.is_empty() { "." } else { prefix };
-    let mut args = vec!["grep", "-l", "-z", "-I", "-F", "-e", "\u{feff}"];
-    args.extend(rev);
-    args.extend(["--", scope]);
-    // `git grep` exits 1 when nothing matches; either way no file is listed.
-    let Some(out) = run_git_ok(repo, &args) else {
-        return BTreeSet::new();
-    };
+/// The given paths (at `rev`, or in the work tree) whose text holds a UTF-8
+/// byte-order mark. Paths are passed literally, in chunks, so a name with
+/// glob or pathspec-magic characters is never read as a pattern.
+fn bom_paths(repo: &Path, rev: Option<&str>, paths: &[&str]) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
     let strip = rev.map(|rev| format!("{rev}:"));
-    out.split(|byte| *byte == 0)
-        .filter(|entry| !entry.is_empty())
-        .map(|entry| {
-            let entry = String::from_utf8_lossy(entry).into_owned();
-            match &strip {
-                Some(strip) => entry
-                    .strip_prefix(strip.as_str())
-                    .map(str::to_owned)
-                    .unwrap_or(entry),
-                None => entry,
-            }
-        })
-        .collect()
+    for chunk in paths.chunks(BOM_PATHSPEC_CHUNK) {
+        let literal: Vec<String> = chunk
+            .iter()
+            .map(|path| format!(":(literal){path}"))
+            .collect();
+        let mut args = vec!["grep", "-l", "-z", "-I", "-F", "-e", "\u{feff}"];
+        args.extend(rev);
+        args.push("--");
+        args.extend(literal.iter().map(String::as_str));
+        // `git grep` exits 1 when nothing matches; either way no file is listed.
+        let Some(out) = run_git_ok(repo, &args) else {
+            continue;
+        };
+        found.extend(
+            out.split(|byte| *byte == 0)
+                .filter(|entry| !entry.is_empty())
+                .map(|entry| {
+                    let entry = String::from_utf8_lossy(entry).into_owned();
+                    match &strip {
+                        Some(strip) => entry
+                            .strip_prefix(strip.as_str())
+                            .map(str::to_owned)
+                            .unwrap_or(entry),
+                        None => entry,
+                    }
+                }),
+        );
+    }
+    found
 }
+
+/// How many literal paths one `git grep` call for byte-order marks names.
+const BOM_PATHSPEC_CHUNK: usize = 200;
 
 /// Runs one `git cat-file` batch over `specs`, one per line.
 fn cat_file_batch(repo: &Path, mode: &str, specs: &[&str]) -> Option<Vec<u8>> {
