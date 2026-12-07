@@ -432,11 +432,11 @@ variables → Actions → Variables), not secrets:
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `REIN_PLAY_TRACK` | `internal` | Play track the AAB goes to. `alpha` is Play's default closed track. A `completed` release on a reviewed track is sent for review when the upload commits (unless managed publishing is on in Play Console). |
+| `REIN_PLAY_TRACK` | `internal` | Play track the AAB goes to. `alpha` is Play's default closed track; a custom closed track goes by its name as shown in Play Console (rein uses `Alpha Track`). A `completed` release on a reviewed track is sent for review when the upload commits (unless managed publishing is on in Play Console). |
 | `REIN_PLAY_RELEASE_STATUS` | `completed` | Must be `draft` while the app has never been rolled out on any track; Play refuses anything else then. |
 | `REIN_TESTFLIGHT_GROUPS` | unset | Comma-separated TestFlight beta groups. |
 | `REIN_TESTFLIGHT_EXTERNAL` | unset | `true` waits for processing, adds the build to those (external) groups and submits it to Beta App Review. Otherwise the build is only uploaded, for internal testers. |
-| `REIN_IOS_USES_NON_EXEMPT_ENCRYPTION` | unset | The build's export-compliance answer (`true`/`false`). Unset leaves the question open in App Store Connect, and an external build cannot be submitted until it is answered. |
+| `REIN_IOS_USES_NON_EXEMPT_ENCRYPTION` | unset | The build's export-compliance answer (`true`/`false`). Unset leaves the question open in App Store Connect, and an external build cannot be submitted until it is answered. rein uses `false`: its Noise and TLS encryption is standard algorithms only, which needs no documentation outside France (App Store Connect refuses a declaration for that case). Before the App Store lists the app in France, upload a French encryption declaration. |
 
 The "What to Test" text links to the GitHub release. Beta App Review also needs the
 app's test information (description, feedback email, review contact and sign-in
