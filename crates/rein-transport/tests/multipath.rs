@@ -343,7 +343,7 @@ impl Harness {
             let Some(index) = due else { break };
             let (at, path, packet) = self.pending.remove(index).expect("due packet");
             let replies = self.peer.feed(path, &packet, at);
-            let dropped: Vec<PathId> = self.peer.dropped.drain(..).collect();
+            let dropped = std::mem::take(&mut self.peer.dropped);
             for closed in dropped {
                 self.pending.retain(|(_, pending, _)| *pending != closed);
                 self.peer.paths.remove(&closed);
