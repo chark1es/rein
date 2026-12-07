@@ -98,8 +98,10 @@ pub(super) async fn handle(
             }
             // Drop it from the transport allowlist and end its live sessions
             // even when the registry write failed: the removal is in memory.
+            // A key also signed in through rein-connect keeps that grant and
+            // is admitted again with its scopes.
             if let Some(service) = &conn.state.secure {
-                service.revoke(bytes);
+                crate::remote::settle_dropped_grant(service, &conn.state.devices, bytes);
             }
             conn.audit(
                 "pairing.direct_revoked",

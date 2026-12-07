@@ -1829,7 +1829,7 @@ async fn handle_event(
         RelayServerEvent::DeviceRevoked { device_id, .. } => {
             let (key, persisted) = registry.remove(&device_id);
             if let Some(key) = key {
-                service.revoke(key);
+                super::settle_dropped_grant(service, registry, key);
                 tracing::info!(device = %device_id, "revoked a paired device");
             }
             if let Err(error) = persisted {
@@ -1949,7 +1949,7 @@ fn apply_snapshot(service: &SecureService, registry: &DeviceRegistry, devices: &
         }
     }
     for key in removed {
-        service.revoke(key);
+        super::settle_dropped_grant(service, registry, key);
         tracing::info!(key = %hex::encode(key), "revoked a device missing from the connect snapshot");
     }
 }
@@ -2001,11 +2001,16 @@ fn register_device(service: &SecureService, registry: &DeviceRegistry, device: &
         tracing::warn!(device = %device.name, %error, "could not record a relay pairing");
         return;
     }
-    if registry.is_admitted(&entry.key) {
+    if !registry.is_pending(&entry.key) {
         // An already-confirmed device reappearing (a re-pair event) is admitted
-        // as before; only a pending one waits.
+        // as before; only a pending one waits. A key admitted only through a
+        // direct pairing still waits for the code before its connect scopes
+        // apply.
         service.allow(entry.key);
         return;
+    }
+    if registry.is_admitted(&entry.key) {
+        service.allow(entry.key);
     }
     let daemon_key = service.public_identity().noise_public;
     registry.note_confirmation(&entry.device_id, &device.name, &entry.key, &daemon_key);
@@ -3004,6 +3009,45 @@ mod tests {
             );
         }
         assert!(service.is_allowed(&[7u8; KEY_LEN]));
+    }
+
+    #[test]
+    fn a_direct_pairing_keeps_its_access_when_the_account_link_leaves() {
+        let service = SecureService::new(rein_transport::server::SecureOptions::new(
+            rein_transport::keys::DeviceIdentity::generate().unwrap(),
+        ));
+        let registry = DeviceRegistry::in_memory();
+        let key = [12u8; KEY_LEN];
+        // Paired over the LAN, view only.
+        registry
+            .insert_direct(key, vec![PairScope::View])
+            .expect("persist");
+        service.allow(key);
+
+        // The phone signs in to the account: the link adds its scopes.
+        register_device(&service, &registry, &trusted("phone", 12));
+        assert!(service.is_allowed(&key));
+        assert_eq!(
+            registry.scopes_for_key(&key),
+            Some(PairScope::normalize(PairScope::DEFAULT.to_vec()))
+        );
+
+        // Signing out drops the link. The LAN pairing stays, view only.
+        apply_snapshot(&service, &registry, &[]);
+        assert!(
+            service.is_allowed(&key),
+            "the direct pairing still admits it"
+        );
+        assert_eq!(registry.scopes_for_key(&key), Some(vec![PairScope::View]));
+
+        // The same through a live revocation event.
+        register_device(&service, &registry, &trusted("phone", 12));
+        let (removed, persisted) = registry.remove("phone");
+        persisted.expect("persist");
+        super::super::settle_dropped_grant(&service, &registry, removed.expect("key"));
+        assert!(service.is_allowed(&key));
+        assert_eq!(registry.scopes_for_key(&key), Some(vec![PairScope::View]));
+        assert_eq!(registry.direct_devices().len(), 1);
     }
 
     #[test]

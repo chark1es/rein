@@ -1906,7 +1906,11 @@ impl Connection {
                         }
                         Some((key, false)) => {
                             if let Some(service) = &self.state.secure {
-                                service.revoke(key);
+                                crate::remote::settle_dropped_grant(
+                                    service,
+                                    &self.state.devices,
+                                    key,
+                                );
                             }
                             self.audit(
                                 "pairing.rejected",

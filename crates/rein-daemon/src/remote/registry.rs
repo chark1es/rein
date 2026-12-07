@@ -14,6 +14,12 @@
 //!   snapshots are authoritative), `Direct` ones came from a LAN/tailnet pairing
 //!   and are only removed by an explicit revoke.
 //!
+//! One key can hold both grants: a phone pairs over the LAN and signs in to
+//! rein-connect with the same Noise key. A connect entry then carries the
+//! direct pairing in [`Entry::direct`]. The grants stay independent: the key
+//! holds the union of the live ones, and losing one (a sign-out, a snapshot,
+//! a revoked direct pairing) leaves the other exactly as it was.
+//!
 //! A key with no entry is denied. The file survives restarts so pairing state
 //! and scopes are not forgotten, and the transport allowlist is rebuilt from it.
 
@@ -76,6 +82,22 @@ pub struct Entry {
     /// reach connect cannot outlive it.
     #[serde(skip)]
     pub verified: bool,
+    /// A direct (LAN/tailnet) pairing the same key holds next to its connect
+    /// grant. Only a connect client carries one; a key paired only directly
+    /// is a `Direct` entry. It does not depend on connect, so it is in effect
+    /// whatever the connect grant's state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct: Option<DirectGrant>,
+}
+
+/// A direct pairing held next to a connect grant; see [`Entry::direct`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectGrant {
+    /// Scopes the direct pairing granted.
+    pub scopes: Vec<PairScope>,
+    /// When the direct pairing completed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl Entry {
@@ -83,8 +105,85 @@ impl Entry {
         hex::decode(&self.key).ok()?.as_slice().try_into().ok()
     }
 
-    fn admits(&self) -> bool {
+    /// Whether this entry's own grant is in effect: confirmed by the host and
+    /// verified by this run's source.
+    fn grant_live(&self) -> bool {
         !self.pending && self.verified
+    }
+
+    fn admits(&self) -> bool {
+        self.grant_live() || self.direct.is_some()
+    }
+
+    /// The scopes in effect: the union of the live grants.
+    fn effective_scopes(&self) -> Vec<PairScope> {
+        let Some(direct) = &self.direct else {
+            return self.scopes.clone();
+        };
+        let mut scopes = direct.scopes.clone();
+        if self.grant_live() {
+            scopes.extend(self.scopes.iter().copied());
+        }
+        PairScope::normalize(scopes)
+    }
+
+    /// The grant `authorization` reports: the connect grant while it is live,
+    /// otherwise the direct pairing the key also holds.
+    fn effective_provenance(&self) -> Provenance {
+        if self.direct.is_some() && !self.grant_live() {
+            Provenance::Direct
+        } else {
+            self.provenance
+        }
+    }
+
+    /// Whether this is a client the direct-pairing list shows.
+    fn has_direct_grant(&self) -> bool {
+        self.role == Role::Client
+            && (self.provenance == Provenance::Direct || self.direct.is_some())
+    }
+
+    /// A connect client with a direct pairing, seen as that direct pairing.
+    fn as_direct(&self) -> Entry {
+        match &self.direct {
+            Some(direct) => Entry {
+                key: self.key.clone(),
+                device_id: None,
+                role: Role::Client,
+                scopes: direct.scopes.clone(),
+                provenance: Provenance::Direct,
+                machine: None,
+                pending: false,
+                paired_at: direct.paired_at,
+                verified: true,
+                direct: None,
+            },
+            None => self.clone(),
+        }
+    }
+
+    /// Drops this entry's connect grant. A key that also holds a direct
+    /// pairing becomes that direct pairing again; returns whether anything is
+    /// left, so the caller keeps the entry.
+    fn drop_connect_grant(&mut self) -> bool {
+        match self.direct.take() {
+            Some(direct) => {
+                *self = Entry {
+                    key: std::mem::take(&mut self.key),
+                    device_id: None,
+                    role: Role::Client,
+                    scopes: direct.scopes,
+                    provenance: Provenance::Direct,
+                    machine: None,
+                    pending: false,
+                    paired_at: direct.paired_at,
+                    verified: true,
+                    direct: None,
+                };
+                true
+            }
+            None => false,
+        }
     }
 }
 
@@ -387,6 +486,7 @@ impl DeviceRegistry {
             pending: pending.unwrap_or(true),
             paired_at: None,
             verified: true,
+            direct: None,
         };
         let ((), persisted) = self.mutate(true, |entries| {
             // A peer daemon key is never silently re-roled into a client: MCP
@@ -402,17 +502,35 @@ impl DeviceRegistry {
                 return;
             }
             // One connect device id maps to one key: a re-paired device with a
-            // fresh key replaces its old entry.
+            // fresh key replaces its old entry. The old key keeps a direct
+            // pairing it also held.
             entries.retain(|existing_key, existing| {
                 *existing_key == key
                     || !(existing.provenance == Provenance::Connect
                         && existing.role == Role::Client
                         && existing.device_id.as_deref() == Some(device_id.as_str()))
+                    || existing.drop_connect_grant()
             });
             match entries.get_mut(&key) {
+                Some(existing) if existing.provenance == Provenance::Direct => {
+                    // The key was paired directly: the connect grant is added
+                    // next to that pairing, never in place of it. A new
+                    // connect grant waits for the host unless it is decided.
+                    existing.direct = Some(DirectGrant {
+                        scopes: std::mem::take(&mut existing.scopes),
+                        paired_at: existing.paired_at.take(),
+                    });
+                    existing.device_id = Some(device_id);
+                    existing.scopes = scopes;
+                    existing.provenance = Provenance::Connect;
+                    existing.machine = None;
+                    existing.pending = pending.unwrap_or(true);
+                    existing.verified = true;
+                }
                 Some(existing) => {
                     // A snapshot refreshes the requested scopes but keeps a
                     // pending device pending and a confirmed one confirmed.
+                    // A direct pairing the key also holds is kept.
                     existing.device_id = Some(device_id);
                     existing.scopes = scopes;
                     existing.provenance = Provenance::Connect;
@@ -429,24 +547,37 @@ impl DeviceRegistry {
     }
 
     /// Registers a direct (LAN/tailnet) pairing with explicit scopes.
+    ///
+    /// A key that already holds a connect grant keeps it: the direct pairing
+    /// is recorded next to it ([`Entry::direct`]).
     pub fn insert_direct(
         &self,
         key: [u8; KEY_LEN],
         scopes: Vec<PairScope>,
     ) -> Result<(), PersistError> {
+        let scopes = PairScope::normalize(scopes);
+        let paired_at = Some(chrono::Utc::now());
         let entry = Entry {
             key: hex::encode(key),
             device_id: None,
             role: Role::Client,
-            scopes: PairScope::normalize(scopes),
+            scopes: scopes.clone(),
             provenance: Provenance::Direct,
             machine: None,
             pending: false,
-            paired_at: Some(chrono::Utc::now()),
+            paired_at,
             verified: true,
+            direct: None,
         };
-        let ((), persisted) = self.mutate(true, |entries| {
-            entries.insert(key, entry);
+        let ((), persisted) = self.mutate(true, |entries| match entries.get_mut(&key) {
+            Some(existing)
+                if existing.provenance == Provenance::Connect && existing.role == Role::Client =>
+            {
+                existing.direct = Some(DirectGrant { scopes, paired_at });
+            }
+            _ => {
+                entries.insert(key, entry);
+            }
         });
         persisted
     }
@@ -469,6 +600,7 @@ impl DeviceRegistry {
             pending: false,
             paired_at: None,
             verified: true,
+            direct: None,
         };
         let ((), persisted) = self.mutate(true, |entries| {
             entries.insert(key, entry);
@@ -590,7 +722,7 @@ impl DeviceRegistry {
                 let entry = entries.get_mut(&key)?;
                 entry.pending = false;
                 entry.verified = true;
-            } else {
+            } else if !entries.get_mut(&key)?.drop_connect_grant() {
                 entries.remove(&key);
             }
             Some(key)
@@ -610,7 +742,11 @@ impl DeviceRegistry {
         if let Err(error) = &persisted
             && let Some((key, false)) = decided
         {
-            self.remember_revocations(&[key]);
+            // A key that keeps a direct pairing is not revoked, so a restart
+            // must not drop it: its unsaved connect grant loads unverified.
+            if !self.read().contains_key(&key) {
+                self.remember_revocations(&[key]);
+            }
             tracing::warn!(device = %device_id, %error, "a pairing rejection could not be saved");
         }
         (decided, persisted)
@@ -625,9 +761,9 @@ impl DeviceRegistry {
             .filter(|entry| entry.admits())
             .map(|entry| Authorization {
                 role: entry.role,
-                scopes: entry.scopes.clone(),
+                scopes: entry.effective_scopes(),
                 device_id: entry.device_id.clone(),
-                provenance: entry.provenance,
+                provenance: entry.effective_provenance(),
                 machine: entry.machine.clone().map(HostId::new),
             })
     }
@@ -655,26 +791,32 @@ impl DeviceRegistry {
             .map(|auth| auth.scopes)
     }
 
-    /// Removes a connect device by id, returning its key.
+    /// Removes a connect device's grant by id, returning its key.
     ///
-    /// A failed write keeps the removal in memory and records it in the
-    /// revocation sidecar: a restart must not bring a revoked device back.
+    /// A key that also holds a direct pairing keeps that pairing, so the
+    /// caller ends the key's sessions and admits it again when
+    /// [`Self::is_admitted`] still says so. A failed write keeps the removal
+    /// in memory and records a fully removed key in the revocation sidecar: a
+    /// restart must not bring a revoked device back.
     pub fn remove(&self, device_id: &str) -> (Option<[u8; KEY_LEN]>, Result<(), PersistError>) {
         let (removed, persisted) = self.mutate(false, |entries| {
             let key = entries
                 .iter()
                 .find(|(_, entry)| entry.device_id.as_deref() == Some(device_id))
                 .map(|(key, _)| *key)?;
-            entries.remove(&key);
-            Some(key)
+            let kept = entries.get_mut(&key)?.drop_connect_grant();
+            if !kept {
+                entries.remove(&key);
+            }
+            Some((key, kept))
         });
         if let Err(error) = &persisted
-            && let Some(key) = removed
+            && let Some((key, false)) = removed
         {
             self.remember_revocations(&[key]);
             tracing::warn!(device = %device_id, %error, "a device removal could not be saved");
         }
-        (removed, persisted)
+        (removed.map(|(key, _)| key), persisted)
     }
 
     /// Removes one key, whatever its provenance (an explicit revoke).
@@ -692,9 +834,10 @@ impl DeviceRegistry {
     /// Makes a connect snapshot authoritative for connect-managed clients.
     ///
     /// Every device in `devices` is inserted or updated and marked verified;
-    /// every connect-managed client entry that is *absent* is removed and its
-    /// key returned so the caller can terminate its sessions. Direct pairings
-    /// and hosts are kept. The [`Result`] reports the first write failure; a
+    /// every connect-managed client entry that is *absent* loses its connect
+    /// grant and its key is returned so the caller can terminate its sessions
+    /// (admitting it again when a direct pairing keeps it admitted). Direct
+    /// pairings and hosts are kept. The [`Result`] reports the first write failure; a
     /// removal stays in memory and is recorded in the revocation sidecar.
     pub fn reconcile_connect(
         &self,
@@ -702,7 +845,7 @@ impl DeviceRegistry {
     ) -> (Vec<[u8; KEY_LEN]>, Result<(), PersistError>) {
         let present: std::collections::HashSet<[u8; KEY_LEN]> =
             devices.iter().map(|device| device.key).collect();
-        let (removed, mut persisted) = self.mutate(false, |entries| {
+        let ((removed, gone), mut persisted) = self.mutate(false, |entries| {
             let stale: Vec<[u8; KEY_LEN]> = entries
                 .iter()
                 .filter(|(key, entry)| {
@@ -712,16 +855,23 @@ impl DeviceRegistry {
                 })
                 .map(|(key, _)| *key)
                 .collect();
+            // A key that also holds a direct pairing keeps it; only the
+            // connect grant leaves.
+            let mut gone = Vec::new();
             for key in &stale {
-                entries.remove(key);
+                let kept = entries.get_mut(key).is_some_and(Entry::drop_connect_grant);
+                if !kept {
+                    entries.remove(key);
+                    gone.push(*key);
+                }
             }
-            stale
+            (stale, gone)
         });
         if let Err(error) = &persisted
-            && !removed.is_empty()
+            && !gone.is_empty()
         {
-            self.remember_revocations(&removed);
-            tracing::warn!(%error, devices = removed.len(), "a snapshot revocation could not be saved");
+            self.remember_revocations(&gone);
+            tracing::warn!(%error, devices = gone.len(), "a snapshot revocation could not be saved");
         }
         for device in devices {
             // A snapshot may refresh scopes, but it must never promote a
@@ -746,8 +896,8 @@ impl DeviceRegistry {
         let mut devices: Vec<Entry> = self
             .read()
             .values()
-            .filter(|entry| entry.provenance == Provenance::Direct && entry.role == Role::Client)
-            .cloned()
+            .filter(|entry| entry.has_direct_grant())
+            .map(Entry::as_direct)
             .collect();
         devices.sort_by(|a, b| {
             b.paired_at
@@ -757,18 +907,28 @@ impl DeviceRegistry {
         devices
     }
 
-    /// Removes a directly paired client. Connect devices and peer daemons are
-    /// left alone: they are managed by their own source. Returns whether a
-    /// direct device was removed.
+    /// Removes a direct pairing. Connect grants and peer daemons are left
+    /// alone: they are managed by their own source, so a key that is also
+    /// signed in through rein-connect keeps that grant. Returns whether a
+    /// direct pairing was removed; the caller ends the key's sessions and
+    /// admits it again when [`Self::is_admitted`] still says so.
     pub fn remove_direct(&self, key: &[u8; KEY_LEN]) -> (bool, Result<(), PersistError>) {
-        let (removed, persisted) = self.mutate(false, |entries| {
-            let direct = entries.get(key).is_some_and(|entry| {
-                entry.provenance == Provenance::Direct && entry.role == Role::Client
+        let ((removed, gone), persisted) =
+            self.mutate(false, |entries| match entries.get_mut(key) {
+                Some(entry)
+                    if entry.provenance == Provenance::Direct && entry.role == Role::Client =>
+                {
+                    entries.remove(key);
+                    (true, true)
+                }
+                Some(entry) if entry.direct.is_some() => {
+                    entry.direct = None;
+                    (true, false)
+                }
+                _ => (false, false),
             });
-            direct && entries.remove(key).is_some()
-        });
         if let Err(error) = &persisted
-            && removed
+            && gone
         {
             self.remember_revocations(&[*key]);
             tracing::warn!(%error, "a direct device removal could not be saved");
@@ -967,6 +1127,135 @@ mod tests {
         assert!(devices.is_admitted(&[15u8; KEY_LEN]));
         assert!(!devices.is_admitted(&[16u8; KEY_LEN]));
         assert_eq!(open_registry(&path).len(), 15);
+    }
+
+    #[test]
+    fn an_account_sign_in_and_sign_out_leave_a_direct_pairing_intact() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("devices.json");
+        let key = [9u8; KEY_LEN];
+        let account = ConnectEntry {
+            device_id: "phone".into(),
+            key,
+            scopes: PairScope::DEFAULT.to_vec(),
+            account_trusted: true,
+        };
+        let devices = open_registry(&path);
+        // Paired over the LAN for viewing only.
+        devices
+            .insert_direct(key, vec![PairScope::View])
+            .expect("persist");
+        let paired_at = devices.direct_devices()[0].paired_at;
+
+        // The same phone signs in to the account: both grants hold.
+        let (removed, persisted) = devices.reconcile_connect(std::slice::from_ref(&account));
+        persisted.expect("persist");
+        assert!(removed.is_empty());
+        assert_eq!(
+            devices.scopes_for_key(&key),
+            Some(PairScope::normalize(PairScope::DEFAULT.to_vec())),
+            "the key holds the union of its grants"
+        );
+        let direct = devices.direct_devices();
+        assert_eq!(direct.len(), 1, "the direct pairing is still listed");
+        assert_eq!(direct[0].scopes, vec![PairScope::View]);
+        assert_eq!(direct[0].paired_at, paired_at);
+
+        // Both survive a restart; the connect grant waits for its snapshot.
+        drop(devices);
+        let devices = open_registry(&path);
+        assert_eq!(devices.scopes_for_key(&key), Some(vec![PairScope::View]));
+        let (_, persisted) = devices.reconcile_connect(std::slice::from_ref(&account));
+        persisted.expect("persist");
+        assert_eq!(
+            devices.scopes_for_key(&key),
+            Some(PairScope::normalize(PairScope::DEFAULT.to_vec()))
+        );
+
+        // Signing out drops the account link from the snapshot: the direct
+        // pairing is exactly as it was.
+        let (removed, persisted) = devices.reconcile_connect(&[]);
+        persisted.expect("persist");
+        assert_eq!(removed, vec![key], "the caller ends the key's sessions");
+        assert!(devices.is_admitted(&key));
+        assert_eq!(devices.scopes_for_key(&key), Some(vec![PairScope::View]));
+        let auth = devices.authorization(&key).expect("still paired");
+        assert_eq!(auth.provenance, Provenance::Direct);
+        assert_eq!(auth.device_id, None);
+        let direct = devices.direct_devices();
+        assert_eq!(direct.len(), 1);
+        assert_eq!(direct[0].scopes, vec![PairScope::View]);
+        assert_eq!(direct[0].paired_at, paired_at);
+        drop(devices);
+        let devices = open_registry(&path);
+        assert_eq!(devices.scopes_for_key(&key), Some(vec![PairScope::View]));
+
+        // A relay revocation by device id behaves the same way.
+        devices
+            .insert_scoped("phone", key, PairScope::DEFAULT.to_vec())
+            .expect("persist");
+        let (revoked, persisted) = devices.remove("phone");
+        persisted.expect("persist");
+        assert_eq!(revoked, Some(key));
+        assert_eq!(devices.scopes_for_key(&key), Some(vec![PairScope::View]));
+    }
+
+    #[test]
+    fn removing_a_direct_pairing_leaves_the_account_grant() {
+        let key = [10u8; KEY_LEN];
+        let devices = DeviceRegistry::in_memory();
+        devices
+            .insert_scoped("phone", key, PairScope::DEFAULT.to_vec())
+            .expect("persist");
+        // Paired over the LAN afterwards, with admin for this computer.
+        devices
+            .insert_direct(key, vec![PairScope::View, PairScope::Admin])
+            .expect("persist");
+        assert_eq!(
+            devices.scopes_for_key(&key),
+            Some(PairScope::normalize(
+                PairScope::DEFAULT.iter().copied().chain([PairScope::Admin])
+            ))
+        );
+        assert_eq!(devices.direct_devices().len(), 1);
+
+        let (removed, persisted) = devices.remove_direct(&key);
+        persisted.expect("persist");
+        assert!(removed);
+        assert!(devices.direct_devices().is_empty());
+        assert_eq!(
+            devices.scopes_for_key(&key),
+            Some(PairScope::normalize(PairScope::DEFAULT.to_vec())),
+            "the account grant is untouched"
+        );
+        assert_eq!(devices.key_for_device("phone"), Some(key));
+    }
+
+    #[test]
+    fn an_unconfirmed_relay_pairing_never_widens_a_direct_key() {
+        let key = [11u8; KEY_LEN];
+        let devices = DeviceRegistry::in_memory();
+        devices
+            .insert_direct(key, vec![PairScope::View])
+            .expect("persist");
+        devices
+            .provision_scoped("phone", key, PairScope::ALL.to_vec())
+            .expect("persist");
+        assert!(devices.is_pending(&key));
+        assert!(
+            devices.is_admitted(&key),
+            "the direct pairing still admits it"
+        );
+        assert_eq!(devices.scopes_for_key(&key), Some(vec![PairScope::View]));
+        assert_eq!(devices.pending_confirmations().len(), 0);
+
+        // Rejecting the relay pairing keeps the direct one.
+        let (decided, persisted) = devices.decide_pending("phone", false);
+        persisted.expect("persist");
+        assert_eq!(decided, Some((key, false)));
+        assert!(devices.is_admitted(&key));
+        assert_eq!(devices.scopes_for_key(&key), Some(vec![PairScope::View]));
+        assert_eq!(devices.direct_devices().len(), 1);
     }
 
     #[test]

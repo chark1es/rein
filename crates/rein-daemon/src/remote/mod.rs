@@ -29,10 +29,25 @@ pub use credentials::{Credentials, SessionIdentity};
 pub use network::{advertised_addresses, local_ipv4};
 pub use pairing::{DirectPairingFile, render_qr};
 pub use peer_relay::PeerRelayConnector;
-pub use registry::{Authorization, ConnectEntry, DeviceRegistry, Provenance, Role};
+pub use registry::{Authorization, ConnectEntry, DeviceRegistry, DirectGrant, Provenance, Role};
 pub use relay::{RelayDialer, run_relay};
 pub use sign_in::{ConnectSignIn, SignInRequest};
 pub use tailscale::TailscaleMode;
+
+/// Ends the live sessions of a key that lost a grant, then admits it again
+/// when another grant keeps it admitted: a direct pairing held next to a
+/// connect grant survives that grant's removal, and the other way round. The
+/// sessions restart with the scopes that are left.
+pub fn settle_dropped_grant(
+    service: &rein_transport::server::SecureService,
+    devices: &DeviceRegistry,
+    key: [u8; KEY_LEN],
+) {
+    service.revoke(key);
+    if devices.is_admitted(&key) {
+        service.allow(key);
+    }
+}
 
 /// Which physical path a daemon session arrived on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
