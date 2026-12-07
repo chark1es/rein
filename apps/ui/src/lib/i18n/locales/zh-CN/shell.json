@@ -259,6 +259,26 @@
       "message": "没有可通往守护进程的安全路径。",
       "hint": "客户端会自动重新连接。如果反复出现，请检查这台机器的网络。"
     },
+    "relaySignedOut": {
+      "message": "这台设备已退出 rein-connect。",
+      "hint": "请重新登录，以便通过中继连接这台机器。"
+    },
+    "relayHostOffline": {
+      "message": "这台机器的守护进程没有连接到 rein-connect。",
+      "hint": "这台电脑可能处于睡眠或离线状态。它恢复后 rein 会自动重新连接。"
+    },
+    "relayUnreachable": {
+      "message": "无法连接到 rein-connect。",
+      "hint": "请检查这台设备的网络连接。rein 会持续重试。"
+    },
+    "relayRestarting": {
+      "message": "rein-connect 正在重启。",
+      "hint": "rein 会在几秒内重新连接。"
+    },
+    "sessionExpired": {
+      "message": "这台电脑上的会话已不存在。",
+      "hint": "rein 会立即开始一个新会话。"
+    },
     "notPaired": {
       "message": "此浏览器尚未与守护进程配对。",
       "hint": "扫描守护进程的配对码，然后重新打开应用。"

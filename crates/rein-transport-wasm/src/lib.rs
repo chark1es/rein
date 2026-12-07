@@ -14,12 +14,17 @@
 //! receive(index, bytes)  one binary frame from the socket
 //! tick(now)              probes, retransmits and path selection
 //! send(bytes, binary)    queue an application frame
+//! redialNow(now)         wake: probe live paths, re-dial failed ones at once
+//! addPath(kind, url)     a newly advertised path; returns its index
+//! removePath(index, now) a path the machine no longer advertises
+//! pathRestarting(i, now) the relay closed path i with 1012 (restarting)
 //! close(now)             close the session
 //! ```
 //!
 //! Outgoing packets and application events are delivered through the
-//! callbacks registered with `onPacket`, `onFrame`, `onStatus`, `onTicket` and
-//! `onClosed`.
+//! callbacks registered with `onPacket`, `onFrame`, `onStatus`, `onTicket`,
+//! `onRedial` and `onClosed`. `onRedial(index)` asks JS to replace that path's
+//! socket with a fresh one and report it through `pathOpen`/`pathClosed`.
 
 #![deny(missing_docs)]
 
@@ -67,6 +72,7 @@ enum CoreEvent {
     Frame(AppFrame),
     Status(rein_protocol::TransportStatus),
     Ticket(ResumeTicket),
+    Redial(usize),
     Closed(String),
 }
 
@@ -104,14 +110,8 @@ impl Core {
             .paths
             .into_iter()
             .map(|path| {
-                let kind = match path.kind.as_str() {
-                    "direct" => TransportPathKind::Direct,
-                    "tailscale" => TransportPathKind::Tailscale,
-                    "relay" => TransportPathKind::Relay,
-                    other => return Err(format!("unknown path kind: {other}")),
-                };
                 Ok(engine.add_path(PathSpec {
-                    kind,
+                    kind: parse_kind(&path.kind)?,
                     endpoint: path.endpoint,
                 }))
             })
@@ -142,6 +142,14 @@ impl Core {
                 Effect::Frame(frame) => self.events.push(CoreEvent::Frame(frame)),
                 Effect::Status(status) => self.events.push(CoreEvent::Status(status)),
                 Effect::Established(ticket) => self.events.push(CoreEvent::Ticket(ticket)),
+                Effect::Redial { path } => {
+                    if let Ok(index) = self.index_of(path) {
+                        // A re-dialed path starts over: packets queued for the
+                        // old socket must never reach the new one.
+                        self.pending.retain(|(queued, _)| *queued != index);
+                        self.events.push(CoreEvent::Redial(index));
+                    }
+                }
                 Effect::Closed { reason } => self.events.push(CoreEvent::Closed(reason)),
             }
         }
@@ -218,11 +226,50 @@ impl Core {
         self.apply(effects);
     }
 
+    fn redial_now(&mut self, now: u64) {
+        let effects = self.engine.redial_now(now);
+        self.apply(effects);
+    }
+
+    fn add_path(&mut self, kind: &str, endpoint: &str) -> Result<usize, String> {
+        let id = self.engine.add_path(PathSpec {
+            kind: parse_kind(kind)?,
+            endpoint: endpoint.to_owned(),
+        });
+        self.paths.push(id);
+        Ok(self.paths.len() - 1)
+    }
+
+    fn remove_path(&mut self, index: usize, now: u64) -> Result<(), String> {
+        let path = self.path(index)?;
+        // Packets still queued for the withdrawn path go nowhere.
+        self.pending.retain(|(queued, _)| *queued != index);
+        let effects = self.engine.remove_path(path, now);
+        self.apply(effects);
+        Ok(())
+    }
+
+    fn restarting(&mut self, index: usize, now: u64) -> Result<(), String> {
+        let path = self.path(index)?;
+        let effects = self.engine.on_path_restarting(path, now);
+        self.apply(effects);
+        Ok(())
+    }
+
     fn path(&self, index: usize) -> Result<PathId, String> {
         self.paths
             .get(index)
             .copied()
             .ok_or_else(|| format!("unknown path index {index}"))
+    }
+}
+
+fn parse_kind(kind: &str) -> Result<TransportPathKind, String> {
+    match kind {
+        "direct" => Ok(TransportPathKind::Direct),
+        "tailscale" => Ok(TransportPathKind::Tailscale),
+        "relay" => Ok(TransportPathKind::Relay),
+        other => Err(format!("unknown path kind: {other}")),
     }
 }
 
@@ -260,6 +307,7 @@ type PacketCallback = js_sys::Function;
 type FrameCallback = js_sys::Function;
 type StatusCallback = js_sys::Function;
 type TicketCallback = js_sys::Function;
+type RedialCallback = js_sys::Function;
 type ClosedCallback = js_sys::Function;
 
 /// The wasm-facing transport. Construct with [`connect`], then register
@@ -271,6 +319,7 @@ pub struct SecureTransport {
     on_frame: Option<FrameCallback>,
     on_status: Option<StatusCallback>,
     on_ticket: Option<TicketCallback>,
+    on_redial: Option<RedialCallback>,
     on_closed: Option<ClosedCallback>,
 }
 
@@ -384,6 +433,7 @@ pub fn connect(config_json: &str) -> Result<SecureTransport, JsError> {
         on_frame: None,
         on_status: None,
         on_ticket: None,
+        on_redial: None,
         on_closed: None,
     })
 }
@@ -408,6 +458,13 @@ impl SecureTransport {
     /// Receives the resume token as hex after the session is established.
     pub fn on_ticket(&mut self, callback: js_sys::Function) {
         self.on_ticket = Some(callback);
+    }
+
+    /// Receives `(pathIndex)` when that path's socket must be replaced by a
+    /// fresh one. Call `path_open` when it opens or `path_closed` if it
+    /// cannot; the session resumes on it with its ticket.
+    pub fn on_redial(&mut self, callback: js_sys::Function) {
+        self.on_redial = Some(callback);
     }
 
     /// Receives a final close reason.
@@ -464,6 +521,40 @@ impl SecureTransport {
         self.flush();
     }
 
+    /// Probes every ready path now and re-dials failed ones without waiting
+    /// for their backoff. Call on wake, app foreground or a network change.
+    pub fn redial_now(&mut self, now_ms: f64) {
+        self.core.redial_now(now_ms as u64);
+        self.flush();
+    }
+
+    /// Adds a path the machine started advertising; returns its index. Open
+    /// its socket and report it through `path_open` / `path_closed`.
+    pub fn add_path(&mut self, kind: &str, endpoint: &str) -> Result<u32, JsError> {
+        let index = self.core.add_path(kind, endpoint).map_err(js_error)?;
+        Ok(index as u32)
+    }
+
+    /// Stops using a path the machine no longer advertises. Close its socket;
+    /// its index is never used again.
+    pub fn remove_path(&mut self, index: u32, now_ms: f64) -> Result<(), JsError> {
+        self.core
+            .remove_path(index as usize, now_ms as u64)
+            .map_err(js_error)?;
+        self.flush();
+        Ok(())
+    }
+
+    /// The relay closed this path because it is restarting (close code 1012).
+    /// It is re-dialed after 0–3 s instead of the usual backoff.
+    pub fn path_restarting(&mut self, index: u32, now_ms: f64) -> Result<(), JsError> {
+        self.core
+            .restarting(index as usize, now_ms as u64)
+            .map_err(js_error)?;
+        self.flush();
+        Ok(())
+    }
+
     /// Closes the session.
     pub fn close(&mut self, now_ms: f64) {
         self.core.close(now_ms as u64);
@@ -516,6 +607,11 @@ impl SecureTransport {
                     if let Some(callback) = &self.on_ticket {
                         let _ = callback
                             .call1(&JsValue::NULL, &JsValue::from(hex::encode(ticket.token)));
+                    }
+                }
+                CoreEvent::Redial(index) => {
+                    if let Some(callback) = &self.on_redial {
+                        let _ = callback.call1(&JsValue::NULL, &JsValue::from(index as u32));
                     }
                 }
                 CoreEvent::Closed(reason) => {
@@ -645,6 +741,66 @@ mod tests {
             "paths": [{"kind": "direct", "endpoint": "ws://localhost/secure"}],
         })
         .to_string()
+    }
+
+    fn established_core() -> (Core, Peer) {
+        let identity = DeviceIdentity::generate().unwrap();
+        let daemon = DeviceIdentity::generate().unwrap();
+        let mut core = Core::new(&config(&identity, &daemon)).unwrap();
+        let mut peer = Peer::new(daemon, identity.public().noise_public);
+        core.open(0, 0).unwrap();
+        for _ in 0..20 {
+            for (_, packet) in std::mem::take(&mut core.pending) {
+                for reply in peer.feed(&packet, 0) {
+                    core.receive(0, &reply, 0).unwrap();
+                }
+            }
+            if core.engine.is_established() {
+                break;
+            }
+        }
+        assert!(core.engine.is_established());
+        (core, peer)
+    }
+
+    #[test]
+    fn a_lost_socket_asks_js_to_re_dial_instead_of_closing() {
+        let (mut core, _peer) = established_core();
+        core.events.clear();
+        core.closed(0, "socket closed", 100).unwrap();
+        for now in (100..1_000).step_by(50) {
+            core.tick(now);
+        }
+        assert!(
+            core.events
+                .iter()
+                .any(|event| matches!(event, CoreEvent::Redial(0)))
+        );
+        assert!(
+            !core
+                .events
+                .iter()
+                .any(|event| matches!(event, CoreEvent::Closed(_))),
+            "losing the only path is not the end of the session"
+        );
+        // `redialNow` is accepted at any time and never panics.
+        core.redial_now(1_000);
+    }
+
+    #[test]
+    fn paths_can_be_added_and_withdrawn_while_running() {
+        let (mut core, _peer) = established_core();
+        let added = core
+            .add_path("tailscale", "ws://100.64.0.9:47810/secure")
+            .unwrap();
+        assert_eq!(added, 1);
+        core.events.clear();
+        core.remove_path(0, 100).unwrap();
+        let candidates = core.engine.status().candidates;
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].endpoint, "ws://100.64.0.9:47810/secure");
+        assert!(core.add_path("carrier-pigeon", "x").is_err());
+        core.restarting(1, 200).unwrap();
     }
 
     /// Drives a real Noise handshake and asserts the session is established.

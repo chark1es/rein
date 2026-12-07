@@ -5407,6 +5407,100 @@ forwarding task (more tasks and state for nothing the drop policy does not alrea
 the session on it); moving relay state out of process for zero-downtime deploys (a larger
 change; the drain plus fast reconnect covers redeploys).
 
+## ADR-091: A lost path is re-dialed and resumed, not torn down
+
+**Status:** Accepted
+
+**Context.** The daemon kept a detached session for four path timeouts (8 s), every path timed out
+after 1 s of silence whatever its kind, and the browser transport closed itself as soon as the
+engine reported `degraded`. A phone that spent ten seconds in the background, a tunnel blip, or a
+relay that stalled for a second on cellular therefore cost a full reconnect: `ReinClient` rebuilt
+the transport, the resume ticket was refused, a fresh Noise handshake ran, `Hello` and the
+subscribe replay ran, and any request in flight failed.
+
+**Decision.**
+
+- **Resume grace 120 s** (`SecureOptions::resume_grace`), counted from the session's last
+  authenticated record as before. Memory stays bounded: one detached session holds at most its
+  retransmit buffer (1024 records / 16 MiB) plus an overflow of 1024 frames / 8 MiB
+  (`max_overflow_*`) that drains in order as acknowledgements free the window, so a busy session
+  keeps its grace; only past that does it close. Every write on a path is bounded by twice the
+  path timeout, so a half-open socket cannot delay a session's release. A device holds
+  at most four detached sessions (`max_detached_per_device`, oldest reclaimed first). An evicted
+  session's application loop is told to stop. The session's command loop owns its end: it stops
+  on close, wakes itself when the grace runs out while detached (no reconnect needed), applies
+  the per-device cap the moment the last path detaches, and leaves the registry, which ends the
+  daemon's frame stream for it. The daemon's own path timeout rises to 5 s, above every client
+  path timeout, so the client decides when a path is dead.
+- **A refused resume says so.** A ticket the daemon no longer honours (unknown session, wrong
+  token) is answered with a new reject reason, `SessionExpired` (wire byte 5), sent only after the
+  handshake authenticated an allowed device. The engine ends the session at once
+  (`SESSION_EXPIRED_REASON`). The browser transport then starts a fresh session in place, without
+  backoff, when nobody saw it open; otherwise it closes with the `sessionExpired` kind, which the
+  client reconnects on at once (ADR-092). An older client reads byte 5 as a generic rejection and
+  drops its ticket, as before. Once a ticket was presented, any reject ends the session (revoked
+  and unsupported keep their words; anything else is an expired session). An older daemon drops
+  the socket after reading the stale `Open`; two such closes end the session the same way, but a
+  close counts only when that path's own `Open` carried the ticket, no other path carries the
+  session, and it is not a relay restart. Ticketless `Open`s that lose the first-connect race and
+  a flapping standby next to a working path therefore never end a session.
+- **Path timeouts by kind:** direct 1.5 s, Tailscale 3 s, relay 4 s (`path_timeout_ms` remains the
+  floor for all three). A socket that closes still fails its path at once. A handshake in flight
+  and a re-dial waiting for its socket are bounded by the 10 s establish timeout.
+- **A path is usable only after its own authenticated `Welcome`.** A re-dialed path whose Noise
+  handshake finished stays probing until the daemon confirms the resume, so an unconfirmed resume
+  never reports online or pulls traffic off a working standby.
+- **Accepted frames are never dropped.** A frame that does not fit the retransmit window waits in
+  an overflow queue (1024 frames / 8 MiB) and enters the window in order as acknowledgements free
+  it; a send beyond that is refused with backpressure.
+- **Re-dial instead of tear down.** Once a session is established, a failed path is re-dialed with
+  `Effect::Redial`: half-jittered backoff from 250 ms to 5 s while no path is usable, to 30 s for a
+  failed standby while another path carries the session (so a better path comes back). The
+  session is `degraded`, not over: `SecureTransport` stays open, `ReinClient` keeps its session,
+  queued frames are retransmitted on the new path, and nothing is replayed. When no path is back
+  within the resume grace the engine ends the session (`RESUME_GRACE_EXPIRED_REASON`) and reports
+  `offline`. Before the first `Welcome` nothing is re-dialed: the caller owns that retry and its
+  status.
+- **`redial_now`** (wasm `redial_now`, `SecureTransport.redialNow()`, native `Client::redial_now`,
+  the optional `Transport.redialNow`) is the hook for wake, foreground and network-change events:
+  every live path is probed and must answer within 1.5 s (or its own timeout, if shorter), and
+  every failed path is re-dialed without waiting for its backoff.
+- **Each relay socket is new, and the LAN never waits for it.** Direct and Tailscale sockets open
+  at once; a relay URL is minted when the relay socket is dialed (the token is refreshed when it
+  expires within 60 s) with a fresh `conn_id`. Mint failures are typed (`RelayMintError`:
+  `signed_out` only for `invalid_grant` / `invalid_token`, otherwise `network`) and a failed mint
+  only fails the relay path, which is re-dialed later. A relay error `peer_offline`,
+  `daemon_offline` or `daemon_missing` for the path's `conn_id` (or with none, from an older relay)
+  fails the relay path at once; any other relay error is informational.
+- **Failures are per path.** A path's named failure (`relayHostOffline`, `relaySignedOut`,
+  `relayUnreachable`) is cleared when its relay socket opens or a session is established, and is
+  reported only for the path that last carried the session, or for a relay-only transport. A
+  standby's trouble is never reported while another path carries the session.
+- **A restarting relay is not a failure.** A relay socket closed with 1012 (`relay_restarting`,
+  ADR-089) is re-dialed after 0–3 s of jitter, not the backoff. If another path carries the
+  session nothing shows (the engine adds the `relay_restarting` detail only when no path is
+  active). With a session and no usable path, the transport stays open, `degraded` with detail
+  `relay_restarting`, and the re-dial resumes it. Before a session exists, if no other path is
+  still dialing, the transport closes with 1012 / `relayRestarting` and the client reconnects soon;
+  the stored resume ticket is kept, because the daemon still holds the session. A native relay connector reports the
+  same with `RelayError::Restarting` (an HTTP 503 `relay_restarting` upgrade); a browser cannot see
+  the upgrade's status, so there it is an ordinary failed socket.
+- **Socket events carry an identity.** Every socket gets an identity from one counter for the
+  transport's life, checked before any event or timer is handled, so a late event from a socket a
+  re-dial or fresh restart replaced can never touch its successor.
+- **Candidates follow the machine.** The running session reconciles its paths with the machine's
+  advertised candidates whenever they change (`refresh()` and `refreshMachines` write the active
+  machine's addresses) and on every re-dial: withdrawn paths leave the engine (`remove_path`), new
+  ones of any kind join it (`add_path`) and are dialed. A fresh restart dials the current
+  candidates too.
+
+Rejected: re-dialing before a session exists (the client's reconnect policy and status own the
+first connection, and the engine cannot tell an unpaired device from a slow one); a resume grace
+of several minutes or unbounded (a detached session pins its retransmit buffer and keeps its
+application loop running); opening a second socket on a path while the old one is suspected dead
+(two Noise channels for one path id would need a path-generation field in the engine; replacing
+the socket is simpler and the session layer already covers the gap).
+
 ## ADR-093: A message is idempotent by a client message id; the client keeps an outbox
 
 **Status:** Accepted

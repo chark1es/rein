@@ -980,7 +980,10 @@ export async function refresh(): Promise<boolean> {
     const device =
       me.devices.find((candidate) => candidate.id === client.device.id) ?? client.device;
     const fresh = machineReadIsFresh(read);
-    if (fresh) noteMachines(machines);
+    if (fresh) {
+      noteMachines(machines);
+      refreshActiveAddresses(machines);
+    }
     patch({
       phase: "signed_in",
       user: me.user,
@@ -1147,6 +1150,7 @@ export async function refreshMachines(): Promise<boolean> {
     // says more; this answer would only take it back.
     if (!machineReadIsFresh(read)) return true;
     noteMachines(machines);
+    refreshActiveAddresses(machines);
     patch({ ...machinesPatch(machines, linked), lastSyncAt: Date.now() });
     leaveSwitchedOffMachine();
     return true;
@@ -1154,6 +1158,27 @@ export async function refreshMachines(): Promise<boolean> {
     // A failed background read keeps the last answer; Settings shows errors.
     return false;
   }
+}
+
+/**
+ * Keeps the addresses of the machine in use current. The transport reads them
+ * again on every re-dial (ADR-091), so a daemon that moved to a new address
+ * is reached without a reconnect. Only the addresses change here: the rest of
+ * the record (key, name, presence) has its own writers.
+ */
+export function refreshActiveAddresses(machines: readonly MachineSummary[]): void {
+  const active = readActiveRemote();
+  if (!active) return;
+  const machine = machines.find((candidate) => candidate.id === active.machineId);
+  if (!machine) return;
+  const next = machine.addresses;
+  if (
+    next.length === active.addresses.length &&
+    next.every((address, index) => address === active.addresses[index])
+  ) {
+    return;
+  }
+  writeActiveRemote({ ...active, addresses: [...next] });
 }
 
 let machineSyncStarted = false;

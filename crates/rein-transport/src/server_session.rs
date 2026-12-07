@@ -374,6 +374,11 @@ impl ServerSession {
         self.layer.enqueue(frame, now_ms)
     }
 
+    /// Whether a frame of `payload_len` bytes fits the retransmit window now.
+    pub fn has_room_for(&self, payload_len: usize) -> bool {
+        self.layer.has_room_for(payload_len)
+    }
+
     /// Records to send on the active path now.
     pub fn sendable(&mut self, now_ms: u64, all: bool) -> Vec<Outgoing> {
         self.layer.sendable(now_ms, 250, all)
