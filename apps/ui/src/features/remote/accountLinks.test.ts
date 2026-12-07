@@ -176,15 +176,14 @@ describe("a computer the account vouches for", () => {
     expect(host.restarts).toBe(2);
   });
 
-  it("a typed code for it connects at once, with no code check", async () => {
+  it("a typed code for it still compares the code: claims are never vouched for", async () => {
     const store = await startApp(fakeRelay());
 
-    expect(await store.pairByCode("ABCD-EFGH")).toBe(true);
+    expect(await store.pairByCode("ABCD-EFGH")).toBe(false);
 
-    expect(store.getRemoteState().sasConfirm).toBeNull();
-    expect(store.getRemoteState().activeMachineId).toBe(ATLAS.id);
-    expect(store.getRemoteState().active?.daemonNoiseKey).toBe(keyHex(0xaa));
-    expect(host.toasts.at(-1)?.title).toBe("Paired with atlas.");
+    expect(store.getRemoteState().sasConfirm?.active.machineId).toBe(ATLAS.id);
+    expect(store.getRemoteState().activeMachineId).toBeNull();
+    expect(host.restarts).toBe(0);
   });
 });
 

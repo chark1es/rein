@@ -189,8 +189,9 @@ choice: a computer is reached over its LAN or tailnet address whenever it can be
    is ready to use: the phone needs no QR code, typed code or code comparison for it (ADR-097),
    because rein-connect links the account's devices and vouches for the computer's key. A computer
    that signs in later appears in the list, and a phone that signs in later can use the computers
-   already there. On an older rein-connect that does not link devices, a computer this phone was
-   never paired with reads **Not paired with this phone**, and tapping it says how to pair: run
+   already there. That needs a computer whose rein version links devices: an older one, or any
+   computer on an older rein-connect that does not link devices, keeps the code check, and one this
+   phone was never paired with reads **Not paired with this phone**, and tapping it says how to pair: run
    `reind pair` on that computer, then scan its QR code or type its code (steps 2 and 3), compare
    the code, and approve the phone on the computer. If rein-connect cannot say whether this phone is paired with a computer, nothing is
    saved: the screen reads **Couldn't check {name}** and offers the same pairing steps and
@@ -215,8 +216,9 @@ pairing and any token as they were. A direct link has one gate, `readDirectLink`
 `lib/platform/mobile.ts`, for cold and warm links, scans and pastes alike, and storing a direct
 pairing takes only the value it returns.
 
-A claim for a computer of the signed-in account (rein-connect marks it `account_trusted`) connects
-at once and goes home, with no code check. Otherwise, a claim opens the code check (`/pairing`) once. Its **Back** only leaves: the code stays pending,
+A claim always opens the code check (`/pairing`) once, even for a computer of the signed-in
+account: a QR or typed code is a pairing, and the host shows its half of the code (ADR-097). Only a
+tap on a computer the account vouches for (`account_trusted`) skips it. Its **Back** only leaves: the code stays pending,
 nothing is revoked, and Add a computer shows **Finish pairing with {name}** with **Compare code**
 and **Not now** (nothing is saved or revoked, and the computer stays unusable; see below). Once
 you confirm the code, the computer is saved and waits for the host's approval; Back still leaves,

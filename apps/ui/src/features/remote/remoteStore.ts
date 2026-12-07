@@ -2356,11 +2356,8 @@ export async function pairMachine(raw: string): Promise<boolean> {
       online: machine.online,
       relay: true,
     };
-    if (machine.account_trusted === true) {
-      // The account vouches for this computer (ADR-097): its host admits
-      // this device at once, so there is no code to compare.
-      return adoptTrustedClaim(active, attempt, client.device.id);
-    }
+    // A claim is never vouched for (ADR-097), even for a computer of this
+    // account: the host shows its half of the code, so both screens compare.
     // The relay only announced this device to the host; the host keeps it
     // pending until a person compares the code. Derive it from the key the QR
     // pinned, not from anything connect could have substituted.
@@ -2379,33 +2376,6 @@ export async function pairMachine(raw: string): Promise<boolean> {
   } finally {
     done();
   }
-}
-
-/**
- * A claim the account vouches for (ADR-097): the host admits this device
- * without a code comparison, so the computer is pinned and used at once.
- * Only the newest claim acts; an older one ends without a word. Resolves
- * true when the computer is now in use.
- */
-function adoptTrustedClaim(active: ActiveRemote, attempt: number, deviceId: string): boolean {
-  if (!isLatestAttempt(attempt)) return false;
-  addVerified(deviceId, active.machineId, active.daemonNoiseKey);
-  const { [active.machineId]: _done, ...openChecks } = remoteStore.getState().codeChecks;
-  writeActiveRemote(active);
-  patch({
-    active,
-    activeMachineId: active.machineId,
-    sasConfirm: null,
-    codeChecks: openChecks,
-    error: null,
-  });
-  restartConnection();
-  pushToast({
-    variant: "success",
-    title: i18n.t("pairing:toasts.paired", { name: active.machineName }),
-  });
-  void refresh();
-  return true;
 }
 
 let claimsBusy = 0;
@@ -2548,10 +2518,7 @@ export async function pairByCode(code: string): Promise<boolean> {
       online: machine.online,
       relay: true,
     };
-    if (machine.account_trusted === true) {
-      // The account vouches for this computer (ADR-097): no code to compare.
-      return adoptTrustedClaim(active, attempt, client.device.id);
-    }
+    // A claim is never vouched for (ADR-097): the code is compared.
     const sas = await client.pairingSas(daemonNoiseKey);
     claimed({ active, method: "code", sas, attempt, deviceId: client.device.id });
     return false;
