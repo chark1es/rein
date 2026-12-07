@@ -15,6 +15,9 @@
 //! tick(now)              probes, retransmits and path selection
 //! send(bytes, binary)    queue an application frame
 //! redialNow(now)         wake: probe live paths, re-dial failed ones at once
+//! addPath(kind, url)     a newly advertised path; returns its index
+//! removePath(index, now) a path the machine no longer advertises
+//! pathRestarting(i, now) the relay closed path i with 1012 (restarting)
 //! close(now)             close the session
 //! ```
 //!
@@ -107,14 +110,8 @@ impl Core {
             .paths
             .into_iter()
             .map(|path| {
-                let kind = match path.kind.as_str() {
-                    "direct" => TransportPathKind::Direct,
-                    "tailscale" => TransportPathKind::Tailscale,
-                    "relay" => TransportPathKind::Relay,
-                    other => return Err(format!("unknown path kind: {other}")),
-                };
                 Ok(engine.add_path(PathSpec {
-                    kind,
+                    kind: parse_kind(&path.kind)?,
                     endpoint: path.endpoint,
                 }))
             })
@@ -234,11 +231,45 @@ impl Core {
         self.apply(effects);
     }
 
+    fn add_path(&mut self, kind: &str, endpoint: &str) -> Result<usize, String> {
+        let id = self.engine.add_path(PathSpec {
+            kind: parse_kind(kind)?,
+            endpoint: endpoint.to_owned(),
+        });
+        self.paths.push(id);
+        Ok(self.paths.len() - 1)
+    }
+
+    fn remove_path(&mut self, index: usize, now: u64) -> Result<(), String> {
+        let path = self.path(index)?;
+        // Packets still queued for the withdrawn path go nowhere.
+        self.pending.retain(|(queued, _)| *queued != index);
+        let effects = self.engine.remove_path(path, now);
+        self.apply(effects);
+        Ok(())
+    }
+
+    fn restarting(&mut self, index: usize, now: u64) -> Result<(), String> {
+        let path = self.path(index)?;
+        let effects = self.engine.on_path_restarting(path, now);
+        self.apply(effects);
+        Ok(())
+    }
+
     fn path(&self, index: usize) -> Result<PathId, String> {
         self.paths
             .get(index)
             .copied()
             .ok_or_else(|| format!("unknown path index {index}"))
+    }
+}
+
+fn parse_kind(kind: &str) -> Result<TransportPathKind, String> {
+    match kind {
+        "direct" => Ok(TransportPathKind::Direct),
+        "tailscale" => Ok(TransportPathKind::Tailscale),
+        "relay" => Ok(TransportPathKind::Relay),
+        other => Err(format!("unknown path kind: {other}")),
     }
 }
 
@@ -497,6 +528,33 @@ impl SecureTransport {
         self.flush();
     }
 
+    /// Adds a path the machine started advertising; returns its index. Open
+    /// its socket and report it through `path_open` / `path_closed`.
+    pub fn add_path(&mut self, kind: &str, endpoint: &str) -> Result<u32, JsError> {
+        let index = self.core.add_path(kind, endpoint).map_err(js_error)?;
+        Ok(index as u32)
+    }
+
+    /// Stops using a path the machine no longer advertises. Close its socket;
+    /// its index is never used again.
+    pub fn remove_path(&mut self, index: u32, now_ms: f64) -> Result<(), JsError> {
+        self.core
+            .remove_path(index as usize, now_ms as u64)
+            .map_err(js_error)?;
+        self.flush();
+        Ok(())
+    }
+
+    /// The relay closed this path because it is restarting (close code 1012).
+    /// It is re-dialed after 0–3 s instead of the usual backoff.
+    pub fn path_restarting(&mut self, index: u32, now_ms: f64) -> Result<(), JsError> {
+        self.core
+            .restarting(index as usize, now_ms as u64)
+            .map_err(js_error)?;
+        self.flush();
+        Ok(())
+    }
+
     /// Closes the session.
     pub fn close(&mut self, now_ms: f64) {
         self.core.close(now_ms as u64);
@@ -727,6 +785,22 @@ mod tests {
         );
         // `redialNow` is accepted at any time and never panics.
         core.redial_now(1_000);
+    }
+
+    #[test]
+    fn paths_can_be_added_and_withdrawn_while_running() {
+        let (mut core, _peer) = established_core();
+        let added = core
+            .add_path("tailscale", "ws://100.64.0.9:47810/secure")
+            .unwrap();
+        assert_eq!(added, 1);
+        core.events.clear();
+        core.remove_path(0, 100).unwrap();
+        let candidates = core.engine.status().candidates;
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].endpoint, "ws://100.64.0.9:47810/secure");
+        assert!(core.add_path("carrier-pigeon", "x").is_err());
+        core.restarting(1, 200).unwrap();
     }
 
     /// Drives a real Noise handshake and asserts the session is established.

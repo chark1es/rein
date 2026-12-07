@@ -9,8 +9,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use rein_protocol::TransportPathKind;
 use rein_protocol::{TransportPathState, TransportSessionState};
 use rein_transport::engine::{
-    Effect, EngineConfig, PathId, PathSpec, RESUME_GRACE_EXPIRED_REASON, SESSION_EXPIRED_REASON,
-    TransportEngine,
+    Effect, EngineConfig, PathId, PathSpec, RELAY_RESTARTING_DETAIL, RESUME_GRACE_EXPIRED_REASON,
+    SESSION_EXPIRED_REASON, TransportEngine,
 };
 use rein_transport::keys::DeviceIdentity;
 use rein_transport::noise::RekeyLimits;
@@ -1028,4 +1028,79 @@ fn once_a_ticket_was_presented_any_reject_ends_the_session() {
         harness.apply(effects, harness.now);
         assert_eq!(harness.closed.as_deref(), Some(expected), "{reject:?}");
     }
+}
+
+#[test]
+fn a_restarting_relay_is_re_dialed_within_three_seconds_without_backoff() {
+    for seed in 0..8u8 {
+        let (client, daemon) = identities();
+        let peer = Peer::new(daemon.clone(), client.public().noise_public);
+        let mut config = config(&client, &daemon, None);
+        config.session_id = [seed + 100; SESSION_ID_LEN];
+        let mut peer = peer;
+        peer.session_id = config.session_id;
+        let mut harness = Harness::start(config, &[TransportPathKind::Relay], peer);
+        harness.establish();
+        let relay = harness.active();
+        // Earlier failures grew the backoff; a restart does not use it.
+        harness.engine.on_path_closed(relay, harness.now);
+        harness.down.insert(relay);
+        harness.advance(harness.now + 20_000);
+        harness.down.remove(&relay);
+        tick_until(&mut harness, 6_000, |h| {
+            h.engine.active_path() == Some(relay)
+        });
+
+        let restarted_at = harness.now;
+        let before = harness.redials.len();
+        let effects = harness.engine.on_path_restarting(relay, harness.now);
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Status(status) if status.detail.as_deref() == Some(RELAY_RESTARTING_DETAIL)
+        )));
+        harness.apply(effects, harness.now);
+        tick_until(&mut harness, 3_100, |h| h.redials.len() > before);
+        let waited = harness.redials[before].0 - restarted_at;
+        assert!(waited <= 3_025, "re-dialed after {waited} ms");
+    }
+}
+
+#[test]
+fn a_withdrawn_path_leaves_selection_and_status() {
+    let (client, daemon) = identities();
+    let peer = Peer::new(daemon.clone(), client.public().noise_public);
+    let mut harness = Harness::start(
+        config(&client, &daemon, None),
+        &[TransportPathKind::Direct, TransportPathKind::Relay],
+        peer,
+    );
+    harness.establish();
+    harness.advance(harness.now + 300);
+    let direct = harness.paths[0];
+    let relay = harness.paths[1];
+    assert_eq!(harness.active(), direct);
+    let effects = harness.engine.remove_path(direct, harness.now);
+    harness.apply(effects, harness.now);
+    assert_eq!(harness.active(), relay, "the session fails over at once");
+    let status = harness.engine.status();
+    assert_eq!(status.candidates.len(), 1);
+    assert!(
+        status
+            .candidates
+            .iter()
+            .all(|path| path.endpoint != "path-0")
+    );
+
+    // A path added later is dialed and used like any other.
+    let added = harness.engine.add_path(PathSpec {
+        kind: TransportPathKind::Tailscale,
+        endpoint: "path-new".into(),
+    });
+    let effects = harness
+        .engine
+        .on_path_open(added, harness.now)
+        .expect("open");
+    harness.apply(effects, harness.now);
+    harness.advance(harness.now + 500);
+    assert_eq!(harness.active(), added);
 }

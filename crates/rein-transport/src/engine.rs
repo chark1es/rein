@@ -193,6 +193,13 @@ pub enum Effect {
 /// session at once (new session id, no ticket) instead of backing off.
 pub const SESSION_EXPIRED_REASON: &str = "session expired";
 
+/// The status detail while a relay path waits to reconnect to a restarting
+/// relay.
+pub const RELAY_RESTARTING_DETAIL: &str = "relay_restarting";
+
+/// The longest wait before re-dialing a restarting relay.
+const RELAY_RESTART_JITTER_MS: u64 = 3_000;
+
 /// The close reason when no path came back within the resume grace.
 pub const RESUME_GRACE_EXPIRED_REASON: &str = "no path came back within the resume grace";
 
@@ -222,6 +229,9 @@ struct PathRuntime {
     wake_deadline: Option<u64>,
     /// `Open` was sent on the current channel and its `Welcome` has not come.
     awaiting_welcome: bool,
+    /// The scheduled re-dial time was asked for (a restarting relay) and is
+    /// not pulled forward by the backoff.
+    redial_pinned: bool,
 }
 
 /// One client transport session across several paths.
@@ -333,6 +343,7 @@ impl TransportEngine {
                 redial_attempts: 0,
                 wake_deadline: None,
                 awaiting_welcome: false,
+                redial_pinned: false,
             },
         );
         id
@@ -464,6 +475,56 @@ impl TransportEngine {
         self.recover(now_ms, &mut effects);
         self.schedule_redials(now_ms, &mut effects);
         self.maybe_emit_status(&mut effects, false, None, true);
+        effects
+    }
+
+    /// The relay closed this path because it is restarting (WebSocket close
+    /// 1012, `relay_restarting`). Like [`Self::on_path_closed`], except that
+    /// the re-dial comes after 0–3 s of jitter instead of the backoff, and
+    /// does not count as a failed attempt: the relay asked to be reconnected
+    /// to soon.
+    pub fn on_path_restarting(&mut self, path: PathId, now_ms: u64) -> Vec<Effect> {
+        let mut effects = self.on_path_closed(path, now_ms);
+        if self.closed {
+            return effects;
+        }
+        let jitter = self.next_random() % (RELAY_RESTART_JITTER_MS + 1);
+        if let Some(runtime) = self.paths.get_mut(&path)
+            && runtime.state == TransportPathState::Failed
+        {
+            // `on_path_closed` may have scheduled a backoff; replace it, and
+            // undo the attempt it counted.
+            if runtime.redial_at.is_some() {
+                runtime.redial_attempts = runtime.redial_attempts.saturating_sub(1);
+            }
+            runtime.redial_at = Some(now_ms + jitter);
+            runtime.redial_pinned = true;
+            runtime.failure = Some(RELAY_RESTARTING_DETAIL.into());
+        }
+        self.maybe_emit_status(&mut effects, false, Some(RELAY_RESTARTING_DETAIL), true);
+        effects
+    }
+
+    /// Stops using a path for good: the machine no longer advertises it. Its
+    /// slot is gone from status and selection; if it carried the session,
+    /// the session fails over (or becomes degraded) as if it had closed.
+    pub fn remove_path(&mut self, path: PathId, now_ms: u64) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        if self.paths.remove(&path).is_none() || self.closed {
+            return effects;
+        }
+        if self
+            .better_candidate
+            .is_some_and(|(candidate, _)| candidate == path)
+        {
+            self.better_candidate = None;
+        }
+        if self.active == Some(path) {
+            self.active = None;
+        }
+        self.recover(now_ms, &mut effects);
+        self.schedule_redials(now_ms, &mut effects);
+        self.maybe_emit_status(&mut effects, false, Some("path withdrawn"), true);
         effects
     }
 
@@ -674,6 +735,7 @@ impl TransportEngine {
                 TransportPathState::Failed if established && runtime.dialing_since.is_none() => {
                     runtime.redial_attempts = 0;
                     runtime.redial_at = Some(now_ms);
+                    runtime.redial_pinned = false;
                 }
                 _ => {}
             }
@@ -1134,6 +1196,7 @@ impl TransportEngine {
             }
             let delay = backoff_delay(initial, cap, runtime.redial_attempts, jitter);
             let at = match runtime.redial_at {
+                Some(at) if runtime.redial_pinned => at,
                 // Losing the last path pulls a slow standby re-dial forward.
                 Some(at) => at.min(now_ms + delay),
                 None => {
@@ -1144,6 +1207,7 @@ impl TransportEngine {
             runtime.redial_at = Some(at);
             if at <= now_ms {
                 runtime.redial_at = None;
+                runtime.redial_pinned = false;
                 runtime.dialing_since = Some(now_ms);
                 runtime.state = TransportPathState::Probing;
                 runtime.failure = None;
