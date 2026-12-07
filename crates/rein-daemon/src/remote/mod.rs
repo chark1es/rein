@@ -125,6 +125,9 @@ pub async fn run_grant_expiry(
                 .to_std()
                 .unwrap_or_default()
                 .min(EXPIRY_TICK)
+                // A grant lapses only once the clock is past its time; at the
+                // exact boundary a zero wait would spin until the clock moves.
+                .max(std::time::Duration::from_millis(1))
         });
         tokio::select! {
             () = tokio::time::sleep(wait) => {}

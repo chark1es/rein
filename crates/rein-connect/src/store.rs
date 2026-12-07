@@ -1600,15 +1600,26 @@ impl Store {
     /// Marks the machines `device_id` is account-linked to for a fresh list,
     /// after a change to its sessions committed (ADR-097): each list says
     /// when the link lapses, which a new, rotated or revoked session moves.
-    async fn relist_account_links_of(&self, device_id: Uuid) -> Result<()> {
-        let machines: Vec<Uuid> = sqlx::query_scalar(
+    ///
+    /// Best effort: it runs after the session change committed, so a failed
+    /// read must not turn a sign-in or rotation that succeeded into an error.
+    /// The daemon keeps the expiry it was last told, and the next rotation,
+    /// relist or sweep brings it up to date.
+    async fn relist_account_links_of(&self, device_id: Uuid) {
+        let machines: std::result::Result<Vec<Uuid>, sqlx::Error> = sqlx::query_scalar(
             "SELECT machine_id FROM machine_devices WHERE device_id = $1 AND origin = 'account'",
         )
         .bind(device_id)
         .fetch_all(&self.pool)
-        .await?;
-        self.relinked.mark(machines);
-        Ok(())
+        .await;
+        match machines {
+            Ok(machines) => self.relinked.mark(machines),
+            Err(error) => tracing::warn!(
+                device = %device_id,
+                %error,
+                "could not list the computers to tell about a session change"
+            ),
+        }
     }
 
     /// Lists the live client devices paired with a machine.
@@ -2302,7 +2313,7 @@ impl Store {
         tx.commit().await?;
         self.relinked.mark(relinked);
         // A new session can move the expiry the daemons were told.
-        self.relist_account_links_of(device_id).await?;
+        self.relist_account_links_of(device_id).await;
         let access_token = issue_access_token(
             keystore,
             &user_id.to_string(),
@@ -2448,7 +2459,7 @@ impl Store {
                 // its account links go, and their daemons are told. If
                 // another session keeps them, their expiry may move.
                 self.reconcile_account_links(current.user_id).await?;
-                self.relist_account_links_of(current.device_id).await?;
+                self.relist_account_links_of(current.device_id).await;
                 return Err(AppError::unauthorized(
                     "refresh_reused",
                     "refresh token reuse revoked the session family",
@@ -2507,7 +2518,7 @@ impl Store {
         tx.commit().await?;
         // The rotated session lasts longer: the daemons this device reaches
         // through its account are told the later expiry.
-        self.relist_account_links_of(successor.device_id).await?;
+        self.relist_account_links_of(successor.device_id).await;
         Ok(IssuedSession {
             tokens: ConnectSessionTokens {
                 access_token,
@@ -2535,7 +2546,7 @@ impl Store {
         if let Some((user_id, device_id)) = revoked.first() {
             self.reconcile_account_links(*user_id).await?;
             // Another session may keep the links, with an earlier expiry.
-            self.relist_account_links_of(*device_id).await?;
+            self.relist_account_links_of(*device_id).await;
         }
         Ok(())
     }
