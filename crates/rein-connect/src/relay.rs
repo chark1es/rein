@@ -229,6 +229,42 @@ impl PeerTable {
     }
 }
 
+/// `last_seen_at` refreshes waiting to be written, the latest per daemon.
+///
+/// A daemon socket's read loop never awaits the database: it leaves its
+/// heartbeat here and one background writer per hub writes them. The map has
+/// at most one entry per daemon, so it is bounded by the connected daemons.
+#[derive(Debug, Default)]
+struct HeartbeatQueue {
+    pending: std::sync::Mutex<HashMap<Uuid, DateTime<Utc>>>,
+    wake: Notify,
+    started: std::sync::atomic::AtomicBool,
+    written: AtomicU64,
+}
+
+impl HeartbeatQueue {
+    fn take(&self) -> Vec<(Uuid, DateTime<Utc>)> {
+        self.pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .drain()
+            .collect()
+    }
+}
+
+/// Writes queued heartbeats for as long as the process runs.
+async fn write_heartbeats(queue: Arc<HeartbeatQueue>, store: crate::store::Store) {
+    loop {
+        queue.wake.notified().await;
+        for (device_id, at) in queue.take() {
+            if let Err(error) = store.touch_presence(device_id, at).await {
+                tracing::debug!(%device_id, code = %error.body().code, "presence heartbeat not written");
+            }
+            queue.written.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Counts one open socket for the drain; dropping it uncounts.
 pub struct SocketGuard(Arc<watch::Sender<usize>>);
 
@@ -273,8 +309,10 @@ pub struct RelayHub {
     greeted_now: Notify,
     /// Data frames dropped because their target was too slow.
     dropped: AtomicU64,
-    /// How many `last_seen_at` heartbeats connected daemons have written.
+    /// How many `last_seen_at` heartbeats connected daemons have queued.
     heartbeats: AtomicU64,
+    /// Heartbeats waiting for the background writer.
+    heartbeat_queue: Arc<HeartbeatQueue>,
     /// Becomes true once the relay starts shutting down.
     shutdown: watch::Sender<bool>,
     /// How many socket tasks are still running, for the drain.
@@ -293,6 +331,7 @@ impl Default for RelayHub {
             greeted_now: Notify::new(),
             dropped: AtomicU64::new(0),
             heartbeats: AtomicU64::new(0),
+            heartbeat_queue: Arc::default(),
             shutdown: watch::Sender::new(false),
             sockets: Arc::new(watch::Sender::new(0)),
         }
@@ -884,9 +923,36 @@ impl RelayHub {
         self.dropped.load(Ordering::Relaxed)
     }
 
-    /// How many `last_seen_at` heartbeats connected daemons have written.
+    /// How many `last_seen_at` heartbeats connected daemons have queued.
     pub fn heartbeats(&self) -> u64 {
         self.heartbeats.load(Ordering::Relaxed)
+    }
+
+    /// How many queued heartbeats the background writer has finished.
+    pub fn heartbeats_written(&self) -> u64 {
+        self.heartbeat_queue.written.load(Ordering::Relaxed)
+    }
+
+    /// Leaves a daemon's `last_seen_at` refresh for the background writer,
+    /// which it starts on first use. Never waits: a later heartbeat for the
+    /// same daemon replaces one that is still waiting.
+    pub fn queue_heartbeat(&self, store: &crate::store::Store, device_id: Uuid, at: DateTime<Utc>) {
+        self.heartbeats.fetch_add(1, Ordering::Relaxed);
+        let queue = &self.heartbeat_queue;
+        {
+            let mut pending = queue
+                .pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let latest = pending.entry(device_id).or_insert(at);
+            if at > *latest {
+                *latest = at;
+            }
+        }
+        if !queue.started.swap(true, Ordering::SeqCst) {
+            tokio::spawn(write_heartbeats(Arc::clone(queue), store.clone()));
+        }
+        queue.wake.notify_one();
     }
 
     async fn sender(&self, connection: Uuid) -> Option<PeerSender> {
@@ -1823,12 +1889,12 @@ where
                     .await;
             }
             Inbound::Heartbeat => {
+                // Queued, never awaited: a slow database must not hold up
+                // this socket's sessions.
                 if is_daemon && state.relay.owns_presence(device.id, generation).await {
-                    state.relay.heartbeats.fetch_add(1, Ordering::Relaxed);
-                    let _ = state
-                        .store
-                        .touch_presence(device.id, reader.last_inbound_at())
-                        .await;
+                    state
+                        .relay
+                        .queue_heartbeat(&state.store, device.id, reader.last_inbound_at());
                 }
             }
             Inbound::End(end) => break end,
@@ -2285,9 +2351,23 @@ mod tests {
     }
 
     fn inert_state_with(tweak: impl FnOnce(&mut Config)) -> AppState {
+        inert_state_on(
+            "postgres://inert:inert@127.0.0.1:1/rein",
+            Duration::from_millis(50),
+            tweak,
+        )
+    }
+
+    /// An `AppState` whose pool dials `database_url` and gives up on a
+    /// connection after `acquire_timeout`.
+    fn inert_state_on(
+        database_url: &str,
+        acquire_timeout: Duration,
+        tweak: impl FnOnce(&mut Config),
+    ) -> AppState {
         let mut config = Config {
             public_base_url: "http://localhost:8787".to_string(),
-            database_url: "postgres://inert:inert@127.0.0.1:1/rein".to_string(),
+            database_url: database_url.to_string(),
             kek: b64(&random_bytes(32)),
             signing_key: Some(b64(&random_bytes(32))),
             allow_insecure: true,
@@ -2297,7 +2377,7 @@ mod tests {
         let config = Arc::new(config);
         let pool = PgPoolOptions::new()
             .max_connections(1)
-            .acquire_timeout(Duration::from_millis(50))
+            .acquire_timeout(acquire_timeout)
             .connect_lazy(&config.database_url)
             .expect("a well-formed lazy pool URL");
         let store = Store::from_pool(pool);
@@ -4544,5 +4624,95 @@ mod tests {
         assert_eq!(end, SocketEnd::Released);
         let messages: Vec<Message> = std::iter::from_fn(|| written.try_recv().ok()).collect();
         assert_eq!(messages, [Message::Close(None)]);
+    }
+
+    /// Sends a relay ping frame on a fake socket and waits for its echo.
+    async fn echo(socket: &mut FakeSocket, tag: &str) {
+        let frame = RelayFrame {
+            conn_id: tag.to_owned(),
+            kind: RelayFrameKind::Ping,
+            payload: tag.as_bytes().to_vec(),
+        };
+        socket
+            .inbound
+            .unbounded_send(Ok(Message::Text(
+                serde_json::to_string(&frame).unwrap().into(),
+            )))
+            .unwrap();
+        loop {
+            let Message::Text(text) = socket.outbound.next().await.expect("socket open") else {
+                continue;
+            };
+            if let Ok(RelayServerEvent::Frame { frame }) =
+                serde_json::from_str::<RelayServerEvent>(text.as_str())
+                && frame.kind == RelayFrameKind::Ping
+                && frame.conn_id == tag
+            {
+                return;
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_blocked_database_never_holds_up_a_daemons_sessions() {
+        // A database that accepts connections and never answers: every query
+        // waits out the pool's 10 s acquire timeout.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "postgres://inert:inert@{}/rein",
+            silent.local_addr().unwrap()
+        );
+        let state = inert_state_on(&url, Duration::from_secs(10), |_| {});
+        let daemon = authed("daemon");
+        let device = daemon.device.id;
+        let (mut socket, task) = spawn_peer(&state, daemon);
+        connection_of(&state.relay, device).await;
+        // The first echo comes once start-up is done and the reader runs.
+        echo(&mut socket, "ready").await;
+
+        // Keep the socket alive until its first heartbeat is queued.
+        while state.relay.heartbeats() == 0 {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            socket
+                .inbound
+                .unbounded_send(Ok(Message::Pong(Default::default())))
+                .unwrap();
+        }
+        // The writer is now stuck on the silent database, and the socket
+        // still answers at once.
+        let started = Instant::now();
+        echo(&mut socket, "after-heartbeat").await;
+        assert_eq!(
+            started.elapsed(),
+            Duration::ZERO,
+            "the read loop waited on the database"
+        );
+        assert_eq!(
+            state.relay.heartbeats_written(),
+            0,
+            "the heartbeat was written already, so nothing was blocked"
+        );
+        drop(socket);
+        task.await.unwrap();
+        drop(silent);
+    }
+
+    #[tokio::test]
+    async fn heartbeats_for_one_daemon_coalesce_to_the_latest() {
+        let state = inert_state();
+        let device = Uuid::now_v7();
+        let at = |secs: i64| DateTime::<Utc>::from_timestamp(1_800_000_000 + secs, 0).unwrap();
+        // Queued without a writer having run yet: only the latest survives.
+        {
+            let queue = &state.relay.heartbeat_queue;
+            queue
+                .started
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        state.relay.queue_heartbeat(&state.store, device, at(60));
+        state.relay.queue_heartbeat(&state.store, device, at(30));
+        state.relay.queue_heartbeat(&state.store, device, at(120));
+        assert_eq!(state.relay.heartbeats(), 3);
+        assert_eq!(state.relay.heartbeat_queue.take(), [(device, at(120))]);
     }
 }
