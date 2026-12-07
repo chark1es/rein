@@ -30,7 +30,7 @@ import type {
   ProviderInfo,
 } from "@/gen";
 import { MOCK_ALLOWED, readBootConfig } from "@/lib/client/config";
-import { rotateDeviceIdentity } from "@/lib/client/secure";
+import { forgetMachineSessions, rotateDeviceIdentity } from "@/lib/client/secure";
 import {
   hostEnabled,
   machineEnabled,
@@ -1517,8 +1517,12 @@ export async function signOut(): Promise<void> {
   await clearCredentials();
 }
 
-/** Forgets the connect session and the active machine, and returns to local. */
+/**
+ * Forgets the connect session, the active machine and every machine's resume
+ * tickets (the app's own and the side sessions'), and returns to local.
+ */
 function endLocalSession(): void {
+  forgetMachineSessions(knownMachineIds());
   resetConnectSession();
   clearActiveRemote();
   resetSwitchGate();

@@ -5420,7 +5420,12 @@ update says so beside the version for a few seconds and never hides a later **Up
 
 Every update runs on a client of its own, the machine in use included, which follows the machine
 through its restart and closes when the run ends: switching machines meanwhile neither stops it
-nor hands it another machine's handshake. This desktop app's own machine is the one its loopback
+nor hands it another machine's handshake. Probes and updates keep their resume tickets apart from
+the app's own session to the same machine, under `rein.secure.session.<machineId>.probe` and
+`rein.secure.session.<machineId>.update` beside `rein.secure.session.<machineId>`. All three go
+together: when connect revokes this device and its identity is replaced, and when the person signs
+out or deletes the account. (A direct pairing's ticket, the bare `rein.secure.session`, has no side
+sessions: they are opened only to machines on the account.) This desktop app's own machine is the one its loopback
 daemon names (asked over the socket and token the shell gave the page, whatever machine is on
 screen); it is never a target from here, because its update is this app's update. Until that
 daemon has answered in this page, the desktop app updates no machine at all: every row says "not

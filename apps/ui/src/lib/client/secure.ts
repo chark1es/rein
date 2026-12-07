@@ -905,6 +905,39 @@ export function remoteSessionKey(machineId: string): string {
 }
 
 /**
+ * The short-lived sessions this device opens to a machine beside the app's
+ * own (ADR-089): a probe of its version, and an update it follows.
+ */
+export const SIDE_SESSION_PURPOSES = ["probe", "update"] as const;
+export type SideSessionPurpose = (typeof SIDE_SESSION_PURPOSES)[number];
+
+/**
+ * Where a side session keeps its resume ticket: apart from the app's own
+ * session to the same machine, which resuming it would take over.
+ */
+export function sideSessionKey(machineId: string, purpose: SideSessionPurpose): string {
+  return `${remoteSessionKey(machineId)}.${purpose}`;
+}
+
+/** Every resume ticket this device keeps for a connect machine. */
+export function machineSessionKeys(machineId: string): string[] {
+  return [
+    remoteSessionKey(machineId),
+    ...SIDE_SESSION_PURPOSES.map((purpose) => sideSessionKey(machineId, purpose)),
+  ];
+}
+
+/**
+ * Forgets every resume ticket of `machineIds`, side sessions included, when
+ * the identity they were issued to or the account that reached them goes.
+ */
+export function forgetMachineSessions(machineIds: readonly string[]): void {
+  for (const machineId of machineIds) {
+    for (const key of machineSessionKeys(machineId)) forgetSecret(key);
+  }
+}
+
+/**
  * Replaces this device's identity after rein-connect revoked it.
  *
  * Connect refuses a revoked proof key for good, and every daemon that knew
@@ -913,8 +946,8 @@ export function remoteSessionKey(machineId: string): string {
  *
  * Resume tickets are cleared: each was issued to a session bound to the old
  * Noise key and cannot resume under the new one. `machineIds` names the
- * connect machines whose tickets to drop; a ticket missed here still clears
- * itself after one failed resume.
+ * connect machines whose tickets to drop, the side sessions' included; a
+ * ticket missed here still clears itself after one failed resume.
  *
  * The direct pairing pin and a pending pairing are kept. The pin names the
  * daemon (address, key, relay), not this device, so it still tells boot which
@@ -929,7 +962,7 @@ export function rotateDeviceIdentity(machineIds: readonly string[] = []): Promis
     const identity = generate_identity();
     await setSecret(IDENTITY_KEY, identity);
     forgetSecret(SESSION_KEY);
-    for (const machineId of machineIds) forgetSecret(remoteSessionKey(machineId));
+    forgetMachineSessions(machineIds);
     return identity;
   });
 }

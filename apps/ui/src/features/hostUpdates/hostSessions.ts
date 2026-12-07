@@ -14,7 +14,7 @@ import { mintRelayUrlFor } from "@/features/remote/session";
 import { machineAdmitted } from "@/features/remote/switchGate";
 import type { ClientRequest, HostUpdateEvent } from "@/gen";
 import { ReinClient, type ResponseOf } from "@/lib/client/client";
-import { remoteSessionKey, SecureTransport } from "@/lib/client/secure";
+import { SecureTransport, type SideSessionPurpose, sideSessionKey } from "@/lib/client/secure";
 import type { ConnectionSnapshot, ReadyInfo } from "@/lib/client/types";
 
 /** One machine's daemon, while this app asks it something. */
@@ -33,7 +33,7 @@ export interface HostSession {
 }
 
 /** What a session is for; each keeps its own resumable session. */
-export type SessionPurpose = "probe" | "update";
+export type SessionPurpose = SideSessionPurpose;
 
 /** Opens sessions; the mock account swaps in its own. */
 export interface HostSessionOpener {
@@ -70,14 +70,6 @@ export function clientSession(client: ReinClient): HostSession {
       client.stop();
     },
   };
-}
-
-/**
- * Where a side session keeps its resume ticket: apart from the app's own
- * session to the same machine, which resuming it would take over.
- */
-export function sideSessionKey(machineId: string, purpose: SessionPurpose): string {
-  return `${remoteSessionKey(machineId)}.${purpose}`;
 }
 
 /** Real machines: a new encrypted client per session. */
