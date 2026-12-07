@@ -5,7 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 /**
  * The hosted web app (ADR-098) never runs the demo in its own document: the
  * switch sends the page to the relay's sandboxed `/demo/` and writes nothing,
- * and a demo record an earlier build left behind is put away, never run.
+ * and a demo record an earlier build left behind is removed, never run, and
+ * never restored over what the app saved since.
  */
 
 const DEMO_KEY = "rein.demo";
@@ -74,7 +75,7 @@ describe("the demo switch in the hosted web app", () => {
     expect(demo.isDemoMode()).toBe(false);
   });
 
-  it("puts back the real storage under a demo an earlier build ran, without running it", async () => {
+  it("removes a demo record an earlier build ran, with its snapshot, and keeps what the app has now", async () => {
     vi.stubEnv("VITE_REIN_WEB_HOSTED", "1");
     const demo = await loadDemo();
     for (const phase of ["active", "exiting"]) {
@@ -83,21 +84,30 @@ describe("the demo switch in the hosted web app", () => {
         DEMO_KEY,
         JSON.stringify({
           phase,
-          previousConnectUrl: null,
-          snapshot: { "rein.theme": "dark", "rein.remote.active": '{"machineId":"real"}' },
+          previousConnectUrl: "https://relay.example",
+          snapshot: { "rein.theme": "dark", "rein.remote.active": '{"machineId":"old"}' },
         }),
       );
-      // What the demo wrote over the real session.
+      // What the real app saved after that record was left: a newer value
+      // for a key in the snapshot, and a key the snapshot never had.
       localStorage.setItem("rein.theme", "light");
-      localStorage.setItem("rein.demo.only", "1");
+      localStorage.setItem("rein.remote.active", '{"machineId":"new"}');
+      localStorage.setItem("rein.sidebar.width", "312");
       expect(demo.isDemoMode(), phase).toBe(false);
 
       demo.settleDemoStorage();
       expect(demo.isDemoMode(), phase).toBe(false);
       expect(localStorage.getItem(DEMO_KEY), phase).toBeNull();
-      expect(localStorage.getItem("rein.theme"), phase).toBe("dark");
-      expect(localStorage.getItem("rein.remote.active"), phase).toBe('{"machineId":"real"}');
-      expect(localStorage.getItem("rein.demo.only"), phase).toBeNull();
+      expect(localStorage.getItem("rein.theme"), phase).toBe("light");
+      expect(localStorage.getItem("rein.remote.active"), phase).toBe('{"machineId":"new"}');
+      expect(localStorage.getItem("rein.sidebar.width"), phase).toBe("312");
+      expect(Object.keys(localStorage).sort(), phase).toEqual([
+        "rein.remote.active",
+        "rein.sidebar.width",
+        "rein.theme",
+      ]);
+      // No relay from the old record comes back either.
+      expect(demo.takeDemoReturnUrl(), phase).toBeNull();
     }
   });
 

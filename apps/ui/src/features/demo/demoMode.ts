@@ -138,16 +138,16 @@ export function isDemoMode(): boolean {
  * and leave the earlier relay URL for the sign-in form to show.
  *
  * The hosted app (ADR-098) has no demo to enter or keep: a record an earlier
- * build left is put away without ever activating it. A switch that never
- * started is dropped; a demo that ran gets the real storage it snapshotted
- * back, so nothing it wrote stays.
+ * build left, in any phase, is removed with its snapshot and never
+ * activated. Nothing else changes: the snapshot is older than whatever the
+ * real app saved since, so putting it back (or clearing storage first) could
+ * only lose newer settings.
  */
 export function settleDemoStorage(): void {
   const record = readRecord();
   if (!record) return;
   if (isHostedWeb()) {
-    if (record.phase === "entering") removeRecord();
-    else restoreSnapshot(record);
+    removeRecord();
     return;
   }
   if (record.phase === "active") return;

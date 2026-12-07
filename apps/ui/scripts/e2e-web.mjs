@@ -24,7 +24,8 @@
  *   landing page;
  * - the app's demo switch (`/app/?connect=demo.example.com`) lands on the
  *   sandboxed `/demo/`, and `/app/` is still the real app afterwards, even
- *   with a stale demo record in its storage;
+ *   with a stale demo record in its storage, whose old snapshot never
+ *   overwrites newer settings;
  * - a `?connect=` that is no http(s) relay still boots, and one for another
  *   relay says where to go, on whatever screen it opened;
  * - a fresh tab opened with a `?pair=` whose only path is a plain `ws://`
@@ -663,27 +664,36 @@ try {
       .catch(() => false),
     "the app boots to No computer connected after the demo switch",
   );
-  // A demo record an earlier build left in the app's storage is put away.
-  await switched.evaluate(() =>
+  // A demo record an earlier build left in the app's storage is removed,
+  // and its older snapshot never overwrites what the app saved since (fix r3).
+  await switched.evaluate(() => {
     window.localStorage.setItem(
       "rein.demo",
       JSON.stringify({
         phase: "active",
         previousConnectUrl: null,
-        snapshot: { "rein.e2e": "app" },
+        snapshot: { "rein.e2e": "old" },
       }),
-    ),
-  );
+    );
+    window.localStorage.setItem("rein.e2e", "app");
+    window.localStorage.setItem("rein.e2e.newer", "kept");
+  });
   await switched.reload();
   await switched.waitForSelector("#root > *", { timeout: 30_000 });
   const stale = await switched.evaluate(() => [
     window.localStorage.getItem("rein.demo"),
     window.localStorage.getItem("rein.e2e"),
     document.querySelector("[data-testid='demo-banner']") !== null,
+    window.localStorage.getItem("rein.e2e.newer"),
   ]);
   check(
-    stale[0] === null && stale[1] === "app" && stale[2] === false,
+    stale[0] === null && stale[2] === false,
     "a stale demo record never runs the demo in the app",
+    JSON.stringify(stale),
+  );
+  check(
+    stale[1] === "app" && stale[3] === "kept",
+    "a stale demo record's snapshot never overwrites newer settings",
     JSON.stringify(stale),
   );
   await switched.close();

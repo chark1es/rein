@@ -6388,8 +6388,9 @@ internals. Then:
   relay, ADR-069) snapshots this origin's storage and runs mock data in the same document. The
   hosted app holds real credentials, so there the switch, from `?connect=` or a pairing link,
   sends the top-level page to the relay's sandboxed `/demo/` and writes nothing. A demo record an
-  earlier build left in the app's storage is put away at start-up without running it: a switch
-  that never started is dropped, and a demo that ran gets the snapshot it took put back. A restart
+  earlier build left in the app's storage is removed at start-up, with its snapshot, without
+  running it. Nothing else changes: storage isn't cleared and the snapshot isn't put back, since
+  it is older than whatever the real app saved since. A restart
   into or out of the demo stays inside the build's base (`withBase("/")`), so `/demo/` restarts
   into itself.
 - There is no local daemon, as on the phone (`hasLocalDaemon()`). With no computer picked the app
