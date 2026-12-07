@@ -57,7 +57,11 @@ import {
   pushToast,
   restartConnection,
 } from "@/lib/store/appStore";
-import { forgetRemovedMachines, forgetSavedThreads } from "@/lib/store/cache/instance";
+import {
+  forgetRemovedMachines,
+  forgetSavedTarget,
+  forgetSavedThreads,
+} from "@/lib/store/cache/instance";
 import {
   type ActiveRemote,
   clearActiveRemote,
@@ -1523,8 +1527,6 @@ export async function signOut(): Promise<void> {
   const client = currentConnectClient();
   // Stop phone alerts before the tokens that authorise the removal are gone.
   deregisterDeviceAlertsOnSignOut();
-  // Saved threads belong to the account: none stay readable after leaving it.
-  void forgetSavedThreads();
   endLocalSession();
   if (client) {
     // Best effort: revoke the session on the relay with a short deadline, but
@@ -1536,6 +1538,9 @@ export async function signOut(): Promise<void> {
 
 /** Forgets the connect session and the active machine, and returns to local. */
 function endLocalSession(): void {
+  // Saved threads belong to the account: none stay readable after leaving it,
+  // whether by signing out or by deleting the account (ADR-094).
+  void forgetSavedThreads();
   resetConnectSession();
   clearActiveRemote();
   resetSwitchGate();
@@ -1927,6 +1932,9 @@ export async function activateMachine(machineId: string): Promise<boolean> {
 
 /** Stops using the remote machine and returns to whatever local session exists. */
 export function forgetMachine(): void {
+  // A computer the person leaves takes its saved threads with it (ADR-094).
+  const machineId = readActiveRemote()?.machineId;
+  if (machineId) void forgetSavedTarget(`machine:${machineId}`);
   clearActiveRemote();
   patch({ active: null, activeMachineId: null });
   restartConnection();

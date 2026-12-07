@@ -20,7 +20,7 @@
  */
 
 import { isDemoMode } from "@/features/demo/demoMode";
-import { forgetDirectPairing } from "@/lib/client/secure";
+import { forgetDirectPairing, pinnedDaemonKey } from "@/lib/client/secure";
 import { i18n } from "@/lib/i18n";
 import { isAppProtocol } from "@/lib/legacy";
 import { commitPairing, normaliseDaemon, readDirectLink } from "@/lib/platform/mobile";
@@ -29,6 +29,7 @@ import { DEV_CONNECT } from "@/lib/platform/phoneStart";
 import { setSecret } from "@/lib/platform/secrets";
 import { replaceRoute } from "@/lib/router";
 import { navigate, pushToast } from "@/lib/store/appStore";
+import { forgetSavedTarget } from "@/lib/store/cache/instance";
 import { formatShortCode, isCompleteShortCode } from "./pairingScopes";
 import { forgetMachine, pairByCode, pairMachine, parseConnectPairing } from "./remoteStore";
 
@@ -118,6 +119,9 @@ function refuseInDemo(): void {
 export async function adoptDirectPairing(raw: string): Promise<void> {
   refuseInDemo();
   const link = await readDirectLink(raw);
+  // The pairing it replaces takes its saved threads with it (ADR-094).
+  const replaced = pinnedDaemonKey();
+  if (replaced !== null) await forgetSavedTarget(`paired:${replaced}`);
   await setSecret(DIRECT_PAIRING_KEY, link.raw);
   // Clears the machine in use and rebuilds the client, which now reads the
   // stored pairing and selects Noise.
