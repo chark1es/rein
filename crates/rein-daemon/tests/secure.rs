@@ -3049,3 +3049,105 @@ async fn saving_memory_settings_answers_with_the_devices_own_reach() {
     client.close().await;
     daemon.stop().await;
 }
+
+/// A device signed in to the computer's account, as the relay lists it.
+fn account_device(id: &str, identity: &DeviceIdentity) -> rein_protocol::ConnectDevice {
+    use base64::Engine as _;
+    rein_protocol::ConnectDevice {
+        id: id.into(),
+        kind: rein_protocol::ConnectDeviceKind::Mobile,
+        name: "Phone".into(),
+        machine_id: None,
+        proof_public_key: String::new(),
+        noise_static_public_key: Some(
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(identity.public().noise_public),
+        ),
+        platform: Some("android".into()),
+        created_at: chrono::Utc::now(),
+        last_seen: None,
+        revoked_at: None,
+        scopes: PairScope::DEFAULT.to_vec(),
+        account_trusted: true,
+    }
+}
+
+/// A phone paired over the LAN that also signs in to the account holds both
+/// grants on one key. Signing the account out drops one grant; the session
+/// stays up when the LAN pairing still allows everything it could do.
+#[tokio::test]
+async fn signing_the_account_out_keeps_a_lan_session_its_pairing_covers() {
+    let phone = device_identity();
+    let key = phone.public().noise_public;
+    let service = Arc::new(secure(SecureOptions::new(device_identity())));
+    let devices = Arc::new(DeviceRegistry::in_memory());
+    devices
+        .insert_direct(key, PairScope::DEFAULT.to_vec())
+        .expect("persist");
+    service.allow(key);
+    let daemon = boot_with(Arc::clone(&service), Arc::clone(&devices)).await;
+    rein_daemon::remote::apply_connect_snapshot(
+        &service,
+        &devices,
+        &[account_device("phone", &phone)],
+    );
+
+    let mut client = SecureClient::connect(&daemon, phone.clone(), None).await;
+    client.hello().await;
+    assert_eq!(service.session_count(), 1);
+
+    // The account signs out: its snapshot no longer lists the phone.
+    rein_daemon::remote::apply_connect_snapshot(&service, &devices, &[]);
+    assert_eq!(
+        service.session_count(),
+        1,
+        "the LAN pairing still allows everything the session could do"
+    );
+    assert_eq!(
+        devices.scopes_for_key(&key),
+        Some(PairScope::normalize(PairScope::DEFAULT.to_vec()))
+    );
+    client
+        .request(ClientRequest::ListHosts)
+        .await
+        .expect("the same session is still served");
+    client.close().await;
+    daemon.stop().await;
+}
+
+/// The same, but the LAN pairing is view-only: the session could do more
+/// than what is left, so it ends, and the phone reconnects with `view`.
+#[tokio::test]
+async fn signing_the_account_out_restarts_a_session_its_pairing_narrows() {
+    let phone = device_identity();
+    let key = phone.public().noise_public;
+    let service = Arc::new(secure(SecureOptions::new(device_identity())));
+    let devices = Arc::new(DeviceRegistry::in_memory());
+    devices
+        .insert_direct(key, vec![PairScope::View])
+        .expect("persist");
+    service.allow(key);
+    let daemon = boot_with(Arc::clone(&service), Arc::clone(&devices)).await;
+    rein_daemon::remote::apply_connect_snapshot(
+        &service,
+        &devices,
+        &[account_device("phone", &phone)],
+    );
+    let mut client = SecureClient::connect_in(&daemon, phone.clone(), None, 41).await;
+    client.hello().await;
+    assert_eq!(service.session_count(), 1);
+
+    rein_daemon::remote::apply_connect_snapshot(&service, &devices, &[]);
+    assert_eq!(service.session_count(), 0, "the narrowed session ended");
+    assert!(service.is_allowed(&key), "the LAN pairing still admits it");
+    client.close().await;
+
+    let mut again = SecureClient::connect_in(&daemon, phone, None, 42).await;
+    again.hello().await;
+    again
+        .request(ClientRequest::ListHosts)
+        .await
+        .expect("view is left");
+    assert_eq!(devices.scopes_for_key(&key), Some(vec![PairScope::View]));
+    again.close().await;
+    daemon.stop().await;
+}

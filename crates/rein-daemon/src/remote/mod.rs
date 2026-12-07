@@ -30,22 +30,55 @@ pub use network::{advertised_addresses, local_ipv4};
 pub use pairing::{DirectPairingFile, render_qr};
 pub use peer_relay::PeerRelayConnector;
 pub use registry::{Authorization, ConnectEntry, DeviceRegistry, DirectGrant, Provenance, Role};
-pub use relay::{RelayDialer, run_relay};
+pub use relay::{RelayDialer, apply_snapshot as apply_connect_snapshot, run_relay};
 pub use sign_in::{ConnectSignIn, SignInRequest};
 pub use tailscale::TailscaleMode;
 
-/// Ends the live sessions of a key that lost a grant, then admits it again
-/// when another grant keeps it admitted: a direct pairing held next to a
-/// connect grant survives that grant's removal, and the other way round. The
-/// sessions restart with the scopes that are left.
-pub fn settle_dropped_grant(
+/// What some keys could do before a registry change: each key with its
+/// effective scopes, or `None` when it was not admitted. Taken with
+/// [`DeviceRegistry::grants_before`] and handed to [`settle_grants`].
+pub type GrantsBefore = Vec<([u8; KEY_LEN], Option<Vec<rein_protocol::PairScope>>)>;
+
+/// Brings the transport in line with the registry after a change to `before`'s
+/// keys: a grant added, dropped, narrowed, expired or left pending.
+///
+/// Scopes are read from the registry on every request, so a live session
+/// already does exactly what the key may do now. What is left is the session
+/// itself:
+///
+/// - a key nothing admits any more leaves the allowlist and its sessions end;
+/// - a key whose remaining grants still allow everything it could do keeps
+///   its sessions: a LAN pairing that covers the account link's scopes stays
+///   up when the account signs out;
+/// - a key that can now do less has its sessions ended and is admitted
+///   again, so it reconnects with what is left;
+/// - a key that is newly admitted is allowed.
+pub fn settle_grants(
     service: &rein_transport::server::SecureService,
     devices: &DeviceRegistry,
-    key: [u8; KEY_LEN],
+    before: GrantsBefore,
 ) {
-    service.revoke(key);
-    if devices.is_admitted(&key) {
-        service.allow(key);
+    for (key, before) in before {
+        let after = devices.authorization(&key).map(|grant| grant.scopes);
+        match (before, after) {
+            (None, None) => {
+                if service.is_allowed(&key) {
+                    service.revoke(key);
+                }
+            }
+            (Some(_), None) => service.revoke(key),
+            (None, Some(_)) => service.allow(key),
+            (Some(before), Some(after)) => {
+                if before.iter().all(|scope| after.contains(scope)) {
+                    if !service.is_allowed(&key) {
+                        service.allow(key);
+                    }
+                } else {
+                    service.revoke(key);
+                    service.allow(key);
+                }
+            }
+        }
     }
 }
 

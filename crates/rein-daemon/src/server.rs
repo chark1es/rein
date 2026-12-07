@@ -1887,6 +1887,10 @@ impl Connection {
                     confirmations: self.state.devices.pending_confirmations(),
                 }),
                 ClientRequest::ConfirmPairing { device_id, confirm } => {
+                    let before = self
+                        .state
+                        .devices
+                        .grants_before(self.state.devices.key_for_device(device_id.as_str()));
                     let (decided, persisted) = self
                         .state
                         .devices
@@ -1906,11 +1910,7 @@ impl Connection {
                         }
                         Some((key, false)) => {
                             if let Some(service) = &self.state.secure {
-                                crate::remote::settle_dropped_grant(
-                                    service,
-                                    &self.state.devices,
-                                    key,
-                                );
+                                crate::remote::settle_grants(service, &self.state.devices, before);
                             }
                             self.audit(
                                 "pairing.rejected",

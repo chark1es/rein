@@ -1824,9 +1824,10 @@ async fn handle_event(
             registry.topology().notify_one();
         }
         RelayServerEvent::DeviceRevoked { device_id, .. } => {
+            let before = registry.grants_before(registry.key_for_device(&device_id));
             let (key, persisted) = registry.remove(&device_id);
-            if let Some(key) = key {
-                super::settle_dropped_grant(service, registry, key);
+            if key.is_some() {
+                super::settle_grants(service, registry, before);
                 tracing::info!(device = %device_id, "revoked a paired device");
             }
             if let Err(error) = persisted {
@@ -1921,19 +1922,26 @@ fn guest_headers(request: &rein_protocol::GuestHttpRequest) -> axum::http::Heade
 /// connect-managed key missing from it was revoked while the daemon was
 /// offline: it leaves the registry, the transport allowlist and every live
 /// session. Direct pairings and peer daemons are not connect's to revoke.
-fn apply_snapshot(service: &SecureService, registry: &DeviceRegistry, devices: &[ConnectDevice]) {
+pub fn apply_snapshot(
+    service: &SecureService,
+    registry: &DeviceRegistry,
+    devices: &[ConnectDevice],
+) {
     let entries: Vec<ConnectEntry> = devices.iter().filter_map(connect_entry).collect();
+    let mut touched = registry.connect_client_keys();
+    touched.extend(entries.iter().map(|entry| entry.key));
+    touched.sort_unstable();
+    touched.dedup();
+    let before = registry.grants_before(touched);
     let (removed, persisted) = registry.reconcile_connect(&entries);
     if let Err(error) = persisted {
         tracing::warn!(%error, "the connect snapshot could not be persisted");
     }
-    for entry in &entries {
-        // A snapshot is authoritative for scopes, never for admission: a
-        // pending device stays off the allowlist until the host confirms it.
-        if registry.is_admitted(&entry.key) {
-            service.allow(entry.key);
-        }
-    }
+    // A snapshot is authoritative for scopes, never for admission: a pending
+    // device stays off the allowlist until the host confirms it. A key that
+    // lost a grant keeps its sessions only while what is left still allows
+    // everything it could do.
+    super::settle_grants(service, registry, before);
     let daemon_key = service.public_identity().noise_public;
     for device in devices {
         let Some(entry) = connect_entry(device) else {
@@ -1946,7 +1954,6 @@ fn apply_snapshot(service: &SecureService, registry: &DeviceRegistry, devices: &
         }
     }
     for key in removed {
-        super::settle_dropped_grant(service, registry, key);
         tracing::info!(key = %hex::encode(key), "revoked a device missing from the connect snapshot");
     }
 }
@@ -3087,9 +3094,11 @@ mod tests {
 
         // The same through a live revocation event.
         register_device(&service, &registry, &trusted("phone", 12));
+        let before = registry.grants_before([key]);
         let (removed, persisted) = registry.remove("phone");
         persisted.expect("persist");
-        super::super::settle_dropped_grant(&service, &registry, removed.expect("key"));
+        assert_eq!(removed, Some(key));
+        super::super::settle_grants(&service, &registry, before);
         assert!(service.is_allowed(&key));
         assert_eq!(registry.scopes_for_key(&key), Some(vec![PairScope::View]));
         assert_eq!(registry.direct_devices().len(), 1);

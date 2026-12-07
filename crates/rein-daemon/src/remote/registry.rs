@@ -768,6 +768,28 @@ impl DeviceRegistry {
             })
     }
 
+    /// What `keys` can do right now, to hand to
+    /// [`super::settle_grants`] after a change.
+    pub fn grants_before(
+        &self,
+        keys: impl IntoIterator<Item = [u8; KEY_LEN]>,
+    ) -> super::GrantsBefore {
+        keys.into_iter()
+            .map(|key| (key, self.authorization(&key).map(|grant| grant.scopes)))
+            .collect()
+    }
+
+    /// Every key that holds a connect grant as a client.
+    pub fn connect_client_keys(&self) -> Vec<[u8; KEY_LEN]> {
+        self.read()
+            .iter()
+            .filter(|(_, entry)| {
+                entry.provenance == Provenance::Connect && entry.role == Role::Client
+            })
+            .map(|(key, _)| *key)
+            .collect()
+    }
+
     /// The connect device id owning `key`, for audit attribution.
     pub fn device_for_key(&self, key: &[u8; KEY_LEN]) -> Option<String> {
         self.read()
