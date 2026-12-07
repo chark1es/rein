@@ -1232,6 +1232,60 @@ describe("ReinClient", () => {
     }
   });
 
+  it("checks the replacement socket's own hello before resending a keyed message", async () => {
+    vi.useFakeTimers();
+    try {
+      let sockets = 0;
+      const { client, transports } = harness(() => {
+        const first = sockets++ === 0;
+        return new FakeTransport((frame, reply) => {
+          if (frame.body.type === "hello") {
+            reply({
+              type: "hello",
+              protocol_version: 1,
+              server_version: "test",
+              device_id: "dev_test",
+              daemon_machine_id: null,
+              local_host: "host_test",
+              hosts: [],
+              daemon_timezone: "Europe/Berlin",
+              // Only the first daemon deduplicates; the one reached after
+              // the drop is an older build.
+              ...(first ? { client_message_ids: true } : {}),
+            });
+            return true;
+          }
+          return first && frame.body.type === "send_message";
+        });
+      });
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(client.clientMessageIds).toBe(true);
+      const outcome = client
+        .request({
+          type: "send_message",
+          thread_id: "t1",
+          steer: false,
+          text: "hi",
+          attachments: [],
+          client_message_id: "cm-3",
+        })
+        .then(
+          () => "resolved",
+          () => "rejected",
+        );
+      await vi.advanceTimersByTimeAsync(1);
+      transports[0]?.drop();
+      await vi.advanceTimersByTimeAsync(20);
+
+      await expect(outcome).resolves.toBe("rejected");
+      expect(client.clientMessageIds).toBe(false);
+      expect(transports[1]?.sent.map((frame) => frame.body.type)).not.toContain("send_message");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("never resends a message with a client id to a daemon that does not deduplicate", async () => {
     vi.useFakeTimers();
     try {
