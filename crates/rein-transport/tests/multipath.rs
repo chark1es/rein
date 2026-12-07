@@ -42,6 +42,8 @@ struct Peer {
     drop_on_open: bool,
     /// Paths this peer closed, for the harness to report to the engine.
     dropped: Vec<PathId>,
+    /// Closes these paths at `Open`, whatever it carries.
+    drop_open_on: HashSet<PathId>,
 }
 
 impl Peer {
@@ -57,6 +59,7 @@ impl Peer {
             withhold_welcome: false,
             drop_on_open: false,
             dropped: Vec::new(),
+            drop_open_on: HashSet::new(),
         }
     }
 
@@ -141,7 +144,15 @@ impl Peer {
                     RecordKind::Control => match Control::decode(&record.payload).expect("control")
                     {
                         Control::Open { .. } if self.withhold_welcome => {}
-                        Control::Open { .. } if self.drop_on_open => {
+                        Control::Open { .. }
+                            if self.drop_on_open || self.drop_open_on.contains(&path_id) =>
+                        {
+                            self.dropped.push(path_id);
+                        }
+                        // The real daemon refuses a ticketless `Open` for a
+                        // session id it already holds ("session id is already
+                        // in use") and drops the socket without a reject.
+                        Control::Open { token: None, .. } if self.session.is_some() => {
                             self.dropped.push(path_id);
                         }
                         Control::Open {
@@ -1103,4 +1114,119 @@ fn a_withdrawn_path_leaves_selection_and_status() {
     harness.apply(effects, harness.now);
     harness.advance(harness.now + 500);
     assert_eq!(harness.active(), added);
+}
+
+#[test]
+fn losing_ticketless_opens_on_a_first_connect_do_not_end_the_session() {
+    let (client, daemon) = identities();
+    let peer = Peer::new(daemon.clone(), client.public().noise_public);
+    let mut harness = Harness::start(
+        config(&client, &daemon, None),
+        &[
+            TransportPathKind::Direct,
+            TransportPathKind::Tailscale,
+            TransportPathKind::Relay,
+        ],
+        peer,
+    );
+    // All three handshakes finish before the first Welcome, so every path
+    // sends a ticketless Open; the daemon takes the first and drops the
+    // others. Those are not refusals of a ticket.
+    let mut effects = Vec::new();
+    for path in harness.paths.clone() {
+        effects.extend(harness.engine.on_path_open(path, 0).expect("open"));
+    }
+    harness.apply(effects, 0);
+    assert!(harness.engine.is_established());
+    let dropped = harness
+        .paths
+        .iter()
+        .filter(|path| harness.engine.path_state(**path) == Some(TransportPathState::Failed))
+        .count();
+    assert_eq!(dropped, 2, "the race must actually drop the losing Opens");
+    harness.advance(harness.now + 2_000);
+    assert!(harness.closed.is_none());
+    assert_eq!(harness.state(), TransportSessionState::Online);
+    // The dropped paths come back on their re-dial, now carrying the ticket.
+    harness.advance(harness.now + 1_000);
+    for path in harness.paths.clone() {
+        assert!(
+            matches!(
+                harness.engine.path_state(path),
+                Some(TransportPathState::Ready | TransportPathState::Active)
+            ),
+            "path {path} did not come back"
+        );
+    }
+}
+
+#[test]
+fn a_flapping_standby_never_ends_a_session_another_path_carries() {
+    for restart in [false, true] {
+        let (client, daemon) = identities();
+        let peer = Peer::new(daemon.clone(), client.public().noise_public);
+        let mut harness = Harness::start(
+            config(&client, &daemon, None),
+            &[TransportPathKind::Direct, TransportPathKind::Relay],
+            peer,
+        );
+        harness.establish();
+        harness.advance(harness.now + 300);
+        let direct = harness.paths[0];
+        let relay = harness.paths[1];
+        assert_eq!(harness.active(), direct);
+
+        // The relay standby keeps closing right after its Open (a resume with
+        // the ticket), twice and more.
+        harness.peer.drop_open_on.insert(relay);
+        for _ in 0..3 {
+            let effects = if restart {
+                harness.engine.on_path_restarting(relay, harness.now)
+            } else {
+                harness.engine.on_path_closed(relay, harness.now)
+            };
+            harness.apply(effects, harness.now);
+            harness.advance(harness.now + 6_000);
+        }
+        assert!(harness.closed.is_none(), "restart={restart}");
+        assert_eq!(harness.active(), direct);
+        assert_eq!(harness.state(), TransportSessionState::Online);
+        assert!(
+            harness
+                .redials
+                .iter()
+                .filter(|(_, id)| *id == relay)
+                .count()
+                >= 3
+        );
+
+        // Once the relay stops flapping it is a standby again.
+        harness.peer.drop_open_on.clear();
+        harness.advance(harness.now + 31_000);
+        assert!(matches!(
+            harness.engine.path_state(relay),
+            Some(TransportPathState::Ready)
+        ));
+    }
+}
+
+#[test]
+fn a_standby_relay_restart_says_nothing_while_another_path_carries_the_session() {
+    let (client, daemon) = identities();
+    let peer = Peer::new(daemon.clone(), client.public().noise_public);
+    let mut harness = Harness::start(
+        config(&client, &daemon, None),
+        &[TransportPathKind::Direct, TransportPathKind::Relay],
+        peer,
+    );
+    harness.establish();
+    harness.advance(harness.now + 300);
+    let relay = harness.paths[1];
+    let effects = harness.engine.on_path_restarting(relay, harness.now);
+    assert!(effects.iter().all(|effect| !matches!(
+        effect,
+        Effect::Status(status) if status.detail.as_deref() == Some(RELAY_RESTARTING_DETAIL)
+    )));
+    harness.apply(effects, harness.now);
+    assert_eq!(harness.state(), TransportSessionState::Online);
 }

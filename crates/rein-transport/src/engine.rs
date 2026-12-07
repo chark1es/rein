@@ -229,6 +229,10 @@ struct PathRuntime {
     wake_deadline: Option<u64>,
     /// `Open` was sent on the current channel and its `Welcome` has not come.
     awaiting_welcome: bool,
+    /// That `Open` presented the resume ticket. Only such an `Open` can be
+    /// refused as a stale resume; a ticketless one that loses a race to the
+    /// session's first `Welcome` is dropped for a different reason.
+    open_had_ticket: bool,
     /// The scheduled re-dial time was asked for (a restarting relay) and is
     /// not pulled forward by the backoff.
     redial_pinned: bool,
@@ -343,6 +347,7 @@ impl TransportEngine {
                 redial_attempts: 0,
                 wake_deadline: None,
                 awaiting_welcome: false,
+                open_had_ticket: false,
                 redial_pinned: false,
             },
         );
@@ -412,6 +417,7 @@ impl TransportEngine {
         runtime.redial_at = None;
         runtime.wake_deadline = None;
         runtime.awaiting_welcome = false;
+        runtime.open_had_ticket = false;
         let handshake_config = HandshakeConfig {
             session_id: &self.config.session_id,
             local_static: self.config.identity.noise_secret(),
@@ -440,19 +446,29 @@ impl TransportEngine {
 
     /// Marks a path's socket closed.
     pub fn on_path_closed(&mut self, path: PathId, now_ms: u64) -> Vec<Effect> {
+        self.close_path(path, now_ms, false)
+    }
+
+    /// Fails a path whose socket closed. `restarting` is a relay restart,
+    /// which never counts as the daemon refusing anything.
+    fn close_path(&mut self, path: PathId, now_ms: u64, restarting: bool) -> Vec<Effect> {
         let mut effects = Vec::new();
         if self.closed {
             return effects;
         }
-        let silently_refused = self.ticket.is_some()
+        // An older daemon reads `Open`, finds no session for the ticket and
+        // drops the socket without a reject. A close counts as that silent
+        // refusal only when this path's own `Open` presented the ticket, no
+        // other path carries the session (if one does, the daemon plainly
+        // holds it), and it is not a relay restart. Once is a blip; twice is
+        // the daemon refusing the ticket.
+        let silently_refused = !restarting
+            && self.active.is_none()
             && self
                 .paths
                 .get(&path)
-                .is_some_and(|runtime| runtime.awaiting_welcome);
+                .is_some_and(|runtime| runtime.awaiting_welcome && runtime.open_had_ticket);
         if silently_refused {
-            // An older daemon reads `Open`, finds no session for the ticket
-            // and drops the socket without a reject. Once is a blip; twice
-            // (on any paths) is the daemon refusing the ticket.
             self.silent_refusals += 1;
             if self.silent_refusals >= 2 {
                 self.end(&mut effects, SESSION_EXPIRED_REASON);
@@ -464,6 +480,7 @@ impl TransportEngine {
                 return effects;
             }
             runtime.awaiting_welcome = false;
+            runtime.open_had_ticket = false;
             runtime.state = TransportPathState::Failed;
             runtime.channel = None;
             runtime.handshake = None;
@@ -484,7 +501,7 @@ impl TransportEngine {
     /// does not count as a failed attempt: the relay asked to be reconnected
     /// to soon.
     pub fn on_path_restarting(&mut self, path: PathId, now_ms: u64) -> Vec<Effect> {
-        let mut effects = self.on_path_closed(path, now_ms);
+        let mut effects = self.close_path(path, now_ms, true);
         if self.closed {
             return effects;
         }
@@ -501,7 +518,10 @@ impl TransportEngine {
             runtime.redial_pinned = true;
             runtime.failure = Some(RELAY_RESTARTING_DETAIL.into());
         }
-        self.maybe_emit_status(&mut effects, false, Some(RELAY_RESTARTING_DETAIL), true);
+        // The restart only matters to the person when no other path carries
+        // the session; otherwise the relay is a standby that comes back.
+        let detail = self.active.is_none().then_some(RELAY_RESTARTING_DETAIL);
+        self.maybe_emit_status(&mut effects, false, detail, true);
         effects
     }
 
@@ -855,6 +875,7 @@ impl TransportEngine {
         runtime.state = TransportPathState::Probing;
         runtime.awaiting_welcome = true;
         let token = self.ticket.map(|ticket| ticket.token);
+        runtime.open_had_ticket = token.is_some();
         let (recv_next, send_next) = self.session.resume_state();
         self.send_control(
             path,
