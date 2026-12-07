@@ -2752,7 +2752,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_frame_that_waited_for_capacity_never_enters_a_replaced_queue() {
         let hub = Arc::new(RelayHub::new());
         let machine = Uuid::now_v7();
@@ -2785,9 +2785,15 @@ mod tests {
                 .await
             })
         };
-        // The task's only await before the capacity wait is the peer lookup, so
-        // a short pause leaves it parked on the full queue.
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Drive the task until it is parked on the full queue, not for a while.
+        while old_rx.budget().waiting() == 0 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            old_rx.budget().queued_events(),
+            1,
+            "only the filler is queued"
+        );
 
         // The daemon reconnects while the frame is still waiting.
         let (replacement, mut replacement_rx) = peer(daemon, user, Some(machine), 8);
