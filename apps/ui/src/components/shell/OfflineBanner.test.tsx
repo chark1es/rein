@@ -154,6 +154,16 @@ describe("connection banner (ADR-092)", () => {
     expect(screen.queryByRole("button", { name: "Retry now" })).toBeNull();
   });
 
+  it("leaves the stale last error out when this device is offline", () => {
+    onLine = false;
+    connection({ error: clientProto("internal", "noAnswer") });
+    render(<OfflineBanner />);
+    fireEvent.click(screen.getByRole("button", { name: "Details" }));
+    const details = screen.getByRole("region", { name: "Connection details" }).textContent;
+    expect(details).toContain("Reasonnetwork");
+    expect(details).not.toContain("Last error");
+  });
+
   it("says the computer is offline, and since when, from rein-connect's presence", () => {
     remote({
       linkedMachines: [

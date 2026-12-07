@@ -9833,7 +9833,7 @@ button.q-upd-notes:hover {
 .q-home-status-acts {
   display: flex;
   gap: 4px;
-  margin: 0 0 0 -8px;
+  margin: 6px 0 0 -8px;
 }
 .q-home-conn .q-btn.q-home-status-act {
   height: 44px;

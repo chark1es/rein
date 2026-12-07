@@ -107,7 +107,9 @@ export function connectionFacts(
     value: problem.reason,
     code: true,
   });
-  if (problem.error) {
+  // With no network on this device, the last error is whatever failed on
+  // the way down: stale, and it would point away from the real cause.
+  if (problem.error && problem.reason !== "network") {
     const words = errorWords(problem.error);
     facts.push({ key: "lastError", label: t("connection.facts.lastError"), value: words.message });
   }
