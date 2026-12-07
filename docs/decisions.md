@@ -5379,9 +5379,21 @@ computer going offline showed up only at the next 30 s poll.
   `unsupported` hello opens a new socket and a hello timeout schedules a reconnect.
 - A Network Information API `change` (a Wi-Fi to cellular handoff that fires no `online`) is the
   same wake as `online`.
+- *The newest evidence wins* (council round 2). Every close replaces the recorded reason with its
+  typed one; a close that only says the link went (`allPathsClosed`, `noSecurePath`, `noAnswer`,
+  …) keeps a more specific reason the same socket reported. Events from a socket that was already
+  replaced, and an older socket's failed hello, never overwrite what the current one says. A
+  degraded transport's detail is replaced or cleared on every status change and close, and counts
+  only while the status is degraded; liveness schedules nothing while degraded and restarts when
+  the transport reports online.
+- *An expired session is not a failure.* A `sessionExpired` close (ADR-091: the computer dropped a
+  session the app had opened) dials a fresh session at once, without backoff or a counted attempt.
+- *Latency stays current.* The idle probe stays for liveness; while online, a 15 s refresh
+  measures latency on a busy link unless the transport reports its own `rtt_ms`.
 - *Saved threads say so.* While `AppState.savedData` (ADR-094) is set and the connection is not
   online, the banner and the phone line say "Showing saved threads from 13:58", alone or after a
-  problem's headline, replacing the last-sync wording. The field is read defensively.
+  problem's headline, replacing the last-sync wording. The field is read defensively. Only where
+  threads are on screen: the banner above Settings, Usage or Pull requests leaves threads out.
 
 **Consequences.** The banner can blame the wrong hop when rein-connect has not been asked yet; it
 then says "Can't reach atlas" with the relay hop marked "not checked" rather than guessing. An
