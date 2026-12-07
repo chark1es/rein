@@ -337,8 +337,9 @@ export async function readDirectLink(raw: string): Promise<DirectLink> {
   } catch {
     throw directLinkError();
   }
-  // The hosted app on https can't open a plain socket to another computer
-  // (mixed content), and a direct pairing has no relay to fall back on.
+  // The relay serves the hosted app with `connect-src 'self' wss:` (ADR-098),
+  // so a plain `ws://` socket is blocked whatever the page's own scheme,
+  // loopback included, and a direct pairing has no relay to fall back on.
   if (hostedPageCannotOpen(pairing.url)) {
     throw new LinkError(() => i18n.t("pairing:add.errors.directLinkInsecure"));
   }

@@ -1007,7 +1007,8 @@ function PasteSection({ inputRef }: { inputRef: RefObject<HTMLInputElement | nul
       ) : null}
       <p className="q-pair-note">
         {isHostedWeb() ? (
-          // A browser tab on https can't open a direct pairing (ADR-098).
+          // The hosted app's `connect-src 'self' wss:` blocks the `ws://`
+          // socket a `reind pair --direct` link offers (ADR-098).
           t("add.paste.helpHosted")
         ) : (
           <Trans
