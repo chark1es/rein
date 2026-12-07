@@ -13,6 +13,19 @@ import { ThreadCache } from "./threadCache";
 /** The store; `undefined` until first asked for, `null` where there is none. */
 let threadCache: ThreadCache | null | undefined;
 let epoch = 0;
+/** The daemon the live connection reached, and the target it was reached through. */
+let live: { target: string | null; hostKey: string } | null = null;
+
+/**
+ * Records the identity the live connection reached (the app store does, at
+ * each hello). Forgetting its target also forgets this host, even before
+ * the first save wrote the target's pointer.
+ */
+export function noteLiveIdentity(
+  identity: { target: string | null; hostKey: string } | null,
+): void {
+  live = identity;
+}
 
 /** The saved-threads store, or null when this browser keeps no IndexedDB. */
 export function savedThreads(): ThreadCache | null {
@@ -27,6 +40,7 @@ export function savedThreads(): ThreadCache | null {
 export function replaceSavedThreads(cache: ThreadCache | null): void {
   threadCache = cache;
   epoch += 1;
+  live = null;
 }
 
 /** Changes whenever saved threads are forgotten. */
@@ -66,8 +80,10 @@ export async function forgetSavedTarget(target: string): Promise<void> {
   epoch += 1;
   const cache = savedThreads();
   if (!cache) return;
+  const connected = live !== null && live.target === target ? live.hostKey : null;
   try {
     await cache.clearTarget(target);
+    if (connected !== null) await cache.clearHost(connected);
   } catch {
     // Storage that refuses the delete refused the writes too.
   }

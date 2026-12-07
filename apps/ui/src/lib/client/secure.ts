@@ -193,6 +193,15 @@ export function pinnedDaemonKey(): string | null {
   return storedPinKey();
 }
 
+/**
+ * Forgets the saved threads of the pinned daemon when `next` replaces it: a
+ * new pairing starting, or its handshake writing a new pin (ADR-094).
+ */
+export function notePinReplaced(next: string): void {
+  const previous = storedPinKey();
+  if (previous !== null && previous !== next) void forgetSavedTarget(`paired:${previous}`);
+}
+
 /** The pinned daemon key as stored, pending pairing or not. */
 function storedPinKey(): string | null {
   const raw = peekSecret(PIN_KEY);
@@ -389,6 +398,7 @@ export class SecureTransport implements Transport {
           label: parsed.label ?? null,
           relay: this.options.relay ?? pin?.relay ?? null,
         };
+        notePinReplaced(fresh.daemonPublic);
         await writeJson(PENDING_KEY, fresh);
         // The pairing URI carries the one-time PSK; consume it so a reload
         // does not replay a secret that the daemon has already burned.
@@ -752,6 +762,7 @@ export class SecureTransport implements Transport {
     // The PSK is single-use. Once the handshake succeeded the daemon has
     // allowlisted this device, so drop the one-time secret and keep the pin.
     if (this.pinned) {
+      notePinReplaced(this.pinned.daemonPublic);
       void writeJson(PIN_KEY, this.pinned);
       forgetSecret(PENDING_KEY);
     }

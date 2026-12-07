@@ -27,7 +27,7 @@ const fake = vi.hoisted(() => {
   });
   const seeds: Array<Promise<unknown>> = [];
   const cursor = { journalId: "jrn_a" as string | null, seq: 0 };
-  const config = { remote: true, secure: false, mock: false };
+  const config = { remote: true, secure: false, mock: false, pairing: null as string | null };
   const active: { current: { machineId: string } | null } = { current: { machineId: "m_1" } };
   const pinned: { current: string | null } = { current: null };
   const client = {
@@ -206,6 +206,7 @@ beforeEach(() => {
   fake.cursor.seq = 0;
   fake.config.remote = true;
   fake.config.secure = false;
+  fake.config.pairing = null;
   fake.active.current = { machineId: "m_1" };
   fake.pinned.current = null;
   fake.answers.set("list_threads", () => ({
@@ -552,5 +553,135 @@ describe("saving a live view", () => {
     expect(app.getState().threads).toEqual({});
     expect(await cache.loadTarget("machine:m_1")).toBeNull();
     expect(await cache.loadHost("journal:jrn_a")).toBeNull();
+  });
+});
+
+describe("identity edges (round 2)", () => {
+  it("shows a daemon-by-address's saved list once its hello names the journal", async () => {
+    fake.config.remote = false;
+    fake.active.current = null;
+    const app = await boot(await savedCache());
+    expect(app.getState().savedData).toBeNull();
+
+    let answerList: ((value: unknown) => void) | null = null;
+    fake.answers.set("list_threads", () => new Promise((resolve) => (answerList = resolve)));
+    connect(ready());
+    await flush();
+    // The hello named jrn_a: its saved list stands in while the list is slow.
+    expect(app.getState().savedData).toMatchObject({ hostKey: "journal:jrn_a" });
+    expect(Object.values(app.getState().threads).map((thread) => thread.title)).toEqual([
+      "Saved one",
+      "Saved two",
+    ]);
+
+    (answerList as ((value: unknown) => void) | null)?.({
+      type: "threads",
+      threads: [summary("t1", "Live one")],
+    });
+    await flush();
+    expect(app.getState().savedData).toBeNull();
+    expect(Object.values(app.getState().threads).map((thread) => thread.title)).toEqual([
+      "Live one",
+    ]);
+  });
+
+  it("trusts no pin while a pairing link is being used", async () => {
+    fake.config.remote = false;
+    fake.config.secure = true;
+    fake.config.pairing = "rein://pair?new";
+    fake.active.current = null;
+    fake.pinned.current = "key_a";
+    const app = await boot(await savedCache("paired:key_a"));
+    expect(app.getState().savedData).toBeNull();
+    expect(app.cacheTarget()).toBeNull();
+  });
+
+  it("saves a fresh pairing's first session under its new pin", async () => {
+    vi.useFakeTimers();
+    fake.config.remote = false;
+    fake.config.secure = true;
+    fake.active.current = null;
+    // Boot: the pairing is still pending, so there is no trusted pin yet.
+    fake.pinned.current = null;
+    const cache = new ThreadCache(memoryBackend());
+    const app = await boot(cache);
+    // The handshake wrote the new pin before the hello completed.
+    fake.pinned.current = "key_new";
+    connect(ready());
+    await flush();
+    await vi.advanceTimersByTimeAsync(5_000);
+    await flush();
+    expect((await cache.loadTarget("paired:key_new"))?.hostKey).toBe("journal:jrn_a");
+    expect(app.cacheTarget()).toBe("paired:key_new");
+  });
+
+  it("writes nothing back from a thread load that ends after a switch to another computer", async () => {
+    const app = await boot(new ThreadCache(memoryBackend()));
+    connect(ready());
+    await flush();
+    let fail: ((error: unknown) => void) | null = null;
+    fake.answers.set("get_thread", () => new Promise((_resolve, reject) => (fail = reject)));
+    app.store.setState({ ...app.getState(), logs: { t1: savedLog([turn("u1")], 38) } });
+    const load = app.loadThread("t1", 38);
+
+    fake.active.current = { machineId: "m_2" };
+    app.restartConnection();
+    expect(app.getState().logs.t1).toBeUndefined();
+    (fail as ((error: unknown) => void) | null)?.(new Error("socket closed"));
+    await load;
+    // The old computer's transcript and error stay gone.
+    expect(app.getState().logs.t1).toBeUndefined();
+    expect(app.getState().threadErrors.t1).toBeUndefined();
+  });
+
+  it("retries a trimmed saved log by rebuilding it, never by a partial read", async () => {
+    const big = { ...turn("old"), items: [{ text: "x".repeat(3_000) }] } as unknown as StreamTurn;
+    const recent = {
+      ...turn("new"),
+      items: [{ text: "y".repeat(3_000) }],
+    } as unknown as StreamTurn;
+    const cache = new ThreadCache(memoryBackend(), Date.now, { ...CACHE_LIMITS, logBytes: 4_000 });
+    await cache.saveHost("machine:m_1", SAVED_HOST);
+    await cache.saveLogs("journal:jrn_a", [{ threadId: "t1", log: savedLog([big, recent], 30) }]);
+    const app = await boot(cache, "t1");
+    expect(app.getState().logs.t1?.truncated).toBe(true);
+    fake.request.mockClear();
+    app.retryThread("t1");
+    await flush();
+    expect(sent("get_thread")).toEqual([
+      expect.objectContaining({ thread_id: "t1", since_seq: 0 }),
+    ]);
+  });
+
+  it("marks a live log stale when its gap read fails, so it never stays live over a hole", async () => {
+    const app = await boot(new ThreadCache(memoryBackend()));
+    connect(ready());
+    await flush();
+    app.store.setState({ ...app.getState(), logs: { t1: savedLog([turn("u1")], 38) } });
+    fake.answers.set("get_thread", () => {
+      throw new Error("socket closed");
+    });
+    await app.loadThread("t1", 38);
+    expect(app.getState().logs.t1).toMatchObject({ loaded: true, loading: false, cached: true });
+    // A live event is not folded over the hole.
+    const before = app.getState().logs.t1;
+    live(app, { seq: 50, event: started("t1", "u9") });
+    expect(app.getState().logs.t1).toBe(before);
+  });
+
+  it("drops what a replaced journal left behind after a restart onto the same computer", async () => {
+    const app = await boot(new ThreadCache(memoryBackend()));
+    fake.answers.set("list_threads", () => new Promise(() => undefined));
+    connect(ready());
+    await flush();
+    app.store.setState({ ...app.getState(), logs: { t1: savedLog([turn("u1")], 38) } });
+
+    // Same machine, new client; its daemon's journal was replaced.
+    app.restartConnection();
+    await flush();
+    expect(app.getState().logs.t1).toBeDefined();
+    connect(ready({ journalId: "jrn_b", resumedFrom: null }));
+    await flush();
+    expect(app.getState().logs.t1).toBeUndefined();
   });
 });

@@ -5324,12 +5324,21 @@ server replay with a snapshot fallback; this adopts that shape without changing 
   address are never used.
 - Before any `hello`, the app shows a saved list only for an identity it already trusts: the
   rein-connect machine in use (`machine:<id>`, whose key the transport pins) or a direct pairing's
-  pinned daemon key (`paired:<key>`, and only when no new pairing is waiting to replace the pin).
-  A daemon reached by address (this computer's, `?daemon=`, a debug URL) gets no saved view until
-  its `hello` names its journal.
+  pinned daemon key (`paired:<key>`, and only when no pairing link is being used and no new
+  pairing is waiting to replace the pin). A daemon reached by address (this computer's,
+  `?daemon=`, a debug URL) gets no saved view until its `hello` names its journal; then its saved
+  list (`journal:<id>`) stands in until its own list arrives.
+- The target is read again at each `hello` and at each save, never kept from boot, so a pairing
+  that finishes during a session points its new pin at the host from the first save. A new
+  pairing link, or a handshake writing a different pin, forgets the replaced pin's saved threads.
+  Forgetting a target also forgets the host the live connection reached through it, even if no
+  pointer was saved yet.
 - Any identity change drops the whole in-memory view (threads, sequences, logs, queues, the saved
   marker, `lastSyncAt`) and fences pending saves: a restart onto another target, a `hello` naming
-  another journal than the one on screen, a daemon that refuses the device. A save writes only a
+  another journal than the one on screen (or than the last live one, across a restart onto the
+  same target), a daemon that refuses the device. A thread load is bound to the client and view it
+  started on: after a drop it writes nothing, and a load answered on a retired client leaves the
+  log to catch up again. A save writes only a
   list the live host sent on this connection, and only its own threads' logs.
 - Forgetting: sign-out and account deletion clear everything; leaving the active machine, and
   forgetting or replacing a direct pairing, clear that target's daemon; a complete machine list

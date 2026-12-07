@@ -40,7 +40,7 @@ vi.mock("@/lib/store/cache/instance", () => ({
   },
 }));
 
-import { forgetDirectPairing, pinnedDaemonKey } from "./secure";
+import { forgetDirectPairing, notePinReplaced, pinnedDaemonKey } from "./secure";
 
 const PIN = JSON.stringify({
   endpoint: "ws://192.168.1.4:47800",
@@ -88,6 +88,22 @@ describe("forgetDirectPairing", () => {
 
   it("forgets nothing when nothing was pinned", async () => {
     await forgetDirectPairing();
+    expect(forgotten).toEqual([]);
+  });
+});
+
+describe("notePinReplaced", () => {
+  it("forgets the old daemon's saved threads when a pairing names another key", () => {
+    secrets.store.set("rein.secure.pin", PIN);
+    notePinReplaced("key_b");
+    expect(forgotten).toEqual(["paired:key_a"]);
+  });
+
+  it("forgets nothing when the same daemon is paired again, or none was pinned", () => {
+    secrets.store.set("rein.secure.pin", PIN);
+    notePinReplaced("key_a");
+    secrets.store.clear();
+    notePinReplaced("key_b");
     expect(forgotten).toEqual([]);
   });
 });
