@@ -121,6 +121,8 @@ pub struct AppState {
     pub harness_versions: Arc<crate::harness_versions::HarnessVersionService>,
     /// Cached harness model lists and their detection.
     pub harness_models: Arc<crate::harness_models::HarnessModelService>,
+    /// Updates of this machine asked for from another rein (ADR-095).
+    pub host_updates: Arc<crate::host_update::HostUpdateService>,
     /// Account limits for the Usage page (ADR-064).
     pub account_limits: Arc<crate::account_limits::AccountLimitService>,
     /// User-configured local ACP agents.
@@ -1856,6 +1858,16 @@ impl Connection {
                             usage_hidden_models: true,
                             memory: true,
                             usage_model_merges: true,
+                            self_update: Some(
+                                self.state.host_updates.self_update(
+                                    crate::remote::authorize_scope(
+                                        &self.state.devices,
+                                        &self.origin,
+                                        rein_protocol::PairScope::Admin,
+                                    )
+                                    .is_ok(),
+                                ),
+                            ),
                             client_message_ids: true,
                         })
                     }

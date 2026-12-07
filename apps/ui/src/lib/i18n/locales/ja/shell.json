@@ -148,6 +148,7 @@
     "notesTitle": "rein {{version}} の新機能",
     "toastBody": "準備ができたら再起動してアップデートしてください。",
     "toastAction": "再起動",
+    "othersFirst": "先にほかのマシンをアップデートしています",
     "confirmTitle": "再起動してアップデートしますか？",
     "confirmBody_other": "{{count, number}} 件のスレッドが実行中です。再起動するとそのターンは停止し、rein は {{version}} で再起動します。",
     "confirmBodyUnknown": "このコンピューターで実行中のエージェントは停止し、rein は {{version}} で再起動します。",

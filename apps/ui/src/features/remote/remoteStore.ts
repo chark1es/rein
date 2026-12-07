@@ -32,7 +32,7 @@ import type {
 import { CREDENTIALS_CHANGED_EVENT } from "@/lib/client/client";
 import { MOCK_ALLOWED, readBootConfig } from "@/lib/client/config";
 import { onRelayPresence, type RelayPresence } from "@/lib/client/relayPresence";
-import { rotateDeviceIdentity } from "@/lib/client/secure";
+import { forgetMachineSessions, rotateDeviceIdentity } from "@/lib/client/secure";
 import {
   hostEnabled,
   machineEnabled,
@@ -1689,8 +1689,12 @@ export async function signOut(): Promise<void> {
   await clearCredentials();
 }
 
-/** Forgets the connect session and the active machine, and returns to local. */
+/**
+ * Forgets the connect session, the active machine and every machine's resume
+ * tickets (the app's own and the side sessions'), and returns to local.
+ */
 function endLocalSession(): void {
+  forgetMachineSessions(knownMachineIds());
   resetConnectSession();
   clearActiveRemote();
   resetSwitchGate();
@@ -1768,6 +1772,27 @@ function activeFor(
     online: machine.online,
     relay: true,
   };
+}
+
+/**
+ * The transport descriptor for another machine on the account, for a
+ * short-lived session beside the one in use (updating it, ADR-095). `null`
+ * when it is not listed or its daemon key is unknown. Nothing is saved.
+ */
+export function remoteDescriptorFor(machineId: string): ActiveRemote | null {
+  const state = remoteStore.getState();
+  const machine = state.machines.find((candidate) => candidate.id === machineId);
+  if (!machine) return null;
+  try {
+    return activeFor(state.connectUrl, machine, state.devices);
+  } catch {
+    return null;
+  }
+}
+
+/** Whether this page shows the mock or demo account (no real machines). */
+export function remoteUsesFixtures(): boolean {
+  return mockFixtures;
 }
 
 /**

@@ -14,6 +14,8 @@ vi.mock("@/lib/store/appStore", () => ({
 }));
 
 import { readBootConfig } from "@/lib/client/config";
+import { machineSessionKeys } from "@/lib/client/secure";
+import { peekSecret, rememberSecret } from "@/lib/platform/secrets";
 
 import { type ActiveRemote, readActiveRemote, writeActiveRemote } from "./active";
 import { deleteAccount, getRemoteState, signOut } from "./remoteStore";
@@ -82,6 +84,24 @@ describe("signOut", () => {
     expect(getRemoteState().phase).toBe("signed_out");
     expect(host.restarts).toBe(1);
     expect(readBootConfig().remote).toBe(false);
+  });
+});
+
+describe("signing out", () => {
+  it("forgets every machine's resume tickets, the side sessions' included", async () => {
+    vi.stubGlobal("fetch", () => Promise.resolve(new Response(null, { status: 204 })));
+    setConnectClient({ revokeSession: async () => undefined } as never);
+    const keys = machineSessionKeys("mac_1");
+    expect(keys).toEqual([
+      "rein.secure.session.mac_1",
+      "rein.secure.session.mac_1.probe",
+      "rein.secure.session.mac_1.update",
+    ]);
+    for (const key of keys) rememberSecret(key, "{}");
+
+    await signOut();
+
+    for (const key of keys) expect(peekSecret(key)).toBeNull();
   });
 });
 

@@ -3,6 +3,7 @@ import type { AccountLimitsReport } from "./AccountLimitsReport";
 import type { Event } from "./Event";
 import type { HarnessModelCatalog } from "./HarnessModelCatalog";
 import type { HarnessUpdateEvent } from "./HarnessUpdateEvent";
+import type { HostUpdateEvent } from "./HostUpdateEvent";
 import type { ImportEvent } from "./ImportEvent";
 import type { ProjectCloneEvent } from "./ProjectCloneEvent";
 import type { ProtoError } from "./ProtoError";
@@ -54,7 +55,11 @@ report: AccountLimitsReport, } | { "kind": "harness_event",
 /**
  * One output line or the final result.
  */
-event: HarnessUpdateEvent, } | { "kind": "harness_models_event", 
+event: HarnessUpdateEvent, } | { "kind": "host_update_event", 
+/**
+ * The request and its new stage.
+ */
+event: HostUpdateEvent, } | { "kind": "harness_models_event", 
 /**
  * The harness's new catalogue.
  */

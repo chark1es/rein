@@ -95,6 +95,13 @@ pub enum ServerFrame {
         /// One output line or the final result.
         event: crate::HarnessUpdateEvent,
     },
+    /// Progress of an update of this machine, outside the durable log
+    /// (ADR-095). Not replayed; the client that asked follows it live and
+    /// proves the install by reconnecting.
+    HostUpdateEvent {
+        /// The request and its new stage.
+        event: crate::HostUpdateEvent,
+    },
     /// One harness's model list changed, outside the durable log.
     ///
     /// A reconnecting client re-reads every list with
@@ -255,6 +262,18 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         client_message_ids: bool,
+        /// How another rein can update this machine, and whether this
+        /// connection may ask (ADR-095). An older daemon omits it: it cannot
+        /// be updated from elsewhere.
+        #[serde(default)]
+        #[ts(optional)]
+        self_update: Option<crate::SelfUpdate>,
+    },
+    /// Answer to `PrepareHostUpdate`, `CommitHostUpdate` and
+    /// `CancelHostUpdate`: accepted, or why not.
+    HostUpdate {
+        /// Why the request was refused; absent when it was accepted.
+        refused: Option<crate::HostUpdateFailure>,
     },
     /// Host list.
     Hosts {
@@ -1815,9 +1834,12 @@ mod tests {
                 memory,
                 usage_model_merges,
                 client_message_ids,
+                self_update,
                 ..
             } => {
                 assert_eq!(daemon_machine_id, None);
+                // ... and cannot be updated from another rein.
+                assert_eq!(self_update, None);
                 assert_eq!(daemon_timezone, "");
                 // An older daemon speaks ADR-004's three tabs.
                 assert_eq!(thread_lifecycle, 1);

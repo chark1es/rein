@@ -148,6 +148,7 @@
     "notesTitle": "rein {{version}} 的新内容",
     "toastBody": "准备好后重启即可更新。",
     "toastAction": "重启",
+    "othersFirst": "正在先更新其他机器",
     "confirmTitle": "重启以更新？",
     "confirmBody_other": "有 {{count, number}} 个线程正在运行。重启会停止它们的轮次，rein 将以 {{version}} 重新启动。",
     "confirmBodyUnknown": "这台电脑上正在运行的智能体将会停止，rein 将以 {{version}} 重新启动。",

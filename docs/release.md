@@ -176,11 +176,29 @@ release (or the app-specific `plugins.updater.endpoints` override).
 
 ### What the app does with it
 
-The desktop shell calls the endpoint 20 seconds after launch and then every 6
-hours (Settings → General → About has a toggle and a **Check for updates**
+The desktop shell calls the endpoint 15 seconds after launch and then every
+four hours (Settings → General → About has a toggle and a **Check for updates**
 button). When `latest.json` names a newer version the app shows "rein X.Y.Z is
 available" with **Restart to update** and **Later**; installing downloads the
 signed bundle, verifies it against `plugins.updater.pubkey`, and relaunches.
+
+On Windows the install itself is silent for the NSIS installer
+(`rein_<version>_x64-setup.exe`, the per-user default): the app passes `/S
+/UPDATE /R`, so no installer window appears and rein starts again by itself.
+An MSI install is per-machine and needs an administrator, so it keeps the
+`passive` mode (a progress bar and the UAC prompt). The shell picks the mode at
+startup from the bundle it was installed with; neither `tauri.conf.json` nor
+the release overlay sets `plugins.updater.windows.installMode` (ADR-095).
+
+Another rein (a desktop app or the phone, with the admin scope on that
+machine) can update this app from Settings → Hosts: its bundled daemon asks
+the app over the control channel the app opened when it started it, the app
+downloads the release and installs exactly that download through the same
+handoff as **Restart to update** (without its re-check of the feed, so a
+release published in between is never installed under the consent given for
+the prepared one), and the asking rein sees the machine come back on that
+version (ADR-095). A version that did not apply here is not installed again
+from elsewhere.
 
 - **No placeholder key in releases.** The committed `__REIN_UPDATER_PUBKEY__` is
   deliberately invalid: a development build fails its check quietly (it is
@@ -340,6 +358,27 @@ download, verify and restart steps instead. A release needs the signed
 Release metadata requests have a short total timeout (20 s). Asset downloads do
 not: a large archive may legitimately take minutes, so they are bounded by a
 30 s idle/read timeout and give up only when the transfer stops making progress.
+
+#### From another rein (ADR-095)
+
+A standalone daemon can also be updated from another rein's hosts list, when
+its service started it and starts it again after a failure exit: the systemd
+unit with `Restart=on-failure` (the shipped one), the launch agent with
+`KeepAlive { SuccessfulExit = false }` (the shipped one), or the Windows task
+written by this release's `reind service install`, whose launcher runs the
+daemon again when it exits with code 75. On Linux the effective policy counts,
+drop-ins included: a `RestartPreventExitStatus=` or `SuccessExitStatus=` that
+lists 75 turns it off. It downloads and verifies the release exactly like
+`reind update`, keeps it for five minutes, and on the commit asks the service
+again whether it still restarts the daemon (refusing without touching
+anything if not), takes the same lock, then replaces its binary, writes
+`host-update.json` in the data directory, and exits with 75 so the service
+starts the new binary. A task from
+an older release reports that its service must be reinstalled, a daemon started
+by hand says to update it on that machine, and a build without
+`REIN_UPDATER_PUBKEY` never offers it. A release that started on the old
+version again is not installed from elsewhere a second time; run `reind update`
+on that machine.
 
 ## 4. Repository secrets and variables
 

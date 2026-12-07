@@ -19,6 +19,13 @@ import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { RefreshButton } from "@/components/common/RefreshButton";
 import { LoadingAnnouncement, Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
+import {
+  HostUpdateConfirm,
+  HostVersionCell,
+  UpdateAllButton,
+  useFleet,
+} from "@/features/hostUpdates/HostUpdates";
+import { probeMachines } from "@/features/hostUpdates/hostUpdateStore";
 import type {
   ConnectDevice,
   HostSummary,
@@ -171,11 +178,23 @@ export function MachineRows({
     }
     void setHostEnabled(machine.id, host.id, enabled);
   };
+  // Each machine's rein version, and updating it from here (ADR-095).
+  const { list: fleet, target } = useFleet(machines);
   return (
     <div className="q-group">
       <div className="q-group-head">
         <h2>{t("hosts.machines")}</h2>
-        <RefreshButton onRefresh={refresh} />
+        <div className="q-harness-head">
+          <UpdateAllButton list={fleet} target={target} />
+          <RefreshButton
+            onRefresh={async () => {
+              const ok = await refresh();
+              // A manual refresh asks every machine for its version again.
+              if (ok) await probeMachines(true);
+              return ok;
+            }}
+          />
+        </div>
       </div>
       <table className="q-tbl">
         <thead>
@@ -183,14 +202,16 @@ export function MachineRows({
             <th>{t("hosts.table.machine")}</th>
             <th>{t("hosts.table.connection")}</th>
             <th>{t("hosts.table.presence")}</th>
+            <th>{t("hostUpdate.version")}</th>
             <th className="r">{t("hosts.table.latency")}</th>
             <th />
             <th className="r">{t("hosts.table.enabled")}</th>
           </tr>
         </thead>
         <tbody>
-          {machines.flatMap((machine) => {
+          {machines.flatMap((machine, index) => {
             const active = machine.id === activeId;
+            const facts = fleet[index];
             const on = machineEnabled(machine);
             const online = active ? connection.status === "online" : machine.online;
             const main = mainHost(machine);
@@ -232,6 +253,9 @@ export function MachineRows({
                       {t("hosts.offline")} · {relativeSeen(machine.last_seen, now)}
                     </Health>
                   )}
+                </td>
+                <td data-label={t("hostUpdate.version")}>
+                  {facts && on ? <HostVersionCell machine={facts} target={target} /> : "—"}
                 </td>
                 <td data-label={t("hosts.table.latency")} className="r q-num q-muted">
                   {active && on ? latencyText(connection.latencyMs) : "—"}
@@ -295,6 +319,9 @@ export function MachineRows({
                       <Health tone="off">{t("hosts.disabled")}</Health>
                     )}
                   </td>
+                  <td data-label={t("hostUpdate.version")} className="q-muted">
+                    —
+                  </td>
                   <td data-label={t("hosts.table.latency")} className="r q-num q-muted">
                     —
                   </td>
@@ -324,6 +351,7 @@ export function MachineRows({
           if (confirming) void setHostEnabled(confirming.machineId, confirming.hostId, false);
         }}
       />
+      <HostUpdateConfirm />
     </div>
   );
 }
