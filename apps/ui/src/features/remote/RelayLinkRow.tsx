@@ -224,6 +224,11 @@ export function RelayLinkView({
   let action: { label: string; run: () => void } | null = null;
   if (controls && phase) {
     const help = <span className="q-muted"> {signIn("commandHint")}</span>;
+    // rein-connect refused the session this computer holds (it was removed
+    // under Devices, or its sign-in ran out): there is nothing left to
+    // protect, so the button signs it in again over that session.
+    const makeReachable =
+      status.state === "signed_out" ? controls.onSwitch : controls.onMakeReachable;
     switch (phase.kind) {
       case "working":
         if (status.state !== "connected") {
@@ -244,7 +249,7 @@ export function RelayLinkView({
               {help}
             </>
           );
-          action = { label: t("hosts.relayLink.makeReachable"), run: controls.onMakeReachable };
+          action = { label: t("hosts.relayLink.makeReachable"), run: makeReachable };
         }
         break;
       case "elsewhere":
@@ -268,7 +273,7 @@ export function RelayLinkView({
               {help}
             </>
           );
-          action = { label: t("hosts.relayLink.makeReachable"), run: controls.onMakeReachable };
+          action = { label: t("hosts.relayLink.makeReachable"), run: makeReachable };
         }
         break;
       case "unsupported":
