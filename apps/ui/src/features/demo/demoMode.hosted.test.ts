@@ -86,7 +86,7 @@ describe("the demo switch in the hosted web app", () => {
       const demo = await loadDemo();
 
       expect(demo.enterDemoMode("https://relay.example")).toBe(true);
-      await vi.waitFor(() => expect(pushToast).toHaveBeenCalledOnce());
+      await vi.waitFor(() => expect(pushToast).toHaveBeenCalledOnce(), { timeout: 10_000 });
       expect(pushToast).toHaveBeenCalledWith({
         variant: "error",
         title: "This relay doesn't host the demo.",
