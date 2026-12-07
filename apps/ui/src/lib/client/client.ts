@@ -1804,6 +1804,9 @@ export class ReinClient {
   async measureLatency(): Promise<number | null> {
     if (!this.socketOpen) return null;
     const started = Date.now();
+    // The reading this measurement would replace; a newer one (a probe, the
+    // transport's own rtt) must survive this one failing.
+    const readingAt = this.latencyAt;
     try {
       await this.request({ type: "list_hosts" }, { timeoutMs: 5_000 });
       const latencyMs = Date.now() - started;
@@ -1811,7 +1814,7 @@ export class ReinClient {
       this.patchSnapshot({ latencyMs });
       return latencyMs;
     } catch {
-      this.patchSnapshot({ latencyMs: null });
+      if (this.latencyAt === readingAt) this.patchSnapshot({ latencyMs: null });
       return null;
     }
   }

@@ -2397,3 +2397,56 @@ describe("a switched-off computer's refusal (council r3)", () => {
     ).toMatchObject({ reason: "auth_expired" });
   });
 });
+
+describe("a failed latency measurement (council r3)", () => {
+  it("never blanks a reading that arrived while it was waiting", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, transports } = harness(() => new FakeTransport());
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      const first = transports[0];
+      if (first) first.answerAll = false;
+      const measuring = client.measureLatency();
+      // The transport reports its own round trip meanwhile.
+      first?.handlers?.onTransportStatus?.({
+        session_id: "00",
+        state: "online",
+        active: { kind: "direct", rtt_ms: 12 } as never,
+        candidates: [],
+        switched: false,
+        detail: null,
+        updated_at: "",
+      });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(await measuring).toBeNull();
+      expect(client.getSnapshot().latencyMs).toBe(12);
+
+      client.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("clears its own stale reading when nothing newer arrived", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, transports } = harness(() => new FakeTransport());
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      const first = transports[0];
+      const measured = client.measureLatency();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await measured).not.toBeNull();
+      expect(client.getSnapshot().latencyMs).not.toBeNull();
+      if (first) first.answerAll = false;
+      const failing = client.measureLatency();
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(await failing).toBeNull();
+      expect(client.getSnapshot().latencyMs).toBeNull();
+      client.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
