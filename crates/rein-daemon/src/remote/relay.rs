@@ -747,6 +747,9 @@ pub struct RelayDialer {
     /// Bumped each time a socket attaches or the session changes, so the
     /// alert outbox can flush, or drop what another session left.
     generation: tokio::sync::watch::Sender<u64>,
+    /// Wakes a connector that waits for a session, so a sign-in this daemon
+    /// saved itself (ADR-096) is used at once rather than at the next poll.
+    session_saved: tokio::sync::Notify,
 }
 
 impl Default for RelayDialer {
@@ -757,6 +760,7 @@ impl Default for RelayDialer {
             status: tokio::sync::watch::Sender::new(RelayLinkStatus::default()),
             session: Mutex::new(None),
             generation: tokio::sync::watch::Sender::new(0),
+            session_saved: tokio::sync::Notify::new(),
         }
     }
 }
@@ -828,6 +832,12 @@ impl RelayDialer {
         } else {
             RelayLinkState::NotSignedIn
         }));
+    }
+
+    /// Tells the connector a session was just saved, so it reads it now
+    /// instead of at the next credentials poll.
+    pub fn session_saved(&self) {
+        self.session_saved.notify_one();
     }
 
     /// The relay link's current state.
@@ -1279,9 +1289,20 @@ async fn supervise(context: &RelayContext, dial: &dyn RelayDial) {
     let dialer = &context.dialer;
     let mut backoff = Backoff::default();
     let mut last_error: Option<(RelayLinkError, Option<u16>)> = None;
+    // Said once per signed-out stretch: a computer that never signs in is
+    // otherwise silent about why nothing can reach it.
+    let mut idle_logged = false;
+    let mut ever_connected = false;
     loop {
         client.reload_credentials();
         let Some(session) = client.credentials() else {
+            if !idle_logged {
+                idle_logged = true;
+                tracing::info!(
+                    "not signed in to rein-connect; other devices cannot reach this computer \
+                     until it signs in (the desktop app does this, or `reind login`)"
+                );
+            }
             dialer.set_session(None);
             dialer.set_status(RelayLinkStatus {
                 connect_url: unsigned_connect_url(client),
@@ -1289,14 +1310,28 @@ async fn supervise(context: &RelayContext, dial: &dyn RelayDial) {
             });
             backoff = Backoff::default();
             last_error = None;
-            wait_for_session_change(client, None).await;
+            wait_for_session_change(client, dialer, None).await;
             continue;
         };
+        if idle_logged {
+            idle_logged = false;
+            tracing::info!(
+                connect_url = %session.connect_url,
+                "signed in to rein-connect; connecting this computer to the relay"
+            );
+        }
         // One owner: a new identity drops what the old one left behind.
         dialer.set_session(Some(session.identity()));
         let connect_url = session.identity().connect_url;
         dialer.set_status(connecting(&connect_url, last_error, backoff.failures, None));
         let (end, connected_for) = connect_once(context, dial, &session.identity()).await;
+        if connected_for.is_some() && !ever_connected {
+            ever_connected = true;
+            tracing::info!(
+                connect_url = %session.connect_url,
+                "this computer is reachable through rein-connect"
+            );
+        }
         match end {
             LinkEnd::NotSignedIn => continue,
             LinkEnd::SignedOut => {
@@ -1314,7 +1349,7 @@ async fn supervise(context: &RelayContext, dial: &dyn RelayDial) {
                 });
                 backoff = Backoff::default();
                 last_error = None;
-                wait_for_session_change(client, Some(&session)).await;
+                wait_for_session_change(client, dialer, Some(&session)).await;
                 continue;
             }
             LinkEnd::CredentialsChanged => {
@@ -1371,10 +1406,18 @@ fn unsigned_connect_url(client: &ConnectClient) -> Option<String> {
     })
 }
 
-/// Waits until the stored session differs from `current`.
-async fn wait_for_session_change(client: &ConnectClient, current: Option<&Credentials>) {
+/// Waits until the stored session differs from `current`: at each
+/// credentials poll, or at once when this daemon saved a session itself.
+async fn wait_for_session_change(
+    client: &ConnectClient,
+    dialer: &RelayDialer,
+    current: Option<&Credentials>,
+) {
     loop {
-        tokio::time::sleep(CREDENTIALS_POLL).await;
+        tokio::select! {
+            () = tokio::time::sleep(CREDENTIALS_POLL) => {}
+            () = dialer.session_saved.notified() => {}
+        }
         client.reload_credentials();
         if client.credentials().as_ref() != current {
             return;

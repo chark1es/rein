@@ -139,6 +139,8 @@ pub struct AppState {
     pub alerts: Arc<crate::alerts::AgentAlertService>,
     /// The daemon's relay socket: peer dialling and the link status.
     pub relay: Arc<crate::remote::RelayDialer>,
+    /// The desktop-started sign-in of this computer (ADR-096).
+    pub connect_sign_in: Arc<crate::remote::ConnectSignIn>,
     /// Scheduled tasks and webhook automations.
     pub schedules: Arc<crate::schedules::ScheduleService>,
     /// Cross-harness memory (ADR-085).
@@ -4097,6 +4099,58 @@ mod tests {
             replay_gate: Arc::default(),
         };
         (connection, rx)
+    }
+
+    #[tokio::test]
+    async fn only_the_local_socket_may_sign_this_computer_in() {
+        let (_data, state, _thread) = replay_fixture().await;
+        let start = || ClientRequest::StartConnectSignIn {
+            connect_url: "https://rein.test".into(),
+            provider: "orbit".into(),
+            machine_name: None,
+            expected_user_id: None,
+            replace: true,
+        };
+        for origin in [
+            SessionOrigin::relay(Some("dev_phone".into()), Some([7; 32])),
+            SessionOrigin::secure([9; 32]),
+        ] {
+            let (mut connection, _rx) = replay_connection(&state, 8);
+            connection.origin = origin;
+            for request in [start(), ClientRequest::CancelConnectSignIn] {
+                let service = handlers::Service::of(&request).expect("a registered request");
+                let error = service
+                    .handle(&connection, request)
+                    .await
+                    .expect_err("a paired device is refused");
+                assert_eq!(error.code, ProtoErrorCode::Forbidden);
+            }
+        }
+        assert!(state.connect_sign_in.progress().is_none());
+
+        // The local socket reaches the service: a malformed URL is the
+        // service's own refusal, not the origin check.
+        let (connection, _rx) = replay_connection(&state, 8);
+        let request = ClientRequest::StartConnectSignIn {
+            connect_url: "not a url".into(),
+            provider: "orbit".into(),
+            machine_name: None,
+            expected_user_id: None,
+            replace: false,
+        };
+        let service = handlers::Service::of(&request).expect("a registered request");
+        let error = service
+            .handle(&connection, request)
+            .await
+            .expect_err("a malformed URL");
+        assert_eq!(error.code, ProtoErrorCode::InvalidRequest);
+        let service = handlers::Service::of(&ClientRequest::CancelConnectSignIn).unwrap();
+        assert!(matches!(
+            service
+                .handle(&connection, ClientRequest::CancelConnectSignIn)
+                .await,
+            Ok(ResponseBody::Ack)
+        ));
     }
 
     /// `count` small journal events on `thread_id`, each `size` bytes of text.

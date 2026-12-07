@@ -14,6 +14,7 @@ use crate::server::Connection;
 pub(super) mod account_limits;
 pub(super) mod acp_agents;
 pub(super) mod alerts;
+pub(super) mod connect_sign_in;
 pub(super) mod forge;
 pub(super) mod git_actions;
 pub(super) mod guest;
@@ -103,6 +104,7 @@ declare_services! {
     Projects => projects,
     NetworkAccess => network_access,
     RelayStatus => relay_status,
+    ConnectSignIn => connect_sign_in,
     TextGeneration => text_generation,
     Guest => guest,
     Alerts => alerts,

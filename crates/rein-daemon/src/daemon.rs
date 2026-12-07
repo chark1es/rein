@@ -1338,6 +1338,10 @@ impl Daemon {
             guest: Arc::clone(&self.guest),
             alerts: Arc::clone(&self.alerts),
             relay: Arc::clone(&self.relay_dialer),
+            connect_sign_in: crate::remote::ConnectSignIn::new(
+                Arc::clone(&self.connect),
+                Arc::clone(&self.relay_dialer),
+            ),
             schedules: Arc::clone(&self.schedules),
             memory: Arc::clone(&self.memory),
         };

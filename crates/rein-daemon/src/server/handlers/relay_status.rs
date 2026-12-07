@@ -1,7 +1,8 @@
 //! The daemon's own link to rein-connect, for Settings → Remote (ADR-090).
 //!
 //! Read-only: the connector follows the stored session by itself, so there is
-//! nothing to change here. The status carries reason codes, never error text.
+//! nothing to change here. The status carries reason codes, never error text,
+//! and the progress of a sign-in the desktop started (ADR-096).
 
 use rein_protocol::{ClientRequest, ProtoError, RelayLinkState, RelayLinkStatus, ResponseBody};
 use tokio::task::JoinHandle;
@@ -32,7 +33,10 @@ fn current(state: &crate::server::AppState) -> RelayLinkStatus {
     if state.secure.is_none() {
         return RelayLinkStatus::new(RelayLinkState::Off);
     }
-    state.relay.status()
+    RelayLinkStatus {
+        sign_in: state.connect_sign_in.progress(),
+        ..state.relay.status()
+    }
 }
 
 /// No transient events: the settings page asks again while it is open.

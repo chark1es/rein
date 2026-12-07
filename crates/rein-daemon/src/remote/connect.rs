@@ -110,6 +110,33 @@ impl std::fmt::Display for ConnectStatusError {
 
 impl std::error::Error for ConnectStatusError {}
 
+/// Why a device grant ended without a session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrantFailure {
+    /// The code expired before it was approved.
+    Expired,
+    /// The request was denied.
+    Denied,
+    /// This daemon's key was revoked while the code waited; a new key is
+    /// ready for the next sign-in.
+    Revoked,
+}
+
+impl std::fmt::Display for GrantFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Expired => "the device code expired before it was approved",
+            Self::Denied => "the login request was denied",
+            Self::Revoked => {
+                "this daemon's connect device was revoked while the code was waiting; \
+                 a new sign-in key is ready, run `reind login` again"
+            }
+        })
+    }
+}
+
+impl std::error::Error for GrantFailure {}
+
 /// A refresh finished after the stored session changed (a logout or a new
 /// login in another process); its tokens were discarded.
 #[derive(Debug)]
@@ -410,6 +437,14 @@ impl ConnectClient {
         self.proof_key.current().public().signing_public
     }
 
+    /// Replaces the key that signs connect requests with a new one, so the
+    /// next sign-in registers a new device. Signing this computer in to
+    /// another account on the same rein-connect needs it: there the old key
+    /// belongs to the old account (ADR-096).
+    pub fn rotate_proof_key(&self) -> Result<()> {
+        self.proof_key.rotate()
+    }
+
     /// The current credentials, if signed in.
     pub fn credentials(&self) -> Option<Credentials> {
         self.credentials
@@ -599,6 +634,18 @@ impl ConnectClient {
     /// Polls a device grant once.
     pub async fn poll_device_grant(&self, grant_id: &str) -> Result<DeviceGrantPollResponse> {
         let base = self.base_url()?;
+        self.poll_device_grant_at(&base, grant_id).await
+    }
+
+    /// Polls a device grant once on the rein-connect at `base`, which need
+    /// not be the one a stored session names: a sign-in that replaces a
+    /// session on another relay polls the new one.
+    async fn poll_device_grant_at(
+        &self,
+        base: &str,
+        grant_id: &str,
+    ) -> Result<DeviceGrantPollResponse> {
+        let base = base.trim_end_matches('/');
         let response = self
             .http
             .post(format!("{base}/v1/auth/device/poll"))
@@ -642,23 +689,37 @@ impl ConnectClient {
             .start_device_grant_as(connect_url, provider, kind, machine_name)
             .await?;
         on_code(&summary);
+        self.finish_device_grant(connect_url, &grant_id, &summary, kind)
+            .await
+    }
+
+    /// Polls a started device grant until it is approved, then saves the
+    /// session exactly as `reind login` does. The desktop's sign-in of this
+    /// computer (ADR-096) runs the same loop in the background.
+    ///
+    /// A grant that ends without a session fails with a [`GrantFailure`].
+    pub async fn finish_device_grant(
+        &self,
+        connect_url: &str,
+        grant_id: &str,
+        summary: &DeviceGrantSummary,
+        kind: ConnectDeviceKind,
+    ) -> Result<LoginOutcome> {
+        let base = connect_url.trim_end_matches('/');
         let mut interval = Duration::from_secs(summary.interval.max(1) as u64);
         let deadline =
             tokio::time::Instant::now() + Duration::from_secs(summary.expires_in.max(1) as u64);
         loop {
             if tokio::time::Instant::now() >= deadline {
-                bail!("the device code expired before it was approved");
+                return Err(GrantFailure::Expired.into());
             }
-            let poll = match self.poll_device_grant(&grant_id).await {
+            let poll = match self.poll_device_grant_at(base, grant_id).await {
                 Err(error) if is_device_revoked(&error) => {
                     // Revoked after the code was issued: the approval cannot
                     // register this key any more. Replace it so the next login
                     // works.
                     self.proof_key.rotate()?;
-                    bail!(
-                        "this daemon's connect device was revoked while the code was waiting; \
-                         a new sign-in key is ready, run `reind login` again"
-                    );
+                    return Err(GrantFailure::Revoked.into());
                 }
                 other => other?,
             };
@@ -678,7 +739,7 @@ impl ConnectClient {
                     }
                     let machine_id = device.machine_id.clone().unwrap_or_default();
                     let credentials = Credentials {
-                        connect_url: connect_url.trim_end_matches('/').to_owned(),
+                        connect_url: base.to_owned(),
                         user_id: user
                             .as_ref()
                             .map(|user| user.id.clone())
@@ -710,8 +771,8 @@ impl ConnectClient {
                     let retry = poll.retry_after.unwrap_or(5).max(1) as u64;
                     interval = Duration::from_secs(retry);
                 }
-                DeviceGrantStatus::Denied => bail!("the login request was denied"),
-                DeviceGrantStatus::Expired => bail!("the device code expired"),
+                DeviceGrantStatus::Denied => return Err(GrantFailure::Denied.into()),
+                DeviceGrantStatus::Expired => return Err(GrantFailure::Expired.into()),
             }
             tokio::time::sleep(interval).await;
         }

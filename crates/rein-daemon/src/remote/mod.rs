@@ -15,14 +15,15 @@ pub mod peer_relay;
 pub mod peers;
 pub mod registry;
 pub mod relay;
+pub mod sign_in;
 pub mod tailscale;
 
 use rein_transport::keys::KEY_LEN;
 
 pub use audit::{AuditRecord, RemoteAudit};
 pub use connect::{
-    ConnectClient, ConnectStatusError, DeviceGrantSummary, LoginOutcome, ProofKey, SessionChanged,
-    SessionRefused,
+    ConnectClient, ConnectStatusError, DeviceGrantSummary, GrantFailure, LoginOutcome, ProofKey,
+    SessionChanged, SessionRefused,
 };
 pub use credentials::{Credentials, SessionIdentity};
 pub use network::{advertised_addresses, local_ipv4};
@@ -30,6 +31,7 @@ pub use pairing::{DirectPairingFile, render_qr};
 pub use peer_relay::PeerRelayConnector;
 pub use registry::{Authorization, ConnectEntry, DeviceRegistry, Provenance, Role};
 pub use relay::{RelayDialer, run_relay};
+pub use sign_in::{ConnectSignIn, SignInRequest};
 pub use tailscale::TailscaleMode;
 
 /// Which physical path a daemon session arrived on.
