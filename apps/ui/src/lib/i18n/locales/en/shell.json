@@ -272,6 +272,10 @@
       "message": "rein-connect could not be reached.",
       "hint": "Check this device's internet connection. rein keeps retrying."
     },
+    "sessionExpired": {
+      "message": "This computer no longer has the session.",
+      "hint": "rein starts a new one at once."
+    },
     "notPaired": {
       "message": "This browser is not paired with a daemon.",
       "hint": "Scan the daemon's pairing code, then reopen the app."

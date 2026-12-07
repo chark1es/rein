@@ -958,6 +958,11 @@ export class SecureTransport implements Transport {
         queueMicrotask(() => this.restartFresh());
         return;
       }
+      // The app already said hello on this session, so it must say it again
+      // on a new one. `sessionExpired` tells `ReinClient` to reconnect at
+      // once rather than after its usual backoff (contract with ADR-092).
+      queueMicrotask(() => this.finishClose(1011, reason, false, { kind: "sessionExpired" }));
+      return;
     }
     const code = closeCodeFor(reason, this.established, this.resumeAttempted, hasPendingPairing());
     // `finishClose` frees the wasm object; defer so the current wasm callback

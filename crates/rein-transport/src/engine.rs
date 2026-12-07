@@ -220,6 +220,8 @@ struct PathRuntime {
     redial_attempts: u32,
     /// A wake probe's deadline; see [`TransportEngine::redial_now`].
     wake_deadline: Option<u64>,
+    /// `Open` was sent on the current channel and its `Welcome` has not come.
+    awaiting_welcome: bool,
 }
 
 /// One client transport session across several paths.
@@ -241,6 +243,9 @@ pub struct TransportEngine {
     last_authenticated_ms: u64,
     /// Jitter source, seeded from the session id.
     rng: u64,
+    /// Paths that completed Noise, sent `Open` with a ticket, and were closed
+    /// before any `Welcome`: how an older daemon refuses a stale ticket.
+    silent_refusals: u32,
 }
 
 impl std::fmt::Debug for TransportEngine {
@@ -288,6 +293,7 @@ impl TransportEngine {
             last_status_key: String::new(),
             last_authenticated_ms: 0,
             rng: seed_from(&config.session_id),
+            silent_refusals: 0,
             config,
         })
     }
@@ -326,6 +332,7 @@ impl TransportEngine {
                 dialing_since: None,
                 redial_attempts: 0,
                 wake_deadline: None,
+                awaiting_welcome: false,
             },
         );
         id
@@ -393,6 +400,7 @@ impl TransportEngine {
         runtime.dialing_since = None;
         runtime.redial_at = None;
         runtime.wake_deadline = None;
+        runtime.awaiting_welcome = false;
         let handshake_config = HandshakeConfig {
             session_id: &self.config.session_id,
             local_static: self.config.identity.noise_secret(),
@@ -422,10 +430,29 @@ impl TransportEngine {
     /// Marks a path's socket closed.
     pub fn on_path_closed(&mut self, path: PathId, now_ms: u64) -> Vec<Effect> {
         let mut effects = Vec::new();
+        if self.closed {
+            return effects;
+        }
+        let silently_refused = self.ticket.is_some()
+            && self
+                .paths
+                .get(&path)
+                .is_some_and(|runtime| runtime.awaiting_welcome);
+        if silently_refused {
+            // An older daemon reads `Open`, finds no session for the ticket
+            // and drops the socket without a reject. Once is a blip; twice
+            // (on any paths) is the daemon refusing the ticket.
+            self.silent_refusals += 1;
+            if self.silent_refusals >= 2 {
+                self.end(&mut effects, SESSION_EXPIRED_REASON);
+                return effects;
+            }
+        }
         if let Some(runtime) = self.paths.get_mut(&path) {
             if runtime.state == TransportPathState::Disabled {
                 return effects;
             }
+            runtime.awaiting_welcome = false;
             runtime.state = TransportPathState::Failed;
             runtime.channel = None;
             runtime.handshake = None;
@@ -480,18 +507,16 @@ impl TransportEngine {
                 let reason = parsed
                     .map(RejectReason::as_str)
                     .unwrap_or("peer rejected the path");
-                // The daemon no longer holds the session this ticket names,
-                // or the device was revoked. Every path would get the same
-                // answer, so end the session now: the caller starts a fresh
-                // one at once (expired) or stops (revoked).
-                if matches!(
-                    parsed,
-                    Some(RejectReason::SessionExpired | RejectReason::Revoked)
-                ) {
-                    let reason = if parsed == Some(RejectReason::SessionExpired) {
-                        SESSION_EXPIRED_REASON
-                    } else {
-                        reason
+                // Once this side presented a ticket, any refusal means the
+                // daemon will not take this session on any path: end it now.
+                // Revoked and unsupported keep their words (the caller stops);
+                // anything else is an expired session, and the caller starts
+                // a fresh one at once. Without a ticket, a revoke still ends
+                // everything; other rejects are path-local.
+                if self.ticket.is_some() || parsed == Some(RejectReason::Revoked) {
+                    let reason = match parsed {
+                        Some(RejectReason::Revoked | RejectReason::Unsupported) => reason,
+                        _ => SESSION_EXPIRED_REASON,
                     };
                     let mut effects = Vec::new();
                     self.end(&mut effects, reason);
@@ -766,6 +791,7 @@ impl TransportEngine {
         // daemon has not confirmed must never look online or pull traffic
         // off a working standby.
         runtime.state = TransportPathState::Probing;
+        runtime.awaiting_welcome = true;
         let token = self.ticket.map(|ticket| ticket.token);
         let (recv_next, send_next) = self.session.resume_state();
         self.send_control(
@@ -891,7 +917,9 @@ impl TransportEngine {
                     runtime.state = TransportPathState::Ready;
                     runtime.failure = None;
                     runtime.redial_attempts = 0;
+                    runtime.awaiting_welcome = false;
                 }
+                self.silent_refusals = 0;
                 self.last_authenticated_ms = now_ms;
                 if first {
                     effects.push(Effect::Established(ticket));
@@ -1339,6 +1367,7 @@ impl TransportEngine {
             runtime.pending_ping = None;
             runtime.dialing_since = None;
             runtime.wake_deadline = None;
+            runtime.awaiting_welcome = false;
             runtime.failure = Some(reason);
         }
         if self.active == Some(path) {

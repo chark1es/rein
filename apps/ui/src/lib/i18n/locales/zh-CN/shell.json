@@ -270,6 +270,10 @@
       "message": "无法连接到 rein-connect。",
       "hint": "请检查这台设备的网络连接。rein 会持续重试。"
     },
+    "sessionExpired": {
+      "message": "这台电脑上的会话已不存在。",
+      "hint": "rein 会立即开始一个新会话。"
+    },
     "notPaired": {
       "message": "此浏览器尚未与守护进程配对。",
       "hint": "扫描守护进程的配对码，然后重新打开应用。"

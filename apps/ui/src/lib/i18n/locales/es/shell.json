@@ -274,6 +274,10 @@
       "message": "No se pudo contactar con rein-connect.",
       "hint": "Revisa la conexión a internet de este dispositivo. rein sigue intentándolo."
     },
+    "sessionExpired": {
+      "message": "Este equipo ya no tiene la sesión.",
+      "hint": "rein inicia una nueva de inmediato."
+    },
     "notPaired": {
       "message": "Este navegador no está vinculado con ningún daemon.",
       "hint": "Escanea el código de vinculación del daemon y vuelve a abrir la app."

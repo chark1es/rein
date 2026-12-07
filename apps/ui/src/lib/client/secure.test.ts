@@ -690,6 +690,8 @@ describe("secure transport when the daemon refuses the resume", () => {
       await flush();
       expect(frames).toHaveLength(1);
       expect(frames[0]?.code).toBe(1011);
+      // The kind the client reconnects on at once, without its backoff.
+      expect(frames[0]?.error?.kind).toBe("sessionExpired");
       expect(secrets.store.has("test.expired-open")).toBe(false);
       expect(cores).toHaveLength(1);
     });

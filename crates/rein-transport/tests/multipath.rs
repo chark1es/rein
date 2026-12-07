@@ -37,6 +37,11 @@ struct Peer {
     ack_data: bool,
     /// Completes the Noise handshake but never answers `Open`.
     withhold_welcome: bool,
+    /// Like an older daemon refusing a stale ticket: completes Noise, reads
+    /// `Open`, then closes the socket without a reject.
+    drop_on_open: bool,
+    /// Paths this peer closed, for the harness to report to the engine.
+    dropped: Vec<PathId>,
 }
 
 impl Peer {
@@ -50,6 +55,8 @@ impl Peer {
             received: Vec::new(),
             ack_data: true,
             withhold_welcome: false,
+            drop_on_open: false,
+            dropped: Vec::new(),
         }
     }
 
@@ -134,6 +141,9 @@ impl Peer {
                     RecordKind::Control => match Control::decode(&record.payload).expect("control")
                     {
                         Control::Open { .. } if self.withhold_welcome => {}
+                        Control::Open { .. } if self.drop_on_open => {
+                            self.dropped.push(path_id);
+                        }
                         Control::Open {
                             recv_next,
                             send_next,
@@ -333,6 +343,13 @@ impl Harness {
             let Some(index) = due else { break };
             let (at, path, packet) = self.pending.remove(index).expect("due packet");
             let replies = self.peer.feed(path, &packet, at);
+            let dropped: Vec<PathId> = self.peer.dropped.drain(..).collect();
+            for closed in dropped {
+                self.pending.retain(|(_, pending, _)| *pending != closed);
+                self.peer.paths.remove(&closed);
+                let effects = self.engine.on_path_closed(closed, at);
+                self.apply(effects, at);
+            }
             for reply in replies {
                 // A late packet can arrive after the path already timed out.
                 // The production supervisor treats that as a path-local error,
@@ -965,4 +982,50 @@ fn traffic_stays_on_a_working_path_while_another_resumes_unconfirmed() {
     harness.advance(harness.now + 2_000);
     assert!(harness.redials.iter().any(|(_, id)| *id == direct));
     assert_eq!(harness.active(), relay);
+}
+
+#[test]
+fn an_older_daemon_dropping_a_stale_resume_ends_the_session_as_expired() {
+    let (mut harness, path) = single_path_harness(TransportPathKind::Direct);
+    harness.allow_close = true;
+    // The daemon restarted: it completes Noise, reads the stale ticket in
+    // `Open` and closes the socket, saying nothing.
+    harness.peer.drop_on_open = true;
+    let effects = harness.engine.on_path_closed(path, harness.now);
+    harness.apply(effects, harness.now);
+    harness.advance(harness.now + 3_000);
+    assert_eq!(
+        harness.closed.as_deref(),
+        Some(SESSION_EXPIRED_REASON),
+        "two silent refusals end the session instead of re-dialing for two minutes"
+    );
+}
+
+#[test]
+fn once_a_ticket_was_presented_any_reject_ends_the_session() {
+    use rein_transport::wire::RejectReason;
+    for (reject, expected) in [
+        (RejectReason::NotPaired, SESSION_EXPIRED_REASON),
+        (RejectReason::BadHandshake, SESSION_EXPIRED_REASON),
+        (RejectReason::Revoked, "device was revoked"),
+        (RejectReason::Unsupported, "unsupported transport version"),
+    ] {
+        let (mut harness, path) = single_path_harness(TransportPathKind::Direct);
+        harness.allow_close = true;
+        let packet = Packet {
+            kind: PacketKind::Reject,
+            session_id: CLIENT_SESSION,
+            body: vec![reject as u8],
+        }
+        .encode();
+        // A re-dialed path's handshake is refused.
+        harness.engine.on_path_closed(path, harness.now);
+        let _ = harness.engine.on_path_open(path, harness.now);
+        let effects = harness
+            .engine
+            .on_packet(path, &packet, harness.now)
+            .expect("reject");
+        harness.apply(effects, harness.now);
+        assert_eq!(harness.closed.as_deref(), Some(expected), "{reject:?}");
+    }
 }
