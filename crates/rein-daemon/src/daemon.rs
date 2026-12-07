@@ -1392,6 +1392,7 @@ impl Daemon {
             Arc::clone(&self.connect),
         )));
         if let Some(service) = &secure {
+            self.relay_dialer.prime(self.connect.is_logged_in());
             remote_tasks.push(tokio::spawn(crate::remote::peers::run_peer_sync(
                 Arc::clone(&self.connect),
                 mcp.peers(),

@@ -20,8 +20,10 @@ pub mod tailscale;
 use rein_transport::keys::KEY_LEN;
 
 pub use audit::{AuditRecord, RemoteAudit};
-pub use connect::{ConnectClient, ConnectStatusError, DeviceGrantSummary, LoginOutcome, ProofKey};
-pub use credentials::Credentials;
+pub use connect::{
+    ConnectClient, ConnectStatusError, DeviceGrantSummary, LoginOutcome, ProofKey, SessionChanged,
+};
+pub use credentials::{Credentials, SessionIdentity};
 pub use network::{advertised_addresses, local_ipv4};
 pub use pairing::{DirectPairingFile, render_qr};
 pub use peer_relay::PeerRelayConnector;

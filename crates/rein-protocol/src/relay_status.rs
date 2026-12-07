@@ -77,6 +77,11 @@ pub struct RelayLinkStatus {
     /// stable.
     #[serde(default)]
     pub attempts: u32,
+    /// The rein-connect base URL this computer is, or would be, signed in to,
+    /// when the daemon knows one: what `reind login --connect` needs.
+    #[serde(default)]
+    #[ts(optional)]
+    pub connect_url: Option<String>,
 }
 
 impl RelayLinkStatus {
@@ -89,6 +94,7 @@ impl RelayLinkStatus {
             last_error: None,
             http_status: None,
             attempts: 0,
+            connect_url: None,
         }
     }
 }

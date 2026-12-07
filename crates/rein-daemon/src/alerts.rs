@@ -38,7 +38,18 @@ pub const OUTBOX_LIMIT: usize = 50;
 /// How long an alert may wait for the relay before it is too stale to send.
 pub const OUTBOX_TTL: Duration = Duration::from_secs(600);
 
+/// How long a finished or failed turn may wait. rein-connect drops a
+/// completion older than two minutes by default (`push_completion_max_age`),
+/// and an older relay without that check would buzz the phone about a turn
+/// long done, so the daemon applies the same window itself.
+pub const COMPLETION_TTL: Duration = Duration::from_secs(120);
+
+/// How often held alerts are retried while the socket is attached, for one
+/// held because the outbound queue was momentarily full.
+pub const OUTBOX_RETRY: Duration = Duration::from_secs(30);
+
 use crate::journal::WireEvent;
+use crate::remote::SessionIdentity;
 use crate::threads::ThreadManager;
 
 /// Persisted switch for this machine.
@@ -267,8 +278,16 @@ pub fn approval_state(kind: rein_protocol::ApprovalKind) -> AgentAlertState {
 /// How a transition leaves the daemon. Tests replace the relay with a recorder.
 #[async_trait::async_trait]
 pub trait ActivityPublisher: Send + Sync {
-    /// Publishes one activity; false means the relay is not connected.
-    async fn publish(&self, activity: AgentActivity) -> bool;
+    /// Publishes one activity on the relay socket `session` authenticated.
+    /// True only once the socket has taken it; false means it is not
+    /// connected, belongs to another session, or failed first.
+    async fn publish(&self, activity: AgentActivity, session: Option<&SessionIdentity>) -> bool;
+
+    /// The signed-in session alerts are published for. `None` means there is
+    /// nobody to deliver to, so nothing is held.
+    fn session(&self) -> Option<SessionIdentity> {
+        None
+    }
 
     /// Changes each time the relay reconnects, so held alerts can be sent.
     /// `None` means there is nothing to wait for.
@@ -279,8 +298,12 @@ pub trait ActivityPublisher: Send + Sync {
 
 #[async_trait::async_trait]
 impl ActivityPublisher for crate::remote::RelayDialer {
-    async fn publish(&self, activity: AgentActivity) -> bool {
-        self.publish_activity(activity)
+    async fn publish(&self, activity: AgentActivity, session: Option<&SessionIdentity>) -> bool {
+        self.publish_activity(activity, session).await
+    }
+
+    fn session(&self) -> Option<SessionIdentity> {
+        crate::remote::RelayDialer::session(self)
     }
 
     fn reconnects(&self) -> Option<watch::Receiver<u64>> {
@@ -294,6 +317,27 @@ struct HeldAlert {
     held_at: Instant,
     /// Hold order, so alerts held in the same instant still flush in order.
     order: u64,
+    /// The session it was raised under; it is only ever sent on a socket that
+    /// session authenticated.
+    session: SessionIdentity,
+}
+
+impl HeldAlert {
+    /// Whether it is still worth sending: a finished or failed turn for
+    /// [`COMPLETION_TTL`], like the relay's own freshness check, anything
+    /// else for [`OUTBOX_TTL`].
+    fn fresh(&self, now: Instant, wall: DateTime<Utc>) -> bool {
+        let ttl = if self.activity.state.is_terminal() {
+            COMPLETION_TTL
+        } else {
+            OUTBOX_TTL
+        };
+        let wall_age = wall
+            .signed_duration_since(self.activity.at)
+            .to_std()
+            .unwrap_or_default();
+        now.duration_since(self.held_at) < ttl && wall_age < ttl
+    }
 }
 
 /// Where an alert reads the thread's title and project from.
@@ -459,7 +503,8 @@ impl AgentAlertService {
         }));
     }
 
-    /// Sends held alerts each time the relay reconnects.
+    /// Sends held alerts each time the relay reconnects or the session
+    /// changes, and every [`OUTBOX_RETRY`] while any wait.
     async fn start_flusher(self: &Arc<Self>) {
         let mut slot = self.flusher.lock().await;
         if slot.is_some() {
@@ -472,7 +517,16 @@ impl AgentAlertService {
         // weakly: dropping the service ends the loop at its next wake.
         let service = Arc::downgrade(self);
         *slot = Some(tokio::spawn(async move {
-            while reconnects.changed().await.is_ok() {
+            let mut retry = tokio::time::interval(OUTBOX_RETRY);
+            retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut watching = true;
+            loop {
+                tokio::select! {
+                    changed = reconnects.changed(), if watching => watching = changed.is_ok(),
+                    // An alert held because the queue was momentarily full,
+                    // not because the socket was gone, goes out on its own.
+                    _ = retry.tick() => {}
+                }
                 let Some(service) = service.upgrade() else {
                     return;
                 };
@@ -481,10 +535,13 @@ impl AgentAlertService {
         }));
     }
 
-    /// Sends every held alert that is still fresh, oldest first.
+    /// Sends every held alert that is still fresh and belongs to the current
+    /// session, oldest first.
     ///
-    /// Each is removed once the relay takes it, so a later reconnect never
-    /// sends it again; the first refusal stops the flush and keeps the rest.
+    /// An alert held under another session (a sign-out, another account, a
+    /// revoked computer) is dropped, never sent. Each is removed only once
+    /// the relay socket has written it, so a later reconnect never sends it
+    /// again; the first refusal stops the flush and keeps the rest.
     pub async fn flush(&self) {
         let mut outbox = self.outbox.lock().await;
         if outbox.is_empty() {
@@ -494,8 +551,10 @@ impl AgentAlertService {
             outbox.clear();
             return;
         }
+        let session = self.publisher.session();
         let now = Instant::now();
-        outbox.retain(|_, held| now.duration_since(held.held_at) < OUTBOX_TTL);
+        let wall = Utc::now();
+        outbox.retain(|_, held| Some(&held.session) == session.as_ref() && held.fresh(now, wall));
         let mut waiting: Vec<(ThreadId, u64)> = outbox
             .iter()
             .map(|(thread, held)| (thread.clone(), held.order))
@@ -506,7 +565,11 @@ impl AgentAlertService {
                 continue;
             };
             let state = held.activity.state;
-            if !self.publisher.publish(held.activity.clone()).await {
+            if !self
+                .publisher
+                .publish(held.activity.clone(), Some(&held.session))
+                .await
+            {
                 return;
             }
             outbox.remove(&thread);
@@ -524,11 +587,17 @@ impl AgentAlertService {
         self.outbox.lock().await.len()
     }
 
-    /// Keeps an alert the relay could not take, replacing an older one for
-    /// the same thread; past [`OUTBOX_LIMIT`] the oldest thread's is dropped.
-    fn hold(outbox: &mut HashMap<ThreadId, HeldAlert>, activity: AgentActivity) {
+    /// Keeps an alert the relay could not take for `session`, replacing an
+    /// older one for the same thread; past [`OUTBOX_LIMIT`] the oldest
+    /// thread's is dropped.
+    fn hold(
+        outbox: &mut HashMap<ThreadId, HeldAlert>,
+        activity: AgentActivity,
+        session: SessionIdentity,
+    ) {
         let now = Instant::now();
-        outbox.retain(|_, held| now.duration_since(held.held_at) < OUTBOX_TTL);
+        let wall = Utc::now();
+        outbox.retain(|_, held| held.session == session && held.fresh(now, wall));
         let order = outbox
             .values()
             .map(|held| held.order + 1)
@@ -540,6 +609,7 @@ impl AgentAlertService {
                 activity,
                 held_at: now,
                 order,
+                session,
             },
         );
         while outbox.len() > OUTBOX_LIMIT {
@@ -551,6 +621,29 @@ impl AgentAlertService {
                 break;
             };
             outbox.remove(&oldest);
+        }
+    }
+
+    /// The thread's last open hand was answered: a held approval or question
+    /// must not reach the phone any more. While the turn runs on, it becomes
+    /// the `working` it replaced; otherwise it is dropped.
+    async fn retire_held_hand(&self, thread_id: &ThreadId, running: bool) {
+        let mut outbox = self.outbox.lock().await;
+        let Some(held) = outbox.get_mut(thread_id) else {
+            return;
+        };
+        if !matches!(
+            held.activity.state,
+            AgentAlertState::Approval | AgentAlertState::Input
+        ) {
+            return;
+        }
+        if running {
+            held.activity.state = AgentAlertState::Working;
+            held.activity.at = Utc::now();
+            held.activity.transition = uuid::Uuid::now_v7().to_string();
+        } else {
+            outbox.remove(thread_id);
         }
     }
 
@@ -637,7 +730,7 @@ impl AgentAlertService {
                 // Once answered, the same hand can be raised again later in
                 // the same turn and should alert again. The turn's own
                 // tracking stays, so a repeated start still publishes nothing.
-                let back_to_work = {
+                let (back_to_work, settled, running) = {
                     let mut published = self.published.lock().await;
                     let Some(alerts) = published.get_mut(&thread_id) else {
                         return;
@@ -645,13 +738,18 @@ impl AgentAlertService {
                     alerts.published = None;
                     alerts.limit_alerted = false;
                     alerts.open_hands.remove(&approval_id);
-                    let resume =
-                        alerts.running && alerts.told_waiting && alerts.open_hands.is_empty();
+                    let settled = alerts.open_hands.is_empty();
+                    let resume = alerts.running && alerts.told_waiting && settled;
                     if resume {
                         alerts.told_waiting = false;
                     }
-                    resume
+                    (resume, settled, alerts.running)
                 };
+                // Answered while the relay was down: the held hand must not
+                // ring the phone once it is back.
+                if settled {
+                    self.retire_held_hand(&thread_id, running).await;
+                }
                 // The phone still shows "Waiting for approval". While the turn
                 // runs on, a fresh `working` transition puts its Live Update
                 // back; a hand still open keeps it waiting (ADR-053).
@@ -829,6 +927,19 @@ impl AgentAlertService {
             transition: uuid::Uuid::now_v7().to_string(),
         };
         let mut outbox = self.outbox.lock().await;
+        // A flush holds this lock while it sends, then records what it sent:
+        // ask again now that nothing can be in flight, so the same state is
+        // never sent twice.
+        if self
+            .published
+            .lock()
+            .await
+            .get(&thread.id)
+            .and_then(|alerts| alerts.published)
+            == Some(state)
+        {
+            return false;
+        }
         if outbox
             .get(&thread.id)
             .is_some_and(|held| held.activity.state == state)
@@ -836,8 +947,17 @@ impl AgentAlertService {
             // The same transition already waits for the relay.
             return false;
         }
-        if !self.publisher.publish(activity.clone()).await {
-            Self::hold(&mut outbox, activity);
+        let session = self.publisher.session();
+        if !self
+            .publisher
+            .publish(activity.clone(), session.as_ref())
+            .await
+        {
+            // Held only for a signed-in session; with nobody to deliver to,
+            // there is nothing to keep.
+            if let Some(session) = session {
+                Self::hold(&mut outbox, activity, session);
+            }
             return false;
         }
         // Anything older for this thread is superseded by what was just sent.
@@ -864,7 +984,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ActivityPublisher for Recorder {
-        async fn publish(&self, activity: AgentActivity) -> bool {
+        async fn publish(
+            &self,
+            activity: AgentActivity,
+            _session: Option<&SessionIdentity>,
+        ) -> bool {
             self.sent.lock().await.push(activity);
             true
         }
@@ -1696,10 +1820,22 @@ mod tests {
         );
     }
 
-    /// A relay that can go down, with the reconnect signal the dialer gives.
+    fn account(user: &str) -> SessionIdentity {
+        SessionIdentity {
+            connect_url: "https://connect.invalid".into(),
+            user_id: user.into(),
+            device_id: format!("device-{user}"),
+            machine_id: "machine-1".into(),
+        }
+    }
+
+    /// A relay that can go down, with the session and reconnect signal the
+    /// dialer gives. `sent` records which session's socket took each alert.
     struct FlakyRelay {
         up: std::sync::atomic::AtomicBool,
+        session: std::sync::Mutex<Option<SessionIdentity>>,
         sent: Mutex<Vec<AgentActivity>>,
+        sent_on: Mutex<Vec<SessionIdentity>>,
         reconnects: watch::Sender<u64>,
     }
 
@@ -1707,7 +1843,9 @@ mod tests {
         fn down() -> Arc<Self> {
             Arc::new(Self {
                 up: std::sync::atomic::AtomicBool::new(false),
+                session: std::sync::Mutex::new(Some(account("a"))),
                 sent: Mutex::new(Vec::new()),
+                sent_on: Mutex::new(Vec::new()),
                 reconnects: watch::Sender::new(0),
             })
         }
@@ -1716,16 +1854,35 @@ mod tests {
             self.up.store(true, std::sync::atomic::Ordering::SeqCst);
             self.reconnects.send_modify(|generation| *generation += 1);
         }
+
+        /// A sign-out (`None`) or another account signing in.
+        fn switch_session(&self, session: Option<SessionIdentity>) {
+            *self.session.lock().unwrap() = session;
+            self.reconnects.send_modify(|generation| *generation += 1);
+        }
     }
 
     #[async_trait::async_trait]
     impl ActivityPublisher for FlakyRelay {
-        async fn publish(&self, activity: AgentActivity) -> bool {
-            if !self.up.load(std::sync::atomic::Ordering::SeqCst) {
+        async fn publish(
+            &self,
+            activity: AgentActivity,
+            session: Option<&SessionIdentity>,
+        ) -> bool {
+            let current = self.session.lock().unwrap().clone();
+            if !self.up.load(std::sync::atomic::Ordering::SeqCst)
+                || current.is_none()
+                || session != current.as_ref()
+            {
                 return false;
             }
             self.sent.lock().await.push(activity);
+            self.sent_on.lock().await.push(current.unwrap());
             true
+        }
+
+        fn session(&self) -> Option<SessionIdentity> {
+            self.session.lock().unwrap().clone()
         }
 
         fn reconnects(&self) -> Option<watch::Receiver<u64>> {

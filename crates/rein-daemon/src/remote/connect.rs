@@ -110,6 +110,19 @@ impl std::fmt::Display for ConnectStatusError {
 
 impl std::error::Error for ConnectStatusError {}
 
+/// A refresh finished after the stored session changed (a logout or a new
+/// login in another process); its tokens were discarded.
+#[derive(Debug)]
+pub struct SessionChanged;
+
+impl std::fmt::Display for SessionChanged {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the stored rein-connect session changed during a refresh")
+    }
+}
+
+impl std::error::Error for SessionChanged {}
+
 /// Whether `error` is connect refusing this daemon's proof key as revoked.
 fn is_device_revoked(error: &anyhow::Error) -> bool {
     error
@@ -631,9 +644,15 @@ impl ConnectClient {
             refresh_token: tokens.refresh_token.clone(),
             expires_at: Utc::now().timestamp() + tokens.expires_in,
             token_type: tokens.token_type.clone(),
-            ..credentials
+            ..credentials.clone()
         };
-        refreshed.save(&self.data_dir)?;
+        // `reind logout` or a new `reind login` may have run while this
+        // refresh was in flight. Their session wins: writing this one would
+        // sign the old session back in.
+        if !refreshed.save_if_current(&self.data_dir, &credentials)? {
+            self.reload_credentials();
+            return Err(SessionChanged.into());
+        }
         *self
             .credentials
             .write()

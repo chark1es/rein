@@ -18,6 +18,55 @@ use serde::{Deserialize, Serialize};
 /// File name inside the daemon data directory.
 pub const CREDENTIALS_FILE: &str = "connect-credentials.json";
 
+/// Serialises every write of the credentials file across processes.
+///
+/// `reind login` and `reind logout` run beside a serving daemon whose token
+/// refresh also writes the file. Each write takes this lock, so a refresh
+/// that finishes after a logout or a new login can check what the file holds
+/// and leave it alone instead of bringing the old session back.
+const CREDENTIALS_LOCK_FILE: &str = "connect-credentials.lock";
+
+/// Who a stored session belongs to: what stays the same when tokens rotate.
+///
+/// Everything the relay connector holds (the socket, the alerts waiting for
+/// it) belongs to one identity and is dropped when it changes (ADR-090).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SessionIdentity {
+    /// The rein-connect base URL.
+    pub connect_url: String,
+    /// The signed-in account.
+    pub user_id: String,
+    /// This daemon's connect device.
+    pub device_id: String,
+    /// This daemon's machine.
+    pub machine_id: String,
+}
+
+/// Holds the credentials lock until dropped.
+struct CredentialsLock(std::fs::File);
+
+impl CredentialsLock {
+    fn acquire(data_dir: &Path) -> Result<Self> {
+        let path = data_dir.join(CREDENTIALS_LOCK_FILE);
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .with_context(|| format!("open the credentials lock {}", path.display()))?;
+        file.lock()
+            .with_context(|| format!("lock the credentials file {}", path.display()))?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for CredentialsLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// A persisted rein-connect session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Credentials {
@@ -55,6 +104,39 @@ impl Credentials {
 
     /// Writes credentials into `data_dir` with private permissions.
     pub fn save(&self, data_dir: &Path) -> Result<()> {
+        let _lock = CredentialsLock::acquire(data_dir)?;
+        self.write(data_dir)
+    }
+
+    /// Replaces the stored session with `self` only while the file still
+    /// holds `expected` (same identity and refresh token). Returns whether it
+    /// wrote: `false` means another process signed out or in meanwhile, and
+    /// its session stands.
+    pub fn save_if_current(&self, data_dir: &Path, expected: &Credentials) -> Result<bool> {
+        let _lock = CredentialsLock::acquire(data_dir)?;
+        let current = Self::load(data_dir)?;
+        let unchanged = current.as_ref().is_some_and(|current| {
+            current.identity() == expected.identity()
+                && current.refresh_token == expected.refresh_token
+        });
+        if !unchanged {
+            return Ok(false);
+        }
+        self.write(data_dir)?;
+        Ok(true)
+    }
+
+    /// The identity this session belongs to.
+    pub fn identity(&self) -> SessionIdentity {
+        SessionIdentity {
+            connect_url: self.connect_url.trim_end_matches('/').to_owned(),
+            user_id: self.user_id.clone(),
+            device_id: self.device_id.clone(),
+            machine_id: self.machine_id.clone(),
+        }
+    }
+
+    fn write(&self, data_dir: &Path) -> Result<()> {
         let path = data_dir.join(CREDENTIALS_FILE);
         let body = serde_json::to_vec(self).context("serialise connect credentials")?;
         write_secret_file(&path, &body)
@@ -64,6 +146,7 @@ impl Credentials {
 
     /// Removes the credentials file, ignoring a missing file.
     pub fn remove(data_dir: &Path) -> Result<()> {
+        let _lock = CredentialsLock::acquire(data_dir)?;
         let path = data_dir.join(CREDENTIALS_FILE);
         remove_secret_file(&path)
             .with_context(|| format!("remove connect credentials {}", path.display()))?;
@@ -112,6 +195,40 @@ mod tests {
         );
         Credentials::remove(dir.path()).unwrap();
         assert!(Credentials::load(dir.path()).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_refresh_never_overwrites_a_session_that_changed_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let started = credentials();
+        started.save(dir.path()).unwrap();
+        let refreshed = Credentials {
+            access_token: format!("{}-2", started.access_token),
+            refresh_token: format!("{}-2", started.refresh_token),
+            ..started.clone()
+        };
+        // Unchanged: the refresh lands.
+        assert!(refreshed.save_if_current(dir.path(), &started).unwrap());
+        assert_eq!(Credentials::load(dir.path()).unwrap(), Some(refreshed.clone()));
+
+        // `reind logout` ran while a second refresh was in flight: the file
+        // stays gone.
+        Credentials::remove(dir.path()).unwrap();
+        let late = Credentials {
+            refresh_token: format!("{}-3", refreshed.refresh_token),
+            ..refreshed.clone()
+        };
+        assert!(!late.save_if_current(dir.path(), &refreshed).unwrap());
+        assert!(Credentials::load(dir.path()).unwrap().is_none());
+
+        // Another account signed in meanwhile: its session stands.
+        let other = Credentials {
+            user_id: "user-2".into(),
+            ..credentials()
+        };
+        other.save(dir.path()).unwrap();
+        assert!(!late.save_if_current(dir.path(), &refreshed).unwrap());
+        assert_eq!(Credentials::load(dir.path()).unwrap(), Some(other));
     }
 
     #[test]

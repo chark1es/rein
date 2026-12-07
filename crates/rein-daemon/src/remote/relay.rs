@@ -27,11 +27,11 @@ use rein_transport::relay::{
     RelayError, RelayFrame as LinkFrame, RelayLink as TransportRelayLink, RelayRequest, RelayRole,
 };
 use rein_transport::server::{Link, LinkError, SecureService};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
 use super::registry::{ConnectEntry, DeviceRegistry};
-use super::{ConnectClient, Credentials, SessionOrigin};
+use super::{ConnectClient, Credentials, SessionIdentity, SessionOrigin};
 use crate::server::{AppState, serve_secure_link};
 
 /// How often the daemon pings the relay.
@@ -740,8 +740,11 @@ pub struct RelayDialer {
     next: AtomicU64,
     /// The link's state for `GetRelayStatus`.
     status: tokio::sync::watch::Sender<RelayLinkStatus>,
-    /// Bumped each time a socket attaches, so the alert outbox can flush on
-    /// every reconnect.
+    /// The signed-in session the connector works for, `None` while signed
+    /// out or refused. Everything the connector holds belongs to it.
+    session: Mutex<Option<SessionIdentity>>,
+    /// Bumped each time a socket attaches or the session changes, so the
+    /// alert outbox can flush, or drop what another session left.
     generation: tokio::sync::watch::Sender<u64>,
 }
 
@@ -751,6 +754,7 @@ impl Default for RelayDialer {
             state: Mutex::new(None),
             next: AtomicU64::new(0),
             status: tokio::sync::watch::Sender::new(RelayLinkStatus::default()),
+            session: Mutex::new(None),
             generation: tokio::sync::watch::Sender::new(0),
         }
     }
@@ -769,7 +773,16 @@ impl std::fmt::Debug for RelayDialer {
 struct DialerState {
     outbound: mpsc::Sender<RelayFrame>,
     connections: Connections,
+    /// Alerts, each with a receipt the writer fires once its frame is
+    /// written to the socket.
+    alerts: mpsc::Sender<(RelayFrame, oneshot::Sender<()>)>,
+    /// The session that authenticated this socket.
+    session: SessionIdentity,
 }
+
+/// How long a published alert may wait for its frame to be written before
+/// it is kept for the next attempt instead.
+const ALERT_WRITE_WAIT: Duration = Duration::from_secs(5);
 
 impl RelayDialer {
     /// Creates a dialer with no socket yet.
@@ -777,15 +790,47 @@ impl RelayDialer {
         Self::default()
     }
 
-    fn attach(&self, outbound: mpsc::Sender<RelayFrame>, connections: Connections) {
+    fn attach(&self, state: DialerState) {
         *self
             .state
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(DialerState {
-            outbound,
-            connections,
-        });
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(state);
         self.generation.send_modify(|generation| *generation += 1);
+    }
+
+    /// The signed-in session the connector works for.
+    pub fn session(&self) -> Option<SessionIdentity> {
+        self.session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Records the session the connector works for; a change wakes the
+    /// alert outbox so it drops what the old session left.
+    fn set_session(&self, session: Option<SessionIdentity>) {
+        let changed = {
+            let mut current = self
+                .session
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let changed = *current != session;
+            *current = session;
+            changed
+        };
+        if changed {
+            self.generation.send_modify(|generation| *generation += 1);
+        }
+    }
+
+    /// Sets the first status before the connector task runs, so the first
+    /// request after start already has the truth.
+    pub fn prime(&self, signed_in: bool) {
+        self.set_status(RelayLinkStatus::new(if signed_in {
+            RelayLinkState::Connecting
+        } else {
+            RelayLinkState::NotSignedIn
+        }));
     }
 
     /// The relay link's current state.
@@ -798,7 +843,8 @@ impl RelayDialer {
         self.status.subscribe()
     }
 
-    /// Follows reconnects: the value changes each time a socket attaches.
+    /// Follows reconnects: the value changes each time a socket attaches or
+    /// the session changes.
     pub fn watch_reconnects(&self) -> tokio::sync::watch::Receiver<u64> {
         self.generation.subscribe()
     }
@@ -831,9 +877,16 @@ impl RelayDialer {
 
     /// Publishes one agent-activity transition over the shared relay socket.
     ///
-    /// Connect reads only this fixed payload (ADR-051). A socket that is not
-    /// attached reports false so no alert is claimed as delivered.
-    pub fn publish_activity(&self, activity: rein_protocol::AgentActivity) -> bool {
+    /// Connect reads only this fixed payload (ADR-051). It goes out only on a
+    /// socket that `session` authenticated, and counts as delivered only once
+    /// the writer has written its frame: a socket that is not attached,
+    /// belongs to another session, or dies first reports false, and the
+    /// caller keeps the alert.
+    pub async fn publish_activity(
+        &self,
+        activity: rein_protocol::AgentActivity,
+        session: Option<&SessionIdentity>,
+    ) -> bool {
         let Some(state) = self
             .state
             .lock()
@@ -842,6 +895,9 @@ impl RelayDialer {
         else {
             return false;
         };
+        if session != Some(&state.session) {
+            return false;
+        }
         let frame = match serde_json::to_vec(&activity) {
             Ok(payload) => RelayFrame {
                 conn_id: String::new(),
@@ -853,7 +909,14 @@ impl RelayDialer {
                 return false;
             }
         };
-        state.outbound.try_send(frame).is_ok()
+        let (written, receipt) = oneshot::channel();
+        if state.alerts.try_send((frame, written)).is_err() {
+            return false;
+        }
+        matches!(
+            tokio::time::timeout(ALERT_WRITE_WAIT, receipt).await,
+            Ok(Ok(()))
+        )
     }
 
     /// Opens one peer MCP session to `machine_id` over the shared socket.
@@ -1005,6 +1068,8 @@ enum DialFailure {
     /// rein-connect refused the session itself (`invalid_grant`, a revoked
     /// device). Retrying cannot help until the computer signs in again.
     SignedOut,
+    /// Another process changed the stored session during a refresh.
+    SessionChanged,
     /// The relay is restarting and refused the upgrade with 503
     /// `relay_restarting`; treated like close code 1012.
     Restarting,
@@ -1094,6 +1159,12 @@ fn session_failure(client: &ConnectClient, error: &anyhow::Error) -> DialFailure
     if !client.is_logged_in() {
         return DialFailure::NotSignedIn;
     }
+    if error
+        .chain()
+        .any(|cause| cause.downcast_ref::<super::SessionChanged>().is_some())
+    {
+        return DialFailure::SessionChanged;
+    }
     let refused = error
         .chain()
         .find_map(|cause| cause.downcast_ref::<super::ConnectStatusError>())
@@ -1129,6 +1200,7 @@ impl From<DialFailure> for LinkEnd {
             DialFailure::NotSignedIn => Self::NotSignedIn,
             DialFailure::SignedOut => Self::SignedOut,
             DialFailure::Restarting => Self::Restarting,
+            DialFailure::SessionChanged => Self::CredentialsChanged,
             DialFailure::Unauthorized => Self::Failed(RelayLinkError::Refused, Some(401)),
             DialFailure::Failed {
                 reason,
@@ -1204,26 +1276,33 @@ async fn supervise(context: &RelayContext, dial: &dyn RelayDial) {
     loop {
         client.reload_credentials();
         let Some(session) = client.credentials() else {
-            dialer.set_status(RelayLinkStatus::new(RelayLinkState::NotSignedIn));
+            dialer.set_session(None);
+            dialer.set_status(RelayLinkStatus {
+                connect_url: unsigned_connect_url(client),
+                ..RelayLinkStatus::new(RelayLinkState::NotSignedIn)
+            });
             backoff = Backoff::default();
             last_error = None;
             wait_for_session_change(client, None).await;
             continue;
         };
-        dialer.set_status(RelayLinkStatus {
-            last_error: last_error.map(|(reason, _)| reason),
-            http_status: last_error.and_then(|(_, status)| status),
-            attempts: backoff.failures,
-            ..RelayLinkStatus::new(RelayLinkState::Connecting)
-        });
-        let (end, connected_for) = connect_once(context, dial).await;
+        // One owner: a new identity drops what the old one left behind.
+        dialer.set_session(Some(session.identity()));
+        let connect_url = session.identity().connect_url;
+        dialer.set_status(connecting(&connect_url, last_error, backoff.failures, None));
+        let (end, connected_for) = connect_once(context, dial, &session.identity()).await;
         match end {
             LinkEnd::NotSignedIn => continue,
             LinkEnd::SignedOut => {
                 tracing::warn!(
                     "rein-connect refused this computer's session; sign in again with `reind login`"
                 );
-                dialer.set_status(RelayLinkStatus::new(RelayLinkState::SignedOut));
+                // A refused or revoked session owns nothing any more.
+                dialer.set_session(None);
+                dialer.set_status(RelayLinkStatus {
+                    connect_url: Some(session.identity().connect_url),
+                    ..RelayLinkStatus::new(RelayLinkState::SignedOut)
+                });
                 backoff = Backoff::default();
                 last_error = None;
                 wait_for_session_change(client, Some(&session)).await;
@@ -1244,17 +1323,43 @@ async fn supervise(context: &RelayContext, dial: &dyn RelayDial) {
             }
         }
         let delay = backoff.next_delay(end, connected_for, rand::random::<f64>());
-        dialer.set_status(RelayLinkStatus {
-            next_retry_at: chrono::Duration::from_std(delay)
+        dialer.set_status(connecting(
+            &connect_url,
+            last_error,
+            backoff.failures,
+            chrono::Duration::from_std(delay)
                 .ok()
                 .map(|delay| chrono::Utc::now() + delay),
-            last_error: last_error.map(|(reason, _)| reason),
-            http_status: last_error.and_then(|(_, status)| status),
-            attempts: backoff.failures,
-            ..RelayLinkStatus::new(RelayLinkState::Connecting)
-        });
+        ));
         tokio::time::sleep(delay).await;
     }
+}
+
+/// The status while dialling or waiting for the next attempt.
+fn connecting(
+    connect_url: &str,
+    last_error: Option<(RelayLinkError, Option<u16>)>,
+    attempts: u32,
+    next_retry_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> RelayLinkStatus {
+    RelayLinkStatus {
+        connect_url: Some(connect_url.to_owned()),
+        last_error: last_error.map(|(reason, _)| reason),
+        http_status: last_error.and_then(|(_, status)| status),
+        attempts,
+        next_retry_at,
+        ..RelayLinkStatus::new(RelayLinkState::Connecting)
+    }
+}
+
+/// The rein-connect URL a signed-out computer would sign in to, when the
+/// daemon knows one.
+fn unsigned_connect_url(client: &ConnectClient) -> Option<String> {
+    client.public_base_url().or_else(|| {
+        rein_protocol::legacy::env_var("REIN_CONNECT_URL")
+            .map(|url| url.trim_end_matches('/').to_owned())
+            .filter(|url| !url.is_empty())
+    })
 }
 
 /// Waits until the stored session differs from `current`.
@@ -1268,10 +1373,18 @@ async fn wait_for_session_change(client: &ConnectClient, current: Option<&Creden
     }
 }
 
-/// Dials once, retrying a stale token once, then serves the socket.
+/// Dials once as `session`, retrying a stale token once, then serves the
+/// socket.
 ///
-/// Returns how the attempt ended and, when a socket came up, for how long.
-async fn connect_once(context: &RelayContext, dial: &dyn RelayDial) -> (LinkEnd, Option<Duration>) {
+/// A dial can finish after another process signed out or in. The socket is
+/// attached only if the stored session is still the one it was dialled for;
+/// otherwise it is dropped unused. Returns how the attempt ended and, when a
+/// socket came up, for how long.
+async fn connect_once(
+    context: &RelayContext,
+    dial: &dyn RelayDial,
+    session: &SessionIdentity,
+) -> (LinkEnd, Option<Duration>) {
     let client = &context.client;
     let socket = match dial.dial(client).await {
         Ok(socket) => socket,
@@ -1288,14 +1401,100 @@ async fn connect_once(context: &RelayContext, dial: &dyn RelayDial) -> (LinkEnd,
         }
         Err(failure) => return (failure.into(), None),
     };
+    client.reload_credentials();
+    let current = client.credentials().map(|credentials| credentials.identity());
+    if current.as_ref() != Some(session) {
+        tracing::info!("the stored session changed during the dial; dropping that socket");
+        return (
+            if current.is_none() {
+                LinkEnd::NotSignedIn
+            } else {
+                LinkEnd::CredentialsChanged
+            },
+            None,
+        );
+    }
     let started = tokio::time::Instant::now();
-    let end = serve_socket(context, socket).await;
+    let end = serve_socket(context, socket, session.clone()).await;
     (end, Some(started.elapsed()))
 }
 
-/// Serves one relay socket until it closes, goes silent or the session
-/// changes.
-async fn serve_socket(context: &RelayContext, socket: Box<dyn RelaySocket>) -> LinkEnd {
+/// What the socket loop asks the writer to do besides forwarding frames.
+enum WriterControl {
+    /// Send a WebSocket ping and the relay's JSON ping.
+    Ping,
+    /// Send a close frame and stop.
+    Close,
+}
+
+/// Owns the socket's write half.
+///
+/// Writes run here, apart from the loop that reads, so a write the relay is
+/// not taking can never hold up the silence deadline or the credential
+/// check. A write that cannot finish within [`SILENCE_LIMIT`] ends the task,
+/// and so the socket. An alert's receipt fires only once its frame is
+/// written; a frame left behind drops its receipt, so the alert stays held.
+async fn run_writer(
+    mut sink: impl futures::Sink<Message, Error = WsError> + Unpin,
+    mut outbound: mpsc::Receiver<RelayFrame>,
+    mut alerts: mpsc::Receiver<(RelayFrame, oneshot::Sender<()>)>,
+    mut control: mpsc::Receiver<WriterControl>,
+) {
+    let text = |frame: &RelayFrame| serde_json::to_string(frame).ok();
+    loop {
+        tokio::select! {
+            biased;
+            command = control.recv() => match command {
+                Some(WriterControl::Ping) => {
+                    let ping = RelayFrame {
+                        conn_id: String::new(),
+                        kind: RelayFrameKind::Ping,
+                        payload: Vec::new(),
+                    };
+                    // A WebSocket ping draws a pong from any relay; the JSON
+                    // ping is what an older relay counts as presence.
+                    let Some(ping) = text(&ping) else { continue };
+                    if !write(&mut sink, Message::Ping(Vec::new().into())).await
+                        || !write(&mut sink, Message::Text(ping.into())).await
+                    {
+                        return;
+                    }
+                }
+                Some(WriterControl::Close) | None => {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(1),
+                        sink.send(Message::Close(None)),
+                    )
+                    .await;
+                    return;
+                }
+            },
+            alert = alerts.recv() => {
+                let Some((frame, written)) = alert else { return };
+                let Some(body) = text(&frame) else { continue };
+                if !write(&mut sink, Message::Text(body.into())).await {
+                    return;
+                }
+                let _ = written.send(());
+            }
+            frame = outbound.recv() => {
+                let Some(frame) = frame else { return };
+                let Some(body) = text(&frame) else { continue };
+                if !write(&mut sink, Message::Text(body.into())).await {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Serves one relay socket, authenticated as `session`, until it closes,
+/// goes silent, its writes stall or the session changes.
+async fn serve_socket(
+    context: &RelayContext,
+    socket: Box<dyn RelaySocket>,
+    session: SessionIdentity,
+) -> LinkEnd {
     let RelayContext {
         state,
         service,
@@ -1303,7 +1502,6 @@ async fn serve_socket(context: &RelayContext, socket: Box<dyn RelaySocket>) -> L
         registry,
         dialer,
     } = context;
-    let session = client.credentials();
     tracing::info!(machine = ?client.machine_id(), "relay connected");
     let (mut sink, mut stream) = socket.split();
     // Say what this daemon understands before any guest exchange can start.
@@ -1324,10 +1522,19 @@ async fn serve_socket(context: &RelayContext, socket: Box<dyn RelaySocket>) -> L
         return LinkEnd::Failed(RelayLinkError::Closed, None);
     }
     let connections: Connections = Arc::new(Mutex::new(HashMap::new()));
-    let (out_tx, mut out_rx) = mpsc::channel::<RelayFrame>(256);
-    dialer.attach(out_tx.clone(), Arc::clone(&connections));
+    let (out_tx, out_rx) = mpsc::channel::<RelayFrame>(256);
+    let (alerts_tx, alerts_rx) = mpsc::channel(64);
+    let (control_tx, control_rx) = mpsc::channel(4);
+    let mut writer = tokio::spawn(run_writer(sink, out_rx, alerts_rx, control_rx));
+    dialer.attach(DialerState {
+        outbound: out_tx.clone(),
+        connections: Arc::clone(&connections),
+        alerts: alerts_tx,
+        session: session.clone(),
+    });
     dialer.set_status(RelayLinkStatus {
         connected_since: Some(chrono::Utc::now()),
+        connect_url: Some(session.connect_url.clone()),
         ..RelayLinkStatus::new(RelayLinkState::Connected)
     });
     let start = tokio::time::Instant::now();
@@ -1343,14 +1550,8 @@ async fn serve_socket(context: &RelayContext, socket: Box<dyn RelaySocket>) -> L
 
     let end = loop {
         tokio::select! {
-            outgoing = out_rx.recv() => {
-                let Some(frame) = outgoing else {
-                    break LinkEnd::Failed(RelayLinkError::Closed, None);
-                };
-                let Ok(text) = serde_json::to_string(&frame) else { continue };
-                if !write(&mut sink, Message::Text(text.into())).await {
-                    break LinkEnd::Failed(RelayLinkError::Closed, None);
-                }
+            _ = &mut writer => {
+                break LinkEnd::Failed(RelayLinkError::Closed, None);
             }
             incoming = stream.next() => {
                 // Any frame at all, control frames included, proves the relay
@@ -1365,6 +1566,10 @@ async fn serve_socket(context: &RelayContext, socket: Box<dyn RelaySocket>) -> L
                                 continue;
                             }
                         };
+                        if is_own_revocation(&event, &session) {
+                            tracing::warn!("rein-connect revoked this computer; leaving the relay");
+                            break LinkEnd::SignedOut;
+                        }
                         if let Err(error) = handle_event(
                             event, state, service, client, registry, &connections, &out_tx, &guests,
                         )
@@ -1390,28 +1595,18 @@ async fn serve_socket(context: &RelayContext, socket: Box<dyn RelaySocket>) -> L
                 }
             }
             _ = ping.tick() => {
-                let frame = RelayFrame {
-                    conn_id: String::new(),
-                    kind: RelayFrameKind::Ping,
-                    payload: Vec::new(),
-                };
-                let Ok(text) = serde_json::to_string(&frame) else { continue };
-                // A WebSocket ping draws a pong from any relay; the JSON ping
-                // is what an older relay counts as presence.
-                if !write(&mut sink, Message::Ping(Vec::new().into())).await
-                    || !write(&mut sink, Message::Text(text.into())).await
-                {
-                    break LinkEnd::Failed(RelayLinkError::Closed, None);
-                }
+                // A full control queue means the writer is already behind;
+                // the silence and write deadlines decide, not this tick.
+                let _ = control_tx.try_send(WriterControl::Ping);
             }
             _ = credentials.tick() => {
                 client.reload_credentials();
-                let current = client.credentials();
-                if current.is_none() {
-                    break LinkEnd::NotSignedIn;
-                }
-                if !same_identity(current.as_ref(), session.as_ref()) {
-                    break LinkEnd::CredentialsChanged;
+                match client.credentials() {
+                    None => break LinkEnd::NotSignedIn,
+                    Some(current) if current.identity() != session => {
+                        break LinkEnd::CredentialsChanged;
+                    }
+                    Some(_) => {}
                 }
             }
             _ = &mut silence => {
@@ -1424,26 +1619,36 @@ async fn serve_socket(context: &RelayContext, socket: Box<dyn RelaySocket>) -> L
         }
     };
     dialer.detach(&connections);
-    if matches!(end, LinkEnd::NotSignedIn | LinkEnd::CredentialsChanged) {
+    if matches!(
+        end,
+        LinkEnd::NotSignedIn | LinkEnd::CredentialsChanged | LinkEnd::SignedOut
+    ) && !writer.is_finished()
+    {
         // Leaving on purpose: say so instead of letting the relay time out.
-        let _ = tokio::time::timeout(Duration::from_secs(1), sink.send(Message::Close(None))).await;
+        let _ = control_tx.try_send(WriterControl::Close);
+        if tokio::time::timeout(Duration::from_secs(2), &mut writer)
+            .await
+            .is_err()
+        {
+            writer.abort();
+        }
+    } else {
+        writer.abort();
     }
     end
 }
 
-/// Whether two stored sessions are the same sign-in; a token refresh changes
-/// the tokens, not the identity.
-fn same_identity(left: Option<&Credentials>, right: Option<&Credentials>) -> bool {
-    match (left, right) {
-        (Some(left), Some(right)) => {
-            left.connect_url == right.connect_url
-                && left.user_id == right.user_id
-                && left.device_id == right.device_id
-                && left.machine_id == right.machine_id
-        }
-        (None, None) => true,
-        _ => false,
-    }
+/// Whether `event` revokes the device this socket is authenticated as.
+///
+/// rein-connect tells a daemon's own socket when a device is revoked. For any
+/// other device that is a paired device leaving; for this daemon's own device
+/// it means the session is gone, and the socket must not stay up as if it
+/// were still signed in.
+fn is_own_revocation(event: &RelayServerEvent, session: &SessionIdentity) -> bool {
+    matches!(
+        event,
+        RelayServerEvent::DeviceRevoked { device_id, .. } if *device_id == session.device_id
+    )
 }
 
 /// Writes one message, giving up when the relay stops taking bytes.
