@@ -5454,8 +5454,9 @@ The connector now:
 - **Follows the stored session.** It runs whenever the secure transport exists and re-reads
   `connect-credentials.json` every 5 s, so `reind login` from another process starts it and
   `reind logout` stops it (the socket is closed politely). A 401 on the upgrade refreshes the
-  token and dials once more. A refresh connect refuses (`invalid_grant`, `device_revoked`, or a
-  401/403) stops the loop with status `signed_out` until the stored session changes. Peer sync,
+  token and dials once more. A refresh connect refuses (`invalid_grant` or `device_revoked`)
+  stops the loop with status `signed_out` until the stored session changes; any other 401/403
+  (a proxy page, a proof error such as `invalid_proof`) is retried, never read as a sign-out. Peer sync,
   presence and usage sync now start the same way and skip their work while signed out; the remote
   audit mirror still binds at start.
 - **Reports its state** through `GetRelayStatus` (view scope): `connected` with

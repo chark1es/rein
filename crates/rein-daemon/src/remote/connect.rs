@@ -125,14 +125,16 @@ impl std::error::Error for SessionChanged {}
 
 /// Whether `error` is rein-connect refusing a session outright (an invalid
 /// refresh token, a revoked device), as opposed to a failure worth retrying.
+///
+/// Only rein-connect's own refusal codes count. A bare 401 or 403 (a proxy or
+/// CDN error page, or a proof the relay could not check yet, such as
+/// `invalid_proof` after clock skew) is retried: treating it as a refusal
+/// would mark a valid session refused until the next `reind login`.
 pub fn refuses_session(error: &anyhow::Error) -> bool {
     error
         .chain()
         .find_map(|cause| cause.downcast_ref::<ConnectStatusError>())
-        .is_some_and(|status| {
-            matches!(status.code(), Some("invalid_grant" | DEVICE_REVOKED))
-                || matches!(status.status().as_u16(), 401 | 403)
-        })
+        .is_some_and(|status| matches!(status.code(), Some("invalid_grant" | DEVICE_REVOKED)))
 }
 
 /// A call made with a session rein-connect already refused; it was not sent.
@@ -1824,5 +1826,35 @@ mod tests {
         // ...and the one `reind login` stored meanwhile is not.
         client.reload_credentials();
         assert!(!client.is_refused(), "a valid new sign-in is never blocked");
+    }
+
+    #[tokio::test]
+    async fn a_bare_401_or_proof_error_is_retried_not_a_sign_out() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        for response in [
+            // A proxy or CDN error page in front of rein-connect.
+            ResponseTemplate::new(401).set_body_string("<html>Unauthorized</html>"),
+            ResponseTemplate::new(403).set_body_string("forbidden"),
+            // A proof the relay could not check yet (clock skew).
+            ResponseTemplate::new(401)
+                .set_body_string(r#"{"code":"invalid_proof","message":"proof is stale"}"#),
+        ] {
+            let server = MockServer::start().await;
+            let dir = tempfile::tempdir().expect("dir");
+            let client = signed_in_client(dir.path(), &server.uri());
+            Mock::given(method("POST"))
+                .and(path("/v1/auth/refresh"))
+                .respond_with(response)
+                .mount(&server)
+                .await;
+            let error = client.refresh().await.expect_err("the refresh failed");
+            assert!(
+                !refuses_session(&error),
+                "a retryable failure read as a sign-out"
+            );
+            assert!(!client.is_refused(), "a valid session was marked refused");
+        }
     }
 }
