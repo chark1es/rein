@@ -2239,3 +2239,32 @@ describe("the newest evidence wins (ADR-092, council r2)", () => {
     }
   });
 });
+
+describe("an expired session (ADR-091 contract, council r2)", () => {
+  it("dials a fresh session at once, without backoff or a counted failure", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, transports } = harness(() => new FakeTransport(), {
+        reconnect: { baseMs: 4_000, jitter: 0, maxAttempts: 4 },
+      });
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      transports[0]?.handlers?.onClose({
+        code: 1011,
+        reason: "session expired",
+        wasClean: false,
+        error: { kind: "sessionExpired" },
+      });
+      expect(client.getSnapshot()).toMatchObject({ attempt: 0, nextRetryAt: Date.now() });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(transports.length).toBe(2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(client.getSnapshot().status).toBe("online");
+      // Back within the grace second, so nothing was ever shown.
+      expect(client.getSnapshot().downSince).toBeNull();
+      client.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

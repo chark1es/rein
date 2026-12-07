@@ -67,3 +67,14 @@ describe("the transport's typed relay failures (ADR-091/092)", () => {
     expect(errorWords(error).message).toBe("Este dispositivo cerró sesión en rein-connect.");
   });
 });
+
+describe("the transport's session and restart closes (ADR-091)", () => {
+  it("are worded with the transport's own text", () => {
+    expect(errorWords(clientProto("internal", "sessionExpired")).message).toBe(
+      "This computer no longer has the session.",
+    );
+    expect(errorWords(clientProto("internal", "relayRestarting")).hint).toBe(
+      "rein reconnects in a few seconds.",
+    );
+  });
+});

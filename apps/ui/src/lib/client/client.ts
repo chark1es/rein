@@ -1607,7 +1607,11 @@ export class ReinClient {
       code === RELAY_RESTART_CLOSE ||
       reason.includes("relay_restarting") ||
       source?.kind === "relayRestarting";
-    this.scheduleReconnect({ relayRestart });
+    // The computer dropped a session the app had already opened (P3's
+    // `sessionExpired`, ADR-091): a fresh one is all it takes, so dial again
+    // at once, without backoff and without counting a failure.
+    const sessionExpired = source?.kind === "sessionExpired";
+    this.scheduleReconnect({ relayRestart, immediate: sessionExpired });
   }
 
   /**
@@ -1695,11 +1699,12 @@ export class ReinClient {
     this.networkInfo = null;
   }
 
-  private scheduleReconnect(options: { relayRestart?: boolean } = {}): void {
+  private scheduleReconnect(options: { relayRestart?: boolean; immediate?: boolean } = {}): void {
     if (this.stopped || this.fatal || this.reconnectTimer) return;
 
-    // A relay restart is not a failure of this link: it keeps the count.
-    if (!options.relayRestart) this.attempt += 1;
+    // A relay restart or an expired session is not a failure of this link:
+    // it keeps the count.
+    if (!options.relayRestart && !options.immediate) this.attempt += 1;
     const maxAttempts = this.options.reconnect?.maxAttempts ?? 12;
     // An explicit zero is the deterministic "give up" used by the offline
     // visual scenario; ordinary clients keep retrying at the capped interval.
@@ -1714,9 +1719,11 @@ export class ReinClient {
       return;
     }
 
-    const delay = options.relayRestart
-      ? Math.round(Math.random() * RELAY_RESTART_JITTER_MS)
-      : this.retryDelay(maxAttempts);
+    const delay = options.immediate
+      ? 0
+      : options.relayRestart
+        ? Math.round(Math.random() * RELAY_RESTART_JITTER_MS)
+        : this.retryDelay(maxAttempts);
     this.setSnapshot({
       status: "degraded",
       attempt: this.attempt,

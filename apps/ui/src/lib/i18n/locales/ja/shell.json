@@ -270,6 +270,14 @@
       "message": "rein-connect に接続できませんでした。",
       "hint": "このデバイスのインターネット接続を確認してください。rein は再試行を続けます。"
     },
+    "relayRestarting": {
+      "message": "rein-connect を再起動しています。",
+      "hint": "rein は数秒で再接続します。"
+    },
+    "sessionExpired": {
+      "message": "このコンピューターにはもうセッションがありません。",
+      "hint": "rein はすぐに新しいセッションを開始します。"
+    },
     "notPaired": {
       "message": "このブラウザーはどのデーモンともペアリングされていません。",
       "hint": "デーモンのペアリングコードをスキャンしてから、アプリを開き直してください。"
@@ -341,10 +349,6 @@
     "unsupportedVersion": {
       "message": "このアプリとデーモンに共通のプロトコルバージョンがありません。",
       "hint": "両方の rein を更新してから再接続してください。"
-    },
-    "relayRestarting": {
-      "message": "rein-connect が再起動しています。",
-      "hint": "rein は数秒以内に自動で再接続します。"
     }
   },
   "notifications": {

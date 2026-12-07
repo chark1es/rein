@@ -272,6 +272,14 @@
       "message": "rein-connect could not be reached.",
       "hint": "Check this device's internet connection. rein keeps retrying."
     },
+    "relayRestarting": {
+      "message": "rein-connect is restarting.",
+      "hint": "rein reconnects in a few seconds."
+    },
+    "sessionExpired": {
+      "message": "This computer no longer has the session.",
+      "hint": "rein starts a new one at once."
+    },
     "notPaired": {
       "message": "This browser is not paired with a daemon.",
       "hint": "Scan the daemon's pairing code, then reopen the app."
@@ -343,10 +351,6 @@
     "unsupportedVersion": {
       "message": "This app and the daemon don't share a protocol version.",
       "hint": "Update rein on both sides, then reconnect."
-    },
-    "relayRestarting": {
-      "message": "rein-connect is restarting.",
-      "hint": "rein reconnects on its own within a few seconds."
     }
   },
   "notifications": {
