@@ -5319,8 +5319,8 @@ subscribe replay ran, and any request in flight failed.
   authenticated record as before. Memory stays bounded: one detached session holds at most its
   retransmit buffer (1024 records / 16 MiB) plus an overflow of 1024 frames / 8 MiB
   (`max_overflow_*`) that drains in order as acknowledgements free the window, so a busy session
-  keeps its grace; only past that does it close. Every write on a path is bounded by the path
-  timeout, so a half-open socket cannot delay a session's release. A device holds
+  keeps its grace; only past that does it close. Every write on a path is bounded by twice the
+  path timeout, so a half-open socket cannot delay a session's release. A device holds
   at most four detached sessions (`max_detached_per_device`, oldest reclaimed first). An evicted
   session's application loop is told to stop. The session's command loop owns its end: it stops
   on close, wakes itself when the grace runs out while detached (no reconnect needed), applies

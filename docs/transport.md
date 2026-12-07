@@ -374,13 +374,13 @@ from LAN to relay, can resume the same sequence space. The grace runs from the
 session's last authenticated record, and a health probe counts, so a device that
 was idle for longer than the grace can still resume as soon as its path
 detaches. Memory stays bounded: a detached session holds at most its retransmit
-buffer (1024 records / 16 MiB) and is closed early when that fills, and one
+buffer (1024 records / 16 MiB), and one
 device keeps at most `max_detached_per_device` (4) detached sessions, the oldest
 reclaimed first. Frames the application sends while the window is full wait
 in an overflow of 1024 frames / 8 MiB (`max_overflow_*`) and enter the window
 in order as acknowledgements free it, so a busy session keeps its grace; only
-past that cap is it closed. Every write on a path is bounded by the path
-timeout. An evicted session's application loop is told to stop. A
+past that cap is it closed. Every write on a path is bounded by twice the
+path timeout. An evicted session's application loop is told to stop. A
 resume with an unknown or wrong token is answered with the `session expired`
 reject and the client starts a fresh session.
 
