@@ -18,7 +18,9 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::engine::{Effect, EngineConfig, EngineError, PathId, PathSpec, TransportEngine};
+use crate::engine::{
+    Effect, EngineConfig, EngineError, PathId, PathSpec, RELAY_RESTARTING_DETAIL, TransportEngine,
+};
 use crate::relay::{RelayConnector, RelayError, RelayFrame, RelayRequest, RelayRole};
 use crate::session::{AppFrame, ResumeTicket};
 use crate::wire::{SessionId, TOKEN_LEN};
@@ -315,6 +317,12 @@ async fn supervise(
                     PathEvent::Message(id, generation, bytes) if current(id, generation) => {
                         engine.on_packet(id, &bytes, now)
                     }
+                    PathEvent::Closed(id, generation, reason)
+                        if current(id, generation) && reason == RELAY_RESTARTING_DETAIL =>
+                    {
+                        // Not a failure: re-dial after 0-3 s, no backoff.
+                        Ok(engine.on_path_restarting(id, now))
+                    }
                     PathEvent::Closed(id, generation, reason) if current(id, generation) => {
                         if !reason.is_empty() {
                             let _ = events.try_send(ClientEvent::Error {
@@ -566,6 +574,7 @@ async fn run_relay(
         .await
     {
         Ok(link) => link,
+        Err(RelayError::Restarting) => return RELAY_RESTARTING_DETAIL.into(),
         Err(error) => return format!("relay {endpoint} failed: {error}"),
     };
     if events
@@ -608,6 +617,7 @@ async fn run_relay(
                     }
                     Ok(Some(RelayFrame::Register { .. })) => {}
                     Ok(None) => return "relay closed the path".into(),
+                    Err(RelayError::Restarting) => return RELAY_RESTARTING_DETAIL.into(),
                     Err(error) => return format!("relay read failed: {error}"),
                 }
             }
@@ -619,6 +629,49 @@ async fn run_relay(
 mod tests {
     use super::*;
     use crate::keys::DeviceIdentity;
+
+    struct RestartingRelay;
+
+    #[async_trait::async_trait]
+    impl RelayConnector for RestartingRelay {
+        async fn connect(
+            &self,
+            _request: RelayRequest,
+        ) -> Result<Box<dyn crate::relay::RelayLink>, RelayError> {
+            Err(RelayError::Restarting)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_restarting_relay_is_reported_as_such_not_as_a_failure() {
+        let daemon = DeviceIdentity::generate().unwrap();
+        let client = DeviceIdentity::generate().unwrap();
+        let engine = EngineConfig::new(
+            [3u8; crate::wire::SESSION_ID_LEN],
+            client,
+            daemon.public().noise_public,
+        );
+        let path = ClientPath::relay(Arc::new(RestartingRelay), "relay", None);
+        let mut client = Client::connect(ClientConfig::new(engine, vec![path])).unwrap();
+        let mut restarting = false;
+        while let Ok(Some(event)) =
+            tokio::time::timeout(Duration::from_secs(5), client.recv()).await
+        {
+            match event {
+                ClientEvent::Status(status)
+                    if status.detail.as_deref() == Some(RELAY_RESTARTING_DETAIL) =>
+                {
+                    restarting = true;
+                }
+                ClientEvent::Error { message, .. } => {
+                    panic!("a relay restart is not an error: {message}")
+                }
+                ClientEvent::Closed { .. } => break,
+                _ => {}
+            }
+        }
+        assert!(restarting, "the status names the relay restart");
+    }
 
     #[test]
     fn config_starts_with_a_fast_tick() {
