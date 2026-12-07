@@ -943,6 +943,15 @@ impl SecureService {
             });
             tokio::select! {
                 command = commands.recv() => match command {
+                    Some(SessionCommand::Frame(frame))
+                        if frame.payload.len() > DEFAULT_MAX_FRAME_BYTES =>
+                    {
+                        // Too large for any window: refused the same way
+                        // whether the window has room or is full, before it
+                        // could sit in the overflow.
+                        endpoint.closed.store(true, Ordering::SeqCst);
+                        endpoint.notify.notify_waiters();
+                    }
                     Some(SessionCommand::Frame(frame)) => {
                         let now = self.now_ms();
                         let mut session = lock(&endpoint.session);
@@ -1171,9 +1180,12 @@ impl SecureService {
         mut path: ServerPath,
         link: Box<dyn Link>,
     ) {
+        // Twice the path timeout: long enough that a slow link with a full
+        // send buffer is not churned, short enough that a half-open socket
+        // cannot hold the session.
         let mut link: Box<dyn Link> = Box::new(BoundedWrites {
             inner: link,
-            timeout: self.options.path_timeout,
+            timeout: self.options.path_timeout * 2,
         });
         let mut ticker = tokio::time::interval(self.options.tick);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1485,7 +1497,7 @@ impl Overflow {
 
 /// Bounds every write on a path, so a half-open socket whose send never
 /// completes cannot hold the path task (and with it the session's endpoint)
-/// past the path timeout.
+/// past twice the path timeout.
 struct BoundedWrites {
     inner: Box<dyn Link>,
     timeout: Duration,
@@ -2442,6 +2454,35 @@ mod tests {
         assert!(handle.closed.load(Ordering::SeqCst));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn an_oversized_frame_ends_the_session_whether_or_not_the_window_is_full() {
+        for fill_window in [false, true] {
+            let device = DeviceIdentity::generate().unwrap();
+            let service = allowed_service(&device);
+            let session = [if fill_window { 73u8 } else { 74u8 }; SESSION_ID_LEN];
+            let (client, _channel, outcome, _welcome) =
+                attach(&service, &device, session, None).await;
+            let Ok(AcceptOutcome::New(handle)) = outcome else {
+                panic!("new session");
+            };
+            drop(client);
+            settle().await;
+            if fill_window {
+                for index in 0..crate::session::DEFAULT_WINDOW_RECORDS + 5 {
+                    handle.send(AppFrame::text(format!("f{index}"))).unwrap();
+                }
+                settle().await;
+                assert!(!handle.closed.load(Ordering::SeqCst));
+            }
+            let _ = handle.send(AppFrame::binary(vec![0u8; DEFAULT_MAX_FRAME_BYTES + 1]));
+            settle().await;
+            assert!(
+                handle.closed.load(Ordering::SeqCst),
+                "fill_window={fill_window}: an oversized frame never waits in the overflow"
+            );
+        }
+    }
+
     /// A link whose writes hang forever once `stuck` is set.
     struct StuckLink {
         inner: MemLink,
@@ -2492,7 +2533,7 @@ mod tests {
         // The application closes the session: the path task tries to send
         // `Close` on a socket that never takes it.
         sender.close();
-        let ended = tokio::time::timeout(Duration::from_secs(10), frames.recv()).await;
+        let ended = tokio::time::timeout(Duration::from_secs(15), frames.recv()).await;
         assert!(
             matches!(ended, Ok(None)),
             "the path task must give up on the write, releasing the session"
