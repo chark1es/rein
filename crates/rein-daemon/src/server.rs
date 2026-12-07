@@ -1246,21 +1246,20 @@ async fn send_message_for_client(
         ));
     }
     let key = format!("{}\u{1f}{client_message_id}", thread_id.as_str());
-    // The thread's own record is read only for an id the registry no longer
-    // holds. A send that is still running is found in the registry first, so
-    // its half-written state is never mistaken for an answer.
-    let known = if state.message_sends.holds(&key) {
-        None
-    } else {
-        match state
-            .manager
-            .client_message_receipt(&thread_id, &client_message_id)
-            .await
-        {
-            Ok(Some(accepted)) => Some(Ok(message_accepted(accepted))),
-            Ok(None) => None,
-            Err(error) => Some(Err(error.into_proto())),
-        }
+    // The thread's record (its kept receipt first) is read for every send, and
+    // the answer is handed to the registry as `known`. The registry still
+    // answers from its own entry when it has one, so a send that is running
+    // now is joined and its half-written state is never taken for an answer;
+    // and an entry that expires between this read and `run` cannot let the
+    // send run again, because the receipt read here already answers it.
+    let known = match state
+        .manager
+        .client_message_receipt(&thread_id, &client_message_id)
+        .await
+    {
+        Ok(Some(accepted)) => Some(Ok(message_accepted(accepted))),
+        Ok(None) => None,
+        Err(error) => Some(Err(error.into_proto())),
     };
     let manager = Arc::clone(&state.manager);
     let task_id = client_message_id.clone();

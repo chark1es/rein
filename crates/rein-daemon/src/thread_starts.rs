@@ -145,17 +145,6 @@ impl<T: Clone + Send + Sync + 'static> StartRegistry<T> {
         answer
     }
 
-    /// Whether this registry holds a start under this id, running or
-    /// recently finished.
-    ///
-    /// A caller whose `known` lookup is costly or async asks this first: an
-    /// id the registry holds is answered by [`Self::run`] without it.
-    pub fn holds(&self, start_id: &str) -> bool {
-        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        prune(&mut entries, Instant::now());
-        entries.contains_key(start_id)
-    }
-
     /// Forgets a finished outcome so the next request under this id runs
     /// again. A running start is never forgotten.
     ///
