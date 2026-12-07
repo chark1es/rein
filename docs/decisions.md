@@ -5345,7 +5345,10 @@ apply. Every field defaults, so an older daemon reads as "update it on that mach
   in `RestartPreventExitStatus=` never restarts and in `RestartForceExitStatus=` always does;
   otherwise `always` restarts, `on-failure` unless `SuccessExitStatus=` makes 75 clean, and
   `on-success` only when it does. macOS checks that `XPC_SERVICE_NAME` is the launch agent's label
-  and that its `KeepAlive` restarts on a failure exit; Windows checks
+  and that its `KeepAlive` restarts on a failure exit, as the loaded job has it (`launchctl print
+  gui/<uid>/<label>`: a `keepalive` property, or `successful exit => 0` among its semaphores), not
+  the plist on disk, which takes effect only when the job is loaded again; the plist is read only
+  when launchctl cannot say. Windows checks
   `REIN_SERVICE_LAUNCHER=restart-loop`, set by the task's
   launcher, which now runs the daemon in a loop while it exits with code 75. A task registered
   before this launcher reports `service_no_restart` until `reind service install` (or the next

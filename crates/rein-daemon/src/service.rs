@@ -926,6 +926,54 @@ pub fn launchd_restarts_on_failure(plist: &str) -> bool {
     body.contains("<key>SuccessfulExit</key><false/>")
 }
 
+/// Whether the job launchd has loaded starts it again after a failure exit,
+/// from `launchctl print gui/<uid>/<label>` ([`launchd_status_command`]).
+///
+/// That is the policy that decides the restart, whatever the plist on disk
+/// says since: an edit takes effect only when the job is loaded again.
+/// `KeepAlive = true` prints as a `keepalive` property; a `KeepAlive`
+/// dictionary prints its conditions in a `semaphores` block, where
+/// `SuccessfulExit = false` reads `successful exit => 0`. With a
+/// `semaphores` block only that condition restarts after exit
+/// [`RESTART_EXIT_CODE`] (crashes, paths and other jobs do not). `None` when
+/// the output does not describe a job, so the caller can fall back to the
+/// plist.
+pub fn parse_launchd_keepalive(output: &str) -> Option<bool> {
+    let lines: Vec<&str> = output.lines().map(str::trim).collect();
+    if !lines.iter().any(|line| line.starts_with("state =")) {
+        return None;
+    }
+    if let Some(start) = lines.iter().position(|line| *line == "semaphores = {") {
+        let restarts = lines[start + 1..]
+            .iter()
+            .take_while(|line| **line != "}")
+            .any(|line| {
+                line.split_once("=>").is_some_and(|(key, value)| {
+                    key.trim() == "successful exit" && value.trim() == "0"
+                })
+            });
+        return Some(restarts);
+    }
+    let keepalive = lines.iter().any(|line| {
+        line.strip_prefix("properties =")
+            .is_some_and(|value| value.split('|').any(|flag| flag.trim() == "keepalive"))
+    });
+    Some(keepalive)
+}
+
+/// [`parse_launchd_keepalive`] for this account's job, or `None` when
+/// `launchctl` cannot say.
+fn loaded_launchd_keepalive() -> Option<bool> {
+    if !command_available("launchctl") {
+        return None;
+    }
+    let output = run_capture_allow_failure(&launchd_status_command(current_uid().ok()?)).ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_launchd_keepalive(&String::from_utf8_lossy(&output.stdout))
+}
+
 /// [`Supervision`] for this process, asking the platform's service manager.
 ///
 /// `launcher_env` is the value [`WINDOWS_LAUNCHER_ENV`] had at startup, and
@@ -949,10 +997,13 @@ pub fn supervision(launcher_env: Option<&str>, launchd_job: Option<&str>) -> Sup
             if launchd_job != Some(launchd_label()) {
                 return Supervision::NotStarted;
             }
-            let restarts = launchd_plist_path()
-                .ok()
-                .and_then(|path| std::fs::read_to_string(path).ok())
-                .is_some_and(|plist| launchd_restarts_on_failure(&plist));
+            // The loaded job decides; the plist only when launchctl can't say.
+            let restarts = loaded_launchd_keepalive().unwrap_or_else(|| {
+                launchd_plist_path()
+                    .ok()
+                    .and_then(|path| std::fs::read_to_string(path).ok())
+                    .is_some_and(|plist| launchd_restarts_on_failure(&plist))
+            });
             Supervision::Started { restarts }
         }
         ServicePlatform::Windows => {
@@ -3890,6 +3941,52 @@ mod tests {
         assert!(parse_linger("Linger=yes\n"));
         assert!(!parse_linger("Linger=no\n"));
         assert!(parse_launchd_print("state = running\n\tpid = 42\n").active);
+    }
+
+    /// A trimmed `launchctl print gui/501/dev.rein.reind`, with `tail`
+    /// spliced in before the closing brace.
+    fn launchd_print(tail: &str) -> String {
+        format!(
+            "gui/501/dev.rein.reind = {{\n\tactive count = 1\n\tpath = \
+             /Users/me/Library/LaunchAgents/dev.rein.reind.plist\n\ttype = LaunchAgent\n\t\
+             state = running\n\n\tprogram = /usr/local/bin/reind\n\targuments = {{\n\t\t\
+             /usr/local/bin/reind\n\t\tserve\n\t}}\n\n\tenvironment = {{\n\t\t\
+             XPC_SERVICE_NAME => dev.rein.reind\n\t}}\n\n\tpid = 4242\n\t\
+             last exit code = (never exited)\n{tail}}}\n"
+        )
+    }
+
+    #[test]
+    fn the_loaded_launchd_job_decides_whether_exit_75_restarts() {
+        // KeepAlive { SuccessfulExit = false }, as the shipped plist has it.
+        let on_failure = launchd_print(
+            "\n\tsemaphores = {\n\t\tsuccessful exit => 0\n\t}\n\n\t\
+             properties = runatload | inferred program\n",
+        );
+        assert_eq!(parse_launchd_keepalive(&on_failure), Some(true));
+        // KeepAlive = true.
+        let always = launchd_print("\n\tproperties = keepalive | runatload | inferred program\n");
+        assert_eq!(parse_launchd_keepalive(&always), Some(true));
+        // KeepAlive { SuccessfulExit = true }: only a clean exit restarts.
+        let on_success = launchd_print(
+            "\n\tsemaphores = {\n\t\tsuccessful exit => 1\n\t}\n\n\t\
+             properties = keepalive | runatload\n",
+        );
+        assert_eq!(parse_launchd_keepalive(&on_success), Some(false));
+        // KeepAlive { Crashed = true }: exit 75 is not a crash.
+        let crashed = launchd_print(
+            "\n\tsemaphores = {\n\t\tcrashed => 1\n\t}\n\n\tproperties = runatload\n",
+        );
+        assert_eq!(parse_launchd_keepalive(&crashed), Some(false));
+        // KeepAlive removed from the plist and the job loaded again.
+        let none = launchd_print("\n\tproperties = runatload | inferred program\n");
+        assert_eq!(parse_launchd_keepalive(&none), Some(false));
+        // Not a job: the caller reads the plist instead.
+        assert_eq!(
+            parse_launchd_keepalive("Could not find service \"dev.rein.reind\" in domain"),
+            None
+        );
+        assert_eq!(parse_launchd_keepalive(""), None);
         assert!(!parse_launchd_print("state = exited\n").active);
 
         // Task state comes from the enum, not localized status text.
