@@ -22,6 +22,11 @@
  *   `"null"`), where the browser refuses it this origin's storage; it still
  *   boots, opens a thread and switches views, on its own and framed by the
  *   landing page;
+ * - the app's demo switch (`/app/?connect=demo.example.com`) lands on the
+ *   sandboxed `/demo/`, and `/app/` is still the real app afterwards, even
+ *   with a stale demo record in its storage;
+ * - a `?connect=` that is no http(s) relay still boots, and one for another
+ *   relay says where to go, on whatever screen it opened;
  * - the website's pages run under `script-src 'self'` with no violation;
  * - sign-in leaves for the provider with `<origin>/app/auth/callback`, which
  *   the relay accepts without it being listed in `redirect_uris`.
