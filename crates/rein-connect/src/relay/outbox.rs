@@ -26,8 +26,9 @@
 //!
 //! The writer takes control events first. Room is given back when an event
 //! leaves the queue, so the accounting covers what is waiting, not the one
-//! message being written. When the hub lets a socket go (every sender
-//! dropped), the outbox ends at once instead of draining its backlog.
+//! message being written. When the hub lets a socket go (released
+//! explicitly with `PeerSender::release`, or every sender dropped), the
+//! outbox ends at once instead of draining its backlog.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

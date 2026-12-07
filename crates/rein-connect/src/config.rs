@@ -227,9 +227,10 @@ pub struct Config {
     /// (`REIN_CONNECT_RELAY_QUEUE_DEPTH`).
     pub relay_queue_depth: usize,
     /// How many bytes of routed data one relay socket may have queued but not
-    /// yet written (`REIN_CONNECT_RELAY_QUEUE_BYTES`, ADR-089). A data frame
-    /// that cannot fit within a short wait is dropped, never answered with a
-    /// session-ending error; the Noise session layer retransmits it.
+    /// yet written (`REIN_CONNECT_RELAY_QUEUE_BYTES`, ADR-089). A session data
+    /// frame that does not fit is dropped at once, never answered with a
+    /// session-ending error; the Noise session layer retransmits it. Only a
+    /// guest exchange's own request task may wait for room, and it then fails.
     pub relay_queue_bytes: usize,
     /// Firebase service-account JSON, inline or a path to a file
     /// (`REIN_CONNECT_FCM_SERVICE_ACCOUNT`). Missing disables push without

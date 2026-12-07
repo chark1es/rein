@@ -417,6 +417,19 @@ pub struct DaemonLink {
     pub connection_id: Uuid,
 }
 
+/// The error for a guest exchange whose daemon socket is gone: `replaced` when
+/// a newer socket from the same daemon is live, otherwise the daemon is offline.
+fn lost_link_error(replaced: bool) -> AppError {
+    if replaced {
+        AppError::unavailable(
+            "guest_connection_replaced",
+            "the machine reconnected; try again",
+        )
+    } else {
+        AppError::unavailable("peer_offline", "the other device is not connected")
+    }
+}
+
 /// A browser request and the chunked answers being assembled for it.
 #[derive(Debug, Default)]
 struct GuestBook {
@@ -1093,10 +1106,7 @@ impl RelayHub {
         let room = match tx.reserve_until(&event, Instant::now() + wait).await {
             Ok(room) => room,
             Err(Enqueued::Gone) if !self.is_live(link).await => {
-                return Err(AppError::unavailable(
-                    "guest_connection_replaced",
-                    "the machine reconnected; try again",
-                ));
+                return Err(self.link_lost(link).await);
             }
             Err(outcome) => return enqueued(outcome),
         };
@@ -1105,15 +1115,18 @@ impl RelayHub {
         // (and it was already committed to the old queue, which holds it).
         if !self.is_live(link).await {
             drop(room);
-            return Err(AppError::unavailable(
-                "guest_connection_replaced",
-                "the machine reconnected; try again",
-            ));
+            return Err(self.link_lost(link).await);
         }
         enqueued(room.send(event))
     }
 
     /// Whether `link` is still the device's live connection.
+    /// Why a guest exchange's connection is no longer usable: a newer socket
+    /// replaced it (retry reaches the new one), or the daemon went offline.
+    async fn link_lost(&self, link: DaemonLink) -> AppError {
+        lost_link_error(self.peers.read().await.newest(link.device_id).is_some())
+    }
+
     async fn is_live(&self, link: DaemonLink) -> bool {
         self.peers
             .read()
@@ -1127,10 +1140,7 @@ impl RelayHub {
         let peers = self.peers.read().await;
         match peers.newest(link.device_id) {
             Some(peer) if peer.connection_id == link.connection_id => Ok(peer.tx.clone()),
-            _ => Err(AppError::unavailable(
-                "guest_connection_replaced",
-                "the machine reconnected; try again",
-            )),
+            newest => Err(lost_link_error(newest.is_some())),
         }
     }
 
@@ -1741,9 +1751,10 @@ where
             _ = ping.tick() => Message::Ping(Default::default()),
             event = outbox.recv() => {
                 let Some(event) = event else {
-                    // The hub dropped this socket's sender: a reconnect
-                    // replaced it, or the account was deleted. Nothing can
-                    // reach it any more, so it closes.
+                    // The hub released this socket (`PeerSender::release`) or
+                    // every sender was dropped: a reconnect replaced it, it
+                    // was unregistered, or the account was deleted. Nothing
+                    // can reach it any more, so it closes.
                     let _ = tokio::time::timeout(CLOSE_TIMEOUT, sink.send(Message::Close(None)))
                         .await;
                     return SocketEnd::Released;
@@ -2870,6 +2881,66 @@ mod tests {
             hub.online(daemon).await,
             "the reconnected socket was reported offline"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_frame_waiting_on_a_daemon_that_went_offline_reports_offline() {
+        // Not a replacement: the daemon just disconnects while a guest frame
+        // waits for room. The exchange must say the machine is offline, not
+        // that it reconnected.
+        let hub = Arc::new(RelayHub::new());
+        let machine = Uuid::now_v7();
+        let daemon = Uuid::now_v7();
+        let user = Uuid::now_v7();
+        let (daemon_peer, old_rx) = peer(daemon, user, Some(machine), 1);
+        let connection = daemon_peer.connection_id;
+        hub.register(daemon_peer).await;
+        hub.send(
+            daemon,
+            RelayServerEvent::Frame {
+                frame: RelayFrame::data("fill", b"fill".to_vec()),
+            },
+        )
+        .await
+        .unwrap();
+
+        let link = link_for(daemon, connection);
+        let waiting = {
+            let hub = Arc::clone(&hub);
+            tokio::spawn(async move {
+                hub.send_wait_to(
+                    link,
+                    RelayServerEvent::Frame {
+                        frame: RelayFrame::data("c1", b"chunk".to_vec()),
+                    },
+                    Duration::from_secs(5),
+                )
+                .await
+            })
+        };
+        while old_rx.budget().waiting() == 0 {
+            tokio::task::yield_now().await;
+        }
+        hub.unregister(daemon, connection).await;
+
+        let error = waiting
+            .await
+            .expect("the send task")
+            .expect_err("a frame waiting on an offline daemon was accepted");
+        assert_eq!(error.body().code, "peer_offline");
+
+        // A frame sent after the daemon is gone gets the same answer.
+        let error = hub
+            .send_wait_to(
+                link,
+                RelayServerEvent::Frame {
+                    frame: RelayFrame::data("c2", b"chunk".to_vec()),
+                },
+                Duration::from_secs(5),
+            )
+            .await
+            .expect_err("a frame reached an offline daemon");
+        assert_eq!(error.body().code, "peer_offline");
     }
 
     #[tokio::test(start_paused = true)]
