@@ -1006,6 +1006,7 @@ export async function refresh(): Promise<boolean> {
       activeMachineId: remoteStore.getState().activeMachineId,
       lastSyncAt: Date.now(),
       error: null,
+      relayReachable: true,
     });
     if (fresh) leaveSwitchedOffMachine();
     // A device that never began its allowlist begins it now (`verified.ts`).
@@ -1014,7 +1015,7 @@ export async function refresh(): Promise<boolean> {
   } catch (error) {
     // Same as above: a session that already ended has no error to show.
     if (currentConnectClient() !== client) return false;
-    patch({ error: describe(error) });
+    patch({ error: describe(error), relayReachable: relayAnswered(error) });
     return false;
   }
 }
@@ -1216,12 +1217,18 @@ export async function refreshMachines(): Promise<boolean> {
   } catch (error) {
     // A failed background read keeps the last answer; Settings shows errors.
     // It still says whether rein-connect answered at all.
-    if (currentConnectClient() === client) {
-      const status = (error as { status?: number } | null)?.status;
-      patch({ relayReachable: status !== undefined && status < 500 });
-    }
+    if (currentConnectClient() === client) patch({ relayReachable: relayAnswered(error) });
     return false;
   }
+}
+
+/**
+ * Whether a failed rein-connect request still got an answer: a 4xx is
+ * rein-connect refusing (it is up); no status or a 5xx is not reaching it.
+ */
+function relayAnswered(error: unknown): boolean {
+  const status = (error as { status?: number } | null)?.status;
+  return status !== undefined && status < 500;
 }
 
 /**

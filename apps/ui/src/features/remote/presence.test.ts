@@ -7,7 +7,13 @@ import { setConnectClient } from "@/features/remote/session";
 import type { MachineSummary } from "@/gen";
 import { CREDENTIALS_CHANGED_EVENT } from "@/lib/client/client";
 import { emitRelayPresence, onRelayPresence, type RelayPresence } from "@/lib/client/relayPresence";
-import { announceSignIns, applyRelayPresence, refreshMachines, remoteStore } from "./remoteStore";
+import {
+  announceSignIns,
+  applyRelayPresence,
+  refresh,
+  refreshMachines,
+  remoteStore,
+} from "./remoteStore";
 
 const initial = remoteStore.getState();
 
@@ -172,5 +178,27 @@ describe("relay presence pushes (ADR-092)", () => {
     answer([machine("m1", true)]);
     expect(await later).toBe(true);
     expect(remoteStore.getState().machines[0]?.online).toBe(true);
+  });
+
+  it("records whether rein-connect answered the account refresh too", async () => {
+    remoteStore.setState({ ...initial, phase: "signed_in" });
+    const unreachable = Object.assign(new Error("fetch failed"), { code: "network", hint: null });
+    const device = { id: "dev_1" };
+    const client = {
+      device,
+      me: vi.fn(() => Promise.reject(unreachable)),
+      machines: vi.fn(() => Promise.resolve([machine("m1", true)])),
+      linkedMachines: vi.fn(() => Promise.resolve(null)),
+      listPairings: vi.fn(() => Promise.resolve([])),
+    } as unknown as ConnectClient;
+    setConnectClient(client);
+    expect(await refresh()).toBe(false);
+    expect(remoteStore.getState().relayReachable).toBe(false);
+
+    client.me = vi.fn(() =>
+      Promise.resolve({ user: { id: "u1" }, devices: [device] }),
+    ) as unknown as ConnectClient["me"];
+    expect(await refresh()).toBe(true);
+    expect(remoteStore.getState().relayReachable).toBe(true);
   });
 });
