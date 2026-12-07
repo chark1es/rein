@@ -5324,8 +5324,12 @@ The connector now:
   account or a revocation drops all of it. A dial that finishes after the stored session changed
   is never attached. A token refresh writes the credentials file under a lock and only if the file
   still holds the session the refresh started from, so a refresh landing after `reind logout` or
-  another `reind login` cannot bring the old session back. The daemon's own `DeviceRevoked` on its
-  socket closes the socket and enters `signed_out`.
+  another `reind login` cannot bring the old session back; refreshes inside one daemon are
+  single-flight (the second caller takes the first one's tokens), a file that already holds the
+  same successor counts as saved, and the file lock and write run off the async runtime. The
+  daemon's own `DeviceRevoked` on its socket closes the socket and enters `signed_out`. A session
+  connect refused is marked on the client, so usage sync, presence and peer sync stop calling
+  connect with it until a new sign-in stores another refresh token.
 - **Pings every 15 s and drops a silent socket after 30 s.** Each tick sends a WebSocket ping
   (any relay answers with a pong) and the JSON ping older relays count as presence. Any inbound
   frame resets the deadline. Dials time out after 10 s. Writes run in their own task, so a write
@@ -5359,9 +5363,15 @@ The connector now:
   minute and keeps the last answer; only the daemon answering that it does not know the request
   hides the row, until the client changes. The sign-in hint is the whole `reind login --connect
   <url>` command.
-- **Keeps alerts in a small outbox.** An alert counts as sent only once the writer has written
-  its frame to the socket of the session it was raised under; otherwise it is held, tagged with
-  that session, the latest per thread, at most 50 threads. A finished or failed turn is held at
+- **Keeps alerts in a small outbox.** Nothing on the alert watcher's path waits for the network:
+  publishing and flushing hand the frame to the writer and return, with the alert kept in the
+  outbox, in flight, until a spawned task sees the writer's receipt (or not, within 5 s, in which
+  case it is held for the next round). The watcher reads the thread manager's bounded event
+  channel, so a stalled socket must never make it fall behind and miss a completion. An alert
+  counts as sent only once the writer has written its frame to the socket of the session it was
+  raised under, which is read once per alert; otherwise it is held, tagged with that session, the
+  latest per thread, at most 50 threads. A session change also clears the record of what was
+  published, so a new account's first alert is never taken for a repeat. A finished or failed turn is held at
   most 2 minutes (rein-connect drops older completions by default, and an older relay without
   that check would buzz the phone about a turn long done); anything else 10 minutes. Held alerts
   are sent once, oldest first, when the socket attaches again and every 30 s while any wait; an
