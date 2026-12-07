@@ -75,6 +75,8 @@ describe("relay presence pushes (ADR-092)", () => {
     expect(state.machines[0]).toMatchObject({
       online: false,
       last_seen: "2026-12-06T14:02:00.000Z",
+      // The field diagnosis reads first moves too.
+      last_seen_at: "2026-12-06T14:02:00.000Z",
     });
     expect(state.machines[1]?.online).toBe(true);
     expect(state.linkedMachines[0]?.online).toBe(false);
@@ -127,5 +129,48 @@ describe("relay presence pushes (ADR-092)", () => {
     remoteStore.setState({ ...remoteStore.getState(), lastSyncAt: 1 });
     expect(seen).toHaveBeenCalledTimes(1);
     window.removeEventListener(CREDENTIALS_CHANGED_EVENT, seen);
+  });
+
+  it("keeps a push that arrived while an older machine read was in flight", async () => {
+    remoteStore.setState({
+      ...initial,
+      phase: "signed_in",
+      machines: [machine("m1", true)],
+      linkedMachines: [machine("m1", true)],
+    });
+    let answer: (rows: MachineSummary[]) => void = () => undefined;
+    const client = {
+      machines: vi.fn(
+        () =>
+          new Promise<MachineSummary[]>((resolve) => {
+            answer = resolve;
+          }),
+      ),
+      linkedMachines: vi.fn(() => Promise.resolve(null)),
+    } as unknown as ConnectClient;
+    setConnectClient(client);
+
+    const reading = refreshMachines();
+    await Promise.resolve();
+    applyRelayPresence({
+      machineId: "m1",
+      online: false,
+      lastSeenAt: Date.parse("2026-12-06T14:02:00Z"),
+      onlineSince: null,
+    });
+    // The read answers with presence from before the push.
+    answer([{ ...machine("m1", true), last_seen_at: "2026-12-06T13:00:00Z" } as MachineSummary]);
+    expect(await reading).toBe(true);
+    expect(remoteStore.getState().machines[0]).toMatchObject({
+      online: false,
+      last_seen_at: "2026-12-06T14:02:00.000Z",
+    });
+
+    // A read that started after the push is newer evidence and stands.
+    const later = refreshMachines();
+    await Promise.resolve();
+    answer([machine("m1", true)]);
+    expect(await later).toBe(true);
+    expect(remoteStore.getState().machines[0]?.online).toBe(true);
   });
 });

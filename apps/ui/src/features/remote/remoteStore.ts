@@ -1001,7 +1001,7 @@ export async function refresh(): Promise<boolean> {
       user: me.user,
       device,
       devices: me.devices,
-      ...(fresh ? machinesPatch(machines, linked) : {}),
+      ...(fresh ? machinesPatch(machines, linked, read) : {}),
       pairings,
       activeMachineId: remoteStore.getState().activeMachineId,
       lastSyncAt: Date.now(),
@@ -1050,11 +1050,45 @@ let machineReadsStarted = 0;
 let machineReadApplied = 0;
 let switchChanges = 0;
 
-type MachineRead = { seq: number; switchChanges: number };
+/**
+ * Presence pushes, numbered as they arrive (ADR-092). A machine read that
+ * started before a push answers with presence from before it, so the push
+ * is laid back over that read's rows instead of being undone by it.
+ */
+let presencePushes = 0;
+const pushedPresence = new Map<string, { seq: number; presence: RelayPresence }>();
+
+type MachineRead = { seq: number; switchChanges: number; presencePushes: number };
 
 function startMachineRead(): MachineRead {
   machineReadsStarted += 1;
-  return { seq: machineReadsStarted, switchChanges };
+  return { seq: machineReadsStarted, switchChanges, presencePushes };
+}
+
+/** A machine row with a presence push applied: online state and both "last seen" fields. */
+function withPresence(machine: MachineSummary, presence: RelayPresence): MachineSummary {
+  const lastSeen =
+    presence.lastSeenAt !== null ? new Date(presence.lastSeenAt).toISOString() : null;
+  const extra = machine as MachineSummary & { last_seen_at?: string | null };
+  return {
+    ...machine,
+    online: presence.online,
+    last_seen: lastSeen ?? machine.last_seen,
+    // The newer relay's field (ADR-089) is what diagnosis reads first, so a
+    // push must move it too or an older read's value would win.
+    ...(lastSeen !== null || "last_seen_at" in extra
+      ? { last_seen_at: lastSeen ?? extra.last_seen_at ?? null }
+      : {}),
+  } as MachineSummary;
+}
+
+/** Rows from a read, with the pushes that arrived after it started laid over them. */
+function withPushedPresence(machines: MachineSummary[], since: number): MachineSummary[] {
+  if (presencePushes === since) return machines;
+  return machines.map((machine) => {
+    const pushed = pushedPresence.get(machine.id);
+    return pushed && pushed.seq > since ? withPresence(machine, pushed.presence) : machine;
+  });
 }
 
 function machineReadIsFresh(read: MachineRead): boolean {
@@ -1063,19 +1097,25 @@ function machineReadIsFresh(read: MachineRead): boolean {
   return true;
 }
 
-/** The machine fields of a fresh read, with this device's pending switches kept. */
+/**
+ * The machine fields of a fresh read, with this device's pending switches
+ * kept and any presence pushed since the read started laid over it.
+ */
 function machinesPatch(
   machines: MachineSummary[],
   linked: LinkedMachines | null,
+  read: MachineRead,
 ): Partial<RemoteState> {
   return {
-    machines: withPendingSwitches(machines),
+    machines: withPendingSwitches(withPushedPresence(machines, read.presencePushes)),
     // A failed presence request keeps the last known answer rather than
     // claiming the relay dropped its filter.
     ...(linked === null
       ? {}
       : {
-          linkedMachines: withPendingSwitches(linked.machines),
+          linkedMachines: withPendingSwitches(
+            withPushedPresence(linked.machines, read.presencePushes),
+          ),
           linkedSupported: linked.supported,
         }),
   };
@@ -1167,7 +1207,7 @@ export async function refreshMachines(): Promise<boolean> {
     if (!machineReadIsFresh(read)) return true;
     noteMachines(machines);
     patch({
-      ...machinesPatch(machines, linked),
+      ...machinesPatch(machines, linked, read),
       lastSyncAt: Date.now(),
       relayReachable: true,
     });
@@ -1191,20 +1231,14 @@ export async function refreshMachines(): Promise<boolean> {
  */
 export function applyRelayPresence(presence: RelayPresence): void {
   const state = getRemoteState();
-  const apply = (machine: MachineSummary): MachineSummary => {
-    if (machine.id !== presence.machineId) return machine;
-    const lastSeen =
-      presence.lastSeenAt !== null ? new Date(presence.lastSeenAt).toISOString() : null;
-    return {
-      ...machine,
-      online: presence.online,
-      last_seen: lastSeen ?? machine.last_seen,
-    };
-  };
   const known =
     state.machines.some((machine) => machine.id === presence.machineId) ||
     state.linkedMachines.some((machine) => machine.id === presence.machineId);
   if (!known) return;
+  presencePushes += 1;
+  pushedPresence.set(presence.machineId, { seq: presencePushes, presence });
+  const apply = (machine: MachineSummary): MachineSummary =>
+    machine.id === presence.machineId ? withPresence(machine, presence) : machine;
   patch({
     machines: state.machines.map(apply),
     linkedMachines: state.linkedMachines.map(apply),
