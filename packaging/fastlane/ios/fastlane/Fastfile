@@ -41,7 +41,8 @@ platform :ios do
       )
     elsif ENV["APPLE_ID"] && ENV["APPLE_PASSWORD"]
       options[:username] = ENV["APPLE_ID"]
-      options[:app_specific_password] = ENV["APPLE_PASSWORD"]
+      # pilot has no password option; fastlane reads this variable instead.
+      ENV["FASTLANE_APPLE_APPLICATION_SPECIFIC_PASSWORD"] = ENV["APPLE_PASSWORD"]
     else
       UI.user_error!("set APPLE_API_KEY_PATH (+ APPLE_API_KEY_ID/APPLE_API_ISSUER) or APPLE_ID/APPLE_PASSWORD")
     end
