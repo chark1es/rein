@@ -288,11 +288,27 @@ Rules:
   native `Client::redial_now`) probes every live path, which must then answer
   within 1.5 s, and re-dials every failed path without waiting for its
   backoff. Call it on wake, app foreground or a network change.
-- **A refused resume ends the session at once.** A `session expired` reject
-  means every path would be refused, so the engine closes with
-  `session expired`. The browser transport then starts a fresh session in
-  place, without backoff, when it had not opened yet; otherwise it closes and
-  the next transport starts fresh.
+- **A path is usable only after its `Welcome`.** A re-dialed path whose Noise
+  handshake finished stays `probing` until the daemon's authenticated
+  `Welcome`, so an unconfirmed resume never looks online or takes traffic.
+- **Accepted frames are never dropped.** Frames beyond the retransmit window
+  wait in an overflow queue (1024 frames / 8 MiB, `max_queued_*`) and enter
+  the window in order as acknowledgements free it; a send beyond that is
+  refused with backpressure.
+- **A refused resume ends the session at once.** Once a ticket was presented,
+  any reject ends the session: `revoked` and `unsupported version` keep their
+  words, anything else closes with `session expired`. An older daemon drops
+  the socket after reading the stale `Open` instead of rejecting; a path that
+  completes Noise and is closed before its `Welcome` twice is treated the
+  same. The browser transport then starts a fresh session in place, without
+  backoff, when it had not opened yet; otherwise it closes with the
+  `sessionExpired` kind, which the client reconnects on at once.
+- **A restarting relay.** A relay socket closed with 1012 (`relay_restarting`)
+  is re-dialed after 0–3 s of jitter (`on_path_restarting`), not the backoff,
+  and the status detail is `relay_restarting`. See the browser client section
+  for what the app shows.
+- **Paths can join and leave a running session** (`add_path`, `remove_path`),
+  so the session follows the machine's advertised addresses.
 - **The relay is a standby, not on-demand.** Keeping it warm costs one idle
   connection and removes a multi-second provisioning delay at the exact
   moment the direct path died (ADR-009).
@@ -645,20 +661,41 @@ When the relay path is used, the browser opens an authenticated
 query string), wraps outgoing binary packets in `RelayFrame` JSON and unwraps
 `data` frames for the core. The relay still cannot read them.
 
-Every relay socket, including a re-dial, gets a freshly minted URL and its own
-`conn_id`. Minting refreshes an access token that expires within 60 s, and a
-mint that fails says why (`signed_out` or `network`), which the app shows when
-the relay was the only way. The minted URL is only dialed; the path's status
-label stays `relay`, so the token never reaches the status bar. A relay error
-`peer_offline`, `daemon_offline` or `daemon_missing` for the path's `conn_id`
-(or with no `conn_id`, from an older relay) fails the relay path at once and is
-reported as `relayHostOffline`; any other relay error (backpressure, rate
-limits) is informational and ends nothing.
+Direct and Tailscale sockets open at once; the relay never holds them up.
+Every relay socket, including a re-dial, gets a URL minted when it is dialed
+and its own `conn_id`. Minting refreshes an access token that expires within
+60 s; a mint that fails says why (`signed_out` only when rein-connect answers
+`invalid_grant` or `invalid_token`, otherwise `network`) and fails only the
+relay path, which is re-dialed later. The minted URL is only dialed; the path's
+status label stays `relay`, so the token never reaches the status bar. A relay
+error `peer_offline`, `daemon_offline` or `daemon_missing` for the path's
+`conn_id` (or with no `conn_id`, from an older relay) fails the relay path at
+once; any other relay error (backpressure, rate limits) is informational and
+ends nothing.
 
-A direct or Tailscale re-dial reads the machine's latest advertised addresses:
-when its own address is gone it dials a newly advertised one of the same kind.
-The machine list refresh writes the active machine's addresses when they
-change.
+A path's named failure (`relayHostOffline`, `relaySignedOut`,
+`relayUnreachable`) is cleared when its relay socket opens or a session is
+established. When the transport gives up it names the failure of the path that
+last carried the session, or of the relay when the relay is the only way; a
+standby's trouble is never shown while another path carries the session.
+
+When the relay closes its socket with 1012 (`relay_restarting`): if another
+path carries the session nothing shows; if no path is usable and others are
+still dialing, the status is `degraded` with detail `relay_restarting`; if
+nothing else is left the transport closes with code 1012, reason
+`relay_restarting` and kind `relayRestarting`, and the client reconnects soon.
+A browser cannot read the status of a refused WebSocket upgrade, so an HTTP 503
+`relay_restarting` is an ordinary failed socket there.
+
+Every socket has an identity from one counter for the transport's life,
+checked before any of its events or timers is handled, so a late event from a
+replaced socket never reaches its successor.
+
+The running session follows the machine's advertised addresses: a machine-list
+refresh (`refresh()`, `refreshMachines`) writes the active machine's addresses
+when they change, and the transport then withdraws paths that are no longer
+advertised and adds and dials new ones of any kind. It does the same before
+every re-dial.
 
 ## Threat model
 

@@ -37,7 +37,9 @@ All notable changes to rein are recorded here. The format follows
   session, the app starts a new one at once instead of waiting for its retry. A computer whose
   daemon is not on the relay, a device signed out of rein-connect, and an unreachable
   rein-connect are now named as such instead of "no route", and an access token close to expiry
-  is refreshed before the relay is dialed (ADR-091).
+  is refreshed before the relay is dialed, without holding up a LAN connection. When rein-connect
+  restarts, the relay path reconnects within 3 s, and a computer that moves to a new address is
+  followed without reconnecting (ADR-091).
 
 - **The phone app opens on home, like T3 Code's.** It no longer asks for a daemon URL and access
   token on every launch: a phone with a rein-connect computer reconnects in place, and one with
