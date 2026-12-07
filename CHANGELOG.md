@@ -13,8 +13,10 @@ All notable changes to rein are recorded here. The format follows
   with no second browser trip: the daemon starts a sign-in and the app approves it with its own
   session. Settings → Hosts shows "Making this computer reachable…", then "Reachable from your
   other devices"; if it fails, a short reason and **Make this computer reachable**. A computer
-  signed in to another account or rein-connect is never moved without **Use this account**.
-  Signing the app out leaves the computer reachable. Needs a relay with the new
+  signed in to another account or rein-connect is never moved without **Use this account** (or
+  **Sign this computer in here** for another rein-connect), and a switch that fails leaves it
+  where it was. A computer removed under Devices is signed in again. Once it is reachable, a
+  **Pair a phone** link opens the pairing code. Signing the app out leaves the computer reachable. Needs a relay with the new
   `POST /v1/auth/device/approve` endpoint; with an older relay or daemon the app shows the
   `reind login` command as before (ADR-096).
 
@@ -22,6 +24,8 @@ All notable changes to rein are recorded here. The format follows
 
 - The phone's empty "Add a computer" list now says to sign in with the rein desktop app on your
   computer, with `reind login` as the alternative.
+- The phone's "Pair with … first" note now points at the desktop app's Settings → Hosts & devices →
+  Pair through relay, with `reind pair` for a computer without the app.
 - A daemon that is not signed in to rein-connect says so once in its log, and logs when it first
   becomes reachable.
 
