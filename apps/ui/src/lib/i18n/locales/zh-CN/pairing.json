@@ -5,6 +5,7 @@
   "signedInAs": "已用 {{account}} 登录 rein-connect",
   "signInFirst": "配对前请先登录 rein-connect",
   "thisPhoneCan": "此手机可以",
+  "thisPhoneCanWeb": "此浏览器可以",
   "scopes": {
     "terminalOn": "在 {{host}} 的 shell 中输入",
     "included": "已包含",
@@ -16,12 +17,17 @@
   "wslIncluded": "包括 WSL 发行版",
   "empty": {
     "title": "扫描配对码",
+    "titleWeb": "用代码配对",
     "body": "在主机上从“设置 → 设备”打开配对码，然后用此设备扫描。链接会带你回到这里确认。",
+    "bodyWeb": "在主机上从“设置 → 设备”打开配对码，然后在这里输入。在此浏览器中打开它的配对链接，也会带你回到这里确认。",
     "typeCode": "或输入二维码下方的代码",
+    "typeCodeWeb": "主机显示的代码",
     "codeLabel": "配对码"
   },
   "credentials": "凭据保留在 {{host}} 上。你可以从任何其他设备撤销此手机。",
+  "credentialsWeb": "凭据保留在 {{host}} 上。你可以从任何其他设备撤销此浏览器。",
   "credentialsUnnamed": "凭据保留在主机上。你可以从任何其他设备撤销此手机。",
+  "credentialsUnnamedWeb": "凭据保留在主机上。你可以从任何其他设备撤销此浏览器。",
   "foot": {
     "linkExpired": "链接已过期",
     "expiresIn": "链接将在 {{time}} 后过期",
@@ -31,17 +37,22 @@
     "openThreads": "打开对话",
     "pairing": "正在配对…",
     "pairPhone": "配对此手机",
+    "pairPhoneWeb": "配对此浏览器",
     "pairCode": "用代码配对"
   },
   "sas": {
     "waitingLabel": "正在等待 {{name}} 批准此手机",
+    "waitingLabelWeb": "正在等待 {{name}} 批准此浏览器",
     "checkLabel": "核对 {{name}} 的代码",
     "waitingTitle": "正在等待批准",
     "checkTitle": "核对代码",
     "mustApprove": "{{name}} 必须先批准此手机，手机才能连接。",
+    "mustApproveWeb": "{{name}} 必须先批准此浏览器，浏览器才能连接。",
     "scanned": "已扫描代码。信任主机前请先核对。",
+    "linkedWeb": "已通过链接配对。信任主机前请先核对。",
     "typed": "已通过输入的代码配对。信任主机前请先核对。",
     "waitingNote": "在 {{name}} 上打开“设置 → 设备”，确认相同的代码。{{name}} 批准此手机后，此屏幕会更新。",
+    "waitingNoteWeb": "在 {{name}} 上打开“设置 → 设备”，确认相同的代码。{{name}} 批准此浏览器后，此屏幕会更新。",
     "compareNote": "{{name}} 会在“设置 → 设备”下显示此代码。如果两者相同，任何第三方都无法读取此连接。如果不同，说明你和主机之间有人替换了密钥。",
     "waitingFor": "正在等待 {{name}}",
     "approvalRequired": "需要主机批准：在这里确认后，请在 {{name}} 上批准相同的代码。",

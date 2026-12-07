@@ -5,6 +5,7 @@
   "signedInAs": "Sesión iniciada en rein-connect como {{account}}",
   "signInFirst": "Inicia sesión en rein-connect antes de vincular",
   "thisPhoneCan": "Este teléfono puede",
+  "thisPhoneCanWeb": "Este navegador puede",
   "scopes": {
     "terminalOn": "Escribir en shells de {{host}}",
     "included": "Incluido",
@@ -16,12 +17,17 @@
   "wslIncluded": "Distribuciones WSL incluidas",
   "empty": {
     "title": "Escanea un código de vinculación",
+    "titleWeb": "Vincular con un código",
     "body": "Abre el código en el host desde Ajustes → Dispositivos y escanéalo con este dispositivo. El enlace te trae de vuelta aquí para confirmar.",
+    "bodyWeb": "Abre el código en el host desde Ajustes → Dispositivos y escríbelo aquí. Abrir su enlace de vinculación en este navegador también te trae de vuelta aquí para confirmar.",
     "typeCode": "O escribe el código que hay bajo el QR",
+    "typeCodeWeb": "El código que muestra el host",
     "codeLabel": "Código de vinculación"
   },
   "credentials": "Las credenciales se quedan en {{host}}. Puedes revocar este teléfono desde cualquier otro dispositivo.",
+  "credentialsWeb": "Las credenciales se quedan en {{host}}. Puedes revocar este navegador desde cualquier otro dispositivo.",
   "credentialsUnnamed": "Las credenciales se quedan en el host. Puedes revocar este teléfono desde cualquier otro dispositivo.",
+  "credentialsUnnamedWeb": "Las credenciales se quedan en el host. Puedes revocar este navegador desde cualquier otro dispositivo.",
   "foot": {
     "linkExpired": "Enlace caducado",
     "expiresIn": "El enlace caduca en {{time}}",
@@ -33,17 +39,22 @@
     "openThreads": "Abrir hilos",
     "pairing": "Vinculando…",
     "pairPhone": "Vincular este teléfono",
+    "pairPhoneWeb": "Vincular este navegador",
     "pairCode": "Vincular con código"
   },
   "sas": {
     "waitingLabel": "Esperando a que {{name}} apruebe este teléfono",
+    "waitingLabelWeb": "Esperando a que {{name}} apruebe este navegador",
     "checkLabel": "Comprueba el código de {{name}}",
     "waitingTitle": "Esperando aprobación",
     "checkTitle": "Comprueba el código",
     "mustApprove": "{{name}} debe aprobar este teléfono antes de que pueda conectarse.",
+    "mustApproveWeb": "{{name}} debe aprobar este navegador antes de que pueda conectarse.",
     "scanned": "Código escaneado. Compáralo antes de confiar en el host.",
+    "linkedWeb": "Vinculado con un enlace. Compáralo antes de confiar en el host.",
     "typed": "Vinculado con un código escrito. Compáralo antes de confiar en el host.",
     "waitingNote": "En {{name}}, abre Ajustes → Dispositivos y confirma el mismo código. Esta pantalla se actualiza cuando {{name}} apruebe este teléfono.",
+    "waitingNoteWeb": "En {{name}}, abre Ajustes → Dispositivos y confirma el mismo código. Esta pantalla se actualiza cuando {{name}} apruebe este navegador.",
     "compareNote": "{{name}} muestra este código en Ajustes → Dispositivos. Si coincide, ningún tercero puede leer esta conexión. Si es distinto, alguien entre tú y el host ha cambiado la clave.",
     "waitingFor": "Esperando a {{name}}",
     "approvalRequired": "Se requiere la aprobación del host: después de confirmar aquí, aprueba el mismo código en {{name}}.",

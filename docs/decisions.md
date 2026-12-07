@@ -6407,9 +6407,10 @@ internals. Then:
   (the stored pairing and the computer in use stay as they were), and says to sign that computer
   in to rein-connect instead. Only `wss://` goes through. The hosted app never shows
   `reind pair --direct`.
-- **Copy that speaks to a browser.** Add a computer offers no scanning, calls the device "this
-  browser", and its empty list says computers signed in to this account appear by themselves,
-  with a link to the downloads, instead of `reind login`.
+- **Copy that speaks to a browser.** Add a computer and the pairing confirmation offer no
+  scanning, call the device "this browser" and a link's code check a link rather than a scan,
+  and Add a computer's empty list says computers signed in to this account appear by
+  themselves, with a link to the downloads, instead of `reind login`.
 
 **Sign-in under a base.** The router already honoured Vite's `BASE_URL`. The redirect URI is now
 `<origin><base>/auth/callback` and the callback route matches only under the base. `returnTo` is
