@@ -47,7 +47,7 @@ export function OfflineBanner({
     if (savedAt === null || status === "online") return null;
     return (
       <div
-        className="q-banner q-conn"
+        className="q-banner"
         style={inline ? { flex: "none", margin: "0 12px 8px" } : { flex: "none", marginTop: 8 }}
         data-reason="saved"
       >
