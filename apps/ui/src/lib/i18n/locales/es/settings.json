@@ -589,6 +589,7 @@
       "reachable": "Accesible desde tus otros dispositivos.",
       "makeReachable": "Hacer accesible este equipo",
       "useThisAccount": "Usar esta cuenta",
+      "signInHere": "Iniciar sesión aquí con este equipo",
       "elsewhereAccount": "Este equipo tiene la sesión iniciada en otra cuenta, así que tus otros dispositivos no pueden llegar a él.",
       "elsewhereRelay": "Este equipo tiene la sesión iniciada en {{host}}, así que tus otros dispositivos no pueden llegar a él.",
       "failed": {

@@ -252,7 +252,13 @@ export function RelayLinkView({
           phase.conflict === "different_account"
             ? t("hosts.relayLink.elsewhereAccount")
             : t("hosts.relayLink.elsewhereRelay", { host: hostOf(phase.connectUrl) });
-        action = { label: t("hosts.relayLink.useThisAccount"), run: controls.onSwitch };
+        action = {
+          label:
+            phase.conflict === "different_account"
+              ? t("hosts.relayLink.useThisAccount")
+              : t("hosts.relayLink.signInHere"),
+          run: controls.onSwitch,
+        };
         break;
       case "idle":
         if (unlinked) {

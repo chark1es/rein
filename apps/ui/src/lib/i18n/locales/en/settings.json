@@ -580,6 +580,7 @@
       "reachable": "Reachable from your other devices.",
       "makeReachable": "Make this computer reachable",
       "useThisAccount": "Use this account",
+      "signInHere": "Sign this computer in here",
       "elsewhereAccount": "This computer is signed in to another account, so your other devices can’t reach it.",
       "elsewhereRelay": "This computer is signed in to {{host}}, so your other devices can’t reach it.",
       "failed": {

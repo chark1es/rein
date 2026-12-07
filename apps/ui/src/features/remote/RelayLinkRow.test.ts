@@ -194,6 +194,8 @@ describe("relay link row", () => {
         connectUrl: "https://other.example.net/",
       });
       expect(relay).toContain("signed in to other.example.net");
+      expect(relay).toContain(">Sign this computer in here</button>");
+      expect(relay).not.toContain("Use this account");
     });
 
     it("keeps today's hint for an older daemon or relay", () => {
