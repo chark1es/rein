@@ -4,26 +4,35 @@
  * The website serves two builds of this app on one origin: the demo at
  * `/demo/` (mock daemon) and the real web app at `/app/`. A browser keys
  * `localStorage`, `sessionStorage`, IndexedDB and `BroadcastChannel` by
- * origin, not path, so without this the demo could read, overwrite or clear
- * the real app's credentials, settings, drafts and sign-in state.
+ * origin, not path. The security boundary between them is not here: the
+ * relay serves `/demo/` in a CSP sandbox without `allow-same-origin`, so the
+ * demo runs on an opaque origin with no access to this origin's storage, and
+ * both builds run only their own scripts (ADR-098). What this module does is
+ * keep ordinary settings from colliding:
  *
- * Instead of renaming keys one module at a time, the build's base path
- * becomes a namespace for every one of those stores, installed once before
- * any other module runs (`main.tsx` imports `./storageBoot` first):
+ * - On an opaque origin (the sandboxed demo) every storage call would throw
+ *   a SecurityError, so the stores become memory-backed for that document:
+ *   `localStorage`/`sessionStorage` are in-memory `Storage`s, `indexedDB` is
+ *   absent (the secret store and thread cache already cope with that), and
+ *   `BroadcastChannel` only reaches channels in the same document.
+ * - Under a sub-path base, the base becomes a namespace for every store,
+ *   installed once before any other module runs (`main.tsx` imports
+ *   `./storageBoot` first), so two builds that do share an origin's storage
+ *   never read each other's keys by accident:
+ *   - `window.localStorage` / `window.sessionStorage` become views that prefix
+ *     every key with the base (`/app/rein.theme`), and only list, count and
+ *     clear their own keys;
+ *   - `storage` events from other tabs reach the app only for its own keys,
+ *     with the prefix removed, so cross-tab listeners compare plain keys;
+ *   - `indexedDB.open`/`deleteDatabase`/`databases` add `@<base>` to database
+ *     names (`rein-secrets@/app/`) and hide every other build's databases;
+ *   - `BroadcastChannel` names get the same prefix.
  *
- * - `window.localStorage` / `window.sessionStorage` become views that prefix
- *   every key with the base (`/app/rein.theme`), and only list, count and
- *   clear their own keys;
- * - `storage` events from other tabs reach the app only for its own keys,
- *   with the prefix removed, so cross-tab listeners compare plain keys;
- * - `indexedDB.open`/`deleteDatabase`/`databases` add `@<base>` to database
- *   names (`rein-secrets@/app/`) and hide every other build's databases;
- * - `BroadcastChannel` names get the same prefix.
- *
- * A build served at `/` (the desktop and phone apps, `vite dev`) installs
- * nothing, so its existing keys and databases stay exactly where they are.
- * The app registers no service worker and sets no cookies, so those need no
- * namespace; anything that adds one must scope it to the base too.
+ * A build served at `/` (the desktop and phone apps, `vite dev`) on a normal
+ * origin installs nothing, so its existing keys and databases stay exactly
+ * where they are. The app registers no service worker and sets no cookies,
+ * so those need no namespace; anything that adds one must scope it to the
+ * base too.
  */
 
 /** The namespace for a Vite `BASE_URL`: empty at `/`, else `/<base>/`. */
@@ -39,6 +48,7 @@ export function namespacedDatabaseName(name: string, namespace: string): string 
 }
 
 type NamespaceTarget = {
+  origin?: string;
   localStorage?: Storage;
   sessionStorage?: Storage;
   indexedDB?: IDBFactory;
@@ -48,6 +58,102 @@ type NamespaceTarget = {
 };
 
 const INSTALLED = Symbol.for("rein.storageNamespace");
+const MEMORY = Symbol.for("rein.storageMemory");
+
+/** A `Storage` that lives only as long as the document. */
+export function memoryStorage(): Storage {
+  const map = new Map<string, string>();
+  const store = {
+    get length() {
+      return map.size;
+    },
+    key: (index: number): string | null => [...map.keys()][index] ?? null,
+    getItem: (key: string): string | null => map.get(String(key)) ?? null,
+    setItem: (key: string, value: string): void => {
+      map.set(String(key), String(value));
+    },
+    removeItem: (key: string): void => {
+      map.delete(String(key));
+    },
+    clear: (): void => map.clear(),
+  };
+  return store as Storage;
+}
+
+/**
+ * A `BroadcastChannel` that reaches only channels of the same name in this
+ * document. An opaque origin has no one else to talk to, and some browsers
+ * refuse the real one there.
+ */
+function memoryBroadcastChannel(): typeof BroadcastChannel {
+  const open = new Map<string, Set<EventTarget>>();
+  class MemoryBroadcastChannel extends EventTarget {
+    readonly name: string;
+    onmessage: ((event: MessageEvent) => void) | null = null;
+    onmessageerror: ((event: MessageEvent) => void) | null = null;
+    private closed = false;
+    constructor(name: string) {
+      super();
+      this.name = String(name);
+      const peers = open.get(this.name) ?? new Set();
+      peers.add(this);
+      open.set(this.name, peers);
+    }
+    postMessage(message: unknown): void {
+      if (this.closed) throw new DOMException("The channel is closed.", "InvalidStateError");
+      for (const peer of open.get(this.name) ?? []) {
+        if (peer === this) continue;
+        const target = peer as MemoryBroadcastChannel;
+        queueMicrotask(() => {
+          if (target.closed) return;
+          const event = new MessageEvent("message", { data: structuredClone(message) });
+          target.onmessage?.(event);
+          target.dispatchEvent(event);
+        });
+      }
+    }
+    close(): void {
+      this.closed = true;
+      open.get(this.name)?.delete(this);
+    }
+  }
+  return MemoryBroadcastChannel as unknown as typeof BroadcastChannel;
+}
+
+/** Whether `target`'s storage areas throw on access (an opaque origin does). */
+function storageBlocked(target: NamespaceTarget, area: "localStorage" | "sessionStorage"): boolean {
+  try {
+    void target[area];
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * Makes storage memory-backed where the browser refuses it: on an opaque
+ * origin (`origin === "null"`, the relay's sandboxed `/demo/`) every store,
+ * and elsewhere any storage area whose access throws. True when the
+ * document's origin is opaque, so nothing persists and there is nothing to
+ * namespace. Idempotent.
+ */
+export function installMemoryStorage(target: NamespaceTarget): boolean {
+  const opaque = target.origin === "null";
+  const marked = target as { [MEMORY]?: boolean };
+  if (marked[MEMORY]) return opaque;
+  for (const area of ["localStorage", "sessionStorage"] as const) {
+    if (opaque || storageBlocked(target, area)) {
+      define(target, area, memoryStorage());
+      marked[MEMORY] = true;
+    }
+  }
+  if (opaque) {
+    define(target, "indexedDB", undefined);
+    define(target, "BroadcastChannel", memoryBroadcastChannel());
+    marked[MEMORY] = true;
+  }
+  return opaque;
+}
 
 /** Wraps `inner` so every key lives under `prefix`. */
 export function namespacedStorage(inner: Storage, prefix: string): Storage {

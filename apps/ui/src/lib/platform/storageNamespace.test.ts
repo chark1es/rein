@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  installMemoryStorage,
   installStorageNamespace,
+  memoryStorage,
   namespacedDatabaseName,
   storageNamespaceFor,
 } from "./storageNamespace";
@@ -176,6 +178,98 @@ describe("installStorageNamespace", () => {
     installStorageNamespace(win, "/app/");
     win.localStorage.setItem("k", "v");
     expect(local.getItem("/app/k")).toBe("v");
+  });
+});
+
+/** A window on an opaque origin: every storage area throws, like a sandbox. */
+function opaqueWindow() {
+  const target = new EventTarget() as EventTarget & Record<string, unknown>;
+  const refuse = () => {
+    throw new DOMException("The document is sandboxed.", "SecurityError");
+  };
+  Object.defineProperty(target, "localStorage", { configurable: true, get: refuse });
+  Object.defineProperty(target, "sessionStorage", { configurable: true, get: refuse });
+  target.origin = "null";
+  target.indexedDB = {
+    open: vi.fn(() => refuse()),
+  };
+  target.BroadcastChannel = FakeChannel;
+  return target as unknown as Window & { BroadcastChannel: typeof BroadcastChannel };
+}
+
+describe("installMemoryStorage", () => {
+  it("gives an opaque origin memory-backed storage and no IndexedDB", () => {
+    const target = opaqueWindow();
+    expect(installMemoryStorage(target)).toBe(true);
+    target.localStorage.setItem("rein.theme", "dark");
+    target.sessionStorage.setItem("rein.pending", "1");
+    expect(target.localStorage.getItem("rein.theme")).toBe("dark");
+    expect(target.localStorage.length).toBe(1);
+    expect(target.localStorage.key(0)).toBe("rein.theme");
+    expect(target.sessionStorage.getItem("rein.theme")).toBeNull();
+    target.localStorage.clear();
+    expect(target.localStorage.getItem("rein.theme")).toBeNull();
+    expect(target.indexedDB).toBeUndefined();
+    expect(target.BroadcastChannel).not.toBe(FakeChannel);
+  });
+
+  it("keeps broadcast channels inside the document", async () => {
+    const target = opaqueWindow();
+    installMemoryStorage(target);
+    const one = new target.BroadcastChannel("rein-sync");
+    const two = new target.BroadcastChannel("rein-sync");
+    const other = new target.BroadcastChannel("else");
+    const heard: unknown[] = [];
+    two.onmessage = (event: MessageEvent) => heard.push(event.data);
+    other.onmessage = () => heard.push("wrong channel");
+    one.onmessage = () => heard.push("echo");
+    one.postMessage({ hello: 1 });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(heard).toEqual([{ hello: 1 }]);
+    two.close();
+    one.postMessage("after close");
+    await Promise.resolve();
+    expect(heard).toEqual([{ hello: 1 }]);
+  });
+
+  it("leaves a normal origin alone, so the root and namespaced builds keep their stores", () => {
+    const target = fakeWindow();
+    const local = target.localStorage;
+    const factory = target.indexedDB;
+    (target as unknown as { origin: string }).origin = "https://rein.example.test";
+    expect(installMemoryStorage(target)).toBe(false);
+    expect(target.localStorage).toBe(local);
+    expect(target.indexedDB).toBe(factory);
+    expect(target.BroadcastChannel).toBe(FakeChannel);
+  });
+
+  it("replaces only a storage area that throws on a normal origin", () => {
+    const target = fakeWindow();
+    Object.defineProperty(target, "sessionStorage", {
+      configurable: true,
+      get: () => {
+        throw new DOMException("blocked", "SecurityError");
+      },
+    });
+    const local = target.localStorage;
+    expect(installMemoryStorage(target)).toBe(false);
+    expect(target.localStorage).toBe(local);
+    target.sessionStorage.setItem("k", "v");
+    expect(target.sessionStorage.getItem("k")).toBe("v");
+  });
+
+  it("is a full Storage", () => {
+    const store = memoryStorage();
+    store.setItem("a", "1");
+    store.setItem("b", "2");
+    store.removeItem("a");
+    expect([store.length, store.key(0), store.getItem("b"), store.key(5)]).toEqual([
+      1,
+      "b",
+      "2",
+      null,
+    ]);
   });
 });
 
