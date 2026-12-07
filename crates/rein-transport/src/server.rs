@@ -15,7 +15,7 @@
 //! attached one for outbound frames, which is the path the client just proved
 //! alive. Losing that path leaves the session resumable, not dead.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -93,6 +93,11 @@ pub struct SecureOptions {
     /// reclaimed first, so a device that keeps starting fresh sessions cannot
     /// pin `resume_grace` worth of buffers per attempt.
     pub max_detached_per_device: usize,
+    /// Frames the application may queue beyond a full retransmit window (a
+    /// busy session whose device is away) before the session is closed.
+    pub max_overflow_frames: usize,
+    /// The same limit in payload bytes.
+    pub max_overflow_bytes: usize,
 }
 
 impl SecureOptions {
@@ -113,6 +118,8 @@ impl SecureOptions {
             restart_timeout: Duration::from_secs(5),
             resume_grace: Duration::from_secs(120),
             max_detached_per_device: 4,
+            max_overflow_frames: 1024,
+            max_overflow_bytes: 8 * 1024 * 1024,
         }
     }
 
@@ -899,6 +906,14 @@ impl SecureService {
         mut commands: mpsc::UnboundedReceiver<SessionCommand>,
     ) {
         let mut attached = endpoint.liveness.subscribe();
+        // Frames that did not fit the retransmit window. A busy session whose
+        // device is away (a phone in the background) keeps queueing here for
+        // the resume grace instead of being closed; they enter the window in
+        // order as acknowledgements free it. Only past the cap does the
+        // session end.
+        let mut overflow = Overflow::default();
+        let mut drain = tokio::time::interval(self.options.tick);
+        drain.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // The loop starts with the first path attached; a detach may already
         // have happened before it first runs, so transitions are seen here
         // rather than only through `changed`.
@@ -930,9 +945,23 @@ impl SecureService {
                 command = commands.recv() => match command {
                     Some(SessionCommand::Frame(frame)) => {
                         let now = self.now_ms();
-                        if lock(&endpoint.session).send(frame, now).is_err() {
-                            // The retransmit window is full because the peer is
-                            // not acknowledging. Stop pretending the session is
+                        let mut session = lock(&endpoint.session);
+                        overflow.drain(&mut session, now);
+                        let accepted = if overflow.is_empty()
+                            && session.has_room_for(frame.payload.len())
+                        {
+                            session.send(frame, now).is_ok()
+                        } else {
+                            overflow.push(
+                                frame,
+                                self.options.max_overflow_frames,
+                                self.options.max_overflow_bytes,
+                            )
+                        };
+                        drop(session);
+                        if !accepted {
+                            // The peer has not acknowledged a full window and
+                            // a full overflow: stop pretending the session is
                             // healthy; the path tasks send `Close` and detach.
                             endpoint.closed.store(true, Ordering::SeqCst);
                         }
@@ -944,6 +973,13 @@ impl SecureService {
                     }
                 },
                 _ = &mut notified => {}
+                _ = drain.tick(), if !overflow.is_empty() => {
+                    let before = overflow.len();
+                    overflow.drain(&mut lock(&endpoint.session), self.now_ms());
+                    if overflow.len() != before {
+                        endpoint.notify.notify_waiters();
+                    }
+                }
                 changed = attached.changed() => {
                     if changed.is_err() {
                         break;
@@ -1133,8 +1169,12 @@ impl SecureService {
         endpoint: Arc<SessionEndpoint>,
         path_id: PathId,
         mut path: ServerPath,
-        mut link: Box<dyn Link>,
+        link: Box<dyn Link>,
     ) {
+        let mut link: Box<dyn Link> = Box::new(BoundedWrites {
+            inner: link,
+            timeout: self.options.path_timeout,
+        });
         let mut ticker = tokio::time::interval(self.options.tick);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut idle_since = self.now_ms();
@@ -1398,6 +1438,71 @@ async fn send_handshake(
     )
     .await
     .map_err(|error| SecureError::Link(error.to_string()))
+}
+
+/// Frames queued beyond a full retransmit window, bounded by count and bytes.
+#[derive(Default)]
+struct Overflow {
+    frames: VecDeque<AppFrame>,
+    bytes: usize,
+}
+
+impl Overflow {
+    fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.frames.len()
+    }
+
+    /// Queues `frame`; `false` when the cap is reached.
+    fn push(&mut self, frame: AppFrame, max_frames: usize, max_bytes: usize) -> bool {
+        if self.frames.len() >= max_frames || self.bytes + frame.payload.len() > max_bytes {
+            return false;
+        }
+        self.bytes += frame.payload.len();
+        self.frames.push_back(frame);
+        true
+    }
+
+    /// Moves queued frames into the session window, in order, while they fit.
+    fn drain(&mut self, session: &mut ServerSession, now: u64) {
+        while let Some(front) = self.frames.front() {
+            if !session.has_room_for(front.payload.len()) {
+                return;
+            }
+            let Some(frame) = self.frames.pop_front() else {
+                return;
+            };
+            self.bytes -= frame.payload.len();
+            // A frame too large for any window is dropped rather than
+            // blocking everything behind it; the application never sends one.
+            let _ = session.send(frame, now);
+        }
+    }
+}
+
+/// Bounds every write on a path, so a half-open socket whose send never
+/// completes cannot hold the path task (and with it the session's endpoint)
+/// past the path timeout.
+struct BoundedWrites {
+    inner: Box<dyn Link>,
+    timeout: Duration,
+}
+
+#[async_trait]
+impl Link for BoundedWrites {
+    async fn send_packet(&mut self, packet: Vec<u8>) -> Result<(), LinkError> {
+        match tokio::time::timeout(self.timeout, self.inner.send_packet(packet)).await {
+            Ok(result) => result,
+            Err(_) => Err(LinkError::Transport("write timed out".into())),
+        }
+    }
+
+    async fn recv_packet(&mut self) -> Result<Option<Vec<u8>>, LinkError> {
+        self.inner.recv_packet().await
+    }
 }
 
 async fn reject(
@@ -2206,5 +2311,192 @@ mod tests {
         // The oldest were reclaimed, the newest kept.
         assert!(handles[0].closed.load(Ordering::SeqCst));
         assert!(!handles[cap + 2].closed.load(Ordering::SeqCst));
+    }
+
+    // ---- round 2: a busy detached session keeps its grace; bounded writes ----
+
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_session_keeps_queueing_while_its_device_is_away() {
+        let device = DeviceIdentity::generate().unwrap();
+        let service = allowed_service(&device);
+        let session = [70u8; SESSION_ID_LEN];
+        let (client, mut channel, outcome, welcome) =
+            attach(&service, &device, session, None).await;
+        let Ok(AcceptOutcome::New(handle)) = outcome else {
+            panic!("new session");
+        };
+        let token = welcome_token(&mut channel, &welcome.unwrap());
+        drop(client);
+        settle().await;
+
+        // More than the 1024-record window while nobody acknowledges.
+        let total = crate::session::DEFAULT_WINDOW_RECORDS + 200;
+        for index in 0..total {
+            handle
+                .send(AppFrame::text(format!("frame-{index}")))
+                .unwrap();
+        }
+        settle().await;
+        assert!(
+            !handle.closed.load(Ordering::SeqCst),
+            "a full window while detached must not end the session"
+        );
+
+        // The device comes back within the grace and acknowledges as it reads.
+        // Like a real client it reports that it has received nothing yet
+        // (`recv_next` 1), so the daemon keeps its whole window.
+        tokio::time::advance(Duration::from_secs(30)).await;
+        let (mut client, server) = mem_pair();
+        let accept = tokio::spawn({
+            let service = Arc::clone(&service);
+            async move { service.accept(Box::new(server)).await }
+        });
+        let mut channel = client_handshake(&mut client, &service, &device, session, None).await;
+        let open = Record::control(&Control::Open {
+            token: Some(token),
+            recv_next: 1,
+            send_next: 1,
+        });
+        client
+            .send_packet(
+                Packet {
+                    kind: PacketKind::Record,
+                    session_id: session,
+                    body: channel.seal(&open.encode_plaintext().unwrap()).unwrap(),
+                }
+                .encode(),
+            )
+            .await
+            .unwrap();
+        let welcome = client.recv_packet().await.unwrap();
+        assert!(matches!(
+            accept.await.unwrap(),
+            Ok(AcceptOutcome::Resumed { .. })
+        ));
+        let mut received = std::collections::BTreeMap::new();
+        // Every sequenced record counts toward the cumulative ack, control
+        // records (the Welcome) included.
+        let mut seen = std::collections::BTreeSet::new();
+        let mut packet = welcome;
+        while received.len() < total {
+            let Some(bytes) = packet.take() else {
+                packet = tokio::time::timeout(Duration::from_secs(5), client.recv_packet())
+                    .await
+                    .unwrap_or_else(|_| panic!("stalled after {} frames", received.len()))
+                    .unwrap();
+                continue;
+            };
+            let decoded = Packet::decode(&bytes).unwrap();
+            let plaintext = channel.open(&decoded.body).unwrap();
+            let record = Record::decode_plaintext(&plaintext).unwrap();
+            if record.seq > 0 {
+                seen.insert(record.seq);
+            }
+            if record.kind == RecordKind::Data {
+                received.insert(record.seq, String::from_utf8(record.payload).unwrap());
+                let contiguous = seen
+                    .iter()
+                    .zip(1u64..)
+                    .take_while(|(seq, expected)| **seq == *expected)
+                    .count() as u64;
+                let ack = Record::ack(contiguous, 0);
+                let sealed = channel.seal(&ack.encode_plaintext().unwrap()).unwrap();
+                client
+                    .send_packet(
+                        Packet {
+                            kind: PacketKind::Record,
+                            session_id: session,
+                            body: sealed,
+                        }
+                        .encode(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+        let texts: Vec<String> = received.into_values().collect();
+        let expected: Vec<String> = (0..total).map(|index| format!("frame-{index}")).collect();
+        assert_eq!(texts, expected, "every frame arrives once, in order");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_full_overflow_ends_a_detached_session() {
+        let device = DeviceIdentity::generate().unwrap();
+        let service = allowed_service(&device);
+        let session = [71u8; SESSION_ID_LEN];
+        let (client, _channel, outcome, _welcome) = attach(&service, &device, session, None).await;
+        let Ok(AcceptOutcome::New(handle)) = outcome else {
+            panic!("new session");
+        };
+        drop(client);
+        settle().await;
+        let window = crate::session::DEFAULT_WINDOW_RECORDS;
+        let cap = service.options().max_overflow_frames;
+        for index in 0..(window + cap) {
+            handle.send(AppFrame::text(format!("f{index}"))).unwrap();
+        }
+        settle().await;
+        assert!(!handle.closed.load(Ordering::SeqCst));
+        let _ = handle.send(AppFrame::text("one too many"));
+        settle().await;
+        assert!(handle.closed.load(Ordering::SeqCst));
+    }
+
+    /// A link whose writes hang forever once `stuck` is set.
+    struct StuckLink {
+        inner: MemLink,
+        stuck: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl Link for StuckLink {
+        async fn send_packet(&mut self, packet: Vec<u8>) -> Result<(), LinkError> {
+            if self.stuck.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            self.inner.send_packet(packet).await
+        }
+        async fn recv_packet(&mut self) -> Result<Option<Vec<u8>>, LinkError> {
+            self.inner.recv_packet().await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_half_open_socket_cannot_hold_a_closed_session_open() {
+        let device = DeviceIdentity::generate().unwrap();
+        let service = allowed_service(&device);
+        let session = [72u8; SESSION_ID_LEN];
+        let (mut client, server) = mem_pair();
+        let stuck = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn({
+            let service = Arc::clone(&service);
+            let link = StuckLink {
+                inner: server,
+                stuck: Arc::clone(&stuck),
+            };
+            async move { service.accept(Box::new(link)).await }
+        });
+        let mut channel = client_handshake(&mut client, &service, &device, session, None).await;
+        client
+            .send_packet(open_with_token(&mut channel, session, None))
+            .await
+            .unwrap();
+        let _welcome = client.recv_packet().await.unwrap();
+        let Ok(AcceptOutcome::New(handle)) = task.await.unwrap() else {
+            panic!("new session");
+        };
+        // From now on the socket takes no writes, and the peer stays silent
+        // without closing it: a half-open connection.
+        stuck.store(true, Ordering::SeqCst);
+        let (sender, mut frames) = handle.into_parts();
+        // The application closes the session: the path task tries to send
+        // `Close` on a socket that never takes it.
+        sender.close();
+        let ended = tokio::time::timeout(Duration::from_secs(10), frames.recv()).await;
+        assert!(
+            matches!(ended, Ok(None)),
+            "the path task must give up on the write, releasing the session"
+        );
+        drop(client);
     }
 }
