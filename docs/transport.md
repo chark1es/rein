@@ -735,6 +735,18 @@ Open the UI with `?pair=<rein://pair?...>`, or with `?secure=1` after a daemon
 has already been pinned. `?relay=<host:port>` adds a standby relay path.
 `?daemon=` alone keeps the old plaintext loopback behavior.
 
+**The hosted web app** (ADR-098) is this client served by a relay at `/app/`. It signs in only to
+that relay, has no loopback daemon, and reaches computers only through rein-connect: the relay
+path, plus `wss://` direct paths a computer advertises (its policy allows no `ws:`, loopback
+included, so it refuses a direct pairing link that offers a `ws://` address, whether it is
+pasted, opened or passed as `?pair=`, and never stores one). A `?pair=` goes through the same
+decoder as a pasted link before it is stored. It has no plaintext `?daemon=` mode: `?token=` and
+`?daemon=` are dropped unread, and it never touches the daemon token. The website's demo at
+`/demo/` shares its origin but runs in a CSP sandbox on an opaque origin, so it can't
+reach the app's identity, pinned keys or sessions; the app's storage is also namespaced by its
+base path, which keeps ordinary settings from colliding. The relay serves it under a strict CSP:
+`connect-src 'self' wss:` and `script-src 'self' 'wasm-unsafe-eval'`.
+
 When the relay path is used, the browser opens an authenticated
 `/relay` WebSocket whose URL is minted by connect (single-use proof in the
 query string), wraps outgoing binary packets in `RelayFrame` JSON and unwraps

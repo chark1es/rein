@@ -34,11 +34,19 @@ import { isAppProtocol } from "@/lib/legacy";
 import { ADD_COMPUTER_ROUTE } from "@/lib/router";
 import { navigate, openThread, pushToast } from "@/lib/store/appStore";
 import { markDelivered, takeUndelivered } from "./deliveredLinks";
+import { hostedPageCannotOpen, isHostedWeb } from "./hosted";
 import { parsePairingUrl as classifyPairingUrl, LinkError, linkErrorText } from "./pairingUrl";
 import { rememberConnectPair, rememberOidcCallback } from "./pending";
 import { DEV_CONNECT } from "./phoneStart";
 import { nativeTakePendingPushLink } from "./push";
-import { getSecret, peekSecret, prepareSecrets, rememberSecret, setSecret } from "./secrets";
+import {
+  getSecret,
+  peekSecret,
+  prepareSecrets,
+  rememberSecret,
+  setSecret,
+  takeBootPairing,
+} from "./secrets";
 
 const PAIRING_KEY = "rein.pairing";
 const TOKEN_KEY = "rein.token";
@@ -318,12 +326,19 @@ export type DirectLink = {
  * {@link directLinkError}. Nothing is stored or replaced before it returns.
  */
 export async function readDirectLink(raw: string): Promise<DirectLink> {
+  let pairing: DirectPairing;
   try {
-    const pairing = await decodeDirectPairing(raw);
-    return { raw, pairing } as DirectLink;
+    pairing = await decodeDirectPairing(raw);
   } catch {
     throw directLinkError();
   }
+  // The relay serves the hosted app with `connect-src 'self' wss:` (ADR-098),
+  // so a plain `ws://` socket is blocked whatever the page's own scheme,
+  // loopback included, and a direct pairing has no relay to fall back on.
+  if (hostedPageCannotOpen(pairing.url)) {
+    throw new LinkError(() => i18n.t("pairing:add.errors.directLinkInsecure"));
+  }
+  return { raw, pairing } as DirectLink;
 }
 
 /**
@@ -347,6 +362,28 @@ async function coldStartDirect(raw: string): Promise<boolean> {
   return true;
 }
 
+/**
+ * Takes on the `?pair=` the hosted web app was opened with (ADR-098), through
+ * {@link readDirectLink} like every other direct link: one that fails the
+ * decoder or the endpoint check is not stored, the computer in use stays
+ * selected, and the shell says why once ({@link reportLaunchLinkFailures}).
+ * The link is already off the address bar. One that passes is stored for the
+ * client bootstrap, as `?pair=` always was; a rein-connect machine in use
+ * keeps precedence over it, as before.
+ */
+async function adoptBootPairing(): Promise<void> {
+  const raw = takeBootPairing();
+  if (raw === null) return;
+  let link: DirectLink;
+  try {
+    link = await readDirectLink(raw);
+  } catch (error) {
+    launchFailures.push(error);
+    return;
+  }
+  await setSecret(DIRECT_PAIRING_KEY, link.raw);
+}
+
 /** The first pairing among the launch links; a broken one is reported, not hidden. */
 async function coldStartPairing(links: readonly string[]): Promise<Pairing | null> {
   for (const raw of links) {
@@ -366,7 +403,9 @@ async function coldStartPairing(links: readonly string[]): Promise<Pairing | nul
 
 /** A direct link the transport's decoder refused, in words. */
 export function directLinkError(): Error {
-  return new LinkError(() => i18n.t("pairing:add.errors.badDirectLink"));
+  // The hosted app never sends anyone to `reind pair --direct` (ADR-098).
+  const key = isHostedWeb() ? "badDirectLinkHosted" : "badDirectLink";
+  return new LinkError(() => i18n.t(`pairing:add.errors.${key}`));
 }
 
 function safeAreaStyle(): void {
@@ -456,6 +495,7 @@ async function boot(): Promise<void> {
  */
 export async function preparePlatform(): Promise<void> {
   await prepareSecrets();
+  await adoptBootPairing();
   if (!isMobileShell) return;
   watchDeepLinks();
   await boot();

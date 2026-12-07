@@ -133,6 +133,9 @@ impl ProviderConfig {
     }
 }
 
+/// The hosted web app's callback path under a relay URL (ADR-098).
+pub const WEB_APP_CALLBACK: &str = "/app/auth/callback";
+
 fn default_true() -> bool {
     true
 }
@@ -783,6 +786,23 @@ impl Config {
             .collect()
     }
 
+    /// Whether `redirect_uri` is the hosted web app's sign-in callback on one
+    /// of this relay's own URLs: exactly `<relay url>/app/auth/callback`, and
+    /// only while the web directory holds the app (ADR-098). The identity
+    /// provider must still list it; this only spares operators repeating it
+    /// in `redirect_uris`.
+    pub fn is_web_app_callback(&self, redirect_uri: &str) -> bool {
+        let Some(dir) = &self.web_dir else {
+            return false;
+        };
+        let matches = self.relay_urls().iter().any(|url| {
+            redirect_uri
+                .strip_prefix(url)
+                .is_some_and(|rest| rest == WEB_APP_CALLBACK)
+        });
+        matches && crate::web::serves_app(dir)
+    }
+
     /// Whether `url` names this relay (the base URL or an alias). A trailing
     /// slash is ignored.
     pub fn is_relay_url(&self, url: &str) -> bool {
@@ -1101,6 +1121,40 @@ mod tests {
         assert!(
             !provider.allows_redirect("https://other.example/v1/auth/orbitid/callback", &relay)
         );
+    }
+
+    #[test]
+    fn the_hosted_app_callback_is_allowed_only_on_the_relay_while_it_serves_the_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = base();
+        config.public_base_url = "https://rein.example".to_string();
+        config.public_base_url_aliases = vec!["https://h4rn.example/".to_string()];
+        config.normalise().unwrap();
+
+        // No web directory: nothing new is accepted.
+        assert!(!config.is_web_app_callback("https://rein.example/app/auth/callback"));
+
+        // A web directory without the app: still nothing.
+        config.web_dir = Some(dir.path().to_path_buf());
+        assert!(!config.is_web_app_callback("https://rein.example/app/auth/callback"));
+
+        std::fs::create_dir_all(dir.path().join("app")).unwrap();
+        std::fs::write(dir.path().join("app/index.html"), "app").unwrap();
+        assert!(config.is_web_app_callback("https://rein.example/app/auth/callback"));
+        assert!(config.is_web_app_callback("https://h4rn.example/app/auth/callback"));
+        for refused in [
+            "https://other.example/app/auth/callback",
+            "https://rein.example.evil.test/app/auth/callback",
+            "https://rein.example/app/auth/callback/",
+            "https://rein.example/app/auth/callback?next=x",
+            "https://rein.example/app/auth/callback#x",
+            "https://rein.example/demo/auth/callback",
+            "https://rein.example/auth/callback",
+            "http://rein.example/app/auth/callback",
+            "https://rein.example//app/auth/callback",
+        ] {
+            assert!(!config.is_web_app_callback(refused), "{refused}");
+        }
     }
 
     #[test]

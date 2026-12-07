@@ -1,6 +1,7 @@
 import { DEMO_SCENARIO, isDemoMode } from "@/features/demo/demoMode";
 import { readActiveRemote } from "@/features/remote/active";
 import { createRemoteTransportFactory } from "@/features/remote/remoteTransport";
+import { hostedRefusesPairing, isHostedWeb } from "@/lib/platform/hosted";
 import { peekSecret } from "@/lib/platform/secrets";
 import { ReinClient } from "./client";
 import { clientProto, ReinRequestError } from "./errors";
@@ -74,7 +75,16 @@ export function readBootConfig(): BootConfig {
       remote: false,
     };
   }
-  const pairing = params.get("pair") ?? peekSecret(PAIRING_URI_KEY);
+  // The hosted web app (ADR-098) selects only a pairing in the store, which
+  // `preparePlatform()` put there after decoding it the way Add a computer
+  // does; it never reads one straight from the address bar. It has no
+  // plaintext local-daemon mode either: it never takes a `?token=` or
+  // `?daemon=`, nor the token another page saved.
+  const hosted = isHostedWeb();
+  const pairing =
+    [hosted ? null : params.get("pair"), peekSecret(PAIRING_URI_KEY)].find(
+      (uri) => uri !== null && !hostedRefusesPairing(uri),
+    ) ?? null;
   const active = readActiveRemote();
   return {
     mock: MOCK_ALLOWED && params.get("mock") === "1",
@@ -82,8 +92,8 @@ export function readBootConfig(): BootConfig {
     // `preparePlatform()` moves a `?token=` bootstrap value into the platform
     // secret store and strips it from the address bar before this runs. The
     // query fallback keeps non-browser callers and tests working.
-    token: peekSecret(TOKEN_KEY) ?? params.get("token"),
-    daemonUrl: readDaemonUrl(params.get("daemon")),
+    token: hosted ? null : (peekSecret(TOKEN_KEY) ?? params.get("token")),
+    daemonUrl: hosted ? null : readDaemonUrl(params.get("daemon")),
     theme:
       queryTheme === "light" || queryTheme === "dark" || queryTheme === "system"
         ? queryTheme

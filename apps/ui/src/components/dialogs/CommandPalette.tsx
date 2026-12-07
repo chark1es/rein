@@ -61,6 +61,7 @@ import { type englishResources, formatList, i18n } from "@/lib/i18n";
 import { isWorking } from "@/lib/inbox";
 import { type CommandId, commandName } from "@/lib/keybindings";
 import { paletteScore } from "@/lib/palette";
+import { threadUrl } from "@/lib/router";
 import { pickSnoozePreset, resolveSnoozePresets } from "@/lib/snooze";
 import {
   closePalette,
@@ -666,9 +667,7 @@ export function CommandPalette() {
               onSelect: () =>
                 close(() => {
                   if (!current) return;
-                  void navigator.clipboard?.writeText(
-                    `${window.location.origin}/t/${current.thread_id}`,
-                  );
+                  void navigator.clipboard?.writeText(threadUrl(current.thread_id));
                 }),
             }),
             ...(connection !== "online"

@@ -276,7 +276,9 @@
     "title": "No computer connected",
     "footer": "No computer",
     "body": "Add a computer to see its threads here and start new ones from this phone.",
-    "add": "Add a computer"
+    "bodyWeb": "Install rein on a computer and sign in with this account, and it shows up here. You can also add one with a code from that computer.",
+    "add": "Add a computer",
+    "download": "Download rein"
   },
   "homeStatus": {
     "connecting": "Connecting to {{name}}",

@@ -9,10 +9,9 @@
  */
 
 import { useTranslation } from "react-i18next";
-
+import { hasLocalDaemon } from "@/lib/platform/phoneStart";
 import { cn } from "@/lib/utils";
-
-import { forgetMachine, shellKind, useRemote } from "./remoteStore";
+import { forgetMachine, useRemote } from "./remoteStore";
 
 /** The stored remote's name, independent of whether `machines` has loaded. */
 export function useStoredRemoteName(): string | null {
@@ -40,10 +39,10 @@ export function UseThisMachineButton({
   const name = machineName ?? stored;
   if (!name) return null;
   // The mobile shell has no local daemon (apps/mobile/src-tauri/src/lib.rs),
-  // so "use this machine" would point at nothing. Offer only the honest
-  // disconnect: drop the remote and stay offline until another machine is
-  // picked.
-  const mobile = shellKind() === "mobile";
+  // nor does the hosted web app (ADR-098), so "use this machine" would point
+  // at nothing. Offer only the honest disconnect: drop the remote and stay
+  // offline until another machine is picked.
+  const mobile = !hasLocalDaemon();
   const disconnect = mobile || verb === "disconnect";
   const label = mobile
     ? t("disconnect")

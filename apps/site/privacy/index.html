@@ -13,13 +13,7 @@
     <meta property="og:type" content="website" />
     <meta property="og:image" content="/shots/hero-dark.webp" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-    <script>
-      var t = null;
-      try {
-        t = localStorage.getItem("rein.site.theme");
-      } catch {}
-      if (t === "dark" || t === "light") document.documentElement.classList.add(t);
-    </script>
+    <script src="/theme-boot.js"></script>
   </head>
   <body>
     <div id="root"></div>

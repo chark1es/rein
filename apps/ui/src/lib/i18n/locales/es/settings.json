@@ -184,6 +184,7 @@
     "holdCtrl": "Mantén pulsado Ctrl con la tecla.",
     "needsModifier": "Los atajos necesitan Cmd o Ctrl más una tecla.",
     "alreadyUsed": "Ya lo usa «{{command}}».",
+    "browserReserved": "El navegador se reserva este atajo. Elige otro.",
     "defaultTaken": "{{shortcut}} lo usa {{command}}",
     "notSet": "Sin asignar",
     "pressNew": "Pulsa el nuevo atajo. Esc cancela.",

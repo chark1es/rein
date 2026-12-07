@@ -74,6 +74,18 @@ function shellInternals(): TauriInternals | null {
   return internals && typeof internals.invoke === "function" ? internals : null;
 }
 
+/**
+ * The hosted web app's preview loader, under the base (ADR-098).
+ *
+ * The hosted app's strict CSP would carry over into a `srcdoc` frame and stop
+ * the page's scripts. Instead the frame loads this small page, which the
+ * relay serves with the preview's own policy and a CSP sandbox (an opaque
+ * origin, like `srcdoc` with `allow-scripts`). It asks the app for the
+ * document with `rein:preview-loader` and writes the `rein:preview-document`
+ * it gets back. `apps/web/scripts/hosted.ts` writes it.
+ */
+export const PREVIEW_LOADER_PATH = "/preview-frame.html";
+
 /** True when the app runs inside a Tauri shell. */
 export function hasPreviewOrigin(): boolean {
   return shellInternals() !== null;

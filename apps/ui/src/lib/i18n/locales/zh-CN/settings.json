@@ -180,6 +180,7 @@
     "holdCtrl": "请按住 Ctrl 再按键。",
     "needsModifier": "快捷键需要 Cmd 或 Ctrl 加一个键。",
     "alreadyUsed": "已被“{{command}}”使用。",
+    "browserReserved": "浏览器自己占用了这个快捷键，请换一个。",
     "defaultTaken": "{{shortcut}} 已被“{{command}}”使用",
     "notSet": "未设置",
     "pressNew": "按下新的快捷键。按 Esc 取消。",

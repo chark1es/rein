@@ -27,6 +27,7 @@ import type { DirectDevice, PairScope } from "@/gen";
 import { useNow } from "@/hooks/use-now";
 import { rememberNeighbours } from "@/lib/focus";
 import { formatRelativeTime, i18n } from "@/lib/i18n";
+import { isHostedWeb } from "@/lib/platform/hosted";
 import { useApp } from "@/lib/store/appStore";
 import {
   cancelDirectPairing,
@@ -62,7 +63,8 @@ export function networkAccessVisible(
   remoteActive: boolean,
   shell: Shell = shellKind(),
 ): boolean {
-  if (shell === "mobile") return false;
+  // The phone and the hosted web app (ADR-098) have no daemon of their own.
+  if (shell === "mobile" || isHostedWeb()) return false;
   if (remoteActive) return false;
   return transport !== "relay" && transport !== "tailscale";
 }

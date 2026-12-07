@@ -407,7 +407,8 @@
     "title": "Modo de demostración",
     "detail": "Datos de ejemplo en este dispositivo. No se envía nada a ninguna parte.",
     "exit": "Salir de la demostración",
-    "unavailable": "No disponible en el modo de demostración."
+    "unavailable": "No disponible en el modo de demostración.",
+    "notOnRelay": "Este relay no ofrece la demostración."
   },
   "connection": {
     "headline": {

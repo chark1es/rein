@@ -5,6 +5,7 @@
   "signedInAs": "Signed in to rein-connect as {{account}}",
   "signInFirst": "Sign in to rein-connect before pairing",
   "thisPhoneCan": "This phone can",
+  "thisPhoneCanWeb": "This browser can",
   "scopes": {
     "terminalOn": "Type into shells on {{host}}",
     "included": "Included",
@@ -16,12 +17,17 @@
   "wslIncluded": "WSL distros included",
   "empty": {
     "title": "Scan a pairing code",
+    "titleWeb": "Pair with a code",
     "body": "Open the code on the host from Settings → Devices, then scan it with this device. The link brings you back here to confirm.",
+    "bodyWeb": "Open the code on the host from Settings → Devices, then type it here. Or paste its pairing link or code into Add a computer.",
     "typeCode": "Or type the code under the QR",
+    "typeCodeWeb": "The code the host shows",
     "codeLabel": "Pairing code"
   },
   "credentials": "Credentials stay on {{host}}. You can revoke this phone from any other device.",
+  "credentialsWeb": "Credentials stay on {{host}}. You can revoke this browser from any other device.",
   "credentialsUnnamed": "Credentials stay on the host. You can revoke this phone from any other device.",
+  "credentialsUnnamedWeb": "Credentials stay on the host. You can revoke this browser from any other device.",
   "foot": {
     "linkExpired": "Link expired",
     "expiresIn": "Link expires in {{time}}",
@@ -32,17 +38,22 @@
     "openThreads": "Open threads",
     "pairing": "Pairing…",
     "pairPhone": "Pair this phone",
+    "pairPhoneWeb": "Pair this browser",
     "pairCode": "Pair with code"
   },
   "sas": {
     "waitingLabel": "Waiting for {{name}} to approve this phone",
+    "waitingLabelWeb": "Waiting for {{name}} to approve this browser",
     "checkLabel": "Check the code for {{name}}",
     "waitingTitle": "Waiting for approval",
     "checkTitle": "Check the code",
     "mustApprove": "{{name}} must approve this phone before it can connect.",
+    "mustApproveWeb": "{{name}} must approve this browser before it can connect.",
     "scanned": "Scanned code. Compare it before you trust the host.",
+    "linkedWeb": "Paired through a link. Compare it before you trust the host.",
     "typed": "Paired through a typed code. Compare it before you trust the host.",
     "waitingNote": "On {{name}}, open Settings → Devices and confirm the same code. This screen updates when {{name}} approves this phone.",
+    "waitingNoteWeb": "On {{name}}, open Settings → Devices and confirm the same code. This screen updates when {{name}} approves this browser.",
     "compareNote": "{{name}} shows this code under Settings → Devices. If it reads the same, no third party can read this connection. If it is different, someone between you and the host has replaced the key.",
     "waitingFor": "Waiting for {{name}}",
     "approvalRequired": "Host approval is required: after you confirm here, approve the same code on {{name}}.",
@@ -54,8 +65,10 @@
     "notPairingLink": "That QR code is not a rein pairing link.",
     "expired": "That pairing code has expired. Generate a new one on the host.",
     "signInToScan": "Sign in to rein-connect first, then scan the pairing code again.",
+    "signInToScanWeb": "Sign in to rein-connect first, then open the pairing link again.",
     "signInToType": "Sign in to rein-connect first, then enter the code again.",
     "otherConnect": "This code belongs to {{url}}. Sign out and sign in there first.",
+    "otherRelayApp": "That link is for another rein-connect relay. This web app signs in only to the relay that serves it, so open {{url}} instead.",
     "claimFailed": "Could not complete that pairing.",
     "notApproved": "{{name}} has not approved this device yet. Open Settings → Devices on {{name}}, confirm the same code, then try again.",
     "codesDiffer": "The codes did not match, so this device was revoked. Pair again from a network you trust.",
@@ -80,7 +93,10 @@
       "notCode": "Codes have 8 letters and numbers, like ABCD-EFGH.",
       "daemonLinkDevOnly": "Daemon links work only in debug builds. Use rein-connect or a link from reind pair --direct.",
       "signInForCode": "Sign in to rein-connect above to use a code.",
-      "badDirectLink": "This pairing link is incomplete or damaged. Run reind pair --direct on the computer again and scan or copy the new link."
+      "badDirectLink": "This pairing link is incomplete or damaged. Run reind pair --direct on the computer again and scan or copy the new link.",
+      "directLinkInsecure": "The web app can't open this link: it reaches the computer directly without encryption (ws://), and the web app only opens encrypted connections. Sign that computer in to rein-connect with this account instead, and it shows up here by itself.",
+      "badDirectLinkHosted": "This pairing link is incomplete or damaged. Sign the computer in to rein-connect with this account instead, and it shows up here by itself.",
+      "daemonLinkHosted": "Daemon links work only in debug builds. Sign the computer in to rein-connect with this account instead."
     },
     "back": "Back",
     "title": "Add a computer",
@@ -93,17 +109,23 @@
       "change": "Change",
       "inUse": "In use",
       "notPaired": "Not paired with this phone",
+      "notPairedWeb": "Not paired with this browser",
       "pairFirstTitle": "Pair with {{name}} first",
       "pairFirstBody": "On {{name}}, open the rein app and go to {{path}}, then scan the QR code or type the code it shows. {{name}} approves this phone once you compare a code. Without the app, run <code>{{command}}</code> on {{name}} instead.",
+      "pairFirstBodyWeb": "On {{name}}, open the rein app and go to {{path}}, then type the code it shows here. {{name}} approves this browser once you compare a code. Without the app, run <code>{{command}}</code> on {{name}} instead.",
       "pairFirstClose": "Close",
       "pairFirstScan": "Scan QR code",
       "pairFirstType": "Type code",
       "unconfirmedTitle": "Couldn't check {{name}}",
       "unconfirmedBody": "rein-connect didn't say whether this phone is paired with {{name}}. Try again, or pair now: on {{name}}, open the rein app and go to {{path}}, then scan the QR code or type the code it shows. Without the app, run <code>{{command}}</code> there.",
+      "unconfirmedBodyWeb": "rein-connect didn't say whether this browser is paired with {{name}}. Try again, or pair now: on {{name}}, open the rein app and go to {{path}}, then type the code it shows here. Without the app, run <code>{{command}}</code> there.",
       "codeNotCompared": "Code not compared yet",
       "pairAgainTitle": "Compare the code with {{name}} first",
       "pairAgainBody": "This phone is linked to {{name}}, but it never compared {{name}}'s code here, or {{name}} has a new key since. On {{name}}, open the rein app and go to {{path}}, then scan the QR code or type the code it shows, and compare the code. Without the app, run <code>{{command}}</code> there.",
-      "pickAs": "Signed in as {{account}}. Tap the computer this phone should use."
+      "pairAgainBodyWeb": "This browser is linked to {{name}}, but it never compared {{name}}'s code here, or {{name}} has a new key since. On {{name}}, open the rein app and go to {{path}}, then type the code it shows here and compare the code. Without the app, run <code>{{command}}</code> there.",
+      "pickAs": "Signed in as {{account}}. Tap the computer this phone should use.",
+      "pickAsWeb": "Signed in as {{account}}. Choose the computer this browser should use.",
+      "noMachinesWeb": "No computer is signed in to this account yet. Computers signed in to this account appear here by themselves. <a>Download rein</a> for your computer."
     },
     "resume": {
       "title": "Finish pairing",
@@ -118,6 +140,7 @@
       "body": "Compare the code with the one {{name}} shows to finish. Nothing is saved until you do.",
       "waitingTitle": "Waiting for {{name}}",
       "waitingBody": "You confirmed the code. {{name}} still has to approve this phone under Settings → Devices.",
+      "waitingBodyWeb": "You confirmed the code. {{name}} still has to approve this browser under Settings → Devices.",
       "open": "Compare code",
       "setAside": "Not now"
     },
@@ -137,6 +160,7 @@
       "placeholder": "rein://… or ABCD-EFGH",
       "submit": "Add",
       "help": "Codes need rein-connect sign-in. Without an account, run <code>{{command}}</code> on a computer on your network or tailnet, then scan or paste its link.",
+      "helpHosted": "Codes need rein-connect sign-in. Computers signed in to this account show up here by themselves.",
       "routes": "rein reaches a computer signed in to rein-connect directly or over Tailscale when it can, and through the relay when it can't."
     },
     "advanced": {

@@ -344,3 +344,63 @@ describe("preview link bridge", () => {
     expect(framed.getAttribute("sandbox")).not.toContain("allow-same-origin");
   });
 });
+
+describe("hosted web app preview loader", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  function loaderAsks(source: Window | null) {
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", { data: { type: "rein:preview-loader" }, source }),
+      );
+    });
+  }
+
+  it("frames the loader page and hands it the document when it asks", () => {
+    vi.stubEnv("VITE_REIN_WEB_HOSTED", "1");
+    const { root, container } = render(
+      <PreviewFrame srcdoc="<p>hosted</p>" url={null} token="t1" title="Preview" />,
+    );
+    roots.push(root);
+    const iframe = container.querySelector("iframe");
+    if (!iframe?.contentWindow) throw new Error("no preview frame");
+    expect(iframe.getAttribute("src")).toBe("/preview-frame.html");
+    expect(iframe.hasAttribute("srcdoc")).toBe(false);
+    expect(iframe.getAttribute("sandbox")).toBe("allow-scripts");
+
+    const post = vi.spyOn(iframe.contentWindow, "postMessage");
+    // Another window asking gets nothing.
+    loaderAsks(window);
+    expect(post).not.toHaveBeenCalled();
+    loaderAsks(iframe.contentWindow);
+    expect(post).toHaveBeenCalledWith(
+      { type: "rein:preview-document", html: "<p>hosted</p>" },
+      "*",
+    );
+  });
+
+  it("gives a new document a new loader frame", () => {
+    vi.stubEnv("VITE_REIN_WEB_HOSTED", "1");
+    const { root, container } = render(
+      <PreviewFrame srcdoc="<p>one</p>" url={null} token="t1" title="Preview" />,
+    );
+    roots.push(root);
+    const first = container.querySelector("iframe");
+    act(() =>
+      root.render(<PreviewFrame srcdoc="<p>two</p>" url={null} token="t1" title="Preview" />),
+    );
+    expect(container.querySelector("iframe")).not.toBe(first);
+  });
+
+  it("keeps srcdoc everywhere else", () => {
+    const { root, container } = render(
+      <PreviewFrame srcdoc="<p>plain</p>" url={null} token="t1" title="Preview" />,
+    );
+    roots.push(root);
+    const iframe = container.querySelector("iframe");
+    expect(iframe?.getAttribute("srcdoc")).toBe("<p>plain</p>");
+    expect(iframe?.hasAttribute("src")).toBe(false);
+  });
+});

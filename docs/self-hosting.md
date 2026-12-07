@@ -220,7 +220,9 @@ frame sizes), never payloads or secrets.
   allowlist, so register the same set on the application.
 - `redirect_uris` is an exact-match allowlist. The desktop and phone apps always sign in with
   `rein://callback`; list it here and on the provider. A browser-served UI returns to
-  `<its origin>/auth/callback`; list that only if you serve the web UI. Desktop apps up to
+  `<its origin>/auth/callback`; list that only if you serve the web UI at the root. The hosted
+  web app at `/app/` returns to `<relay URL>/app/auth/callback`, which the relay accepts on its
+  own (see below), but the provider must still list it. Desktop apps up to
   and including 2.0.0 sign in through `http://127.0.0.1:47812/auth/callback` instead: keep
   that entry here and on the provider until every desktop app that signs in to your relay
   has updated.
@@ -229,7 +231,9 @@ frame sizes), never payloads or secrets.
 
 The relay also accepts its own callback `${PUBLIC_BASE_URL}/v1/auth/<id>/callback` for
 server-side code exchange, and the same path under each of
-`REIN_CONNECT_PUBLIC_BASE_URL_ALIASES`. Register each one the provider should redirect to.
+`REIN_CONNECT_PUBLIC_BASE_URL_ALIASES`. While its web directory holds the web app
+(`app/index.html`), it also accepts `${PUBLIC_BASE_URL}/app/auth/callback` and the same path
+under each alias, exactly (ADR-098). Register each one the provider should redirect to.
 
 ### OrbitID
 
@@ -275,20 +279,62 @@ Set `public_base_url` to the externally visible HTTPS URL. If the proxy does not
 `X-Forwarded-For`, leave `REIN_CONNECT_TRUST_FORWARDED_FOR=false` so clients cannot spoof
 their source address and evade rate limits.
 
-To serve the UI from the relay, build it and mount the output read-only:
+To serve the web app from the relay, build it and put it at `app/` in the web directory:
 
 ```bash
-bun install && bun run --filter @rein/web build   # or your publish step
+bun install && bun run --cwd apps/web build
+mkdir -p /srv/rein/web/app && cp -R apps/web/dist/. /srv/rein/web/app/
 REIN_CONNECT_WEB_DIR=/srv/rein/web
 ```
+
+The web app (ADR-098) is the desktop app in a browser tab at `<relay URL>/app/`. It signs in
+to the relay that serves it with the same OIDC flow as the apps and lists the account's
+computers; a tap connects one through the relay. It signs in only to that relay: it has no
+relay chooser, and a link for another relay tells the person to open that relay's own `/app/`.
+Each relay that should offer the web app serves its own. It can't use a `reind pair --direct`
+link that offers a `ws://` address, loopback included, which its policy (`connect-src 'self'
+wss:`) blocks, or one that is incomplete or damaged, whether it is pasted or opened as
+`/app/?pair=`; computers reach it through rein-connect. It has no plaintext local-daemon mode
+either: it drops a `?token=` or `?daemon=` link unread. To enable it:
+
+1. Serve it as above (the `site` image below already includes it at `/app/`).
+2. Register `<relay URL>/app/auth/callback` with the identity provider, once for
+   `REIN_CONNECT_PUBLIC_BASE_URL` and once for each alias people open it on. The relay accepts
+   those redirects without a `redirect_uris` entry; listing them there too is harmless.
+
+The app's demo switch (`demo.example.com` as the server, ADR-069) opens the website's sandboxed
+demo at `<relay URL>/demo/`, which only the website build (`apps/site`, the `site` image) has. The
+app asks for `/demo/index.html` first; on a relay that serves only `app/` it stays where it is,
+signed in as before, and says this relay doesn't host the demo.
+
+Every response from the web directory carries a Content-Security-Policy and
+`X-Content-Type-Options: nosniff`, picked by the path the relay resolves (percent-decoded, `.` and
+empty segments dropped, case ignored, so no spelling of a path escapes its policy):
+
+- `/app/`: scripts only from the relay, `'wasm-unsafe-eval'` for the transport,
+  `connect-src 'self' wss:`, `frame-ancestors 'none'`, plus `Referrer-Policy: no-referrer`.
+  `/app/preview-frame.html`, which renders HTML previews, gets the preview's own policy inside a
+  CSP sandbox instead.
+- `/demo/`: a CSP sandbox without `allow-same-origin`, so the demo runs on an opaque origin and
+  can't reach the web app's storage, plus `Access-Control-Allow-Origin: *` for its own files and
+  a policy like the app's.
+- Everything else (the website, its 404 page, any other file you put there):
+  `script-src 'self'`, `object-src 'none'`, `base-uri 'self'`, `frame-ancestors 'none'`,
+  `connect-src 'self' https://api.github.com`. Pages with inline scripts need them moved into
+  files.
+
+If a reverse proxy adds its own CSP to these paths, it must not be looser, it must keep
+`'wasm-unsafe-eval'` for `/app/`, and it must keep the sandbox on `/demo/`. Another static host
+can serve `app/` too, but then it must send those headers itself, and it must be the relay's own
+origin for the redirect above.
 
 A path with no file gets the `index.html` of its nearest directory below the root that has
 one, so an app built for a sub-path can route by path. Other paths get the root `index.html`
 with a 404. Paths under `/v1` and requests other than GET or HEAD keep the relay's plain 404.
 
-The rein website (`apps/site`) is served the same way. `deploy/docker-compose.yml` builds it
-under the `site` profile, copies it into the `site` volume the relay mounts at `/srv/site`,
-and the relay serves it on its own port:
+The rein website (`apps/site`) is served the same way, with its live demo at `/demo/` and the
+web app at `/app/`. `deploy/docker-compose.yml` builds it under the `site` profile, copies it
+into the `site` volume the relay mounts at `/srv/site`, and the relay serves it on its own port:
 
 ```bash
 docker compose -f deploy/docker-compose.yml --profile site up -d --build

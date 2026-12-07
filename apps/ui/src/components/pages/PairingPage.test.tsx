@@ -231,3 +231,108 @@ describe("Pairing page", () => {
     ).toBeTruthy();
   });
 });
+
+describe("Pairing page in the hosted web app (ADR-098)", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  const PHONE = /phone|teléfono|手机|スマートフォン/;
+  const SCAN = /Scan|scan|escane|扫描|スキャン/;
+
+  it("waits on the host's approval of this browser, for a link it was given, in every language", async () => {
+    vi.stubEnv("VITE_REIN_WEB_HOSTED", "1");
+    sasState(false);
+    render(<PairingPage />);
+    expect(
+      screen.getByText("Paired through a link. Compare it before you trust the host."),
+    ).toBeTruthy();
+    cleanup();
+
+    sasState(true);
+    render(<PairingPage />);
+    expect(
+      screen.getByRole("main", { name: "Waiting for atlas to approve this browser" }),
+    ).toBeTruthy();
+    expect(screen.getByText("atlas must approve this browser before it can connect.")).toBeTruthy();
+    expect(
+      screen.getByText(
+        "On atlas, open Settings → Devices and confirm the same code. This screen updates when atlas approves this browser.",
+      ),
+    ).toBeTruthy();
+    for (const locale of ["en", "es", "zh-CN", "ja"] as const) {
+      await act(() => setLocalePreference(locale));
+      expect(document.body.textContent, locale).not.toMatch(PHONE);
+      expect(document.body.textContent, locale).not.toMatch(SCAN);
+    }
+  });
+
+  it("offers a code, not a scan, and speaks of this browser, in every language", async () => {
+    vi.stubEnv("VITE_REIN_WEB_HOSTED", "1");
+    // Earlier tests leave a link pending; a link the hosted app can't read
+    // drops it, so the page shows its empty view.
+    await act(async () => {
+      await pairMachine(
+        "rein://pair?c=https%3A%2F%2F&m=atlas&k=bW9jay1ub2lzZS1rZXktZm9yLWRlbW8tcGFpcmluZyE&e=1999999999",
+      );
+    });
+    remoteStore.setState(initial);
+    render(<PairingPage />);
+    expect(screen.getByRole("heading", { name: "Pair with a code" })).toBeTruthy();
+    expect(
+      screen.getByText(
+        "Credentials stay on the host. You can revoke this browser from any other device.",
+      ),
+    ).toBeTruthy();
+    // The host's pairing link is a `rein://` link: opening it hands it to
+    // the operating system, so the page sends it to Add a computer instead.
+    expect(
+      screen.getByText(
+        "Open the code on the host from Settings → Devices, then type it here. Or paste its pairing link or code into Add a computer.",
+      ),
+    ).toBeTruthy();
+    for (const locale of ["en", "es", "zh-CN", "ja"] as const) {
+      await act(() => setLocalePreference(locale));
+      expect(document.body.textContent, locale).not.toMatch(PHONE);
+      expect(document.body.textContent, locale).not.toMatch(SCAN);
+      expect(document.body.textContent, locale).toContain(i18n.t("pairing:add.title"));
+      expect(document.body.textContent, locale).not.toMatch(
+        /in this browser|此浏览器中打开|en este navegador|このブラウザーで/,
+      );
+    }
+  });
+
+  it("asks to pair this browser for a link on its own relay", async () => {
+    vi.stubEnv("VITE_REIN_WEB_HOSTED", "1");
+    const expires = Math.floor((Date.now() + 10 * 60_000) / 1_000);
+    await act(async () => {
+      await pairMachine(
+        `rein://pair?c=${window.location.origin}&m=atlas&k=bW9jay1ub2lzZS1rZXktZm9yLWRlbW8tcGFpcmluZyE&p=view&e=${expires}`,
+      );
+    });
+    render(<PairingPage />);
+    expect(screen.getByText("This browser can")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Pair this browser" })).toBeTruthy();
+    expect(
+      screen.getByText(
+        "Credentials stay on atlas. You can revoke this browser from any other device.",
+      ),
+    ).toBeTruthy();
+    for (const locale of ["es", "zh-CN", "ja"] as const) {
+      await act(() => setLocalePreference(locale));
+      expect(document.body.textContent, locale).not.toMatch(PHONE);
+    }
+  });
+
+  it("leaves the desktop and phone copy as it was", () => {
+    sasState(true);
+    render(<PairingPage />);
+    expect(
+      screen.getByRole("main", { name: "Waiting for atlas to approve this phone" }),
+    ).toBeTruthy();
+    cleanup();
+    sasState(false);
+    render(<PairingPage />);
+    expect(screen.getByText("Scanned code. Compare it before you trust the host.")).toBeTruthy();
+  });
+});

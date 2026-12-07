@@ -44,6 +44,12 @@ import {
 } from "@/lib/host-switch";
 import { i18n } from "@/lib/i18n";
 import { APP_REDIRECT, isAppProtocol } from "@/lib/legacy";
+import {
+  hostedKeepsOwnRelay,
+  hostedRelayUrl,
+  isHostedWeb,
+  otherRelayApp,
+} from "@/lib/platform/hosted";
 import { parsePairingUrl } from "@/lib/platform/pairingUrl";
 import { takeConnectPair, takeOidcCallback } from "@/lib/platform/pending";
 import {
@@ -52,6 +58,7 @@ import {
   writeSessionState,
 } from "@/lib/platform/sessionState";
 import { listenOnShell } from "@/lib/platform/tauri";
+import { AUTH_CALLBACK_ROUTE, isAuthCallbackPath, safeReturnTo, withBase } from "@/lib/router";
 import {
   getState as getAppState,
   navigate,
@@ -277,7 +284,8 @@ function newCodeCheck(check: Omit<SasConfirm, "waiting" | "attempt">, attempt: n
 }
 
 const PENDING_LOGIN_KEY = "rein.remote.pending-login";
-export const DEFAULT_CONNECT_URL = "https://rein.spwnd.dev";
+/** The hosted web app (ADR-098) signs in to the relay that served it. */
+export const DEFAULT_CONNECT_URL = hostedRelayUrl() ?? "https://rein.spwnd.dev";
 
 /** Which app shell is hosting this page; mobile has no local daemon. */
 export function shellKind(): "desktop" | "mobile" | "web" {
@@ -304,6 +312,9 @@ const demoReturnUrl = takeDemoReturnUrl();
 
 function initialConnectUrl(): string {
   if (isDemoMode()) return DEMO_CONNECT_URL;
+  // The hosted app signs in only to the relay that served it (ADR-098).
+  const hosted = hostedRelayUrl();
+  if (hosted !== null) return hosted;
   const url =
     readBootConfig().connectUrl ??
     demoReturnUrl ??
@@ -639,9 +650,27 @@ export function initializeRemote(): void {
   }
   // A `?connect=demo.example.com` link is the demo switch too; never probe it.
   if (isDemoConnectUrl(config.connectUrl)) {
-    patch({ phase: "signed_out" });
+    if (!isHostedWeb()) {
+      patch({ phase: "signed_out" });
+      enterDemoMode(null);
+      return;
+    }
+    // The hosted app (ADR-098) sends the page to the relay's sandboxed
+    // `/demo/` once the relay says it has one, and the account boots below
+    // meanwhile: a relay without `/demo/` leaves the person signed in, with
+    // a toast. Boot is already marked done, so nothing here may return early.
     enterDemoMode(null);
-    return;
+  } else {
+    // A `?connect=` link to another relay, in the hosted app: that relay's own
+    // web app is the one that can sign in there (ADR-098). Anything that is
+    // not an http(s) relay is ignored. Boot is already marked done, so nothing
+    // here may stop the account from loading.
+    try {
+      const elsewhere = otherRelayApp(config.connectUrl);
+      if (elsewhere !== null) sayOtherRelayApp(elsewhere);
+    } catch {
+      // A link the app can't read changes nothing.
+    }
   }
 
   // The OIDC provider redirects to /auth/callback with a code; finish it before
@@ -723,18 +752,23 @@ function finishDeepLinks(urls: unknown): void {
 
 async function finishRedirectCallback(): Promise<void> {
   if (typeof window === "undefined") return;
-  if (window.location.pathname !== "/auth/callback") return;
+  if (!isAuthCallbackPath(window.location.pathname)) return;
   const params = new URLSearchParams(window.location.search);
-  const returnTo = await finishCallback(params);
+  const finished = await finishCallback(params);
   try {
-    if (returnTo && returnTo !== "/auth/callback") {
-      // Reloading is deliberate: the app booted on the callback route and its
-      // router already read that path. A fresh load returns to the route the
-      // person left, with the new credentials already in the secret store.
-      window.location.replace(returnTo);
+    if (finished !== null) {
+      // Reloading is deliberate, the base root included: the app booted on
+      // the callback route and its router already read that path. A fresh
+      // load returns to the route the person left (only somewhere inside
+      // this build's base, ADR-098), with the new credentials already in the
+      // secret store.
+      window.location.replace(safeReturnTo(finished));
       return;
     }
-    window.history.replaceState({}, "", "/");
+    // A failed or foreign callback keeps its error on screen, so it stays on
+    // this page, and the router reads the base root it now shows.
+    window.history.replaceState({}, "", withBase("/"));
+    window.dispatchEvent(new Event("popstate"));
   } catch {
     // A webview that refuses history edits still has a working app.
   }
@@ -1468,7 +1502,7 @@ async function persistAccount(user: ConnectUser, device: ConnectDevice): Promise
 function redirectUriForShell(): string {
   // The desktop and phone apps always return through their registered scheme.
   if (shellKind() !== "web") return APP_REDIRECT;
-  return `${window.location.origin}/auth/callback`;
+  return `${window.location.origin}${withBase(AUTH_CALLBACK_ROUTE)}`;
 }
 
 function deviceKind(): ConnectDeviceKind {
@@ -1688,6 +1722,8 @@ export function setConnectUrl(url: string): void {
   }
   const trimmed = url.replace(/\/+$/, "");
   const next = trimmed || DEFAULT_CONNECT_URL;
+  // The hosted app has no relay chooser and signs in only to its own.
+  if (hostedKeepsOwnRelay(next)) return;
   // The same relay again (Enter in an unchanged field) changes nothing, and a
   // sign-in that is starting or finishing keeps the relay it started on.
   if (next === now.connectUrl) return;
@@ -2279,6 +2315,24 @@ export function parseConnectPairing(raw: string): ConnectPairingPayload | null {
 }
 
 /**
+ * Says that a link for another relay belongs in that relay's own web app
+ * (ADR-098). A toast, so it shows once on whatever screen the person is on,
+ * signed in or out, and nothing that refreshes the account clears it. It
+ * names the address but offers no button: a crafted link must not get the
+ * app to send the person to another site.
+ */
+function sayOtherRelayApp(url: string): void {
+  pushToast({
+    variant: "info",
+    title: i18n.t("pairing:errors.otherRelayApp", { url }),
+    ttlMs: OTHER_RELAY_NOTICE_MS,
+  });
+}
+
+/** Long enough to read the address. */
+const OTHER_RELAY_NOTICE_MS = 20_000;
+
+/**
  * Claims a pairing QR and connects to its machine.
  *
  * If the QR points at a different connect deployment the account is not signed
@@ -2317,6 +2371,19 @@ export async function pairMachine(raw: string): Promise<boolean> {
     return false;
   }
 
+  // The hosted app pairs only through the relay that served it (ADR-098).
+  const elsewhere = otherRelayApp(payload.connectUrl);
+  if (elsewhere !== null) {
+    pendingPairingRaw = null;
+    sayOtherRelayApp(elsewhere);
+    return false;
+  }
+  if (hostedKeepsOwnRelay(payload.connectUrl)) {
+    pendingPairingRaw = null;
+    // Pasted or opened, never scanned: the hosted app has no scanner.
+    patch({ error: { kind: "notPairingLinkOrCode" } });
+    return false;
+  }
   const state = remoteStore.getState();
   if (!state.user) {
     patch({

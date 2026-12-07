@@ -5,6 +5,7 @@
   "signedInAs": "Sesión iniciada en rein-connect como {{account}}",
   "signInFirst": "Inicia sesión en rein-connect antes de vincular",
   "thisPhoneCan": "Este teléfono puede",
+  "thisPhoneCanWeb": "Este navegador puede",
   "scopes": {
     "terminalOn": "Escribir en shells de {{host}}",
     "included": "Incluido",
@@ -16,12 +17,17 @@
   "wslIncluded": "Distribuciones WSL incluidas",
   "empty": {
     "title": "Escanea un código de vinculación",
+    "titleWeb": "Vincular con un código",
     "body": "Abre el código en el host desde Ajustes → Dispositivos y escanéalo con este dispositivo. El enlace te trae de vuelta aquí para confirmar.",
+    "bodyWeb": "Abre el código en el host desde Ajustes → Dispositivos y escríbelo aquí. O pega su enlace o código de vinculación en Añadir un ordenador.",
     "typeCode": "O escribe el código que hay bajo el QR",
+    "typeCodeWeb": "El código que muestra el host",
     "codeLabel": "Código de vinculación"
   },
   "credentials": "Las credenciales se quedan en {{host}}. Puedes revocar este teléfono desde cualquier otro dispositivo.",
+  "credentialsWeb": "Las credenciales se quedan en {{host}}. Puedes revocar este navegador desde cualquier otro dispositivo.",
   "credentialsUnnamed": "Las credenciales se quedan en el host. Puedes revocar este teléfono desde cualquier otro dispositivo.",
+  "credentialsUnnamedWeb": "Las credenciales se quedan en el host. Puedes revocar este navegador desde cualquier otro dispositivo.",
   "foot": {
     "linkExpired": "Enlace caducado",
     "expiresIn": "El enlace caduca en {{time}}",
@@ -33,17 +39,22 @@
     "openThreads": "Abrir hilos",
     "pairing": "Vinculando…",
     "pairPhone": "Vincular este teléfono",
+    "pairPhoneWeb": "Vincular este navegador",
     "pairCode": "Vincular con código"
   },
   "sas": {
     "waitingLabel": "Esperando a que {{name}} apruebe este teléfono",
+    "waitingLabelWeb": "Esperando a que {{name}} apruebe este navegador",
     "checkLabel": "Comprueba el código de {{name}}",
     "waitingTitle": "Esperando aprobación",
     "checkTitle": "Comprueba el código",
     "mustApprove": "{{name}} debe aprobar este teléfono antes de que pueda conectarse.",
+    "mustApproveWeb": "{{name}} debe aprobar este navegador antes de que pueda conectarse.",
     "scanned": "Código escaneado. Compáralo antes de confiar en el host.",
+    "linkedWeb": "Vinculado con un enlace. Compáralo antes de confiar en el host.",
     "typed": "Vinculado con un código escrito. Compáralo antes de confiar en el host.",
     "waitingNote": "En {{name}}, abre Ajustes → Dispositivos y confirma el mismo código. Esta pantalla se actualiza cuando {{name}} apruebe este teléfono.",
+    "waitingNoteWeb": "En {{name}}, abre Ajustes → Dispositivos y confirma el mismo código. Esta pantalla se actualiza cuando {{name}} apruebe este navegador.",
     "compareNote": "{{name}} muestra este código en Ajustes → Dispositivos. Si coincide, ningún tercero puede leer esta conexión. Si es distinto, alguien entre tú y el host ha cambiado la clave.",
     "waitingFor": "Esperando a {{name}}",
     "approvalRequired": "Se requiere la aprobación del host: después de confirmar aquí, aprueba el mismo código en {{name}}.",
@@ -55,8 +66,10 @@
     "notPairingLink": "Ese código QR no es un enlace de vinculación de rein.",
     "expired": "Ese código de vinculación ha caducado. Genera uno nuevo en el host.",
     "signInToScan": "Inicia sesión en rein-connect primero y vuelve a escanear el código de vinculación.",
+    "signInToScanWeb": "Inicia sesión en rein-connect primero y vuelve a abrir el enlace de vinculación.",
     "signInToType": "Inicia sesión en rein-connect primero y vuelve a escribir el código.",
     "otherConnect": "Este código pertenece a {{url}}. Cierra sesión e inicia sesión allí primero.",
+    "otherRelayApp": "Ese enlace es de otro relay de rein-connect. Esta aplicación web solo inicia sesión en el relay que la sirve, así que abre {{url}}.",
     "claimFailed": "No se pudo completar la vinculación.",
     "notApproved": "{{name}} aún no ha aprobado este dispositivo. Abre Ajustes → Dispositivos en {{name}}, confirma el mismo código y vuelve a intentarlo.",
     "codesDiffer": "Los códigos no coincidían, así que se revocó este dispositivo. Vuelve a vincularlo desde una red de confianza.",
@@ -81,7 +94,10 @@
       "notCode": "Los códigos tienen 8 letras y números, como ABCD-EFGH.",
       "daemonLinkDevOnly": "Los enlaces de daemon solo funcionan en compilaciones de depuración. Usa rein-connect o un enlace de reind pair --direct.",
       "signInForCode": "Inicia sesión en rein-connect arriba para usar un código.",
-      "badDirectLink": "Este enlace de vinculación está incompleto o dañado. Vuelve a ejecutar reind pair --direct en el ordenador y escanea o copia el enlace nuevo."
+      "badDirectLink": "Este enlace de vinculación está incompleto o dañado. Vuelve a ejecutar reind pair --direct en el ordenador y escanea o copia el enlace nuevo.",
+      "directLinkInsecure": "La aplicación web no puede abrir este enlace: se conecta directamente al ordenador sin cifrar (ws://), y la aplicación web solo abre conexiones cifradas. Inicia sesión en rein-connect en ese ordenador con esta cuenta y aparecerá aquí por sí solo.",
+      "badDirectLinkHosted": "Este enlace de vinculación está incompleto o dañado. Inicia sesión en rein-connect en el ordenador con esta cuenta y aparecerá aquí por sí solo.",
+      "daemonLinkHosted": "Los enlaces de daemon solo funcionan en compilaciones de depuración. Inicia sesión en rein-connect en el ordenador con esta cuenta."
     },
     "back": "Atrás",
     "title": "Añadir un ordenador",
@@ -94,17 +110,23 @@
       "change": "Cambiar",
       "inUse": "En uso",
       "notPaired": "Sin vincular con este teléfono",
+      "notPairedWeb": "Sin vincular con este navegador",
       "pairFirstTitle": "Primero vincula {{name}}",
       "pairFirstBody": "En {{name}}, abre la app de rein y ve a {{path}}; luego escanea el código QR o escribe el código que muestra. {{name}} aprueba este teléfono cuando compares un código. Sin la app, ejecuta <code>{{command}}</code> en {{name}}.",
+      "pairFirstBodyWeb": "En {{name}}, abre la app de rein y ve a {{path}}; luego escribe aquí el código que muestra. {{name}} aprueba este navegador cuando compares un código. Sin la app, ejecuta <code>{{command}}</code> en {{name}}.",
       "pairFirstClose": "Cerrar",
       "pairFirstScan": "Escanear código QR",
       "pairFirstType": "Escribir código",
       "unconfirmedTitle": "No se pudo comprobar {{name}}",
       "unconfirmedBody": "rein-connect no indicó si este teléfono está vinculado con {{name}}. Vuelve a intentarlo o vincúlalo ahora: en {{name}}, abre la app de rein y ve a {{path}}; luego escanea el código QR o escribe el código que muestra. Sin la app, ejecuta <code>{{command}}</code> allí.",
+      "unconfirmedBodyWeb": "rein-connect no indicó si este navegador está vinculado con {{name}}. Vuelve a intentarlo o vincúlalo ahora: en {{name}}, abre la app de rein y ve a {{path}}; luego escribe aquí el código que muestra. Sin la app, ejecuta <code>{{command}}</code> allí.",
       "codeNotCompared": "Código sin comparar",
       "pairAgainTitle": "Primero compara el código con {{name}}",
       "pairAgainBody": "Este teléfono está vinculado a {{name}}, pero nunca comparó aquí el código de {{name}}, o {{name}} tiene una clave nueva desde entonces. En {{name}}, abre la app de rein y ve a {{path}}; escanea el código QR o escribe el código que muestra y compara el código. Sin la app, ejecuta <code>{{command}}</code> allí.",
-      "pickAs": "Sesión iniciada como {{account}}. Toca el ordenador que debe usar este teléfono."
+      "pairAgainBodyWeb": "Este navegador está vinculado a {{name}}, pero nunca comparó aquí el código de {{name}}, o {{name}} tiene una clave nueva desde entonces. En {{name}}, abre la app de rein y ve a {{path}}; escribe aquí el código que muestra y compara el código. Sin la app, ejecuta <code>{{command}}</code> allí.",
+      "pickAs": "Sesión iniciada como {{account}}. Toca el ordenador que debe usar este teléfono.",
+      "pickAsWeb": "Sesión iniciada como {{account}}. Elige el ordenador que debe usar este navegador.",
+      "noMachinesWeb": "Todavía no hay ningún ordenador con sesión en esta cuenta. Los ordenadores con sesión en esta cuenta aparecen aquí por sí solos. <a>Descarga rein</a> para tu ordenador."
     },
     "resume": {
       "title": "Termina la vinculación",
@@ -119,6 +141,7 @@
       "body": "Compara el código con el que muestra {{name}} para terminar. No se guarda nada hasta entonces.",
       "waitingTitle": "Esperando a {{name}}",
       "waitingBody": "Confirmaste el código. {{name}} aún tiene que aprobar este teléfono en Ajustes → Dispositivos.",
+      "waitingBodyWeb": "Confirmaste el código. {{name}} aún tiene que aprobar este navegador en Ajustes → Dispositivos.",
       "open": "Comparar código",
       "setAside": "Ahora no"
     },
@@ -138,6 +161,7 @@
       "placeholder": "rein://… o ABCD-EFGH",
       "submit": "Añadir",
       "help": "Los códigos necesitan una sesión en rein-connect. Sin cuenta, ejecuta <code>{{command}}</code> en un ordenador de tu red o tailnet y escanea o pega su enlace.",
+      "helpHosted": "Los códigos necesitan una sesión en rein-connect. Los ordenadores con sesión en esta cuenta aparecen aquí por sí solos.",
       "routes": "rein llega a un ordenador con sesión en rein-connect de forma directa o por Tailscale cuando puede, y a través del relay cuando no."
     },
     "advanced": {

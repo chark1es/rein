@@ -17,6 +17,7 @@ import type { ProviderInfo } from "@/gen";
 import { useNow } from "@/hooks/use-now";
 import { rememberNeighbours } from "@/lib/focus";
 import { i18n } from "@/lib/i18n";
+import { isHostedWeb } from "@/lib/platform/hosted";
 import { QrCode } from "./QrCode";
 import { remoteErrorText } from "./remoteError";
 import {
@@ -122,31 +123,40 @@ export function ConnectSignIn() {
           <div className="t">{t("account.relay")}</div>
           <div className="s">{t("connect.relayHint")}</div>
         </div>
-        <div className="ctl">
-          <input
-            className="q-input q-mono"
-            value={draftUrl}
-            aria-label={t("connect.urlLabel")}
-            spellCheck={false}
-            style={{ maxWidth: 320, fontSize: 12 }}
-            // A sign-in in progress belongs to the relay it started on.
-            disabled={signingIn}
-            onChange={(event) => setDraftUrl(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Enter" && draftUrl.trim()) {
-                setConnectUrl(draftUrl.trim() || DEFAULT_CONNECT_URL);
-              }
-            }}
-          />
-          <button
-            type="button"
-            className="q-btn secondary"
-            disabled={signingIn || !draftUrl.trim() || draftUrl.trim() === connectUrl}
-            onClick={() => setConnectUrl(draftUrl.trim() || DEFAULT_CONNECT_URL)}
-          >
-            {t("connect.use")}
-          </button>
-        </div>
+        {isHostedWeb() ? (
+          // The hosted app signs in only to the relay that serves it (ADR-098).
+          <div className="ctl">
+            <span className="q-mono" style={{ fontSize: 12 }}>
+              {relayHost(connectUrl)}
+            </span>
+          </div>
+        ) : (
+          <div className="ctl">
+            <input
+              className="q-input q-mono"
+              value={draftUrl}
+              aria-label={t("connect.urlLabel")}
+              spellCheck={false}
+              style={{ maxWidth: 320, fontSize: 12 }}
+              // A sign-in in progress belongs to the relay it started on.
+              disabled={signingIn}
+              onChange={(event) => setDraftUrl(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && draftUrl.trim()) {
+                  setConnectUrl(draftUrl.trim() || DEFAULT_CONNECT_URL);
+                }
+              }}
+            />
+            <button
+              type="button"
+              className="q-btn secondary"
+              disabled={signingIn || !draftUrl.trim() || draftUrl.trim() === connectUrl}
+              onClick={() => setConnectUrl(draftUrl.trim() || DEFAULT_CONNECT_URL)}
+            >
+              {t("connect.use")}
+            </button>
+          </div>
+        )}
       </div>
 
       {login ? (

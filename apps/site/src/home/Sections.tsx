@@ -20,6 +20,7 @@ import {
   RELEASES,
   REPO,
   type Release,
+  WEB_APP,
 } from "../shared/release";
 import type { Theme } from "../shared/theme";
 import { SegButton } from "./Hero";
@@ -478,6 +479,19 @@ export function Downloads({ release }: { release: Release }) {
               </span>
             </li>
           ))}
+          <li>
+            <div className="s-dl-name">
+              <span>Browser</span>
+            </div>
+            <span className="s-dl-note">
+              Sign in and use the computers on your account from any browser. Nothing to install.
+            </span>
+            <span className="s-dl-files">
+              <a className="s-btn s-btn-quiet s-btn-sm" href={WEB_APP}>
+                Open in browser
+              </a>
+            </span>
+          </li>
           <li>
             <div className="s-dl-name">
               <span>Headless</span>

@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react";
 import { i18n, type Locale } from "@/lib/i18n";
+import { isHostedWeb } from "@/lib/platform/hosted";
 
 /**
  * Every app shortcut is a modifier chord: Cmd on Apple platforms, Ctrl
@@ -79,7 +80,145 @@ export type CommandSpec = {
    * command's default.
    */
   fallbacks?: readonly string[];
+  /**
+   * The default in the hosted web app (ADR-098), when `binding` is a chord a
+   * browser keeps or uses for something people rely on
+   * ({@link BROWSER_DENIED}): a new window, the address bar, downloads and
+   * the like. Like T3 Code's web build, the command moves instead of
+   * silently doing nothing. Builds served at `/` (`vite dev`, a
+   * daemon-served page) stand in for the desktop and keep `binding`.
+   */
+  webBinding?: string;
 };
+
+/**
+ * Chords a page can't intercept in at least one of Chrome, Edge, Firefox and
+ * Safari on Windows, Linux or macOS: the browser or the OS handles them
+ * before the page sees them, or ignores the page's `preventDefault`. New,
+ * closed and reopened windows and tabs, tab switching, private windows,
+ * quitting, devtools, and macOS's hide, minimize, window cycling (⌘\`) and
+ * screenshots. The audit behind this list is in ADR-098.
+ */
+export const BROWSER_RESERVED: ReadonlySet<string> = new Set([
+  "mod+n",
+  "mod+shift+n",
+  "mod+t",
+  "mod+shift+t",
+  "mod+w",
+  "mod+shift+w",
+  "mod+q",
+  "mod+shift+q",
+  "mod+tab",
+  "mod+shift+tab",
+  "mod+pageup",
+  "mod+pagedown",
+  "mod+1",
+  "mod+2",
+  "mod+3",
+  "mod+4",
+  "mod+5",
+  "mod+6",
+  "mod+7",
+  "mod+8",
+  "mod+9",
+  "mod+shift+p",
+  "mod+shift+i",
+  "mod+shift+j",
+  "mod+shift+c",
+  "mod+alt+i",
+  "mod+alt+j",
+  "mod+alt+c",
+  "mod+shift+alt+i",
+  "mod+m",
+  "mod+h",
+  "mod+`",
+  "mod+shift+`",
+  "mod+shift+3",
+  "mod+shift+4",
+  "mod+shift+5",
+  "mod+space",
+  "mod+alt+space",
+]);
+
+/**
+ * Chords a page may take with `preventDefault`, but whose browser action
+ * people rely on, so a page that took them would get in the way: the
+ * address bar, reload, find next and previous, zoom, history, downloads,
+ * view source, bookmark managers, clearing browsing data, and the tab
+ * switching ⌘⇧[ ] and ⌘⌥← → on macOS.
+ */
+export const BROWSER_CONFLICTS: ReadonlySet<string> = new Set([
+  "mod+l",
+  "mod+r",
+  "mod+shift+r",
+  "mod+f5",
+  "mod+g",
+  "mod+shift+g",
+  "mod+f",
+  "mod+=",
+  "mod+-",
+  "mod+0",
+  "mod+y",
+  "mod+j",
+  "mod+alt+l",
+  "mod+u",
+  "mod+alt+u",
+  "mod+shift+o",
+  "mod+alt+b",
+  "mod+shift+b",
+  "mod+shift+delete",
+  "mod+shift+backspace",
+  "mod+shift+[",
+  "mod+shift+]",
+  "mod+alt+arrowleft",
+  "mod+alt+arrowright",
+]);
+
+/** What the hosted app never offers as a default and Settings refuses there. */
+export const BROWSER_DENIED: ReadonlySet<string> = new Set([
+  ...BROWSER_RESERVED,
+  ...BROWSER_CONFLICTS,
+]);
+
+/**
+ * Chords the app binds that also run a browser action a page may cancel:
+ * search (`mod+k`, `mod+e`), print, save, bookmarks, Back and Forward on
+ * macOS (`mod+[`, `mod+]`), stop loading (`mod+.`), preferences on macOS
+ * (`mod+,`), and browser panels such as tab search, profiles and add-ons.
+ * The hosted app cancels them whenever they reach one of its commands, even
+ * when the command has nothing to do at that moment, so the browser's action
+ * never runs instead.
+ */
+export const BROWSER_PREVENTABLE: ReadonlySet<string> = new Set([
+  "mod+k",
+  "mod+e",
+  "mod+p",
+  "mod+s",
+  "mod+o",
+  "mod+d",
+  "mod+b",
+  "mod+,",
+  "mod+.",
+  "mod+[",
+  "mod+]",
+  "mod+shift+a",
+  "mod+shift+d",
+  "mod+shift+h",
+  "mod+shift+l",
+  "mod+shift+m",
+  "mod+shift+s",
+  "mod+shift+u",
+]);
+
+/** Whether the hosted app must cancel the browser's own action for `binding`. */
+export function claimsBrowserChord(binding: string): boolean {
+  return isHostedWeb() && BROWSER_PREVENTABLE.has(binding);
+}
+
+/** A command's default here: its web chord in the hosted app, else its own. */
+export function defaultBinding(spec: CommandSpec): string {
+  return isHostedWeb() && spec.webBinding ? spec.webBinding : spec.binding;
+}
 
 export const COMMANDS: readonly CommandSpec[] = [
   {
@@ -98,6 +237,7 @@ export const COMMANDS: readonly CommandSpec[] = [
     id: "thread.new",
     group: "General",
     binding: "mod+shift+n",
+    webBinding: "mod+shift+alt+n",
     inInputs: true,
   },
   { id: "settings.open", group: "General", binding: "mod+,", inInputs: true },
@@ -117,12 +257,14 @@ export const COMMANDS: readonly CommandSpec[] = [
     id: "nav.pulls",
     group: "Navigate",
     binding: "mod+shift+p",
+    webBinding: "mod+shift+alt+p",
     inInputs: true,
   },
   {
     id: "nav.issues",
     group: "Navigate",
     binding: "mod+shift+i",
+    webBinding: "mod+shift+alt+x",
     inInputs: true,
   },
   {
@@ -153,6 +295,7 @@ export const COMMANDS: readonly CommandSpec[] = [
     id: "thread.reply",
     group: "Thread",
     binding: "mod+l",
+    webBinding: "mod+'",
     inInputs: true,
   },
   {
@@ -222,6 +365,7 @@ export const COMMANDS: readonly CommandSpec[] = [
     id: "composer.attach",
     group: "Thread",
     binding: "mod+u",
+    webBinding: "mod+shift+'",
     inInputs: true,
   },
   {
@@ -250,6 +394,7 @@ export const COMMANDS: readonly CommandSpec[] = [
     id: "panel.toggle",
     group: "Panels",
     binding: "mod+alt+b",
+    webBinding: "mod+shift+alt+b",
     inInputs: true,
   },
   {
@@ -262,6 +407,7 @@ export const COMMANDS: readonly CommandSpec[] = [
     id: "terminal.toggle",
     group: "Panels",
     binding: "mod+`",
+    webBinding: "mod+shift+.",
     inInputs: true,
   },
   {
@@ -287,6 +433,7 @@ export const COMMANDS: readonly CommandSpec[] = [
     id: "panel.subagents",
     group: "Panels",
     binding: "mod+j",
+    webBinding: "mod+\\",
     inInputs: false,
   },
   { id: "panel.files", group: "Panels", binding: "mod+p", inInputs: false },
@@ -475,7 +622,7 @@ export function bindingFor(id: CommandId): string {
  */
 export function bindingAfterReset(id: CommandId): string {
   const spec = commandSpec(id);
-  for (const candidate of [spec.binding, ...(spec.fallbacks ?? [])]) {
+  for (const candidate of [defaultBinding(spec), ...(spec.fallbacks ?? [])]) {
     if (!savedOnOther(candidate, id)) return candidate;
   }
   return "";
@@ -487,13 +634,13 @@ export function bindingAfterReset(id: CommandId): string {
  */
 export function defaultTakenBy(id: CommandId): { binding: string; by: CommandId } | null {
   if (overrides[id] !== undefined) return null;
-  const binding = commandSpec(id).binding;
+  const binding = defaultBinding(commandSpec(id));
   const by = savedOnOther(binding, id);
   return by ? { binding, by } : null;
 }
 
 export function isCustomized(id: CommandId): boolean {
-  return overrides[id] !== undefined && overrides[id] !== commandSpec(id).binding;
+  return overrides[id] !== undefined && overrides[id] !== defaultBinding(commandSpec(id));
 }
 
 /** The command a chord already runs, other than `except`. */
@@ -516,6 +663,9 @@ export function rebind(id: CommandId, binding: string): RebindResult {
     return { ok: false, reason: i18n.t("settings:shortcuts.needsModifier") };
   }
   const normalized = formatChord(chord);
+  if (isHostedWeb() && BROWSER_DENIED.has(normalized)) {
+    return { ok: false, reason: i18n.t("settings:shortcuts.browserReserved") };
+  }
   const taken = commandForBinding(normalized, id);
   if (taken) {
     return {
@@ -524,7 +674,7 @@ export function rebind(id: CommandId, binding: string): RebindResult {
     };
   }
   const next = { ...overrides };
-  if (normalized === commandSpec(id).binding) delete next[id];
+  if (normalized === defaultBinding(commandSpec(id))) delete next[id];
   else next[id] = normalized;
   commit(next);
   return { ok: true };

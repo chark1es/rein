@@ -1,5 +1,6 @@
 import type { ConnectError } from "@/features/remote/connect";
 import { i18n } from "@/lib/i18n";
+import { isHostedWeb } from "@/lib/platform/hosted";
 
 /**
  * Why the last remote action failed, as a kind rather than words.
@@ -21,6 +22,8 @@ export type RemoteError =
   | { kind: "deviceRemoved" }
   | { kind: "noNoiseKey"; params: { name: string } }
   | { kind: "notPairingLink" }
+  /** A pasted link or code that isn't one; it says nothing of a QR code. */
+  | { kind: "notPairingLinkOrCode" }
   | { kind: "pairingExpired" }
   | { kind: "signInToScan" }
   | { kind: "signInToType" }
@@ -57,10 +60,15 @@ export function remoteErrorText(error: RemoteError): string {
       });
     case "notPairingLink":
       return i18n.t("pairing:errors.notPairingLink");
+    case "notPairingLinkOrCode":
+      return i18n.t("pairing:add.errors.notPairingLink");
     case "pairingExpired":
       return i18n.t("pairing:errors.expired");
     case "signInToScan":
-      return i18n.t("pairing:errors.signInToScan");
+      // The hosted app has no scanner: the link was opened, not scanned.
+      return i18n.t(
+        isHostedWeb() ? "pairing:errors.signInToScanWeb" : "pairing:errors.signInToScan",
+      );
     case "signInToType":
       return i18n.t("pairing:errors.signInToType");
     case "otherConnect":

@@ -1,5 +1,8 @@
-// First: finish entering or leaving demo mode, which swaps this origin's
-// storage, then carry 1.x `h4rn.*` settings over before any module reads one.
+// First: a build under a sub-path (`/app/`, `/demo/`) gets storage of its
+// own, so the website's demo and the web app never share it (ADR-098).
+import "./lib/platform/storageBoot";
+// Then finish entering or leaving demo mode, which swaps this origin's
+// storage, and carry 1.x `h4rn.*` settings over before any module reads one.
 import "./features/demo/boot";
 import "./lib/legacyStorage";
 import "@fontsource-variable/geist";

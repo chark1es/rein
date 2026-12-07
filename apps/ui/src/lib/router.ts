@@ -68,8 +68,56 @@ export function stripBase(pathname: string): string {
   return pathname.startsWith(`${BASE}/`) ? pathname.slice(BASE.length) : pathname;
 }
 
-function withBase(path: string): string {
+/** A route path as the browser sees it, under the serving base. */
+export function withBase(path: string): string {
   return BASE ? `${BASE}${path === "/" ? "/" : path}` : path;
+}
+
+/**
+ * The address of a thread on this page's origin, under the serving base:
+ * what Copy link puts on the clipboard. `https://relay/app/t/<id>` in the
+ * hosted app, `<origin>/t/<id>` in a build served at the root.
+ */
+export function threadUrl(threadId: string): string {
+  const origin = typeof window === "undefined" ? "" : window.location.origin;
+  return `${origin}${withBase(routePath({ kind: "thread", threadId }))}`;
+}
+
+/** The route a browser sign-in returns through (ADR-011), before the base. */
+export const AUTH_CALLBACK_ROUTE = "/auth/callback";
+
+/** Whether `pathname` is this build's sign-in callback, base included. */
+export function isAuthCallbackPath(pathname: string): boolean {
+  return pathname.replace(/\/+$/, "") === withBase(AUTH_CALLBACK_ROUTE);
+}
+
+/**
+ * Where a finished sign-in may send the page: a path inside this build's
+ * base on this origin, never the callback itself, another base on the same
+ * origin (the website's `/demo/` beside `/app/`) or another origin. The value
+ * is parsed as a URL against the page's origin first, so dot segments
+ * (`/app/../demo/`, `/app/%2e%2e/demo/`) and backslashes are judged by where
+ * they lead, and the normalised path, query and fragment are returned.
+ * Anything else lands on the base's root.
+ */
+export function safeReturnTo(value: string | null | undefined): string {
+  const root = withBase("/");
+  if (!value) return root;
+  const origin =
+    typeof window !== "undefined" && window.location?.origin && window.location.origin !== "null"
+      ? window.location.origin
+      : "http://localhost";
+  let url: URL;
+  try {
+    url = new URL(value, origin);
+  } catch {
+    return root;
+  }
+  if (url.origin !== origin) return root;
+  const pathname = url.pathname;
+  if (BASE && pathname !== BASE && !pathname.startsWith(`${BASE}/`)) return root;
+  if (isAuthCallbackPath(pathname)) return root;
+  return `${pathname}${url.search}${url.hash}`;
 }
 
 export function readRoute(): Route {

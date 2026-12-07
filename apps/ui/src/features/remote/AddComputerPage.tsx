@@ -20,6 +20,7 @@ import { DEFAULT_WS_URL } from "@/lib/client/config";
 import { machineSeed } from "@/lib/entities";
 import { machineEnabled } from "@/lib/host-switch";
 import { formatRelativeTime, i18n } from "@/lib/i18n";
+import { isHostedWeb } from "@/lib/platform/hosted";
 import { DEV_CONNECT } from "@/lib/platform/phoneStart";
 import {
   CameraDeniedError,
@@ -28,6 +29,7 @@ import {
   openCameraSettings,
   ScanCancelledError,
   ScanUnavailableError,
+  scannerAvailable,
   scanQrCode,
 } from "@/lib/platform/scanner";
 import { navigate, useApp } from "@/lib/store/appStore";
@@ -78,9 +80,12 @@ function useSubmit(): (input: AddInput) => Promise<string | null> {
   return async (input) => {
     if (input.kind === "empty") return null;
     if (input.kind === "invalid") {
-      return input.reason === "missingDaemonOrToken"
-        ? t("errors.missingDaemonOrToken")
-        : t(`add.errors.${input.reason}`);
+      if (input.reason === "missingDaemonOrToken") return t("errors.missingDaemonOrToken");
+      // The hosted app never sends anyone to `reind pair --direct` (ADR-098).
+      if (input.reason === "daemonLinkDevOnly" && isHostedWeb()) {
+        return t("add.errors.daemonLinkHosted");
+      }
+      return t(`add.errors.${input.reason}`);
     }
     // A typed code carries no relay of its own; the claim needs this
     // device's rein-connect session.
@@ -232,14 +237,17 @@ function ServerRow() {
       <div className="q-ph-li q-ac-server">
         <span className="grow">{t("add.connect.server")}</span>
         <span className="q-ac-server-url">{relayHost(connectUrl)}</span>
-        <button
-          type="button"
-          className="q-btn ghost q-inline-end q-ac-link"
-          disabled={busy !== null}
-          onClick={() => setEditing(true)}
-        >
-          {t("add.connect.change")}
-        </button>
+        {/* The hosted app signs in only to the relay that serves it (ADR-098). */}
+        {isHostedWeb() ? null : (
+          <button
+            type="button"
+            className="q-btn ghost q-inline-end q-ac-link"
+            disabled={busy !== null}
+            onClick={() => setEditing(true)}
+          >
+            {t("add.connect.change")}
+          </button>
+        )}
       </div>
     );
   }
@@ -383,7 +391,10 @@ function machineStatus(
   if ((state.codeCheck || state.unverified) && !state.active) {
     return { tone: "wait", text: i18n.t("pairing:add.connect.codeNotCompared") };
   }
-  if (!state.paired) return { tone: "off", text: i18n.t("pairing:add.connect.notPaired") };
+  if (!state.paired) {
+    const key = isHostedWeb() ? "notPairedWeb" : "notPaired";
+    return { tone: "off", text: i18n.t(`pairing:add.connect.${key}`) };
+  }
   // `degraded` is still reaching it, the way the relay fallback does.
   const dialing =
     state.active && (state.connection === "connecting" || state.connection === "degraded");
@@ -543,12 +554,25 @@ function MachinePicker({
       ) : (
         <div className="q-ph-group">
           <p className="q-ac-empty">
-            <Trans
-              t={t}
-              i18nKey="settings:hosts.noMachines"
-              values={{ command: `reind login --connect ${connectUrl}` }}
-              components={{ code: <span className="q-mono" /> }}
-            />
+            {isHostedWeb() ? (
+              // Computers signed in to this account appear by themselves
+              // (ADR-097); the downloads are the website's, at `/` (ADR-098).
+              <Trans
+                t={t}
+                i18nKey="add.connect.noMachinesWeb"
+                components={{
+                  // biome-ignore lint/a11y/useAnchorContent: Trans fills in the link text
+                  a: <a href="/#download" target="_blank" rel="noopener noreferrer" />,
+                }}
+              />
+            ) : (
+              <Trans
+                t={t}
+                i18nKey="settings:hosts.noMachines"
+                values={{ command: `reind login --connect ${connectUrl}` }}
+                components={{ code: <span className="q-mono" /> }}
+              />
+            )}
           </p>
         </div>
       )}
@@ -566,7 +590,9 @@ function MachinePicker({
           {remoteErrorText(error)}
         </p>
       ) : null}
-      <p className="q-pair-note">{t("add.connect.pickAs", { account })}</p>
+      <p className="q-pair-note">
+        {t(isHostedWeb() ? "add.connect.pickAsWeb" : "add.connect.pickAs", { account })}
+      </p>
     </>
   );
 }
@@ -632,27 +658,30 @@ function PairFirst({
       <p className="q-ac-note-body">
         <Trans
           t={t}
-          i18nKey={
+          i18nKey={`${
             reason === "unconfirmed"
               ? "add.connect.unconfirmedBody"
               : reason === "pairAgain"
                 ? "add.connect.pairAgainBody"
                 : "add.connect.pairFirstBody"
-          }
+            // A browser has no scanner and is not a phone (ADR-098).
+          }${isHostedWeb() ? "Web" : ""}`}
           values={{ name: machine.name, command: PAIR_COMMAND, path: pairingPath }}
           components={{ code: <span className="q-mono" /> }}
         />
       </p>
       <div className="q-ac-note-acts">
-        <button
-          type="button"
-          className="q-btn primary"
-          disabled={scan.scanning}
-          onClick={() => void scan.start()}
-        >
-          <ScanLineIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-          {t("add.connect.pairFirstScan")}
-        </button>
+        {scannerAvailable() ? (
+          <button
+            type="button"
+            className="q-btn primary"
+            disabled={scan.scanning}
+            onClick={() => void scan.start()}
+          >
+            <ScanLineIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+            {t("add.connect.pairFirstScan")}
+          </button>
+        ) : null}
         <button type="button" className="q-btn secondary" onClick={onType}>
           <KeyRoundIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
           {t("add.connect.pairFirstType")}
@@ -740,7 +769,9 @@ function CodeCheckNote({ pending }: { pending: SasConfirm }) {
         </h3>
       </div>
       <p className="q-ac-note-body">
-        {pending.waiting ? t("add.check.waitingBody", { name }) : t("add.check.body", { name })}
+        {pending.waiting
+          ? t(isHostedWeb() ? "add.check.waitingBodyWeb" : "add.check.waitingBody", { name })
+          : t("add.check.body", { name })}
       </p>
       <div className="q-ac-note-acts">
         <button
@@ -975,12 +1006,18 @@ function PasteSection({ inputRef }: { inputRef: RefObject<HTMLInputElement | nul
         </p>
       ) : null}
       <p className="q-pair-note">
-        <Trans
-          t={t}
-          i18nKey="add.paste.help"
-          values={{ command: DIRECT_COMMAND }}
-          components={{ code: <span className="q-mono" /> }}
-        />
+        {isHostedWeb() ? (
+          // The hosted app's `connect-src 'self' wss:` blocks the `ws://`
+          // socket a `reind pair --direct` link offers (ADR-098).
+          t("add.paste.helpHosted")
+        ) : (
+          <Trans
+            t={t}
+            i18nKey="add.paste.help"
+            values={{ command: DIRECT_COMMAND }}
+            components={{ code: <span className="q-mono" /> }}
+          />
+        )}
       </p>
       <p className="q-pair-note">{t("add.paste.routes")}</p>
     </section>
@@ -1116,7 +1153,7 @@ export function AddComputerPage() {
       <div className="q-ph-body">
         <div className="q-ac-body">
           <ConnectSection scan={scan} pasteRef={pasteRef} />
-          <ScanSection scan={scan} />
+          {scannerAvailable() ? <ScanSection scan={scan} /> : null}
           <PasteSection inputRef={pasteRef} />
           {DEV_CONNECT ? <AdvancedSection /> : null}
         </div>

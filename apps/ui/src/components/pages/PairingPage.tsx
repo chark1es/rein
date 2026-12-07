@@ -22,6 +22,7 @@ import {
 import { useNow } from "@/hooks/use-now";
 import { machineSeed } from "@/lib/entities";
 import { formatNumber } from "@/lib/i18n";
+import { isHostedWeb } from "@/lib/platform/hosted";
 import { ADD_COMPUTER_ROUTE } from "@/lib/router";
 import { navigate } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
@@ -90,6 +91,9 @@ export function PairingPage() {
   const machines = useRemote((state) => state.machines);
   const now = useNow(1_000);
   const pending = pendingPairing();
+  // The hosted web app (ADR-098) is a browser tab with no scanner: it speaks
+  // of this browser and of links, never of a phone or a scan.
+  const web = isHostedWeb();
 
   const pendingMachine = pending
     ? machines.find((machine) => machine.id === pending.payload.machineId)
@@ -115,7 +119,7 @@ export function PairingPage() {
         className="q-main"
         aria-label={
           waiting
-            ? t("sas.waitingLabel", { name: sasConfirm.machineName })
+            ? t(web ? "sas.waitingLabelWeb" : "sas.waitingLabel", { name: sasConfirm.machineName })
             : t("sas.checkLabel", { name: sasConfirm.machineName })
         }
       >
@@ -132,9 +136,11 @@ export function PairingPage() {
             <div className="ttl">{sasConfirm.machineName}</div>
             <div className="note">
               {waiting
-                ? t("sas.mustApprove", { name: sasConfirm.machineName })
+                ? t(web ? "sas.mustApproveWeb" : "sas.mustApprove", {
+                    name: sasConfirm.machineName,
+                  })
                 : sasConfirm.method === "qr"
-                  ? t("sas.scanned")
+                  ? t(web ? "sas.linkedWeb" : "sas.scanned")
                   : t("sas.typed")}
             </div>
           </div>
@@ -144,7 +150,9 @@ export function PairingPage() {
             </div>
             <p className="q-pair-note">
               {waiting
-                ? t("sas.waitingNote", { name: sasConfirm.machineName })
+                ? t(web ? "sas.waitingNoteWeb" : "sas.waitingNote", {
+                    name: sasConfirm.machineName,
+                  })
                 : t("sas.compareNote", { name: sasConfirm.machineName })}
             </p>
             {waiting ? (
@@ -219,7 +227,7 @@ export function PairingPage() {
 
         {pending && machineName ? (
           <>
-            <div className="q-ph-gh">{t("thisPhoneCan")}</div>
+            <div className="q-ph-gh">{t(web ? "thisPhoneCanWeb" : "thisPhoneCan")}</div>
             <div className="q-ph-group">
               {SCOPE_OPTIONS.map((option) => (
                 <ScopeRow
@@ -253,10 +261,10 @@ export function PairingPage() {
           </>
         ) : (
           <div className="q-pair-empty">
-            <h3>{t("empty.title")}</h3>
-            <p>{t("empty.body")}</p>
+            <h3>{t(web ? "empty.titleWeb" : "empty.title")}</h3>
+            <p>{t(web ? "empty.bodyWeb" : "empty.body")}</p>
             <label className="q-pair-code">
-              <span className="q-muted">{t("empty.typeCode")}</span>
+              <span className="q-muted">{t(web ? "empty.typeCodeWeb" : "empty.typeCode")}</span>
               <input
                 className="q-input"
                 inputMode="text"
@@ -279,7 +287,9 @@ export function PairingPage() {
         )}
 
         <p className="q-pair-note">
-          {machineName ? t("credentials", { host: machineName }) : t("credentialsUnnamed")}
+          {machineName
+            ? t(web ? "credentialsWeb" : "credentials", { host: machineName })
+            : t(web ? "credentialsUnnamedWeb" : "credentialsUnnamed")}
         </p>
         {error || expired ? (
           <p className="q-pair-note q-danger">
@@ -310,7 +320,7 @@ export function PairingPage() {
             : claiming || busy
               ? t("actions.pairing")
               : pending
-                ? t("actions.pairPhone")
+                ? t(web ? "actions.pairPhoneWeb" : "actions.pairPhone")
                 : t("actions.pairCode")}
         </button>
       </div>

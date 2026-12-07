@@ -5,7 +5,9 @@ A cross-harness, cross-machine control surface for coding agents — the prompt 
 rein is one instrument for every agent you run: Claude Code, Codex, OpenCode, Antigravity, any
 local ACP command ([docs/acp.md](docs/acp.md)) and whatever comes next, on this machine or another
 one. The desktop, mobile and browser clients are
-pure views over a single Rust daemon and one typed WebSocket protocol.
+pure views over a single Rust daemon and one typed WebSocket protocol. The browser client is
+also hosted: a relay serves the web app at `/app/` (for example `https://rein.spwnd.dev/app/`),
+where you sign in with your rein-connect account and use your computers as on the desktop.
 
 > **Status: v2.2.0.** The daemon, the typed protocol, the Noise transport,
 > the relay, MCP sharing, skills, metering, forges and packaging are implemented and tested; the
@@ -35,7 +37,7 @@ pure views over a single Rust daemon and one typed WebSocket protocol.
 | `crates/rein-forge` | Forge integration (branches, PRs). |
 | `apps/ui` | React 19 + Vite + Tailwind v4 shell; shadcn primitives, design tokens from `DESIGN.md`. |
 | `apps/desktop`, `apps/mobile` | Tauri v2 shells. Excluded from the Cargo workspace; they consume `apps/ui/dist`. |
-| `apps/web` | Static publish step that copies the UI build into `apps/web/dist`. |
+| `apps/web` | The hosted web app: the UI built for `/app/`, which a relay serves beside its website (ADR-098). |
 | `deploy/` | `rein-connect` container image and compose file. |
 
 Architecture decisions live in [docs/decisions.md](docs/decisions.md); product intent is in
@@ -84,7 +86,7 @@ bun run --cwd apps/ui build
 
 # Shells
 bun run desktop                  # tauri dev against apps/ui
-bun run web                      # copy the UI build into apps/web/dist
+bun run web                      # build the hosted web app into apps/web/dist (served at /app/)
 ```
 
 ## Background daemon

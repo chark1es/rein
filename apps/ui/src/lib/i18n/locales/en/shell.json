@@ -399,7 +399,8 @@
     "title": "Demo mode",
     "detail": "Sample data on this device. Nothing is sent anywhere.",
     "exit": "Exit demo",
-    "unavailable": "Not available in demo mode."
+    "unavailable": "Not available in demo mode.",
+    "notOnRelay": "This relay doesn't host the demo."
   },
   "connection": {
     "headline": {

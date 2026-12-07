@@ -2,6 +2,8 @@ import { useEffect, useState } from "react";
 
 export const REPO = "https://github.com/chark1es/rein";
 export const RELEASES = `${REPO}/releases/latest`;
+/** The hosted web app the relay serves beside this site (ADR-098). */
+export const WEB_APP = "/app/";
 
 export type AssetId =
   | "mac-arm"

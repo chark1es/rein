@@ -63,7 +63,7 @@ import {
 } from "@/features/projects/SidebarProjects";
 import { loadProjects, sidebarProjects, useProjects } from "@/features/projects/store";
 import { UseThisMachineButton } from "@/features/remote/LocalMachineAction";
-import { forgetMachine, pickMachine, shellKind, useRemote } from "@/features/remote/remoteStore";
+import { forgetMachine, pickMachine, useRemote } from "@/features/remote/remoteStore";
 import { loadSkills, useSkills } from "@/features/skills/store";
 import { useThreadSettings } from "@/features/threads/settings";
 import { SidebarUpdatePill } from "@/features/updates/SidebarUpdatePill";
@@ -75,6 +75,7 @@ import { hostEnabled, machineEnabled } from "@/lib/host-switch";
 import { formatAge, formatList, formatNumber } from "@/lib/i18n";
 import { inboxForState, inboxOrder, isSnoozed, needsAttention, routeThreadId } from "@/lib/inbox";
 import type { CommandId } from "@/lib/keybindings";
+import { hasLocalDaemon } from "@/lib/platform/phoneStart";
 import { SETTINGS_SECTIONS, type SettingsGroup, settingsPath } from "@/lib/settings";
 import {
   loadThreads,
@@ -283,7 +284,8 @@ function HostsMenuContent({
   const busy = useRemote((state) => state.busy);
   const stored = useRemote((state) => state.active);
   const now = useNow();
-  const mobile = shellKind() === "mobile";
+  // No local daemon to fall back on: the phone and the hosted web app.
+  const mobile = !hasLocalDaemon();
   const online = rows.filter((row) => row.online).length;
   const active = rows.find((row) => row.active) ?? rows.find((row) => row.online);
   // The daemon answers but this host does not: that is an unreachable host,
