@@ -504,6 +504,68 @@ try {
   ]);
   check(appKeys[0] === "app", "the app's storage survives the demo", JSON.stringify(appKeys));
 
+  // The demo switch in the app goes to the sandboxed demo and writes nothing;
+  // the app stays the real app afterwards (fix r2).
+  const switched = await context.newPage();
+  switched.on("pageerror", (error) => violations.push(`switch page error: ${error.message}`));
+  await switched.goto(`${origin}/app/?connect=demo.example.com`);
+  await switched
+    .waitForURL((address) => new URL(address).pathname === "/demo/", { timeout: 30_000 })
+    .catch(() => {});
+  check(
+    new URL(switched.url()).pathname === "/demo/",
+    "the app's demo switch lands on the sandboxed /demo/",
+    switched.url(),
+  );
+  await switched.waitForSelector("#root > *", { timeout: 30_000 });
+  check(
+    (await switched.evaluate(() => String(self.origin))) === "null",
+    "the demo it lands on is sandboxed",
+  );
+  await switched.goto(`${origin}/app/`);
+  await switched.waitForSelector("#root > *", { timeout: 30_000 });
+  const afterSwitch = await switched.evaluate(() => [
+    window.localStorage.getItem("rein.demo"),
+    document.querySelector("[data-testid='demo-banner']") !== null,
+  ]);
+  check(
+    afterSwitch[0] === null && afterSwitch[1] === false,
+    "the app is still the real app after the demo switch",
+    JSON.stringify(afterSwitch),
+  );
+  check(
+    await switched
+      .getByText("No computer connected")
+      .first()
+      .isVisible()
+      .catch(() => false),
+    "the app boots to No computer connected after the demo switch",
+  );
+  // A demo record an earlier build left in the app's storage is put away.
+  await switched.evaluate(() =>
+    window.localStorage.setItem(
+      "rein.demo",
+      JSON.stringify({
+        phase: "active",
+        previousConnectUrl: null,
+        snapshot: { "rein.e2e": "app" },
+      }),
+    ),
+  );
+  await switched.reload();
+  await switched.waitForSelector("#root > *", { timeout: 30_000 });
+  const stale = await switched.evaluate(() => [
+    window.localStorage.getItem("rein.demo"),
+    window.localStorage.getItem("rein.e2e"),
+    document.querySelector("[data-testid='demo-banner']") !== null,
+  ]);
+  check(
+    stale[0] === null && stale[1] === "app" && stale[2] === false,
+    "a stale demo record never runs the demo in the app",
+    JSON.stringify(stale),
+  );
+  await switched.close();
+
   // The landing page and the legal pages under the site's policy, and the
   // landing page's live demo frame.
   const landing = await context.newPage();

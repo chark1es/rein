@@ -13,7 +13,8 @@ All notable changes to rein are recorded here. The format follows
   and settings. It can be installed like T3 Code's web app. Things a browser has no use for (tray,
   autostart, Quit, the app updater, "this computer", the relay chooser) are hidden, and with no
   computer it points at the downloads. It signs in only to the relay that serves it; a link for
-  another relay says to open that relay's own `/app/`. Notifications use the browser's, the tab
+  another relay says to open that relay's own `/app/`, and the demo switch opens the website's
+  sandboxed demo. Notifications use the browser's, the tab
   title counts unread threads, and shortcuts that a browser keeps or uses for itself move: New
   thread is `Ctrl/⌘+Alt/⌥+Shift+N`, Pull requests `Ctrl/⌘+Alt/⌥+Shift+P`, Issues
   `Ctrl/⌘+Alt/⌥+Shift+X`, Reply `Ctrl/⌘+'`, Attach `Ctrl/⌘+Shift+'`, Subagents `Ctrl/⌘+\`,

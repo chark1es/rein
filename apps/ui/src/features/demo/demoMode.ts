@@ -15,8 +15,15 @@
  * back on the start after, so whatever the demo wrote (drafts, layout,
  * thread choices) is gone. Both happen at start-up, after the previous page
  * has flushed its own writes on `pagehide`.
+ *
+ * The hosted web app (ADR-098) never runs the demo in its own document: it
+ * holds real credentials, and the demo belongs in the relay's sandboxed
+ * `/demo/`. There the switch sends the page to `/demo/` and writes nothing,
+ * and a demo record left by an earlier build is put away at start-up.
  */
 
+import { isHostedWeb } from "@/lib/platform/hosted";
+import { withBase } from "@/lib/router";
 import {
   readSessionState,
   removeSessionState,
@@ -114,6 +121,8 @@ function removeRecord(): void {
 
 /** Whether this start runs the demo. Cheap enough to ask on every call. */
 export function isDemoMode(): boolean {
+  // The hosted app never runs the demo in its own document (ADR-098).
+  if (isHostedWeb()) return false;
   return readRecord()?.phase === "active";
 }
 
@@ -127,10 +136,21 @@ export function isDemoMode(): boolean {
  *
  * Exiting: put the snapshot back exactly, which also removes the demo record,
  * and leave the earlier relay URL for the sign-in form to show.
+ *
+ * The hosted app (ADR-098) has no demo to enter or keep: a record an earlier
+ * build left is put away without ever activating it. A switch that never
+ * started is dropped; a demo that ran gets the real storage it snapshotted
+ * back, so nothing it wrote stays.
  */
 export function settleDemoStorage(): void {
   const record = readRecord();
-  if (!record || record.phase === "active") return;
+  if (!record) return;
+  if (isHostedWeb()) {
+    if (record.phase === "entering") removeRecord();
+    else restoreSnapshot(record);
+    return;
+  }
+  if (record.phase === "active") return;
   const store = storage();
   if (!store) return;
   if (record.phase === "entering") {
@@ -181,20 +201,29 @@ export function takeDemoReturnUrl(): string | null {
   return url;
 }
 
+/** Where the relay serves the sandboxed demo, beside the hosted app (ADR-098). */
+export const SANDBOXED_DEMO_PATH = "/demo/";
+
 /**
  * How the app restarts into or out of the demo. A full start, so nothing that
- * was running against the real session (or the demo) carries over. Tests
- * replace `restart`.
+ * was running against the real session (or the demo) carries over. It stays
+ * inside this build's base, so a build under a sub-path restarts into
+ * itself. Tests replace `restart` and `openSandbox`.
  */
 export const demoNavigation = {
   restart(): void {
     if (typeof window === "undefined") return;
     const url = new URL(window.location.href);
-    url.pathname = "/";
+    url.pathname = withBase("/");
     url.hash = "";
     // A `?connect=demo.example.com` boot link would only enter the demo again.
     if (isDemoConnectUrl(url.searchParams.get("connect"))) url.searchParams.delete("connect");
     window.location.replace(url.toString());
+  },
+  /** Sends the top-level page to the relay's sandboxed demo. */
+  openSandbox(): void {
+    if (typeof window === "undefined") return;
+    window.location.replace(new URL(SANDBOXED_DEMO_PATH, window.location.origin).toString());
   },
 };
 
@@ -203,8 +232,15 @@ export const demoNavigation = {
  *
  * `previousConnectUrl` is the relay URL to show again on exit. Resolves
  * whether the switch was recorded; the restart follows when it was.
+ *
+ * The hosted app (ADR-098) writes nothing: it sends the page to the
+ * sandboxed `/demo/`, which keeps its storage in memory.
  */
 export function enterDemoMode(previousConnectUrl: string | null): boolean {
+  if (isHostedWeb()) {
+    demoNavigation.openSandbox();
+    return true;
+  }
   if (isDemoMode()) return true;
   const previous =
     previousConnectUrl && !isDemoConnectUrl(previousConnectUrl) ? previousConnectUrl : null;

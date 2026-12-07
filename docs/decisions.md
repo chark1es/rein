@@ -6379,6 +6379,14 @@ internals. Then:
   relay without a chooser, `setConnectUrl` refuses another one, and a `?connect=` link or a
   pairing link for another relay says to open that relay's own `/app/` instead
   (`otherRelayApp`). The desktop and phone keep the relay chooser.
+- **No demo in the app's own document.** The desktop's demo switch (`demo.example.com` as the
+  relay, ADR-069) snapshots this origin's storage and runs mock data in the same document. The
+  hosted app holds real credentials, so there the switch, from `?connect=` or a pairing link,
+  sends the top-level page to the relay's sandboxed `/demo/` and writes nothing. A demo record an
+  earlier build left in the app's storage is put away at start-up without running it: a switch
+  that never started is dropped, and a demo that ran gets the snapshot it took put back. A restart
+  into or out of the demo stays inside the build's base (`withBase("/")`), so `/demo/` restarts
+  into itself.
 - There is no local daemon, as on the phone (`hasLocalDaemon()`). With no computer picked the app
   parks on **No computer connected** instead of dialing `127.0.0.1`, which the CSP and mixed
   content rules would refuse anyway. That state says to install rein on a computer and sign in with
