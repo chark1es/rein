@@ -24,6 +24,33 @@ function isImage(mime: string): boolean {
   return mime.startsWith("image/");
 }
 
+/**
+ * A key that stays unique for attachments shown from this device's saved
+ * copy, which keeps no attachment id (ADR-094).
+ */
+function attachmentKey(attachment: Attachment, index: number): string {
+  return attachment.id || `saved:${index}:${attachment.name}`;
+}
+
+/**
+ * An attachment shown from the saved copy: its name and size only. There is
+ * nothing to fetch or download until the thread reloads from the computer.
+ */
+function SavedAttachment({ attachment }: { attachment: Attachment }) {
+  const { t } = useTranslation("thread");
+  return (
+    <div className="flex h-12 w-full items-center gap-2 rounded-lg border border-line bg-bg-side px-2 sm:h-9">
+      <FileTextIcon className="size-4 shrink-0 text-fg-3" aria-hidden />
+      <div className="min-w-0 flex-1">
+        <p className="truncate text-small font-medium text-fg">{attachment.name}</p>
+        <p className="text-small tabular text-fg-3">
+          {formatBytes(attachment.size)} · {t("attachments.notSavedOffline")}
+        </p>
+      </div>
+    </div>
+  );
+}
+
 function DownloadButton({ attachment, className }: { attachment: Attachment; className?: string }) {
   const { t } = useTranslation("thread");
   const [busy, setBusy] = useState(false);
@@ -179,33 +206,41 @@ export function MessageAttachments({
     <div className={cn("flex max-w-[68ch] flex-col gap-1.5", align === "end" && "items-end")}>
       {images.length > 0 ? (
         <div className="grid w-full max-w-[430px] grid-cols-2 gap-1.5 sm:grid-cols-3">
-          {images.map((attachment) => (
-            <Thumbnail
-              key={attachment.id}
-              attachment={attachment}
-              onOpen={() => setOpen(attachment)}
-            />
-          ))}
+          {images.map((attachment, index) =>
+            attachment.id ? (
+              <Thumbnail
+                key={attachmentKey(attachment, index)}
+                attachment={attachment}
+                onOpen={() => setOpen(attachment)}
+              />
+            ) : (
+              <SavedAttachment key={attachmentKey(attachment, index)} attachment={attachment} />
+            ),
+          )}
         </div>
       ) : null}
 
       {files.length > 0 ? (
         <div className="flex w-full max-w-[430px] flex-col gap-1">
-          {files.map((attachment) => (
-            <div
-              key={attachment.id}
-              className="flex h-12 items-center gap-2 rounded-lg border border-line bg-bg-side px-2 sm:h-9"
-            >
-              <FileTextIcon className="size-4 shrink-0 text-fg-3" aria-hidden />
-              <div className="min-w-0 flex-1">
-                <p className="truncate text-small font-medium text-fg">{attachment.name}</p>
-                <p className="text-small tabular text-fg-3">
-                  {formatBytes(attachment.size)} · {attachment.mime}
-                </p>
+          {files.map((attachment, index) =>
+            !attachment.id ? (
+              <SavedAttachment key={attachmentKey(attachment, index)} attachment={attachment} />
+            ) : (
+              <div
+                key={attachmentKey(attachment, index)}
+                className="flex h-12 items-center gap-2 rounded-lg border border-line bg-bg-side px-2 sm:h-9"
+              >
+                <FileTextIcon className="size-4 shrink-0 text-fg-3" aria-hidden />
+                <div className="min-w-0 flex-1">
+                  <p className="truncate text-small font-medium text-fg">{attachment.name}</p>
+                  <p className="text-small tabular text-fg-3">
+                    {formatBytes(attachment.size)} · {attachment.mime}
+                  </p>
+                </div>
+                <DownloadButton attachment={attachment} />
               </div>
-              <DownloadButton attachment={attachment} />
-            </div>
-          ))}
+            ),
+          )}
         </div>
       ) : null}
 

@@ -195,7 +195,8 @@
     "previewFailed": "{{message}} 请检查连接，或下载原文件。",
     "loadFailed": "无法加载该文件。",
     "cancelled": "下载已取消。",
-    "stalled": "守护进程已停止发送该文件。"
+    "stalled": "守护进程已停止发送该文件。",
+    "notSavedOffline": "未离线保存"
   },
   "fork": {
     "open": "打开 {{title}}",

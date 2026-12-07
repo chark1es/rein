@@ -203,7 +203,8 @@
     "previewFailed": "{{message}} Comprueba la conexión o descarga el original.",
     "loadFailed": "No se pudo cargar el archivo.",
     "cancelled": "Se canceló la descarga.",
-    "stalled": "El daemon dejó de enviar el archivo."
+    "stalled": "El daemon dejó de enviar el archivo.",
+    "notSavedOffline": "No se guardó sin conexión"
   },
   "fork": {
     "open": "Abrir {{title}}",
