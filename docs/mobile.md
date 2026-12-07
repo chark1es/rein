@@ -35,7 +35,7 @@ and with no network at all, marked as saved (`AppState.savedData`) until the com
 Saved threads are bound to the computer's identity: the rein-connect machine in use, or a direct
 pairing's pinned key, and then the daemon's journal id from its `hello`; a computer reached only by
 address shows nothing saved until it answers. Opening a saved thread shows its saved copy (tool
-calls as one-line summaries, credentials redacted), then reads only what happened since when the
+calls by name only, a file tool with its path; credentials redacted), then reads only what happened since when the
 computer confirms where the copy left off, and reloads it whole otherwise. The copy is bounded to
 the 50 most recently opened threads per computer, 2 MB each and 50 MB in all, and forgotten after
 30 days, on sign-out or account deletion, and when the computer or pairing is removed or replaced

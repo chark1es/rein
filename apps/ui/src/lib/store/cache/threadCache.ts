@@ -126,9 +126,31 @@ export function jsonBytes(value: unknown): number {
 }
 
 /**
+ * Tools whose one-line summary is a file path or a search pattern, by their
+ * short name (`Read`, `mcp__fs__read` → `read`). Every other tool's summary
+ * can be a command line (`bash`, `shell`, `powershell`), a URL, a query or
+ * any field of an MCP tool's input, so it is not saved.
+ */
+const PATH_SUMMARY_TOOLS = new Set([
+  "read",
+  "write",
+  "edit",
+  "multiedit",
+  "notebookedit",
+  "grep",
+  "glob",
+  "ls",
+]);
+
+function shortToolName(name: string): string {
+  const last = name.split(/__|[./:]/).pop() ?? name;
+  return last.toLowerCase();
+}
+
+/**
  * One transcript item as it is saved: credential-shaped text redacted, and a
- * tool call reduced to its name, status and one-line summary. Raw tool
- * arguments and output (command lines, file contents, API responses) are
+ * tool call reduced to its name and status, plus the (redacted) path or
+ * pattern of a file tool. Raw tool arguments, output and command lines are
  * never written to the device; the live transcript brings them back.
  */
 function savedItem(item: TurnItem): TurnItem {
@@ -140,7 +162,9 @@ function savedItem(item: TurnItem): TurnItem {
         ...item,
         toolCall: {
           ...item.toolCall,
-          summary: redactSecrets(item.toolCall.summary),
+          summary: PATH_SUMMARY_TOOLS.has(shortToolName(item.toolCall.name))
+            ? redactSecrets(item.toolCall.summary)
+            : "",
           input: null,
           output: null,
         },

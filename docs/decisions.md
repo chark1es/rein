@@ -5354,8 +5354,8 @@ server replay with a snapshot fallback; this adopts that shape without changing 
 kept, marked trimmed), lists of at most 1,000 summaries and 4 MB, 50 MB in all (least recently
 used logs first, then whole least recently used hosts), 30 days. Messages, plans, approval prompts,
 errors, subagent tasks and thread titles go through a redactor ported from `rein-memory`'s
-credential rules (`[redacted]` replaces the value); tool calls keep only name, status and summary,
-never input or output; sends in flight, in-flight approvals and guest messages are not saved.
+credential rules (`[redacted]` replaces the value); tool calls keep only name and status (plus the path or
+pattern of a file tool), never a command line, input or output; sends in flight, in-flight approvals and guest messages are not saved.
 
 *Replay.* The daemon takes a per-connection replay gate, reads the head under the append lock,
 releases the lock and streams `(since, head]` in pages of 256. The journal forwarder keeps draining
@@ -5370,8 +5370,8 @@ without the flag is replayed in full, and an older daemon never sends the flag.
 **Consequences.** A phone opens on its threads offline and a reconnect after hours costs one list
 plus a gap read per open thread, never an unbounded replay. The desktop app and a browser on a
 daemon URL no longer show a saved list before the first `hello` (no trusted identity yet); they
-still read saved logs as threads open. A saved tool call shows only its summary until the thread
-catches up. Saved threads are readable on the device by anyone who can read the app's storage; the
+still read saved logs as threads open. A saved tool call shows only its name (a file tool also its path) until
+the thread catches up. Saved threads are readable on the device by anyone who can read the app's storage; the
 privacy policy says what is kept. Saves happen at most every 5 s and when the app is put away. The
 list is still reloaded on every connect (one request), because a summary can change without a
 journal event. A restored journal backup that keeps its id and has since grown past the saved

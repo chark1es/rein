@@ -122,11 +122,49 @@ describe("savedLogFrom", () => {
     expect(json).not.toContain(key);
     const [message, tool] = saved?.log.turns[0]?.items ?? [];
     expect(message).toMatchObject({ kind: "message", text: "use [redacted] please" });
+    // A shell tool's summary is its command line: only name and status stay.
     expect(tool).toMatchObject({
       kind: "tool",
-      toolCall: { name: "Bash", input: null, output: null },
+      toolCall: { name: "Bash", status: "completed", summary: "", input: null, output: null },
     });
     expect(saved?.log.guestRequests).toEqual([]);
+  });
+
+  it("keeps a file tool's path, and no summary for any other tool", () => {
+    const call = (name: string, summary: string) =>
+      ({
+        kind: "tool",
+        itemId: name,
+        toolCall: {
+          tool_call_id: name,
+          name,
+          status: "completed",
+          summary,
+          input: null,
+          output: null,
+          started_at: "2026-12-01T00:00:00.000Z",
+          completed_at: null,
+        },
+      }) as StreamTurn["items"][number];
+    const saved = savedLogFrom(
+      log([
+        {
+          ...turn("a", ""),
+          items: [
+            call("Read", "src/main.rs"),
+            call("mcp__fs__grep", "TODO"),
+            call("shell", "rm -rf build && make"),
+            call("powershell", "Get-ChildItem"),
+            call("WebFetch", "https://example.com/?q=1"),
+            call("mcp__linear__create_issue", "Fix the login page"),
+          ],
+        } as StreamTurn,
+      ]),
+    );
+    const summaries = (saved?.log.turns[0]?.items ?? []).map((item) =>
+      item.kind === "tool" ? item.toolCall.summary : null,
+    );
+    expect(summaries).toEqual(["src/main.rs", "TODO", "", "", "", ""]);
   });
 
   it("saves a list without a credential in a title", async () => {
