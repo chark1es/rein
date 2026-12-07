@@ -671,6 +671,33 @@ describe("secure transport while every path is down", () => {
     });
   });
 
+  it("dials the machine's current addresses on a fresh restart, not the ones it started with", async () => {
+    await withSockets(async () => {
+      secrets.store.set(
+        "test.fresh-latest",
+        JSON.stringify({ sessionId: "33".repeat(16), resumeToken: "44".repeat(32) }),
+      );
+      let latest: Array<{ kind: "direct" | "tailscale" | "relay"; endpoint: string }> = [
+        { kind: "direct", endpoint: "ws://192.168.1.20:47810/secure" },
+      ];
+      start({
+        remote: remote(latest, "test.fresh-latest", () => latest),
+      });
+      await waitFor(() => cores.length === 1);
+      // The machine moved before the daemon refused the stale ticket.
+      latest = [
+        { kind: "direct", endpoint: "ws://192.168.1.77:47810/secure" },
+        { kind: "direct", endpoint: "ws://192.168.1.77:47810/secure" },
+      ];
+      (cores[0]?.callbacks.closed as (reason: string) => void)("session expired");
+      await waitFor(() => cores.length === 2);
+      expect(cores[1]?.config.paths).toEqual([
+        { kind: "direct", endpoint: "ws://192.168.1.77:47810/secure" },
+      ]);
+      expect(FakeSocket.opened.at(-1)).toBe("ws://192.168.1.77:47810/secure");
+    });
+  });
+
   it("ignores a late close from a socket a fresh restart replaced", async () => {
     await withSockets(async () => {
       secrets.store.set(
@@ -957,7 +984,38 @@ describe("secure transport when the relay restarts", () => {
       reason: "relay_restarting",
     });
 
-  it("closes with 1012 / relayRestarting when the relay was the only way", async () => {
+  it("keeps an established relay-only session open, degraded, for the engine to resume", async () => {
+    await withSockets(async () => {
+      const statuses: Array<{ state: string; detail: string | null }> = [];
+      const frames: CloseFrame[] = [];
+      const transport = createSecureTransportFactory({
+        remote: remote([{ kind: "relay", endpoint: "relay" }], "test.restart-established"),
+        mintRelayUrl: async () => "wss://relay.invalid/relay",
+      })({ url: "ws://daemon.test:47800/secure", token: null, attempt: 0 });
+      transport.connect({
+        onOpen: () => undefined,
+        onMessage: () => undefined,
+        onClose: (frame) => frames.push(frame),
+        onError: () => undefined,
+        onTransportStatus: (next) => statuses.push({ state: next.state, detail: next.detail }),
+      });
+      await waitFor(() => FakeSocket.instances.length === 1);
+      const socket = FakeSocket.instances[0] as FakeSocket;
+      socket.accept();
+      const core = cores[0] as FakeCore;
+      (core.callbacks.ticket as (token: string) => void)("22".repeat(32));
+      (core.callbacks.status as (json: string) => void)(status("online"));
+      // The engine reports the path down (no active path) as the relay closes.
+      (core.callbacks.status as (json: string) => void)(status("degraded"));
+      restart(socket);
+      await flush();
+      expect(core.calls.some(([name]) => name === "path_restarting")).toBe(true);
+      expect(frames).toEqual([]);
+      expect(statuses.at(-1)).toEqual({ state: "degraded", detail: "relay_restarting" });
+    });
+  });
+
+  it("closes with 1012 / relayRestarting before a session exists when the relay was the only way", async () => {
     await withSockets(async () => {
       const { frames } = start({
         remote: remote([{ kind: "relay", endpoint: "relay" }], "test.restart-only"),
@@ -966,14 +1024,36 @@ describe("secure transport when the relay restarts", () => {
       await waitFor(() => FakeSocket.instances.length === 1);
       const socket = FakeSocket.instances[0] as FakeSocket;
       socket.accept();
-      const core = cores[0] as FakeCore;
-      (core.callbacks.ticket as (token: string) => void)("22".repeat(32));
       restart(socket);
-      expect(core.calls.some(([name]) => name === "path_restarting")).toBe(true);
       expect(frames).toHaveLength(1);
       expect(frames[0]?.code).toBe(1012);
       expect(frames[0]?.reason).toBe("relay_restarting");
       expect(frames[0]?.error?.kind).toBe("relayRestarting");
+    });
+  });
+
+  it("keeps the stored resume ticket through a restart before the first Welcome", async () => {
+    await withSockets(async () => {
+      const ticket = JSON.stringify({ sessionId: "33".repeat(16), resumeToken: "44".repeat(32) });
+      secrets.store.set("test.restart-ticket", ticket);
+      const options = {
+        remote: remote([{ kind: "relay" as const, endpoint: "relay" }], "test.restart-ticket"),
+        mintRelayUrl: async () => "wss://relay.invalid/relay",
+      };
+      const { frames } = start(options);
+      await waitFor(() => FakeSocket.instances.length === 1);
+      expect(cores[0]?.config.resumeToken).toBe("44".repeat(32));
+      const socket = FakeSocket.instances[0] as FakeSocket;
+      socket.accept();
+      restart(socket);
+      expect(frames[0]?.error?.kind).toBe("relayRestarting");
+      expect(secrets.store.get("test.restart-ticket")).toBe(ticket);
+
+      // The client reconnects: the next transport resumes the same session.
+      start(options);
+      await waitFor(() => cores.length === 2);
+      expect(cores[1]?.config.resumeToken).toBe("44".repeat(32));
+      expect(cores[1]?.config.sessionId).toBe("33".repeat(16));
     });
   });
 

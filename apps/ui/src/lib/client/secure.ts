@@ -419,7 +419,13 @@ export class SecureTransport implements Transport {
       } catch {
         // Keep the id we asked for; status reporting is best-effort.
       }
-      this.persistSession({ sessionId: this.sessionId ?? resolved.sessionId });
+      // Keep the ticket this attempt presents: an attempt that ends before
+      // its Welcome (a relay restart, a dropped socket) must leave it for the
+      // next one. A refusal forgets it explicitly.
+      this.persistSession({
+        sessionId: this.sessionId ?? resolved.sessionId,
+        resumeToken: resolved.resumeToken ?? null,
+      });
       this.pinned = resolved.pin;
 
       wasm.on_packet((index: number, bytes: Uint8Array) => this.onPacket(index, bytes));
@@ -514,7 +520,10 @@ export class SecureTransport implements Transport {
    * refresh, and a failed mint only fails the relay path.
    */
   private async resolveRemote(remote: RemoteTransportConfig): Promise<ResolvedConfig | null> {
-    const paths = remote.paths.map((path) => ({ ...path }));
+    // The machine's current candidates, not the ones captured when this
+    // transport was built: a fresh restart may come long after.
+    const latest = remote.latestPaths?.() ?? null;
+    const paths = dedupePaths(latest && latest.length > 0 ? latest : remote.paths);
     if (paths.length === 0) return null;
 
     this.sessionKey = remote.sessionKey ?? SESSION_KEY;
@@ -756,14 +765,21 @@ export class SecureTransport implements Transport {
       // The engine may already be closed.
     }
     if (this.notifiedClose || this.lastStatus?.active) return;
-    const others = this.livePaths().filter(
-      (other) => other !== index && (this.established || !this.closedPaths.has(other)),
-    );
-    if (others.length === 0) {
-      this.finishClose(RELAY_RESTART_CODE, RELAY_RESTARTING, false, {
-        kind: "relayRestarting",
-      });
-      return;
+    // With a session, the engine re-dials the relay in 0–3 s and resumes it:
+    // stay open (and keep `ReinClient`'s session) and say why it is degraded.
+    // Before a session exists there is nothing to resume; if no other path is
+    // still being dialed, hand the attempt back with 1012 so the client
+    // reconnects soon without counting a failure.
+    if (!this.established) {
+      const others = this.livePaths().filter(
+        (other) => other !== index && !this.closedPaths.has(other),
+      );
+      if (others.length === 0) {
+        this.finishClose(RELAY_RESTART_CODE, RELAY_RESTARTING, false, {
+          kind: "relayRestarting",
+        });
+        return;
+      }
     }
     const base = this.lastStatus;
     const handlers = this.handlers;
@@ -1172,7 +1188,9 @@ export class SecureTransport implements Transport {
     // A failed resume must not poison every later attempt: drop the ticket so
     // the next transport starts a fresh logical session. A first handshake
     // that never authenticated keeps the pending PSK for a retry or re-pair.
-    if (!this.established && this.resumeAttempted) {
+    // A relay restart is not a refusal: the daemon still holds the session
+    // for its resume grace, so the next attempt should resume it.
+    if (!this.established && this.resumeAttempted && error?.kind !== "relayRestarting") {
       forgetSecret(this.sessionKey);
     }
 
@@ -1216,6 +1234,19 @@ type ResolvedConfig = {
   paths: PathConfig[];
   pin: PairingPin | null;
 };
+
+/** Copies `paths`, keeping the first of each endpoint (and one relay). */
+function dedupePaths(paths: readonly PathConfig[]): PathConfig[] {
+  const seen = new Set<string>();
+  const unique: PathConfig[] = [];
+  for (const path of paths) {
+    const key = path.kind === "relay" ? "relay" : `${path.kind} ${path.endpoint}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push({ ...path });
+  }
+  return unique;
+}
 
 /**
  * Maps an engine close reason to a WebSocket close code.
