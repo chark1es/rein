@@ -1178,14 +1178,7 @@ fn session_failure(client: &ConnectClient, error: &anyhow::Error) -> DialFailure
     {
         return DialFailure::SignedOut;
     }
-    let refused = error
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<super::ConnectStatusError>())
-        .is_some_and(|status| {
-            matches!(status.code(), Some("invalid_grant" | "device_revoked"))
-                || matches!(status.status().as_u16(), 401 | 403)
-        });
-    if refused {
+    if super::connect::refuses_session(error) {
         DialFailure::SignedOut
     } else {
         DialFailure::failed(RelayLinkError::RefreshFailed)
@@ -1310,10 +1303,10 @@ async fn supervise(context: &RelayContext, dial: &dyn RelayDial) {
                 tracing::warn!(
                     "rein-connect refused this computer's session; sign in again with `reind login`"
                 );
-                // A refused or revoked session owns nothing any more, and
-                // nothing else in the daemon (usage, presence, peers) keeps
-                // calling connect with it.
-                client.mark_refused();
+                // A refused or revoked session owns nothing any more. The
+                // refusal itself marked it on the client (the refresh that
+                // was refused, or the revocation below), so nothing else in
+                // the daemon keeps calling connect with it.
                 dialer.set_session(None);
                 dialer.set_status(RelayLinkStatus {
                     connect_url: Some(session.identity().connect_url),
@@ -1586,6 +1579,9 @@ async fn serve_socket(
                         };
                         if is_own_revocation(&event, &session) {
                             tracing::warn!("rein-connect revoked this computer; leaving the relay");
+                            // Every token of a revoked device is dead, but only
+                            // this device's: a newer sign-in is left alone.
+                            client.mark_refused(&session, None);
                             break LinkEnd::SignedOut;
                         }
                         if let Err(error) = handle_event(

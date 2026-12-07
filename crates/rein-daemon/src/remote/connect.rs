@@ -123,6 +123,18 @@ impl std::fmt::Display for SessionChanged {
 
 impl std::error::Error for SessionChanged {}
 
+/// Whether `error` is rein-connect refusing a session outright (an invalid
+/// refresh token, a revoked device), as opposed to a failure worth retrying.
+pub fn refuses_session(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<ConnectStatusError>())
+        .is_some_and(|status| {
+            matches!(status.code(), Some("invalid_grant" | DEVICE_REVOKED))
+                || matches!(status.status().as_u16(), 401 | 403)
+        })
+}
+
 /// A call made with a session rein-connect already refused; it was not sent.
 #[derive(Debug)]
 pub struct SessionRefused;
@@ -342,14 +354,26 @@ impl ConnectClient {
     /// refresh token, this computer revoked). Every call with it then fails
     /// with [`SessionRefused`] without reaching connect, until another
     /// session is stored.
-    pub fn mark_refused(&self) {
-        let session = self
-            .credentials()
-            .map(|credentials| (credentials.identity(), credentials.refresh_token));
+    ///
+    /// `refused` is the session connect actually refused, and
+    /// `refresh_token` the token that was sent, when the refusal was of a
+    /// token rather than of the whole device. The mark applies only while the
+    /// stored session is still that one: a `reind login` that landed in the
+    /// meantime is a different session and must not inherit the refusal.
+    pub fn mark_refused(&self, refused: &super::SessionIdentity, refresh_token: Option<&str>) {
+        let Some(current) = self.credentials() else {
+            return;
+        };
+        if current.identity() != *refused
+            || refresh_token.is_some_and(|sent| sent != current.refresh_token)
+        {
+            return;
+        }
         *self
             .refused
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = session;
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some((current.identity(), current.refresh_token));
     }
 
     /// Whether the stored session is the one connect refused.
@@ -728,7 +752,16 @@ impl ConnectClient {
             .send()
             .await
             .context("refresh the connect session")?;
-        let tokens: ConnectSessionTokens = decode(response, "refresh the session").await?;
+        let tokens: ConnectSessionTokens = match decode(response, "refresh the session").await {
+            Ok(tokens) => tokens,
+            Err(error) => {
+                if refuses_session(&error) {
+                    // Exactly the session this refresh sent was refused.
+                    self.mark_refused(&credentials.identity(), Some(&credentials.refresh_token));
+                }
+                return Err(error);
+            }
+        };
         let refreshed = Credentials {
             access_token: tokens.access_token.clone(),
             refresh_token: tokens.refresh_token.clone(),
@@ -1645,15 +1678,12 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/v1/auth/refresh"))
             .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(ConnectSessionTokens {
-                        access_token: ["access", "rotated"].join("-"),
-                        refresh_token: ["refresh", "rotated"].join("-"),
-                        expires_in: 600,
-                        token_type: "Bearer".into(),
-                    })
-                    // Long enough that both callers are waiting together.
-                    .set_delay(Duration::from_millis(50)),
+                ResponseTemplate::new(200).set_body_json(ConnectSessionTokens {
+                    access_token: ["access", "rotated"].join("-"),
+                    refresh_token: ["refresh", "rotated"].join("-"),
+                    expires_in: 600,
+                    token_type: "Bearer".into(),
+                }),
             )
             .expect(1)
             .mount(&server)
@@ -1661,8 +1691,17 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let client = signed_in_client(dir.path(), &server.uri());
 
-        // The relay connector and peer sync both find the token near expiry.
-        let (first, second) = tokio::join!(client.refresh(), client.refresh());
+        // The relay connector and peer sync both find the token near expiry
+        // and both read it before either refresh runs: holding the
+        // single-flight lock makes that overlap certain, not a timing hope.
+        let held = client.refreshing.lock().await;
+        let (first, second, ()) = tokio::join!(client.refresh(), client.refresh(), async {
+            // Both refreshes have read the session and wait on the lock.
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            drop(held);
+        });
         let first = first.expect("first refresh");
         let second = second.expect("the second shares the first's tokens");
         assert_eq!(first.refresh_token, second.refresh_token);
@@ -1684,7 +1723,8 @@ mod tests {
         let server = MockServer::start().await;
         let dir = tempfile::tempdir().expect("dir");
         let client = signed_in_client(dir.path(), &server.uri());
-        client.mark_refused();
+        let stored = client.credentials().expect("stored");
+        client.mark_refused(&stored.identity(), Some(&stored.refresh_token));
         assert!(client.is_refused());
         // Usage, presence and peer sync all go through here; none of them
         // reaches connect with the dead session.
@@ -1722,5 +1762,67 @@ mod tests {
             .await
             .expect("flows again");
         server.verify().await;
+    }
+
+    #[test]
+    fn a_refusal_never_marks_a_session_stored_after_it() {
+        let dir = tempfile::tempdir().expect("dir");
+        let client = signed_in_client(dir.path(), "http://127.0.0.1:9");
+        let refused = client.credentials().expect("stored");
+
+        // `reind login` lands between connect's refusal and the mark.
+        let mut fresh = refused.clone();
+        fresh.refresh_token = ["refresh", "new", "login"].join("-");
+        fresh.save(dir.path()).expect("save");
+        client.reload_credentials();
+        client.mark_refused(&refused.identity(), Some(&refused.refresh_token));
+        assert!(!client.is_refused(), "the new session is not blocked");
+
+        // A revocation names a device: another device's session is untouched.
+        let mut other = fresh.clone();
+        other.device_id = "d-2".into();
+        other.save(dir.path()).expect("save");
+        client.reload_credentials();
+        client.mark_refused(&refused.identity(), None);
+        assert!(!client.is_refused());
+
+        // The refused session itself, still stored, is marked.
+        client.mark_refused(&other.identity(), Some(&other.refresh_token));
+        assert!(client.is_refused());
+    }
+
+    #[tokio::test]
+    async fn a_refused_refresh_marks_only_the_session_it_sent() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+        /// Refuses the refresh while `reind login` stores a new session.
+        struct RefuseWhileSigningIn(std::path::PathBuf);
+
+        impl Respond for RefuseWhileSigningIn {
+            fn respond(&self, _request: &Request) -> ResponseTemplate {
+                let mut fresh = Credentials::load(&self.0).expect("read").expect("stored");
+                fresh.refresh_token = ["refresh", "new", "login"].join("-");
+                fresh.save(&self.0).expect("save");
+                ResponseTemplate::new(401).set_body_string(
+                    r#"{"code":"invalid_grant","message":"refresh token is invalid"}"#,
+                )
+            }
+        }
+
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().expect("dir");
+        let client = signed_in_client(dir.path(), &server.uri());
+        Mock::given(method("POST"))
+            .and(path("/v1/auth/refresh"))
+            .respond_with(RefuseWhileSigningIn(dir.path().to_path_buf()))
+            .mount(&server)
+            .await;
+        assert!(client.refresh().await.is_err());
+        // The old session is refused...
+        assert!(client.is_refused());
+        // ...and the one `reind login` stored meanwhile is not.
+        client.reload_credentials();
+        assert!(!client.is_refused(), "a valid new sign-in is never blocked");
     }
 }
