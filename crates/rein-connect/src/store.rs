@@ -1950,25 +1950,20 @@ impl Store {
         .map_err(Into::into)
     }
 
-    /// Marks a device grant approved/denied/expired.
-    pub async fn set_device_grant_status(
-        &self,
-        grant_id: Uuid,
-        status: &str,
-        user_id: Option<Uuid>,
-        device_id: Option<Uuid>,
-    ) -> Result<()> {
-        sqlx::query(
-            "UPDATE device_authorizations SET status = $2, user_id = COALESCE($3, user_id),
-             device_id = COALESCE($4, device_id), updated_at = now() WHERE id = $1",
+    /// Ends a still-pending device grant as `denied` or `expired`. Returns
+    /// `false`, changing nothing, when the grant was no longer pending: a
+    /// signed-in desktop may have approved it meanwhile (ADR-096), and a
+    /// provider answer must never overwrite that approval.
+    pub async fn end_pending_device_grant(&self, grant_id: Uuid, status: &str) -> Result<bool> {
+        let updated = sqlx::query(
+            "UPDATE device_authorizations SET status = $2, updated_at = now()
+             WHERE id = $1 AND status = 'pending'",
         )
         .bind(grant_id)
         .bind(status)
-        .bind(user_id)
-        .bind(device_id)
         .execute(&self.pool)
         .await?;
-        Ok(())
+        Ok(updated.rows_affected() == 1)
     }
 
     /// Marks a pending device grant approved and records the issued session,

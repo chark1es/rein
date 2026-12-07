@@ -5715,3 +5715,117 @@ async fn approving_grants_is_rate_limited_per_account() {
     let (status, body) = send(&state, approve(&desktop, grant_id, &fresh_user_code())).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
 }
+
+/// A provider token endpoint that says it has received a poll, then holds
+/// its answer until the test lets it go.
+struct HeldTokenAnswer {
+    arrived: std::sync::Mutex<std::sync::mpsc::Sender<()>>,
+    release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    answer: serde_json::Value,
+}
+
+impl wiremock::Respond for HeldTokenAnswer {
+    fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+        // wiremock serves from its own thread, so holding here blocks only
+        // the mock provider.
+        let _ = self.arrived.lock().unwrap().send(());
+        let _ = self
+            .release
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(30));
+        ResponseTemplate::new(400).set_body_json(self.answer.clone())
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_provider_answer_never_overwrites_a_desktop_approval() {
+    for answer in ["access_denied", "expired_token"] {
+        let idp = MockServer::start().await;
+        let issuer = idp.uri();
+        Mock::given(method("GET"))
+            .and(path("/.well-known/openid-configuration"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issuer": issuer,
+                "authorization_endpoint": format!("{issuer}/authorize"),
+                "token_endpoint": format!("{issuer}/token"),
+                "jwks_uri": format!("{issuer}/jwks"),
+                "response_types_supported": ["code"],
+                "subject_types_supported": ["public"],
+                "id_token_signing_alg_values_supported": ["RS256"],
+            })))
+            .mount(&idp)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/jwks"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"keys": []})))
+            .mount(&idp)
+            .await;
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(HeldTokenAnswer {
+                arrived: std::sync::Mutex::new(arrived_tx),
+                release: std::sync::Mutex::new(release_rx),
+                answer: serde_json::json!({"error": answer}),
+            })
+            .mount(&idp)
+            .await;
+        let state = test_state_with(|config| {
+            config.providers.push(rein_connect::config::ProviderConfig {
+                id: "test".to_string(),
+                display_name: "Test".to_string(),
+                issuer: issuer.clone(),
+                client_id: "rein-test".to_string(),
+                client_secret: None,
+                scopes: vec!["openid".to_string()],
+                redirect_uris: vec!["rein://callback".to_string()],
+                device_grant: true,
+            });
+        })
+        .await;
+        let desktop = actor(&state, ConnectDeviceKind::Desktop, None).await;
+        let (grant_id, user_code) = pending_grant(&state, ConnectDeviceKind::Daemon, None).await;
+
+        // The daemon's poll reads the grant while it is pending and asks the
+        // provider; the desktop approves while the provider's answer is out.
+        let poll = tokio::spawn({
+            let state = state.clone();
+            async move { send(&state, grant_poll(grant_id)).await }
+        });
+        tokio::task::spawn_blocking(move || arrived_rx.recv_timeout(Duration::from_secs(30)))
+            .await
+            .unwrap()
+            .expect("the poll reached the provider");
+        let (status, body) = send(&state, approve(&desktop, grant_id, &user_code)).await;
+        assert_eq!(status, StatusCode::OK, "{answer}: {body}");
+        release_tx.send(()).unwrap();
+
+        // The provider's answer lost: the poll hands out the approval.
+        let (status, polled) = poll.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{answer}: {polled}");
+        assert_eq!(polled["status"], "approved", "{answer}: {polled}");
+        assert_eq!(
+            polled["user"]["id"],
+            desktop.user.id.to_string(),
+            "{answer}: {polled}"
+        );
+        assert!(polled["tokens"]["access_token"].as_str().is_some());
+        let grant = state.store.device_grant(grant_id).await.unwrap();
+        assert_eq!(grant.status, "approved", "{answer}");
+
+        // And the store refuses the transition outright.
+        assert!(
+            !state
+                .store
+                .end_pending_device_grant(grant_id, "denied")
+                .await
+                .unwrap()
+        );
+        let (status, again) = send(&state, grant_poll(grant_id)).await;
+        assert_eq!(status, StatusCode::OK, "{again}");
+        assert_eq!(again["status"], "approved", "{again}");
+    }
+}

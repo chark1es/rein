@@ -885,13 +885,11 @@ async fn device_poll(
     if grant.status == "denied" {
         return Ok(Json(poll_response(DeviceGrantStatus::Denied, None)));
     }
-    if grant.status == "expired" || grant.expires_at <= Utc::now() {
-        state
-            .store
-            .set_device_grant_status(grant.id, "expired", None, None)
-            .await
-            .ok();
+    if grant.status == "expired" {
         return Ok(Json(poll_response(DeviceGrantStatus::Expired, None)));
+    }
+    if grant.expires_at <= Utc::now() {
+        return end_grant(&state, &grant, DeviceGrantStatus::Expired).await;
     }
 
     // Respect the provider's poll interval without burning the grant.
@@ -920,20 +918,8 @@ async fn device_poll(
                 Some(retry_after),
             )))
         }
-        DevicePoll::Denied => {
-            state
-                .store
-                .set_device_grant_status(grant.id, "denied", None, None)
-                .await?;
-            Ok(Json(poll_response(DeviceGrantStatus::Denied, None)))
-        }
-        DevicePoll::Expired => {
-            state
-                .store
-                .set_device_grant_status(grant.id, "expired", None, None)
-                .await?;
-            Ok(Json(poll_response(DeviceGrantStatus::Expired, None)))
-        }
+        DevicePoll::Denied => end_grant(&state, &grant, DeviceGrantStatus::Denied).await,
+        DevicePoll::Expired => end_grant(&state, &grant, DeviceGrantStatus::Expired).await,
         DevicePoll::Retry {
             retry_after,
             reason,
@@ -960,6 +946,33 @@ async fn device_poll(
                 retry_after: None,
             }))
         }
+    }
+}
+
+/// Ends a pending grant as denied or expired. When it is no longer pending,
+/// the stored outcome wins: a desktop's approval (ADR-096) that landed while
+/// the provider was asked is handed out, never overwritten.
+async fn end_grant(
+    state: &AppState,
+    grant: &DeviceGrantRow,
+    status: DeviceGrantStatus,
+) -> Result<Json<DeviceGrantPollResponse>> {
+    let stored = match status {
+        DeviceGrantStatus::Denied => "denied",
+        _ => "expired",
+    };
+    if state
+        .store
+        .end_pending_device_grant(grant.id, stored)
+        .await?
+    {
+        return Ok(Json(poll_response(status, None)));
+    }
+    let current = state.store.device_grant(grant.id).await?;
+    match current.status.as_str() {
+        "approved" => approved_poll(state, &current).await,
+        "denied" => Ok(Json(poll_response(DeviceGrantStatus::Denied, None))),
+        _ => Ok(Json(poll_response(DeviceGrantStatus::Expired, None))),
     }
 }
 
