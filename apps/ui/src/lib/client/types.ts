@@ -112,6 +112,12 @@ export interface Transport {
   connect: (handlers: TransportHandlers) => void;
   send: (data: string | ArrayBuffer | Uint8Array) => void;
   close: () => void;
+  /**
+   * Checks the connection now, without closing it: live paths are probed and
+   * failed ones re-dialed at once. Call it on wake, foreground or a network
+   * change. Only the secure transport has it; others reconnect instead.
+   */
+  redialNow?: () => void;
 }
 
 export type TransportContext = {

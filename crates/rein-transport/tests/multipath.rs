@@ -4,10 +4,14 @@
 //! `ServerSession` types the daemon uses, so these tests exercise path probing,
 //! failover, hysteresis and resume without opening sockets or reading a clock.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use rein_protocol::TransportPathKind;
-use rein_transport::engine::{Effect, EngineConfig, PathId, PathSpec, TransportEngine};
+use rein_protocol::{TransportPathState, TransportSessionState};
+use rein_transport::engine::{
+    Effect, EngineConfig, PathId, PathSpec, RELAY_RESTARTING_DETAIL, RESUME_GRACE_EXPIRED_REASON,
+    SESSION_EXPIRED_REASON, TransportEngine,
+};
 use rein_transport::keys::DeviceIdentity;
 use rein_transport::noise::RekeyLimits;
 use rein_transport::server_session::{
@@ -31,6 +35,15 @@ struct Peer {
     received: Vec<AppFrame>,
     /// Whether the daemon acknowledges data records immediately.
     ack_data: bool,
+    /// Completes the Noise handshake but never answers `Open`.
+    withhold_welcome: bool,
+    /// Like an older daemon refusing a stale ticket: completes Noise, reads
+    /// `Open`, then closes the socket without a reject.
+    drop_on_open: bool,
+    /// Paths this peer closed, for the harness to report to the engine.
+    dropped: Vec<PathId>,
+    /// Closes these paths at `Open`, whatever it carries.
+    drop_open_on: HashSet<PathId>,
 }
 
 impl Peer {
@@ -43,6 +56,10 @@ impl Peer {
             paths: HashMap::new(),
             received: Vec::new(),
             ack_data: true,
+            withhold_welcome: false,
+            drop_on_open: false,
+            dropped: Vec::new(),
+            drop_open_on: HashSet::new(),
         }
     }
 
@@ -126,6 +143,18 @@ impl Peer {
                     }
                     RecordKind::Control => match Control::decode(&record.payload).expect("control")
                     {
+                        Control::Open { .. } if self.withhold_welcome => {}
+                        Control::Open { .. }
+                            if self.drop_on_open || self.drop_open_on.contains(&path_id) =>
+                        {
+                            self.dropped.push(path_id);
+                        }
+                        // The real daemon refuses a ticketless `Open` for a
+                        // session id it already holds ("session id is already
+                        // in use") and drops the socket without a reject.
+                        Control::Open { token: None, .. } if self.session.is_some() => {
+                            self.dropped.push(path_id);
+                        }
                         Control::Open {
                             recv_next,
                             send_next,
@@ -218,6 +247,13 @@ struct Harness {
     paths: Vec<PathId>,
     pending: VecDeque<(u64, PathId, Vec<u8>)>,
     delays: HashMap<PathId, u64>,
+    /// Paths whose network is gone: packets are lost and re-dials fail.
+    down: HashSet<PathId>,
+    /// Re-dials the engine asked for, in order.
+    redials: Vec<(u64, PathId)>,
+    /// The close the engine reported, when a test allows one.
+    closed: Option<String>,
+    allow_close: bool,
     frames: Vec<AppFrame>,
     now: u64,
 }
@@ -242,6 +278,10 @@ impl Harness {
             paths,
             pending: VecDeque::new(),
             delays: HashMap::new(),
+            down: HashSet::new(),
+            redials: Vec::new(),
+            closed: None,
+            allow_close: false,
             frames: Vec::new(),
             now: 0,
         }
@@ -263,18 +303,43 @@ impl Harness {
     }
 
     fn apply(&mut self, effects: Vec<Effect>, now: u64) {
+        let mut redials = Vec::new();
         for effect in effects {
             match effect {
                 Effect::Send { path, packet } => {
+                    if self.down.contains(&path) {
+                        continue;
+                    }
                     let at = now + self.delays.get(&path).copied().unwrap_or(0);
                     self.pending.push_back((at, path, packet));
                 }
                 Effect::Frame(frame) => self.frames.push(frame),
                 Effect::Established(_) | Effect::Status(_) => {}
-                Effect::Closed { reason } => panic!("session closed unexpectedly: {reason}"),
+                Effect::Redial { path } => redials.push(path),
+                Effect::Closed { reason } => {
+                    assert!(self.allow_close, "session closed unexpectedly: {reason}");
+                    self.closed = Some(reason);
+                }
             }
         }
+        for path in redials {
+            self.redials.push((now, path));
+            // The adapter replaces the socket: anything still in flight on the
+            // old one is gone, and the daemon sees a brand-new path.
+            self.pending.retain(|(_, pending, _)| *pending != path);
+            self.peer.paths.remove(&path);
+            let effects = if self.down.contains(&path) {
+                self.engine.on_path_closed(path, now)
+            } else {
+                self.engine.on_path_open(path, now).expect("re-dial opens")
+            };
+            self.apply(effects, now);
+        }
         self.pump(now);
+    }
+
+    fn state(&self) -> TransportSessionState {
+        self.engine.status().state
     }
 
     fn pump(&mut self, limit: u64) {
@@ -289,6 +354,13 @@ impl Harness {
             let Some(index) = due else { break };
             let (at, path, packet) = self.pending.remove(index).expect("due packet");
             let replies = self.peer.feed(path, &packet, at);
+            let dropped = std::mem::take(&mut self.peer.dropped);
+            for closed in dropped {
+                self.pending.retain(|(_, pending, _)| *pending != closed);
+                self.peer.paths.remove(&closed);
+                let effects = self.engine.on_path_closed(closed, at);
+                self.apply(effects, at);
+            }
             for reply in replies {
                 // A late packet can arrive after the path already timed out.
                 // The production supervisor treats that as a path-local error,
@@ -535,4 +607,648 @@ fn resume_reconnects_without_replaying_delivered_frames() {
         "a delivered frame must not be replayed after resume"
     );
     assert_eq!(resumed.engine.session_id(), &CLIENT_SESSION);
+}
+
+/// A direct path, the daemon's view of it, and nothing else.
+fn single_path_harness(kind: TransportPathKind) -> (Harness, PathId) {
+    let (client, daemon) = identities();
+    let peer = Peer::new(daemon.clone(), client.public().noise_public);
+    let mut harness = Harness::start(config(&client, &daemon, None), &[kind], peer);
+    harness.establish();
+    let path = harness.active();
+    (harness, path)
+}
+
+/// Ticks until `done` holds, failing after `limit_ms` of virtual time.
+fn tick_until(harness: &mut Harness, limit_ms: u64, mut done: impl FnMut(&Harness) -> bool) -> u64 {
+    let started = harness.now;
+    while !done(harness) {
+        assert!(
+            harness.now - started <= limit_ms,
+            "condition not reached within {limit_ms} ms"
+        );
+        harness.tick(harness.now + 25);
+    }
+    harness.now - started
+}
+
+#[test]
+fn path_timeouts_depend_on_the_kind_of_path() {
+    let defaults = EngineConfig::new(
+        CLIENT_SESSION,
+        DeviceIdentity::generate().unwrap(),
+        DeviceIdentity::generate().unwrap().public().noise_public,
+    );
+    assert!(defaults.path_timeout_for(TransportPathKind::Direct) <= 2_000);
+    assert_eq!(
+        defaults.path_timeout_for(TransportPathKind::Tailscale),
+        3_000
+    );
+    assert_eq!(defaults.path_timeout_for(TransportPathKind::Relay), 4_000);
+
+    // A relay that stalls for three seconds (cellular, a busy relay) keeps the
+    // session on it; a direct path silent for as long is declared dead.
+    for (kind, survives) in [
+        (TransportPathKind::Relay, true),
+        (TransportPathKind::Tailscale, true),
+        (TransportPathKind::Direct, false),
+    ] {
+        let (mut harness, path) = single_path_harness(kind);
+        harness.down.insert(path);
+        let stalled_at = harness.now;
+        harness.advance(stalled_at + 2_900);
+        let state = harness.engine.path_state(path);
+        if survives {
+            assert_eq!(
+                state,
+                Some(TransportPathState::Active),
+                "{kind:?} gave up too early"
+            );
+        } else {
+            assert_ne!(
+                state,
+                Some(TransportPathState::Active),
+                "{kind:?} should have failed"
+            );
+        }
+    }
+
+    // ...but the relay is not trusted forever.
+    let (mut harness, path) = single_path_harness(TransportPathKind::Relay);
+    harness.down.insert(path);
+    let waited = tick_until(&mut harness, 5_000, |h| h.engine.active_path().is_none());
+    assert!(
+        (4_000..=4_300).contains(&waited),
+        "relay failed after {waited} ms"
+    );
+}
+
+#[test]
+fn a_closed_socket_fails_its_path_at_once_whatever_the_timeout() {
+    let (client, daemon) = identities();
+    let peer = Peer::new(daemon.clone(), client.public().noise_public);
+    let mut harness = Harness::start(
+        config(&client, &daemon, None),
+        &[TransportPathKind::Relay, TransportPathKind::Relay],
+        peer,
+    );
+    harness.establish();
+    let active = harness.active();
+    let effects = harness.engine.on_path_closed(active, harness.now);
+    harness.apply(effects, harness.now);
+    assert_ne!(harness.engine.active_path(), Some(active));
+    assert!(
+        harness.engine.active_path().is_some(),
+        "the standby took over at once"
+    );
+}
+
+#[test]
+fn losing_every_path_re_dials_and_resumes_without_a_new_session() {
+    let (mut harness, path) = single_path_harness(TransportPathKind::Direct);
+    harness.send("before");
+    assert_eq!(harness.peer_texts(), vec!["before"]);
+    let ticket = harness.engine.ticket().expect("ticket");
+
+    // The network goes away: the socket closes and every re-dial fails.
+    harness.down.insert(path);
+    let effects = harness.engine.on_path_closed(path, harness.now);
+    harness.apply(effects, harness.now);
+    assert_eq!(harness.state(), TransportSessionState::Degraded);
+
+    // Frames sent while degraded are queued in the session, not refused.
+    harness.send("while-down");
+    harness.advance(harness.now + 20_000);
+    assert_eq!(
+        harness.state(),
+        TransportSessionState::Degraded,
+        "the session stays resumable, it is not reported offline"
+    );
+    assert!(harness.closed.is_none());
+
+    // Re-dials back off from 250 ms to a 5 s ceiling, with jitter.
+    let gaps: Vec<u64> = harness
+        .redials
+        .windows(2)
+        .map(|pair| pair[1].0 - pair[0].0)
+        .collect();
+    assert!(gaps.len() >= 5, "expected several re-dials, got {gaps:?}");
+    assert!(gaps[0] <= 500, "first retry should be quick: {gaps:?}");
+    assert!(
+        gaps.iter().all(|gap| *gap <= 5_025),
+        "backoff exceeded the cap: {gaps:?}"
+    );
+    assert!(
+        gaps.iter().rev().take(2).all(|gap| *gap >= 2_500),
+        "backoff never grew: {gaps:?}"
+    );
+
+    // The network returns. The next re-dial resumes the same logical session:
+    // no `Closed`, same ticket, and the queued frame arrives exactly once.
+    harness.down.remove(&path);
+    tick_until(&mut harness, 6_000, |h| {
+        h.engine.active_path() == Some(path)
+    });
+    harness.advance(harness.now + 500);
+    assert_eq!(harness.state(), TransportSessionState::Online);
+    assert_eq!(harness.engine.ticket(), Some(ticket));
+    assert_eq!(harness.peer_texts(), vec!["before", "while-down"]);
+}
+
+#[test]
+fn no_path_back_within_the_resume_grace_reports_offline() {
+    let (mut harness, path) = single_path_harness(TransportPathKind::Relay);
+    harness.allow_close = true;
+    harness.down.insert(path);
+    let effects = harness.engine.on_path_closed(path, harness.now);
+    harness.apply(effects, harness.now);
+    let lost_at = harness.now;
+    harness.advance(lost_at + 119_000);
+    assert!(harness.closed.is_none(), "gave up before the grace ran out");
+    harness.advance(lost_at + 121_000);
+    assert_eq!(harness.closed.as_deref(), Some(RESUME_GRACE_EXPIRED_REASON));
+    assert_eq!(harness.state(), TransportSessionState::Offline);
+}
+
+#[test]
+fn redial_now_skips_the_backoff_and_checks_live_paths() {
+    let (mut harness, path) = single_path_harness(TransportPathKind::Relay);
+    harness.down.insert(path);
+    let effects = harness.engine.on_path_closed(path, harness.now);
+    harness.apply(effects, harness.now);
+    // Let the backoff grow to its ceiling.
+    harness.advance(harness.now + 30_000);
+    harness.down.remove(&path);
+    let before = harness.redials.len();
+    let effects = harness.engine.redial_now(harness.now);
+    harness.apply(effects, harness.now);
+    assert_eq!(harness.redials.len(), before + 1, "a wake re-dials at once");
+    harness.advance(harness.now + 200);
+    assert_eq!(harness.engine.active_path(), Some(path));
+
+    // On a live but silently dead socket a wake probe fails the path well
+    // before the relay's four-second timeout.
+    harness.down.insert(path);
+    let effects = harness.engine.redial_now(harness.now);
+    harness.apply(effects, harness.now);
+    let waited = tick_until(&mut harness, 2_000, |h| h.engine.active_path().is_none());
+    assert!(waited <= 1_600, "wake probe took {waited} ms");
+}
+
+#[test]
+fn a_refused_resume_ends_the_session_at_once() {
+    let (client, daemon) = identities();
+    let peer = Peer::new(daemon.clone(), client.public().noise_public);
+    let mut config = config(&client, &daemon, None);
+    config.resume = Some(rein_transport::session::ResumeTicket {
+        session_id: CLIENT_SESSION,
+        token: [0x11; TOKEN_LEN],
+    });
+    let mut harness = Harness::start(
+        config,
+        &[TransportPathKind::Direct, TransportPathKind::Relay],
+        peer,
+    );
+    harness.allow_close = true;
+    let paths = harness.paths.clone();
+    for path in &paths {
+        let effects = harness.engine.on_path_open(*path, 0).expect("open");
+        // Hold the handshakes: the daemon refuses before answering them.
+        drop(effects);
+    }
+    let reject = Packet {
+        kind: PacketKind::Reject,
+        session_id: CLIENT_SESSION,
+        body: vec![rein_transport::wire::RejectReason::SessionExpired as u8],
+    }
+    .encode();
+    let effects = harness
+        .engine
+        .on_packet(paths[0], &reject, 10)
+        .expect("reject");
+    harness.apply(effects, 10);
+    assert_eq!(
+        harness.closed.as_deref(),
+        Some(SESSION_EXPIRED_REASON),
+        "one refusal is enough: the other path would get the same answer"
+    );
+}
+
+#[test]
+fn a_late_packet_on_a_failed_path_is_ignored() {
+    let (mut harness, path) = single_path_harness(TransportPathKind::Direct);
+    harness.down.insert(path);
+    tick_until(&mut harness, 3_000, |h| h.engine.active_path().is_none());
+    // A packet the old socket still delivers must not be an error.
+    let stale = Packet {
+        kind: PacketKind::Record,
+        session_id: CLIENT_SESSION,
+        body: vec![0u8; 64],
+    }
+    .encode();
+    assert_eq!(
+        harness.engine.path_state(path),
+        Some(TransportPathState::Failed)
+    );
+    assert_eq!(
+        harness.engine.on_packet(path, &stale, harness.now),
+        Ok(Vec::new())
+    );
+}
+
+#[test]
+fn frames_beyond_the_window_during_an_outage_arrive_once_in_order() {
+    // The in-memory harness answers packets recursively; a burst of 1 300
+    // frames needs more than the default test stack.
+    std::thread::Builder::new()
+        .stack_size(256 * 1024 * 1024)
+        .spawn(overflow_survives_an_outage)
+        .expect("spawn")
+        .join()
+        .expect("overflow test");
+}
+
+fn overflow_survives_an_outage() {
+    let (mut harness, path) = single_path_harness(TransportPathKind::Direct);
+    harness.down.insert(path);
+    let effects = harness.engine.on_path_closed(path, harness.now);
+    harness.apply(effects, harness.now);
+
+    // More than the 1024-record window: the rest waits in the overflow queue.
+    let total = rein_transport::session::DEFAULT_WINDOW_RECORDS + 300;
+    for index in 0..total {
+        harness.send(&format!("frame-{index}"));
+    }
+    assert!(harness.engine.queued_frames() >= 300);
+
+    harness.down.remove(&path);
+    tick_until(&mut harness, 6_000, |h| {
+        h.engine.active_path() == Some(path)
+    });
+    let mut guard = 0;
+    while harness.peer_texts().len() < total {
+        harness.tick(harness.now + 25);
+        guard += 1;
+        assert!(
+            guard < 2_000,
+            "only {} frames arrived",
+            harness.peer_texts().len()
+        );
+    }
+    let expected: Vec<String> = (0..total).map(|index| format!("frame-{index}")).collect();
+    assert_eq!(harness.peer_texts(), expected);
+    assert_eq!(harness.engine.queued_frames(), 0);
+}
+
+#[test]
+fn a_full_overflow_queue_refuses_the_send_with_backpressure() {
+    let (client, daemon) = identities();
+    let peer = Peer::new(daemon.clone(), client.public().noise_public);
+    let mut config = config(&client, &daemon, None);
+    config.max_queued_bytes = 1_000;
+    let mut harness = Harness::start(config, &[TransportPathKind::Direct], peer);
+    harness.establish();
+    let path = harness.active();
+    harness.down.insert(path);
+    let effects = harness.engine.on_path_closed(path, harness.now);
+    harness.apply(effects, harness.now);
+
+    let payload = "x".repeat(100);
+    let mut accepted = 0;
+    let refused = loop {
+        match harness.engine.send(AppFrame::text(&payload), harness.now) {
+            Ok(effects) => {
+                harness.apply(effects, harness.now);
+                accepted += 1;
+                assert!(accepted < 5_000, "the overflow is not bounded");
+            }
+            Err(error) => break error,
+        }
+    };
+    assert_eq!(
+        refused,
+        rein_transport::engine::EngineError::Session(
+            rein_transport::session::SessionError::Backpressure
+        )
+    );
+    // The window (1024 records) plus 1 000 bytes of 100-byte frames.
+    assert_eq!(
+        accepted,
+        rein_transport::session::DEFAULT_WINDOW_RECORDS + 10
+    );
+}
+
+#[test]
+fn a_resume_the_daemon_has_not_confirmed_never_looks_online() {
+    let (mut harness, path) = single_path_harness(TransportPathKind::Relay);
+    harness.allow_close = true;
+    harness.down.insert(path);
+    let effects = harness.engine.on_path_closed(path, harness.now);
+    harness.apply(effects, harness.now);
+    let lost_at = harness.now;
+    harness.advance(lost_at + 119_800);
+
+    // The network returns just before the grace ends; Noise completes, but
+    // the daemon never confirms the resume.
+    harness.down.remove(&path);
+    harness.peer.withhold_welcome = true;
+    let effects = harness.engine.redial_now(harness.now);
+    harness.apply(effects, harness.now);
+    harness.advance(lost_at + 119_950);
+    assert_eq!(harness.engine.active_path(), None);
+    assert_eq!(harness.state(), TransportSessionState::Degraded);
+    assert_ne!(
+        harness.engine.path_state(path),
+        Some(TransportPathState::Ready),
+        "a path is usable only after its Welcome"
+    );
+
+    harness.advance(lost_at + 121_000);
+    assert_eq!(harness.closed.as_deref(), Some(RESUME_GRACE_EXPIRED_REASON));
+    assert_eq!(harness.state(), TransportSessionState::Offline);
+}
+
+#[test]
+fn traffic_stays_on_a_working_path_while_another_resumes_unconfirmed() {
+    let (client, daemon) = identities();
+    let peer = Peer::new(daemon.clone(), client.public().noise_public);
+    let mut harness = Harness::start(
+        config(&client, &daemon, None),
+        &[TransportPathKind::Direct, TransportPathKind::Relay],
+        peer,
+    );
+    harness.establish();
+    harness.advance(harness.now + 300);
+    let direct = harness.paths[0];
+    let relay = harness.paths[1];
+    assert_eq!(harness.active(), direct);
+
+    // Direct drops; the relay carries the session.
+    let effects = harness.engine.on_path_closed(direct, harness.now);
+    harness.apply(effects, harness.now);
+    assert_eq!(harness.active(), relay);
+    // Direct is re-dialed and its Noise handshake completes, but the daemon
+    // never confirms it: the session must stay on the relay.
+    harness.peer.withhold_welcome = true;
+    harness.advance(harness.now + 2_000);
+    assert!(harness.redials.iter().any(|(_, id)| *id == direct));
+    assert_eq!(harness.active(), relay);
+}
+
+#[test]
+fn an_older_daemon_dropping_a_stale_resume_ends_the_session_as_expired() {
+    let (mut harness, path) = single_path_harness(TransportPathKind::Direct);
+    harness.allow_close = true;
+    // The daemon restarted: it completes Noise, reads the stale ticket in
+    // `Open` and closes the socket, saying nothing.
+    harness.peer.drop_on_open = true;
+    let effects = harness.engine.on_path_closed(path, harness.now);
+    harness.apply(effects, harness.now);
+    harness.advance(harness.now + 3_000);
+    assert_eq!(
+        harness.closed.as_deref(),
+        Some(SESSION_EXPIRED_REASON),
+        "two silent refusals end the session instead of re-dialing for two minutes"
+    );
+}
+
+#[test]
+fn once_a_ticket_was_presented_any_reject_ends_the_session() {
+    use rein_transport::wire::RejectReason;
+    for (reject, expected) in [
+        (RejectReason::NotPaired, SESSION_EXPIRED_REASON),
+        (RejectReason::BadHandshake, SESSION_EXPIRED_REASON),
+        (RejectReason::Revoked, "device was revoked"),
+        (RejectReason::Unsupported, "unsupported transport version"),
+    ] {
+        let (mut harness, path) = single_path_harness(TransportPathKind::Direct);
+        harness.allow_close = true;
+        let packet = Packet {
+            kind: PacketKind::Reject,
+            session_id: CLIENT_SESSION,
+            body: vec![reject as u8],
+        }
+        .encode();
+        // A re-dialed path's handshake is refused.
+        harness.engine.on_path_closed(path, harness.now);
+        let _ = harness.engine.on_path_open(path, harness.now);
+        let effects = harness
+            .engine
+            .on_packet(path, &packet, harness.now)
+            .expect("reject");
+        harness.apply(effects, harness.now);
+        assert_eq!(harness.closed.as_deref(), Some(expected), "{reject:?}");
+    }
+}
+
+#[test]
+fn a_restarting_relay_is_re_dialed_within_three_seconds_without_backoff() {
+    for seed in 0..8u8 {
+        let (client, daemon) = identities();
+        let peer = Peer::new(daemon.clone(), client.public().noise_public);
+        let mut config = config(&client, &daemon, None);
+        config.session_id = [seed + 100; SESSION_ID_LEN];
+        let mut peer = peer;
+        peer.session_id = config.session_id;
+        let mut harness = Harness::start(config, &[TransportPathKind::Relay], peer);
+        harness.establish();
+        let relay = harness.active();
+        // Earlier failures grew the backoff; a restart does not use it.
+        harness.engine.on_path_closed(relay, harness.now);
+        harness.down.insert(relay);
+        harness.advance(harness.now + 20_000);
+        harness.down.remove(&relay);
+        tick_until(&mut harness, 6_000, |h| {
+            h.engine.active_path() == Some(relay)
+        });
+
+        let restarted_at = harness.now;
+        let before = harness.redials.len();
+        let effects = harness.engine.on_path_restarting(relay, harness.now);
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Status(status) if status.detail.as_deref() == Some(RELAY_RESTARTING_DETAIL)
+        )));
+        harness.apply(effects, harness.now);
+        tick_until(&mut harness, 3_100, |h| h.redials.len() > before);
+        let waited = harness.redials[before].0 - restarted_at;
+        assert!(waited <= 3_025, "re-dialed after {waited} ms");
+    }
+}
+
+#[test]
+fn a_withdrawn_path_leaves_selection_and_status() {
+    let (client, daemon) = identities();
+    let peer = Peer::new(daemon.clone(), client.public().noise_public);
+    let mut harness = Harness::start(
+        config(&client, &daemon, None),
+        &[TransportPathKind::Direct, TransportPathKind::Relay],
+        peer,
+    );
+    harness.establish();
+    harness.advance(harness.now + 300);
+    let direct = harness.paths[0];
+    let relay = harness.paths[1];
+    assert_eq!(harness.active(), direct);
+    let effects = harness.engine.remove_path(direct, harness.now);
+    harness.apply(effects, harness.now);
+    assert_eq!(harness.active(), relay, "the session fails over at once");
+    let status = harness.engine.status();
+    assert_eq!(status.candidates.len(), 1);
+    assert!(
+        status
+            .candidates
+            .iter()
+            .all(|path| path.endpoint != "path-0")
+    );
+
+    // A path added later is dialed and used like any other.
+    let added = harness.engine.add_path(PathSpec {
+        kind: TransportPathKind::Tailscale,
+        endpoint: "path-new".into(),
+    });
+    let effects = harness
+        .engine
+        .on_path_open(added, harness.now)
+        .expect("open");
+    harness.apply(effects, harness.now);
+    harness.advance(harness.now + 500);
+    assert_eq!(harness.active(), added);
+}
+
+#[test]
+fn losing_ticketless_opens_on_a_first_connect_do_not_end_the_session() {
+    let (client, daemon) = identities();
+    let peer = Peer::new(daemon.clone(), client.public().noise_public);
+    let mut harness = Harness::start(
+        config(&client, &daemon, None),
+        &[
+            TransportPathKind::Direct,
+            TransportPathKind::Tailscale,
+            TransportPathKind::Relay,
+        ],
+        peer,
+    );
+    // All three handshakes finish before the first Welcome, so every path
+    // sends a ticketless Open; the daemon takes the first and drops the
+    // others. Those are not refusals of a ticket.
+    let mut effects = Vec::new();
+    for path in harness.paths.clone() {
+        effects.extend(harness.engine.on_path_open(path, 0).expect("open"));
+    }
+    harness.apply(effects, 0);
+    assert!(harness.engine.is_established());
+    let dropped = harness
+        .paths
+        .iter()
+        .filter(|path| harness.engine.path_state(**path) == Some(TransportPathState::Failed))
+        .count();
+    assert_eq!(dropped, 2, "the race must actually drop the losing Opens");
+    harness.advance(harness.now + 2_000);
+    assert!(harness.closed.is_none());
+    assert_eq!(harness.state(), TransportSessionState::Online);
+    // The dropped paths come back on their re-dial, now carrying the ticket.
+    harness.advance(harness.now + 1_000);
+    for path in harness.paths.clone() {
+        assert!(
+            matches!(
+                harness.engine.path_state(path),
+                Some(TransportPathState::Ready | TransportPathState::Active)
+            ),
+            "path {path} did not come back"
+        );
+    }
+}
+
+#[test]
+fn a_flapping_standby_never_ends_a_session_another_path_carries() {
+    for restart in [false, true] {
+        let (client, daemon) = identities();
+        let peer = Peer::new(daemon.clone(), client.public().noise_public);
+        let mut harness = Harness::start(
+            config(&client, &daemon, None),
+            &[TransportPathKind::Direct, TransportPathKind::Relay],
+            peer,
+        );
+        harness.establish();
+        harness.advance(harness.now + 300);
+        let direct = harness.paths[0];
+        let relay = harness.paths[1];
+        assert_eq!(harness.active(), direct);
+
+        // The relay standby keeps closing right after its Open (a resume with
+        // the ticket), twice and more.
+        harness.peer.drop_open_on.insert(relay);
+        for _ in 0..3 {
+            let effects = if restart {
+                harness.engine.on_path_restarting(relay, harness.now)
+            } else {
+                harness.engine.on_path_closed(relay, harness.now)
+            };
+            harness.apply(effects, harness.now);
+            harness.advance(harness.now + 6_000);
+        }
+        assert!(harness.closed.is_none(), "restart={restart}");
+        assert_eq!(harness.active(), direct);
+        assert_eq!(harness.state(), TransportSessionState::Online);
+        assert!(
+            harness
+                .redials
+                .iter()
+                .filter(|(_, id)| *id == relay)
+                .count()
+                >= 3
+        );
+
+        // Once the relay stops flapping it is a standby again.
+        harness.peer.drop_open_on.clear();
+        harness.advance(harness.now + 31_000);
+        assert!(matches!(
+            harness.engine.path_state(relay),
+            Some(TransportPathState::Ready)
+        ));
+    }
+}
+
+#[test]
+fn a_standby_relay_restart_says_nothing_while_another_path_carries_the_session() {
+    let (client, daemon) = identities();
+    let peer = Peer::new(daemon.clone(), client.public().noise_public);
+    let mut harness = Harness::start(
+        config(&client, &daemon, None),
+        &[TransportPathKind::Direct, TransportPathKind::Relay],
+        peer,
+    );
+    harness.establish();
+    harness.advance(harness.now + 300);
+    let relay = harness.paths[1];
+    let effects = harness.engine.on_path_restarting(relay, harness.now);
+    assert!(effects.iter().all(|effect| !matches!(
+        effect,
+        Effect::Status(status) if status.detail.as_deref() == Some(RELAY_RESTARTING_DETAIL)
+    )));
+    harness.apply(effects, harness.now);
+    assert_eq!(harness.state(), TransportSessionState::Online);
+}
+
+#[test]
+fn an_older_daemon_refusing_the_only_path_before_welcome_ends_the_attempt_as_expired() {
+    let (client, daemon) = identities();
+    let mut peer = Peer::new(daemon.clone(), client.public().noise_public);
+    peer.drop_on_open = true;
+    let mut config = config(&client, &daemon, None);
+    config.resume = Some(rein_transport::session::ResumeTicket {
+        session_id: CLIENT_SESSION,
+        token: [0x11; TOKEN_LEN],
+    });
+    let mut harness = Harness::start(config, &[TransportPathKind::Direct], peer);
+    harness.allow_close = true;
+    let path = harness.paths[0];
+    let effects = harness.engine.on_path_open(path, 0).expect("open");
+    harness.apply(effects, 0);
+    assert_eq!(
+        harness.closed.as_deref(),
+        Some(SESSION_EXPIRED_REASON),
+        "otherwise every later attempt presents the same stale ticket"
+    );
 }

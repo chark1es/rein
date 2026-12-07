@@ -262,6 +262,26 @@
       "message": "No hay ninguna ruta segura disponible hacia el daemon.",
       "hint": "El cliente se reconecta automáticamente. Si sigue ocurriendo, revisa la red de la máquina."
     },
+    "relaySignedOut": {
+      "message": "Este dispositivo cerró sesión en rein-connect.",
+      "hint": "Vuelve a iniciar sesión para llegar a esta máquina a través del relay."
+    },
+    "relayHostOffline": {
+      "message": "El daemon de esta máquina no está conectado a rein-connect.",
+      "hint": "Puede que el equipo esté suspendido o sin conexión. rein se reconecta cuando vuelva."
+    },
+    "relayUnreachable": {
+      "message": "No se pudo contactar con rein-connect.",
+      "hint": "Revisa la conexión a internet de este dispositivo. rein sigue intentándolo."
+    },
+    "relayRestarting": {
+      "message": "rein-connect se está reiniciando.",
+      "hint": "rein se reconecta en unos segundos."
+    },
+    "sessionExpired": {
+      "message": "Este equipo ya no tiene la sesión.",
+      "hint": "rein inicia una nueva de inmediato."
+    },
     "notPaired": {
       "message": "Este navegador no está vinculado con ningún daemon.",
       "hint": "Escanea el código de vinculación del daemon y vuelve a abrir la app."

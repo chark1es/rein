@@ -313,6 +313,13 @@ impl SessionLayer {
         self.send.len()
     }
 
+    /// Whether a frame of `payload_len` bytes fits the retransmit window now.
+    pub fn has_room_for(&self, payload_len: usize) -> bool {
+        let fragments = payload_len.div_ceil(MAX_FRAGMENT_BYTES).max(1);
+        self.send.len() + fragments <= self.max_window_records
+            && self.send_bytes + payload_len <= self.max_window_bytes
+    }
+
     /// Queues one application frame, fragmenting it when necessary.
     pub fn enqueue(&mut self, frame: AppFrame, _now_ms: u64) -> Result<(), SessionError> {
         if frame.payload.len() > DEFAULT_MAX_FRAME_BYTES {
