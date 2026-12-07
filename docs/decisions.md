@@ -6350,3 +6350,117 @@ lapse by time has no transaction to bump it); separate `DevicePaired` and `Devic
 beside the snapshot (they are what let an older list overtake a newer change); relying on the
 relay's sweep for expiry (a self-hosted relay can turn it down). Not done yet: a relay setting to
 turn account links off for operators who want the code comparison back.
+
+## ADR-098: The web app at `/app/`, served by the relay
+
+**Status:** Accepted
+
+T3 Code has a web build you open from its relay, sign in to, and use like the desktop app. rein's
+browser target existed (`shellKind() === "web"`, the wasm transport, ADR-041's IndexedDB secret
+store) but nothing deployed it, and it assumed a daemon on loopback. Now a relay that serves a web
+directory with `app/` in it is also a web app: `https://rein.spwnd.dev/app/` in production.
+
+(ADR-097 is left to the same-account auto-link work this branch is stacked on, which was still in
+progress when this was written.)
+
+**The build.** `apps/web` builds `apps/ui` with `--base /app/` and `VITE_REIN_WEB_HOSTED=1`, never
+with `VITE_REIN_MOCK`. It adds a web app manifest (`start_url`, `scope` and `id` `/app/`, the
+brand icons, `standalone`), light and dark `theme-color` and `<meta name="referrer"
+content="no-referrer">`, and the preview loader below. There is no service worker: browsers
+install a page with a manifest without one, and nothing the app shows may be cached. The site
+image (`deploy/site.Dockerfile`) copies it to `/site/app/`, beside the landing page and `/demo/`.
+The relay's nearest-`index.html` fallback (ADR-071) already serves `/app/t/<id>`,
+`/app/settings/...` and `/app/auth/callback` on reload; hashed assets resolve under `/app/`, and
+`.wasm` goes out as `application/wasm`.
+
+**What "hosted" means in the app** (`lib/platform/hosted.ts`): the build flag and no Tauri
+internals. Then:
+
+- The relay is `window.location.origin`. The sign-in form still offers another relay, as the
+  desktop's does; `?connect=` still works.
+- There is no local daemon, as on the phone (`hasLocalDaemon()`). With no computer picked the app
+  parks on **No computer connected** instead of dialing `127.0.0.1`, which the CSP and mixed
+  content rules would refuse anyway. That state says to install rein on a computer and sign in with
+  this account, links to the website's downloads (`/#download`), and keeps **Add a computer** for a
+  code (ADR-083). With ADR-096's amendment for same-account devices, a signed-in browser lists the
+  account's computers and a tap connects one.
+
+**Sign-in under a base.** The router already honoured Vite's `BASE_URL`. The redirect URI is now
+`<origin><base>/auth/callback`, the callback route matches only under the base, the post-callback
+`replaceState` goes to the base root, and `returnTo` must be a path inside the base
+(`safeReturnTo`): never another origin, `//host`, a backslash path, the callback itself or another
+build on the same origin such as `/demo/`. A build at `/` is unchanged.
+
+**The relay accepts the hosted callback.** The relay accepts `<relay URL>/app/auth/callback` as a
+redirect, compared exactly against its public URL and each alias, and only while its web directory
+holds `app/index.html` (`Config::is_web_app_callback`). Operators don't have to repeat it in
+`redirect_uris`, but the identity provider must still list it for every URL people open the app
+on; prod's OrbitID client gets `https://rein.spwnd.dev/app/auth/callback`. Rejected: requiring a
+`redirect_uris` entry per domain (easy to forget, and the relay already knows its own URLs); any
+pattern or prefix match.
+
+**One origin, two builds.** `/demo/` (mock daemon) and `/app/` (real credentials) share an origin,
+so they share `localStorage`, `sessionStorage`, IndexedDB and `BroadcastChannel`. Renaming keys
+module by module would miss the next one, so storage is namespaced in one place, before any other
+module runs (`lib/platform/storageBoot.ts`, the first import in `main.tsx`; a test keeps it first):
+a build under a base wraps `window.localStorage`/`sessionStorage` so every key is prefixed with the
+base (`/app/rein.theme`) and `length`, `key()` and `clear()` see only its own keys, forwards other
+tabs' `storage` events with the prefix removed and drops other builds', suffixes IndexedDB names
+(`rein-secrets@/app/`) and filters `indexedDB.databases()`, and prefixes `BroadcastChannel` names.
+A build at `/` (desktop, phone, `vite dev`) installs nothing, so nobody's existing data moves. The
+app sets no cookies and registers no service worker; anything that adds one must scope it to the
+base. The demo's snapshot-and-restore (ADR-069) now sees only `/demo/` keys.
+
+**Browser hardening.** XSS on `/app/` is device compromise: the page holds the device's Noise
+identity and its rein-connect session. The relay sends, for every response under `/app`:
+
+```
+default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline';
+img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data:;
+connect-src 'self' https: wss:; frame-src 'self'; worker-src 'self'; manifest-src 'self';
+object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'
+```
+
+plus `Referrer-Policy: no-referrer` and `X-Content-Type-Options: nosniff`. Inline styles stay
+allowed because xterm, CodeMirror and the toaster insert `<style>`; scripts never are.
+`connect-src` keeps `https:`/`wss:` because the sign-in form may name another relay and a computer
+may advertise `wss://` direct paths; `ws:` is useless from an `https:` page. Images match the
+desktop shell's policy. `/` and `/demo/` keep their headers.
+
+A `srcdoc` frame inherits its parent's CSP, so HTML previews would lose their scripts on `/app/`.
+The packaged shells serve previews from their own `rein-preview` origin; the hosted app has
+`/app/preview-frame.html` instead. The relay serves that one path with the preview's own policy
+(`PREVIEW_CSP`) plus `sandbox allow-scripts` and `frame-ancestors 'self'`, so it is an opaque
+origin with no storage even when opened by itself. The panel frames it with
+`sandbox="allow-scripts"`. It asks its parent for the document (`rein:preview-loader`), and the
+panel answers only that frame's window with the same prepared document it would have put in
+`srcdoc` (`rein:preview-document`). The loader writes it over itself, and `document.open()` drops
+its listener. The link bridge, its token and the ready timeout are unchanged.
+
+**What the browser can't do, and what it does instead:**
+
+- Hidden, never shown disabled: tray, autostart, Quit, the desktop's own updater, "this computer"
+  (its daemon, network access, signing it in, **Use this machine**), QR scanning (no scanner
+  plugin; same-account computers need none, and a computer on another relay takes a link or
+  code), phone push (needs a service worker; system notifications work while the tab is open).
+- Browser equivalents: attachments through the file input, drag-drop and paste, which were
+  already browser code; system notifications through the Web Notifications API behind the same
+  switches, with permission asked when one is turned on; an unread count in the tab title
+  (`(3) rein`); links and PRs open in a new tab with `noopener,noreferrer`.
+- Shortcuts the browser keeps for itself (`BROWSER_RESERVED`: new and closed windows and tabs,
+  quit, Firefox's private window `mod+shift+p`, devtools `mod+shift+i/j/c`, macOS hide and
+  minimize) are never a browser tab's default. New thread moves to `mod+shift+o` (T3 Code's web
+  binding), Pull requests to `mod+shift+g`, Issues to `mod+shift+x`. Every display (palette, menus,
+  Settings → Shortcuts, `aria-keyshortcuts`) reads `bindingFor`, so it shows the browser chord.
+  Settings refuses a reserved chord in a browser. The shells keep their bindings.
+- Everything that runs through the daemon (threads, composer, terminal, IDE and files, diffs,
+  source control, PRs and issues, usage, memory, skills, schedules, MCP, settings, host switching,
+  updating other machines) is the same code on the same protocol.
+
+The landing page links **Open in browser** beside the platform list and as a row in the downloads.
+
+Rejected: a separate web origin (`app.rein.spwnd.dev`) for isolation (another domain, certificate
+and OIDC client for what a namespace and a CSP already give); a CSP `<meta>` in the build (cannot
+carry `frame-ancestors`, and the relay already knows the path); a service worker for offline
+(nothing safe to cache); a camera QR decoder (a new dependency for a flow same-account computers no
+longer need).
