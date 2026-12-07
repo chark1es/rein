@@ -158,9 +158,10 @@ in its own storage, of what each of your computers last sent it:
 
 - the thread list: each thread's title, status, project and workspace folder, branch, model,
   usage, flags, any limit it hit (with its message and reset time) and what it waits on (a pull
-  request's repository and number, or the kind of a background task, without its description);
-  the computer's list of hosts (name, platform, agents, whether online, when last seen); and where
-  in the computer's history the copy left off;
+  request's repository and number, how many sub-agents, when it wakes up, or the kind of a
+  background task, without its description); the computer's list of hosts (name, platform,
+  agents, whether online, whether you left it switched on, when last seen); and where in the
+  computer's history the copy left off;
 - for up to 50 recently opened threads per computer: the messages, with each attachment's name,
   type, size and where it is stored on the computer; plans, errors and delegated-task text; for
   each approval, its kind, choices and your answer, and the question, plan or file change it asked

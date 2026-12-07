@@ -5845,7 +5845,8 @@ server replay with a snapshot fallback; this adopts that shape without changing 
   `hello.journal_id` matches. A subscribe answer whose head is below the cursor asked from is a
   reset (an older daemon reports a wiped or replaced journal only this way): the client moves its
   cursors to the head, confirms no cursor and reports `snapshotRequired`. `ReadyInfo.resumedFrom` is
-  the cursor the daemon accepted and replayed after; it seeds only the global stream. A saved log
+  the cursor the daemon accepted and replayed after; the app no longer uses it to extend
+  transcripts. A saved log
   is always rebuilt from 0 once connected, even after a confirmed cursor: the saved copy has no
   attachment ids, tool input or output, so following on from it would leave those missing. The
   saved copy stays on screen until the rebuilt log replaces it whole, and only that rebuild clears
@@ -5863,9 +5864,12 @@ kept, marked trimmed), lists of at most 1,000 summaries and 4 MB, 50 MB in all (
 used logs first, then whole least recently used hosts), 30 days. Messages, plans, approval prompts and
 option labels, errors, subagent tasks, attachment names and paths, changed-file paths and a
 summary's title, workspace and project paths and branch go through a redactor ported from `rein-memory`'s
-credential rules (`[redacted]` replaces the value); tool calls keep only name and status (plus the path or
-pattern of a file tool), never a command line, input or output; command and permission approvals
-keep their kind, options and decision but not their prompt; sends in flight, in-flight approvals and guest messages are not saved.
+credential rules (`[redacted]` replaces the value). Tool calls keep their name, status, start and
+end time and result counts, plus the path or pattern of a built-in file tool (matched on the whole
+name); never their arguments, output or a command line. Command and permission approvals keep their
+kind, options and decision but not their prompt. Attachments keep no content id, files no etags,
+hosts no latency or route, and a task wait no label. Sends in flight, in-flight approvals and guest
+messages are not saved.
 
 *Replay.* The daemon takes a per-connection replay gate, reads the head under the append lock,
 releases the lock and streams `(since, head]` in pages of 256. The journal forwarder keeps draining
