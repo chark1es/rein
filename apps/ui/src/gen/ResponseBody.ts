@@ -234,7 +234,16 @@ memory?: boolean,
  * Omitted (`false`) by a daemon that predates merging, for the same
  * reason as `account_limits`.
  */
-usage_model_merges?: boolean, } | { "type": "hosts", 
+usage_model_merges?: boolean, 
+/**
+ * Whether the daemon makes `SendMessage` idempotent by its
+ * `client_message_id` (ADR-093).
+ *
+ * A client resends a message whose answer it lost only when this is
+ * set: an older daemon omits it (`false`), ignores the id, and would
+ * append the message a second time.
+ */
+client_message_ids?: boolean, } | { "type": "hosts", 
 /**
  * Reachable hosts.
  */

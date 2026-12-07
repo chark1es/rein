@@ -53,6 +53,8 @@ services:
   connect:
     image: ghcr.io/chark1es/rein-connect:2.1.0
     restart: unless-stopped
+    # The relay drains for up to 10 s on SIGTERM (ADR-089); leave it room.
+    stop_grace_period: 15s
     depends_on:
       postgres:
         condition: service_healthy

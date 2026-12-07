@@ -15,4 +15,15 @@ online: boolean,
 /**
  * When the daemon was last seen.
  */
-last_seen: string | null, };
+last_seen: string | null, 
+/**
+ * When the relay last heard from the daemon's socket. On an offline
+ * update this is the last frame before the socket went quiet or closed,
+ * not the moment the relay noticed. Absent from older relays.
+ */
+last_seen_at?: string, 
+/**
+ * When the daemon's current relay connection opened. Present only on an
+ * online update.
+ */
+online_since?: string, };

@@ -73,6 +73,10 @@
     "label": "Thread stream",
     "sending": "Sending…",
     "sent": "Sent",
+    "waiting": "Waiting for connection",
+    "notSent": "Not sent",
+    "retry": "Retry",
+    "discard": "Discard",
     "imported": "Imported from {{harness}} · {{time}}",
     "finished": "Finished {{time}} · {{duration}} · {{tokens}} tokens · {{cost}} est."
   },

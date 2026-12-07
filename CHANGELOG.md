@@ -35,8 +35,21 @@ All notable changes to rein are recorded here. The format follows
   `reind logout` take effect without restarting the daemon, a refused sign-in stops the retries
   until you sign in again, phone alerts raised while the link was down are sent when it comes back
   (the latest per thread, finished turns up to 2 minutes old and others up to 10, never to another
-  account), and a network change reaches rein-connect within seconds. Settings → Remote shows the link in one row: connected since when, reconnecting and
-  why, or how to sign in (ADR-090).
+  account), and a network change reaches rein-connect within seconds. Settings → Remote shows the
+  link in one row: connected since when, reconnecting and why, or how to sign in (ADR-090).
+
+- **The relay notices dead connections and keeps sessions through slow moments.** rein-connect
+  pings every relay socket every 15 s and drops one that has been silent for 45 s, so a computer
+  that went to sleep shows offline within a minute instead of staying "online" forever. A phone or
+  computer that falls behind no longer has its sessions cut: the relay holds up to 4 MiB for it,
+  then drops data the encrypted session resends, without slowing anyone else's sessions; errors
+  and closes still get through. Opening a session to a computer that is offline
+  now fails at once instead of after 10 s. Two browser tabs signed in as the same device no longer
+  push each other off the relay. Restarting or redeploying the relay closes sockets with a
+  "restarting" code (1012) and drains for up to 10 s (set `stop_grace_period: 15s`), so apps and daemons reconnect within seconds
+  without reporting an error. `/v1/machines` and presence updates say when a computer was last
+  seen (`last_seen_at`) and since when it has been online (`online_since`). The frame size limit
+  is now enforced (ADR-089, docs/self-hosting.md).
 
 - **The phone app opens on home, like T3 Code's.** It no longer asks for a daemon URL and access
   token on every launch: a phone with a rein-connect computer reconnects in place, and one with
@@ -46,6 +59,16 @@ All notable changes to rein are recorded here. The format follows
   (ADR-083). Demo mode starts from Add a computer → Server → `demo.example.com`.
 
 ### Fixed
+
+- **A reply sent while the connection drops is no longer lost or sent twice.** While the app is
+  offline or reconnecting you can still write a reply in an open thread; it shows as *Waiting for
+  connection* and is sent when the computer is back; a reload or a closed app before then
+  brings it back as the same waiting reply. A reply cut off mid-send is sent again after the reconnect instead of turning into
+  "Couldn't send the reply". Each reply carries an id the computer remembers with its answer, so a
+  resend (even after the computer restarted) is recognised and never appears twice. Only a real
+  refusal fails; a computer out of reach for two minutes leaves the reply as *Not sent* with
+  **Retry** and **Discard**. An older computer never gets an automatic resend: a reply that may
+  have reached it says *May have been delivered* with **Send again** (ADR-093).
 
 - **Undoing a hide on the Usage page leaves alone what another device changed since.** If a model
   you hid was shown or hidden again elsewhere before you pressed Undo, the Undo does nothing and

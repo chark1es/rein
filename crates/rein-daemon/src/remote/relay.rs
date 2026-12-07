@@ -71,12 +71,13 @@ const RESTART_JITTER: Duration = Duration::from_secs(3);
 /// one for a `reind logout`, made by another process.
 const CREDENTIALS_POLL: Duration = Duration::from_secs(5);
 
-/// WebSocket close code for "service restart" (RFC 6455 registry).
-const CLOSE_SERVICE_RESTART: u16 = 1012;
+/// WebSocket close code for "service restart" (RFC 6455 registry), the
+/// relay's restart contract (ADR-089).
+const CLOSE_SERVICE_RESTART: u16 = rein_protocol::RELAY_RESTART_CLOSE_CODE;
 
 /// The code a restarting relay puts in its close reason and in the body of a
 /// 503 answer to a new upgrade.
-const RELAY_RESTARTING: &[u8] = b"relay_restarting";
+const RELAY_RESTARTING: &[u8] = rein_protocol::RELAY_RESTART_CLOSE_REASON.as_bytes();
 
 /// What a relay session's inbound queue carries.
 enum RelayInbound {

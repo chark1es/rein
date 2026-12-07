@@ -1289,6 +1289,7 @@ impl Daemon {
             subagents: Arc::clone(&self.subagents),
             worktrees: Arc::clone(&self.worktrees),
             thread_starts: Arc::default(),
+            message_sends: Arc::default(),
             worktree_settings: Arc::clone(&self.worktree_settings),
             rewind_settings: Arc::clone(&self.rewind_settings),
             git_settings: Arc::clone(&self.git_settings),

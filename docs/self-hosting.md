@@ -183,6 +183,9 @@ both, using the snake_case names shown below.
 | `REIN_CONNECT_PUSH_GROUP_WINDOW_MS` | `1000` | Window that groups simultaneous transitions into one alert. |
 | `REIN_CONNECT_PUSH_COMPLETION_MAX_AGE_SECS` | `120` | Finished work older than this never alerts. |
 | `REIN_CONNECT_GUEST_ANSWER_TIMEOUT_SECS` | `120` | How long Connect waits for a relayed guest exchange's answer before forgetting the exchange. |
+| `REIN_CONNECT_RELAY_MAX_FRAME_BYTES` | `8388608` | Largest relay frame payload a device may send (8 MiB). The relay socket refuses a larger WebSocket message and closes; a larger decoded payload is answered `frame_too_large`. |
+| `REIN_CONNECT_RELAY_QUEUE_DEPTH` | `1024` | How many data frames (session data, guest requests and chunks) one relay socket may have waiting to be written. |
+| `REIN_CONNECT_RELAY_QUEUE_BYTES` | `4194304` | How many bytes of those frames one relay socket may have waiting (4 MiB; at least 64 KiB). Session data for a device that is further behind is dropped at once, never waited for; the encrypted session resends it, and the session stays open. A guest link's request is different: its own request task waits for room (10 s for a request, 30 s for an upload chunk) and fails if the computer's socket goes away meanwhile. Errors, presence, session opens and closes have their own small reserves and still get through; a device that lets its error or close reserve fill has stopped reading and is disconnected, while an open past its reserve is refused on its own (ADR-089). |
 | `REIN_CONNECT_RETENTION_SWEEP_SECS` | `3600` | How often the retention sweep deletes expired sign-in state (ADR-070). `0` turns it off. |
 | `REIN_CONNECT_AUDIT_RETENTION_DAYS` | `0` | Audit-log rows older than this many days are deleted by the sweep. `0` keeps them while the account exists. |
 | `REIN_CONNECT_USAGE_RETENTION_DAYS` | `0` | Synced usage rows older than this many days are deleted by the sweep. `0` keeps them while the account exists. |
@@ -303,6 +306,24 @@ It describes the hosted service at rein.spwnd.dev, so most self-hosted relays le
   environment examples that are committed.
 - **Restart behaviour:** with a signing key set, access tokens stay valid across restarts.
   Without one in self-hosted mode, sessions end on restart (deliberate warning at boot).
+- **Stopping and redeploying:** on SIGTERM (what Docker and Coolify send) or SIGINT the relay
+  stops accepting connections, closes every relay WebSocket with close code 1012 ("service
+  restart", reason `relay_restarting`), waits up to 10 s for sockets to finish and HTTP requests
+  in flight, then exits (ADR-089). Daemons and apps reconnect within a few seconds and do not
+  treat the close as a failure; connections on the direct and Tailscale paths are not touched.
+  Set `stop_grace_period: 15s` on the relay container (the compose files in `deploy/` do):
+  Docker's default of 10 s equals the drain, so without it Docker may kill the relay before the
+  drain finishes. On Kubernetes the default 30 s termination grace period is already enough. A
+  relay that is draining answers new `/relay` upgrades with `503 relay_restarting`.
+- **Dead connections:** the relay pings every socket every 15 s and drops one it has heard
+  nothing from for 45 s, so a laptop that went to sleep shows offline within a minute and its
+  open sessions end at the other side. A proxy in front of the relay must allow WebSocket
+  connections to stay open longer than that without traffic of their own (most idle timeouts
+  are 60 s or more; the pings count as traffic).
+- **Presence:** the `presence` table records when the relay last heard from each daemon
+  (`last_seen_at`, refreshed about once a minute while it is connected, and set to its last
+  frame when it disconnects). `GET /v1/machines` and presence pushes return it with
+  `online_since`, so apps can say "offline since 14:02".
 - **Revocation:** `DELETE /v1/devices/{id}` revokes the device's sessions and tells the relay
   peer to disconnect; it does not require the daemon to be online.
 - **Account deletion:** `DELETE /v1/me` with `{"confirm": "DELETE"}` deletes the caller's
