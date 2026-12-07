@@ -609,15 +609,17 @@ mod tests {
         assert_eq!(table.published().len(), 1);
 
         // The network changes while connect refuses three uploads.
-        table
-            .refuse
-            .store(3, std::sync::atomic::Ordering::SeqCst);
+        table.refuse.store(3, std::sync::atomic::Ordering::SeqCst);
         table.set(&["10.0.0.7:47810"]);
         let changed = tokio::time::Instant::now();
         // Tries at +5 s (refused), +10 s (refused), +20 s (refused), +40 s.
         tokio::time::sleep(std::time::Duration::from_secs(41)).await;
         let published = table.published();
-        assert_eq!(published.len(), 2, "the change landed without waiting for a refresh");
+        assert_eq!(
+            published.len(),
+            2,
+            "the change landed without waiting for a refresh"
+        );
         assert_eq!(published[1].1[0], "10.0.0.7:47810");
         let landed = published[1].0.duration_since(changed);
         assert!(landed < ADDRESS_REFRESH_INTERVAL, "landed after {landed:?}");

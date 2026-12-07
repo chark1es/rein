@@ -42,11 +42,15 @@ pub struct SessionIdentity {
     pub machine_id: String,
 }
 
-/// Holds the credentials lock until dropped.
-struct CredentialsLock(std::fs::File);
+/// Holds the credentials lock until dropped (or the process exits).
+struct CredentialsLock {
+    _file: std::fs::File,
+}
 
 impl CredentialsLock {
+    #[cfg(unix)]
     fn acquire(data_dir: &Path) -> Result<Self> {
+        use std::os::unix::io::AsRawFd;
         let path = data_dir.join(CREDENTIALS_LOCK_FILE);
         let file = std::fs::OpenOptions::new()
             .create(true)
@@ -55,15 +59,58 @@ impl CredentialsLock {
             .truncate(false)
             .open(&path)
             .with_context(|| format!("open the credentials lock {}", path.display()))?;
-        file.lock()
-            .with_context(|| format!("lock the credentials file {}", path.display()))?;
-        Ok(Self(file))
+        loop {
+            // SAFETY: `file` owns a valid descriptor for this call.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+                return Ok(Self { _file: file });
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                return Err(error)
+                    .with_context(|| format!("lock the credentials file {}", path.display()));
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn acquire(data_dir: &Path) -> Result<Self> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let path = data_dir.join(CREDENTIALS_LOCK_FILE);
+        // Windows has no flock; an open that shares nothing is the same
+        // exclusion, released when the handle closes. Writers hold it for a
+        // file write, so a short wait covers any contention.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match std::fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .share_mode(0)
+                .open(&path)
+            {
+                Ok(file) => return Ok(Self { _file: file }),
+                Err(_) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("lock the credentials file {}", path.display()));
+                }
+            }
+        }
     }
 }
 
+#[cfg(unix)]
 impl Drop for CredentialsLock {
     fn drop(&mut self) {
-        let _ = self.0.unlock();
+        use std::os::unix::io::AsRawFd;
+        // Closing releases the lock too; unlocking first hands it over at once.
+        // SAFETY: the descriptor is still open here.
+        unsafe {
+            libc::flock(self._file.as_raw_fd(), libc::LOCK_UN);
+        }
     }
 }
 
@@ -209,7 +256,10 @@ mod tests {
         };
         // Unchanged: the refresh lands.
         assert!(refreshed.save_if_current(dir.path(), &started).unwrap());
-        assert_eq!(Credentials::load(dir.path()).unwrap(), Some(refreshed.clone()));
+        assert_eq!(
+            Credentials::load(dir.path()).unwrap(),
+            Some(refreshed.clone())
+        );
 
         // `reind logout` ran while a second refresh was in flight: the file
         // stays gone.

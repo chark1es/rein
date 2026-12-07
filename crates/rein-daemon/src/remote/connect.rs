@@ -1526,7 +1526,10 @@ mod tests {
             .await;
 
         let error = client.refresh().await.expect_err("the session changed");
-        assert!(error.downcast_ref::<SessionChanged>().is_some(), "{error:#}");
+        assert!(
+            error.downcast_ref::<SessionChanged>().is_some(),
+            "{error:#}"
+        );
         assert!(
             Credentials::load(dir.path()).expect("read").is_none(),
             "the logout stands"

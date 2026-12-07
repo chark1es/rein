@@ -1402,7 +1402,9 @@ async fn connect_once(
         Err(failure) => return (failure.into(), None),
     };
     client.reload_credentials();
-    let current = client.credentials().map(|credentials| credentials.identity());
+    let current = client
+        .credentials()
+        .map(|credentials| credentials.identity());
     if current.as_ref() != Some(session) {
         tracing::info!("the stored session changed during the dial; dropping that socket");
         return (
@@ -3188,8 +3190,7 @@ mod tests {
             if let Some(hook) = hook {
                 hook();
             }
-            let (daemon_end, relay_end) =
-                tokio::io::duplex(self.buffer.load(Ordering::SeqCst));
+            let (daemon_end, relay_end) = tokio::io::duplex(self.buffer.load(Ordering::SeqCst));
             let daemon = WebSocketStream::from_raw_socket(daemon_end, Role::Client, None).await;
             let relay = WebSocketStream::from_raw_socket(relay_end, Role::Server, None).await;
             let _ = self.servers.send(relay);
@@ -3771,7 +3772,10 @@ mod tests {
             device_id: "device-1".to_owned(),
         })
         .expect("json");
-        relay.send(Message::Text(revoked.into())).await.expect("send revoke");
+        relay
+            .send(Message::Text(revoked.into()))
+            .await
+            .expect("send revoke");
         let closed = tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 match relay.next().await {
@@ -3781,7 +3785,10 @@ mod tests {
             }
         })
         .await;
-        assert!(closed.is_ok(), "the socket does not stay up as if still signed in");
+        assert!(
+            closed.is_ok(),
+            "the socket does not stay up as if still signed in"
+        );
         tokio::time::sleep(Duration::from_millis(10)).await;
         assert_eq!(harness.status().state, RelayLinkState::SignedOut);
         assert!(
@@ -3805,7 +3812,10 @@ mod tests {
             device_id: "a-phone".to_owned(),
         })
         .expect("json");
-        relay.send(Message::Text(revoked.into())).await.expect("send revoke");
+        relay
+            .send(Message::Text(revoked.into()))
+            .await
+            .expect("send revoke");
         let relay = echo_pings(relay);
         tokio::time::sleep(Duration::from_secs(60)).await;
         assert_eq!(harness.status().state, RelayLinkState::Connected);
@@ -3822,7 +3832,9 @@ mod tests {
         // signs the computer in as account 2.
         let dir = harness.dir.path().to_path_buf();
         *dial.during_dial.lock().unwrap() = Some(Box::new(move || {
-            other_account(&dir).save(&dir).expect("save the new account");
+            other_account(&dir)
+                .save(&dir)
+                .expect("save the new account");
         }));
         let task = harness.start(Arc::clone(&dial));
         let mut stale = next_socket(&mut servers, Duration::from_secs(1)).await;
@@ -3952,7 +3964,10 @@ mod tests {
         assert_eq!(status.state, RelayLinkState::Connecting);
         assert_eq!(status.last_error, Some(RelayLinkError::Unreachable));
         assert!(status.next_retry_at.is_some());
-        assert_eq!(status.connect_url.as_deref(), Some("https://connect.invalid"));
+        assert_eq!(
+            status.connect_url.as_deref(),
+            Some("https://connect.invalid")
+        );
 
         // Signed out by connect: the URL is still there to sign in again.
         Credentials::remove(harness.dir.path()).expect("sign out");

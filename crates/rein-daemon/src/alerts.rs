@@ -2048,12 +2048,20 @@ mod tests {
         // titles must not go out over B's socket.
         let relay = FlakyRelay::down();
         let service = flaky_service(&relay).await;
-        assert!(!service.publish(&named("th_a"), AgentAlertState::Approval, Utc::now()).await);
+        assert!(
+            !service
+                .publish(&named("th_a"), AgentAlertState::Approval, Utc::now())
+                .await
+        );
         assert_eq!(service.held().await, 1);
 
         relay.switch_session(None);
         settle().await;
-        assert_eq!(service.held().await, 0, "a sign-out drops what the session held");
+        assert_eq!(
+            service.held().await,
+            0,
+            "a sign-out drops what the session held"
+        );
 
         relay.switch_session(Some(account("b")));
         relay.reconnect();
@@ -2069,10 +2077,17 @@ mod tests {
         relay.switch_session(Some(account("b")));
         relay.reconnect();
         settle().await;
-        assert!(relay.sent.lock().await.is_empty(), "B's socket carries none of A's alerts");
+        assert!(
+            relay.sent.lock().await.is_empty(),
+            "B's socket carries none of A's alerts"
+        );
         assert_eq!(service.held().await, 0);
         // B's own alerts still flow.
-        assert!(service.publish(&named("th_b"), AgentAlertState::Completed, Utc::now()).await);
+        assert!(
+            service
+                .publish(&named("th_b"), AgentAlertState::Completed, Utc::now())
+                .await
+        );
         assert_eq!(relay.sent_on.lock().await.clone(), vec![account("b")]);
     }
 
@@ -2081,7 +2096,9 @@ mod tests {
         let relay = FlakyRelay::down();
         relay.switch_session(None);
         let service = flaky_service(&relay).await;
-        service.publish(&named("th_a"), AgentAlertState::Failed, Utc::now()).await;
+        service
+            .publish(&named("th_a"), AgentAlertState::Failed, Utc::now())
+            .await;
         assert_eq!(service.held().await, 0);
     }
 
@@ -2089,7 +2106,9 @@ mod tests {
     async fn an_alert_held_on_a_full_queue_goes_out_without_a_reconnect() {
         let relay = FlakyRelay::down();
         let service = flaky_service(&relay).await;
-        service.publish(&named("th_a"), AgentAlertState::Input, Utc::now()).await;
+        service
+            .publish(&named("th_a"), AgentAlertState::Input, Utc::now())
+            .await;
         // The socket was attached all along; only the queue was full.
         relay.up.store(true, std::sync::atomic::Ordering::SeqCst);
         tokio::time::sleep(OUTBOX_RETRY + Duration::from_millis(1)).await;
@@ -2111,7 +2130,11 @@ mod tests {
         relay.reconnect();
         settle().await;
         let sent = relay.sent.lock().await.clone();
-        assert_eq!(sent.len(), 1, "a relay without its own freshness check gets no stale finish");
+        assert_eq!(
+            sent.len(),
+            1,
+            "a relay without its own freshness check gets no stale finish"
+        );
         assert_eq!(sent[0].thread_id.as_str(), "th_ask");
 
         // The window also counts from the alert's own time, as the relay does.
@@ -2206,7 +2229,9 @@ mod tests {
         ));
         service.set_enabled(true).await.expect("enable");
         let thread = named("th_a");
-        service.publish(&thread, AgentAlertState::Approval, Utc::now()).await;
+        service
+            .publish(&thread, AgentAlertState::Approval, Utc::now())
+            .await;
         inner.up.store(true, std::sync::atomic::Ordering::SeqCst);
 
         // The flush is mid-send for the held approval...
@@ -2221,12 +2246,19 @@ mod tests {
         let publishing = tokio::spawn({
             let service = Arc::clone(&service);
             let thread = thread.clone();
-            async move { service.publish(&thread, AgentAlertState::Approval, Utc::now()).await }
+            async move {
+                service
+                    .publish(&thread, AgentAlertState::Approval, Utc::now())
+                    .await
+            }
         });
         settle().await;
         relay.gate.notify_one();
         flushing.await.expect("flush");
-        assert!(!publishing.await.expect("publish"), "already sent by the flush");
+        assert!(
+            !publishing.await.expect("publish"),
+            "already sent by the flush"
+        );
         assert_eq!(inner.sent.lock().await.len(), 1);
     }
 }
