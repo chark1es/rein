@@ -4139,16 +4139,19 @@ mod tests {
                 .await
         });
         let mut seqs = Vec::new();
-        let answer = loop {
-            tokio::select! {
-                answer = &mut replay => break answer.expect("join").expect("subscribe"),
-                Some(Outbound::Text(text)) = rx.recv() => {
-                    if let Ok(ServerFrame::Event { seq, .. }) = serde_json::from_str(&text) {
-                        seqs.push(seq);
+        let answer = within("the subscribe", async {
+            loop {
+                tokio::select! {
+                    answer = &mut replay => break answer.expect("join").expect("subscribe"),
+                    Some(Outbound::Text(text)) = rx.recv() => {
+                        if let Ok(ServerFrame::Event { seq, .. }) = serde_json::from_str(&text) {
+                            seqs.push(seq);
+                        }
                     }
                 }
             }
-        };
+        })
+        .await;
         seqs.extend(queued_seqs(rx));
         (answer, seqs)
     }
@@ -4212,28 +4215,39 @@ mod tests {
             let connection = Arc::clone(&connection);
             async move { connection.subscribe_within(Some(0), true, limits).await }
         });
-        pause.head_fixed.notified().await;
+        within("the replay fixing its head", pause.head_fixed.notified()).await;
         pause.resume.notify_one();
 
-        // A turn appending while the replay streams into a queue nobody
-        // drains completes: were the lock held while streaming, this would
-        // wait for a replay that cannot finish until the queue is read.
-        let appended = manager
-            .append_wire_only(&thread_id, filler(&thread_id, 1, 8))
-            .await
-            .expect("append");
-
+        // Streaming has begun: its first frame is out, and the rest wait
+        // behind a queue nobody drains. An append now must finish; were the
+        // lock held while streaming, it would wait for a replay that cannot
+        // finish, and the guard fails the test instead of letting it hang.
         let mut seqs = Vec::new();
-        let answer = loop {
-            tokio::select! {
-                answer = &mut replay => break answer.expect("join").expect("subscribe"),
-                Some(Outbound::Text(text)) = rx.recv() => {
-                    if let Ok(ServerFrame::Event { seq, .. }) = serde_json::from_str(&text) {
-                        seqs.push(seq);
+        if let Some(Outbound::Text(text)) = within("the first replay frame", rx.recv()).await
+            && let Ok(ServerFrame::Event { seq, .. }) = serde_json::from_str(&text)
+        {
+            seqs.push(seq);
+        }
+        let appended = within(
+            "an append during the replay",
+            manager.append_wire_only(&thread_id, filler(&thread_id, 1, 8)),
+        )
+        .await
+        .expect("append");
+
+        let answer = within("the replay", async {
+            loop {
+                tokio::select! {
+                    answer = &mut replay => break answer.expect("join").expect("subscribe"),
+                    Some(Outbound::Text(text)) = rx.recv() => {
+                        if let Ok(ServerFrame::Event { seq, .. }) = serde_json::from_str(&text) {
+                            seqs.push(seq);
+                        }
                     }
                 }
             }
-        };
+        })
+        .await;
         seqs.extend(queued_seqs(&mut rx));
         let (head, snapshot) = boundary(&answer);
         assert!(!snapshot);
@@ -4355,20 +4369,36 @@ mod tests {
         ))
     }
 
+    /// A deadline only a regression reaches, so a broken test fails instead
+    /// of hanging. It is real time, far above any passing run: the clock
+    /// cannot be paused here, because the journal is SQLite on sqlx's own
+    /// worker thread and a paused clock auto-advances while the runtime waits
+    /// on it (checked: a 3 s virtual deadline fires during the fixture).
+    const HANG_GUARD: Duration = Duration::from_secs(30);
+
+    async fn within<T>(what: &str, future: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(HANG_GUARD, future)
+            .await
+            .unwrap_or_else(|_| panic!("{what} never finished"))
+    }
+
     /// Reads event frames until one carries `seq`.
     async fn frames_through(rx: &mut mpsc::Receiver<Outbound>, seq: u64) -> Vec<u64> {
-        let mut seqs = Vec::new();
-        while let Some(message) = rx.recv().await {
-            if let Outbound::Text(text) = message
-                && let Ok(ServerFrame::Event { seq: sent, .. }) = serde_json::from_str(&text)
-            {
-                seqs.push(sent);
-                if sent == seq {
-                    return seqs;
+        within("the expected frame", async {
+            let mut seqs = Vec::new();
+            while let Some(message) = rx.recv().await {
+                if let Outbound::Text(text) = message
+                    && let Ok(ServerFrame::Event { seq: sent, .. }) = serde_json::from_str(&text)
+                {
+                    seqs.push(sent);
+                    if sent == seq {
+                        return seqs;
+                    }
                 }
             }
-        }
-        panic!("the connection closed before frame {seq}");
+            panic!("the connection closed before frame {seq}");
+        })
+        .await
     }
 
     #[tokio::test]
@@ -4400,7 +4430,7 @@ mod tests {
             }
         });
         // The replay has fixed its head and holds the gate.
-        pause.head_fixed.notified().await;
+        within("the replay fixing its head", pause.head_fixed.notified()).await;
         let forwarder = journal_forwarder(subscription, &connection);
         let live = state
             .manager
@@ -4462,14 +4492,17 @@ mod tests {
             }
             // The forwarder takes all six off the channel into its backlog,
             // although it may not send them yet: the channel never fills.
-            taken.acquire_many(6).await.expect("permits").forget();
+            within("the forwarder taking a batch", taken.acquire_many(6))
+                .await
+                .expect("permits")
+                .forget();
         }
         assert!(rx.try_recv().is_err(), "a live row overtook the replay");
 
         drop(gate);
         let mut seqs = Vec::new();
         while seqs.len() < 30 {
-            match rx.recv().await.expect("frame") {
+            match within("a held frame", rx.recv()).await.expect("frame") {
                 Outbound::Text(text) => {
                     if let Ok(ServerFrame::Event { seq, .. }) = serde_json::from_str(&text) {
                         seqs.push(seq);
@@ -4502,7 +4535,11 @@ mod tests {
             async move { connection.subscribe_within(None, true, limits).await }
         });
         // The head is read; the connection is not live yet.
-        pause.head_fixed.notified().await;
+        within(
+            "the subscribe reading its head",
+            pause.head_fixed.notified(),
+        )
+        .await;
         let append = tokio::spawn({
             let manager = Arc::clone(&state.manager);
             let thread_id = thread_id.clone();
@@ -4518,8 +4555,13 @@ mod tests {
         assert!(!append.is_finished());
         pause.resume.notify_one();
 
-        let (head, _) = boundary(&subscribe.await.expect("join").expect("subscribe"));
-        let seq = append.await.expect("join");
+        let (head, _) = boundary(
+            &within("the subscribe", subscribe)
+                .await
+                .expect("join")
+                .expect("subscribe"),
+        );
+        let seq = within("the append", append).await.expect("join");
         assert!(seq > head);
         // Appended after the head, it reaches the client live, not skipped.
         assert_eq!(frames_through(&mut rx, seq).await.last(), Some(&seq));
@@ -4561,7 +4603,10 @@ mod tests {
                 })
                 .expect("send");
         }
-        taken.acquire_many(7).await.expect("permits").forget();
+        within("the forwarder taking seven rows", taken.acquire_many(7))
+            .await
+            .expect("permits")
+            .forget();
         assert!(!connection.overflowed.load(Ordering::Relaxed));
         // Two more pass the budget: the forwarder gives up with a resume hint.
         for seq in 8..=9_u64 {
@@ -4573,7 +4618,9 @@ mod tests {
                 })
                 .expect("send");
         }
-        forwarder.await.expect("the forwarder ends");
+        within("the forwarder giving up", forwarder)
+            .await
+            .expect("the forwarder ends");
         assert!(connection.overflowed.load(Ordering::Relaxed));
     }
 }
