@@ -2050,3 +2050,192 @@ describe("a network handoff without an online event (council r1)", () => {
     }
   });
 });
+
+describe("the newest evidence wins (ADR-092, council r2)", () => {
+  type Facts = Parameters<typeof diagnoseConnection>[0]["remote"];
+  const relayFacts = (next: Partial<NonNullable<Facts>> = {}): Facts => ({
+    viaRelay: true,
+    signedIn: true,
+    deviceRemoved: false,
+    hostOnline: null,
+    hostLastSeenAt: null,
+    relayReachable: true,
+    approvalPending: false,
+    ...next,
+  });
+  const closeWith = (transport: FakeTransport | undefined, kind: string, code = 1011) =>
+    transport?.handlers?.onClose({
+      code,
+      reason: kind,
+      wasClean: false,
+      error: { kind, params: {} },
+    } as Parameters<TransportHandlers["onClose"]>[0]);
+
+  it("lets each close's typed reason replace the one before, with no hello in between", async () => {
+    vi.useFakeTimers();
+    const random = vi.spyOn(Math, "random").mockReturnValue(0);
+    try {
+      // Only the first socket ever finishes a hello: every later attempt
+      // fails before one, so nothing clears the recorded reason but newer
+      // evidence.
+      let opened = 0;
+      const { client, transports } = harness(
+        () => (opened++ === 0 ? new FakeTransport() : new PendingTransport()),
+        { reconnect: { baseMs: 4_000, jitter: 0, maxAttempts: 4 } },
+      );
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      const diagnose = () =>
+        diagnoseConnection({
+          snapshot: client.getSnapshot(),
+          deviceOnline: true,
+          remote: relayFacts(),
+        });
+      closeWith(transports[0], "relayRestarting", 1012);
+      expect(diagnose()).toMatchObject({ reason: "relay_restarting" });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(transports.length).toBe(2);
+      closeWith(transports[1], "relayHostOffline");
+      expect(diagnose()).toMatchObject({ reason: "host_offline" });
+
+      // rein-connect unreachable, then back with the computer offline.
+      await vi.advanceTimersByTimeAsync(10_000);
+      closeWith(transports[2], "relayUnreachable");
+      expect(diagnose()).toMatchObject({ reason: "relay_unavailable" });
+      await vi.advanceTimersByTimeAsync(10_000);
+      closeWith(transports[3], "relayHostOffline");
+      expect(diagnose()).toMatchObject({ reason: "host_offline" });
+      client.stop();
+    } finally {
+      random.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps a specific reason from the same socket when its close only says it went", async () => {
+    vi.useFakeTimers();
+    try {
+      let opened = 0;
+      const { client, transports } = harness(
+        () => (opened++ === 0 ? new FakeTransport() : new PendingTransport()),
+        { reconnect: { baseMs: 4_000, jitter: 0, maxAttempts: 4 } },
+      );
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      transports[0]?.handlers?.onError({ kind: "relayHostDisabled" });
+      closeWith(transports[0], "allPathsClosed");
+      expect(client.getSnapshot().error).toMatchObject({ client: { kind: "relayHostDisabled" } });
+
+      // On the next socket (no hello), an older socket's reason is not
+      // evidence any more: its generic close replaces it.
+      await vi.advanceTimersByTimeAsync(250);
+      expect(transports.length).toBe(2);
+      closeWith(transports[1], "allPathsClosed");
+      expect(client.getSnapshot().error).toMatchObject({ client: { kind: "allPathsClosed" } });
+      client.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("ignores events from a socket that was already replaced", async () => {
+    vi.useFakeTimers();
+    const windowStub = new EventTarget();
+    Object.defineProperty(globalThis, "window", { value: windowStub, configurable: true });
+    try {
+      let opened = 0;
+      const { client, transports } = harness(
+        () => (opened++ === 0 ? new FakeTransport() : new PendingTransport()),
+        { reconnect: { baseMs: 60_000, jitter: 0, maxAttempts: 4 } },
+      );
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      const old = transports[0];
+      old?.drop();
+      windowStub.dispatchEvent(new Event("online"));
+      expect(transports.length).toBe(2);
+      const before = client.getSnapshot();
+      old?.handlers?.onError({ kind: "relayHostDisabled" });
+      old?.handlers?.onClose({ code: 4401, reason: "late", wasClean: false });
+      expect(client.getSnapshot().error).toBe(before.error);
+      expect(client.getSnapshot().status).toBe("degraded");
+      client.stop();
+    } finally {
+      Reflect.deleteProperty(globalThis, "window");
+      vi.useRealTimers();
+    }
+  });
+
+  it("drops a degraded transport's restart detail when it closes or recovers", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, transports } = harness(() => new FakeTransport(), {
+        reconnect: { baseMs: 4_000, jitter: 0, maxAttempts: 4 },
+      });
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      const status = (
+        transport: FakeTransport | undefined,
+        state: "online" | "degraded",
+        detail: string | null,
+      ) =>
+        transport?.handlers?.onTransportStatus?.({
+          session_id: "00",
+          state,
+          active: null,
+          candidates: [],
+          switched: false,
+          detail,
+          updated_at: "",
+        });
+      status(transports[0], "degraded", "relay_restarting");
+      const diagnose = () =>
+        diagnoseConnection({
+          snapshot: client.getSnapshot(),
+          deviceOnline: true,
+          remote: relayFacts({ relayReachable: null }),
+        });
+      expect(diagnose()).toMatchObject({ reason: "relay_restarting" });
+      // Recovers when the transport reports online again (P3's established
+      // relay-only session staying open through a restart).
+      status(transports[0], "online", null);
+      expect(client.getSnapshot()).toMatchObject({ status: "online", transportDetail: null });
+
+      status(transports[0], "degraded", "relay_restarting");
+      closeWith(transports[0], "relayUnreachable");
+      expect(client.getSnapshot().transportDetail).toBeNull();
+      expect(diagnose()).toMatchObject({ reason: "relay_unavailable" });
+      client.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("schedules no liveness checks while degraded, and resumes them on online", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, transports } = harness(() => new FakeTransport());
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      const status = (state: "online" | "degraded") =>
+        transports[0]?.handlers?.onTransportStatus?.({
+          session_id: "00",
+          state,
+          active: null,
+          candidates: [],
+          switched: false,
+          detail: null,
+          updated_at: "",
+        });
+      expect(vi.getTimerCount()).toBe(1);
+      status("degraded");
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(vi.getTimerCount()).toBe(0);
+      status("online");
+      expect(vi.getTimerCount()).toBe(1);
+      client.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

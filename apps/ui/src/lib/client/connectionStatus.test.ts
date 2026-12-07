@@ -176,6 +176,15 @@ describe("connection status model (ADR-092)", () => {
     ).toMatchObject({ reason: "relay_restarting" });
   });
 
+  it("counts a transport's restart detail only while it is degraded", () => {
+    expect(
+      diagnose({
+        remote: remote(),
+        snapshot: snapshot({ status: "offline", transportDetail: "relay_restarting" }),
+      }),
+    ).not.toMatchObject({ reason: "relay_restarting" });
+  });
+
   it("needs the person for sign-in, refused credentials, a switched-off host and old versions", () => {
     expect(diagnose({ remote: remote({ signedIn: false }) })).toMatchObject({
       reason: "signed_out",

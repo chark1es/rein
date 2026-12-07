@@ -569,6 +569,20 @@ const RELAY_RESTART_JITTER_MS = 3_000;
  * rein-connect: a client that stopped for a sign-out dials again.
  */
 export const CREDENTIALS_CHANGED_EVENT = "rein-credentials-changed";
+/**
+ * Close kinds that say only that the link went, not why. A close with one of
+ * these keeps a more specific reason the same socket reported before it
+ * closed; any other typed close replaces whatever was recorded (ADR-092:
+ * the newest evidence wins).
+ */
+const GENERIC_CLOSE_KINDS = new Set([
+  "closed",
+  "socketClosed",
+  "allPathsClosed",
+  "noSecurePath",
+  "noAnswer",
+  "transportFailed",
+]);
 /** Close kinds that retrying cannot fix until this device signs in again. */
 const CREDENTIAL_STOP_KINDS = new Set(["relaySignedOut"]);
 /** A DOM event the mobile shell dispatches when the app comes to the foreground. */
@@ -702,6 +716,14 @@ export class ReinClient {
   private readonly onWake = (): void => this.wake();
   /** A network change or an app resume: the paths may be gone, re-dial them. */
   private readonly onNetworkWake = (): void => this.wake({ redial: true });
+  /**
+   * Numbers each socket attempt. Events carry the number of the socket they
+   * came from, so one from a socket that was already replaced never
+   * overwrites what the current one says.
+   */
+  private socketSeq = 0;
+  /** The socket whose report the recorded error is, for the close rule. */
+  private errorSeq = 0;
   /** `navigator.connection`, while the client listens to its changes. */
   private networkInfo: EventTarget | null = null;
   /** The transport reported `degraded`: it is re-dialing within its grace. */
@@ -1058,8 +1080,12 @@ export class ReinClient {
     this.receivedChunk = null;
     this.attemptStartedAt = Date.now();
     if (this.snapshot.nextRetryAt != null) this.patchSnapshot({ nextRetryAt: null });
+    this.socketSeq += 1;
+    const seq = this.socketSeq;
+    const current = () => seq === this.socketSeq;
     const handlers: TransportHandlers = {
       onOpen: () => {
+        if (!current()) return;
         this.socketOpen = true;
         // Keep the delivered and acknowledged cursors across reconnects so
         // the subscribe replay resumes exactly where the previous socket
@@ -1068,11 +1094,21 @@ export class ReinClient {
         this.replayBuffer = [];
         void this.performHello();
       },
-      onMessage: (data) => this.handleMessage(data),
-      onBinary: (data) => this.handleBinary(data),
-      onClose: (frame) => this.handleClose(frame.code, frame.reason, frame.error),
-      onTransportStatus: (status) => this.handleTransportStatus(status),
+      onMessage: (data) => {
+        if (current()) this.handleMessage(data);
+      },
+      onBinary: (data) => {
+        if (current()) this.handleBinary(data);
+      },
+      onClose: (frame) => {
+        if (current()) this.handleClose(frame.code, frame.reason, frame.error);
+      },
+      onTransportStatus: (status) => {
+        if (current()) this.handleTransportStatus(status);
+      },
       onError: (failure) => {
+        if (!current()) return;
+        this.errorSeq = seq;
         this.patchSnapshot({ error: clientProto("internal", failure.kind, failure) });
       },
     };
@@ -1191,6 +1227,9 @@ export class ReinClient {
         this.setSnapshot({ status: "offline", error: proto, nextRetryAt: null });
         return;
       }
+      // An older socket's hello must not overwrite what a newer one reports.
+      if (this.transport !== transport) return;
+      this.errorSeq = this.socketSeq;
       this.patchSnapshot({
         error: proto ?? clientProto("internal", "helloFailed"),
       });
@@ -1215,12 +1254,13 @@ export class ReinClient {
     // the status model; it can change while the state stays degraded.
     const detail = degraded ? (status.detail ?? null) : null;
     if (degraded === this.transportDegraded) {
-      if (degraded && this.handshaken) this.patchSnapshot({ transportDetail: detail });
+      if (this.handshaken) this.patchSnapshot({ transportDetail: detail });
       return;
     }
     this.transportDegraded = degraded;
     if (!this.handshaken) return;
     if (degraded) {
+      this.stopLiveness();
       this.setSnapshot({
         status: "degraded",
         latencyMs: null,
@@ -1238,6 +1278,8 @@ export class ReinClient {
         transportDetail: null,
       });
       this.scheduleLiveness();
+    } else {
+      this.patchSnapshot({ transportDetail: null });
     }
   }
 
@@ -1499,14 +1541,19 @@ export class ReinClient {
       this.attempt = this.attemptBeforeOnline;
     }
     this.onlineAt = null;
+    // The newest evidence wins: a close that says why replaces the recorded
+    // reason, unless it only says the link went (a generic kind) and this
+    // same socket already said more. A degraded transport's detail ends with
+    // it.
+    const sameSocket = this.errorSeq === this.socketSeq && this.snapshot.error !== null;
+    const replaceError =
+      source !== undefined && !(GENERIC_CLOSE_KINDS.has(source.kind) && sameSocket);
+    if (replaceError) this.errorSeq = this.socketSeq;
     this.patchSnapshot({
       lastClose: { code, reason },
       downSince: this.snapshot.downSince ?? Date.now(),
-      // A transport that knows why it closed names it; keep that as the
-      // reason shown while reconnecting, unless an earlier error says more.
-      ...(source && !this.snapshot.error
-        ? { error: clientProto("internal", source.kind, source) }
-        : {}),
+      transportDetail: null,
+      ...(replaceError ? { error: clientProto("internal", source.kind, source) } : {}),
     });
     // Frames held for this socket's subscribe die with it: the next socket
     // asks from the delivered/acknowledged cursor again, so the daemon replays
@@ -1741,6 +1788,10 @@ export class ReinClient {
     if (this.livenessTimer) clearTimeout(this.livenessTimer);
     this.livenessTimer = null;
     if (!this.socketOpen || !this.handshaken || this.stopped) return;
+    // A degraded transport is re-dialing inside its resume grace (ADR-091);
+    // liveness has nothing to do until it reports online again, which
+    // restarts it, or closes.
+    if (this.transportDegraded) return;
     const idle = Date.now() - this.lastInboundAt;
     const delay =
       idle < IDLE_PROBE_MS

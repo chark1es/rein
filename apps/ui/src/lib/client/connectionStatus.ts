@@ -139,7 +139,10 @@ function presenceIsCurrent(remote: RemoteConnectionFacts | null): boolean {
 function mentionsRestart(snapshot: ConnectionSnapshot): boolean {
   if (snapshot.lastClose?.code === RELAY_RESTART_CLOSE) return true;
   if (errorKind(snapshot.error) === "relayRestarting") return true;
-  if (snapshot.transportDetail === "relay_restarting") return true;
+  // A transport's detail counts only while it is actually degraded.
+  if (snapshot.status === "degraded" && snapshot.transportDetail === "relay_restarting") {
+    return true;
+  }
   const texts = [snapshot.lastClose?.reason, snapshot.error?.message];
   return texts.some((text) => typeof text === "string" && text.includes("relay_restarting"));
 }
