@@ -1624,6 +1624,26 @@ async fn serve_socket(
                             client.mark_refused(&session, None);
                             break LinkEnd::SignedOut;
                         }
+                        let event = match event {
+                            RelayServerEvent::Snapshot { .. }
+                            | RelayServerEvent::DevicePaired { .. }
+                            | RelayServerEvent::DeviceRevoked { .. } => {
+                                // Only the session the grants belong to may
+                                // change them, for the whole change: a sign-in
+                                // that committed meanwhile already dropped this
+                                // account's devices (ADR-097).
+                                let applied = registry.as_owner(&session, || {
+                                    apply_device_event(service, registry, event);
+                                });
+                                if applied.is_none() {
+                                    tracing::info!(
+                                        "ignoring devices from a rein-connect session this computer left"
+                                    );
+                                }
+                                continue;
+                            }
+                            event => event,
+                        };
                         if let Err(error) = handle_event(
                             event, state, service, client, registry, &connections, &out_tx, &guests,
                         )
@@ -1815,26 +1835,9 @@ async fn handle_event(
             // addressed back to the daemon has nothing to act on.
             RelayFrameKind::GuestHttpAdmit | RelayFrameKind::Hello => {}
         },
-        RelayServerEvent::Snapshot { devices, .. } => {
-            apply_snapshot(service, registry, &devices);
-            registry.topology().notify_one();
-        }
-        RelayServerEvent::DevicePaired { device, .. } => {
-            register_device(service, registry, &device);
-            registry.topology().notify_one();
-        }
-        RelayServerEvent::DeviceRevoked { device_id, .. } => {
-            let before = registry.grants_before(registry.key_for_device(&device_id));
-            let (key, persisted) = registry.remove(&device_id);
-            if key.is_some() {
-                super::settle_grants(service, registry, before);
-                tracing::info!(device = %device_id, "revoked a paired device");
-            }
-            if let Err(error) = persisted {
-                tracing::warn!(device = %device_id, %error, "the device revocation could not be saved");
-            }
-            registry.topology().notify_one();
-        }
+        event @ (RelayServerEvent::Snapshot { .. }
+        | RelayServerEvent::DevicePaired { .. }
+        | RelayServerEvent::DeviceRevoked { .. }) => apply_device_event(service, registry, event),
         RelayServerEvent::Presence { presence } => {
             registry.topology().notify_one();
             tracing::debug!(
@@ -1873,6 +1876,33 @@ async fn handle_event(
         }
     }
     Ok(())
+}
+
+/// Applies a change to the devices that may reach this machine: a snapshot,
+/// a pairing or a revocation. The socket loop runs it only while its session
+/// owns the connect grants ([`DeviceRegistry::as_owner`]).
+fn apply_device_event(service: &SecureService, registry: &DeviceRegistry, event: RelayServerEvent) {
+    match event {
+        RelayServerEvent::Snapshot { devices, .. } => {
+            apply_snapshot(service, registry, &devices);
+        }
+        RelayServerEvent::DevicePaired { device, .. } => {
+            register_device(service, registry, &device);
+        }
+        RelayServerEvent::DeviceRevoked { device_id, .. } => {
+            let before = registry.grants_before(registry.key_for_device(&device_id));
+            let (key, persisted) = registry.remove(&device_id);
+            if key.is_some() {
+                super::settle_grants(service, registry, before);
+                tracing::info!(device = %device_id, "revoked a paired device");
+            }
+            if let Err(error) = persisted {
+                tracing::warn!(device = %device_id, %error, "the device revocation could not be saved");
+            }
+        }
+        _ => return,
+    }
+    registry.topology().notify_one();
 }
 
 /// Handles the relay frames that must never wait on the relay loop's own queue.
@@ -3535,13 +3565,15 @@ mod tests {
                     rein_transport::keys::DeviceIdentity::generate().expect("identity"),
                 ),
             ));
+            let registry = Arc::new(DeviceRegistry::in_memory());
+            crate::remote::follow_connect_owner(&client, &registry, Some(Arc::clone(&service)));
             tokio::time::pause();
             Self {
                 context: Arc::new(RelayContext {
                     state,
                     service,
                     client,
-                    registry: Arc::new(DeviceRegistry::in_memory()),
+                    registry,
                     dialer: Arc::new(RelayDialer::new()),
                 }),
                 dir,
@@ -4039,6 +4071,138 @@ mod tests {
             device_id: "device-2".to_owned(),
             ..session(dir, 9)
         }
+    }
+
+    /// Waits (in virtual time) until `check` holds.
+    async fn until(what: &str, check: impl Fn() -> bool) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !check() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{what} did not happen"));
+    }
+
+    fn snapshot_message(devices: Vec<ConnectDevice>) -> Message {
+        Message::Text(
+            serde_json::to_string(&RelayServerEvent::Snapshot {
+                machine_id: "machine-1".to_owned(),
+                devices,
+            })
+            .expect("json")
+            .into(),
+        )
+    }
+
+    /// Whether `key` may make a request that needs `scope` over the LAN.
+    fn lan_allows(registry: &DeviceRegistry, key: [u8; KEY_LEN], scope: PairScope) -> bool {
+        crate::remote::authorize_scope(registry, &SessionOrigin::secure(key), scope).is_ok()
+    }
+
+    /// The computer switches from account A to account B while B's relay
+    /// cannot be reached. A's phone loses access the moment the switch
+    /// commits, over the LAN too, and a late list from A's old socket cannot
+    /// bring it back. A phone paired directly keeps working throughout.
+    #[tokio::test]
+    async fn switching_the_account_drops_the_previous_accounts_devices_at_once() {
+        let harness = Harness::new(true).await;
+        let context = &harness.context;
+        let (registry, service) = (&context.registry, &context.service);
+        let direct = [21u8; KEY_LEN];
+        registry
+            .insert_direct(direct, PairScope::DEFAULT.to_vec())
+            .expect("persist");
+        service.allow(direct);
+        let a_phone = [22u8; KEY_LEN];
+        let a = context.client.credentials().expect("signed in").identity();
+
+        // A's relay answers once; every later dial (B's relay) fails.
+        let mut script = vec![None];
+        script.extend((0..50).map(|_| Some(DialFailure::failed(RelayLinkError::Unreachable))));
+        let (dial, mut servers) = FakeDial::new(script);
+        let task = harness.start(Arc::clone(&dial));
+        let mut relay = next_socket(&mut servers, Duration::from_secs(1)).await;
+        read_hello(&mut relay).await;
+        relay
+            .send(snapshot_message(vec![trusted("a-phone", 22)]))
+            .await
+            .expect("send A's list");
+        until("A's phone admitted", || {
+            registry.authorization(&a_phone).is_some()
+        })
+        .await;
+        assert!(lan_allows(registry, a_phone, PairScope::Terminal));
+
+        // The switch to B commits.
+        let b = other_account(harness.dir.path());
+        let b_identity = b.identity();
+        context
+            .client
+            .commit_device_grant(super::super::connect::ApprovedGrant::for_tests(b), None)
+            .expect("commit B");
+        assert!(registry.authorization(&a_phone).is_none());
+        assert!(!service.is_allowed(&a_phone));
+        assert!(!lan_allows(registry, a_phone, PairScope::View));
+        assert!(lan_allows(registry, direct, PairScope::Terminal));
+        assert!(service.is_allowed(&direct));
+
+        // A late list from A's old socket is not applied, however it lands.
+        let _ = relay
+            .send(snapshot_message(vec![trusted("a-phone", 22)]))
+            .await;
+        assert!(registry.as_owner(&a, || ()).is_none());
+        assert!(registry.as_owner(&b_identity, || ()).is_some());
+
+        // B's relay stays unreachable for a while; nothing changes.
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        assert!(dial.dials() > 1, "the connector tried B's relay");
+        assert!(registry.authorization(&a_phone).is_none());
+        assert!(!service.is_allowed(&a_phone));
+        assert!(lan_allows(registry, direct, PairScope::Terminal));
+        task.abort();
+    }
+
+    /// `reind logout` (picked up from disk) and a session rein-connect
+    /// refuses each drop the account's devices; signing in again lets the
+    /// relay list them again.
+    #[tokio::test]
+    async fn signing_out_or_a_refused_session_drops_the_accounts_devices() {
+        let harness = Harness::new(true).await;
+        let context = &harness.context;
+        let (registry, service) = (&context.registry, &context.service);
+        let phone = [23u8; KEY_LEN];
+        let a = context.client.credentials().expect("signed in").identity();
+        let list = || {
+            registry
+                .as_owner(&a, || {
+                    apply_snapshot(service, registry, &[trusted("a-phone", 23)]);
+                })
+                .is_some()
+        };
+        assert!(list());
+        assert!(service.is_allowed(&phone));
+
+        // `reind logout` in another process, picked up by this one.
+        Credentials::remove(harness.dir.path()).expect("logout");
+        assert!(context.client.reload_credentials());
+        assert!(registry.authorization(&phone).is_none());
+        assert!(!service.is_allowed(&phone));
+        assert!(!list(), "nothing applies while signed out");
+
+        // Signed in again to the same computer entry: its list applies.
+        session(harness.dir.path(), 1)
+            .save(harness.dir.path())
+            .expect("sign in");
+        assert!(context.client.reload_credentials());
+        assert!(list());
+        assert!(service.is_allowed(&phone));
+
+        // rein-connect refuses the session.
+        context.client.mark_refused(&a, None);
+        assert!(registry.authorization(&phone).is_none());
+        assert!(!service.is_allowed(&phone));
+        assert!(!list());
     }
 
     #[tokio::test]

@@ -22,8 +22,8 @@ use rein_transport::keys::KEY_LEN;
 
 pub use audit::{AuditRecord, RemoteAudit};
 pub use connect::{
-    ConnectClient, ConnectStatusError, DeviceGrantSummary, GrantFailure, LoginOutcome, ProofKey,
-    SessionChanged, SessionRefused,
+    ConnectClient, ConnectStatusError, DeviceGrantSummary, GrantFailure, IdentityObserver,
+    LoginOutcome, ProofKey, SessionChanged, SessionRefused,
 };
 pub use credentials::{Credentials, SessionIdentity};
 pub use network::{advertised_addresses, local_ipv4};
@@ -80,6 +80,36 @@ pub fn settle_grants(
             }
         }
     }
+}
+
+/// Makes `devices` follow the session `client` holds (ADR-097).
+///
+/// The session the daemon starts with owns the connect grants it loaded.
+/// From then on, the moment the client holds another session (a sign-in
+/// committing, a `reind login` or `reind logout` picked up, a sign-out, a
+/// session rein-connect refused), the previous session's devices leave the
+/// registry and the transport, and their live sessions end. Direct pairings
+/// stay, with their sessions.
+pub fn follow_connect_owner(
+    client: &ConnectClient,
+    devices: &std::sync::Arc<DeviceRegistry>,
+    service: Option<std::sync::Arc<rein_transport::server::SecureService>>,
+) {
+    devices.init_connect_owner(client.credentials().map(|stored| stored.identity()));
+    let devices = std::sync::Arc::clone(devices);
+    client.observe_identity(std::sync::Arc::new(move |owner| {
+        let before = devices.set_connect_owner(owner);
+        if before.is_empty() {
+            return;
+        }
+        tracing::info!(
+            devices = before.len(),
+            "this computer's rein-connect session changed; the previous account's devices can no longer reach it"
+        );
+        if let Some(service) = &service {
+            settle_grants(service, &devices, before);
+        }
+    }));
 }
 
 /// Which physical path a daemon session arrived on.

@@ -270,6 +270,9 @@ pub struct DeviceRegistry {
     /// have changed (snapshot, presence, pairing, revocation), so the peer
     /// directory refreshes on a push instead of polling connect.
     topology: tokio::sync::Notify,
+    /// The rein-connect session whose devices the connect grants are
+    /// (ADR-097). Taken before `entries` whenever both are held.
+    owner: Mutex<Option<super::SessionIdentity>>,
     /// Test-only failure injection for the durable write.
     #[cfg(test)]
     fail_persist: std::sync::atomic::AtomicBool,
@@ -318,6 +321,7 @@ impl DeviceRegistry {
             pending_direct: Mutex::new(None),
             confirmations: Mutex::new(Vec::new()),
             topology: tokio::sync::Notify::new(),
+            owner: Mutex::new(None),
             #[cfg(test)]
             fail_persist: std::sync::atomic::AtomicBool::new(false),
         };
@@ -838,6 +842,72 @@ impl DeviceRegistry {
             })
             .map(|(key, _)| *key)
             .collect()
+    }
+
+    fn owner(&self) -> std::sync::MutexGuard<'_, Option<super::SessionIdentity>> {
+        self.owner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Records the session the daemon starts with as the owner of the
+    /// connect grants, without touching them: they load unverified, and only
+    /// that session's first snapshot admits them.
+    pub fn init_connect_owner(&self, owner: Option<super::SessionIdentity>) {
+        *self.owner() = owner;
+    }
+
+    /// Makes `owner` the session the connect grants belong to (ADR-097).
+    ///
+    /// When it is a different session (another account or relay, a new
+    /// enrolment, a sign-out, a session rein-connect refused), every connect
+    /// grant leaves at once, persisted: the old account's devices must not
+    /// reach this computer, over the relay or the LAN, while the new session
+    /// has not listed its own yet (its relay may be unreachable). Direct
+    /// pairings stay. Returns what the dropped keys could do, for
+    /// [`super::settle_grants`].
+    pub fn set_connect_owner(&self, owner: Option<super::SessionIdentity>) -> super::GrantsBefore {
+        let mut current = self.owner();
+        if *current == owner {
+            return Vec::new();
+        }
+        *current = owner;
+        let keys = self.connect_client_keys();
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        let before = self.grants_before(keys.iter().copied());
+        let (gone, persisted) = self.mutate(false, |entries| {
+            let mut gone = Vec::new();
+            for key in &keys {
+                let kept = entries.get_mut(key).is_some_and(Entry::drop_connect_grant);
+                if !kept && entries.remove(key).is_some() {
+                    gone.push(*key);
+                }
+            }
+            gone
+        });
+        if let Err(error) = persisted {
+            if !gone.is_empty() {
+                self.remember_revocations(&gone);
+            }
+            tracing::warn!(%error, devices = keys.len(), "dropping the previous session's devices could not be saved");
+        }
+        before
+    }
+
+    /// Runs `apply` (a change from a relay socket) only while `session` is
+    /// still the session the connect grants belong to, and holds that for
+    /// the whole change: a socket of a session this computer already left
+    /// can never bring its account's devices back. `None` means it was not
+    /// run.
+    pub fn as_owner<R>(
+        &self,
+        session: &super::SessionIdentity,
+        apply: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let current = self.owner();
+        (current.as_ref() == Some(session)).then(apply)
     }
 
     /// The connect device id owning `key`, for audit attribution.

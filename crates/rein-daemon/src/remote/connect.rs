@@ -209,6 +209,21 @@ pub struct ApprovedGrant {
     outcome: LoginOutcome,
 }
 
+#[cfg(test)]
+impl ApprovedGrant {
+    /// An approved grant for `credentials`, as a finished poll returns it.
+    pub(crate) fn for_tests(credentials: Credentials) -> Self {
+        Self {
+            outcome: LoginOutcome {
+                email: None,
+                device_id: credentials.device_id.clone(),
+                machine_id: credentials.machine_id.clone(),
+            },
+            credentials,
+        }
+    }
+}
+
 /// What a person needs to finish a started grant.
 fn grant_summary(start: DeviceGrantStartResponse) -> (String, DeviceGrantSummary) {
     (
@@ -389,7 +404,14 @@ pub struct ConnectClient {
     /// with it fail at once instead of reaching connect; a new sign-in has a
     /// new refresh token and clears this by not matching.
     refused: RwLock<Option<(super::SessionIdentity, String)>>,
+    /// Told the session this client holds whenever it changes; see
+    /// [`Self::observe_identity`].
+    identity_observer: RwLock<Option<IdentityObserver>>,
 }
+
+/// Told the session a [`ConnectClient`] now holds (`None` when it holds
+/// none, or holds one rein-connect refused).
+pub type IdentityObserver = std::sync::Arc<dyn Fn(Option<super::SessionIdentity>) + Send + Sync>;
 
 impl std::fmt::Debug for ConnectClient {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -429,7 +451,31 @@ impl ConnectClient {
             connect_url: RwLock::new(connect_url),
             refreshing: tokio::sync::Mutex::new(()),
             refused: RwLock::new(None),
+            identity_observer: RwLock::new(None),
         })
+    }
+
+    /// Has `observer` told, at the moment it changes, which session this
+    /// client holds: a sign-in committing, a `reind login` or `reind logout`
+    /// this client picks up, a sign-out, or a session rein-connect refused
+    /// (ADR-097). It runs while the change is being made, so nothing can use
+    /// the new session before the observer has seen it.
+    pub fn observe_identity(&self, observer: IdentityObserver) {
+        *self
+            .identity_observer
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(observer);
+    }
+
+    fn announce(&self, identity: Option<super::SessionIdentity>) {
+        let observer = self
+            .identity_observer
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(observer) = observer {
+            observer(identity);
+        }
     }
 
     /// Records that rein-connect refused the stored session (an invalid
@@ -456,6 +502,8 @@ impl ConnectClient {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) =
             Some((current.identity(), current.refresh_token));
+        // A refused session owns nothing on this computer any more.
+        self.announce(None);
     }
 
     /// Whether the stored session is the one connect refused.
@@ -543,7 +591,9 @@ impl ConnectClient {
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) =
                 Some(credentials.connect_url.clone());
         }
+        let identity = stored.as_ref().map(Credentials::identity);
         *current = stored;
+        self.announce(identity);
         true
     }
 
@@ -899,10 +949,16 @@ impl ConnectClient {
         if let Some(key) = candidate {
             self.proof_key.adopt(key);
         }
-        *self
+        let mut held = self
             .credentials
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(credentials);
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let identity = credentials.identity();
+        *held = Some(credentials);
+        // The commit point of a sign-in (ADR-096) is also where the previous
+        // session's devices leave (ADR-097).
+        self.announce(Some(identity));
+        drop(held);
         Ok(outcome)
     }
 
@@ -1005,10 +1061,14 @@ impl ConnectClient {
             let dir = self.data_dir.clone();
             blocking(move || Credentials::remove(&dir)).await?;
         }
-        *self
-            .credentials
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        {
+            let mut held = self
+                .credentials
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *held = None;
+            self.announce(None);
+        }
         // A revoked or expired session already means the goal state; only a
         // transport failure is worth reporting.
         match result {
