@@ -167,10 +167,12 @@ function locate(input: ConnectionInput): { reason: ConnectionReason; hop: Connec
   if ((kind !== null && SIGNED_OUT_KINDS.has(kind)) || reason === "signed_out") {
     return { reason: "signed_out", hop: "relay" };
   }
+  // A typed kind says more than the bare code it travels with: a switched-off
+  // computer refuses with 4403 / `forbidden` but is not a refused credential.
+  if (kind === "relayHostDisabled") return { reason: "host_disabled", hop: "host" };
   if ((kind !== null && AUTH_KINDS.has(kind)) || code === "unauthorized" || code === "forbidden") {
     return { reason: "auth_expired", hop: "host" };
   }
-  if (kind === "relayHostDisabled") return { reason: "host_disabled", hop: "host" };
   if (remote?.approvalPending) return { reason: "approval_pending", hop: "host" };
 
   // The first handshake is shown by the skeleton screens until something

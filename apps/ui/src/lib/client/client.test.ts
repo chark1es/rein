@@ -2366,3 +2366,34 @@ describe("expiries back to back (council r3)", () => {
     }
   });
 });
+
+describe("a switched-off computer's refusal (council r3)", () => {
+  it("keeps the typed reason of a 4403 close instead of reading it as a refused device", async () => {
+    const { client, transports } = harness();
+    client.start();
+    await settle();
+    transports[0]?.handlers?.onClose({
+      code: 4403,
+      reason: "host disabled",
+      wasClean: false,
+      error: { kind: "relayHostDisabled" },
+    });
+    const snapshot = client.getSnapshot();
+    expect(snapshot).toMatchObject({
+      status: "offline",
+      error: { code: "forbidden", client: { kind: "relayHostDisabled" } },
+    });
+    expect(diagnoseConnection({ snapshot, deviceOnline: true, remote: null })).toMatchObject({
+      reason: "host_disabled",
+      severity: "blocked",
+    });
+    // A bare 4403 is still a refused device.
+    const bare = harness();
+    bare.client.start();
+    await settle();
+    bare.transports[0]?.drop(4403, "forbidden");
+    expect(
+      diagnoseConnection({ snapshot: bare.client.getSnapshot(), deviceOnline: true, remote: null }),
+    ).toMatchObject({ reason: "auth_expired" });
+  });
+});

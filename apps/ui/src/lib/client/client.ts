@@ -1598,12 +1598,16 @@ export class ReinClient {
     const fatal = FATAL_CLOSE_CODES.get(code);
     if (fatal) {
       this.fatal = true;
-      this.settleHandshakeWaiters(new ReinRequestError(clientProto(fatal.code, fatal.kind)));
-      this.setSnapshot({
-        status: "offline",
-        error: clientProto(fatal.code, fatal.kind),
-        nextRetryAt: null,
-      });
+      // A typed close that names its own reason (a switched-off computer
+      // closes 4403 with `relayHostDisabled`) keeps it; only a close that
+      // says nothing more is worded from its code.
+      const typed = source && !GENERIC_CLOSE_KINDS.has(source.kind) ? source : null;
+      const error = typed
+        ? clientProto(fatal.code, typed.kind, typed)
+        : clientProto(fatal.code, fatal.kind);
+      this.errorSeq = this.socketSeq;
+      this.settleHandshakeWaiters(new ReinRequestError(error));
+      this.setSnapshot({ status: "offline", error, nextRetryAt: null });
       return;
     }
 

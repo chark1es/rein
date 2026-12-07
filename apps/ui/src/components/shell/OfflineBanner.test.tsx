@@ -330,6 +330,17 @@ describe("connection banner (ADR-092)", () => {
     expect(screen.getByRole("button", { name: "Retry now" })).toBeTruthy();
   });
 
+  it("words a 4403 from a switched-off computer as switched off, with Open settings", () => {
+    connection({
+      status: "offline",
+      error: clientProto("forbidden", "relayHostDisabled"),
+      lastClose: { code: 4403, reason: "host disabled" },
+    });
+    render(<OfflineBanner />);
+    expect(text()).toBe("atlas is switched off");
+    expect(screen.getByRole("button", { name: "Open settings" })).toBeTruthy();
+  });
+
   it("says nothing while online, during a first connect, or with no computer", () => {
     connection({ status: "online", downSince: null });
     const { rerender } = render(<OfflineBanner />);
