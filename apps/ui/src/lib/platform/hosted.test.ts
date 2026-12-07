@@ -143,3 +143,71 @@ describe("which relay the hosted app takes (ADR-098)", () => {
     }
   });
 });
+
+describe("hosted app: direct pairings and daemon tokens it can open (ADR-098)", () => {
+  const key = (seed: number) => String(seed).repeat(64).slice(0, 64);
+  const uri = (endpoint: string) =>
+    `rein://pair?e=${encodeURIComponent(endpoint)}&d=${key(1)}&p=${key(2)}`;
+
+  it("takes only an endpoint the page dials as wss:", async () => {
+    const { hostedRefusesPairing } = await import("./hosted");
+    browserTab();
+    vi.stubEnv("VITE_REIN_WEB_HOSTED", "1");
+    for (const endpoint of ["wss://atlas.example", "https://atlas.example:8443", "WSS://atlas"]) {
+      expect(hostedRefusesPairing(uri(endpoint)), endpoint).toBe(false);
+    }
+    for (const endpoint of [
+      "ws://192.168.1.20:47801",
+      "ws://127.0.0.1:47801",
+      "http://atlas.example",
+      "atlas.example:47801",
+      "ftp://atlas.example",
+    ]) {
+      expect(hostedRefusesPairing(uri(endpoint)), endpoint).toBe(true);
+    }
+    // The decoder keeps the last `e`; so does the gate.
+    expect(hostedRefusesPairing(`${uri("wss://a.example")}&e=ws%3A%2F%2Fb`)).toBe(true);
+    for (const odd of ["", "rein://pair", "rein://pair?d=00&p=00", "rein://pair?e=%E0%A4%A"]) {
+      expect(() => hostedRefusesPairing(odd)).not.toThrow();
+      expect(hostedRefusesPairing(odd), odd).toBe(true);
+    }
+  });
+
+  it("drops a saved pairing only when no path it has can be opened", async () => {
+    const { hostedRefusesSavedPairing } = await import("./hosted");
+    browserTab();
+    vi.stubEnv("VITE_REIN_WEB_HOSTED", "1");
+    const saved = (endpoint: string, relay: string | null) => JSON.stringify({ endpoint, relay });
+    expect(hostedRefusesSavedPairing(saved("ws://10.0.0.2:47801", null))).toBe(true);
+    expect(hostedRefusesSavedPairing(saved("10.0.0.2:47801", "10.0.0.3:443"))).toBe(true);
+    expect(hostedRefusesSavedPairing(saved("ws://10.0.0.2:47801", "wss://relay.example"))).toBe(
+      false,
+    );
+    expect(hostedRefusesSavedPairing(saved("wss://atlas.example", null))).toBe(false);
+    expect(hostedRefusesSavedPairing("not json")).toBe(false);
+    expect(hostedRefusesSavedPairing("null")).toBe(false);
+  });
+
+  it("takes a daemon token only for a wss: daemon", async () => {
+    const { hostedRefusesDaemon } = await import("./hosted");
+    browserTab();
+    vi.stubEnv("VITE_REIN_WEB_HOSTED", "1");
+    expect(hostedRefusesDaemon(null)).toBe(true);
+    expect(hostedRefusesDaemon("ws://127.0.0.1:47800/ws")).toBe(true);
+    expect(hostedRefusesDaemon("garbage")).toBe(true);
+    expect(hostedRefusesDaemon("wss://atlas.example/ws")).toBe(false);
+  });
+
+  it("refuses nothing outside the hosted app", async () => {
+    const { hostedRefusesDaemon, hostedRefusesPairing, hostedRefusesSavedPairing } = await import(
+      "./hosted"
+    );
+    browserTab();
+    expect(hostedRefusesPairing(uri("ws://192.168.1.20:47801"))).toBe(false);
+    expect(hostedRefusesPairing("")).toBe(false);
+    expect(hostedRefusesSavedPairing(JSON.stringify({ endpoint: "ws://x", relay: null }))).toBe(
+      false,
+    );
+    expect(hostedRefusesDaemon(null)).toBe(false);
+  });
+});

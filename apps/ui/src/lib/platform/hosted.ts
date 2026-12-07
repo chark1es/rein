@@ -92,3 +92,84 @@ export function hostedPageCannotOpen(socketUrl: string): boolean {
   }
   return url.protocol === "ws:";
 }
+
+/**
+ * Whether the hosted app could open a socket to a direct endpoint written as
+ * a pairing carries it (`host:port`, `ws(s)://…` or `http(s)://…`): only an
+ * endpoint the transport dials as `wss:` (ADR-098). Mirrors the scheme
+ * choice of `normalizeSecureUrl`, which treats a bare `host:port` as `ws:`.
+ */
+function opensFromHostedPage(endpoint: string): boolean {
+  const scheme = /^([a-z][a-z0-9+.-]*):\/\//i.exec(endpoint.trim())?.[1]?.toLowerCase();
+  return scheme === "wss" || scheme === "https";
+}
+
+/** The `e` endpoint of a direct `rein://pair?e=&d=&p=` URI, or null. */
+function pairingEndpoint(uri: string): string | null {
+  const query = uri.trim().split("?").slice(1).join("?");
+  let endpoint: string | null = null;
+  for (const field of query.split("&")) {
+    const split = field.indexOf("=");
+    if (split < 0 || field.slice(0, split) !== "e") continue;
+    try {
+      // The decoder keeps the last `e`; so does this.
+      endpoint = decodeURIComponent(field.slice(split + 1));
+    } catch {
+      return null;
+    }
+  }
+  return endpoint;
+}
+
+/**
+ * Whether the hosted app refuses a direct pairing URI before it is stored or
+ * selected: true when the endpoint the browser would dial is not `wss:`
+ * (every plain `ws://` socket, loopback included, and a bare `host:port`),
+ * or when the URI names no endpoint at all. The relay's `connect-src 'self'
+ * wss:` would block that socket, and the pairing has no other path the
+ * browser dials. False for every other build. Never throws.
+ */
+export function hostedRefusesPairing(uri: string): boolean {
+  if (typeof window === "undefined" || !isHostedWeb()) return false;
+  const endpoint = pairingEndpoint(uri);
+  return endpoint === null || !opensFromHostedPage(endpoint);
+}
+
+/**
+ * Whether the hosted app drops a direct pairing it saved (a pending pairing
+ * or a pin, as JSON with `endpoint` and `relay`): true when neither its
+ * direct endpoint nor its relay standby is a socket the page can open, so
+ * keeping it would only select a computer it can never reach. A record it
+ * cannot read is left alone. False for every other build.
+ */
+export function hostedRefusesSavedPairing(json: string): boolean {
+  if (typeof window === "undefined" || !isHostedWeb()) return false;
+  let record: unknown;
+  try {
+    record = JSON.parse(json);
+  } catch {
+    return false;
+  }
+  if (typeof record !== "object" || record === null) return false;
+  const { endpoint, relay } = record as { endpoint?: unknown; relay?: unknown };
+  if (typeof endpoint !== "string") return false;
+  if (opensFromHostedPage(endpoint)) return false;
+  return !(typeof relay === "string" && relay !== "" && opensFromHostedPage(relay));
+}
+
+/**
+ * Whether the hosted app refuses a daemon access token (`?token=`, the local
+ * daemon bootstrap) because of the daemon it would be used with: `daemonUrl`
+ * is the page's `?daemon=`, and without one the client dials the loopback
+ * `ws://` default. Only a `wss:` daemon can be opened. False for every other
+ * build.
+ */
+export function hostedRefusesDaemon(daemonUrl: string | null): boolean {
+  if (typeof window === "undefined" || !isHostedWeb()) return false;
+  if (!daemonUrl) return true;
+  try {
+    return new URL(daemonUrl).protocol !== "wss:";
+  } catch {
+    return true;
+  }
+}

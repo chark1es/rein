@@ -26,6 +26,7 @@ import {
   legacyKey,
   OLDEST_KEYCHAIN_SERVICE,
 } from "@/lib/legacy";
+import { hostedRefusesDaemon, hostedRefusesPairing, hostedRefusesSavedPairing } from "./hosted";
 
 const SERVICE = "rein";
 const DB_NAME = "rein-secrets";
@@ -45,6 +46,11 @@ const KNOWN_KEYS = [
   "rein.secure.session",
   "rein.secure.pairing-uri",
 ] as const;
+
+const TOKEN_KEY = "rein.token";
+const PAIRING_URI_KEY = "rein.secure.pairing-uri";
+const PENDING_KEY = "rein.secure.pending";
+const PIN_KEY = "rein.secure.pin";
 
 const OLDEST_KEYCHAIN_ACCOUNT = "credentials";
 /** The desktop keychain entry from before ADR-038, carried into `rein.remote.credentials`. */
@@ -77,6 +83,8 @@ const generations = new Map<string, number>();
 let prepared: Promise<void> | null = null;
 let webDb: Promise<IDBDatabase | null> | null = null;
 let webKey: Promise<CryptoKey | null> | null = null;
+/** Whether this page load refused a `?pair=` or `?token=` it was opened with. */
+let bootLinkRefused = false;
 
 function internals(): TauriInternals | null {
   if (typeof window === "undefined") return null;
@@ -104,6 +112,7 @@ export function peekSecret(key: string): string | null {
  * that can await should prefer `setSecret`.
  */
 export function rememberSecret(key: string, value: string): void {
+  if (hostedRefuses(key, value)) return;
   memory.set(key, value);
   void persist(key, value);
 }
@@ -129,6 +138,7 @@ export async function getSecret(key: string): Promise<string | null> {
 /** Stores one secret and makes it visible to later synchronous reads. */
 export async function setSecret(key: string, value: string): Promise<void> {
   await prepareSecrets();
+  if (hostedRefuses(key, value)) return;
   memory.set(key, value);
   await persist(key, value);
 }
@@ -160,6 +170,64 @@ export function resetSecretStoreForTests(): void {
   webDb = null;
   webKey = null;
   legacyTimeoutMs = LEGACY_DB_TIMEOUT_MS;
+  bootLinkRefused = false;
+}
+
+/**
+ * Whether the page was opened with a `?pair=` or `?token=` the hosted app
+ * refused (ADR-098), once: the shell says so after React mounts, so the
+ * person hears it a single time.
+ */
+export function takeBootLinkRefusal(): boolean {
+  const refused = bootLinkRefused;
+  bootLinkRefused = false;
+  return refused;
+}
+
+/**
+ * The one gate for a direct pairing in the hosted web app (ADR-098). A
+ * pairing URI, pending pairing or pin whose only direct path is a plain
+ * `ws://` socket can never be opened from the page (`connect-src 'self'
+ * wss:`), so it is never stored: every writer (the `?pair=` bootstrap, Add a
+ * computer, a launch link, the secure client's pending save) goes through
+ * here, and the value already stored stays as it was. False in every other
+ * build.
+ */
+function hostedRefuses(key: string, value: string): boolean {
+  if (key === PAIRING_URI_KEY) return hostedRefusesPairing(value);
+  if (key === PENDING_KEY || key === PIN_KEY) return hostedRefusesSavedPairing(value);
+  return false;
+}
+
+/**
+ * Drops what an earlier hosted build saved that the page can never open: a
+ * direct pairing whose only path is `ws://`, and a daemon token whose daemon
+ * (`?daemon=`, else the loopback default) is not `wss:`. Without this a
+ * reload would keep selecting a computer it cannot reach. A pin the dropped
+ * pending pairing was going to replace stays, so the previous computer is
+ * still the one in use. Inert outside the hosted build.
+ */
+async function dropUnreachableHostedTargets(): Promise<void> {
+  for (const key of [PAIRING_URI_KEY, PENDING_KEY, PIN_KEY]) {
+    const value = memory.get(key);
+    if (value !== undefined && hostedRefuses(key, value)) {
+      memory.delete(key);
+      await erase(key);
+    }
+  }
+  if (memory.has(TOKEN_KEY) && hostedRefusesDaemon(pageDaemon())) {
+    memory.delete(TOKEN_KEY);
+    await erase(TOKEN_KEY);
+  }
+}
+
+/** The page's `?daemon=`, or null. */
+function pageDaemon(): string | null {
+  try {
+    return new URL(window.location.href).searchParams.get("daemon");
+  } catch {
+    return null;
+  }
 }
 
 /** Shortens the wait on 1.x's database so tests of a stuck one run fast. */
@@ -180,6 +248,7 @@ async function loadAll(): Promise<void> {
   }
   await migrateLegacyBrowserStorage();
   if (shell === "desktop") await migrateLegacyKeychain();
+  if (shell === "web" && typeof window !== "undefined") await dropUnreachableHostedTargets();
   await ingestBootSecrets();
 }
 
@@ -189,7 +258,8 @@ async function loadAll(): Promise<void> {
  * `?token=` is the local-daemon bootstrap and `?pair=` carries a one-time
  * pairing URI (PSK included). Both are read once, persisted, and removed from
  * the visible URL so they cannot leak through history, screenshots or a copied
- * link (ADR-038).
+ * link (ADR-038). The hosted web app strips one it can never use without
+ * storing it, keeps what it had, and says so once (ADR-098).
  */
 async function ingestBootSecrets(): Promise<void> {
   if (typeof window === "undefined") return;
@@ -198,15 +268,23 @@ async function ingestBootSecrets(): Promise<void> {
     let changed = false;
     const token = url.searchParams.get("token");
     if (token) {
-      memory.set("rein.token", token);
-      await persist("rein.token", token);
+      if (hostedRefusesDaemon(url.searchParams.get("daemon"))) {
+        bootLinkRefused = true;
+      } else {
+        memory.set(TOKEN_KEY, token);
+        await persist(TOKEN_KEY, token);
+      }
       url.searchParams.delete("token");
       changed = true;
     }
     const pairing = url.searchParams.get("pair");
     if (pairing) {
-      memory.set("rein.secure.pairing-uri", pairing);
-      await persist("rein.secure.pairing-uri", pairing);
+      if (hostedRefuses(PAIRING_URI_KEY, pairing)) {
+        bootLinkRefused = true;
+      } else {
+        memory.set(PAIRING_URI_KEY, pairing);
+        await persist(PAIRING_URI_KEY, pairing);
+      }
       url.searchParams.delete("pair");
       changed = true;
     }

@@ -6402,11 +6402,19 @@ internals. Then:
   port, which the transport dials as `ws://`. The app's policy allows `'self'` and `wss:` only
   (below), so every `ws://` socket is blocked before it dials, loopback included and whatever the
   page's own scheme, and a direct pairing has no relay to fall back on. The hosted app has no
-  daemon on this computer to reach over loopback either. So the one gate for direct links
-  (`readDirectLink`) refuses every `ws://` endpoint in the hosted app, before any state changes
-  (the stored pairing and the computer in use stay as they were), and says to sign that computer
-  in to rein-connect instead. Only `wss://` goes through. The hosted app never shows
-  `reind pair --direct`.
+  daemon on this computer to reach over loopback either. So the hosted app refuses every direct
+  pairing whose endpoint is not `wss://` (`hostedRefusesPairing`), before any state changes (the
+  stored pairing and the computer in use stay as they were), and says to sign that computer in to
+  rein-connect instead. Every way in is gated: the paste field, launch links and Add a
+  computer's hand-off (`readDirectLink`); the `?pair=` bootstrap, which is still stripped from
+  the address bar but not stored, and says why once, as a shell toast after the app mounts; the
+  boot config that selects it; the secure client's pending save and dial; and the secret store
+  itself, which never stores such a pairing URI, pending pairing or pin, whoever writes it. A
+  `?token=` (the local daemon's bootstrap) is refused the same way unless the page names a
+  `wss://` daemon. What an earlier build saved that the page can't open (a `ws://` pairing or
+  pending pairing with no `wss:` relay standby, a token with no `wss://` daemon) is dropped at
+  start-up, and a pin the pending pairing was going to replace stays in use. Only `wss://` goes
+  through. The hosted app never shows `reind pair --direct`.
 - **Copy that speaks to a browser.** Add a computer and the pairing confirmation offer no
   scanning, call the device "this browser" and a link's code check a link rather than a scan,
   and Add a computer's empty list says computers signed in to this account appear by
@@ -6477,8 +6485,8 @@ object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'
 Inline styles stay allowed because xterm, CodeMirror and the toaster insert `<style>`; scripts
 never are. The app talks only to the relay that served it, so `connect-src` is `'self'`, plus
 `wss:` for the relay socket connect mints and `wss://` direct paths a computer advertises. `ws:`
-stays out, loopback included: the hosted app has no local daemon, and the direct-link gate refuses
-`ws://` before anything changes. Images match the desktop shell's policy.
+stays out, loopback included: the hosted app has no local daemon, and every way a direct
+pairing gets in refuses `ws://` before anything changes. Images match the desktop shell's policy.
 
 The demo's policy is the sandbox above plus the app's, with `connect-src 'self'` (it talks to
 nothing) and `frame-ancestors 'self'` (the landing page frames it). The website's (`/`,

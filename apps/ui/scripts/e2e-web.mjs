@@ -27,6 +27,8 @@
  *   with a stale demo record in its storage;
  * - a `?connect=` that is no http(s) relay still boots, and one for another
  *   relay says where to go, on whatever screen it opened;
+ * - a fresh tab opened with a `?pair=` whose only path is a plain `ws://`
+ *   socket refuses it once, strips it, stores no pairing, and reloads clean;
  * - the website's pages run under `script-src 'self'` with no violation;
  * - sign-in leaves for the provider with `<origin>/app/auth/callback`, which
  *   the relay accepts without it being listed in `redirect_uris`.
@@ -454,6 +456,94 @@ try {
       .catch(() => false),
     "another relay's ?connect= shows where to go instead, on any screen",
   );
+
+  // A fresh tab opened with a direct pairing whose only path is a plain
+  // ws:// socket: the link is stripped and refused once, nothing is stored,
+  // and a reload is clean (fix r3).
+  {
+    const fresh = await browser.newContext();
+    cleanups.push(() => fresh.close());
+    const tab = await fresh.newPage();
+    tab.on("console", (message) => {
+      if (message.type() === "error" && message.text().includes("CSP violation")) {
+        violations.push(`ws pairing tab: ${message.text()}`);
+      }
+    });
+    tab.on("pageerror", (error) => violations.push(`ws pairing tab error: ${error.message}`));
+    await fresh.addInitScript(() => {
+      document.addEventListener("securitypolicyviolation", (event) => {
+        console.error(`CSP violation: ${event.violatedDirective} ${event.blockedURI}`);
+      });
+    });
+    const hex = () => randomBytes(32).toString("hex");
+    const wsPairing = `rein://pair?e=${encodeURIComponent("ws://192.168.1.20:47801")}&d=${hex()}&p=${hex()}`;
+    const savedKeys = () =>
+      tab.evaluate(
+        () =>
+          new Promise((ok) => {
+            const open = indexedDB.open("rein-secrets");
+            open.onerror = () => ok(["<unreadable>"]);
+            open.onsuccess = () => {
+              const db = open.result;
+              if (!db.objectStoreNames.contains("records")) {
+                db.close();
+                ok([]);
+                return;
+              }
+              const keys = db.transaction("records").objectStore("records").getAllKeys();
+              keys.onsuccess = () => {
+                db.close();
+                ok(keys.result.map(String));
+              };
+              keys.onerror = () => ok(["<unreadable>"]);
+            };
+          }),
+      );
+    const pairingKeys = (keys) =>
+      keys.filter((key) => key.startsWith("rein.secure.pairing") || key === "rein.secure.pending");
+    await tab.goto(`${origin}/app/t/thr_e2e?pair=${encodeURIComponent(wsPairing)}`);
+    await tab.waitForSelector("#root > *", { timeout: 30_000 });
+    const refused = await tab
+      .getByText("only opens encrypted connections")
+      .first()
+      .isVisible({ timeout: 10_000 })
+      .catch(() => false);
+    check(refused, "a ws:// ?pair= is refused with a message");
+    check(
+      !tab.url().includes("pair="),
+      "a refused ?pair= is stripped from the address bar",
+      tab.url(),
+    );
+    check(new URL(tab.url()).pathname === "/app/t/thr_e2e", "a refused ?pair= keeps the route");
+    const firstKeys = await savedKeys();
+    check(
+      pairingKeys(firstKeys).length === 0,
+      "a refused ?pair= keeps no pending pairing",
+      JSON.stringify(firstKeys),
+    );
+    await tab.goto(`${origin}/app/`);
+    await tab.waitForSelector("#root > *", { timeout: 30_000 });
+    check(
+      await tab
+        .getByText("No computer connected")
+        .first()
+        .isVisible({ timeout: 10_000 })
+        .catch(() => false),
+      "after a refused ?pair= the app boots to No computer connected",
+    );
+    const reloadedKeys = await savedKeys();
+    const again = await tab
+      .getByText("only opens encrypted connections")
+      .first()
+      .isVisible()
+      .catch(() => false);
+    check(
+      pairingKeys(reloadedKeys).length === 0 && !again,
+      "a reload after a refused ?pair= is clean",
+      JSON.stringify({ reloadedKeys, again }),
+    );
+    await fresh.close();
+  }
 
   for (const path of ["/app/settings/hosts", "/app/t/thr_e2e"]) {
     await page.goto(`${origin}${path}`);

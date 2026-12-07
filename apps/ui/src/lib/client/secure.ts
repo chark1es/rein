@@ -5,6 +5,7 @@ import {
   generate_identity,
   parse_pairing,
 } from "@/gen/transport-wasm/rein_transport_wasm";
+import { hostedRefusesPairing } from "@/lib/platform/hosted";
 import {
   deleteSecret,
   forgetSecret,
@@ -12,7 +13,6 @@ import {
   peekSecret,
   setSecret,
 } from "@/lib/platform/secrets";
-
 import { forgetSavedTarget } from "@/lib/store/cache/instance";
 import { type ClientErrorSource, clientProto, clientSource, ReinRequestError } from "./errors";
 import { emitRelayPresence } from "./relayPresence";
@@ -503,9 +503,15 @@ export class SecureTransport implements Transport {
     let pin = storedPin;
     let psk = pending?.psk;
 
-    if (this.options.pairing) {
+    // The hosted web app never saves or dials a pairing whose only path is a
+    // plain `ws://` socket (ADR-098): what was paired before stays in use.
+    const offered =
+      this.options.pairing && !hostedRefusesPairing(this.options.pairing)
+        ? this.options.pairing
+        : null;
+    if (offered) {
       try {
-        const parsed = readDirectPairing(this.options.pairing);
+        const parsed = readDirectPairing(offered);
         const fresh: PendingPairing = {
           endpoint: parsed.endpoint,
           daemonPublic: parsed.daemonPublic,

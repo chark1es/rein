@@ -39,7 +39,14 @@ import { parsePairingUrl as classifyPairingUrl, LinkError, linkErrorText } from 
 import { rememberConnectPair, rememberOidcCallback } from "./pending";
 import { DEV_CONNECT } from "./phoneStart";
 import { nativeTakePendingPushLink } from "./push";
-import { getSecret, peekSecret, prepareSecrets, rememberSecret, setSecret } from "./secrets";
+import {
+  getSecret,
+  peekSecret,
+  prepareSecrets,
+  rememberSecret,
+  setSecret,
+  takeBootLinkRefusal,
+} from "./secrets";
 
 const PAIRING_KEY = "rein.pairing";
 const TOKEN_KEY = "rein.token";
@@ -295,6 +302,11 @@ const launchFailures: unknown[] = [];
 
 /** Says why a cold-start link could not be used, once the app can show it. */
 export function reportLaunchLinkFailures(): void {
+  // The hosted web app was opened with a `?pair=` or `?token=` for a plain
+  // `ws://` socket it can never open; it kept what it had (ADR-098).
+  if (takeBootLinkRefusal()) {
+    launchFailures.push(new LinkError(() => i18n.t("pairing:add.errors.directLinkInsecure")));
+  }
   for (const failure of launchFailures.splice(0)) linkFailed(failure);
 }
 
