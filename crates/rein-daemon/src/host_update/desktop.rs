@@ -23,7 +23,6 @@ use std::time::Duration;
 use async_trait::async_trait;
 use rein_protocol::{HostUpdateFailure, HostUpdateStage, SelfUpdateBlock, SelfUpdateMethod};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 use tokio::sync::broadcast;
 
 use super::{Backend, COMMIT_TIMEOUT, Capability, Failure, Progress};
@@ -131,11 +130,18 @@ impl DesktopChannel {
             let mut stdout = std::io::stdout().lock();
             stdout.write_all(line.as_bytes()).is_ok() && stdout.flush().is_ok()
         }));
+        // A plain thread, outside Tokio's blocking pool: a blocking read
+        // cannot be cancelled, and the runtime waits for its pool's threads
+        // when it shuts down. The app keeps stdin open while it waits for
+        // this daemon to exit after SIGTERM, so a pool thread here would hold
+        // the graceful exit until the app gave up. Nothing waits for this one.
         let reader = Arc::clone(&channel);
-        tokio::spawn(async move {
-            let stdin = tokio::io::BufReader::new(tokio::io::stdin());
-            reader.read_from(stdin).await;
-        });
+        let spawned = std::thread::Builder::new()
+            .name("rein-control".to_owned())
+            .spawn(move || reader.read_blocking(std::io::stdin().lock()));
+        if let Err(error) = spawned {
+            tracing::warn!(%error, "could not read the desktop app's control channel");
+        }
         tracing::info!("waiting for the desktop app on the control channel");
         channel
     }
@@ -146,12 +152,13 @@ impl DesktopChannel {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Reads the app's lines until it closes the channel.
-    pub async fn read_from(&self, mut input: impl AsyncBufRead + Unpin) {
+    /// Reads the app's lines until it closes the channel, on the calling
+    /// thread.
+    pub fn read_blocking(&self, mut input: impl std::io::BufRead) {
         let mut line = String::new();
         loop {
             line.clear();
-            match input.read_line(&mut line).await {
+            match input.read_line(&mut line) {
                 Ok(0) | Err(_) => break,
                 Ok(_) => {
                     if let Some(message) = decode(&line) {
@@ -160,6 +167,10 @@ impl DesktopChannel {
                 }
             }
         }
+        self.detach();
+    }
+
+    fn detach(&self) {
         let mut state = self.lock();
         if state.attached {
             tracing::info!("the desktop app closed the control channel");
@@ -385,11 +396,33 @@ mod tests {
         assert_eq!(channel.capability().method, SelfUpdateMethod::Desktop);
 
         // The app closing stdin detaches it.
-        channel.read_from(tokio::io::BufReader::new(&b""[..])).await;
+        channel.read_blocking(&b""[..]);
         assert_eq!(
             channel.capability().blocked,
             Some(SelfUpdateBlock::DesktopNotAttached)
         );
+    }
+
+    /// A blocking reader over chunks sent from another thread; it ends when
+    /// the sender is dropped, as a pipe does when its writer closes.
+    struct Piped {
+        chunks: std::sync::mpsc::Receiver<Vec<u8>>,
+        rest: Vec<u8>,
+    }
+
+    impl std::io::Read for Piped {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.rest.is_empty() {
+                match self.chunks.recv() {
+                    Ok(chunk) => self.rest = chunk,
+                    Err(_) => return Ok(0),
+                }
+            }
+            let n = buf.len().min(self.rest.len());
+            buf[..n].copy_from_slice(&self.rest[..n]);
+            self.rest.drain(..n);
+            Ok(n)
+        }
     }
 
     #[tokio::test]
@@ -398,13 +431,14 @@ mod tests {
         let input = b"noise\n{\"type\":\"hello\",\"version\":1,\"enabled\":true}\n";
         let reader = Arc::clone(&channel);
         // Keep the stream open after the lines so the channel stays attached.
-        let (client, server) = tokio::io::duplex(1024);
-        let task = tokio::spawn(async move {
-            reader.read_from(tokio::io::BufReader::new(server)).await;
+        let (client, server) = std::sync::mpsc::channel::<Vec<u8>>();
+        let task = std::thread::spawn(move || {
+            reader.read_blocking(std::io::BufReader::new(Piped {
+                chunks: server,
+                rest: Vec::new(),
+            }));
         });
-        use tokio::io::AsyncWriteExt;
-        let mut client = client;
-        client.write_all(input).await.unwrap();
+        client.send(input.to_vec()).unwrap();
         for _ in 0..50 {
             if channel.capability().method == SelfUpdateMethod::Desktop {
                 break;
@@ -413,7 +447,7 @@ mod tests {
         }
         assert_eq!(channel.capability().method, SelfUpdateMethod::Desktop);
         drop(client);
-        task.await.unwrap();
+        task.join().unwrap();
         assert_eq!(channel.capability().method, SelfUpdateMethod::None);
     }
 

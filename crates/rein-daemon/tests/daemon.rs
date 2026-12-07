@@ -7529,3 +7529,79 @@ async fn custom_model_prices_are_saved_cleared_and_checked() {
     );
     assert!(unmerged.merged.is_empty(), "a row of one is dissolved");
 }
+
+/// The desktop app keeps the sidecar's stdin open while it waits for a
+/// graceful exit after SIGTERM (ADR-089). The control channel's reader must not
+/// hold the process: a real `reind serve` with an open stdin pipe exits.
+#[cfg(unix)]
+#[test]
+fn a_sidecar_with_its_control_channel_open_still_exits_on_sigterm() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).expect("home");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_reind"))
+        .args(["--data-dir"])
+        .arg(dir.path().join("data"))
+        .args(["--bind", "127.0.0.1:0", "--tailscale", "off", "serve"])
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("REIN_DESKTOP_CONTROL", "stdio")
+        .env("REIN_LOG", "rein_daemon=info")
+        .env_remove("REIN_DATA_DIR")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn reind");
+    // The app's hello, and the pipe stays open from here on.
+    let mut stdin = child.stdin.take().expect("stdin");
+    stdin
+        .write_all(b"{\"type\":\"hello\",\"version\":1,\"enabled\":false}\n")
+        .expect("hello");
+    stdin.flush().expect("flush");
+
+    let stdout = child.stdout.take().expect("stdout");
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut ready = Some(ready_tx);
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if line.contains("reind ready")
+                && let Some(ready) = ready.take()
+            {
+                let _ = ready.send(());
+            }
+        }
+    });
+    if ready_rx.recv_timeout(Duration::from_secs(60)).is_err() {
+        let _ = child.kill();
+        panic!("reind did not start");
+    }
+    // "ready" is logged just before the serve loop installs its SIGTERM
+    // handler; a signal before that would kill it outright.
+    std::thread::sleep(Duration::from_secs(2));
+
+    // SAFETY: signalling our own child by its pid.
+    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("wait") {
+            break Some(status);
+        }
+        if std::time::Instant::now() >= deadline {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    if status.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    drop(stdin);
+    let status = status.expect("reind exited after SIGTERM while its stdin stayed open");
+    assert!(status.success(), "graceful exit, got {status:?}");
+}
