@@ -405,21 +405,21 @@
       "network": "Este dispositivo está sin conexión",
       "relayUnavailable": "No se puede contactar con rein-connect",
       "relayRestarting": "Reconectando con {{name}}",
-      "relayRestartingUnnamed": "Reconectando con tu computadora",
+      "relayRestartingUnnamed": "Reconectando con tu ordenador",
       "hostOffline": "{{name}} está sin conexión",
-      "hostOfflineUnnamed": "Tu computadora está sin conexión",
+      "hostOfflineUnnamed": "Tu ordenador está sin conexión",
       "hostUnreachable": "No se puede contactar con {{name}}",
-      "hostUnreachableUnnamed": "No se puede contactar con tu computadora",
-      "hostDisabled": "{{name}} está desactivada",
-      "hostDisabledUnnamed": "Tu computadora está desactivada",
+      "hostUnreachableUnnamed": "No se puede contactar con tu ordenador",
+      "hostDisabled": "{{name}} está desactivado",
+      "hostDisabledUnnamed": "Tu ordenador está desactivado",
       "signedOut": "Inicia sesión de nuevo para llegar a {{name}}",
-      "signedOutUnnamed": "Inicia sesión de nuevo para llegar a tu computadora",
+      "signedOutUnnamed": "Inicia sesión de nuevo para llegar a tu ordenador",
       "authExpired": "{{name}} ya no acepta este dispositivo",
-      "authExpiredUnnamed": "Tu computadora ya no acepta este dispositivo",
+      "authExpiredUnnamed": "Tu ordenador ya no acepta este dispositivo",
       "approvalPending": "Esperando a que {{name}} admita este dispositivo",
-      "approvalPendingUnnamed": "Esperando a que tu computadora admita este dispositivo",
+      "approvalPendingUnnamed": "Esperando a que tu ordenador admita este dispositivo",
       "unsupportedVersion": "{{name}} usa una versión de rein que esta app no puede usar",
-      "unsupportedVersionUnnamed": "Tu computadora usa una versión de rein que esta app no puede usar"
+      "unsupportedVersionUnnamed": "Tu ordenador usa una versión de rein que esta app no puede usar"
     },
     "offlineSince": "desde las {{time}}",
     "savedThreads": "mostrando hilos guardados",
@@ -460,9 +460,9 @@
       "relayUnavailable2": "Una VPN, un cortafuegos o un bloqueador de contenido puede impedir que este dispositivo llegue a rein-connect.",
       "relayUnavailable3": "Si rein-connect está caído, rein vuelve a conectar cuando regrese.",
       "relayRestarting1": "rein-connect se está reiniciando. rein vuelve a conectar por su cuenta en unos segundos.",
-      "hostOffline1": "Asegúrate de que {{name}} esté encendida y conectada.",
+      "hostOffline1": "Asegúrate de que {{name}} esté encendido y conectado.",
       "hostOffline2": "Comprueba que rein se esté ejecutando en {{name}}. rein vuelve a conectar en cuanto lo esté.",
-      "hostUnreachable1": "Asegúrate de que {{name}} esté encendida y de que rein se esté ejecutando en ella.",
+      "hostUnreachable1": "Asegúrate de que {{name}} esté encendido y de que rein se esté ejecutando en él.",
       "hostUnreachable2": "Si sigue pasando, revisa la red entre este dispositivo y {{name}}.",
       "hostDisabled1": "Vuelve a activar {{name}} en Ajustes → Hosts y dispositivos.",
       "signedOut1": "Vuelve a iniciar sesión en rein-connect en este dispositivo. Tus hilos siguen donde están.",
@@ -470,6 +470,6 @@
       "approvalPending1": "Aprueba este dispositivo en {{name}}, donde se muestra la comprobación del código.",
       "unsupportedVersion1": "Actualiza rein en {{name}} y en este dispositivo para que ambos usen la misma versión."
     },
-    "yourComputer": "tu computadora"
+    "yourComputer": "tu ordenador"
   }
 }
