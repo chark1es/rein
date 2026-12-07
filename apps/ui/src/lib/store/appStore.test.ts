@@ -49,6 +49,7 @@ import {
   applyEvent,
   createThread,
   discardUnsentMessage,
+  draftHeldByOutbox,
   dropThread,
   editQueuedMessage,
   forkThread,
@@ -62,6 +63,8 @@ import {
   navigate,
   noticeRewindFallback,
   OUTBOX_GIVE_UP_MS,
+  OUTBOX_MAX_PER_THREAD,
+  OUTBOX_RETRY_PAUSE_MS,
   onConnectionReady,
   openNewThread,
   openThread,
@@ -2338,7 +2341,7 @@ describe("the send outbox (ADR-093)", () => {
     expect(sends().map((body) => body.text)).toEqual(["one", "two"]);
   });
 
-  it("never resends to an older daemon that would append it twice", async () => {
+  it("never resends to an older daemon; the reply may have been delivered", async () => {
     fake.client.clientMessageIds = false;
     fake.request.mockImplementationOnce(async () => {
       setConnection("offline");
@@ -2347,11 +2350,97 @@ describe("the send outbox (ADR-093)", () => {
 
     const outcome = await sendMessage(threadId, "maybe landed");
 
-    expect(outcome).toBe("failed");
-    expect(pending()).toHaveLength(0);
+    // Not failed: it may be in the thread already.
+    expect(outcome).toBe("queued");
     setConnection("online");
     await settle();
     expect(sends()).toHaveLength(1);
+    expect(pending()[0]).toMatchObject({ text: "maybe landed", unsent: true, uncertain: true });
+  });
+
+  it("re-checks the daemon reached after a reconnect before resending (an older build)", async () => {
+    // The first socket's daemon deduplicates; the replacement's hello does not.
+    fake.request.mockImplementationOnce(async () => {
+      setConnection("offline");
+      fake.client.clientMessageIds = false;
+      throw dropped();
+    });
+    await sendMessage(threadId, "cut off");
+    setConnection("online");
+    await settle();
+
+    expect(sends()).toHaveLength(1);
+    expect(pending()[0]).toMatchObject({ unsent: true, uncertain: true });
+  });
+
+  it("sends a may-have-been-delivered reply again only as a new message", async () => {
+    fake.client.clientMessageIds = false;
+    fake.request.mockImplementationOnce(async () => {
+      setConnection("offline");
+      throw dropped();
+    });
+    await sendMessage(threadId, "twice?");
+    setConnection("online");
+    await settle();
+    fake.client.clientMessageIds = true;
+    fake.request.mockResolvedValue(accepted);
+
+    expect(retryUnsentMessage(threadId, pending()[0]?.id ?? "")).toBe(true);
+    await settle();
+
+    const [first, again] = sends();
+    expect(again?.client_message_id).not.toBe(first?.client_message_id);
+  });
+
+  it("asks again under the same id when a deduplicating daemon fails internally", async () => {
+    fake.request
+      .mockRejectedValueOnce(new ReinRequestError(protoError("internal", "disk busy"), null))
+      .mockResolvedValue(accepted);
+    vi.useFakeTimers();
+
+    const outcome = sendMessage(threadId, "try again");
+    await vi.advanceTimersByTimeAsync(OUTBOX_RETRY_PAUSE_MS + 10);
+
+    await expect(outcome).resolves.toBe("queued");
+    const [first, second] = sends();
+    expect(sends()).toHaveLength(2);
+    expect(second?.client_message_id).toBe(first?.client_message_id);
+    expect(pending()[0]).toMatchObject({ sending: false });
+  });
+
+  it("keeps the row as it is when Retry would overfill the outbox", async () => {
+    vi.useFakeTimers();
+    setConnection("offline");
+    await sendMessage(threadId, "kept back");
+    await vi.advanceTimersByTimeAsync(OUTBOX_GIVE_UP_MS + 10);
+    const kept = pending()[0]?.id ?? "";
+    for (let index = 0; index < OUTBOX_MAX_PER_THREAD; index += 1) {
+      await sendMessage(threadId, `waiting ${index}`);
+    }
+
+    expect(retryUnsentMessage(threadId, kept)).toBe(false);
+    expect(pending().find((message) => message.id === kept)).toMatchObject({ unsent: true });
+    expect(lastToast()?.description).toContain("This one stays here");
+  });
+
+  it("leaves a held reply's stored draft until the daemon accepts it", async () => {
+    const revision = drafts.writeThreadDraft("outbox_host", threadId, "draft copy");
+    flushDrafts();
+    if (!revision) throw new Error("draft not written");
+    setConnection("offline");
+    await sendMessage(threadId, "draft copy", [], {
+      draft: { host: "outbox_host", revision },
+    });
+
+    expect(draftHeldByOutbox("outbox_host", threadId, revision)).toBe(true);
+    expect(readThreadDraft("outbox_host", threadId)).toBe("draft copy");
+
+    fake.request.mockResolvedValue(accepted);
+    setConnection("online");
+    await settle();
+
+    expect(draftHeldByOutbox("outbox_host", threadId, revision)).toBe(false);
+    expect(readThreadDraft("outbox_host", threadId)).toBe("");
   });
 
   it("gives up after two minutes offline and keeps the text with a Retry under the same id", async () => {
@@ -2362,7 +2451,8 @@ describe("the send outbox (ADR-093)", () => {
     await vi.advanceTimersByTimeAsync(OUTBOX_GIVE_UP_MS + 10);
 
     expect(pending()[0]).toMatchObject({ text: "never reached", unsent: true });
-    expect(lastToast()?.title).toBe("A reply wasn’t sent.");
+    // An identical toast is updated in place, so look for it, not at the end.
+    expect(shownToasts().map((toast) => toast.title)).toContain("A reply wasn’t sent.");
     expect(sends()).toHaveLength(0);
 
     fake.request.mockResolvedValue(accepted);

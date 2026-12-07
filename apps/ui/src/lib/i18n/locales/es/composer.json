@@ -4,7 +4,8 @@
   "replyToOn": "Responder a {{harness}} en {{host}}",
   "disabled": {
     "offline": "Tu respuesta se guarda como borrador y se envía cuando {{host}} se reconecte",
-    "unreachable": "{{host}} no está accesible. El borrador se queda aquí."
+    "unreachable": "{{host}} no está accesible. Tu respuesta espera aquí y se envía cuando vuelva.",
+    "attachOffline": "Los adjuntos necesitan que {{host}} esté conectado"
   },
   "send": {
     "sendLabel": "Enviar respuesta",
@@ -173,7 +174,7 @@
       "title": "No se pudo enviar la respuesta a {{host}}.",
       "titleAnyHost": "No se pudo enviar la respuesta al host.",
       "description": "{{message}} Tu borrador sigue en el compositor.",
-      "kept": "{{message}} Se queda en el hilo, marcado como No enviado, para que puedas reintentarlo."
+      "kept": "{{message}} Se queda en el hilo, marcada como No enviado, para que puedas reintentarla."
     },
     "notSent": {
       "title": "Una respuesta no se envió.",
@@ -181,6 +182,7 @@
       "descriptionAnyHost": "El host estuvo inaccesible durante dos minutos. La respuesta se queda en el hilo, marcada como No enviado, para que puedas reintentarla."
     },
     "outboxFull": "Ya hay demasiadas respuestas esperando a enviarse en este hilo. Tu borrador sigue en el compositor.",
+    "outboxFullRetry": "Ya hay demasiadas respuestas esperando a enviarse en este hilo. Esta se queda aquí; vuelve a intentarlo cuando se hayan enviado.",
     "queueFailed": {
       "edit": "No se pudo editar el mensaje en cola.",
       "remove": "No se pudo quitar el mensaje en cola.",

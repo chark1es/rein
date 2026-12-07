@@ -4,7 +4,8 @@
   "replyToOn": "Reply to {{harness}} on {{host}}",
   "disabled": {
     "offline": "Your reply is saved as a draft and sends when {{host}} reconnects",
-    "unreachable": "{{host}} is unreachable. The draft stays here."
+    "unreachable": "{{host}} is unreachable. Your reply waits here and sends when it’s back.",
+    "attachOffline": "Attachments need {{host}} to be connected"
   },
   "send": {
     "sendLabel": "Send reply",
@@ -178,6 +179,7 @@
       "descriptionAnyHost": "The host stayed out of reach for two minutes. The reply stays in the thread, marked Not sent, so you can retry it."
     },
     "outboxFull": "Too many replies are already waiting to be sent in this thread. Your draft is still in the composer.",
+    "outboxFullRetry": "Too many replies are already waiting to be sent in this thread. This one stays here; retry it once they are sent.",
     "queueFailed": {
       "edit": "Couldn’t edit the queued message.",
       "remove": "Couldn’t remove the queued message.",

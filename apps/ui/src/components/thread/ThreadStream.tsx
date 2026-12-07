@@ -50,20 +50,27 @@ export function nextTurnIndex(
  */
 export function PendingTurn({ threadId, message }: { threadId: string; message: PendingMessage }) {
   const { t } = useTranslation("thread");
+  const { t: tc } = useTranslation("composer");
   if (message.unsent) {
+    // A reply that may already be in the thread is never resent on its own:
+    // only an explicit Send again, which says it may add a second copy.
+    const uncertain = message.uncertain === true;
     return (
-      <div className="q-turn q-you-msg" data-unsent>
+      <div className="q-turn q-you-msg" data-unsent={uncertain ? "uncertain" : "unsent"}>
         {message.text ? <div className="q-bubble">{message.text}</div> : null}
         <MessageAttachments attachments={message.attachments} align="end" />
         <div className="q-you-meta">
-          <span className="q-unsent">{t("stream.notSent")}</span>
+          <span className={uncertain ? undefined : "q-unsent"}>
+            {uncertain ? tc("queue.maybeDelivered") : t("stream.notSent")}
+          </span>
           <button
             type="button"
             className="q-btn ghost q-edit-here"
             onClick={() => retryUnsentMessage(threadId, message.id)}
+            title={uncertain ? tc("queue.sendAgainTitle") : undefined}
           >
             <RotateCcwIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-            {t("stream.retry")}
+            {uncertain ? tc("queue.sendAgain") : t("stream.retry")}
           </button>
           <button
             type="button"

@@ -874,6 +874,11 @@ export class ReinClient {
           deadline - Date.now() > 0
         ) {
           await this.untilHandshaken(Math.max(1, deadline - Date.now()));
+          // The resend goes to whatever daemon this new socket reached. Only
+          // its own hello says whether it deduplicates; one that does not
+          // (an older build after an update was rolled back) leaves the
+          // outcome unknown instead of risking a second copy.
+          if (!isIdempotent(body, this.clientMessageIdsSupported)) throw error;
           continue;
         }
         throw error;
