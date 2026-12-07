@@ -19,8 +19,9 @@
 
 import type { HostSummary, ThreadId, ThreadSummary } from "@/gen";
 
-import type { ThreadLog } from "../projection";
+import type { StreamTurn, ThreadLog, TurnItem } from "../projection";
 import type { CacheBackend, CacheRow } from "./backend";
+import { redactSecrets } from "./redact";
 
 export const CACHE_LIMITS = {
   /** Opened threads whose log is kept, per host. */
@@ -123,10 +124,60 @@ export function jsonBytes(value: unknown): number {
 }
 
 /**
+ * One transcript item as it is saved: credential-shaped text redacted, and a
+ * tool call reduced to its name, status and one-line summary. Raw tool
+ * arguments and output (command lines, file contents, API responses) are
+ * never written to the device; the live transcript brings them back.
+ */
+function savedItem(item: TurnItem): TurnItem {
+  switch (item.kind) {
+    case "message":
+      return { ...item, text: redactSecrets(item.text), streaming: false };
+    case "tool":
+      return {
+        ...item,
+        toolCall: {
+          ...item.toolCall,
+          summary: redactSecrets(item.toolCall.summary),
+          input: null,
+          output: null,
+        },
+      };
+    case "approval":
+      return { ...item, prompt: redactSecrets(item.prompt) };
+    case "error":
+      return {
+        ...item,
+        message: redactSecrets(item.message),
+        hint: item.hint === null ? null : redactSecrets(item.hint),
+      };
+    case "delegated":
+      return { ...item, task: redactSecrets(item.task) };
+    case "plan":
+      return {
+        ...item,
+        entries: item.entries.map((entry) => ({ ...entry, content: redactSecrets(entry.content) })),
+      };
+    default:
+      return item;
+  }
+}
+
+function savedTurn(turn: StreamTurn): StreamTurn {
+  return { ...turn, items: turn.items.map(savedItem) };
+}
+
+/** A summary as it is saved: its title can be the first words of a prompt. */
+export function savedSummary(summary: ThreadSummary): ThreadSummary {
+  return { ...summary, title: redactSecrets(summary.title) };
+}
+
+/**
  * The part of a log worth saving, within `budget` bytes.
  *
- * Optimistic sends and approvals still in flight belong to this session, so
- * they are not saved. When the transcript is too big, the oldest turns go
+ * Optimistic sends, approvals still in flight and waiting guest messages
+ * belong to this session, so they are not saved, and every item goes through
+ * {@link savedItem}. When the transcript is too big, the oldest turns go
  * first; a log whose newest turn alone does not fit is not saved.
  */
 export function savedLogFrom(
@@ -140,10 +191,10 @@ export function savedLogFrom(
   const base = {
     nextSeq: log.nextSeq,
     approvals,
-    guestRequests: log.guestRequests,
+    guestRequests: [],
     cutTurns: log.cutTurns,
   };
-  let turns = log.turns;
+  let turns = log.turns.map(savedTurn);
   let saved: SavedLog = { ...base, turns, truncated: false };
   let bytes = jsonBytes(saved);
   if (bytes <= budget) return { log: saved, bytes };
@@ -254,7 +305,7 @@ export class ThreadCache {
   /** Saves a host's thread list and cursor, and points `target` at it. */
   saveHost(target: string | null, snapshot: HostSnapshot): Promise<void> {
     return this.serial(async () => {
-      const threads = newestThreads(snapshot.threads, this.limits.listThreads);
+      const threads = newestThreads(snapshot.threads, this.limits.listThreads).map(savedSummary);
       const kept = new Set(threads.map((thread) => thread.thread_id));
       const threadSeqs: Record<ThreadId, number> = {};
       for (const [id, seq] of Object.entries(snapshot.threadSeqs)) {

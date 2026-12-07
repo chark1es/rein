@@ -153,10 +153,14 @@ Two features are exceptions, and the server can read what they carry:
 
 On your phone, sign-in and pairing secrets are kept in the iOS Keychain or the
 Android Keystore. App settings stay in the app's own storage on the phone. So the app can open on
-your threads before it reconnects, each device (phone, desktop app or browser) also keeps a copy
-of your thread list and recently opened threads, as your computer last sent them, in its own
-storage; it never leaves the device, holds no passwords or keys, and is deleted when you sign out,
-when a computer is removed or refuses the device, and after 30 days unused.
+your threads before it reconnects, each device (phone, desktop app or browser) also keeps, in its
+own storage, a copy of each computer's thread list (titles and status) and of up to 50 recently
+opened threads per computer: the messages, plans and errors in them, and each tool call only as
+its one-line summary, never its command, input or output. Text that looks like a password, key or
+token is replaced with "[redacted]" before it is saved, and messages still being sent are not
+saved. The copy never leaves the device. It is deleted when you sign out or delete your account,
+when you remove, replace or leave a computer or pairing, when a computer refuses the device, and
+after 30 days unused.
 
 ## Retention and deletion
 

@@ -83,6 +83,66 @@ describe("savedLogFrom", () => {
     expect(saved?.log.truncated).toBe(false);
   });
 
+  it("saves no credential and no raw tool input or output", () => {
+    const key = `ghp_${"aB3dE5fG7hJ9kL2mN4pQ".repeat(2)}`;
+    const withSecrets: ThreadLog = {
+      ...log([
+        {
+          ...turn("a", `here is my token ${key}`),
+          items: [
+            {
+              kind: "message",
+              itemId: "m",
+              role: "user",
+              text: `use ${key} please`,
+              attachments: [],
+              streaming: false,
+            },
+            {
+              kind: "tool",
+              itemId: "t",
+              toolCall: {
+                tool_call_id: "call",
+                name: "Bash",
+                status: "completed",
+                summary: `curl -H 'Authorization: Bearer ${key}'`,
+                input: { command: `export GITHUB_TOKEN=${key}` },
+                output: `token=${key}`,
+                started_at: "2026-12-01T00:00:00.000Z",
+                completed_at: "2026-12-01T00:00:01.000Z",
+              },
+            },
+          ],
+        } as StreamTurn,
+      ]),
+      guestRequests: [{ request_id: "g" } as ThreadLog["guestRequests"][number]],
+    };
+    const saved = savedLogFrom(withSecrets);
+    const json = JSON.stringify(saved?.log);
+    expect(json).not.toContain(key);
+    const [message, tool] = saved?.log.turns[0]?.items ?? [];
+    expect(message).toMatchObject({ kind: "message", text: "use [redacted] please" });
+    expect(tool).toMatchObject({
+      kind: "tool",
+      toolCall: { name: "Bash", input: null, output: null },
+    });
+    expect(saved?.log.guestRequests).toEqual([]);
+  });
+
+  it("saves a list without a credential in a title", async () => {
+    const key = `sk-ant-${"aB3dE5fG7hJ9kL2mN4pQ".repeat(2)}`;
+    const cache = new ThreadCache(memoryBackend());
+    await cache.saveHost(
+      "machine:m_1",
+      snapshot("journal:jrn_a", {
+        threads: [{ ...summary("t1"), title: `deploy with ${key}` } as ThreadSummary],
+        threadSeqs: { t1: 1 },
+      }),
+    );
+    const saved = await cache.loadTarget("machine:m_1");
+    expect(saved?.threads[0]?.title).toBe("deploy with [redacted]");
+  });
+
   it("keeps the newest turns that fit and says it trimmed", () => {
     const turns = Array.from({ length: 10 }, (_, index) => turn(`t${index}`, "x".repeat(1_000)));
     const budget = jsonBytes(turn("t0", "x".repeat(1_000))) * 3 + 400;
