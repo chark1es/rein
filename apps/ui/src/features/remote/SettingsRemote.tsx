@@ -650,6 +650,7 @@ export function LiveHostsForm({ pairing: pairFirst = false }: { pairing?: boolea
             connectUrl={connectUrl}
             signIn={computerSignIn}
             onPair={isSignedIn && !thisComputerTrusted ? openPairing : undefined}
+            accountTrusted={thisComputerTrusted}
           />
         )}
         <div className="q-field">

@@ -167,7 +167,19 @@ describe("relay link row", () => {
       expect(working).toContain(">Connecting<");
       expect(working).not.toContain("<button");
       const done = withSignIn(status({ state: "connected" }), { kind: "reachable" });
-      expect(done).toContain("Your devices signed in to this account can reach it.");
+      // Without rein-connect vouching for the computer, no promise about the
+      // account's devices: they may still need a code.
+      expect(done).toContain("Reachable from your other devices.");
+      expect(done).not.toContain("signed in to this account");
+      const trusted = renderToStaticMarkup(
+        createElement(RelayLinkView, {
+          status: status({ state: "connected" }),
+          now: NOW,
+          signIn: controls({ kind: "reachable" }),
+          accountTrusted: true,
+        }),
+      );
+      expect(trusted).toContain("Your devices signed in to this account can reach it.");
       // With a way to open pairing, the next step is a quiet link.
       const withPair = renderToStaticMarkup(
         createElement(RelayLinkView, {

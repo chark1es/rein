@@ -34,7 +34,7 @@ All notable changes to rein are recorded here. The format follows
 ### Changed
 
 - The phone's empty "Add a computer" list now says to sign in to the rein desktop app on your
-  computer with the same account, no code needed, with `reind login` as the alternative.
+  computer with the same account, with `reind login` as the alternative.
 - The phone's "Pair with … first" note, now shown only by relays without account links, points at
   the desktop app's Settings → Hosts & devices → Pair through relay, with `reind pair` for a
   computer without the app.

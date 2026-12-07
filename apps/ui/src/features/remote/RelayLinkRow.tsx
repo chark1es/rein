@@ -160,6 +160,7 @@ export function RelayLinkView({
   connectUrl,
   signIn: controls,
   onPair,
+  accountTrusted = false,
 }: {
   status: RelayLinkStatus;
   now: number;
@@ -167,6 +168,11 @@ export function RelayLinkView({
   signIn?: RelayLinkSignIn | null | undefined;
   /** Opens the pairing code, offered once this app made the computer reachable. */
   onPair?: (() => void) | undefined;
+  /**
+   * rein-connect vouches for this computer to the account's devices
+   * (ADR-097), so they reach it without a code. Only then does the row say so.
+   */
+  accountTrusted?: boolean | undefined;
 }) {
   const { t } = useTranslation("settings");
   if (status.state === "off") return null;
@@ -241,17 +247,20 @@ export function RelayLinkView({
         break;
       case "reachable":
         if (status.state === "connected") {
+          const reachable = accountTrusted
+            ? t("hosts.relayLink.reachableAccount")
+            : t("hosts.relayLink.reachable");
           // The next step for a phone, as a quiet link: a pairing code for
           // this computer.
           detail = onPair ? (
             <>
-              {t("hosts.relayLink.reachable")}{" "}
+              {reachable}{" "}
               <button type="button" className="q-link" onClick={onPair}>
                 {t("hosts.relayLink.pairPhone")}
               </button>
             </>
           ) : (
-            t("hosts.relayLink.reachable")
+            reachable
           );
         }
         break;
@@ -324,11 +333,13 @@ export function RelayLinkRow({
   connectUrl,
   signIn,
   onPair,
+  accountTrusted,
 }: {
   now: number;
   connectUrl?: string | null | undefined;
   signIn?: RelayLinkSignIn | null | undefined;
   onPair?: (() => void) | undefined;
+  accountTrusted?: boolean | undefined;
 }) {
   const status = useRelayLinkStatus();
   return status ? (
@@ -338,6 +349,7 @@ export function RelayLinkRow({
       connectUrl={connectUrl}
       signIn={signIn}
       onPair={onPair}
+      accountTrusted={accountTrusted}
     />
   ) : null;
 }

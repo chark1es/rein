@@ -6235,10 +6235,12 @@ code for such a computer connects at once instead of opening the code check. If 
 changes later (it signed in again with a new key, such as after a reinstall), the client follows the
 key the account publishes and reconnects; that is what trusting the account means. A computer
 without the flag (an older relay) keeps the code check and its pinned key, and direct LAN/Tailscale
-pairing is unchanged. The desktop's relay-link row says "Your devices signed in to this account can
-reach it." and drops ADR-096's "Pair a phone" link when its computer is account-trusted; the phone's
-empty list says to sign in to the desktop app with this account, no code needed. The "Pair with …
-first" notes stay for computers that still need a code.
+pairing is unchanged. When its computer is account-trusted, the desktop's relay-link row says "Your
+devices signed in to this account can reach it." and drops ADR-096's "Pair a phone" link; otherwise
+it keeps "Reachable from your other devices." and the link. The phone's empty list says to sign in to
+the desktop app with this account and promises nothing about codes: it cannot know whether the
+computer that appears will be vouched for. The "Pair with … first" notes stay for computers that
+still need a code.
 
 Rejected: computed (implicit) links (every reader would need to learn them, and pairing scopes still
 need rows); `admin` on account links (an account sign-in would then be able to re-home computers and
