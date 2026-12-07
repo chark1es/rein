@@ -15,7 +15,14 @@
  * - deep links (`/app/settings/hosts`, `/app/t/<id>`, `/app/add`) reload;
  * - the manifest is served and points inside `/app/`;
  * - the preview loader renders a document whose script runs;
- * - `/app/` and `/demo/` keep their storage apart;
+ * - every spelling of `/app/`, the preview loader and `/demo/` the relay
+ *   resolves (`/%61pp/`, `//app/`, `/./app/`, `/app%2Findex.html`, …)
+ *   carries that area's policy;
+ * - `/demo/` runs in a CSP sandbox on an opaque origin (`self.origin` is
+ *   `"null"`), where the browser refuses it this origin's storage; it still
+ *   boots, opens a thread and switches views, on its own and framed by the
+ *   landing page;
+ * - the website's pages run under `script-src 'self'` with no violation;
  * - sign-in leaves for the provider with `<origin>/app/auth/callback`, which
  *   the relay accepts without it being listed in `redirect_uris`.
  *
@@ -25,7 +32,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
-import { createServer as createHttpServer } from "node:http";
+import { createServer as createHttpServer, request as httpRequest } from "node:http";
 import { createServer } from "node:net";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -90,6 +97,25 @@ async function waitFor(check, what, timeoutMs = 60_000) {
   }
 }
 
+/** A GET with the path sent byte for byte (fetch would normalise it). */
+function rawGet(origin, path) {
+  const { hostname, port } = new URL(origin);
+  return new Promise((ok, fail) => {
+    const request = httpRequest({ hostname, port, path, method: "GET" }, (response) => {
+      let body = "";
+      response.setEncoding("utf8");
+      response.on("data", (chunk) => {
+        body += chunk;
+      });
+      response.on("end", () =>
+        ok({ status: response.statusCode, headers: response.headers, body }),
+      );
+    });
+    request.on("error", fail);
+    request.end();
+  });
+}
+
 const failures = [];
 function check(condition, label, detail = "") {
   if (condition) console.log(`ok   ${label}`);
@@ -138,7 +164,11 @@ try {
   if (docker.status !== 0) throw new Error(`docker run failed: ${docker.stderr}`);
   cleanups.push(() => spawnSync("docker", ["rm", "-f", pgName]));
   await waitFor(
-    () => spawnSync("docker", ["exec", pgName, "pg_isready", "-U", "rein"]).status === 0,
+    // Over TCP: initdb's temporary server answers on the socket only, then
+    // restarts, so a socket probe can pass before the real server is up.
+    () =>
+      spawnSync("docker", ["exec", pgName, "pg_isready", "-h", "127.0.0.1", "-U", "rein"])
+        .status === 0,
     "postgres",
   );
 
@@ -220,8 +250,66 @@ try {
   check(app.status === 200, "/app/ is served", String(app.status));
   check(csp.includes("script-src 'self' 'wasm-unsafe-eval'"), "/app/ carries the app CSP", csp);
   check(app.headers.get("referrer-policy") === "no-referrer", "/app/ sends no referrer");
-  const site = await fetch(`${origin}/`);
-  check(!site.headers.has("content-security-policy"), "/ keeps its own headers");
+  for (const path of ["/", "/privacy/", "/terms/", "/nope"]) {
+    const site = await fetch(`${origin}${path}`);
+    const policy = site.headers.get("content-security-policy") ?? "";
+    check(
+      policy.includes("script-src 'self';") &&
+        policy.includes("object-src 'none'") &&
+        policy.includes("base-uri 'self'") &&
+        policy.includes("frame-ancestors 'none'"),
+      `${path} carries the site's policy`,
+      policy,
+    );
+  }
+  const demoHead = await fetch(`${origin}/demo/`);
+  const demoPolicy = demoHead.headers.get("content-security-policy") ?? "";
+  check(
+    demoPolicy.startsWith("sandbox allow-scripts ") &&
+      !demoPolicy.includes("allow-same-origin") &&
+      demoPolicy.includes("script-src 'self' 'wasm-unsafe-eval'"),
+    "/demo/ is sandboxed without allow-same-origin",
+    demoPolicy,
+  );
+  check(demoHead.headers.get("access-control-allow-origin") === "*", "/demo/ files allow null");
+
+  // Spellings the file service resolves to the same files keep their policy.
+  const spellings = [
+    ["/%61pp/", "app"],
+    ["/app%2Findex.html", "app"],
+    ["/app/%69ndex.html", "app"],
+    ["/app/index%2Ehtml", "app"],
+    ["//app/", "app"],
+    ["/./app/", "app"],
+    ["/%2E/app/", "app"],
+    ["/app//t/thr_e2e", "app"],
+    ["/app/preview-frame%2Ehtml", "loader"],
+    ["/%61pp/preview-frame.html", "loader"],
+    ["//app//preview-frame.html", "loader"],
+    ["/./app/./preview%2Dframe.html", "loader"],
+    ["/%64emo/", "demo"],
+    ["//demo/", "demo"],
+    ["/./demo/index%2Ehtml", "demo"],
+  ];
+  for (const [path, area] of spellings) {
+    const response = await rawGet(origin, path);
+    const policy = String(response.headers["content-security-policy"] ?? "");
+    const served =
+      area === "loader"
+        ? response.body.includes("rein:preview-loader")
+        : response.body.includes(`/${area}/assets/`);
+    const right =
+      area === "app"
+        ? policy.includes("frame-ancestors 'none'") && !policy.startsWith("sandbox")
+        : area === "loader"
+          ? policy.startsWith("sandbox allow-scripts;")
+          : policy.startsWith("sandbox allow-scripts allow-forms");
+    check(
+      response.status === 200 && served && right,
+      `${path} serves the ${area} with its policy`,
+      `${response.status} ${policy.slice(0, 60)}`,
+    );
+  }
   for (const path of ["/app/settings/hosts", "/app/t/thr_e2e", "/app/auth/callback", "/app/add"]) {
     const response = await fetch(`${origin}${path}`);
     const body = await response.text();
@@ -341,24 +429,109 @@ try {
     check(new URL(page.url()).pathname === path, `${path} stays put after a reload`, page.url());
   }
 
-  // Storage: the app's keys are under /app/, the demo's under /demo/.
+  // The demo runs on an opaque origin: the browser refuses it this origin's
+  // storage, so it can neither read nor clear the app's, and it still works.
   await page.goto(`${origin}/app/`);
   await page.waitForSelector("#root > *");
   await page.evaluate(() => window.localStorage.setItem("rein.e2e", "app"));
   const demo = await context.newPage();
-  await demo.goto(`${origin}/demo/`);
+  demo.on("pageerror", (error) => violations.push(`demo page error: ${error.message}`));
+  demo.on("console", (message) => {
+    if (message.type() === "error" && message.text().includes("CSP violation")) {
+      violations.push(`demo: ${message.text()}`);
+    }
+  });
+  // Before the app's own scripts: what the browser itself allows here.
+  await demo.addInitScript(() => {
+    const probe = (read) => {
+      try {
+        read();
+        return "open";
+      } catch (error) {
+        return error?.name ?? String(error);
+      }
+    };
+    window.__native = {
+      origin: String(self.origin),
+      localStorage: probe(() => window.localStorage.length),
+      sessionStorage: probe(() => window.sessionStorage.length),
+      indexedDB: probe(() => window.indexedDB.open("rein-e2e-probe")),
+      cookie: probe(() => document.cookie),
+    };
+  });
+  await demo.goto(`${origin}/demo/?mock=1`);
   await demo.waitForSelector("#root > *", { timeout: 30_000 });
-  const demoSees = await demo.evaluate(() => window.localStorage.getItem("rein.e2e"));
-  await demo.evaluate(() => window.localStorage.clear());
-  const raw = await context.newPage();
-  await raw.goto(`${origin}/privacy/`);
-  const keys = await raw.evaluate(() => Object.keys(window.localStorage));
-  check(demoSees === null, "the demo cannot read the app's storage");
-  check(keys.includes("/app/rein.e2e"), "the demo's clear leaves the app's keys", keys.join(", "));
+  const native = await demo.evaluate(() => window.__native);
+  check(native.origin === "null", "the demo's origin is opaque", JSON.stringify(native));
   check(
-    keys.every((key) => key.startsWith("/app/") || key.startsWith("/demo/")),
-    "every key the two builds wrote is namespaced",
-    keys.join(", "),
+    native.localStorage === "SecurityError" &&
+      native.sessionStorage === "SecurityError" &&
+      native.indexedDB === "SecurityError" &&
+      native.cookie === "SecurityError",
+    "the browser refuses the demo this origin's storage",
+    JSON.stringify(native),
+  );
+  const demoSees = await demo.evaluate(() => [
+    window.localStorage.getItem("rein.e2e"),
+    window.localStorage.getItem("/app/rein.e2e"),
+    typeof window.indexedDB,
+  ]);
+  check(
+    demoSees[0] === null && demoSees[1] === null && demoSees[2] === "undefined",
+    "the demo runs on memory storage and sees none of the app's",
+    JSON.stringify(demoSees),
+  );
+  await demo.evaluate(() => window.localStorage.clear());
+  const sidebar = demo.getByRole("navigation", { name: "Threads" });
+  await sidebar.locator(".q-inbox-active [role='option']").first().click({ timeout: 30_000 });
+  await demo.waitForURL(/\/demo\/t\//, { timeout: 10_000 }).catch(() => {});
+  check(
+    new URL(demo.url()).pathname.startsWith("/demo/t/"),
+    "the sandboxed demo opens a thread",
+    demo.url(),
+  );
+  await demo.getByRole("tab", { name: "IDE" }).click();
+  await demo.getByRole("tree", { name: "Workspace files" }).waitFor({ timeout: 10_000 });
+  await demo.getByRole("tab", { name: "Thread" }).click();
+  await demo.getByRole("button", { name: "Thread actions" }).first().waitFor({ timeout: 10_000 });
+  check(true, "the sandboxed demo switches views");
+  const raw = await context.newPage();
+  await raw.goto(`${origin}/app/`);
+  await raw.waitForSelector("#root > *");
+  const appKeys = await raw.evaluate(() => [
+    window.localStorage.getItem("rein.e2e"),
+    Object.keys(window.localStorage),
+  ]);
+  check(appKeys[0] === "app", "the app's storage survives the demo", JSON.stringify(appKeys));
+
+  // The landing page and the legal pages under the site's policy, and the
+  // landing page's live demo frame.
+  const landing = await context.newPage();
+  const siteViolations = [];
+  landing.on("console", (message) => {
+    if (message.type() === "error" && message.text().includes("CSP violation")) {
+      siteViolations.push(`${landing.url()}: ${message.text()}`);
+    }
+  });
+  landing.on("pageerror", (error) => siteViolations.push(`page error: ${error.message}`));
+  for (const path of ["/privacy/", "/terms/"]) {
+    await landing.goto(`${origin}${path}`);
+    await landing.waitForSelector("#root > *", { timeout: 30_000 });
+  }
+  await landing.goto(`${origin}/`);
+  await landing.waitForSelector("#root > *", { timeout: 30_000 });
+  await landing.getByRole("radio", { name: "Live demo" }).click();
+  const frame = landing.frameLocator("iframe.s-frame-live");
+  await frame.locator("#root > *").first().waitFor({ timeout: 30_000 });
+  const framedOrigin = await landing
+    .frames()
+    .find((child) => child.url().includes("/demo/"))
+    ?.evaluate(() => String(self.origin));
+  check(framedOrigin === "null", "the landing page frames the sandboxed demo", framedOrigin);
+  check(
+    siteViolations.length === 0,
+    "the site's pages run under their policy",
+    siteViolations.join("; "),
   );
 
   // Sign-in leaves for the provider with the callback under /app/.
