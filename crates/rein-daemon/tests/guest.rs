@@ -4940,6 +4940,7 @@ async fn a_subscriber_never_sees_one_threads_event_overtake_anothers() {
                 attachments: Vec::new(),
                 steer: false,
                 turn_id: None,
+                client_message_id: None,
             })
             .await
     });
@@ -5075,6 +5076,7 @@ async fn a_send_message_mid_append_still_delivers_after_the_socket_resets() {
             attachments: Vec::new(),
             steer: false,
             turn_id: None,
+            client_message_id: None,
         },
     };
     ws.send(Message::Text(

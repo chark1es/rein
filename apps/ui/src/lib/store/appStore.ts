@@ -28,7 +28,7 @@ import type {
 } from "@/gen";
 import { isTurnRunning } from "@/lib/agent";
 import type { ReinClient } from "@/lib/client/client";
-import { outcomeUnknown } from "@/lib/client/client";
+import { neverDispatched, outcomeUnknown } from "@/lib/client/client";
 import { createClientFromEnv, readBootConfig } from "@/lib/client/config";
 import { clientSource, toProtoError } from "@/lib/client/errors";
 import type { ConnectionSnapshot, EventEnvelope } from "@/lib/client/types";
@@ -67,7 +67,14 @@ import {
   undoLatestThreadAction,
 } from "@/lib/threadUndo";
 import { dismissToast, pushToast, type ToastId } from "@/lib/toast";
-import { createThreadLog, foldEvent, isRealTurn, type ThreadLog } from "./projection";
+import { type HeldStatus, readAllHeldReplies, removeHeldReply, saveHeldReply } from "./heldReplies";
+import {
+  createThreadLog,
+  foldEvent,
+  isRealTurn,
+  type PendingMessage,
+  type ThreadLog,
+} from "./projection";
 
 export type Theme = "light" | "dark" | "system";
 
@@ -1026,6 +1033,9 @@ function activeMachineId(): string | null {
 export function startConnection(): void {
   if (started) return;
   started = true;
+  // Replies a previous run held come back as rows before the first connect
+  // (ADR-093), so the outbox sends them once the computer is reachable.
+  restoreHeldReplies();
   const app = getClient();
   // The machine this client dials. The transport reads the active machine on
   // each attempt, so a handshake counts for it only while it is still active.
@@ -2473,10 +2483,477 @@ export type SendOptions = {
  *
  * `unclear` means the frame was written and the adapter never answered: the
  * turn may hold the text, so the composer keeps the draft instead of clearing
- * it while the person decides.
+ * it while the person decides. `queued` means the outbox holds the message
+ * (its row shows it) and sends it when the host is reachable (ADR-093), so
+ * the composer clears as for a sent message: the outbox keeps the words, on
+ * this device across a reload too (`heldReplies`).
  */
-export type SendResult = "sent" | "unclear" | "failed";
+export type SendResult = "sent" | "queued" | "unclear" | "failed";
 
+/**
+ * How long a message waits in the outbox for its host before it is kept as
+ * Not sent (ADR-093). Long enough for a reconnect after a sleep or a network
+ * change; short enough that a message never lands minutes after the person
+ * stopped expecting it.
+ */
+export const OUTBOX_GIVE_UP_MS = 2 * 60_000;
+
+/** Most messages one thread's outbox holds at once. */
+export const OUTBOX_MAX_PER_THREAD = 20;
+
+/** Pause before asking again when a send timed out on a live connection. */
+export const OUTBOX_RETRY_PAUSE_MS = 1_500;
+
+/** One message the outbox owns until the daemon answers it (ADR-093). */
+type OutboxEntry = {
+  threadId: ThreadId;
+  /** The optimistic row's id. */
+  localId: string;
+  /** Sent as `client_message_id`; the same on every resend. */
+  clientMessageId: string;
+  text: string;
+  attachments: Attachment[];
+  steer: boolean;
+  observedTurn: string | null | undefined;
+  /** When the message first waited; the give-up clock runs from here. */
+  since: number;
+  /** The daemon the message was written for, when the client knew it. */
+  daemonMachineId: string | null;
+  /**
+   * Whether an earlier attempt may have reached a daemon: its answer was
+   * lost after the frame was written. See [`mayResend`].
+   */
+  maybeSent: boolean;
+  /**
+   * Whether one of those attempts went to a daemon that does not
+   * deduplicate. Such a daemon may have appended the message under an id of
+   * its own, which no later daemon can recognise, so the message is never
+   * resent under its id again (ADR-093).
+   */
+  maybeSentUnkeyed: boolean;
+  /** The thread's host, the key its stored copy is kept under. */
+  host: string;
+  /** When the person sent it, for the row. */
+  at: string;
+  /**
+   * Whether the outbox holds it for the person (the composer cleared): it is
+   * then kept on this device until the daemon accepts it or the person
+   * discards it, so a reload brings it back (`heldReplies`).
+   */
+  held: boolean;
+  /**
+   * The composer waiting on this send's first answer. A refusal it hears
+   * leaves the draft in the composer; one heard later keeps the row instead.
+   */
+  report?: ((result: SendResult) => void) | undefined;
+};
+
+/** What one attempt learned. */
+type SendAttempt =
+  | { kind: "accepted"; queuedId: string | null; unrecorded: boolean }
+  | { kind: "unclear"; proto: ProtoError }
+  | { kind: "refused"; proto: ProtoError }
+  | { kind: "unknown"; proto: ProtoError; neverSent: boolean };
+
+/**
+ * Why a message left the outbox without an answer.
+ *
+ * - `gaveUp`: the host stayed out of reach. Retry sends it again under the
+ *   same id, which is safe: the daemon answers a repeat once.
+ * - `refused`: the daemon said no. It remembers that under the old id, so
+ *   Retry sends a new message.
+ * - `uncertain`: it may already be in the thread, and the daemon reached now
+ *   cannot recognise a repeat. Only an explicit Send again (a new message)
+ *   sends it.
+ */
+type UnsentReason = "gaveUp" | "refused" | "uncertain";
+
+/**
+ * The one rule for sending a message again under its id (ADR-093): fine if
+ * no attempt may have arrived; otherwise only to a daemon that deduplicates
+ * now, and only if every attempt that may have arrived went to one too.
+ */
+function mayResend(entry: OutboxEntry, deduplicates: boolean): boolean {
+  return !entry.maybeSent || (deduplicates && !entry.maybeSentUnkeyed);
+}
+
+/** Messages waiting for an answer, oldest first, across threads. */
+const outbox: OutboxEntry[] = [];
+/** Threads whose outbox is being worked through now. */
+const pumping = new Set<ThreadId>();
+/** Bumped by a reset, so a pump from before it stops. */
+let outboxGeneration = 0;
+/** Messages kept as Not sent (or May have been delivered), by row id. */
+const unsent = new Map<string, OutboxEntry & { reason: UnsentReason }>();
+
+/**
+ * The transcript item id a message sent with `clientMessageId` is journaled
+ * under (ADR-093). The optimistic row carries it, so the transcript row that
+ * arrives replaces exactly that row rather than the first with equal text.
+ */
+export function clientItemId(clientMessageId: string): string {
+  return `item_client_${clientMessageId}`;
+}
+
+/**
+ * Writes a held reply's stored copy, as it stands now. `inFlight` marks an
+ * attempt that is about to leave: the stored copy then says it may have
+ * arrived (to a daemon that does or does not deduplicate), so a run that dies
+ * before the answer never resends it blindly. The attempt's outcome rewrites
+ * or removes the copy.
+ */
+function persistHeld(
+  entry: OutboxEntry,
+  status: HeldStatus,
+  inFlight?: { deduplicates: boolean },
+): void {
+  if (!entry.held) return;
+  saveHeldReply(entry.host, entry.threadId, {
+    clientMessageId: entry.clientMessageId,
+    text: entry.text,
+    attachments: entry.attachments,
+    at: entry.at,
+    since: entry.since,
+    daemonMachineId: entry.daemonMachineId,
+    maybeSent: entry.maybeSent || inFlight !== undefined,
+    maybeSentUnkeyed: entry.maybeSentUnkeyed || (inFlight !== undefined && !inFlight.deduplicates),
+    status,
+  });
+}
+
+/** Holds a reply for the person: it is theirs to see until it is answered. */
+function hold(entry: OutboxEntry): void {
+  if (entry.held) return;
+  entry.held = true;
+  persistHeld(entry, "waiting");
+}
+
+/** Forgets a reply's stored copy once nothing more can happen to it. */
+function release(entry: OutboxEntry): void {
+  removeHeldReply(entry.host, entry.threadId, entry.clientMessageId);
+  entry.held = false;
+}
+
+function connectionOnline(): boolean {
+  return getState().connection.status === "online";
+}
+
+/** Changes one optimistic row, or removes it with `null`. */
+function patchPending(
+  threadId: ThreadId,
+  localId: string,
+  patch: Partial<PendingMessage> | null,
+): void {
+  const current = getState();
+  const log = current.logs[threadId];
+  if (!log?.pending.some((message) => message.id === localId)) return;
+  setState({
+    ...current,
+    logs: {
+      ...current.logs,
+      [threadId]: {
+        ...log,
+        pending:
+          patch === null
+            ? log.pending.filter((message) => message.id !== localId)
+            : log.pending.map((message) =>
+                message.id === localId ? { ...message, ...patch } : message,
+              ),
+      },
+    },
+  });
+}
+
+function dequeue(entry: OutboxEntry): void {
+  const index = outbox.indexOf(entry);
+  if (index >= 0) outbox.splice(index, 1);
+}
+
+/** Answers the composer once, if it is still waiting. */
+function report(entry: OutboxEntry, result: SendResult): boolean {
+  const waiting = entry.report;
+  if (!waiting) return false;
+  entry.report = undefined;
+  if (result === "queued") hold(entry);
+  waiting(result);
+  return true;
+}
+
+function hostLabel(threadId: ThreadId): string | undefined {
+  return getState().threads[threadId]?.host;
+}
+
+function waitingIn(threadId: ThreadId): number {
+  return outbox.filter((entry) => entry.threadId === threadId).length;
+}
+
+/** Sends one outbox message once and sorts the answer. */
+async function attemptSend(entry: OutboxEntry): Promise<SendAttempt> {
+  const app = getClient();
+  try {
+    const response = await app.request({
+      type: "send_message",
+      thread_id: entry.threadId,
+      text: entry.text,
+      attachments: entry.attachments.map((attachment) => attachment.id),
+      steer: entry.steer,
+      ...(entry.observedTurn ? { turn_id: entry.observedTurn } : {}),
+      client_message_id: entry.clientMessageId,
+    });
+    if (response.type !== "message_accepted") {
+      return { kind: "accepted", queuedId: null, unrecorded: false };
+    }
+    return {
+      kind: "accepted",
+      queuedId: response.queued_message_id ?? null,
+      unrecorded: response.unrecorded,
+    };
+  } catch (error) {
+    const proto = toProtoError(error);
+    if (proto.code === "delivery_unclear") return { kind: "unclear", proto };
+    if (outcomeUnknown(error)) return { kind: "unknown", proto, neverSent: neverDispatched(error) };
+    // A daemon that deduplicates forgets an internal failure on purpose (it
+    // changed nothing), so it is asked again under the same id rather than
+    // shown as a refusal.
+    if (proto.code === "internal" && clientSource(proto) === null && app.clientMessageIds) {
+      return { kind: "unknown", proto, neverSent: false };
+    }
+    return { kind: "refused", proto };
+  }
+}
+
+/**
+ * Keeps a message as a row with its text: Not sent, or May have been
+ * delivered when it may already be in the thread.
+ */
+function keepUnsent(entry: OutboxEntry, reason: UnsentReason): void {
+  dequeue(entry);
+  entry.held = true;
+  persistHeld(entry, reason);
+  const { report: _waiting, ...kept } = entry;
+  unsent.set(entry.localId, { ...kept, reason });
+  patchPending(entry.threadId, entry.localId, {
+    sending: false,
+    waiting: false,
+    unsent: true,
+    uncertain: reason === "uncertain",
+  });
+}
+
+/** Resolves when the connection is online, or after `ms`. */
+function untilOnline(ms: number): Promise<void> {
+  if (connectionOnline() || ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => {
+    const finish = () => {
+      clearTimeout(timer);
+      unsubscribe();
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    const unsubscribe = store.subscribe(() => {
+      if (connectionOnline()) finish();
+    });
+  });
+}
+
+function pause(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** The refusal toast, worded for whether the composer still has the draft. */
+function refusalToast(threadId: ThreadId, proto: ProtoError, draftInComposer: boolean): void {
+  const host = hostLabel(threadId);
+  pushToast({
+    variant: "error",
+    title: host
+      ? i18n.t("composer:toasts.sendFailed.title", { host })
+      : i18n.t("composer:toasts.sendFailed.titleAnyHost"),
+    description: draftInComposer
+      ? i18n.t("composer:toasts.sendFailed.description", { message: proto.message })
+      : i18n.t("composer:toasts.sendFailed.kept", { message: proto.message }),
+  });
+}
+
+/**
+ * Works through one thread's outbox in order (ADR-093).
+ *
+ * Each message is sent with its client message id. A drop, timeout or
+ * missing connection leaves it waiting; it is sent again with the same id
+ * when the connection is back, and the daemon answers a repeat with the first
+ * answer, so it is shown once.
+ *
+ * One rule guards every resend: a message that may already have reached a
+ * daemon is sent again only to a daemon whose own, current hello says it
+ * deduplicates. Otherwise it stays as May have been delivered, never sent
+ * twice on its own and never reported as failed.
+ *
+ * Only a real refusal, or a host that stays unreachable past
+ * [`OUTBOX_GIVE_UP_MS`], ends a message as a Not sent row that keeps the
+ * text.
+ */
+async function pumpOutbox(threadId: ThreadId): Promise<void> {
+  if (pumping.has(threadId)) return;
+  pumping.add(threadId);
+  const generation = outboxGeneration;
+  try {
+    for (;;) {
+      if (generation !== outboxGeneration) return;
+      const entry = outbox.find((candidate) => candidate.threadId === threadId);
+      if (!entry) return;
+      const left = entry.since + OUTBOX_GIVE_UP_MS - Date.now();
+      if (left <= 0) {
+        // The host stayed out of reach. The message is kept, never dropped.
+        const uncertain = !mayResend(entry, getClient().clientMessageIds);
+        const host = hostLabel(threadId);
+        if (!report(entry, "queued")) {
+          pushToast({
+            variant: "error",
+            title: i18n.t("composer:toasts.notSent.title"),
+            description: host
+              ? i18n.t("composer:toasts.notSent.description", { host })
+              : i18n.t("composer:toasts.notSent.descriptionAnyHost"),
+          });
+        }
+        keepUnsent(entry, uncertain ? "uncertain" : "gaveUp");
+        continue;
+      }
+      if (!connectionOnline()) {
+        // Nothing can be sent now; answer the composer so it clears, and
+        // show the row as waiting rather than failed.
+        report(entry, "queued");
+        patchPending(threadId, entry.localId, { waiting: true });
+        await untilOnline(left);
+        continue;
+      }
+      // The connection is online, so the flag below is this socket's hello.
+      const deduplicates = getClient().clientMessageIds;
+      if (!mayResend(entry, deduplicates)) {
+        report(entry, "queued");
+        keepUnsent(entry, "uncertain");
+        continue;
+      }
+      const reached = getState().daemonMachineId;
+      if (entry.daemonMachineId && reached && reached !== entry.daemonMachineId) {
+        // The app now talks to another computer, which has no such thread.
+        report(entry, "queued");
+        keepUnsent(entry, entry.maybeSent ? "uncertain" : "gaveUp");
+        continue;
+      }
+      // A daemon that names its own item ids leaves equal text as the only
+      // way to match the transcript row to this one.
+      patchPending(threadId, entry.localId, { waiting: false, legacy: !deduplicates });
+      persistHeld(entry, "waiting", { deduplicates });
+      const attempt = await attemptSend(entry);
+      switch (attempt.kind) {
+        case "accepted": {
+          dequeue(entry);
+          if (attempt.unrecorded) {
+            // The agent has the words but the transcript row was not saved.
+            // The send succeeded, so the row stays sent and nothing invites a
+            // resend.
+            const host = hostLabel(threadId);
+            pushToast({
+              variant: "info",
+              title: i18n.t("composer:toasts.unrecorded.title"),
+              description: host
+                ? i18n.t("composer:toasts.unrecorded.description", { host })
+                : i18n.t("composer:toasts.unrecorded.descriptionAnyHost"),
+            });
+          }
+          // A queued message has no transcript item yet: the durable queue row
+          // from `thread_upserted` replaces the optimistic one.
+          patchPending(
+            threadId,
+            entry.localId,
+            attempt.queuedId ? null : { sending: false, waiting: false },
+          );
+          release(entry);
+          report(entry, "sent");
+          break;
+        }
+        case "unclear": {
+          // The daemon wrote the steer before the connection failed, so the
+          // turn may already hold it. The row stays sent so the transcript
+          // never invites a resend automatically.
+          dequeue(entry);
+          patchPending(threadId, entry.localId, { sending: false, waiting: false });
+          release(entry);
+          const composer = report(entry, "unclear");
+          pushToast({
+            variant: "info",
+            title: i18n.t("composer:toasts.unclear.title"),
+            description: composer
+              ? i18n.t("composer:toasts.unclear.draft", { message: attempt.proto.message })
+              : i18n.t("composer:toasts.unclear.queue", { message: attempt.proto.message }),
+          });
+          break;
+        }
+        case "refused": {
+          if (report(entry, "failed")) {
+            // The composer still has the draft, so the row goes.
+            dequeue(entry);
+            patchPending(threadId, entry.localId, null);
+            refusalToast(threadId, attempt.proto, true);
+          } else {
+            // The composer cleared when the message was queued, so the row
+            // is the copy on screen: it stays, marked Not sent.
+            keepUnsent(entry, "refused");
+            refusalToast(threadId, attempt.proto, false);
+          }
+          break;
+        }
+        case "unknown": {
+          // The answer was lost. Ask again with the same id: after the
+          // reconnect, or after a pause when the connection itself is up and
+          // only this answer was slow. The rule above decides at that point
+          // whether the daemon reached then may receive it again.
+          if (!attempt.neverSent) {
+            entry.maybeSent = true;
+            if (!deduplicates) entry.maybeSentUnkeyed = true;
+          }
+          report(entry, "queued");
+          persistHeld(entry, "waiting");
+          if (connectionOnline()) await pause(OUTBOX_RETRY_PAUSE_MS);
+          break;
+        }
+      }
+    }
+  } finally {
+    if (generation === outboxGeneration) pumping.delete(threadId);
+  }
+}
+
+/** Puts one message in its thread's outbox and starts working through it. */
+function enqueueSend(entry: OutboxEntry): void {
+  persistHeld(entry, "waiting");
+  outbox.push(entry);
+  void pumpOutbox(entry.threadId);
+}
+
+/** Says the outbox is full; the message itself stays where it is. */
+function outboxFullToast(threadId: ThreadId, draftInComposer: boolean): void {
+  const host = hostLabel(threadId);
+  pushToast({
+    variant: "error",
+    title: host
+      ? i18n.t("composer:toasts.sendFailed.title", { host })
+      : i18n.t("composer:toasts.sendFailed.titleAnyHost"),
+    description: draftInComposer
+      ? i18n.t("composer:toasts.outboxFull")
+      : i18n.t("composer:toasts.outboxFullRetry"),
+  });
+}
+
+/**
+ * Sends a message, through the outbox (ADR-093).
+ *
+ * The optimistic row appears at once. When the connection is up and nothing
+ * of this thread waits ahead of it, the first answer comes back here as
+ * before: `sent`, `unclear`, or `failed` for a real refusal (the composer
+ * keeps its draft). Otherwise, and whenever the answer is lost to a drop, the
+ * outbox holds the message (`queued`) and sends it with the same id once the
+ * host is reachable.
+ */
 export async function sendMessage(
   threadId: ThreadId,
   text: string,
@@ -2487,15 +2964,26 @@ export async function sendMessage(
   if (!body && attachments.length === 0) return "failed";
   const state = getState();
   const log = state.logs[threadId] ?? createThreadLog();
-  const localId = `local-${++localCounter}`;
+  const waitingAhead = waitingIn(threadId);
+  if (waitingAhead >= OUTBOX_MAX_PER_THREAD) {
+    // The outbox is bounded; the composer keeps this draft.
+    outboxFullToast(threadId, true);
+    return "failed";
+  }
+  const clientMessageId = newStartId();
+  const localId = clientItemId(clientMessageId);
   const at = new Date().toISOString();
+  const online = connectionOnline();
   setState({
     ...state,
     logs: {
       ...state.logs,
       [threadId]: {
         ...log,
-        pending: [...log.pending, { id: localId, text: body, attachments, at, sending: true }],
+        pending: [
+          ...log.pending,
+          { id: localId, text: body, attachments, at, sending: true, waiting: !online },
+        ],
       },
     },
   });
@@ -2507,104 +2995,164 @@ export async function sendMessage(
       ? options.observedTurnId
       : getState().threads[threadId]?.active_turn_id
     : undefined;
-  try {
-    const response = await getClient().request({
-      type: "send_message",
-      thread_id: threadId,
-      text: body,
-      attachments: attachments.map((attachment) => attachment.id),
-      steer: options.steer ?? false,
-      ...(observedTurn ? { turn_id: observedTurn } : {}),
-    });
-    // A queued message has no transcript item yet: the durable queue row from
-    // `thread_upserted` replaces the optimistic one, so drop the local row.
-    const queuedId = response.type === "message_accepted" ? response.queued_message_id : null;
-    if (response.type === "message_accepted" && response.unrecorded) {
-      // The agent has the words but the transcript row was not saved. The send
-      // succeeded, so the row stays sent and nothing invites a resend.
-      const host = getState().threads[threadId]?.host;
-      pushToast({
-        variant: "info",
-        title: i18n.t("composer:toasts.unrecorded.title"),
-        description: host
-          ? i18n.t("composer:toasts.unrecorded.description", { host })
-          : i18n.t("composer:toasts.unrecorded.descriptionAnyHost"),
-      });
-    }
-    const current = getState();
-    const currentLog = current.logs[threadId];
-    if (currentLog) {
-      setState({
-        ...current,
-        logs: {
-          ...current.logs,
-          [threadId]: {
-            ...currentLog,
-            pending: queuedId
-              ? currentLog.pending.filter((message) => message.id !== localId)
-              : currentLog.pending.map((message) =>
-                  message.id === localId ? { ...message, sending: false } : message,
-                ),
-          },
-        },
-      });
-    }
-    return "sent";
-  } catch (error) {
-    const proto = toProtoError(error);
-    if (proto.code === "delivery_unclear") {
-      // The daemon wrote the steer before the connection failed, so the turn
-      // may already hold it. The composer keeps the draft (it is the person's
-      // only other copy until the recovered row appears, and clears it when
-      // that row does), and the row stays sent here so the transcript never
-      // invites a resend automatically.
-      const current = getState();
-      const currentLog = current.logs[threadId];
-      if (currentLog) {
-        setState({
-          ...current,
-          logs: {
-            ...current.logs,
-            [threadId]: {
-              ...currentLog,
-              pending: currentLog.pending.map((message) =>
-                message.id === localId ? { ...message, sending: false } : message,
-              ),
-            },
-          },
-        });
-      }
-      pushToast({
-        variant: "info",
-        title: i18n.t("composer:toasts.unclear.title"),
-        description: i18n.t("composer:toasts.unclear.draft", { message: proto.message }),
-      });
-      return "unclear";
-    }
-    const current = getState();
-    const currentLog = current.logs[threadId];
-    if (currentLog) {
-      setState({
-        ...current,
-        logs: {
-          ...current.logs,
-          [threadId]: {
-            ...currentLog,
-            pending: currentLog.pending.filter((message) => message.id !== localId),
-          },
-        },
-      });
-    }
-    const host = current.threads[threadId]?.host;
-    pushToast({
-      variant: "error",
-      title: host
-        ? i18n.t("composer:toasts.sendFailed.title", { host })
-        : i18n.t("composer:toasts.sendFailed.titleAnyHost"),
-      description: i18n.t("composer:toasts.sendFailed.description", { message: proto.message }),
-    });
-    return "failed";
+  const entry: OutboxEntry = {
+    threadId,
+    localId,
+    clientMessageId,
+    text: body,
+    attachments,
+    steer: options.steer ?? false,
+    observedTurn,
+    since: Date.now(),
+    daemonMachineId: getState().daemonMachineId,
+    maybeSent: false,
+    maybeSentUnkeyed: false,
+    host: state.threads[threadId]?.host ?? "",
+    at,
+    held: false,
+  };
+  if (!online || waitingAhead > 0) {
+    hold(entry);
+    enqueueSend(entry);
+    return "queued";
   }
+  return new Promise<SendResult>((resolve) => {
+    entry.report = resolve;
+    enqueueSend(entry);
+  });
+}
+
+/**
+ * Sends a Not sent or May have been delivered message again (ADR-093).
+ *
+ * A message whose host stayed out of reach keeps its id, so if it did arrive
+ * after all the daemon answers with that and it is still shown once. One the
+ * daemon refused, or one that may already be in the thread (Send again), is
+ * sent as a new message. A steer is retried as an ordinary send: the turn it
+ * was meant for may be over. When the thread's outbox is full the row stays
+ * as it is and a toast says so; returns whether it was taken.
+ */
+export function retryUnsentMessage(threadId: ThreadId, localId: string): boolean {
+  const kept = unsent.get(localId);
+  if (!kept || kept.threadId !== threadId) return false;
+  if (waitingIn(threadId) >= OUTBOX_MAX_PER_THREAD) {
+    outboxFullToast(threadId, false);
+    return false;
+  }
+  unsent.delete(localId);
+  const { reason, ...entry } = kept;
+  const fresh = reason !== "gaveUp";
+  // A new id is a new message: the old stored copy goes, the new one is held.
+  if (fresh) release(entry);
+  const clientMessageId = fresh ? newStartId() : entry.clientMessageId;
+  const nextLocalId = fresh ? clientItemId(clientMessageId) : localId;
+  patchPending(threadId, localId, {
+    id: nextLocalId,
+    sending: true,
+    unsent: false,
+    uncertain: false,
+    waiting: !connectionOnline(),
+  });
+  enqueueSend({
+    ...entry,
+    localId: nextLocalId,
+    clientMessageId,
+    // A new id has never been sent anywhere.
+    maybeSent: fresh ? false : entry.maybeSent,
+    maybeSentUnkeyed: fresh ? false : entry.maybeSentUnkeyed,
+    steer: false,
+    observedTurn: undefined,
+    since: Date.now(),
+    daemonMachineId: getState().daemonMachineId ?? entry.daemonMachineId,
+    held: true,
+  });
+  return true;
+}
+
+/** Removes a Not sent message the person no longer wants (ADR-093). */
+export function discardUnsentMessage(threadId: ThreadId, localId: string): void {
+  const kept = unsent.get(localId);
+  if (kept && kept.threadId !== threadId) return;
+  unsent.delete(localId);
+  if (kept) release(kept);
+  patchPending(threadId, localId, null);
+}
+
+let heldRestored = false;
+
+/**
+ * Brings back the replies a previous run held (ADR-093): waiting ones as
+ * waiting rows the outbox sends again under the same id where the resend
+ * rule allows, and Not sent or May have been delivered ones as those rows.
+ * Runs once per page load, before the first connection.
+ */
+export function restoreHeldReplies(): void {
+  if (heldRestored) return;
+  heldRestored = true;
+  const restored = readAllHeldReplies();
+  if (restored.length === 0) return;
+  // Time with the app closed doesn't count toward giving up: a reply whose
+  // window already ran out gets a fresh one from now, so it is still sent
+  // on its own once the computer is reachable.
+  const now = Date.now();
+  const state = getState();
+  const logs = { ...state.logs };
+  const waitingThreads = new Set<ThreadId>();
+  for (const { host, threadId, replies } of restored) {
+    const log = logs[threadId] ?? createThreadLog();
+    const rows: PendingMessage[] = [];
+    // Oldest first, so replies are sent again in the order they were written.
+    const ordered = [...replies].sort((a, b) => a.since - b.since);
+    for (const reply of ordered) {
+      const localId = clientItemId(reply.clientMessageId);
+      if (log.pending.some((message) => message.id === localId)) continue;
+      const entry: OutboxEntry = {
+        threadId,
+        localId,
+        clientMessageId: reply.clientMessageId,
+        text: reply.text,
+        attachments: reply.attachments,
+        steer: false,
+        observedTurn: undefined,
+        since:
+          reply.status === "waiting" && reply.since + OUTBOX_GIVE_UP_MS <= now ? now : reply.since,
+        daemonMachineId: reply.daemonMachineId,
+        maybeSent: reply.maybeSent,
+        maybeSentUnkeyed: reply.maybeSentUnkeyed,
+        host,
+        at: reply.at,
+        held: true,
+      };
+      const waiting = reply.status === "waiting";
+      rows.push({
+        id: localId,
+        text: reply.text,
+        attachments: reply.attachments,
+        at: reply.at,
+        sending: waiting,
+        waiting,
+        ...(waiting ? {} : { unsent: true, uncertain: reply.status === "uncertain" }),
+      });
+      if (waiting) {
+        outbox.push(entry);
+        waitingThreads.add(threadId);
+      } else {
+        unsent.set(localId, { ...entry, reason: reply.status as UnsentReason });
+      }
+    }
+    logs[threadId] = { ...log, pending: [...log.pending, ...rows] };
+  }
+  setState({ ...state, logs });
+  for (const threadId of waitingThreads) void pumpOutbox(threadId);
+}
+
+/** Empties the outbox; for tests. */
+export function resetOutboxForTests(): void {
+  heldRestored = false;
+  outboxGeneration += 1;
+  outbox.length = 0;
+  pumping.clear();
+  unsent.clear();
 }
 
 /**

@@ -354,14 +354,94 @@ describe("foldEvent", () => {
     expect(log.turns[0]?.imported).toBeUndefined();
   });
 
+  it("matches a row sent with a client id to its own item, not the first with equal words", () => {
+    const log = createThreadLog();
+    const row = (id: string) => ({
+      id,
+      text: "again",
+      attachments: [],
+      at: "2026-01-01T00:00:00.000Z",
+      sending: true,
+    });
+    log.pending.push(row("item_client_a"), row("item_client_b"));
+
+    const next = foldEvent(log, {
+      type: "item_completed",
+      thread_id: "t1",
+      turn_id: "turn_1",
+      item: {
+        kind: "message",
+        item_id: "item_client_b",
+        role: "user",
+        text: "again",
+        attachments: [],
+      },
+    });
+
+    // The second send's row goes; the first still waits for its own item.
+    expect(next.pending.map((message) => message.id)).toEqual(["item_client_a"]);
+  });
+
+  it("never lets a keyed item take a different reply's waiting row with the same words", () => {
+    // A was queued, then sent and ran; B, with the same words, still waits.
+    const log = createThreadLog();
+    log.pending.push({
+      id: "item_client_b",
+      text: "again",
+      attachments: [],
+      at: "2026-01-01T00:00:00.000Z",
+      sending: true,
+      waiting: true,
+    });
+    const next = foldEvent(log, {
+      type: "item_completed",
+      thread_id: "t1",
+      turn_id: "turn_1",
+      item: {
+        kind: "message",
+        item_id: "item_client_a",
+        role: "user",
+        text: "again",
+        attachments: [],
+      },
+    });
+    expect(next.pending.map((message) => message.id)).toEqual(["item_client_b"]);
+  });
+
+  it("never lets another device's message with the same words take a keyed row", () => {
+    const log = createThreadLog();
+    log.pending.push({
+      id: "item_client_mine",
+      text: "ok",
+      attachments: [],
+      at: "2026-01-01T00:00:00.000Z",
+      sending: true,
+    });
+    const next = foldEvent(log, {
+      type: "item_completed",
+      thread_id: "t1",
+      turn_id: "turn_1",
+      item: {
+        kind: "message",
+        item_id: "item_user_other",
+        role: "user",
+        text: "ok",
+        attachments: [],
+      },
+    });
+    expect(next.pending.map((message) => message.id)).toEqual(["item_client_mine"]);
+  });
+
   it("replaces a matching pending message with the server's user message", () => {
     const log = createThreadLog();
+    // Sent to a daemon that names its own item ids: equal text matches.
     log.pending.push({
       id: "local_1",
       text: "ship it",
       attachments: [],
       at: "2026-01-01T00:00:00.000Z",
       sending: true,
+      legacy: true,
     });
 
     const next = foldEvent(log, {

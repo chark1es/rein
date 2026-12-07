@@ -5396,3 +5396,97 @@ forwarding task (more tasks and state for nothing the drop policy does not alrea
 `relay_backpressure` as an informational event (no client needs it, and old daemons would end
 the session on it); moving relay state out of process for zero-downtime deploys (a larger
 change; the drain plus fast reconnect covers redeploys).
+
+## ADR-093: A message is idempotent by a client message id; the client keeps an outbox
+
+**Status:** Accepted
+
+A reply in flight when the connection dropped was rejected as an internal
+error: the composer showed "Couldn't send the reply" and the row vanished,
+although the daemon may already have appended it. Resending blindly could put
+the same words in the thread (or into a running turn) twice, so the client
+never resent a write, and a reply written while the app was reconnecting could
+not be sent at all.
+
+**Daemon.** `SendMessage.client_message_id` is an optional, client-generated id
+(a UUID) that makes a send idempotent per thread, the way `create_thread.start_id`
+makes a start idempotent (ADR-062). `hello.client_message_ids` says a daemon
+does this.
+
+- The message is journaled under the item id `item_client_<id>`, so the client
+  can match its optimistic row to the transcript row by id.
+- The answer (turn, seq, queued id, unrecorded) is a **receipt** written in the
+  same SQLite transaction as the append that accepts the message, with that
+  append's last sequence. A crash leaves both or neither, so there is no window
+  in which the message is journaled but its answer is not. Receipts are kept for
+  24 hours.
+- A send still running is joined; one that finished within an hour is answered
+  again from memory (the acceptance, or the same refusal), in its own task, so a
+  request whose connection dropped never cancels the send a resend joins.
+- Past that, or after a restart, the receipt answers: exactly the first answer,
+  even after the person removed the queued row (the message never comes back).
+  Without a receipt (an unclear steer, which was never accepted) the thread is
+  read: a steer whose delivery is unknown answers `delivery_unclear` again; a
+  row found by its item id answers as accepted.
+- A transient internal failure is not remembered: it changed nothing.
+
+Guest sends keep their own item ids and attachment holds; a client id names
+the item without holding attachments.
+
+**Client.** Every reply goes through a per-thread outbox, in order. With the
+connection up and nothing waiting ahead, the composer gets the first answer as
+before (sent, unclear, or a refusal that keeps the draft). A reply written while
+the connection or host is down (the composer accepts text for an existing
+thread then; files, mentions, steering and queue edits still need a live
+daemon), or whose answer was lost to a drop, timeout or missing socket, waits
+(*Waiting for connection*) and is sent again with the same id once the
+connection is online. A deduplicating daemon's internal error is asked again
+under the same id too.
+
+One rule guards every resend, in `ReinClient`'s retry loop and in the outbox
+alike: a message that may already have reached a daemon is sent again only to a
+daemon whose own hello, on the connection the resend goes to, reports
+`client_message_ids`. An older daemon (or an older build reached after a
+reconnect) leaves the outcome unknown: the row says **May have been delivered**,
+and only an explicit **Send again**, a new message, sends it. It is never shown
+as failed and never resent on its own.
+
+Only a daemon's refusal ends a reply. While the composer waits it keeps the
+draft as before; after the composer cleared, the row stays as *Not sent* with
+the words, Retry (a new id, since the daemon remembers the refusal) and
+Discard. A reply still unsent two minutes after it first waited is kept the
+same way, with Retry under the same id: long enough for a sleep or a network
+change, short enough that it never lands long after the person stopped
+expecting it. Each thread holds at most 20 waiting replies; a send or a Retry
+past that leaves the draft or the row as it is and says so. When the client
+knows which rein-connect machine it reached (`daemon_machine_id`), a reply
+written for one machine is not sent to another.
+
+Matching: a keyed transcript item replaces only the row with its id. Equal text
+matches only an item the daemon named itself, and only a row actually sent to
+such an older daemon, so a replay never removes a different reply's waiting row
+and another device's same words never take this device's row.
+
+A reply the outbox holds for the person (the composer cleared) is also kept on
+the device, in its own localStorage entry per host and thread beside the
+drafts (at most 20 per thread, dropped after a week): written when it is held,
+rewritten when its state changes, removed when the daemon accepts it or the
+person discards it. On the next start the outbox takes them back before the
+first connect: waiting ones as waiting rows it sends under the same id where
+the resend rule allows, Not sent and May have been delivered ones as those
+rows. The composer's draft is cleared as for a sent reply, so a reload never
+shows a second copy that could be sent again.
+
+The resend rule tracks every attempt: each attempt that may have arrived
+records whether its daemon deduplicated. A reply is sent again under its id
+only if the daemon reached now deduplicates and every such attempt went to a
+deduplicating daemon; an older daemon may have appended it under an id of its
+own that no later daemon can recognise.
+
+Rejected: a receipts table written after the append (a crash between the two
+would let a resend duplicate the message); deriving the answer from the thread
+alone (a restart answered with a different seq, and a removed queue row let a
+resend append the message again); resending writes without an id (an older
+daemon appends twice); keeping the held reply in the composer's draft slot (the
+person's next typing overwrote it, and a reload showed it in the box as well
+as in the outbox).
