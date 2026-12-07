@@ -283,7 +283,10 @@ describe("hosted web app sign-in", () => {
   });
 
   it("says so signed in too, on any screen, and a refresh doesn't take it back", async () => {
-    const { store } = await hostedApp("/app/settings/hosts", "?connect=https%3A%2F%2Fother.example");
+    const { store } = await hostedApp(
+      "/app/settings/hosts",
+      "?connect=https%3A%2F%2Fother.example",
+    );
     const connect = await import("./connect");
     const { pushToast } = await import("@/lib/store/appStore");
     vi.mocked(pushToast).mockClear();

@@ -23,12 +23,12 @@
  */
 
 import { isHostedWeb } from "@/lib/platform/hosted";
-import { withBase } from "@/lib/router";
 import {
   readSessionState,
   removeSessionState,
   writeSessionState,
 } from "@/lib/platform/sessionState";
+import { withBase } from "@/lib/router";
 
 export const DEMO_HOST = "demo.example.com";
 export const DEMO_CONNECT_URL = `https://${DEMO_HOST}`;

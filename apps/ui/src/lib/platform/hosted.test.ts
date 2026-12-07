@@ -143,4 +143,3 @@ describe("which relay the hosted app takes (ADR-098)", () => {
     }
   });
 });
-
