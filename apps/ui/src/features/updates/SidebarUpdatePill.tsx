@@ -30,6 +30,7 @@ export function SidebarUpdatePill() {
   const supported = useAppUpdate((view) => view.supported);
   const update = useAppUpdate((view) => view.update);
   const pending = useAppUpdate((view) => view.pending);
+  const held = useAppUpdate((view) => view.restartHeld);
   if (!supported) return null;
   const pill = updatePill(update, pending);
   if (pill.kind === "hidden") return null;
@@ -38,6 +39,7 @@ export function SidebarUpdatePill() {
       pill={pill}
       notes={update?.releaseNotes ?? null}
       checkable={canCheck(update, pending)}
+      held={held}
     />
   );
 }
@@ -46,11 +48,14 @@ function PillBody({
   pill,
   notes,
   checkable,
+  held,
 }: {
   pill: Exclude<UpdatePill, { kind: "hidden" }>;
   notes: string | null;
   /** Whether a check can start now (the retry for `not-applied`). */
   checkable: boolean;
+  /** "Update all" runs: the restart waits for it (ADR-089). */
+  held: boolean;
 }) {
   const { t } = useTranslation(["shell", "common"]);
 
@@ -89,18 +94,21 @@ function PillBody({
     pill.kind === "download-failed" ||
     pill.kind === "install-failed" ||
     pill.kind === "not-applied";
+  const restartable = pill.kind === "ready" || pill.kind === "install-failed";
   const label =
-    pill.kind === "ready"
-      ? pill.notApplied
-        ? t("update.notApplied", { version: pill.version })
-        : t("update.ready", { version: pill.version })
-      : pill.kind === "available"
-        ? t("update.available", { version: pill.version })
-        : pill.kind === "download-failed"
-          ? t("update.downloadFailed", { version: pill.version })
-          : pill.kind === "not-applied"
-            ? t("update.notApplied", { version: pill.version })
-            : t("update.installFailed", { version: pill.version });
+    restartable && held
+      ? t("update.othersFirst")
+      : pill.kind === "ready"
+        ? pill.notApplied
+          ? t("update.notApplied", { version: pill.version })
+          : t("update.ready", { version: pill.version })
+        : pill.kind === "available"
+          ? t("update.available", { version: pill.version })
+          : pill.kind === "download-failed"
+            ? t("update.downloadFailed", { version: pill.version })
+            : pill.kind === "not-applied"
+              ? t("update.notApplied", { version: pill.version })
+              : t("update.installFailed", { version: pill.version });
 
   return (
     <div className="q-upd" role="status" aria-live="polite">
@@ -127,8 +135,13 @@ function PillBody({
       ) : (
         <span className="q-upd-tx">{label}</span>
       )}
-      {pill.kind === "ready" || pill.kind === "install-failed" ? (
-        <button type="button" className="q-btn primary q-upd-btn" onClick={requestAppRestart}>
+      {restartable ? (
+        <button
+          type="button"
+          className="q-btn primary q-upd-btn"
+          disabled={held}
+          onClick={requestAppRestart}
+        >
           {pill.kind === "ready" ? t("update.restart") : t("common:tryAgain")}
         </button>
       ) : pill.kind === "not-applied" ? (

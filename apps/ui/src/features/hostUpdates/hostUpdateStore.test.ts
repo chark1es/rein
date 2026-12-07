@@ -15,6 +15,8 @@ const app = vi.hoisted(() => ({
     status: string;
   },
   restarts: 0,
+  /** Holds on this app's restart. */
+  held: 0,
   order: [] as string[],
   /** The page's own client is an encrypted one (a saved remote). */
   secure: false,
@@ -47,7 +49,17 @@ vi.mock("@/lib/store/appStore", () => ({
 }));
 vi.mock("@/features/updates/appUpdateStore", () => ({
   getAppUpdateView: () => ({ update: app.update }),
+  holdAppRestart: () => {
+    app.held += 1;
+    let released = false;
+    return () => {
+      if (!released) app.held -= 1;
+      released = true;
+    };
+  },
   requestAppRestart: async () => {
+    // Update all lets go of its hold before its own restart.
+    if (app.held > 0) return;
     app.order.push("local");
     app.restarts += 1;
   },
@@ -199,6 +211,7 @@ beforeEach(() => {
   setLoopbackForTests(async () => ({ machineId: "m-here", version: "2.2.0" }));
   app.update = null;
   app.restarts = 0;
+  app.held = 0;
   app.order = [];
   app.secure = false;
   app.daemonMachineId = null;
@@ -352,11 +365,14 @@ describe("updating machines", () => {
     }
     await until(() => app.order.length === 2);
     expect(app.restarts).toBe(0);
+    // Meanwhile the person's own "Restart to update" is held.
+    expect(app.held).toBe(1);
     orion.restart("2.2.0");
     vega.restart("2.2.0");
     await all;
     expect(app.order.slice(0, 2).sort()).toEqual(["orion", "vega"]);
     expect(app.order[2]).toBe("local");
+    expect(app.held).toBe(0);
     expect(current.sent.some((body) => body.type === "prepare_host_update")).toBe(false);
   });
 
@@ -426,6 +442,7 @@ describe("updating machines", () => {
     answerConfirmation(false);
     expect(await all).toBe("cancelled");
     expect(app.restarts).toBe(0);
+    expect(app.held).toBe(0);
     expect(orion.sent.some((body) => body.type === "prepare_host_update")).toBe(false);
   });
 

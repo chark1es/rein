@@ -149,6 +149,7 @@
     "notesTitle": "What's new in rein {{version}}",
     "toastBody": "Restart when you're ready to update.",
     "toastAction": "Restart",
+    "othersFirst": "Updating other machines first",
     "confirmTitle": "Restart to update?",
     "confirmBody_one": "{{count, number}} thread is running. Restarting stops its turn, and rein comes back on {{version}}.",
     "confirmBody_other": "{{count, number}} threads are running. Restarting stops their turns, and rein comes back on {{version}}.",

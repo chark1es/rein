@@ -77,6 +77,7 @@ export function AboutSettings() {
   const supported = useAppUpdate((view) => view.supported);
   const update = useAppUpdate((view) => view.update);
   const pending = useAppUpdate((view) => view.pending);
+  const held = useAppUpdate((view) => view.restartHeld);
   const daemonVersion = useApp((state) => state.serverVersion);
   const shell = updateShell();
 
@@ -119,7 +120,7 @@ export function AboutSettings() {
         <div className="lab">
           <div className="t">{t("about.version")}</div>
           <div className="s" role="status" aria-live="polite">
-            {aboutStatus(update, pending)}
+            {ready && held ? t("shell:update.othersFirst") : aboutStatus(update, pending)}
           </div>
         </div>
         <div className="ctl">
@@ -139,7 +140,7 @@ export function AboutSettings() {
               <button
                 type="button"
                 className="q-btn primary"
-                disabled={pending !== null}
+                disabled={pending !== null || held}
                 onClick={requestAppRestart}
               >
                 {t("shell:update.restart")}

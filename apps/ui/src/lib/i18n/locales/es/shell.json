@@ -150,6 +150,7 @@
     "notesTitle": "Novedades de rein {{version}}",
     "toastBody": "Reinicia cuando quieras para actualizar.",
     "toastAction": "Reiniciar",
+    "othersFirst": "Primero se actualizan las otras máquinas",
     "confirmTitle": "¿Reiniciar para actualizar?",
     "confirmBody_one": "{{count, number}} hilo está en ejecución. Al reiniciar se detiene su turno y rein vuelve con la versión {{version}}.",
     "confirmBody_many": "{{count, number}} hilos están en ejecución. Al reiniciar se detienen sus turnos y rein vuelve con la versión {{version}}.",

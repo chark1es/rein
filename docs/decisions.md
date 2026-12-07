@@ -5428,7 +5428,10 @@ checked yet" and Update all has no targets, because any machine on the list migh
 id saved on an earlier launch, and no handshake over a saved remote, stands in for the answer.
 
 **Update all** (in the Machines heading and Settings → About) updates every other machine at once
-and this app's own downloaded update last, because it restarts the app. Consent is per machine:
+and this app's own downloaded update last, because it restarts the app. While it runs, this app's
+own **Restart to update** (the sidebar pill, About, the toast) is held: the buttons are disabled
+and say the other machines go first, and an open restart question closes, so no click restarts
+the app while other machines are still preparing. Consent is per machine:
 one question names the machines with running turns, and only those are told to stop them. A
 machine whose turns started after that refuses the commit, keeps its preparation and is asked
 about on its own. A "no" (or a dismissed question) cancels the whole Update all: every preparation

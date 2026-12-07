@@ -17,7 +17,11 @@ import {
   shellKind,
 } from "@/features/remote/remoteStore";
 import { readyVersion } from "@/features/updates/appUpdateLogic";
-import { getAppUpdateView, requestAppRestart } from "@/features/updates/appUpdateStore";
+import {
+  getAppUpdateView,
+  holdAppRestart,
+  requestAppRestart,
+} from "@/features/updates/appUpdateStore";
 import type { MachineSummary, SelfUpdate } from "@/gen";
 import { CLIENT_VERSION, ReinClient } from "@/lib/client/client";
 import { DEFAULT_WS_URL, readBootConfig } from "@/lib/client/config";
@@ -739,12 +743,16 @@ export function updateAllPlan(): {
 
 /**
  * "Update all": every other machine that can be updated from here, together,
- * and then this app's own downloaded update, which restarts it. A "no" to
+ * and then this app's own downloaded update, which restarts it. This app's
+ * restart is held meanwhile, so no click restarts it first. A "no" to
  * stopping running work cancels all of it, this app's restart included.
  */
 export async function updateAll(): Promise<BatchOutcome> {
   if (state.batch) return "done";
   patch({ batch: true });
+  // The person's own "Restart to update" waits too, so this app is last
+  // whoever clicks what.
+  const release = holdAppRestart();
   let outcome: BatchOutcome;
   try {
     // Known before the targets, so this app's machine is never one.
@@ -752,6 +760,7 @@ export async function updateAll(): Promise<BatchOutcome> {
     outcome = await updateMachines(updateAllPlan().targets);
   } finally {
     patch({ batch: false });
+    release();
   }
   if (outcome === "cancelled") return outcome;
   if (updateAllPlan().localReady) await requestAppRestart();
