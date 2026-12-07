@@ -527,7 +527,7 @@ async fn secrets_audit_hosts_and_device_revocation_work_through_the_store() {
 
     let machines = state
         .store
-        .machines(daemon.user.id, &std::collections::HashSet::new())
+        .machines(daemon.user.id, &std::collections::HashMap::new())
         .await
         .unwrap();
     assert!(machines.iter().any(|row| row.id == machine.id.to_string()));
@@ -1407,7 +1407,7 @@ async fn a_relay_guest_link_keeps_its_cookie_and_carries_a_large_upload() {
     let daemon = actor(&state, ConnectDeviceKind::Daemon, Some("guest-machine")).await;
     let machine = state
         .store
-        .machines(daemon.user.id, &std::collections::HashSet::new())
+        .machines(daemon.user.id, &std::collections::HashMap::new())
         .await
         .expect("machines")
         .into_iter()
@@ -1417,7 +1417,7 @@ async fn a_relay_guest_link_keeps_its_cookie_and_carries_a_large_upload() {
     let token = "guest_token_for_the_relay_test";
     let binding = "guest_binding_value";
 
-    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    let (tx, mut rx) = rein_connect::relay::outbox(64 << 20, 64);
     let connection = Uuid::now_v7();
     state
         .relay
@@ -1429,6 +1429,7 @@ async fn a_relay_guest_link_keeps_its_cookie_and_carries_a_large_upload() {
             machine_id: Some(machine_id),
             kind: "daemon".to_string(),
             tx,
+            connected_at: chrono::Utc::now(),
         })
         .await;
     let link = rein_connect::relay::DaemonLink {
@@ -3418,14 +3419,14 @@ async fn a_failed_guest_proxy_leaves_no_waiter_and_no_body() {
     let daemon = actor(&state, ConnectDeviceKind::Daemon, Some("guest-failure-a")).await;
     let machine = state
         .store
-        .machines(daemon.user.id, &std::collections::HashSet::new())
+        .machines(daemon.user.id, &std::collections::HashMap::new())
         .await
         .expect("machines")
         .into_iter()
         .find(|machine| machine.name == "guest-failure-a")
         .expect("the daemon's machine");
     let machine_id = Uuid::parse_str(&machine.id).expect("machine id");
-    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    let (tx, rx) = rein_connect::relay::outbox(64 << 20, 4);
     drop(rx);
     let connection = Uuid::now_v7();
     state
@@ -3438,6 +3439,7 @@ async fn a_failed_guest_proxy_leaves_no_waiter_and_no_body() {
             machine_id: Some(machine_id),
             kind: "daemon".to_string(),
             tx,
+            connected_at: chrono::Utc::now(),
         })
         .await;
     let response = router(state.clone())
@@ -3463,14 +3465,14 @@ async fn a_failed_guest_proxy_leaves_no_waiter_and_no_body() {
     let daemon = actor(&state, ConnectDeviceKind::Daemon, Some("guest-failure-b")).await;
     let machine = state
         .store
-        .machines(daemon.user.id, &std::collections::HashSet::new())
+        .machines(daemon.user.id, &std::collections::HashMap::new())
         .await
         .expect("machines")
         .into_iter()
         .find(|machine| machine.name == "guest-failure-b")
         .expect("the daemon's machine");
     let machine_id = Uuid::parse_str(&machine.id).expect("machine id");
-    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let (tx, mut rx) = rein_connect::relay::outbox(64 << 20, 8);
     let connection = Uuid::now_v7();
     state
         .relay
@@ -3482,6 +3484,7 @@ async fn a_failed_guest_proxy_leaves_no_waiter_and_no_body() {
             machine_id: Some(machine_id),
             kind: "daemon".to_string(),
             tx,
+            connected_at: chrono::Utc::now(),
         })
         .await;
     let link = rein_connect::relay::DaemonLink {
@@ -3569,7 +3572,7 @@ async fn a_router_upload_waits_for_the_announced_admission() {
     let state = test_state().await;
     let daemon = actor(&state, ConnectDeviceKind::Daemon, Some("guest-admission")).await;
     let machine_id = daemon.device.machine_id.expect("the daemon owns a machine");
-    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    let (tx, mut rx) = rein_connect::relay::outbox(64 << 20, 64);
     let connection = Uuid::now_v7();
     state
         .relay
@@ -3581,6 +3584,7 @@ async fn a_router_upload_waits_for_the_announced_admission() {
             machine_id: Some(machine_id),
             kind: "daemon".to_owned(),
             tx,
+            connected_at: chrono::Utc::now(),
         })
         .await;
 
@@ -3801,14 +3805,14 @@ async fn a_cancelled_page_fetch_leaves_no_waiter() {
     let daemon = actor(&state, ConnectDeviceKind::Daemon, Some("guest-page-cancel")).await;
     let machine = state
         .store
-        .machines(daemon.user.id, &std::collections::HashSet::new())
+        .machines(daemon.user.id, &std::collections::HashMap::new())
         .await
         .expect("machines")
         .into_iter()
         .find(|machine| machine.name == "guest-page-cancel")
         .expect("the daemon's machine");
     let machine_id = Uuid::parse_str(&machine.id).expect("machine id");
-    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let (tx, mut rx) = rein_connect::relay::outbox(64 << 20, 8);
     state
         .relay
         .register(rein_connect::relay::Peer {
@@ -3819,6 +3823,7 @@ async fn a_cancelled_page_fetch_leaves_no_waiter() {
             machine_id: Some(machine_id),
             kind: "daemon".to_owned(),
             tx,
+            connected_at: chrono::Utc::now(),
         })
         .await;
 
@@ -3866,7 +3871,7 @@ async fn a_cancelled_guest_request_leaves_no_waiter_or_body() {
     let state = test_state().await;
     let daemon = actor(&state, ConnectDeviceKind::Daemon, Some("guest-cancel")).await;
     let machine_id = daemon.device.machine_id.expect("the daemon owns a machine");
-    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let (tx, mut rx) = rein_connect::relay::outbox(64 << 20, 8);
     let connection = Uuid::now_v7();
     state
         .relay
@@ -3878,6 +3883,7 @@ async fn a_cancelled_guest_request_leaves_no_waiter_or_body() {
             machine_id: Some(machine_id),
             kind: "daemon".to_owned(),
             tx,
+            connected_at: chrono::Utc::now(),
         })
         .await;
     let link = rein_connect::relay::DaemonLink {
@@ -4675,7 +4681,7 @@ async fn fill_account(state: &AppState, daemon: &Actor, phone: &Actor, marker: &
     .unwrap();
     state
         .store
-        .set_presence(daemon.device.id, user, Some(machine_id), true)
+        .set_presence(daemon.device.id, user, Some(machine_id), true, Utc::now())
         .await
         .unwrap();
     state
@@ -5163,4 +5169,273 @@ async fn the_retention_sweep_deletes_only_expired_state_and_opted_in_history() {
     // The actor's own live session was never touched.
     let (status, _) = send(&state, request(Method::GET, "/v1/me", Some(&daemon), None)).await;
     assert_eq!(status, StatusCode::OK);
+}
+
+// ---------------------------------------------------------------------------
+// Relay liveness, sessions and restarts over a real socket (ADR-089)
+// ---------------------------------------------------------------------------
+
+/// Serves the real router on a free port until `stop` resolves, through the
+/// same graceful path as the binary.
+async fn serve_relay(
+    state: &AppState,
+    stop: impl std::future::Future<Output = ()> + Send + 'static,
+) -> (String, tokio::task::JoinHandle<std::io::Result<()>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(rein_connect::serve_until(listener, state.clone(), stop));
+    (format!("ws://{address}"), server)
+}
+
+fn is_snapshot(event: &rein_protocol::RelayServerEvent) -> bool {
+    matches!(event, rein_protocol::RelayServerEvent::Snapshot { .. })
+}
+
+/// Waits until the relay has registered and served this socket: it echoes a
+/// relay ping only from inside the socket's read loop.
+async fn synced<S>(socket: &mut S)
+where
+    S: futures::Stream<
+            Item = Result<
+                tokio_tungstenite::tungstenite::Message,
+                tokio_tungstenite::tungstenite::Error,
+            >,
+        > + futures::Sink<tokio_tungstenite::tungstenite::Message>
+        + Unpin,
+    <S as futures::Sink<tokio_tungstenite::tungstenite::Message>>::Error: std::fmt::Debug,
+{
+    use rein_protocol::{RelayFrame, RelayFrameKind, RelayServerEvent};
+    send_frame(
+        socket,
+        &RelayFrame {
+            conn_id: "sync".into(),
+            kind: RelayFrameKind::Ping,
+            payload: b"sync".to_vec(),
+        },
+    )
+    .await;
+    next_event(socket, |event| {
+        matches!(event, RelayServerEvent::Frame { frame }
+            if frame.kind == RelayFrameKind::Ping && frame.conn_id == "sync")
+    })
+    .await;
+}
+
+fn presence_of(
+    machine_id: Uuid,
+    online: bool,
+) -> impl Fn(&rein_protocol::RelayServerEvent) -> bool {
+    move |event| {
+        matches!(event, rein_protocol::RelayServerEvent::Presence { presence }
+            if presence.machine_id == machine_id.to_string() && presence.online == online)
+    }
+}
+
+async fn listed_machine(state: &AppState, actor: &Actor, machine_id: Uuid) -> serde_json::Value {
+    let (status, body) = send(
+        state,
+        request(Method::GET, "/v1/machines", Some(actor), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body.as_array()
+        .unwrap()
+        .iter()
+        .find(|machine| machine["id"] == machine_id.to_string())
+        .cloned()
+        .expect("the machine is listed")
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn machines_say_since_when_a_daemon_is_online_and_when_it_was_last_seen() {
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let daemon =
+        actor_with_subject(&state, ConnectDeviceKind::Daemon, Some("seen"), &subject).await;
+    let phone = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+    let machine_id = daemon.device.machine_id.unwrap();
+    let (base, _server) = serve_relay(&state, std::future::pending()).await;
+
+    // Never connected: neither time is known.
+    let machine = listed_machine(&state, &phone, machine_id).await;
+    assert_eq!(machine["online"], false);
+    assert!(machine.get("last_seen_at").is_none(), "{machine}");
+    assert!(machine.get("online_since").is_none(), "{machine}");
+
+    // The phone watches presence pushes; each step below waits for the push
+    // the relay sends after its presence write, never for a clock.
+    let mut watcher = relay_socket(&base, &phone).await;
+    synced(&mut watcher).await;
+
+    let mut socket = relay_socket(&base, &daemon).await;
+    next_event(&mut watcher, presence_of(machine_id, true)).await;
+    let machine = listed_machine(&state, &phone, machine_id).await;
+    assert_eq!(machine["online"], true);
+    let since: chrono::DateTime<Utc> =
+        serde_json::from_value(machine["online_since"].clone()).expect("online_since");
+
+    socket.close(None).await.unwrap();
+    let rein_protocol::RelayServerEvent::Presence { presence } =
+        next_event(&mut watcher, presence_of(machine_id, false)).await
+    else {
+        unreachable!()
+    };
+    assert_eq!(presence.online_since, None);
+    let pushed = presence
+        .last_seen_at
+        .expect("an offline push says since when");
+    let machine = listed_machine(&state, &phone, machine_id).await;
+    assert_eq!(machine["online"], false);
+    assert!(machine.get("online_since").is_none(), "{machine}");
+    let last: chrono::DateTime<Utc> =
+        serde_json::from_value(machine["last_seen_at"].clone()).expect("last_seen_at");
+    assert_eq!(last, pushed, "the list and the push disagree");
+    assert!(last >= since, "{machine}");
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_heartbeat_only_moves_an_online_daemons_last_seen_forward() {
+    let state = test_state().await;
+    let daemon = actor(&state, ConnectDeviceKind::Daemon, Some("beat")).await;
+    let (device, user, machine) = (daemon.device.id, daemon.user.id, daemon.device.machine_id);
+    let at = |secs: i64| chrono::DateTime::<Utc>::from_timestamp(1_800_000_000 + secs, 0).unwrap();
+    let seen = || async { state.store.presence_last_seen(device).await.unwrap() };
+
+    state
+        .store
+        .set_presence(device, user, machine, true, at(0))
+        .await
+        .unwrap();
+    state.store.touch_presence(device, at(60)).await.unwrap();
+    assert_eq!(seen().await, Some(at(60)));
+    // A late heartbeat never moves it back.
+    state.store.touch_presence(device, at(30)).await.unwrap();
+    assert_eq!(seen().await, Some(at(60)));
+    // Once offline, a stray heartbeat changes nothing.
+    state
+        .store
+        .set_presence(device, user, machine, false, at(90))
+        .await
+        .unwrap();
+    state.store.touch_presence(device, at(120)).await.unwrap();
+    assert_eq!(seen().await, Some(at(90)));
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn an_open_to_an_offline_daemon_fails_at_once_under_its_conn_id() {
+    use rein_protocol::{RelayFrame, RelayServerEvent, RelayService};
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let offline =
+        actor_with_subject(&state, ConnectDeviceKind::Daemon, Some("asleep"), &subject).await;
+    let peer = actor_with_subject(&state, ConnectDeviceKind::Daemon, Some("awake"), &subject).await;
+    let (base, _server) = serve_relay(&state, std::future::pending()).await;
+    let mut socket = relay_socket(&base, &peer).await;
+    next_event(&mut socket, is_snapshot).await;
+
+    send_frame(
+        &mut socket,
+        &RelayFrame::open_service(
+            "conn-asleep",
+            offline.device.machine_id.unwrap().to_string(),
+            RelayService::SecureMcp,
+        ),
+    )
+    .await;
+    let RelayServerEvent::Error { conn_id, error } = next_event(&mut socket, is_error).await else {
+        unreachable!()
+    };
+    assert_eq!(conn_id.as_deref(), Some("conn-asleep"));
+    assert_eq!(error.code, "daemon_offline");
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn two_tabs_of_one_device_both_reach_the_daemon() {
+    use rein_protocol::{RelayFrame, RelayFrameKind, RelayServerEvent};
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let daemon =
+        actor_with_subject(&state, ConnectDeviceKind::Daemon, Some("tabs"), &subject).await;
+    let browser = actor_with_subject(&state, ConnectDeviceKind::Web, None, &subject).await;
+    let machine_id = daemon.device.machine_id.unwrap();
+    sqlx::query("INSERT INTO machine_devices (machine_id, device_id) VALUES ($1, $2)")
+        .bind(machine_id)
+        .bind(browser.device.id)
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+    let (base, _server) = serve_relay(&state, std::future::pending()).await;
+    let mut host = relay_socket(&base, &daemon).await;
+    next_event(&mut host, is_snapshot).await;
+    let mut tab_a = relay_socket(&base, &browser).await;
+    synced(&mut tab_a).await;
+    let mut tab_b = relay_socket(&base, &browser).await;
+    synced(&mut tab_b).await;
+    assert_eq!(state.relay.sockets_of(browser.device.id).await, 2);
+
+    for (tab, conn_id) in [(&mut tab_a, "tab-a"), (&mut tab_b, "tab-b")] {
+        send_frame(tab, &RelayFrame::open(conn_id, machine_id.to_string())).await;
+        let RelayServerEvent::Frame { frame } = next_event(&mut host, is_open).await else {
+            unreachable!()
+        };
+        assert_eq!(frame.conn_id, conn_id);
+    }
+    let data_for = |conn_id: &'static str| {
+        move |event: &RelayServerEvent| {
+            matches!(event, RelayServerEvent::Frame { frame }
+                if frame.kind == RelayFrameKind::Data && frame.conn_id == conn_id)
+        }
+    };
+    send_frame(&mut host, &RelayFrame::data("tab-b", b"to b".to_vec())).await;
+    send_frame(&mut host, &RelayFrame::data("tab-a", b"to a".to_vec())).await;
+    let RelayServerEvent::Frame { frame } = next_event(&mut tab_a, data_for("tab-a")).await else {
+        unreachable!()
+    };
+    assert_eq!(frame.payload, b"to a");
+    let RelayServerEvent::Frame { frame } = next_event(&mut tab_b, data_for("tab-b")).await else {
+        unreachable!()
+    };
+    assert_eq!(frame.payload, b"to b");
+    assert!(state.relay.online(browser.device.id).await);
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_stopping_relay_closes_sockets_with_1012_and_exits() {
+    use futures::StreamExt as _;
+    use tokio_tungstenite::tungstenite::Message;
+    let state = test_state().await;
+    let daemon = actor(&state, ConnectDeviceKind::Daemon, Some("restart")).await;
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let (base, server) = serve_relay(&state, async {
+        let _ = stopped.await;
+    })
+    .await;
+    let mut socket = relay_socket(&base, &daemon).await;
+    next_event(&mut socket, is_snapshot).await;
+
+    stop.send(()).unwrap();
+    let close = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match socket.next().await {
+                Some(Ok(Message::Close(frame))) => return frame,
+                Some(Ok(_)) => {}
+                other => panic!("the socket ended without a close frame: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("a close frame")
+    .expect("a close code");
+    assert_eq!(u16::from(close.code), 1012);
+    assert_eq!(close.reason.as_str(), "relay_restarting");
+    tokio::time::timeout(Duration::from_secs(11), server)
+        .await
+        .expect("the relay exited within its drain")
+        .unwrap()
+        .unwrap();
 }
