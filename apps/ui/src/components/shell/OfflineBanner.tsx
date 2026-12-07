@@ -1,61 +1,112 @@
-import { WifiOffIcon } from "lucide-react";
+import { ChevronDownIcon, HistoryIcon } from "lucide-react";
+import { useId, useState } from "react";
 import { useTranslation } from "react-i18next";
 
-import { errorWords } from "@/lib/client/errors";
-import { absoluteTime } from "@/lib/format";
-import { formatNumber } from "@/lib/i18n";
-import { joinSentences } from "@/lib/i18n/sentences";
-import { getClient, useApp } from "@/lib/store/appStore";
+import { problemAction } from "@/lib/client/connectionStatus";
+import { useApp } from "@/lib/store/appStore";
+import { cn } from "@/lib/utils";
+import {
+  actionLabel,
+  ConnectionDetails,
+  ConnectionIcon,
+  runConnectionAction,
+} from "./ConnectionDetails";
+import { connectionHeadline, connectionSecondary, savedThreadsLine } from "./connectionCopy";
+import { sidebarSpeaksFor, useConnectionProblem, useSavedAt } from "./useConnectionProblem";
 
-export function OfflineBanner({ inline = false }: { inline?: boolean }) {
-  const status = useApp((state) => state.connection.status);
-  const attempt = useApp((state) => state.connection.attempt);
-  const error = useApp((state) => state.connection.error);
+/**
+ * The desktop connection banner (ADR-092): what is wrong in one plain
+ * sentence, the one action that helps, and a Details disclosure with the
+ * steps and the facts to copy. Cached content stays on screen beneath it;
+ * a blip that heals within a second never shows it.
+ *
+ * `beside` names where it sits: next to the thread list, a stopped
+ * connection retrying could fix is the sidebar notice's to say; a blocked
+ * reason is always said here (`sidebarSpeaksFor`).
+ */
+export function OfflineBanner({
+  inline = false,
+  beside = "surface",
+}: {
+  inline?: boolean;
+  beside?: "surface" | "threads";
+}) {
+  const { problem, name } = useConnectionProblem();
+  // Saved threads are worth a word only where threads are on screen, not
+  // above Settings, Usage or Pull requests.
+  const cachedAt = useSavedAt();
+  const savedAt = beside === "threads" ? cachedAt : null;
   const lastSyncAt = useApp((state) => state.lastSyncAt);
-  const noComputer = useApp((state) => state.noComputer);
+  const status = useApp((state) => state.connection.status);
+  const sidebarOpen = useApp((state) => state.ui.layout.sidebarOpen);
   const { t } = useTranslation("shell");
+  const [open, setOpen] = useState(false);
+  const detailsId = useId();
 
-  // The first handshake is represented by the skeleton screens, not a banner.
-  if (status === "online" || status === "connecting") return null;
-  // A phone with no computer is not offline: home says so and offers Add a
-  // computer (ADR-083).
-  if (noComputer) return null;
+  if (beside === "threads" && sidebarOpen && sidebarSpeaksFor(problem, status)) return null;
+  if (!problem) {
+    // Nothing wrong (yet), but the threads on screen are this device's saved
+    // copy: say so, quietly, until a live daemon has reconciled them.
+    if (savedAt === null || status === "online") return null;
+    return (
+      <div
+        className="q-banner"
+        style={inline ? { flex: "none", margin: "0 12px 8px" } : { flex: "none", marginTop: 8 }}
+        data-reason="saved"
+      >
+        <span className="ic">
+          <HistoryIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+        </span>
+        <span className="grow" role="status">
+          {savedThreadsLine(savedAt, t)}
+        </span>
+      </div>
+    );
+  }
 
-  const cached = lastSyncAt !== null ? absoluteTime(new Date(lastSyncAt).toISOString()) : null;
-  // A client-written error is worded again in the active language.
-  const words = error ? errorWords(error) : null;
+  const secondary = connectionSecondary(problem, lastSyncAt, t, savedAt, beside === "threads");
+  const action = problemAction(problem);
+  const label = actionLabel(action, t);
 
   return (
     <div
-      role="status"
-      className="q-banner"
+      className={cn("q-banner wrap q-conn", open && "open")}
       style={inline ? { flex: "none", margin: "0 12px 8px" } : { flex: "none", marginTop: 8 }}
-      title={words ? joinSentences([words.message, words.hint]) : undefined}
+      data-reason={problem.reason}
     >
       <span className="ic">
-        <WifiOffIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+        <ConnectionIcon problem={problem} />
       </span>
-      <span className="grow">
-        {status === "degraded" ? (
-          <>
-            <b>{t("offline.reconnecting")}</b>
-            {attempt > 0 ? ` · ${t("offline.attempt", { attempt: formatNumber(attempt) })}` : ""}
-            {cached ? ` · ${t("offline.cached", { time: cached })}` : ""}
-          </>
-        ) : (
-          <>
-            <b>{t("offline.offline")}</b>
-            {` · ${cached ? t("offline.cached", { time: cached }) : t("offline.noCache")}`}
-          </>
-        )}
+      <span className="grow" role="status">
+        <b>{connectionHeadline(problem, name, t)}</b>
+        {secondary.length > 0 ? (
+          <span className="q-conn-sub">{` · ${secondary.join(" · ")}`}</span>
+        ) : null}
       </span>
       <button
         type="button"
-        className="q-btn ghost q-offline-action"
-        onClick={() => getClient().reconnectNow()}
+        className="q-btn ghost q-offline-action q-conn-more"
+        aria-expanded={open}
+        aria-controls={detailsId}
+        onClick={() => setOpen((value) => !value)}
       >
-        {t("offline.reconnect")}
+        {t("connection.details")}
+        <ChevronDownIcon
+          className={cn("q-icon s12", open && "q-rot180")}
+          strokeWidth={1.5}
+          aria-hidden
+        />
       </button>
+      {action && label ? (
+        <button
+          type="button"
+          className="q-btn ghost q-offline-action"
+          onClick={() => runConnectionAction(action)}
+        >
+          {label}
+        </button>
+      ) : null}
+      {open ? <ConnectionDetails id={detailsId} problem={problem} name={name} /> : null}
     </div>
   );
 }

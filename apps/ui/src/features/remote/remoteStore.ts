@@ -29,7 +29,9 @@ import type {
   PairScope,
   ProviderInfo,
 } from "@/gen";
+import { CREDENTIALS_CHANGED_EVENT } from "@/lib/client/client";
 import { MOCK_ALLOWED, readBootConfig } from "@/lib/client/config";
+import { onRelayPresence, type RelayPresence } from "@/lib/client/relayPresence";
 import { forgetMachineSessions, rotateDeviceIdentity } from "@/lib/client/secure";
 import {
   hostEnabled,
@@ -200,6 +202,13 @@ export type RemoteState = {
   /** A kind, worded by the component that shows it (`remoteErrorText`). */
   error: RemoteError | null;
   lastSyncAt: number | null;
+  /**
+   * Whether the last machine read reached rein-connect: `false` when it got
+   * no answer (network or a 5xx), `null` before the first read. The
+   * connection banner uses it to tell "can't reach rein-connect" from
+   * "can't reach the computer" (ADR-092).
+   */
+  relayReachable: boolean | null;
 };
 
 /**
@@ -323,6 +332,7 @@ function createInitialState(): RemoteState {
     busy: null,
     error: null,
     lastSyncAt: null,
+    relayReachable: null,
   };
 }
 
@@ -660,6 +670,11 @@ export function initializeRemote(): void {
     }
   })();
   startMachineSync();
+  if (!presenceSubscribed) {
+    presenceSubscribed = true;
+    onRelayPresence(applyRelayPresence);
+    announceSignIns();
+  }
 
   if (typeof window !== "undefined") {
     window.addEventListener("rein-connect-pair", (event) => {
@@ -989,11 +1004,12 @@ export async function refresh(): Promise<boolean> {
       user: me.user,
       device,
       devices: me.devices,
-      ...(fresh ? machinesPatch(machines, linked) : {}),
+      ...(fresh ? machinesPatch(machines, linked, read) : {}),
       pairings,
       activeMachineId: remoteStore.getState().activeMachineId,
       lastSyncAt: Date.now(),
       error: null,
+      ...reachabilityFrom(read, true),
     });
     if (fresh) leaveSwitchedOffMachine();
     // A device that never began its allowlist begins it now (`verified.ts`).
@@ -1002,7 +1018,7 @@ export async function refresh(): Promise<boolean> {
   } catch (error) {
     // Same as above: a session that already ended has no error to show.
     if (currentConnectClient() !== client) return false;
-    patch({ error: describe(error) });
+    patch({ error: describe(error), ...reachabilityFrom(read, relayAnswered(error)) });
     return false;
   }
 }
@@ -1011,8 +1027,12 @@ export async function refresh(): Promise<boolean> {
 // Host switches (ADR-057)
 // ---------------------------------------------------------------------------
 
-/** How often the machine list is re-read while the page is in view. */
-const MACHINE_SYNC_MS = 30_000;
+/**
+ * How often the machine list is re-read while the page is in view. Presence
+ * changes arrive as relay pushes (ADR-092), and the connection banner asks
+ * for a fresh read while the link is down, so this is only the fallback.
+ */
+const MACHINE_SYNC_MS = 60_000;
 /** A focus or visibility change re-reads it too, but not more often than this. */
 const MACHINE_SYNC_MIN_GAP_MS = 5_000;
 
@@ -1034,11 +1054,56 @@ let machineReadsStarted = 0;
 let machineReadApplied = 0;
 let switchChanges = 0;
 
-type MachineRead = { seq: number; switchChanges: number };
+/**
+ * Presence pushes, numbered as they arrive (ADR-092). A machine read that
+ * started before a push answers with presence from before it, so the push
+ * is laid back over that read's rows instead of being undone by it.
+ */
+let presencePushes = 0;
+const pushedPresence = new Map<string, { seq: number; presence: RelayPresence }>();
+
+type MachineRead = { seq: number; switchChanges: number; presencePushes: number };
 
 function startMachineRead(): MachineRead {
   machineReadsStarted += 1;
-  return { seq: machineReadsStarted, switchChanges };
+  return { seq: machineReadsStarted, switchChanges, presencePushes };
+}
+
+/**
+ * The newest evidence of whether rein-connect answers (ADR-092): the read it
+ * came from, or every read started so far for a presence push. A read that
+ * started earlier and finishes later never overwrites it, so a slow account
+ * refresh can't say "reachable" over a newer read that found it unreachable.
+ */
+let reachabilityApplied = 0;
+
+function reachabilityFrom(read: MachineRead, reachable: boolean): { relayReachable?: boolean } {
+  if (read.seq <= reachabilityApplied) return {};
+  reachabilityApplied = read.seq;
+  return { relayReachable: reachable };
+}
+
+/** A machine row with a presence push applied: online state and both "last seen" fields. */
+function withPresence(machine: MachineSummary, presence: RelayPresence): MachineSummary {
+  const lastSeen =
+    presence.lastSeenAt !== null ? new Date(presence.lastSeenAt).toISOString() : null;
+  return {
+    ...machine,
+    online: presence.online,
+    last_seen: lastSeen ?? machine.last_seen,
+    // The newer relay's field (ADR-089) is what diagnosis reads first, so a
+    // push must move it too or an older read's value would win.
+    ...(lastSeen !== null ? { last_seen_at: lastSeen } : {}),
+  };
+}
+
+/** Rows from a read, with the pushes that arrived after it started laid over them. */
+function withPushedPresence(machines: MachineSummary[], since: number): MachineSummary[] {
+  if (presencePushes === since) return machines;
+  return machines.map((machine) => {
+    const pushed = pushedPresence.get(machine.id);
+    return pushed && pushed.seq > since ? withPresence(machine, pushed.presence) : machine;
+  });
 }
 
 function machineReadIsFresh(read: MachineRead): boolean {
@@ -1047,19 +1112,25 @@ function machineReadIsFresh(read: MachineRead): boolean {
   return true;
 }
 
-/** The machine fields of a fresh read, with this device's pending switches kept. */
+/**
+ * The machine fields of a fresh read, with this device's pending switches
+ * kept and any presence pushed since the read started laid over it.
+ */
 function machinesPatch(
   machines: MachineSummary[],
   linked: LinkedMachines | null,
+  read: MachineRead,
 ): Partial<RemoteState> {
   return {
-    machines: withPendingSwitches(machines),
+    machines: withPendingSwitches(withPushedPresence(machines, read.presencePushes)),
     // A failed presence request keeps the last known answer rather than
     // claiming the relay dropped its filter.
     ...(linked === null
       ? {}
       : {
-          linkedMachines: withPendingSwitches(linked.machines),
+          linkedMachines: withPendingSwitches(
+            withPushedPresence(linked.machines, read.presencePushes),
+          ),
           linkedSupported: linked.supported,
         }),
   };
@@ -1151,13 +1222,87 @@ export async function refreshMachines(): Promise<boolean> {
     if (!machineReadIsFresh(read)) return true;
     noteMachines(machines);
     refreshActiveAddresses(machines);
-    patch({ ...machinesPatch(machines, linked), lastSyncAt: Date.now() });
+    patch({
+      ...machinesPatch(machines, linked, read),
+      lastSyncAt: Date.now(),
+      ...reachabilityFrom(read, true),
+    });
     leaveSwitchedOffMachine();
     return true;
-  } catch {
+  } catch (error) {
     // A failed background read keeps the last answer; Settings shows errors.
+    // It still says whether rein-connect answered at all.
+    if (currentConnectClient() === client) {
+      patch(reachabilityFrom(read, relayAnswered(error)));
+    }
     return false;
   }
+}
+
+/**
+ * Whether a failed rein-connect request still got an answer: a 4xx is
+ * rein-connect refusing (it is up); no status or a 5xx is not reaching it.
+ */
+function relayAnswered(error: unknown): boolean {
+  const status = (error as { status?: number } | null)?.status;
+  return status !== undefined && status < 500;
+}
+
+/**
+ * Applies a presence push from rein-connect to the machine rows at once,
+ * instead of waiting for the next machine read (ADR-092). The newer relay
+ * also says when it last saw the daemon; that is kept for "offline since".
+ */
+export function applyRelayPresence(presence: RelayPresence): void {
+  const state = getRemoteState();
+  const known =
+    state.machines.some((machine) => machine.id === presence.machineId) ||
+    state.linkedMachines.some((machine) => machine.id === presence.machineId);
+  if (!known) return;
+  presencePushes += 1;
+  pushedPresence.set(presence.machineId, { seq: presencePushes, presence });
+  // Newer than every read started so far: none of them may undo it.
+  reachabilityApplied = machineReadsStarted;
+  const apply = (machine: MachineSummary): MachineSummary =>
+    machine.id === presence.machineId ? withPresence(machine, presence) : machine;
+  patch({
+    machines: state.machines.map(apply),
+    linkedMachines: state.linkedMachines.map(apply),
+    // A push came over the relay socket, so rein-connect is reachable.
+    relayReachable: true,
+  });
+}
+
+/**
+ * Tells the connection client when this device signs in to rein-connect, so
+ * a client that stopped for a sign-out dials again without a reload
+ * (ADR-092). A DOM event keeps the client free of store imports.
+ */
+export function announceSignIns(): void {
+  if (typeof window === "undefined" || typeof window.dispatchEvent !== "function") return;
+  let phase = getRemoteState().phase;
+  remoteStore.subscribe(() => {
+    const next = getRemoteState().phase;
+    if (next === phase) return;
+    const was = phase;
+    phase = next;
+    if (next === "signed_in" && was !== "signed_in") {
+      window.dispatchEvent(new Event(CREDENTIALS_CHANGED_EVENT));
+    }
+  });
+}
+
+/**
+ * Re-reads presence soon, but not more often than every 5 s: the connection
+ * banner asks while the link is down, so "offline" and "can't reach
+ * rein-connect" are current rather than a minute old.
+ */
+export function refreshPresenceSoon(): void {
+  if (mockFixtures || getRemoteState().user === null) return;
+  const now = Date.now();
+  if (now - lastMachineSync < MACHINE_SYNC_MIN_GAP_MS) return;
+  lastMachineSync = now;
+  void refreshMachines();
 }
 
 /**
@@ -1183,6 +1328,8 @@ export function refreshActiveAddresses(machines: readonly MachineSummary[]): voi
 
 let machineSyncStarted = false;
 let lastMachineSync = 0;
+/** Relay presence pushes are applied once, however often the store starts. */
+let presenceSubscribed = false;
 
 /** Keeps the machine list current while the page is open and in view. */
 function startMachineSync(): void {

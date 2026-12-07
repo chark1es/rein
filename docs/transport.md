@@ -303,7 +303,8 @@ Rules:
   the ticket, while no other path carries the session, and never a relay
   restart. The browser transport then starts a fresh session in place, without
   backoff, when it had not opened yet; otherwise it closes with the
-  `sessionExpired` kind, which the client reconnects on at once.
+  `sessionExpired` kind, which the client reconnects on at once (a second
+  expiry within 5 s of the last is treated as a loop and backs off).
 - **A restarting relay.** A relay socket closed with 1012 (`relay_restarting`)
   is re-dialed after 0–3 s of jitter (`on_path_restarting`), not the backoff;
   the status detail is `relay_restarting` only when no path is active. See the browser client section

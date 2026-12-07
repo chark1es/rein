@@ -4,16 +4,19 @@ import type {
   DeviceInfo,
   Event,
   HostUpdateEvent,
+  ProtoErrorCode,
   ResponseBody,
   ServerFrame,
   TerminalExitNotice,
   TransportStatus,
 } from "@/gen";
 
+import { RELAY_RESTART_CLOSE } from "./connectionStatus";
 import {
   type ClientErrorKind,
   type ClientErrorSource,
   clientProto,
+  clientSource,
   ReinRequestError,
 } from "./errors";
 import {
@@ -555,6 +558,69 @@ export function isIdempotent(body: ClientRequest, clientMessageIds: boolean): bo
 const WAKE_MIN_ATTEMPT_MS = 1_000;
 
 /**
+ * The first retry after a drop. Most drops are a blip (a relay restart, a
+ * tunnel hiccup), so the first attempt comes almost at once; later ones
+ * follow the jittered exponential backoff (ADR-092).
+ */
+const FIRST_RETRY_MS = 250;
+/**
+ * A connection that stayed up this long resets the backoff when it drops. A
+ * shorter one keeps counting, so a link that keeps dropping right after the
+ * handshake backs off instead of reconnecting every 250 ms.
+ */
+const STABLE_CONNECTION_MS = 30_000;
+/** No frame for this long and the client asks the daemon something cheap. */
+const IDLE_PROBE_MS = 10_000;
+/** No frame at all for this long and the socket is treated as dead. */
+const LIVENESS_DEAD_MS = 15_000;
+/**
+ * How often the shown latency is refreshed on a busy link, when the
+ * transport does not report its own round trip (`rtt_ms`). An idle link
+ * gets it from the liveness probe anyway.
+ */
+const LATENCY_REFRESH_MS = 15_000;
+/**
+ * A second `sessionExpired` within this long of the first is a loop, not a
+ * one-off: it reconnects with the normal backoff instead of at once.
+ */
+const SESSION_EXPIRY_WINDOW_MS = 5_000;
+/** How long a wake probe (foreground, network change) waits for an answer. */
+const WAKE_PROBE_MS = 3_000;
+/** A frame this recent proves the link alive; a wake needs no probe then. */
+const WAKE_FRESH_MS = 1_000;
+/**
+ * A liveness check that runs this much later than it was due means the
+ * device slept or the tab was frozen: probe before deciding, since the
+ * silence was this device's, not the link's.
+ */
+const SLEEP_GAP_MS = 5_000;
+/** A relay restart is retried after a random wait up to this long (ADR-089). */
+const RELAY_RESTART_JITTER_MS = 3_000;
+/**
+ * A DOM event the remote store dispatches when this device signs in to
+ * rein-connect: a client that stopped for a sign-out dials again.
+ */
+export const CREDENTIALS_CHANGED_EVENT = "rein-credentials-changed";
+/**
+ * Close kinds that say only that the link went, not why. A close with one of
+ * these keeps a more specific reason the same socket reported before it
+ * closed; any other typed close replaces whatever was recorded (ADR-092:
+ * the newest evidence wins).
+ */
+const GENERIC_CLOSE_KINDS = new Set([
+  "closed",
+  "socketClosed",
+  "allPathsClosed",
+  "noSecurePath",
+  "noAnswer",
+  "transportFailed",
+]);
+/** Close kinds that retrying cannot fix until this device signs in again. */
+const CREDENTIAL_STOP_KINDS = new Set(["relaySignedOut"]);
+/** A DOM event the mobile shell dispatches when the app comes to the foreground. */
+export const APP_RESUMED_EVENT = "rein-app-resumed";
+
+/**
  * Characters of one outgoing frame sent per chunk.
  *
  * 96K characters stay below a framed transport's 512 KiB even when every one
@@ -563,19 +629,27 @@ const WAKE_MIN_ATTEMPT_MS = 1_000;
  */
 const OUTBOUND_CHUNK_CHARS = 96 * 1024;
 
+/** This app's version, as it introduces itself to the daemon. */
+export const APP_VERSION = "2.2.0";
+
 const DEFAULT_DEVICE: DeviceInfo = {
   device_id: "web",
   name: "rein web",
   platform: "web",
-  app_version: "2.2.0",
+  app_version: APP_VERSION,
 };
 
 /** This client's own rein version, as it tells daemons in `hello`. */
 export const CLIENT_VERSION = DEFAULT_DEVICE.app_version;
 
-const FATAL_CLOSE_CODES = new Map<number, ClientErrorKind>([
-  [4401, "unauthorized"],
-  [4403, "forbidden"],
+/**
+ * Closes that retrying cannot fix: the person has to pair again, be let in,
+ * or update one side. 4402 is the secure transport's "unsupported" close.
+ */
+const FATAL_CLOSE_CODES = new Map<number, { kind: ClientErrorKind; code: ProtoErrorCode }>([
+  [4401, { kind: "unauthorized", code: "unauthorized" }],
+  [4402, { kind: "unsupportedVersion", code: "unsupported" }],
+  [4403, { kind: "forbidden", code: "forbidden" }],
 ]);
 
 /**
@@ -603,6 +677,15 @@ export function chunkText(text: string, size: number): Array<[number, string, bo
     start = end;
   }
   return pieces.map((piece, index) => [index, piece, index === pieces.length - 1]);
+}
+
+/** The Network Information API's object, where the browser has one. */
+function networkInformation(): EventTarget | null {
+  if (typeof navigator === "undefined") return null;
+  const connection = (navigator as Navigator & { connection?: unknown }).connection;
+  return connection && typeof (connection as EventTarget).addEventListener === "function"
+    ? (connection as EventTarget)
+    : null;
 }
 
 export class ReinClient {
@@ -653,17 +736,57 @@ export class ReinClient {
   /** Mockable wall-clock start of the in-flight connect attempt. */
   private attemptStartedAt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-  private pingTimer: ReturnType<typeof setInterval> | null = null;
+  /** The next idle-liveness check, and when it was due. */
+  private livenessTimer: ReturnType<typeof setTimeout> | null = null;
+  private livenessDueAt: number | null = null;
+  /** Mockable wall-clock time of the last frame of any kind on this socket. */
+  private lastInboundAt = 0;
+  /** A liveness or wake probe is waiting for its answer. */
+  private probing = false;
+  /** When the last `sessionExpired` close came, to tell a one-off from a loop. */
+  private lastExpiryAt: number | null = null;
+  /** The latency refresh, running while liveness does. */
+  private latencyTimer: ReturnType<typeof setInterval> | null = null;
+  /** When the shown latency was last measured (ms). */
+  private latencyAt = 0;
+  /** The transport reports its own round trip, so no request is spent on it. */
+  private transportRtt = false;
+  /** When the current socket finished its hello, for the backoff reset. */
+  private onlineAt: number | null = null;
+  /** Failed attempts before the current socket's hello; restored on a quick drop. */
+  private attemptBeforeOnline = 0;
   /** Retry as soon as the browser says the network or the app is back. */
   private wakeListenersInstalled = false;
-  private readonly onWake = (): void => this.retryImmediately();
+  private readonly onWake = (): void => this.wake();
+  /** A network change or an app resume: the paths may be gone, re-dial them. */
+  private readonly onNetworkWake = (): void => this.wake({ redial: true });
+  /**
+   * Numbers each socket attempt. Events carry the number of the socket they
+   * came from, so one from a socket that was already replaced never
+   * overwrites what the current one says.
+   */
+  private socketSeq = 0;
+  /** The socket whose report the recorded error is, for the close rule. */
+  private errorSeq = 0;
+  /** `navigator.connection`, while the client listens to its changes. */
+  private networkInfo: EventTarget | null = null;
+  /** The transport reported `degraded`: it is re-dialing within its grace. */
+  private transportDegraded = false;
   private readonly onVisibilityChange = (): void => {
     if (typeof document !== "undefined" && document.visibilityState === "visible") {
-      this.retryImmediately();
+      this.wake();
     }
   };
   private stopped = false;
   private fatal = false;
+  /**
+   * The transport closed because this device is signed out and it had no
+   * other path: automatic retries wait for a sign-in or the person's Retry.
+   */
+  private suspended = false;
+  private readonly onCredentialsChanged = (): void => {
+    if (this.suspended && !this.stopped) this.reconnectNow();
+  };
   private socketOpen = false;
   /** True once hello and the subscribe replay finished on this socket. */
   private handshaken = false;
@@ -725,8 +848,17 @@ export class ReinClient {
   start(): void {
     this.stopped = false;
     this.fatal = false;
+    this.suspended = false;
     this.installWakeListeners();
-    this.setSnapshot({ status: "connecting", attempt: 0, error: null });
+    // A fresh start is a first connect: nothing has failed yet.
+    this.setSnapshot({
+      status: "connecting",
+      attempt: 0,
+      error: null,
+      downSince: null,
+      lastClose: null,
+      transportDetail: null,
+    });
     this.openSocket();
   }
 
@@ -735,14 +867,14 @@ export class ReinClient {
     this.handshaken = false;
     this.removeWakeListeners();
     this.clearReconnect();
-    this.stopPing();
+    this.stopLiveness();
     const stoppedError = new ReinRequestError(clientProto("internal", "stopped"));
     this.settleHandshakeWaiters(stoppedError);
     this.rejectPending(stoppedError);
     this.transport?.close();
     this.transport = null;
     this.socketOpen = false;
-    this.setSnapshot({ status: "offline" });
+    this.setSnapshot({ status: "offline", nextRetryAt: null });
   }
 
   /** Reset the backoff budget after the user asks to retry. */
@@ -750,11 +882,21 @@ export class ReinClient {
     this.clearReconnect();
     this.stopped = false;
     this.fatal = false;
+    this.suspended = false;
     // `stop()` removed the wake listeners; a manual Reconnect starts a live
     // client again, so put them back (installing twice is a no-op).
     this.installWakeListeners();
     this.attempt = 0;
-    this.setSnapshot({ status: "connecting", attempt: 0, error: null });
+    if (this.socketOpen && this.handshaken) {
+      // The socket believes it is up: ask the daemon instead of tearing a
+      // working session down, and reconnect only if nothing answers.
+      this.probeLink(WAKE_PROBE_MS, true);
+      return;
+    }
+    // The link is still down until a hello says otherwise: keep the reason
+    // and the time it went down, so the banner goes on saying what is wrong
+    // ("retrying") instead of vanishing while this attempt runs.
+    this.setSnapshot({ status: "connecting", attempt: 0, nextRetryAt: null });
     if (this.socketOpen) {
       void this.performHello();
       return;
@@ -1013,10 +1155,17 @@ export class ReinClient {
     if (this.stopped || this.fatal) return;
 
     this.socketOpen = false;
+    this.transportDegraded = false;
+    this.transportRtt = false;
     this.receivedChunk = null;
     this.attemptStartedAt = Date.now();
+    if (this.snapshot.nextRetryAt != null) this.patchSnapshot({ nextRetryAt: null });
+    this.socketSeq += 1;
+    const seq = this.socketSeq;
+    const current = () => seq === this.socketSeq;
     const handlers: TransportHandlers = {
       onOpen: () => {
+        if (!current()) return;
         this.socketOpen = true;
         // Keep the delivered and acknowledged cursors across reconnects so
         // the subscribe replay resumes exactly where the previous socket
@@ -1025,11 +1174,21 @@ export class ReinClient {
         this.replayBuffer = [];
         void this.performHello();
       },
-      onMessage: (data) => this.handleMessage(data),
-      onBinary: (data) => this.handleBinary(data),
-      onClose: (frame) => this.handleClose(frame.code, frame.reason, frame.error),
-      onTransportStatus: (status) => this.handleTransportStatus(status),
+      onMessage: (data) => {
+        if (current()) this.handleMessage(data);
+      },
+      onBinary: (data) => {
+        if (current()) this.handleBinary(data);
+      },
+      onClose: (frame) => {
+        if (current()) this.handleClose(frame.code, frame.reason, frame.error);
+      },
+      onTransportStatus: (status) => {
+        if (current()) this.handleTransportStatus(status);
+      },
       onError: (failure) => {
+        if (!current()) return;
+        this.errorSeq = seq;
         this.patchSnapshot({ error: clientProto("internal", failure.kind, failure) });
       },
     };
@@ -1052,6 +1211,8 @@ export class ReinClient {
   }
 
   private async performHello(): Promise<void> {
+    // The socket this hello runs on; a later attempt may replace it.
+    const transport = this.transport;
     try {
       const hello = await this.request(
         {
@@ -1074,15 +1235,20 @@ export class ReinClient {
 
       const reconnected = this.everReady;
       this.everReady = true;
+      this.attemptBeforeOnline = this.attempt;
+      this.onlineAt = Date.now();
       this.attempt = 0;
-      this.stopPing();
+      this.stopLiveness();
       this.setSnapshot({
         status: "online",
         attempt: 0,
         lastConnectedAt: Date.now(),
         error: null,
+        downSince: null,
+        nextRetryAt: null,
+        lastClose: null,
+        transportDetail: null,
       });
-      this.startPing();
 
       try {
         // On the first connection nothing was delivered, so start at the live
@@ -1107,6 +1273,8 @@ export class ReinClient {
       } finally {
         this.handshaken = true;
         this.settleHandshakeWaiters(null);
+        this.lastInboundAt = Date.now();
+        this.scheduleLiveness();
       }
 
       const ready: ReadyInfo = {
@@ -1126,33 +1294,84 @@ export class ReinClient {
       for (const listener of this.readyListeners) listener(ready);
     } catch (error) {
       const proto = error instanceof ReinRequestError ? error.proto : null;
-      if (proto?.code === "unauthorized" || proto?.code === "forbidden") {
+      // A refused credential or a daemon that does not speak this protocol
+      // will refuse again: wait for the person instead of retrying.
+      if (
+        proto?.code === "unauthorized" ||
+        proto?.code === "forbidden" ||
+        (proto?.code === "unsupported" && !clientSource(proto))
+      ) {
         this.fatal = true;
         this.settleHandshakeWaiters(new ReinRequestError(proto));
-        this.setSnapshot({ status: "offline", error: proto });
-        this.transport?.close();
+        // Through the close path, so the next Retry opens a new socket
+        // instead of saying hello again on this closed one.
+        this.abandonTransport(transport, 1000, proto.message);
+        this.setSnapshot({ status: "offline", error: proto, nextRetryAt: null });
         return;
       }
+      // An older socket's hello must not overwrite what a newer one reports.
+      if (this.transport !== transport) return;
+      this.errorSeq = this.socketSeq;
       this.patchSnapshot({
         error: proto ?? clientProto("internal", "helloFailed"),
       });
-      this.transport?.close();
+      // A hello that timed out or failed leaves a socket nobody can use:
+      // close it the way a drop would, which schedules the reconnect.
+      this.abandonTransport(transport, 1000, "hello failed");
     }
   }
 
   /** Surfaces the active secure path (and its RTT) in the status bar. */
   private handleTransportStatus(status: TransportStatus): void {
     const active = status.active;
+    this.transportRtt = active?.rtt_ms != null;
+    if (this.transportRtt) this.latencyAt = Date.now();
     this.patchSnapshot({
       transport: active?.kind ?? "encrypted",
       latencyMs: active?.rtt_ms ?? null,
     });
+    // A transport that keeps its session while every path is down reports
+    // `degraded` (ADR-091): the link is down even though the socket is not
+    // closed, so say so, and come back online when a path returns.
+    const degraded = status.state === "degraded";
+    // Why the transport is degraded (e.g. `relay_restarting`, ADR-091), for
+    // the status model; it can change while the state stays degraded.
+    const detail = degraded ? (status.detail ?? null) : null;
+    if (degraded === this.transportDegraded) {
+      if (this.handshaken) this.patchSnapshot({ transportDetail: detail });
+      return;
+    }
+    this.transportDegraded = degraded;
+    if (!this.handshaken) return;
+    if (degraded) {
+      this.stopLiveness();
+      this.setSnapshot({
+        status: "degraded",
+        latencyMs: null,
+        downSince: this.snapshot.downSince ?? Date.now(),
+        nextRetryAt: null,
+        transportDetail: detail,
+      });
+    } else if (status.state === "online") {
+      this.lastInboundAt = Date.now();
+      this.setSnapshot({
+        status: "online",
+        error: null,
+        downSince: null,
+        lastClose: null,
+        transportDetail: null,
+      });
+      this.scheduleLiveness();
+    } else {
+      this.patchSnapshot({ transportDetail: null });
+    }
   }
 
   private handleBinary(data: ArrayBuffer): void {
     // PTY chunks and blob chunks can arrive thousands of times a second; they
     // never change connection state, so only touch the activity timestamp.
-    this.patchSnapshot({ lastEventAt: Date.now() });
+    this.lastInboundAt = Date.now();
+    this.patchSnapshot({ lastEventAt: this.lastInboundAt });
     for (const listener of this.binaryListeners) listener(data);
   }
 
@@ -1200,8 +1419,9 @@ export class ReinClient {
   }
 
   private handleMessage(data: string): void {
+    this.lastInboundAt = Date.now();
     if (this.receiveChunk(data)) return;
-    this.patchSnapshot({ lastEventAt: Date.now() });
+    this.patchSnapshot({ lastEventAt: this.lastInboundAt });
 
     let frame: ServerFrame;
     try {
@@ -1394,10 +1614,37 @@ export class ReinClient {
   }
 
   private handleClose(code: number, reason: string, source?: ClientErrorSource): void {
+    const wasOnline = this.handshaken;
     this.socketOpen = false;
+    this.transportDegraded = false;
     this.transport = null;
-    this.stopPing();
+    this.stopLiveness();
     this.handshaken = false;
+    // A connection that dropped soon after its hello keeps the backoff it
+    // had, so a flapping link slows down instead of retrying every 250 ms.
+    if (
+      wasOnline &&
+      this.onlineAt !== null &&
+      Date.now() - this.onlineAt < STABLE_CONNECTION_MS &&
+      this.attempt === 0
+    ) {
+      this.attempt = this.attemptBeforeOnline;
+    }
+    this.onlineAt = null;
+    // The newest evidence wins: a close that says why replaces the recorded
+    // reason, unless it only says the link went (a generic kind) and this
+    // same socket already said more. A degraded transport's detail ends with
+    // it.
+    const sameSocket = this.errorSeq === this.socketSeq && this.snapshot.error !== null;
+    const replaceError =
+      source !== undefined && !(GENERIC_CLOSE_KINDS.has(source.kind) && sameSocket);
+    if (replaceError) this.errorSeq = this.socketSeq;
+    this.patchSnapshot({
+      lastClose: { code, reason },
+      downSince: this.snapshot.downSince ?? Date.now(),
+      transportDetail: null,
+      ...(replaceError ? { error: clientProto("internal", source.kind, source) } : {}),
+    });
     // Frames held for this socket's subscribe die with it: the next socket
     // asks from the delivered/acknowledged cursor again, so the daemon replays
     // the same range with a boundary instead of this client guessing at their
@@ -1419,23 +1666,80 @@ export class ReinClient {
     const fatal = FATAL_CLOSE_CODES.get(code);
     if (fatal) {
       this.fatal = true;
-      this.settleHandshakeWaiters(
-        new ReinRequestError(clientProto(code === 4401 ? "unauthorized" : "forbidden", fatal)),
-      );
-      this.setSnapshot({
-        status: "offline",
-        error: clientProto(code === 4401 ? "unauthorized" : "forbidden", fatal),
-      });
+      // A typed close that names its own reason (a switched-off computer
+      // closes 4403 with `relayHostDisabled`) keeps it; only a close that
+      // says nothing more is worded from its code.
+      const typed = source && !GENERIC_CLOSE_KINDS.has(source.kind) ? source : null;
+      const error = typed
+        ? clientProto(fatal.code, typed.kind, typed)
+        : clientProto(fatal.code, fatal.kind);
+      this.errorSeq = this.socketSeq;
+      this.settleHandshakeWaiters(new ReinRequestError(error));
+      this.setSnapshot({ status: "offline", error, nextRetryAt: null });
       return;
     }
 
     if (this.stopped) return;
-    this.scheduleReconnect();
+    // Signed out with no other path: dialing again only repeats the refusal.
+    // Wait for a sign-in (CREDENTIALS_CHANGED_EVENT) or the person's Retry.
+    if (
+      source &&
+      (CREDENTIAL_STOP_KINDS.has(source.kind) || source.params?.reason === "signed_out")
+    ) {
+      this.suspended = true;
+      this.setSnapshot({
+        status: "offline",
+        error: clientProto("internal", source.kind, source),
+        nextRetryAt: null,
+        latencyMs: null,
+      });
+      return;
+    }
+    // rein-connect restarting (1012, ADR-089) is not this link failing:
+    // come back after 0–3 s of jitter without growing the backoff.
+    const relayRestart =
+      code === RELAY_RESTART_CLOSE ||
+      reason.includes("relay_restarting") ||
+      source?.kind === "relayRestarting";
+    // The computer dropped a session the app had already opened (P3's
+    // `sessionExpired`, ADR-091): a fresh one is all it takes, so dial again
+    // at once, without backoff and without counting a failure. Only the
+    // first expiry in a row, though: a session that expires again within a
+    // few seconds is a loop, and takes the normal backoff.
+    const sessionExpired = source?.kind === "sessionExpired";
+    const now = Date.now();
+    const expiredAgain =
+      sessionExpired &&
+      this.lastExpiryAt !== null &&
+      now - this.lastExpiryAt < SESSION_EXPIRY_WINDOW_MS;
+    if (sessionExpired) this.lastExpiryAt = now;
+    this.scheduleReconnect({ relayRestart, immediate: sessionExpired && !expiredAgain });
+  }
+
+  /**
+   * The app came back (foreground, network change, visible again).
+   *
+   * A closed socket retries at once with the backoff reset. A socket the
+   * client believes is open may have died while the device slept, so it is
+   * asked something cheap; no answer within 3 s and it is replaced.
+   */
+  wake(options: { redial?: boolean } = {}): void {
+    if (this.stopped || this.fatal) return;
+    if (this.socketOpen) {
+      if (!this.handshaken) return;
+      // A network change or an app resume re-dials even on a fresh socket:
+      // the paths it used may belong to the network that just went away.
+      if (options.redial) this.transport?.redialNow?.();
+      if (Date.now() - this.lastInboundAt < WAKE_FRESH_MS) return;
+      this.probeLink(WAKE_PROBE_MS, false, options.redial === true);
+      return;
+    }
+    this.retryImmediately();
   }
 
   /** Retries now and resets the backoff after a browser wake signal. */
   private retryImmediately(): void {
-    if (this.stopped || this.fatal || this.socketOpen) return;
+    if (this.stopped || this.fatal || this.suspended || this.socketOpen) return;
     // A wake during the very first connect is not a retry: nothing has failed
     // yet, and turning `connecting` into `degraded` would flash the reconnect
     // banner while the first socket is still opening. Once the client has
@@ -1454,7 +1758,8 @@ export class ReinClient {
     }
     this.attempt = 0;
     // Stay in the cached `degraded` phase rather than flashing the skeleton.
-    this.setSnapshot({ status: "degraded", attempt: 0, error: null });
+    // Keep the last reason until a hello clears it (see `reconnectNow`).
+    this.setSnapshot({ status: "degraded", attempt: 0 });
     this.openSocket();
   }
 
@@ -1465,30 +1770,43 @@ export class ReinClient {
     if (!hasWindow && !hasDocument) return;
     this.wakeListenersInstalled = true;
     if (hasWindow) {
-      window.addEventListener("online", this.onWake);
+      window.addEventListener("online", this.onNetworkWake);
       window.addEventListener("focus", this.onWake);
+      window.addEventListener(APP_RESUMED_EVENT, this.onNetworkWake);
+      window.addEventListener(CREDENTIALS_CHANGED_EVENT, this.onCredentialsChanged);
     }
     if (hasDocument) {
       document.addEventListener("visibilitychange", this.onVisibilityChange);
     }
+    // A handoff between networks (Wi-Fi to cellular) often fires no
+    // `online` event; the Network Information API's change does, where the
+    // browser has it.
+    this.networkInfo = networkInformation();
+    this.networkInfo?.addEventListener("change", this.onNetworkWake);
   }
 
   private removeWakeListeners(): void {
     if (!this.wakeListenersInstalled) return;
     this.wakeListenersInstalled = false;
     if (typeof window !== "undefined") {
-      window.removeEventListener("online", this.onWake);
+      window.removeEventListener("online", this.onNetworkWake);
       window.removeEventListener("focus", this.onWake);
+      window.removeEventListener(APP_RESUMED_EVENT, this.onNetworkWake);
+      window.removeEventListener(CREDENTIALS_CHANGED_EVENT, this.onCredentialsChanged);
     }
     if (typeof document !== "undefined") {
       document.removeEventListener("visibilitychange", this.onVisibilityChange);
     }
+    this.networkInfo?.removeEventListener("change", this.onNetworkWake);
+    this.networkInfo = null;
   }
 
-  private scheduleReconnect(): void {
+  private scheduleReconnect(options: { relayRestart?: boolean; immediate?: boolean } = {}): void {
     if (this.stopped || this.fatal || this.reconnectTimer) return;
 
-    this.attempt += 1;
+    // A relay restart or an expired session is not a failure of this link:
+    // it keeps the count.
+    if (!options.relayRestart && !options.immediate) this.attempt += 1;
     const maxAttempts = this.options.reconnect?.maxAttempts ?? 12;
     // An explicit zero is the deterministic "give up" used by the offline
     // visual scenario; ordinary clients keep retrying at the capped interval.
@@ -1497,30 +1815,46 @@ export class ReinClient {
         status: "offline",
         attempt: this.attempt,
         error: this.snapshot.error ?? clientProto("internal", "offline"),
+        downSince: this.snapshot.downSince ?? Date.now(),
+        nextRetryAt: null,
       });
       return;
     }
 
+    const delay = options.immediate
+      ? 0
+      : options.relayRestart
+        ? Math.round(Math.random() * RELAY_RESTART_JITTER_MS)
+        : this.retryDelay(maxAttempts);
     this.setSnapshot({
       status: "degraded",
       attempt: this.attempt,
       latencyMs: null,
+      downSince: this.snapshot.downSince ?? Date.now(),
+      nextRetryAt: Date.now() + delay,
     });
-
-    const base = this.options.reconnect?.baseMs ?? 500;
-    const max = this.options.reconnect?.maxMs ?? 15_000;
-    const jitter = this.options.reconnect?.jitter ?? 0.3;
-    // Fast exponential attempts, then settle at the cap for as long as it
-    // takes. The client only stops for a fatal close or an explicit stop.
-    const fastAttempts = Math.min(this.attempt, maxAttempts);
-    const nominal =
-      this.attempt > maxAttempts ? max : Math.min(max, base * 2 ** (fastAttempts - 1));
-    const delay = Math.round(nominal * (1 + (Math.random() * 2 - 1) * jitter));
 
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       this.openSocket();
     }, delay);
+  }
+
+  /**
+   * The wait before attempt `this.attempt`: about 250 ms for the first, then
+   * fast exponential attempts from `baseMs`, then the cap for as long as it
+   * takes. The client only stops for a fatal close or an explicit stop.
+   */
+  private retryDelay(maxAttempts: number): number {
+    const base = this.options.reconnect?.baseMs ?? 500;
+    const max = this.options.reconnect?.maxMs ?? 15_000;
+    const jitter = this.options.reconnect?.jitter ?? 0.3;
+    const first = this.options.reconnect?.firstMs ?? Math.min(FIRST_RETRY_MS, base);
+    let nominal: number;
+    if (this.attempt <= 1) nominal = first;
+    else if (this.attempt > maxAttempts) nominal = max;
+    else nominal = Math.min(max, base * 2 ** (this.attempt - 2));
+    return Math.max(0, Math.round(nominal * (1 + (Math.random() * 2 - 1) * jitter)));
   }
 
   private clearReconnect(): void {
@@ -1538,25 +1872,180 @@ export class ReinClient {
   async measureLatency(): Promise<number | null> {
     if (!this.socketOpen) return null;
     const started = Date.now();
+    // The reading this measurement would replace; a newer one (a probe, the
+    // transport's own rtt) must survive this one failing.
+    const readingAt = this.latencyAt;
     try {
       await this.request({ type: "list_hosts" }, { timeoutMs: 5_000 });
       const latencyMs = Date.now() - started;
+      this.latencyAt = Date.now();
       this.patchSnapshot({ latencyMs });
       return latencyMs;
     } catch {
-      this.patchSnapshot({ latencyMs: null });
+      if (this.latencyAt === readingAt) this.patchSnapshot({ latencyMs: null });
       return null;
     }
   }
 
-  private startPing(): void {
-    this.stopPing();
-    this.pingTimer = setInterval(() => void this.measureLatency(), 15_000);
+  // ---------------------------------------------------------------------
+  // Liveness
+  // ---------------------------------------------------------------------
+
+  /**
+   * Plans the next liveness check from the last frame that arrived.
+   *
+   * Frames do not reschedule it (terminal output can arrive thousands of
+   * times a second); each check reads `lastInboundAt` and plans the next one.
+   */
+  private scheduleLiveness(): void {
+    if (this.livenessTimer) clearTimeout(this.livenessTimer);
+    this.livenessTimer = null;
+    if (!this.socketOpen || !this.handshaken || this.stopped) return;
+    // A degraded transport is re-dialing inside its resume grace (ADR-091);
+    // liveness has nothing to do until it reports online again, which
+    // restarts it, or closes.
+    if (this.transportDegraded) return;
+    if (!this.latencyTimer) {
+      this.latencyTimer = setInterval(() => this.refreshLatency(), LATENCY_REFRESH_MS);
+    }
+    const idle = Date.now() - this.lastInboundAt;
+    const delay =
+      idle < IDLE_PROBE_MS
+        ? IDLE_PROBE_MS - idle
+        : idle < LIVENESS_DEAD_MS
+          ? LIVENESS_DEAD_MS - idle
+          : 1_000;
+    this.livenessDueAt = Date.now() + delay;
+    this.livenessTimer = setTimeout(() => this.checkLiveness(), delay);
   }
 
-  private stopPing(): void {
-    if (this.pingTimer) clearInterval(this.pingTimer);
-    this.pingTimer = null;
+  /**
+   * Nothing for 10 s: ask the daemon something cheap. Nothing at all for
+   * 15 s: the socket is dead even if it never said so, so replace it. A check
+   * that ran far later than planned means this device was asleep; the
+   * silence was ours, so probe before deciding.
+   */
+  private checkLiveness(): void {
+    this.livenessTimer = null;
+    if (!this.socketOpen || !this.handshaken) return;
+    const now = Date.now();
+    const slept = this.livenessDueAt !== null && now - this.livenessDueAt > SLEEP_GAP_MS;
+    this.livenessDueAt = null;
+    const idle = now - this.lastInboundAt;
+    // While the transport says it is degraded it is re-dialing its paths
+    // within its resume grace (ADR-091); tearing it down would throw that
+    // session away, so liveness waits for it to recover or close.
+    if (!this.probing && !this.transportDegraded) {
+      if (slept) {
+        this.probeLink(WAKE_PROBE_MS, true);
+      } else if (idle >= LIVENESS_DEAD_MS) {
+        if (!this.transport?.redialNow) {
+          this.dropDeadLink();
+          return;
+        }
+        this.probeLink(WAKE_PROBE_MS, true);
+      } else if (idle >= IDLE_PROBE_MS) {
+        this.probeLink(LIVENESS_DEAD_MS - idle);
+      }
+    }
+    this.scheduleLiveness();
+  }
+
+  /**
+   * Keeps the shown latency current on a link that is never idle (the idle
+   * probe measures it otherwise), unless the transport reports its own.
+   */
+  private refreshLatency(): void {
+    if (this.transportRtt || this.probing || !this.socketOpen || !this.handshaken) return;
+    if (Date.now() - this.latencyAt < LATENCY_REFRESH_MS - 1_000) return;
+    void this.measureLatency();
+  }
+
+  private stopLiveness(): void {
+    if (this.livenessTimer) clearTimeout(this.livenessTimer);
+    this.livenessTimer = null;
+    if (this.latencyTimer) clearInterval(this.latencyTimer);
+    this.latencyTimer = null;
+    this.livenessDueAt = null;
+    this.probing = false;
+  }
+
+  /**
+   * Asks the daemon one cheap question with a deadline.
+   *
+   * Any answer, even a refusal, proves the link. No answer in time asks the
+   * transport to re-dial its paths (`redialNow`, which keeps the session and
+   * its resume grace) and probes once more; only when that also goes
+   * unanswered, or the transport cannot re-dial, is the socket replaced.
+   * `redialBefore` re-dials first, for a network change or an app resume,
+   * where the old paths are probably gone already. A frame of any kind
+   * since the probe went out proves the link, and a deadline that passed
+   * while the device slept is retried, never judged (ADR-092).
+   */
+  private probeLink(deadlineMs: number, redialBefore = false, afterRedial = false): void {
+    if (this.probing || !this.socketOpen || !this.handshaken) return;
+    const transport = this.transport;
+    if (!transport) return;
+    this.probing = true;
+    if (redialBefore) transport.redialNow?.();
+    const redialed = afterRedial || (redialBefore && transport.redialNow !== undefined);
+    const started = Date.now();
+    this.dispatch({ type: "list_hosts" }, { timeoutMs: Math.max(1, deadlineMs) }).then(
+      () => {
+        if (this.transport !== transport) return;
+        this.probing = false;
+        this.latencyAt = Date.now();
+        this.patchSnapshot({ latencyMs: Date.now() - started });
+      },
+      (error: unknown) => {
+        if (this.transport !== transport) return;
+        this.probing = false;
+        const kind =
+          error instanceof ReinRequestError ? clientSource(error.proto)?.kind : undefined;
+        // A daemon's own refusal is an answer; a dropped socket is already
+        // being handled by its close.
+        if (kind !== "requestTimeout") return;
+        // Any frame since the probe went out proves the link, whatever
+        // happened to this one request.
+        if (this.lastInboundAt > started) return;
+        // The transport is re-dialing on its own: its own close ends it.
+        if (this.transportDegraded) return;
+        // The deadline passed while this device slept: the silence was ours,
+        // so ask again rather than judging the link by it.
+        if (Date.now() - (started + deadlineMs) > SLEEP_GAP_MS) {
+          this.probeLink(WAKE_PROBE_MS, true, afterRedial);
+          return;
+        }
+        if (!redialed && transport.redialNow) {
+          this.probeLink(WAKE_PROBE_MS, true, true);
+          return;
+        }
+        this.dropDeadLink();
+      },
+    );
+  }
+
+  /** Replaces a socket that stopped answering, as if it had closed. */
+  private dropDeadLink(): void {
+    this.abandonTransport(this.transport, 4000, "no answer", { kind: "noAnswer" });
+  }
+
+  /**
+   * Closes `transport` and runs the close path for it, as if it had closed
+   * on its own: our own `close()` reports nothing, so without this the
+   * client would keep a closed socket as its open one. Does nothing when a
+   * newer attempt already replaced it.
+   */
+  private abandonTransport(
+    transport: Transport | null,
+    code: number,
+    reason: string,
+    source?: ClientErrorSource,
+  ): void {
+    if (!transport || this.transport !== transport) return;
+    this.transport = null;
+    transport.close();
+    this.handleClose(code, reason, source);
   }
 
   private rejectPending(error: ReinRequestError): void {

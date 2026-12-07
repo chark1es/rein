@@ -5501,6 +5501,110 @@ application loop running); opening a second socket on a path while the old one i
 (two Noise channels for one path id would need a path-generation field in the engine; replacing
 the socket is simpler and the session layer already covers the gap).
 
+## ADR-092: The app names why the connection is down and recovers on its own
+
+**Status:** Accepted
+
+**Context.** A dropped connection showed "Reconnecting" with the reason only in a tooltip, and the
+phone said "Reconnecting to atlas" forever whether the computer was asleep, rein-connect was down
+or the account was signed out. Wake events (focus, network back, visible again) were ignored while
+the client believed its socket was open, so a socket that died while a phone slept stayed "online"
+until a request timed out. The relay's presence pushes were dropped by the browser transport, so a
+computer going offline showed up only at the next 30 s poll.
+
+**Decision.**
+
+- **One status model** (`apps/ui/src/lib/client/connectionStatus.ts`), after T3 Code's
+  `connection/{model,errors,diagnosis}`: a failure has a reason (`network`, `relay_unavailable`,
+  `relay_restarting`, `host_offline`, `host_unreachable`, `host_disabled`, `signed_out`,
+  `auth_expired`, `approval_pending`, `unsupported_version`), a kind (transient: rein keeps trying;
+  blocked: the person must act) and the hop where it stopped (device → relay → host). It is a pure
+  function of the client snapshot, `navigator.onLine` and what rein-connect last said (presence,
+  whether it answered, sign-in, a pending approval). Close code 1012 or `relay_restarting` is a
+  quiet transient restart (contract with ADR-089); 4402 and a daemon's `unsupported` hello are
+  blocked; the secure transport's typed relay failures (`relaySignedOut`, `relayHostOffline`,
+  `relayUnreachable`, or their `reason` param, ADR-091) map to their reasons.
+- **What the person sees.** The desktop banner (now on every screen, not only on settings-type
+  pages; beside the thread list a stopped connection stays with the sidebar's own notice) and the
+  phone's line under Inbox show one headline per reason, at most one action (Retry now, Sign in,
+  Open settings), and a Details disclosure with steps, the hops and copyable facts. A transient
+  problem shows only after the link has been down for a second (four for a relay restart); a
+  blocked one, a device with no network, or a client that stopped retrying shows at once. Cached
+  content stays on screen.
+- **Recovery.** First retry after about 250 ms, then the existing jittered backoff; a connection
+  that drops within 30 s of its hello keeps its backoff. Focus, visibility, `online` and the phone
+  app's resume reset the backoff and retry at once, and on a socket that still looks open send a
+  cheap `list_hosts` with a 3 s deadline. Idle liveness: nothing received for 10 s → probe; nothing
+  at all for 15 s → replace the connection. Before replacing anything the client calls the
+  transport's optional `redialNow()` (ADR-091) and gives it one more 3 s probe, because tearing the
+  transport down throws away its resume grace; while the transport reports `degraded` the client
+  shows Reconnecting and does not tear it down at all. A liveness check that fires far later than
+  planned means the device slept, so it probes instead of dropping.
+- **Presence.** The secure transport forwards relay `presence` events to a small registry
+  (`relayPresence.ts`, the only edit to `secure.ts`); the remote store applies them to its machine
+  rows at once, reads `last_seen_at` (ADR-089) or the older `last_seen` for "offline since", and
+  polls every 60 s instead of 30 s as a fallback. While a rein-connect computer is unreachable the
+  banner asks for a fresh read every 15 s, and a computer reported back online wakes the client.
+- **Mobile.** The shell's Tauri `WindowEvent::Resumed` (Android `onResume`, iOS
+  `applicationWillEnterForeground`) dispatches `rein-app-resumed` into the webview, which the
+  client treats as a network wake. A DOM event keeps the UI free of the Tauri JS package.
+
+**Evidence rules** (council review).
+
+- *Any frame proves the link.* A probe whose own answer is late never closes a session that
+  received anything after the probe went out, and a probe deadline that elapsed while the device
+  slept is asked again, never judged.
+- *Current evidence beats cached presence.* A typed relay failure the transport reports now, or a
+  machine read rein-connect did not answer, is `relay_unavailable` whatever an earlier presence
+  said; presence counts only while its source still answers, and a hop with only stale evidence
+  shows as "not checked". Presence pushes take part in the same freshness ordering as machine
+  reads: a read that started before a push has the push laid back over its rows, and a push moves
+  `last_seen_at` as well as `last_seen`.
+- *A relay restart is not a failure.* A 1012 / `relay_restarting` / `relayRestarting` close
+  retries after 0–3 s of jitter without growing the backoff; a transport that stays `degraded`
+  with detail `relay_restarting` is shown as the quiet restart and never torn down for it
+  (contract with ADR-091: secure.ts closes with `finishClose(1012, "relay_restarting",
+  { kind: "relayRestarting" })` when no path is left).
+- *Retrying cannot fix a sign-out.* A close with `relaySignedOut` (or `reason: signed_out`) and no
+  other path stops automatic retries (wakes included) until the remote store reports a sign-in
+  (`rein-credentials-changed`) or the person presses Retry.
+- *A manual Retry keeps the reason.* The last error and `downSince` stand until a hello succeeds,
+  so the banner keeps saying what is wrong ("retrying") during the attempt; only a connect with
+  nothing down yet counts as a first connect.
+- *Said once.* Beside the thread list the sidebar's notice speaks for a connection the client
+  stopped retrying for a reason retrying could fix; a blocked reason always shows in the banner
+  with its action and Details, and the sidebar's notice stands down for it.
+- A failed hello closes its socket through the normal close path, so a Retry after an
+  `unsupported` hello opens a new socket and a hello timeout schedules a reconnect.
+- A Network Information API `change` (a Wi-Fi to cellular handoff that fires no `online`) is the
+  same wake as `online`.
+- *The newest evidence wins* (council round 2). Every close replaces the recorded reason with its
+  typed one; a close that only says the link went (`allPathsClosed`, `noSecurePath`, `noAnswer`,
+  …) keeps a more specific reason the same socket reported. Events from a socket that was already
+  replaced, and an older socket's failed hello, never overwrite what the current one says. A
+  degraded transport's detail is replaced or cleared on every status change and close, and counts
+  only while the status is degraded; liveness schedules nothing while degraded and restarts when
+  the transport reports online.
+- *An expired session is not a failure.* A `sessionExpired` close (ADR-091: the computer dropped a
+  session the app had opened) dials a fresh session at once, without backoff or a counted attempt;
+  a second expiry within 5 s of the last is treated as a loop and takes the normal backoff.
+- *Latency stays current.* The idle probe stays for liveness; while online, a 15 s refresh
+  measures latency on a busy link unless the transport reports its own `rtt_ms`.
+- *Saved threads say so.* While `AppState.savedData` (ADR-094) is set and the connection is not
+  online, the banner and the phone line say "Showing saved threads from 13:58", alone or after a
+  problem's headline, replacing the last-sync wording. The field is read defensively. Only where
+  threads are on screen: the banner above Settings, Usage or Pull requests leaves threads out.
+
+**Consequences.** The banner can blame the wrong hop when rein-connect has not been asked yet; it
+then says "Can't reach atlas" with the relay hop marked "not checked" rather than guessing. An
+idle connection costs one small request every 10 s (the 15 s latency ping it replaces cost about
+the same). The status words live in `shell:connection.*` in all four languages.
+
+Rejected: a separate "diagnose" request to rein-connect before showing anything (slower, and a
+second network dependency while the network is the likely problem); showing "Reconnecting" for
+every drop at once (flicker on every relay hop switch); tearing the transport down on the first
+silent probe (loses the 120 s resume grace and forces a full replay).
+
 ## ADR-093: A message is idempotent by a client message id; the client keeps an outbox
 
 **Status:** Accepted

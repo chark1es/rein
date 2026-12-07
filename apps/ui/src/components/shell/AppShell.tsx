@@ -250,7 +250,7 @@ function ShellLayout() {
         onWidth={setSidebarWidth}
       >
         <DemoBanner />
-        {surface ? <OfflineBanner /> : null}
+        <OfflineBanner beside={surface ? "surface" : "threads"} />
         <AppUpdateRestartDialog />
         <McpApprovalCard />
         <ShellSplit

@@ -11,7 +11,8 @@ import type {
 } from "@/gen";
 
 import { setLocalePreference } from "@/lib/i18n";
-import { chunkText, ReinClient } from "./client";
+import { APP_RESUMED_EVENT, CREDENTIALS_CHANGED_EVENT, chunkText, ReinClient } from "./client";
+import { diagnoseConnection } from "./connectionStatus";
 import { clientSource, errorWords, ReinRequestError } from "./errors";
 import type { EventEnvelope, ReadyInfo, Transport, TransportHandlers } from "./types";
 import { isProtocolToken } from "./ws";
@@ -1629,5 +1630,980 @@ describe("chunkText", () => {
   it("keeps ASCII pieces at the full size", () => {
     const pieces = chunkText("x".repeat(20), 8);
     expect(pieces.map(([, piece]) => piece.length)).toEqual([8, 8, 4]);
+  });
+});
+
+describe("recovery (ADR-092)", () => {
+  /** A transport the secure transport stands in for: it can re-dial its paths. */
+  class RedialTransport extends FakeTransport {
+    readonly redialNow = vi.fn();
+  }
+
+  function stubWindow(): EventTarget {
+    const windowStub = new EventTarget();
+    Object.defineProperty(globalThis, "window", { value: windowStub, configurable: true });
+    return windowStub;
+  }
+
+  function probes(transport: FakeTransport | undefined): number {
+    return transport?.sent.filter((frame) => frame.body.type === "list_hosts").length ?? 0;
+  }
+
+  it("retries the first drop after about 250 ms, then backs off from baseMs", async () => {
+    vi.useFakeTimers();
+    try {
+      let opened = 0;
+      const { client, transports } = harness(
+        () => (opened++ === 0 ? new FakeTransport() : new DeadTransport()),
+        { reconnect: { baseMs: 4_000, maxMs: 8_000, jitter: 0, maxAttempts: 4 } },
+      );
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(client.getSnapshot().status).toBe("online");
+      // Stay up long enough for the backoff to reset.
+      await vi.advanceTimersByTimeAsync(31_000);
+
+      const droppedAt = Date.now();
+      transports[0]?.drop();
+      expect(client.getSnapshot()).toMatchObject({
+        status: "degraded",
+        downSince: droppedAt,
+        nextRetryAt: droppedAt + 250,
+        lastClose: { code: 1006, reason: "" },
+      });
+      await vi.advanceTimersByTimeAsync(249);
+      expect(transports.length).toBe(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(transports.length).toBe(2);
+      // That attempt failed at once: the next waits baseMs.
+      expect(client.getSnapshot().nextRetryAt).toBe(Date.now() + 4_000);
+      // The link has been down since the first drop, not since the latest attempt.
+      expect(client.getSnapshot().downSince).toBe(droppedAt);
+      client.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps backing off for a link that drops right after its hello", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, transports } = harness(() => new FakeTransport(), {
+        reconnect: { baseMs: 4_000, maxMs: 16_000, jitter: 0, maxAttempts: 4 },
+      });
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      transports[0]?.drop();
+      await vi.advanceTimersByTimeAsync(250);
+      expect(client.getSnapshot()).toMatchObject({ status: "online", attempt: 0 });
+
+      // Up for one second, then down again: not a fresh start.
+      await vi.advanceTimersByTimeAsync(1_000);
+      transports[1]?.drop();
+      expect(client.getSnapshot().attempt).toBe(2);
+      expect(client.getSnapshot().nextRetryAt).toBe(Date.now() + 4_000);
+      await vi.advanceTimersByTimeAsync(4_000);
+      expect(client.getSnapshot().status).toBe("online");
+
+      // Up for 30 s: the next drop retries quickly again.
+      await vi.advanceTimersByTimeAsync(31_000);
+      transports[2]?.drop();
+      expect(client.getSnapshot()).toMatchObject({ attempt: 1, nextRetryAt: Date.now() + 250 });
+      client.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("asks an open socket on wake, and replaces it when nothing answers in 3 s", async () => {
+    vi.useFakeTimers();
+    const windowStub = stubWindow();
+    try {
+      const { client, transports } = harness(() => new FakeTransport(), {
+        reconnect: { baseMs: 60_000, maxMs: 60_000, jitter: 0, maxAttempts: 4 },
+      });
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      await vi.advanceTimersByTimeAsync(2_000);
+
+      // A live socket answers: nothing is replaced.
+      windowStub.dispatchEvent(new Event("focus"));
+      await vi.advanceTimersByTimeAsync(1);
+      expect(probes(transports[0])).toBe(1);
+      expect(transports.length).toBe(1);
+
+      // A socket that died while the device slept never answers.
+      await vi.advanceTimersByTimeAsync(2_000);
+      if (transports[0]) transports[0].answerAll = false;
+      windowStub.dispatchEvent(new Event("focus"));
+      await vi.advanceTimersByTimeAsync(2_999);
+      expect(transports[0]?.closed).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(transports[0]?.closed).toBe(true);
+      expect(client.getSnapshot()).toMatchObject({
+        status: "degraded",
+        error: { client: { kind: "noAnswer" } },
+      });
+      // The first retry after a drop is quick, whatever the backoff.
+      await vi.advanceTimersByTimeAsync(250);
+      expect(transports.length).toBe(2);
+      expect(client.getSnapshot().status).toBe("online");
+      client.stop();
+    } finally {
+      Reflect.deleteProperty(globalThis, "window");
+      vi.useRealTimers();
+    }
+  });
+
+  it("re-dials through the transport before tearing it down", async () => {
+    vi.useFakeTimers();
+    const windowStub = stubWindow();
+    try {
+      const { client, transports } = harness(() => new RedialTransport());
+      client.start();
+      await vi.advanceTimersByTimeAsync(2_000);
+      const first = transports[0] as RedialTransport;
+      first.answerAll = false;
+
+      // Focus: probe first; silence → re-dial and probe again; silence → replace.
+      windowStub.dispatchEvent(new Event("focus"));
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(first.redialNow).toHaveBeenCalledTimes(1);
+      expect(first.closed).toBe(false);
+      expect(probes(first)).toBe(2);
+
+      // The re-dial worked: the second probe is answered and nothing closes.
+      const pending = first.sent.at(-1);
+      if (pending) first.reply(pending.id, { type: "hosts", hosts: [] });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(first.closed).toBe(false);
+      expect(transports.length).toBe(1);
+      client.stop();
+    } finally {
+      Reflect.deleteProperty(globalThis, "window");
+      vi.useRealTimers();
+    }
+  });
+
+  it("re-dials at once on a network change or an app resume", async () => {
+    vi.useFakeTimers();
+    const windowStub = stubWindow();
+    try {
+      const { client, transports } = harness(() => new RedialTransport());
+      client.start();
+      await vi.advanceTimersByTimeAsync(2_000);
+      const first = transports[0] as RedialTransport;
+
+      windowStub.dispatchEvent(new Event("online"));
+      expect(first.redialNow).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(2_000);
+
+      first.answerAll = false;
+      windowStub.dispatchEvent(new Event(APP_RESUMED_EVENT));
+      expect(first.redialNow).toHaveBeenCalledTimes(2);
+      // Already re-dialed: silence for 3 s replaces the socket.
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(first.closed).toBe(true);
+      expect(first.redialNow).toHaveBeenCalledTimes(2);
+      client.stop();
+    } finally {
+      Reflect.deleteProperty(globalThis, "window");
+      vi.useRealTimers();
+    }
+  });
+
+  it("probes after 10 s of silence and reconnects after 15 s without any frame", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, transports } = harness(() => new FakeTransport(), {
+        reconnect: { baseMs: 4_000, jitter: 0, maxAttempts: 4 },
+      });
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      const first = transports[0];
+
+      // A quiet but healthy link: each probe's answer counts as traffic.
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(probes(first)).toBe(1);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(probes(first)).toBe(2);
+      expect(first?.closed).toBe(false);
+
+      if (first) first.answerAll = false;
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(probes(first)).toBe(3);
+      expect(first?.closed).toBe(false);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(first?.closed).toBe(true);
+      expect(client.getSnapshot().status).toBe("degraded");
+      await vi.advanceTimersByTimeAsync(250);
+      expect(transports.length).toBe(2);
+      client.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("probes instead of dropping when the silence was this device sleeping", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, transports } = harness(() => new FakeTransport());
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      // The device slept for a minute: the clock jumps, timers fire late.
+      vi.setSystemTime(Date.now() + 60_000);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(probes(transports[0])).toBeGreaterThan(0);
+      expect(transports[0]?.closed).toBe(false);
+      expect(client.getSnapshot().status).toBe("online");
+      client.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("shows a degraded transport as reconnecting and leaves its re-dial alone", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, transports } = harness(() => new RedialTransport());
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      const first = transports[0] as RedialTransport;
+      const status = (state: "online" | "degraded") =>
+        first.handlers?.onTransportStatus?.({
+          session_id: "00",
+          state,
+          active: null,
+          candidates: [],
+          switched: false,
+          detail: null,
+          updated_at: "",
+        });
+
+      status("degraded");
+      expect(client.getSnapshot()).toMatchObject({ status: "degraded", downSince: Date.now() });
+      // Liveness never tears down a transport that is re-dialing in its grace.
+      first.answerAll = false;
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(first.closed).toBe(false);
+      expect(transports.length).toBe(1);
+
+      status("online");
+      expect(client.getSnapshot()).toMatchObject({ status: "online", downSince: null });
+      client.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("stops retrying on an unsupported-version close", async () => {
+    const { client, transports } = harness();
+    client.start();
+    await settle();
+    transports[0]?.drop(4402, "unsupported protocol");
+    expect(client.getSnapshot()).toMatchObject({
+      status: "offline",
+      error: { code: "unsupported", client: { kind: "unsupportedVersion" } },
+      lastClose: { code: 4402 },
+    });
+    expect(transports.length).toBe(1);
+  });
+});
+
+describe("probe evidence (ADR-092, council r1)", () => {
+  function probes(transport: FakeTransport | undefined): number {
+    return transport?.sent.filter((frame) => frame.body.type === "list_hosts").length ?? 0;
+  }
+
+  it("keeps a link that sent anything after the probe went out", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, transports } = harness(() => new FakeTransport(), {
+        reconnect: { baseMs: 4_000, jitter: 0, maxAttempts: 4 },
+      });
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      const first = transports[0];
+      if (first) first.answerAll = false;
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(probes(first)).toBe(1);
+      // The probe itself goes unanswered, but an event arrives meanwhile.
+      await vi.advanceTimersByTimeAsync(2_000);
+      first?.emit(1, approvalEvent("a1"));
+      await vi.advanceTimersByTimeAsync(3_100);
+      expect(first?.closed).toBe(false);
+      expect(client.getSnapshot().status).toBe("online");
+      client.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("asks again when the probe's deadline passed while the device slept", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, transports } = harness(() => new FakeTransport(), {
+        reconnect: { baseMs: 4_000, jitter: 0, maxAttempts: 4 },
+      });
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      const first = transports[0];
+      if (first) first.answerAll = false;
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(probes(first)).toBe(1);
+      // The device sleeps for a minute with the probe in flight, then wakes
+      // to a link that answers.
+      if (first) first.answerAll = true;
+      vi.setSystemTime(Date.now() + 60_000);
+      await vi.advanceTimersByTimeAsync(5_000);
+      // The late deadline asks again (the late liveness check may as well).
+      expect(probes(first)).toBeGreaterThanOrEqual(2);
+      expect(first?.closed).toBe(false);
+      expect(client.getSnapshot().status).toBe("online");
+      client.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("a failed hello (council r1)", () => {
+  it("lets Retry open a new socket after an unsupported hello", async () => {
+    let opened = 0;
+    const { client, transports } = harness(() =>
+      opened++ === 0
+        ? new FakeTransport((frame) => {
+            if (frame.body.type !== "hello") return false;
+            transports[0]?.fail(frame.id, "unsupported");
+            return true;
+          })
+        : new FakeTransport(),
+    );
+    client.start();
+    await settle();
+    expect(client.getSnapshot()).toMatchObject({
+      status: "offline",
+      error: { code: "unsupported" },
+    });
+    expect(transports[0]?.closed).toBe(true);
+    expect(transports.length).toBe(1);
+
+    client.reconnectNow();
+    await settle();
+    expect(transports.length).toBe(2);
+    expect(client.getSnapshot().status).toBe("online");
+    client.stop();
+  });
+
+  it("reconnects after a hello that never answers", async () => {
+    vi.useFakeTimers();
+    try {
+      let opened = 0;
+      const { client, transports } = harness(
+        () => {
+          const transport = new FakeTransport();
+          if (opened++ === 0) transport.replyHello = false;
+          return transport;
+        },
+        { reconnect: { baseMs: 4_000, jitter: 0, maxAttempts: 4 } },
+      );
+      client.start();
+      await vi.advanceTimersByTimeAsync(6_000);
+      expect(transports[0]?.closed).toBe(true);
+      expect(client.getSnapshot().status).toBe("degraded");
+      await vi.advanceTimersByTimeAsync(250);
+      expect(transports.length).toBe(2);
+      expect(client.getSnapshot().status).toBe("online");
+      client.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("a relay restart (ADR-089, council r1)", () => {
+  it("comes back after 0–3 s without growing the backoff, on a 1012 or a relayRestarting close", async () => {
+    vi.useFakeTimers();
+    const random = vi.spyOn(Math, "random").mockReturnValue(0.5);
+    try {
+      const { client, transports } = harness(() => new FakeTransport(), {
+        reconnect: { baseMs: 4_000, jitter: 0, maxAttempts: 4 },
+      });
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      transports[0]?.drop(1012, "relay_restarting");
+      expect(client.getSnapshot()).toMatchObject({
+        status: "degraded",
+        attempt: 0,
+        nextRetryAt: Date.now() + 1_500,
+      });
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(transports.length).toBe(2);
+      expect(client.getSnapshot().status).toBe("online");
+
+      // The secure transport's form of the same news (contract with ADR-091).
+      transports[1]?.handlers?.onClose({
+        code: 1012,
+        reason: "relay_restarting",
+        wasClean: false,
+        error: { kind: "relayRestarting" },
+      });
+      expect(client.getSnapshot()).toMatchObject({
+        attempt: 0,
+        error: { client: { kind: "relayRestarting" } },
+      });
+      client.stop();
+    } finally {
+      random.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps a degraded transport re-dialing through a relay restart, and says why", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, transports } = harness(() => new FakeTransport());
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      const first = transports[0];
+      const status = (state: "online" | "degraded", detail: string | null) =>
+        first?.handlers?.onTransportStatus?.({
+          session_id: "00",
+          state,
+          active: null,
+          candidates: [],
+          switched: false,
+          detail,
+          updated_at: "",
+        });
+      status("degraded", null);
+      status("degraded", "relay_restarting");
+      expect(client.getSnapshot()).toMatchObject({
+        status: "degraded",
+        transportDetail: "relay_restarting",
+      });
+      if (first) first.answerAll = false;
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(first?.closed).toBe(false);
+      status("online", null);
+      expect(client.getSnapshot()).toMatchObject({ status: "online", transportDetail: null });
+      client.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("a sign-out with no other path (council r1)", () => {
+  it("stops dialing until this device signs in or the person retries", async () => {
+    vi.useFakeTimers();
+    const windowStub = new EventTarget();
+    Object.defineProperty(globalThis, "window", { value: windowStub, configurable: true });
+    try {
+      const { client, transports } = harness(() => new FakeTransport(), {
+        reconnect: { baseMs: 1_000, jitter: 0, maxAttempts: 4 },
+      });
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      transports[0]?.handlers?.onClose({
+        code: 1011,
+        reason: "signed out",
+        wasClean: false,
+        error: { kind: "relaySignedOut", params: { reason: "signed_out" } },
+      });
+      expect(client.getSnapshot()).toMatchObject({
+        status: "offline",
+        nextRetryAt: null,
+        error: { client: { kind: "relaySignedOut" } },
+      });
+      await vi.advanceTimersByTimeAsync(60_000);
+      windowStub.dispatchEvent(new Event("online"));
+      windowStub.dispatchEvent(new Event("focus"));
+      await vi.advanceTimersByTimeAsync(1);
+      expect(transports.length).toBe(1);
+
+      // Signing in dials again at once.
+      windowStub.dispatchEvent(new Event(CREDENTIALS_CHANGED_EVENT));
+      await vi.advanceTimersByTimeAsync(1);
+      expect(transports.length).toBe(2);
+      expect(client.getSnapshot().status).toBe("online");
+      client.stop();
+    } finally {
+      Reflect.deleteProperty(globalThis, "window");
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("Retry now (council r1)", () => {
+  it("keeps saying what is wrong while the manual attempt runs", async () => {
+    vi.useFakeTimers();
+    try {
+      let opened = 0;
+      const { client, transports } = harness(
+        () => (opened++ === 0 ? new FakeTransport() : new PendingTransport()),
+        { reconnect: { baseMs: 60_000, jitter: 0, maxAttempts: 4 } },
+      );
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      const droppedAt = Date.now();
+      transports[0]?.handlers?.onClose({
+        code: 1011,
+        reason: "",
+        wasClean: false,
+        error: { kind: "noAnswer" },
+      });
+      await vi.advanceTimersByTimeAsync(2_000);
+
+      client.reconnectNow();
+      const snapshot = client.getSnapshot();
+      expect(snapshot).toMatchObject({
+        status: "connecting",
+        downSince: droppedAt,
+        error: { client: { kind: "noAnswer" } },
+      });
+      const problem = diagnoseConnection({ snapshot, deviceOnline: true, remote: null });
+      expect(problem).toMatchObject({ reason: "host_unreachable", retrying: true });
+      // Down since the drop, so no fresh grace second either.
+      expect(problem?.downSince).toBe(droppedAt);
+      client.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("a network handoff without an online event (council r1)", () => {
+  it("re-dials and probes when navigator.connection changes", async () => {
+    vi.useFakeTimers();
+    const windowStub = new EventTarget();
+    const connection = new EventTarget();
+    Object.defineProperty(globalThis, "window", { value: windowStub, configurable: true });
+    Object.defineProperty(globalThis.navigator, "connection", {
+      value: connection,
+      configurable: true,
+    });
+    try {
+      class RedialTransport extends FakeTransport {
+        readonly redialNow = vi.fn();
+      }
+      const { client, transports } = harness(() => new RedialTransport());
+      client.start();
+      await vi.advanceTimersByTimeAsync(2_000);
+      const first = transports[0] as RedialTransport;
+      connection.dispatchEvent(new Event("change"));
+      expect(first.redialNow).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(first.sent.some((frame) => frame.body.type === "list_hosts")).toBe(true);
+
+      // Stopping stops listening.
+      client.stop();
+      connection.dispatchEvent(new Event("change"));
+      expect(first.redialNow).toHaveBeenCalledTimes(1);
+    } finally {
+      Reflect.deleteProperty(globalThis.navigator, "connection");
+      Reflect.deleteProperty(globalThis, "window");
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("the newest evidence wins (ADR-092, council r2)", () => {
+  type Facts = Parameters<typeof diagnoseConnection>[0]["remote"];
+  const relayFacts = (next: Partial<NonNullable<Facts>> = {}): Facts => ({
+    viaRelay: true,
+    signedIn: true,
+    deviceRemoved: false,
+    hostOnline: null,
+    hostLastSeenAt: null,
+    relayReachable: true,
+    approvalPending: false,
+    ...next,
+  });
+  const closeWith = (transport: FakeTransport | undefined, kind: string, code = 1011) =>
+    transport?.handlers?.onClose({
+      code,
+      reason: kind,
+      wasClean: false,
+      error: { kind, params: {} },
+    } as Parameters<TransportHandlers["onClose"]>[0]);
+
+  it("lets each close's typed reason replace the one before, with no hello in between", async () => {
+    vi.useFakeTimers();
+    const random = vi.spyOn(Math, "random").mockReturnValue(0);
+    try {
+      // Only the first socket ever finishes a hello: every later attempt
+      // fails before one, so nothing clears the recorded reason but newer
+      // evidence.
+      let opened = 0;
+      const { client, transports } = harness(
+        () => (opened++ === 0 ? new FakeTransport() : new PendingTransport()),
+        { reconnect: { baseMs: 4_000, jitter: 0, maxAttempts: 4 } },
+      );
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      const diagnose = () =>
+        diagnoseConnection({
+          snapshot: client.getSnapshot(),
+          deviceOnline: true,
+          remote: relayFacts(),
+        });
+      closeWith(transports[0], "relayRestarting", 1012);
+      expect(diagnose()).toMatchObject({ reason: "relay_restarting" });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(transports.length).toBe(2);
+      closeWith(transports[1], "relayHostOffline");
+      expect(diagnose()).toMatchObject({ reason: "host_offline" });
+
+      // rein-connect unreachable, then back with the computer offline.
+      await vi.advanceTimersByTimeAsync(10_000);
+      closeWith(transports[2], "relayUnreachable");
+      expect(diagnose()).toMatchObject({ reason: "relay_unavailable" });
+      await vi.advanceTimersByTimeAsync(10_000);
+      closeWith(transports[3], "relayHostOffline");
+      expect(diagnose()).toMatchObject({ reason: "host_offline" });
+      client.stop();
+    } finally {
+      random.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps a specific reason from the same socket when its close only says it went", async () => {
+    vi.useFakeTimers();
+    try {
+      let opened = 0;
+      const { client, transports } = harness(
+        () => (opened++ === 0 ? new FakeTransport() : new PendingTransport()),
+        { reconnect: { baseMs: 4_000, jitter: 0, maxAttempts: 4 } },
+      );
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      transports[0]?.handlers?.onError({ kind: "relayHostDisabled" });
+      closeWith(transports[0], "allPathsClosed");
+      expect(client.getSnapshot().error).toMatchObject({ client: { kind: "relayHostDisabled" } });
+
+      // On the next socket (no hello), an older socket's reason is not
+      // evidence any more: its generic close replaces it.
+      await vi.advanceTimersByTimeAsync(250);
+      expect(transports.length).toBe(2);
+      closeWith(transports[1], "allPathsClosed");
+      expect(client.getSnapshot().error).toMatchObject({ client: { kind: "allPathsClosed" } });
+      client.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("ignores events from a socket that was already replaced", async () => {
+    vi.useFakeTimers();
+    const windowStub = new EventTarget();
+    Object.defineProperty(globalThis, "window", { value: windowStub, configurable: true });
+    try {
+      let opened = 0;
+      const { client, transports } = harness(
+        () => (opened++ === 0 ? new FakeTransport() : new PendingTransport()),
+        { reconnect: { baseMs: 60_000, jitter: 0, maxAttempts: 4 } },
+      );
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      const old = transports[0];
+      old?.drop();
+      windowStub.dispatchEvent(new Event("online"));
+      expect(transports.length).toBe(2);
+      const before = client.getSnapshot();
+      old?.handlers?.onError({ kind: "relayHostDisabled" });
+      old?.handlers?.onClose({ code: 4401, reason: "late", wasClean: false });
+      expect(client.getSnapshot().error).toBe(before.error);
+      expect(client.getSnapshot().status).toBe("degraded");
+      client.stop();
+    } finally {
+      Reflect.deleteProperty(globalThis, "window");
+      vi.useRealTimers();
+    }
+  });
+
+  it("drops a degraded transport's restart detail when it closes or recovers", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, transports } = harness(() => new FakeTransport(), {
+        reconnect: { baseMs: 4_000, jitter: 0, maxAttempts: 4 },
+      });
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      const status = (
+        transport: FakeTransport | undefined,
+        state: "online" | "degraded",
+        detail: string | null,
+      ) =>
+        transport?.handlers?.onTransportStatus?.({
+          session_id: "00",
+          state,
+          active: null,
+          candidates: [],
+          switched: false,
+          detail,
+          updated_at: "",
+        });
+      status(transports[0], "degraded", "relay_restarting");
+      const diagnose = () =>
+        diagnoseConnection({
+          snapshot: client.getSnapshot(),
+          deviceOnline: true,
+          remote: relayFacts({ relayReachable: null }),
+        });
+      expect(diagnose()).toMatchObject({ reason: "relay_restarting" });
+      // Recovers when the transport reports online again (P3's established
+      // relay-only session staying open through a restart).
+      status(transports[0], "online", null);
+      expect(client.getSnapshot()).toMatchObject({ status: "online", transportDetail: null });
+
+      status(transports[0], "degraded", "relay_restarting");
+      closeWith(transports[0], "relayUnreachable");
+      expect(client.getSnapshot().transportDetail).toBeNull();
+      expect(diagnose()).toMatchObject({ reason: "relay_unavailable" });
+      client.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("schedules no liveness checks while degraded, and resumes them on online", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, transports } = harness(() => new FakeTransport());
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      const status = (state: "online" | "degraded") =>
+        transports[0]?.handlers?.onTransportStatus?.({
+          session_id: "00",
+          state,
+          active: null,
+          candidates: [],
+          switched: false,
+          detail: null,
+          updated_at: "",
+        });
+      // Online: the liveness check and the latency refresh.
+      expect(vi.getTimerCount()).toBe(2);
+      status("degraded");
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(vi.getTimerCount()).toBe(0);
+      status("online");
+      expect(vi.getTimerCount()).toBe(2);
+      client.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("an expired session (ADR-091 contract, council r2)", () => {
+  it("dials a fresh session at once, without backoff or a counted failure", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, transports } = harness(() => new FakeTransport(), {
+        reconnect: { baseMs: 4_000, jitter: 0, maxAttempts: 4 },
+      });
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      transports[0]?.handlers?.onClose({
+        code: 1011,
+        reason: "session expired",
+        wasClean: false,
+        error: { kind: "sessionExpired" },
+      });
+      expect(client.getSnapshot()).toMatchObject({ attempt: 0, nextRetryAt: Date.now() });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(transports.length).toBe(2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(client.getSnapshot().status).toBe("online");
+      // Back within the grace second, so nothing was ever shown.
+      expect(client.getSnapshot().downSince).toBeNull();
+      client.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("the shown latency (council r2)", () => {
+  function probes(transport: FakeTransport | undefined): number {
+    return transport?.sent.filter((frame) => frame.body.type === "list_hosts").length ?? 0;
+  }
+
+  it("refreshes every 15 s on a busy link when the transport reports none", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, transports } = harness(() => new FakeTransport());
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      const first = transports[0];
+      // A frame every 2 s: never idle, so the liveness probe never runs.
+      for (let second = 2; second <= 16; second += 2) {
+        await vi.advanceTimersByTimeAsync(2_000);
+        first?.emit(second, approvalEvent(`a${second}`));
+      }
+      expect(probes(first)).toBe(1);
+      expect(client.getSnapshot().latencyMs).not.toBeNull();
+      client.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("spends no request on it when the transport reports its own round trip", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, transports } = harness(() => new FakeTransport());
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      const first = transports[0];
+      first?.handlers?.onTransportStatus?.({
+        session_id: "00",
+        state: "online",
+        active: {
+          kind: "direct",
+          endpoint: "ws://atlas",
+          state: "active",
+          rtt_ms: 12,
+          encrypted: true,
+        } as never,
+        candidates: [],
+        switched: false,
+        detail: null,
+        updated_at: "",
+      });
+      for (let second = 2; second <= 32; second += 2) {
+        await vi.advanceTimersByTimeAsync(2_000);
+        first?.emit(second, approvalEvent(`a${second}`));
+      }
+      expect(probes(first)).toBe(0);
+      expect(client.getSnapshot().latencyMs).toBe(12);
+      client.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("expiries back to back (council r3)", () => {
+  it("reconnects at once for the first expiry only, then backs off", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, transports } = harness(() => new FakeTransport(), {
+        reconnect: { baseMs: 4_000, jitter: 0, maxAttempts: 4 },
+      });
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      const expire = (transport: FakeTransport | undefined) =>
+        transport?.handlers?.onClose({
+          code: 1011,
+          reason: "session expired",
+          wasClean: false,
+          error: { kind: "sessionExpired" },
+        });
+      expire(transports[0]);
+      expect(client.getSnapshot().nextRetryAt).toBe(Date.now());
+      await vi.advanceTimersByTimeAsync(1);
+      expect(transports.length).toBe(2);
+
+      // Expired again a moment later: a loop, so the normal backoff.
+      await vi.advanceTimersByTimeAsync(1_000);
+      expire(transports[1]);
+      expect(client.getSnapshot()).toMatchObject({ attempt: 1, nextRetryAt: Date.now() + 250 });
+
+      // Well after that, a one-off expiry is immediate again.
+      await vi.advanceTimersByTimeAsync(40_000);
+      expire(transports[2]);
+      expect(client.getSnapshot().nextRetryAt).toBe(Date.now());
+      client.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("a switched-off computer's refusal (council r3)", () => {
+  it("keeps the typed reason of a 4403 close instead of reading it as a refused device", async () => {
+    const { client, transports } = harness();
+    client.start();
+    await settle();
+    transports[0]?.handlers?.onClose({
+      code: 4403,
+      reason: "host disabled",
+      wasClean: false,
+      error: { kind: "relayHostDisabled" },
+    });
+    const snapshot = client.getSnapshot();
+    expect(snapshot).toMatchObject({
+      status: "offline",
+      error: { code: "forbidden", client: { kind: "relayHostDisabled" } },
+    });
+    expect(diagnoseConnection({ snapshot, deviceOnline: true, remote: null })).toMatchObject({
+      reason: "host_disabled",
+      severity: "blocked",
+    });
+    // A bare 4403 is still a refused device.
+    const bare = harness();
+    bare.client.start();
+    await settle();
+    bare.transports[0]?.drop(4403, "forbidden");
+    expect(
+      diagnoseConnection({ snapshot: bare.client.getSnapshot(), deviceOnline: true, remote: null }),
+    ).toMatchObject({ reason: "auth_expired" });
+  });
+});
+
+describe("a failed latency measurement (council r3)", () => {
+  it("never blanks a reading that arrived while it was waiting", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, transports } = harness(() => new FakeTransport());
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      const first = transports[0];
+      if (first) first.answerAll = false;
+      const measuring = client.measureLatency();
+      // The transport reports its own round trip meanwhile.
+      first?.handlers?.onTransportStatus?.({
+        session_id: "00",
+        state: "online",
+        active: { kind: "direct", rtt_ms: 12 } as never,
+        candidates: [],
+        switched: false,
+        detail: null,
+        updated_at: "",
+      });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(await measuring).toBeNull();
+      expect(client.getSnapshot().latencyMs).toBe(12);
+
+      client.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("clears its own stale reading when nothing newer arrived", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, transports } = harness(() => new FakeTransport());
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      const first = transports[0];
+      const measured = client.measureLatency();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await measured).not.toBeNull();
+      expect(client.getSnapshot().latencyMs).not.toBeNull();
+      if (first) first.answerAll = false;
+      const failing = client.measureLatency();
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(await failing).toBeNull();
+      expect(client.getSnapshot().latencyMs).toBeNull();
+      client.stop();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
