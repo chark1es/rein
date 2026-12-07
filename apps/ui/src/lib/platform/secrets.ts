@@ -26,7 +26,7 @@ import {
   legacyKey,
   OLDEST_KEYCHAIN_SERVICE,
 } from "@/lib/legacy";
-import { hostedRefusesDaemon, hostedRefusesPairing, hostedRefusesSavedPairing } from "./hosted";
+import { hostedRefusesPairing, hostedRefusesSavedPairing, isHostedWeb } from "./hosted";
 
 const SERVICE = "rein";
 const DB_NAME = "rein-secrets";
@@ -48,6 +48,8 @@ const KNOWN_KEYS = [
 ] as const;
 
 const TOKEN_KEY = "rein.token";
+/** The local daemon's URL and token as one record (the phone's `rein://connect` pairing). */
+const DAEMON_PAIRING_KEY = "rein.pairing";
 const PAIRING_URI_KEY = "rein.secure.pairing-uri";
 const PENDING_KEY = "rein.secure.pending";
 const PIN_KEY = "rein.secure.pin";
@@ -83,7 +85,7 @@ const generations = new Map<string, number>();
 let prepared: Promise<void> | null = null;
 let webDb: Promise<IDBDatabase | null> | null = null;
 let webKey: Promise<CryptoKey | null> | null = null;
-/** Whether this page load refused a `?pair=` or `?token=` it was opened with. */
+/** Whether this page load refused a `?pair=` it was opened with. */
 let bootLinkRefused = false;
 
 function internals(): TauriInternals | null {
@@ -100,8 +102,22 @@ export function secretShell(): SecretShell {
   return /Android|iPhone|iPad|iPod/i.test(window.navigator.userAgent) ? "mobile" : "desktop";
 }
 
+/**
+ * Whether this page leaves `key` alone entirely: in the hosted web app
+ * (ADR-098), the plaintext local-daemon bootstrap (`rein.token` and the
+ * `rein.pairing` record that carries it). That mode dials a daemon's
+ * loopback `/ws` socket with a bearer token, which a page on the relay can
+ * never use, so the hosted store never reads, writes or deletes either key,
+ * whichever tab, link or earlier build put it there. False in every other
+ * build.
+ */
+function hostedLeavesAlone(key: string): boolean {
+  return (key === TOKEN_KEY || key === DAEMON_PAIRING_KEY) && isHostedWeb();
+}
+
 /** The cached value, available synchronously after `prepareSecrets()`. */
 export function peekSecret(key: string): string | null {
+  if (hostedLeavesAlone(key)) return null;
   return memory.get(key) ?? null;
 }
 
@@ -112,13 +128,14 @@ export function peekSecret(key: string): string | null {
  * that can await should prefer `setSecret`.
  */
 export function rememberSecret(key: string, value: string): void {
-  if (hostedRefuses(key, value)) return;
+  if (hostedLeavesAlone(key) || hostedRefuses(key, value)) return;
   memory.set(key, value);
   void persist(key, value);
 }
 
 /** A synchronous delete, mirroring `rememberSecret`. */
 export function forgetSecret(key: string): void {
+  if (hostedLeavesAlone(key)) return;
   memory.delete(key);
   void erase(key);
 }
@@ -126,6 +143,7 @@ export function forgetSecret(key: string): void {
 /** Reads one secret, or `null` when it was never stored. */
 export async function getSecret(key: string): Promise<string | null> {
   await prepareSecrets();
+  if (hostedLeavesAlone(key)) return null;
   if (memory.has(key)) return memory.get(key) ?? null;
   const since = generation(key);
   const value = await readCarryingOver(key);
@@ -138,7 +156,7 @@ export async function getSecret(key: string): Promise<string | null> {
 /** Stores one secret and makes it visible to later synchronous reads. */
 export async function setSecret(key: string, value: string): Promise<void> {
   await prepareSecrets();
-  if (hostedRefuses(key, value)) return;
+  if (hostedLeavesAlone(key) || hostedRefuses(key, value)) return;
   memory.set(key, value);
   await persist(key, value);
 }
@@ -146,6 +164,7 @@ export async function setSecret(key: string, value: string): Promise<void> {
 /** Removes one secret; a missing entry is not an error. */
 export async function deleteSecret(key: string): Promise<void> {
   await prepareSecrets();
+  if (hostedLeavesAlone(key)) return;
   memory.delete(key);
   await erase(key);
 }
@@ -174,8 +193,8 @@ export function resetSecretStoreForTests(): void {
 }
 
 /**
- * Whether the page was opened with a `?pair=` or `?token=` the hosted app
- * refused (ADR-098), once: the shell says so after React mounts, so the
+ * Whether the page was opened with a `?pair=` the hosted app refused
+ * (ADR-098), once: the shell says so after React mounts, so the
  * person hears it a single time.
  */
 export function takeBootLinkRefusal(): boolean {
@@ -201,11 +220,10 @@ function hostedRefuses(key: string, value: string): boolean {
 
 /**
  * Drops what an earlier hosted build saved that the page can never open: a
- * direct pairing whose only path is `ws://`, and a daemon token whose daemon
- * (`?daemon=`, else the loopback default) is not `wss:`. Without this a
- * reload would keep selecting a computer it cannot reach. A pin the dropped
- * pending pairing was going to replace stays, so the previous computer is
- * still the one in use. Inert outside the hosted build.
+ * direct pairing whose only path is `ws://`. Without this a reload would keep
+ * selecting a computer it cannot reach. A pin the dropped pending pairing was
+ * going to replace stays, so the previous computer is still the one in use.
+ * Inert outside the hosted build.
  */
 async function dropUnreachableHostedTargets(): Promise<void> {
   for (const key of [PAIRING_URI_KEY, PENDING_KEY, PIN_KEY]) {
@@ -214,19 +232,6 @@ async function dropUnreachableHostedTargets(): Promise<void> {
       memory.delete(key);
       await erase(key);
     }
-  }
-  if (memory.has(TOKEN_KEY) && hostedRefusesDaemon(pageDaemon())) {
-    memory.delete(TOKEN_KEY);
-    await erase(TOKEN_KEY);
-  }
-}
-
-/** The page's `?daemon=`, or null. */
-function pageDaemon(): string | null {
-  try {
-    return new URL(window.location.href).searchParams.get("daemon");
-  } catch {
-    return null;
   }
 }
 
@@ -258,22 +263,29 @@ async function loadAll(): Promise<void> {
  * `?token=` is the local-daemon bootstrap and `?pair=` carries a one-time
  * pairing URI (PSK included). Both are read once, persisted, and removed from
  * the visible URL so they cannot leak through history, screenshots or a copied
- * link (ADR-038). The hosted web app strips one it can never use without
- * storing it, keeps what it had, and says so once (ADR-098).
+ * link (ADR-038). The hosted web app (ADR-098) drops `?token=` and `?daemon=`
+ * unread, and strips a `?pair=` it can never use without storing it, keeps
+ * what it had, and says so once.
  */
 async function ingestBootSecrets(): Promise<void> {
   if (typeof window === "undefined") return;
   try {
     const url = new URL(window.location.href);
     let changed = false;
+    if (isHostedWeb()) {
+      // The plaintext local-daemon bootstrap has no meaning on the relay's
+      // page: its `?token=` and `?daemon=` are dropped unread (ADR-098).
+      for (const name of ["token", "daemon"]) {
+        if (url.searchParams.has(name)) {
+          url.searchParams.delete(name);
+          changed = true;
+        }
+      }
+    }
     const token = url.searchParams.get("token");
     if (token) {
-      if (hostedRefusesDaemon(url.searchParams.get("daemon"))) {
-        bootLinkRefused = true;
-      } else {
-        memory.set(TOKEN_KEY, token);
-        await persist(TOKEN_KEY, token);
-      }
+      memory.set(TOKEN_KEY, token);
+      await persist(TOKEN_KEY, token);
       url.searchParams.delete("token");
       changed = true;
     }
@@ -403,6 +415,7 @@ function nextGeneration(key: string): number {
 }
 
 async function persist(key: string, value: string): Promise<void> {
+  if (hostedLeavesAlone(key)) return;
   // Synchronously, before any await, so a later delete supersedes this write.
   const own = nextGeneration(key);
   if (secretShell() !== "web") {
@@ -419,6 +432,7 @@ async function persist(key: string, value: string): Promise<void> {
 }
 
 async function erase(key: string): Promise<void> {
+  if (hostedLeavesAlone(key)) return;
   // Before any await: every write prepared earlier is now superseded, and one
   // whose transaction already opened commits before this delete's (IndexedDB
   // runs overlapping read-write transactions in the order they were created).
@@ -600,7 +614,7 @@ async function migrateLegacyBrowserStorage(): Promise<void> {
     const keys: string[] = [];
     for (let index = 0; index < legacy.length; index += 1) {
       const key = legacy.key(index);
-      if (key !== null && isLegacySecretKey(key)) keys.push(key);
+      if (key !== null && isLegacySecretKey(key) && !hostedLeavesAlone(key)) keys.push(key);
     }
     for (const key of keys) {
       const value = legacy.getItem(key);
@@ -785,7 +799,9 @@ async function loadWebSecrets(): Promise<void> {
   if (!database) return;
   const key = await wrappingKey(database);
   if (!key) return;
-  for (const [name, value] of await decryptAll(database, key)) memory.set(name, value);
+  for (const [name, value] of await decryptAll(database, key)) {
+    if (!hostedLeavesAlone(name)) memory.set(name, value);
+  }
 }
 
 /**
@@ -861,7 +877,7 @@ async function moveLegacyWebSecrets(live: () => boolean): Promise<void> {
       for (const [oldName, value] of records) {
         if (!live()) return;
         const name = currentKey(oldName);
-        if (name === null || done.has(oldName)) continue;
+        if (name === null || done.has(oldName) || hostedLeavesAlone(name)) continue;
         // A rein record loaded from the rein database is already durable, and
         // one written or cleared since this page loaded is newer than 1.x's.
         const since = generation(name);

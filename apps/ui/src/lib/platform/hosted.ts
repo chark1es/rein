@@ -12,6 +12,8 @@
  *   relay's own web app;
  * - there is no daemon on this computer to start, update or sign in;
  * - the browser's own shortcuts win, so a few bindings move (keybindings);
+ * - there is no plaintext local-daemon mode: `?token=` and `?daemon=` are
+ *   dropped unread, and the daemon token is never read, written or deleted;
  * - the relay's policy lets the app open only `wss:` sockets (and its own
  *   origin), so a direct LAN/Tailscale pairing link that offers a plain
  *   `ws://` socket, loopback included, is refused: there is no daemon on
@@ -155,21 +157,4 @@ export function hostedRefusesSavedPairing(json: string): boolean {
   if (typeof endpoint !== "string") return false;
   if (opensFromHostedPage(endpoint)) return false;
   return !(typeof relay === "string" && relay !== "" && opensFromHostedPage(relay));
-}
-
-/**
- * Whether the hosted app refuses a daemon access token (`?token=`, the local
- * daemon bootstrap) because of the daemon it would be used with: `daemonUrl`
- * is the page's `?daemon=`, and without one the client dials the loopback
- * `ws://` default. Only a `wss:` daemon can be opened. False for every other
- * build.
- */
-export function hostedRefusesDaemon(daemonUrl: string | null): boolean {
-  if (typeof window === "undefined" || !isHostedWeb()) return false;
-  if (!daemonUrl) return true;
-  try {
-    return new URL(daemonUrl).protocol !== "wss:";
-  } catch {
-    return true;
-  }
 }

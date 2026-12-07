@@ -294,7 +294,8 @@ relay chooser, and a link for another relay tells the person to open that relay'
 Each relay that should offer the web app serves its own. It can't use a `reind pair --direct`
 link that offers a `ws://` address, loopback included, which its policy (`connect-src 'self'
 wss:`) blocks, whether it is pasted or opened as `/app/?pair=`; computers reach it through
-rein-connect. To enable it:
+rein-connect. It has no plaintext local-daemon mode either: it drops a `?token=` or `?daemon=`
+link unread. To enable it:
 
 1. Serve it as above (the `site` image below already includes it at `/app/`).
 2. Register `<relay URL>/app/auth/callback` with the identity provider, once for

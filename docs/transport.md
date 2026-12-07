@@ -739,7 +739,9 @@ has already been pinned. `?relay=<host:port>` adds a standby relay path.
 that relay, has no loopback daemon, and reaches computers only through rein-connect: the relay
 path, plus `wss://` direct paths a computer advertises (its policy allows no `ws:`, loopback
 included, so it refuses a direct pairing link that offers a `ws://` address, whether it is
-pasted, opened or passed as `?pair=`, and never stores one). The website's
+pasted, opened or passed as `?pair=`, and never stores one). It has no plaintext `?daemon=`
+mode: `?token=` and `?daemon=` are dropped unread, and it never touches the daemon token. The
+website's
 demo at `/demo/` shares its origin but runs in a CSP sandbox on an opaque origin, so it can't
 reach the app's identity, pinned keys or sessions; the app's storage is also namespaced by its
 base path, which keeps ordinary settings from colliding. The relay serves it under a strict CSP:

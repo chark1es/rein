@@ -188,26 +188,13 @@ describe("hosted app: direct pairings and daemon tokens it can open (ADR-098)", 
     expect(hostedRefusesSavedPairing("null")).toBe(false);
   });
 
-  it("takes a daemon token only for a wss: daemon", async () => {
-    const { hostedRefusesDaemon } = await import("./hosted");
-    browserTab();
-    vi.stubEnv("VITE_REIN_WEB_HOSTED", "1");
-    expect(hostedRefusesDaemon(null)).toBe(true);
-    expect(hostedRefusesDaemon("ws://127.0.0.1:47800/ws")).toBe(true);
-    expect(hostedRefusesDaemon("garbage")).toBe(true);
-    expect(hostedRefusesDaemon("wss://atlas.example/ws")).toBe(false);
-  });
-
   it("refuses nothing outside the hosted app", async () => {
-    const { hostedRefusesDaemon, hostedRefusesPairing, hostedRefusesSavedPairing } = await import(
-      "./hosted"
-    );
+    const { hostedRefusesPairing, hostedRefusesSavedPairing } = await import("./hosted");
     browserTab();
     expect(hostedRefusesPairing(uri("ws://192.168.1.20:47801"))).toBe(false);
     expect(hostedRefusesPairing("")).toBe(false);
     expect(hostedRefusesSavedPairing(JSON.stringify({ endpoint: "ws://x", relay: null }))).toBe(
       false,
     );
-    expect(hostedRefusesDaemon(null)).toBe(false);
   });
 });

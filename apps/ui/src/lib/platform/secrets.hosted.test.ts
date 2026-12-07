@@ -1,6 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type FakeIndexedDb, fakeIndexedDb } from "@/test/indexedDb";
 import {
+  deleteSecret,
+  forgetSecret,
+  getSecret,
   peekSecret,
   prepareSecrets,
   rememberSecret,
@@ -63,6 +66,8 @@ const PIN = "rein.secure.pin";
 const PENDING = "rein.secure.pending";
 const URI = "rein.secure.pairing-uri";
 const TOKEN = "rein.token";
+const DAEMON_PAIRING = "rein.pairing";
+const CREDENTIALS = "rein.remote.credentials";
 
 let idb: FakeIndexedDb;
 
@@ -120,20 +125,68 @@ describe("hosted web app: direct pairings it can never open (ADR-098)", () => {
     expect(takeBootLinkRefusal()).toBe(false);
   });
 
-  it("refuses a `?token=` unless the page names a wss:// daemon", async () => {
-    await reload("https://relay.example/app/?token=boot-token");
-    expect(peekSecret(TOKEN)).toBeNull();
-    expect(takeBootLinkRefusal()).toBe(true);
+  it("never reads, writes or deletes the plaintext daemon token, whatever another tab opens", async () => {
+    // Tab one: a computer pinned, signed in, and a daemon token row that some
+    // earlier build left in the same database.
+    const pin = JSON.stringify({
+      endpoint: "wss://atlas.example.ts.net",
+      daemonPublic: hexKey(8),
+      label: "atlas",
+      relay: null,
+    });
+    vi.stubEnv("VITE_REIN_WEB_HOSTED", "");
+    hostedTab("https://relay.example/app/");
+    await setSecret(TOKEN, "tab-one-token");
+    await setSecret(DAEMON_PAIRING, JSON.stringify({ daemon: "wss://atlas/ws", token: "t" }));
+    vi.stubEnv("VITE_REIN_WEB_HOSTED", "1");
+    await reload("https://relay.example/app/");
+    await setSecret(PIN, pin);
+    await setSecret(CREDENTIALS, "signed-in");
+    const before = stored();
+    expect(before).toEqual([DAEMON_PAIRING, CREDENTIALS, PIN, TOKEN]);
 
-    await reload("https://relay.example/app/?token=boot-token&daemon=ws%3A%2F%2F10.0.0.2%3A47800");
+    // Tab one sees neither key, and nothing it does can change them.
     expect(peekSecret(TOKEN)).toBeNull();
-    expect(takeBootLinkRefusal()).toBe(true);
+    expect(await getSecret(DAEMON_PAIRING)).toBeNull();
+    await setSecret(TOKEN, "overwritten");
+    rememberSecret(TOKEN, "overwritten");
+    await deleteSecret(TOKEN);
+    forgetSecret(DAEMON_PAIRING);
 
-    await reload(
-      "https://relay.example/app/?token=boot-token&daemon=wss%3A%2F%2Fatlas.example%2Fws",
-    );
-    expect(peekSecret(TOKEN)).toBe("boot-token");
-    expect(takeBootLinkRefusal()).toBe(false);
+    // Tab two, on the same storage: daemon bootstrap links and a plain load.
+    const tabTwo = [
+      "https://relay.example/app/t/abc?token=new-token&daemon=wss%3A%2F%2Fatlas.example%2Fws",
+      "https://relay.example/app/?token=new-token&daemon=ws%3A%2F%2F10.0.0.2%3A47800",
+      "https://relay.example/app/?token=new-token",
+      "https://relay.example/app/?daemon=wss%3A%2F%2Fatlas.example%2Fws&theme=dark",
+      "https://relay.example/app/",
+    ];
+    for (const href of tabTwo) {
+      const replaceState = await reload(href);
+      expect(peekSecret(TOKEN)).toBeNull();
+      // Dropped from the address bar unread, with nothing to say about it.
+      const url = new URL(href);
+      if (url.searchParams.has("token") || url.searchParams.has("daemon")) {
+        const [, , stripped] = replaceState.mock.calls[0] as [unknown, unknown, string];
+        expect(stripped).not.toMatch(/token|daemon/);
+      } else {
+        expect(replaceState).not.toHaveBeenCalled();
+      }
+      expect(takeBootLinkRefusal()).toBe(false);
+
+      // Tab one, reloaded: everything it had saved is as it was.
+      await reload("https://relay.example/app/");
+      expect(stored()).toEqual(before);
+      expect(peekSecret(PIN)).toBe(pin);
+      expect(peekSecret(CREDENTIALS)).toBe("signed-in");
+    }
+
+    // The rows themselves were never rewritten: a build that does use the
+    // token still reads what it saved.
+    vi.stubEnv("VITE_REIN_WEB_HOSTED", "");
+    await reload("https://relay.example/app/");
+    expect(peekSecret(TOKEN)).toBe("tab-one-token");
+    expect(peekSecret(DAEMON_PAIRING)).toContain("wss://atlas/ws");
   });
 
   it("never stores a ws:// pairing, pending pairing or pin, whoever writes it", async () => {
@@ -185,7 +238,9 @@ describe("hosted web app: direct pairings it can never open (ADR-098)", () => {
     expect(peekSecret(URI)).toBeNull();
     expect(peekSecret(TOKEN)).toBeNull();
     expect(peekSecret(PIN)).toBe(pin);
-    expect(stored()).toEqual([PIN]);
+    // The daemon token is not the hosted app's to drop either (it never
+    // touches it).
+    expect(stored()).toEqual([PIN, TOKEN]);
     // Dropping saved state is not a link the person just opened.
     expect(takeBootLinkRefusal()).toBe(false);
   });

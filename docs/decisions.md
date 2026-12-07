@@ -6414,12 +6414,20 @@ internals. Then:
   computer's hand-off (`readDirectLink`); the `?pair=` bootstrap, which is still stripped from
   the address bar but not stored, and says why once, as a shell toast after the app mounts; the
   boot config that selects it; the secure client's pending save and dial; and the secret store
-  itself, which never stores such a pairing URI, pending pairing or pin, whoever writes it. A
-  `?token=` (the local daemon's bootstrap) is refused the same way unless the page names a
-  `wss://` daemon. What an earlier build saved that the page can't open (a `ws://` pairing or
-  pending pairing with no `wss:` relay standby, a token with no `wss://` daemon) is dropped at
-  start-up, and a pin the pending pairing was going to replace stays in use. Only `wss://` goes
-  through. The hosted app never shows `reind pair --direct`.
+  itself, which never stores such a pairing URI, pending pairing or pin, whoever writes it. What
+  an earlier build saved that the page can't open (a `ws://` pairing or pending pairing with no
+  `wss:` relay standby) is dropped at start-up, and a pin the pending pairing was going to
+  replace stays in use. Only `wss://` goes through. The hosted app never shows
+  `reind pair --direct`.
+- **No plaintext local-daemon mode.** `?daemon=` with `?token=` is the old plaintext loopback
+  bootstrap (`docs/transport.md`): a bearer token for a daemon's `/ws` socket. It can never work
+  from a page on the relay, so the hosted app has none of it. At start-up it drops `?token=` and
+  `?daemon=` from the address bar unread, the boot config never selects a token or a daemon URL,
+  and the secret store never reads, writes or deletes the token (`rein.token`) or the daemon
+  record that carries it (`rein.pairing`), whoever asks. Another tab on the same relay, whatever
+  it was opened with, can't change what this tab saved. Rejected: tying a hosted token to its
+  `wss://` daemon so it could be kept and cleaned up per daemon, which is machinery for a mode
+  the page can't use. The desktop, phone and root builds keep the mode.
 - **Copy that speaks to a browser.** Add a computer and the pairing confirmation offer no
   scanning, call the device "this browser" and a link's code check a link rather than a scan,
   and Add a computer's empty list says computers signed in to this account appear by
