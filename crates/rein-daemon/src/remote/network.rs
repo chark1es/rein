@@ -276,13 +276,18 @@ pub trait AddressPort: Send + Sync {
     async fn publish(&self, addresses: Vec<String>) -> anyhow::Result<()>;
 }
 
+/// The longest wait between attempts to publish a list connect refused.
+pub const ADDRESS_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Keeps connect's address list for this machine current.
 ///
 /// Every [`ADDRESS_CHECK_INTERVAL`] it compares the fingerprint; a change, a
 /// relay reconnect or the [`ADDRESS_REFRESH_INTERVAL`] rebuilds the list, and
 /// a list that differs from the last published one (or a due refresh) is
-/// published. A failed publish is retried at the next change, reconnect or
-/// refresh rather than every few seconds against a connect that is down.
+/// published. A list connect did not take stays pending and is retried after
+/// [`ADDRESS_CHECK_INTERVAL`], doubling up to [`ADDRESS_RETRY_MAX`], so a
+/// dead address is not left advertised until the next refresh and a connect
+/// that is down is not asked every few seconds.
 pub async fn republish_addresses(
     port: std::sync::Arc<dyn AddressPort>,
     mut reconnects: tokio::sync::watch::Receiver<u64>,
@@ -292,6 +297,10 @@ pub async fn republish_addresses(
     let mut fingerprint: Option<Vec<String>> = None;
     let mut published: Option<Vec<String>> = None;
     let mut refreshed: Option<tokio::time::Instant> = None;
+    // A list waiting to be published, and when to try next.
+    let mut pending: Option<Vec<String>> = None;
+    let mut retry_at = tokio::time::Instant::now();
+    let mut failures: u32 = 0;
     let mut watching = true;
     loop {
         let reconnected = tokio::select! {
@@ -307,26 +316,47 @@ pub async fn republish_addresses(
             fingerprint = None;
             published = None;
             refreshed = None;
+            pending = None;
+            failures = 0;
             continue;
         }
         let now = tokio::time::Instant::now();
         let current = port.fingerprint();
         let due = refreshed.is_none_or(|at| now.duration_since(at) >= ADDRESS_REFRESH_INTERVAL);
         let changed = fingerprint.as_ref() != Some(&current);
-        if !(changed || due || reconnected) {
+        if changed || due || reconnected {
+            fingerprint = Some(current);
+            let addresses = port.addresses().await;
+            let new = published.as_ref() != Some(&addresses);
+            if new || due || reconnected {
+                if new || reconnected {
+                    // Something to say now: skip any wait left from a failure.
+                    retry_at = now;
+                }
+                pending = Some(addresses);
+                // The refresh is due again a minute from now, success or not.
+                refreshed = Some(now);
+            }
+        }
+        let Some(addresses) = pending.clone() else {
+            continue;
+        };
+        if now < retry_at {
             continue;
         }
-        fingerprint = Some(current);
-        let addresses = port.addresses().await;
-        if !(due || reconnected) && published.as_ref() == Some(&addresses) {
-            continue;
-        }
-        refreshed = Some(now);
         match port.publish(addresses.clone()).await {
-            Ok(()) => published = Some(addresses),
+            Ok(()) => {
+                published = Some(addresses);
+                pending = None;
+                failures = 0;
+            }
             Err(error) => {
-                published = None;
-                tracing::debug!(%error, "could not publish addresses to connect");
+                failures = failures.saturating_add(1);
+                let wait = ADDRESS_CHECK_INTERVAL
+                    .saturating_mul(1u32 << (failures - 1).min(8))
+                    .min(ADDRESS_RETRY_MAX);
+                retry_at = now + wait;
+                tracing::debug!(%error, ?wait, "could not publish addresses to connect");
             }
         }
     }
@@ -461,6 +491,9 @@ mod tests {
         current: std::sync::Mutex<Vec<String>>,
         builds: std::sync::atomic::AtomicUsize,
         published: std::sync::Mutex<Vec<(tokio::time::Instant, Vec<String>)>>,
+        /// Publishes to refuse before accepting again.
+        refuse: std::sync::atomic::AtomicUsize,
+        attempts: std::sync::atomic::AtomicUsize,
     }
 
     impl TableAddresses {
@@ -470,6 +503,8 @@ mod tests {
                 current: std::sync::Mutex::new(addresses.iter().map(|a| (*a).to_owned()).collect()),
                 builds: std::sync::atomic::AtomicUsize::new(0),
                 published: std::sync::Mutex::new(Vec::new()),
+                refuse: std::sync::atomic::AtomicUsize::new(0),
+                attempts: std::sync::atomic::AtomicUsize::new(0),
             })
         }
 
@@ -501,6 +536,14 @@ mod tests {
         }
 
         async fn publish(&self, addresses: Vec<String>) -> anyhow::Result<()> {
+            self.attempts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let left = self.refuse.load(std::sync::atomic::Ordering::SeqCst);
+            if left > 0 {
+                self.refuse
+                    .store(left - 1, std::sync::atomic::Ordering::SeqCst);
+                anyhow::bail!("connect is down");
+            }
             self.published
                 .lock()
                 .unwrap()
@@ -554,6 +597,35 @@ mod tests {
             .store(true, std::sync::atomic::Ordering::SeqCst);
         tokio::time::sleep(ADDRESS_CHECK_INTERVAL + std::time::Duration::from_millis(1)).await;
         assert_eq!(table.published().len(), 1);
+        task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_change_is_retried_with_backoff_until_it_lands() {
+        let table = TableAddresses::new(&["192.168.1.20:47810"]);
+        let (_reconnects, watch) = tokio::sync::watch::channel(0u64);
+        let task = tokio::spawn(republish_addresses(table.clone(), watch));
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        assert_eq!(table.published().len(), 1);
+
+        // The network changes while connect refuses three uploads.
+        table
+            .refuse
+            .store(3, std::sync::atomic::Ordering::SeqCst);
+        table.set(&["10.0.0.7:47810"]);
+        let changed = tokio::time::Instant::now();
+        // Tries at +5 s (refused), +10 s (refused), +20 s (refused), +40 s.
+        tokio::time::sleep(std::time::Duration::from_secs(41)).await;
+        let published = table.published();
+        assert_eq!(published.len(), 2, "the change landed without waiting for a refresh");
+        assert_eq!(published[1].1[0], "10.0.0.7:47810");
+        let landed = published[1].0.duration_since(changed);
+        assert!(landed < ADDRESS_REFRESH_INTERVAL, "landed after {landed:?}");
+        assert_eq!(
+            table.attempts.load(std::sync::atomic::Ordering::SeqCst),
+            5,
+            "the first publish, three refusals with backoff, then success"
+        );
         task.abort();
     }
 }
