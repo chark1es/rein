@@ -440,7 +440,10 @@ packet to the Noise retransmit instead of stalling the socket. Logical
 sessions stay resumable in `SecureService` while the relay is away (ADR-090).
 
 The connector follows the stored session, so `reind login` after `serve`
-started brings it up within 5 s and `reind logout` takes it down. A 401 on the
+started brings it up within 5 s and `reind logout` takes it down. The socket,
+and the phone alerts waiting for it, belong to that one session: another
+account, a sign-out or this computer's own revocation drops them, and a dial
+that finishes after the session changed is never used. A 401 on the
 upgrade refreshes the token and dials once more; connect refusing the refresh
 (`invalid_grant`, a revoked device) stops the loop until the computer signs in
 again. `GetRelayStatus` reports the link (`connected` since when,

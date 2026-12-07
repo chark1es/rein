@@ -34,8 +34,8 @@ All notable changes to rein are recorded here. The format follows
   sessions, and the relay's backpressure errors no longer cut a session. `reind login` and
   `reind logout` take effect without restarting the daemon, a refused sign-in stops the retries
   until you sign in again, phone alerts raised while the link was down are sent when it comes back
-  (the latest per thread, up to 10 minutes old), and a network change reaches rein-connect within
-  seconds. Settings → Remote shows the link in one row: connected since when, reconnecting and
+  (the latest per thread, finished turns up to 2 minutes old and others up to 10, never to another
+  account), and a network change reaches rein-connect within seconds. Settings → Remote shows the link in one row: connected since when, reconnecting and
   why, or how to sign in (ADR-090).
 
 - **The phone app opens on home, like T3 Code's.** It no longer asks for a daemon URL and access
