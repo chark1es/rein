@@ -8,6 +8,7 @@ import {
   primaryDownload,
   RELEASES,
   type Release,
+  WEB_APP,
 } from "../shared/release";
 import type { Theme } from "../shared/theme";
 
@@ -52,6 +53,8 @@ export function Hero({ theme, release }: { theme: Theme; release: Release }) {
             <span className="num">v{release.version}</span>
             <span aria-hidden="true">·</span>
             <a href="#download">macOS, Windows, Linux and Android</a>
+            <span aria-hidden="true">·</span>
+            <a href={WEB_APP}>Open in browser</a>
             <span aria-hidden="true">·</span>
             <a href={RELEASES}>
               Release notes
