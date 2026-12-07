@@ -3134,6 +3134,11 @@ mod tests {
         refreshes: Mutex<VecDeque<Result<(), DialFailure>>>,
         servers: mpsc::UnboundedSender<ServerSocket>,
         dials: AtomicUsize,
+        /// Bytes the in-memory socket buffers each way; small means a relay
+        /// that stops reading stalls the daemon's writes.
+        buffer: std::sync::atomic::AtomicUsize,
+        /// Runs while a dial is in flight, once.
+        during_dial: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     impl FakeDial {
@@ -3147,6 +3152,8 @@ mod tests {
                     refreshes: Mutex::new(VecDeque::new()),
                     servers,
                     dials: AtomicUsize::new(0),
+                    buffer: std::sync::atomic::AtomicUsize::new(4 << 20),
+                    during_dial: Mutex::new(None),
                 }),
                 rx,
             )
@@ -3173,7 +3180,16 @@ mod tests {
             if let Some(failure) = scripted {
                 return Err(failure);
             }
-            let (daemon_end, relay_end) = tokio::io::duplex(4 << 20);
+            let hook = self
+                .during_dial
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            if let Some(hook) = hook {
+                hook();
+            }
+            let (daemon_end, relay_end) =
+                tokio::io::duplex(self.buffer.load(Ordering::SeqCst));
             let daemon = WebSocketStream::from_raw_socket(daemon_end, Role::Client, None).await;
             let relay = WebSocketStream::from_raw_socket(relay_end, Role::Server, None).await;
             let _ = self.servers.send(relay);
@@ -3728,6 +3744,220 @@ mod tests {
             "the ping went out while a session queue was full"
         );
         assert_eq!(dial.dials(), 1);
+        task.abort();
+    }
+
+    /// The same session under another account.
+    fn other_account(dir: &std::path::Path) -> Credentials {
+        Credentials {
+            user_id: "user-2".to_owned(),
+            device_id: "device-2".to_owned(),
+            ..session(dir, 9)
+        }
+    }
+
+    #[tokio::test]
+    async fn the_daemon_revoked_while_online_leaves_the_relay_signed_out() {
+        let harness = Harness::new(true).await;
+        let (dial, mut servers) = FakeDial::new(Vec::new());
+        let task = harness.start(Arc::clone(&dial));
+        let mut relay = next_socket(&mut servers, Duration::from_secs(1)).await;
+        read_hello(&mut relay).await;
+        assert!(harness.context.dialer.session().is_some());
+
+        // Another device in the account removes this computer.
+        let revoked = serde_json::to_string(&RelayServerEvent::DeviceRevoked {
+            machine_id: "machine-1".to_owned(),
+            device_id: "device-1".to_owned(),
+        })
+        .expect("json");
+        relay.send(Message::Text(revoked.into())).await.expect("send revoke");
+        let closed = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match relay.next().await {
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    Some(Ok(_)) => {}
+                }
+            }
+        })
+        .await;
+        assert!(closed.is_ok(), "the socket does not stay up as if still signed in");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(harness.status().state, RelayLinkState::SignedOut);
+        assert!(
+            harness.context.dialer.session().is_none(),
+            "a revoked session owns nothing, held alerts included"
+        );
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        assert_eq!(dial.dials(), 1, "no redial with a revoked session");
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn another_devices_revocation_keeps_the_socket() {
+        let harness = Harness::new(true).await;
+        let (dial, mut servers) = FakeDial::new(Vec::new());
+        let task = harness.start(Arc::clone(&dial));
+        let mut relay = next_socket(&mut servers, Duration::from_secs(1)).await;
+        read_hello(&mut relay).await;
+        let revoked = serde_json::to_string(&RelayServerEvent::DeviceRevoked {
+            machine_id: "machine-1".to_owned(),
+            device_id: "a-phone".to_owned(),
+        })
+        .expect("json");
+        relay.send(Message::Text(revoked.into())).await.expect("send revoke");
+        let relay = echo_pings(relay);
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(harness.status().state, RelayLinkState::Connected);
+        assert_eq!(dial.dials(), 1);
+        task.abort();
+        relay.abort();
+    }
+
+    #[tokio::test]
+    async fn a_dial_that_finishes_after_another_sign_in_is_never_attached() {
+        let harness = Harness::new(true).await;
+        let (dial, mut servers) = FakeDial::new(Vec::new());
+        // While the first dial (as account 1) is in flight, `reind login`
+        // signs the computer in as account 2.
+        let dir = harness.dir.path().to_path_buf();
+        *dial.during_dial.lock().unwrap() = Some(Box::new(move || {
+            other_account(&dir).save(&dir).expect("save the new account");
+        }));
+        let task = harness.start(Arc::clone(&dial));
+        let mut stale = next_socket(&mut servers, Duration::from_secs(1)).await;
+        // The stale socket is dropped without a hello: nothing ran on it.
+        match tokio::time::timeout(Duration::from_secs(1), stale.next()).await {
+            Ok(None) | Ok(Some(Err(_))) | Ok(Some(Ok(Message::Close(_)))) => {}
+            other => panic!("the stale socket carried {other:?}"),
+        }
+        // The connector dials again at once, as the new account.
+        let mut fresh = next_socket(&mut servers, Duration::from_millis(100)).await;
+        read_hello(&mut fresh).await;
+        assert_eq!(
+            harness.context.dialer.session(),
+            Some(other_account(harness.dir.path()).identity())
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_stalled_write_never_delays_the_silence_deadline() {
+        let harness = Harness::new(true).await;
+        let (dial, mut servers) = FakeDial::new(Vec::new());
+        // Enough for the hello, not for the first ping: the relay stops
+        // reading and the daemon's next write blocks.
+        dial.buffer.store(160, Ordering::SeqCst);
+        let task = harness.start(Arc::clone(&dial));
+        let mut relay = next_socket(&mut servers, Duration::from_secs(1)).await;
+        read_hello(&mut relay).await;
+        let connected = tokio::time::Instant::now();
+        let _second = next_socket(&mut servers, Duration::from_secs(60)).await;
+        let waited = connected.elapsed();
+        assert!(
+            waited <= SILENCE_LIMIT + MIN_BACKOFF,
+            "the read deadline fired at {waited:?}, not after the write timeout too"
+        );
+        drop(relay);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_sign_out_during_a_stalled_write_is_seen_within_the_poll() {
+        let harness = Harness::new(true).await;
+        let (dial, mut servers) = FakeDial::new(Vec::new());
+        dial.buffer.store(160, Ordering::SeqCst);
+        let task = harness.start(Arc::clone(&dial));
+        let mut relay = next_socket(&mut servers, Duration::from_secs(1)).await;
+        read_hello(&mut relay).await;
+        tokio::time::sleep(PING_INTERVAL + Duration::from_secs(1)).await;
+        Credentials::remove(harness.dir.path()).expect("sign out");
+        let signed_out = tokio::time::Instant::now();
+        while harness.status().state != RelayLinkState::NotSignedIn {
+            assert!(
+                signed_out.elapsed() <= CREDENTIALS_POLL + Duration::from_secs(3),
+                "the sign-out waited for the stalled write"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        drop(relay);
+        task.abort();
+    }
+
+    fn activity() -> rein_protocol::AgentActivity {
+        rein_protocol::AgentActivity {
+            thread_id: rein_protocol::ThreadId::new("th_1"),
+            thread_title: "Fix the thing".to_owned(),
+            project_name: "rein".to_owned(),
+            state: rein_protocol::AgentAlertState::Completed,
+            at: chrono::Utc::now(),
+            transition: uuid::Uuid::now_v7().to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_alert_counts_as_sent_only_once_written_on_its_own_sessions_socket() {
+        let harness = Harness::new(true).await;
+        let (dial, mut servers) = FakeDial::new(Vec::new());
+        let task = harness.start(Arc::clone(&dial));
+        let mut relay = next_socket(&mut servers, Duration::from_secs(1)).await;
+        read_hello(&mut relay).await;
+        let dialer = &harness.context.dialer;
+        let mine = dialer.session().expect("signed in");
+
+        let other = other_account(harness.dir.path()).identity();
+        assert!(
+            !dialer.publish_activity(activity(), Some(&other)).await,
+            "another account's alert never uses this socket"
+        );
+        assert!(dialer.publish_activity(activity(), Some(&mine)).await);
+        let written = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if let Some(Ok(Message::Text(text))) = relay.next().await
+                    && text.contains("\"activity\"")
+                {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(written.is_ok(), "the alert frame reached the relay");
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn an_alert_the_socket_never_writes_is_not_claimed() {
+        // A relay that stops reading: the frame is never written, so the
+        // alert is not claimed and its caller keeps it.
+        let harness = Harness::new(true).await;
+        let (dial, mut servers) = FakeDial::new(Vec::new());
+        dial.buffer.store(160, Ordering::SeqCst);
+        let task = harness.start(Arc::clone(&dial));
+        let mut relay = next_socket(&mut servers, Duration::from_secs(1)).await;
+        read_hello(&mut relay).await;
+        let dialer = &harness.context.dialer;
+        let mine = dialer.session().expect("signed in");
+        assert!(!dialer.publish_activity(activity(), Some(&mine)).await);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn the_status_names_the_connect_url_for_the_sign_in_hint() {
+        let harness = Harness::new(true).await;
+        let unreachable = Some(DialFailure::failed(RelayLinkError::Unreachable));
+        let (dial, _servers) = FakeDial::new(vec![unreachable]);
+        let task = harness.start(Arc::clone(&dial));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let status = harness.status();
+        assert_eq!(status.state, RelayLinkState::Connecting);
+        assert_eq!(status.last_error, Some(RelayLinkError::Unreachable));
+        assert!(status.next_retry_at.is_some());
+        assert_eq!(status.connect_url.as_deref(), Some("https://connect.invalid"));
+
+        // Signed out by connect: the URL is still there to sign in again.
+        Credentials::remove(harness.dir.path()).expect("sign out");
+        tokio::time::sleep(CREDENTIALS_POLL * 2).await;
+        assert_eq!(harness.status().state, RelayLinkState::NotSignedIn);
         task.abort();
     }
 }

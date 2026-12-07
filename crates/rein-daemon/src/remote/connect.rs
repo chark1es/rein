@@ -1494,4 +1494,43 @@ mod tests {
                 && request.method == wiremock::http::Method::PUT
         }));
     }
+
+    #[tokio::test]
+    async fn a_refresh_that_finishes_after_a_logout_does_not_sign_back_in() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+        /// Answers the refresh, but `reind logout` (another process) removes
+        /// the session while the answer is on its way.
+        struct LogoutMeanwhile(std::path::PathBuf);
+
+        impl Respond for LogoutMeanwhile {
+            fn respond(&self, _request: &Request) -> ResponseTemplate {
+                Credentials::remove(&self.0).expect("logout");
+                ResponseTemplate::new(200).set_body_json(ConnectSessionTokens {
+                    access_token: ["access", "rotated"].join("-"),
+                    refresh_token: ["refresh", "rotated"].join("-"),
+                    expires_in: 600,
+                    token_type: "Bearer".into(),
+                })
+            }
+        }
+
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().expect("dir");
+        let client = signed_in_client(dir.path(), &server.uri());
+        Mock::given(method("POST"))
+            .and(path("/v1/auth/refresh"))
+            .respond_with(LogoutMeanwhile(dir.path().to_path_buf()))
+            .mount(&server)
+            .await;
+
+        let error = client.refresh().await.expect_err("the session changed");
+        assert!(error.downcast_ref::<SessionChanged>().is_some(), "{error:#}");
+        assert!(
+            Credentials::load(dir.path()).expect("read").is_none(),
+            "the logout stands"
+        );
+        assert!(!client.is_logged_in(), "the client follows the logout");
+    }
 }
