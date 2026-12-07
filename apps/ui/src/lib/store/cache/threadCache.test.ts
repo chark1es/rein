@@ -152,7 +152,9 @@ describe("savedLogFrom", () => {
           ...turn("a", ""),
           items: [
             call("Read", "src/main.rs"),
-            call("mcp__fs__grep", "TODO"),
+            call("grep", "TODO"),
+            // Only named like a file tool: summarised from any input field.
+            call("mcp__notes__read", "my private search"),
             call("shell", "rm -rf build && make"),
             call("powershell", "Get-ChildItem"),
             call("WebFetch", "https://example.com/?q=1"),
@@ -164,7 +166,7 @@ describe("savedLogFrom", () => {
     const summaries = (saved?.log.turns[0]?.items ?? []).map((item) =>
       item.kind === "tool" ? item.toolCall.summary : null,
     );
-    expect(summaries).toEqual(["src/main.rs", "TODO", "", "", "", ""]);
+    expect(summaries).toEqual(["src/main.rs", "TODO", "", "", "", "", ""]);
   });
 
   it("saves no command approval prompt and redacts paths and option labels", () => {

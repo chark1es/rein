@@ -126,10 +126,12 @@ export function jsonBytes(value: unknown): number {
 }
 
 /**
- * Tools whose one-line summary is a file path or a search pattern, by their
- * short name (`Read`, `mcp__fs__read` → `read`). Every other tool's summary
- * can be a command line (`bash`, `shell`, `powershell`), a URL, a query or
- * any field of an MCP tool's input, so it is not saved.
+ * Built-in tools whose one-line summary is a file path or a search pattern,
+ * matched on the whole name (`Read`, `grep`). A tool that only ends in one of
+ * these (`mcp__notes__read`) is another tool: the daemon summarises it from
+ * any field of its input, such as a query. Every other tool's summary can be
+ * a command line (`bash`, `shell`, `powershell`), a URL, a query or any input
+ * field, so it is not saved.
  */
 const PATH_SUMMARY_TOOLS = new Set([
   "read",
@@ -142,9 +144,8 @@ const PATH_SUMMARY_TOOLS = new Set([
   "ls",
 ]);
 
-function shortToolName(name: string): string {
-  const last = name.split(/__|[./:]/).pop() ?? name;
-  return last.toLowerCase();
+function keepsPathSummary(name: string): boolean {
+  return PATH_SUMMARY_TOOLS.has(name.toLowerCase());
 }
 
 /**
@@ -174,9 +175,7 @@ function savedItem(item: TurnItem): TurnItem {
         ...item,
         toolCall: {
           ...item.toolCall,
-          summary: PATH_SUMMARY_TOOLS.has(shortToolName(item.toolCall.name))
-            ? redactSecrets(item.toolCall.summary)
-            : "",
+          summary: keepsPathSummary(item.toolCall.name) ? redactSecrets(item.toolCall.summary) : "",
           input: null,
           output: null,
         },
