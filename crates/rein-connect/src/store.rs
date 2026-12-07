@@ -757,13 +757,132 @@ impl Store {
         };
         let _ = provider_id;
 
-        let device = upsert_device_in(&mut tx, user.id, &new_device).await?;
-        if new_device.kind == ConnectDeviceKind::Daemon {
-            attach_daemon_machine(&mut tx, user.id, &device, &new_device).await?;
-        }
-        let device = self.device_in_tx(&mut tx, device.id).await?;
+        let device = register_device_in(&mut tx, user.id, &new_device).await?;
         tx.commit().await?;
         Ok((user, device))
+    }
+
+    /// Approves a pending daemon grant for an already signed-in user, with no
+    /// OIDC profile (ADR-096): the desktop's own session vouches for the
+    /// account.
+    ///
+    /// Everything happens in one transaction under a row lock on the grant,
+    /// so two approvals, or an approval racing the provider's, cannot both
+    /// register the device: the second sees the grant approved. The daemon's
+    /// next `device/poll` collects the tokens exactly as after a provider
+    /// approval. An approval repeated by the same account answers with the
+    /// device it already registered.
+    pub async fn approve_grant_for_user(
+        &self,
+        config: &Config,
+        envelope: &Envelope,
+        grant_id: Uuid,
+        user_code: &str,
+        user_id: Uuid,
+    ) -> Result<DeviceRow> {
+        let mut tx = self.pool.begin().await?;
+        let grant = sqlx::query_as::<_, DeviceGrantRow>(
+            "SELECT id, provider_id, device_code, user_code, verification_uri,
+             verification_uri_complete, interval_secs, expires_at, status, device_kind,
+             device_name, proof_public_key, noise_static_public_key, platform, machine_name,
+             user_id, device_id, session_id, refresh_ciphertext, last_polled_at
+             FROM device_authorizations WHERE id = $1 FOR UPDATE",
+        )
+        .bind(grant_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| AppError::not_found("grant_not_found", "device grant does not exist"))?;
+
+        // The code is checked first and in constant time, so a wrong guess
+        // learns nothing about the grant's state.
+        if !user_codes_match(&grant.user_code, user_code) {
+            return Err(AppError::forbidden(
+                "grant_code_mismatch",
+                "the code does not match this device grant",
+            ));
+        }
+        if grant.device_kind != ConnectDeviceKind::Daemon.as_str() {
+            return Err(AppError::forbidden(
+                "grant_not_daemon",
+                "only a computer's sign-in can be approved this way",
+            ));
+        }
+        match grant.status.as_str() {
+            "pending" => {}
+            "approved" => {
+                return match (grant.user_id, grant.device_id) {
+                    (Some(owner), Some(device_id)) if owner == user_id => {
+                        let device = self.device_in_tx(&mut tx, device_id).await?;
+                        tx.commit().await?;
+                        Ok(device)
+                    }
+                    _ => Err(AppError::conflict(
+                        "grant_already_approved",
+                        "this device grant was already approved",
+                    )),
+                };
+            }
+            "denied" => {
+                return Err(AppError::conflict(
+                    "grant_denied",
+                    "this device grant was denied",
+                ));
+            }
+            _ => {
+                return Err(AppError::conflict(
+                    "grant_expired",
+                    "this device grant expired",
+                ));
+            }
+        }
+        if grant.expires_at <= Utc::now() {
+            return Err(AppError::conflict(
+                "grant_expired",
+                "this device grant expired",
+            ));
+        }
+
+        let new_device = NewDevice {
+            kind: ConnectDeviceKind::Daemon,
+            name: grant.device_name.clone(),
+            proof_public_key: grant.proof_public_key.clone(),
+            noise_static_public_key: grant.noise_static_public_key.clone(),
+            platform: grant.platform.clone(),
+            machine_name: grant.machine_name.clone(),
+        };
+        // A revoked key is named as such whoever owned it, so the daemon
+        // replaces its key; a live key held by another account is refused
+        // by the registration below.
+        let revoked: Option<bool> = sqlx::query_scalar(
+            "SELECT revoked_at IS NOT NULL FROM devices WHERE proof_public_key = $1",
+        )
+        .bind(&grant.proof_public_key)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if revoked == Some(true) {
+            return Err(revoked_key_error());
+        }
+        let device = register_device_in(&mut tx, user_id, &new_device).await?;
+        let (session, refresh) =
+            insert_session(&mut *tx, config, user_id, device.id, None, None).await?;
+        let aad = format!("grant:{}", grant.id);
+        let sealed = envelope.seal_str(&refresh, aad.as_bytes())?;
+        let ciphertext =
+            serde_json::to_vec(&sealed).map_err(|_| AppError::internal("seal grant refresh"))?;
+        sqlx::query(
+            "UPDATE device_authorizations SET status = 'approved', user_id = $2,
+             device_id = $3, session_id = $4, refresh_ciphertext = $5, updated_at = now()
+             WHERE id = $1",
+        )
+        .bind(grant.id)
+        .bind(user_id)
+        .bind(device.id)
+        .bind(session.id)
+        .bind(&ciphertext)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(device)
     }
 
     async fn user_in_tx(&self, tx: &mut Transaction<'_, Postgres>, id: Uuid) -> Result<UserRow> {
@@ -1852,8 +1971,10 @@ impl Store {
         Ok(())
     }
 
-    /// Marks a device grant approved and records the issued session, so a
-    /// repeated poll can reissue an access token instead of a second session.
+    /// Marks a pending device grant approved and records the issued session,
+    /// so a repeated poll can reissue an access token instead of a second
+    /// session. Returns `false`, changing nothing, when the grant was no
+    /// longer pending.
     pub async fn approve_device_grant(
         &self,
         grant_id: Uuid,
@@ -1861,11 +1982,14 @@ impl Store {
         device_id: Uuid,
         session_id: Uuid,
         refresh_ciphertext: &[u8],
-    ) -> Result<()> {
-        sqlx::query(
+    ) -> Result<bool> {
+        // Only a pending grant is approved: a desktop's approval (ADR-096)
+        // may have landed while the provider's was being exchanged, and the
+        // grant keeps the first.
+        let updated = sqlx::query(
             "UPDATE device_authorizations SET status = 'approved', user_id = $2,
              device_id = $3, session_id = $4, refresh_ciphertext = $5, updated_at = now()
-             WHERE id = $1",
+             WHERE id = $1 AND status = 'pending'",
         )
         .bind(grant_id)
         .bind(user_id)
@@ -1874,7 +1998,7 @@ impl Store {
         .bind(refresh_ciphertext)
         .execute(&self.pool)
         .await?;
-        Ok(())
+        Ok(updated.rows_affected() == 1)
     }
 
     /// Loads a session row by id.
@@ -1921,36 +2045,15 @@ impl Store {
         user_agent: Option<&str>,
         ip: Option<&str>,
     ) -> Result<IssuedSession> {
-        let session_id = Uuid::now_v7();
-        let family_id = Uuid::now_v7();
-        let access_jti = Uuid::now_v7();
-        let refresh = random_b64(32);
-        let expires_at = Utc::now() + config.refresh_ttl();
-        let row = sqlx::query_as::<_, SessionRow>(
-            "INSERT INTO sessions (id, family_id, user_id, device_id, refresh_hash, access_jti,
-             expires_at, user_agent, ip)
-             VALUES ($1,$2,$3,$4,$5,$6, $7, $8, $9)
-             RETURNING id, family_id, user_id, device_id, refresh_hash, access_jti, issued_at,
-             expires_at, rotated_at, replaced_by, successor_secret, revoked_at, revoke_reason",
-        )
-        .bind(session_id)
-        .bind(family_id)
-        .bind(user_id)
-        .bind(device_id)
-        .bind(hash_refresh_token(&refresh))
-        .bind(access_jti)
-        .bind(expires_at)
-        .bind(user_agent)
-        .bind(ip)
-        .fetch_one(&self.pool)
-        .await?;
+        let (row, refresh) =
+            insert_session(&self.pool, config, user_id, device_id, user_agent, ip).await?;
         let access_token = issue_access_token(
             keystore,
             &user_id.to_string(),
             &device_id.to_string(),
-            &session_id.to_string(),
-            &family_id.to_string(),
-            &access_jti.to_string(),
+            &row.id.to_string(),
+            &row.family_id.to_string(),
+            &row.access_jti.to_string(),
             &self.token_scopes(device_id).await?,
             config.session_ttl_secs,
         )?;
@@ -3057,6 +3160,78 @@ pub fn revoked_key_error() -> AppError {
 }
 
 /// Inserts or reuses a device within a transaction.
+/// Registers (or reuses) a device for `user_id`, and its machine when it is a
+/// daemon, inside `tx`. Shared by every sign-in path.
+async fn register_device_in(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: Uuid,
+    new_device: &NewDevice,
+) -> Result<DeviceRow> {
+    let device = upsert_device_in(tx, user_id, new_device).await?;
+    if new_device.kind == ConnectDeviceKind::Daemon {
+        attach_daemon_machine(tx, user_id, &device, new_device).await?;
+    }
+    sqlx::query_as::<_, DeviceRow>(
+        "SELECT id, user_id, machine_id, kind, name, proof_public_key,
+         noise_static_public_key, platform, last_seen, revoked_at, created_at
+         FROM devices WHERE id = $1",
+    )
+    .bind(device.id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(Into::into)
+}
+
+/// Inserts a new session family and returns it with its refresh token.
+async fn insert_session<'e, E>(
+    executor: E,
+    config: &Config,
+    user_id: Uuid,
+    device_id: Uuid,
+    user_agent: Option<&str>,
+    ip: Option<&str>,
+) -> Result<(SessionRow, String)>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    let refresh = random_b64(32);
+    let expires_at = Utc::now() + config.refresh_ttl();
+    let row = sqlx::query_as::<_, SessionRow>(
+        "INSERT INTO sessions (id, family_id, user_id, device_id, refresh_hash, access_jti,
+         expires_at, user_agent, ip)
+         VALUES ($1,$2,$3,$4,$5,$6, $7, $8, $9)
+         RETURNING id, family_id, user_id, device_id, refresh_hash, access_jti, issued_at,
+         expires_at, rotated_at, replaced_by, successor_secret, revoked_at, revoke_reason",
+    )
+    .bind(Uuid::now_v7())
+    .bind(Uuid::now_v7())
+    .bind(user_id)
+    .bind(device_id)
+    .bind(hash_refresh_token(&refresh))
+    .bind(Uuid::now_v7())
+    .bind(expires_at)
+    .bind(user_agent)
+    .bind(ip)
+    .fetch_one(executor)
+    .await?;
+    Ok((row, refresh))
+}
+
+/// Whether two device-grant user codes are the same, ignoring case, dashes
+/// and spaces, compared in constant time.
+pub fn user_codes_match(stored: &str, given: &str) -> bool {
+    use subtle::ConstantTimeEq as _;
+    let normalize = |code: &str| -> Vec<u8> {
+        code.chars()
+            .filter(|c| !c.is_whitespace() && *c != '-')
+            .flat_map(char::to_uppercase)
+            .collect::<String>()
+            .into_bytes()
+    };
+    let (stored, given) = (normalize(stored), normalize(given));
+    !stored.is_empty() && bool::from(stored.ct_eq(&given))
+}
+
 async fn upsert_device_in(
     tx: &mut Transaction<'_, Postgres>,
     user_id: Uuid,
@@ -3228,6 +3403,16 @@ pub fn user_to_wire(user: &UserRow) -> ConnectUser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_codes_match_ignoring_case_dashes_and_spaces_only() {
+        assert!(user_codes_match("G795-S6KT", "g795s6kt"));
+        assert!(user_codes_match("G795-S6KT", " G795 - S6KT "));
+        assert!(!user_codes_match("G795-S6KT", "G795-S6KU"));
+        assert!(!user_codes_match("G795-S6KT", "G795-S6K"));
+        assert!(!user_codes_match("", ""));
+        assert!(!user_codes_match("G795-S6KT", ""));
+    }
 
     #[test]
     fn reuse_inside_the_grace_window_replays_the_successor() {

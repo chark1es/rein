@@ -971,6 +971,11 @@ pub enum ResponseBody {
         /// Where the link stands.
         status: crate::RelayLinkStatus,
     },
+    /// What `StartConnectSignIn` did (ADR-096).
+    ConnectSignIn {
+        /// Started, already signed in, or signed in elsewhere.
+        sign_in: crate::ConnectSignInOutcome,
+    },
     /// The daemon's dedicated network listener and what a device would dial.
     NetworkAccess {
         /// Whether the persisted setting is on. A bind failure leaves this

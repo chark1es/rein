@@ -82,6 +82,104 @@ pub struct RelayLinkStatus {
     #[serde(default)]
     #[ts(optional)]
     pub connect_url: Option<String>,
+    /// A sign-in the desktop started for this computer (ADR-096), while it
+    /// waits for approval or after it failed. Absent from older daemons and
+    /// when no sign-in ran since the daemon started.
+    #[serde(default)]
+    #[ts(optional)]
+    pub sign_in: Option<RelaySignIn>,
+}
+
+/// A sign-in of this computer that the desktop app started (ADR-096).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct RelaySignIn {
+    /// Where it stands.
+    pub state: RelaySignInState,
+    /// The rein-connect base URL it signs in to.
+    pub connect_url: String,
+    /// When the grant expires, while `waiting`.
+    #[serde(default)]
+    #[ts(optional)]
+    pub expires_at: Option<DateTime<Utc>>,
+    /// Why it ended, when `failed`.
+    #[serde(default)]
+    #[ts(optional)]
+    pub error: Option<RelaySignInError>,
+}
+
+/// Where a desktop-started sign-in stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum RelaySignInState {
+    /// The grant exists and the daemon polls it until it is approved.
+    Waiting,
+    /// The grant was approved and the session saved; the relay link takes
+    /// over from here.
+    SignedIn,
+    /// The grant ended without a session.
+    Failed,
+}
+
+/// Why a desktop-started sign-in ended without a session. Closed codes, never
+/// error text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum RelaySignInError {
+    /// The code expired before it was approved.
+    Expired,
+    /// The request was denied.
+    Denied,
+    /// rein-connect revoked this computer's key while the code waited; a new
+    /// key is ready and the next sign-in uses it.
+    Revoked,
+    /// rein-connect could not be reached, or answered with an error.
+    Unreachable,
+}
+
+/// What `StartConnectSignIn` did (ADR-096).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum ConnectSignInOutcome {
+    /// A device grant was started. The daemon polls it in the background; the
+    /// desktop approves it with `POST /v1/auth/device/approve`, or the person
+    /// opens `verification_uri_complete` in a browser.
+    Started {
+        /// Connect-side grant id.
+        grant_id: String,
+        /// The code that goes with the grant.
+        user_code: String,
+        /// Provider page where the code can be entered by hand.
+        verification_uri: String,
+        /// The same page with the code filled in, when the provider offers it.
+        #[serde(default)]
+        #[ts(optional)]
+        verification_uri_complete: Option<String>,
+        /// Seconds until the grant expires.
+        #[ts(type = "number")]
+        expires_in: i64,
+    },
+    /// This computer already holds a session on that rein-connect for that
+    /// account; nothing was started.
+    AlreadySignedIn,
+    /// This computer is signed in to another rein-connect or another account.
+    /// Nothing was started; only an explicit `replace` signs it in again.
+    SignedInElsewhere {
+        /// The rein-connect this computer is signed in to.
+        connect_url: String,
+        /// Whether that is another rein-connect or another account on the
+        /// same one.
+        conflict: ConnectSignInConflict,
+    },
+}
+
+/// How an existing sign-in differs from the one asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectSignInConflict {
+    /// Another rein-connect deployment.
+    DifferentRelay,
+    /// The same rein-connect, another account.
+    DifferentAccount,
 }
 
 impl RelayLinkStatus {
@@ -95,6 +193,7 @@ impl RelayLinkStatus {
             http_status: None,
             attempts: 0,
             connect_url: None,
+            sign_in: None,
         }
     }
 }
@@ -121,6 +220,28 @@ mod tests {
         assert_eq!(parsed.state, RelayLinkState::Connecting);
         assert_eq!(parsed.attempts, 0);
         assert!(parsed.last_error.is_none());
+    }
+
+    #[test]
+    fn a_sign_in_outcome_is_tagged_and_older_statuses_carry_none() {
+        let started = ConnectSignInOutcome::Started {
+            grant_id: "g".into(),
+            user_code: "c".into(),
+            verification_uri: "https://idp.test/device".into(),
+            verification_uri_complete: None,
+            expires_in: 600,
+        };
+        let json = serde_json::to_value(&started).expect("serialise");
+        assert_eq!(json["outcome"], "started");
+        let elsewhere = ConnectSignInOutcome::SignedInElsewhere {
+            connect_url: "https://other.test".into(),
+            conflict: ConnectSignInConflict::DifferentAccount,
+        };
+        let json = serde_json::to_value(&elsewhere).expect("serialise");
+        assert_eq!(json["conflict"], "different_account");
+        let parsed: RelayLinkStatus =
+            serde_json::from_str(r#"{"state":"not_signed_in"}"#).expect("parse");
+        assert!(parsed.sign_in.is_none());
     }
 
     #[test]

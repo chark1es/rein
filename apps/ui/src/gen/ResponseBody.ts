@@ -8,6 +8,7 @@ import type { AgentAlertSettings } from "./AgentAlertSettings";
 import type { AgentToolSettings } from "./AgentToolSettings";
 import type { BlobDownload } from "./BlobDownload";
 import type { BlobInfo } from "./BlobInfo";
+import type { ConnectSignInOutcome } from "./ConnectSignInOutcome";
 import type { DeviceId } from "./DeviceId";
 import type { DirectDevice } from "./DirectDevice";
 import type { DirectoryListing } from "./DirectoryListing";
@@ -904,7 +905,11 @@ confirmations: Array<PairingConfirmation>, } | { "type": "relay_status",
 /**
  * Where the link stands.
  */
-status: RelayLinkStatus, } | { "type": "network_access", 
+status: RelayLinkStatus, } | { "type": "connect_sign_in", 
+/**
+ * Started, already signed in, or signed in elsewhere.
+ */
+sign_in: ConnectSignInOutcome, } | { "type": "network_access", 
 /**
  * Whether the persisted setting is on. A bind failure leaves this
  * true and reports `error`.

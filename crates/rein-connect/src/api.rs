@@ -27,15 +27,15 @@ use rein_protocol::skills::{
 use rein_protocol::{
     ACCOUNT_DELETE_CONFIRMATION, AccountDeleteRequest, AuditEntry, AuditIngestRequest, AuditPage,
     ConnectDevice, ConnectMeResponse, ConnectPushStatus, ConnectSessionTokens,
-    DeviceGrantPollRequest, DeviceGrantPollResponse, DeviceGrantStartRequest,
-    DeviceGrantStartResponse, DeviceGrantStatus, DeviceRegistration, DeviceRenameRequest,
-    GuestHttpRequest, LoginCompleteRequest, LoginCompleteResponse, LoginStartRequest,
-    LoginStartResponse, LogoutRequest, MachineAddressesUpdate, MachineHost,
-    MachineHostEnabledUpdate, MachineHostsUpdate, MachineSummary, PairScope,
-    PairingClaimCodeRequest, PairingClaimRequest, PairingClaimResponse, PairingCreateRequest,
-    PairingCreateResponse, PairingInfo, ProviderInfo, PushDeviceRegistration, RefreshRequest,
-    RelayFrame, RelayFrameKind, RelayServerEvent, UsageBucket, UsageGroupBy, UsageReport,
-    UsageScope, UsageSyncRequest, UsageSyncResponse,
+    DeviceGrantApproveRequest, DeviceGrantApproveResponse, DeviceGrantPollRequest,
+    DeviceGrantPollResponse, DeviceGrantStartRequest, DeviceGrantStartResponse, DeviceGrantStatus,
+    DeviceRegistration, DeviceRenameRequest, GuestHttpRequest, LoginCompleteRequest,
+    LoginCompleteResponse, LoginStartRequest, LoginStartResponse, LogoutRequest,
+    MachineAddressesUpdate, MachineHost, MachineHostEnabledUpdate, MachineHostsUpdate,
+    MachineSummary, PairScope, PairingClaimCodeRequest, PairingClaimRequest, PairingClaimResponse,
+    PairingCreateRequest, PairingCreateResponse, PairingInfo, ProviderInfo, PushDeviceRegistration,
+    RefreshRequest, RelayFrame, RelayFrameKind, RelayServerEvent, UsageBucket, UsageGroupBy,
+    UsageReport, UsageScope, UsageSyncRequest, UsageSyncResponse,
 };
 use rein_skills::SkillBundle;
 use tower_http::cors::{Any, CorsLayer};
@@ -144,6 +144,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/auth/{provider}/callback", get(auth_callback))
         .route("/v1/auth/device/start", post(device_start))
         .route("/v1/auth/device/poll", post(device_poll))
+        .route("/v1/auth/device/approve", post(device_approve))
         .route("/v1/auth/refresh", post(refresh))
         .route("/v1/auth/logout", post(logout))
         .route("/v1/me", get(me).delete(delete_account))
@@ -945,7 +946,12 @@ async fn device_poll(
             )))
         }
         DevicePoll::Approved { login } => {
-            let complete = finish_grant(&state, &grant, *login).await?;
+            let Some(complete) = finish_grant(&state, &grant, *login).await? else {
+                // Approved by a signed-in desktop meanwhile (ADR-096): hand
+                // out the session that approval stored.
+                let grant = state.store.device_grant(grant.id).await?;
+                return approved_poll(&state, &grant).await;
+            };
             Ok(Json(DeviceGrantPollResponse {
                 status: DeviceGrantStatus::Approved,
                 tokens: Some(complete.tokens),
@@ -957,11 +963,14 @@ async fn device_poll(
     }
 }
 
+/// Registers the device for a provider-approved grant and issues its session.
+/// `None` when the grant was approved another way in the meantime; the
+/// session issued here is then revoked unused.
 async fn finish_grant(
     state: &AppState,
     grant: &DeviceGrantRow,
     login: OidcLogin,
-) -> Result<LoginCompleteResponse> {
+) -> Result<Option<LoginCompleteResponse>> {
     let kind = rein_protocol::ConnectDeviceKind::parse(&grant.device_kind)
         .ok_or_else(|| AppError::internal("stored device kind is invalid"))?;
     let new_device = NewDevice {
@@ -1005,10 +1014,17 @@ async fn finish_grant(
         .seal_str(&issued.tokens.refresh_token, aad.as_bytes())?;
     let ciphertext =
         serde_json::to_vec(&sealed).map_err(|_| AppError::internal("seal grant refresh"))?;
-    state
+    if !state
         .store
         .approve_device_grant(grant.id, user.id, device.id, issued.session.id, &ciphertext)
-        .await?;
+        .await?
+    {
+        state
+            .store
+            .revoke_family(issued.session.family_id, "grant_already_approved")
+            .await?;
+        return Ok(None);
+    }
     if let Some(refresh) = login.refresh_token.as_deref() {
         state
             .store
@@ -1034,11 +1050,88 @@ async fn finish_grant(
         )
         .await
         .ok();
-    Ok(LoginCompleteResponse {
+    Ok(Some(LoginCompleteResponse {
         tokens: issued.tokens,
         user: user_to_wire(&user),
         device: device.to_wire(),
-    })
+    }))
+}
+
+/// Approves this computer's pending daemon grant with the caller's own
+/// session (ADR-096).
+///
+/// The desktop app signs in, asks its local daemon to start a device grant,
+/// and approves that grant here, so the computer joins the account without a
+/// second trip through the browser. Only a `desktop` device may approve, only
+/// a pending, unexpired `daemon` grant whose code matches, and the daemon is
+/// registered under the caller's account. The daemon's own `device/poll`
+/// then collects its tokens unchanged.
+async fn device_approve(
+    State(state): State<AppState>,
+    authed: Authed,
+    Json(request): Json<DeviceGrantApproveRequest>,
+) -> Result<Json<DeviceGrantApproveResponse>> {
+    state.rate.check(
+        "device_approve",
+        &authed.user.id.to_string(),
+        state.config.rate_limits.auth_per_minute,
+        Duration::from_secs(60),
+    )?;
+    if authed.device.kind != rein_protocol::ConnectDeviceKind::Desktop.as_str() {
+        return Err(AppError::forbidden_hint(
+            "desktop_required",
+            "only the desktop app can sign its computer in",
+            "Sign the computer in from the rein desktop app, or run `reind login` on it.",
+        ));
+    }
+    let grant_id = Uuid::parse_str(&request.grant_id)
+        .map_err(|_| AppError::bad_request("grant_invalid", "grant_id is not a UUID"))?;
+    let result = state
+        .store
+        .approve_grant_for_user(
+            &state.config,
+            &state.envelope,
+            grant_id,
+            &request.user_code,
+            authed.user.id,
+        )
+        .await;
+    let device = match result {
+        Ok(device) => device,
+        Err(error) => {
+            state
+                .store
+                .audit(
+                    Some(authed.user.id),
+                    Some(authed.device.id),
+                    "auth.device_approve_refused",
+                    Some("grant"),
+                    Some(&grant_id.to_string()),
+                    serde_json::json!({"code": error.body().code}),
+                )
+                .await
+                .ok();
+            return Err(error);
+        }
+    };
+    state
+        .store
+        .audit(
+            Some(authed.user.id),
+            Some(authed.device.id),
+            "auth.device_approved",
+            Some("device"),
+            Some(&device.id.to_string()),
+            serde_json::json!({
+                "grant": grant_id.to_string(),
+                "machine": device.machine_id.map(|id| id.to_string()),
+            }),
+        )
+        .await
+        .ok();
+    Ok(Json(DeviceGrantApproveResponse {
+        device: device.to_wire(),
+    }))
 }
 
 async fn approved_poll(

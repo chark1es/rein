@@ -1084,6 +1084,27 @@ pub struct DeviceGrantStartResponse {
     pub interval: i64,
 }
 
+/// Body of `POST /v1/auth/device/approve` (ADR-096).
+///
+/// A signed-in desktop approves the device grant its own computer's daemon
+/// started, so signing in on the desktop also makes the computer reachable
+/// without a second trip through the browser. Only a `desktop` device may
+/// call it, and only for a pending `daemon` grant whose code matches.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct DeviceGrantApproveRequest {
+    /// Connect-side grant id from the daemon's `device/start`.
+    pub grant_id: String,
+    /// The user code the same start returned.
+    pub user_code: String,
+}
+
+/// Response to `POST /v1/auth/device/approve`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct DeviceGrantApproveResponse {
+    /// The daemon device the approval registered, with its machine.
+    pub device: ConnectDevice,
+}
+
 /// State of a device grant poll.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]

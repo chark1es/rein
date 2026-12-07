@@ -5439,3 +5439,279 @@ async fn a_stopping_relay_closes_sockets_with_1012_and_exits() {
         .unwrap()
         .unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// A desktop approves its own computer's sign-in (ADR-096)
+// ---------------------------------------------------------------------------
+
+/// A user code in the provider's shape, made fresh for each grant.
+fn fresh_user_code() -> String {
+    let raw: String = random_b64(12)
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .flat_map(char::to_uppercase)
+        .take(8)
+        .collect();
+    format!("{}-{}", &raw[..4], &raw[4..])
+}
+
+/// A pending grant as a daemon's `device/start` leaves it, for a fresh key
+/// (or `proof_key`, when given). Returns the grant id and its code.
+async fn pending_grant(
+    state: &AppState,
+    kind: ConnectDeviceKind,
+    proof_key: Option<Vec<u8>>,
+) -> (Uuid, String) {
+    let proof = proof_key.unwrap_or_else(|| {
+        let seed: [u8; 32] = random_bytes(32).as_slice().try_into().unwrap();
+        SigningKey::from_bytes(&seed)
+            .verifying_key()
+            .as_bytes()
+            .to_vec()
+    });
+    let user_code = fresh_user_code();
+    let device_code = random_b64(16);
+    let machine_name = format!("desk-{}", &Uuid::now_v7().simple().to_string()[..8]);
+    let grant = state
+        .store
+        .create_device_grant(rein_connect::store::NewDeviceGrant {
+            provider_id: "test",
+            device_code: &device_code,
+            user_code: &user_code,
+            verification_uri: "https://idp.test/device",
+            verification_uri_complete: None,
+            interval_secs: 5,
+            expires_in: 600,
+            device: &rein_connect::store::NewDevice {
+                kind,
+                name: machine_name.clone(),
+                proof_public_key: proof,
+                noise_static_public_key: Some(random_bytes(32)),
+                platform: Some("windows".to_string()),
+                machine_name: Some(machine_name),
+            },
+        })
+        .await
+        .unwrap();
+    (grant.id, user_code)
+}
+
+fn approve(actor: &Actor, grant_id: Uuid, user_code: &str) -> Request<Body> {
+    request(
+        Method::POST,
+        "/v1/auth/device/approve",
+        Some(actor),
+        Some(serde_json::json!({"grant_id": grant_id.to_string(), "user_code": user_code})),
+    )
+}
+
+fn grant_poll(grant_id: Uuid) -> Request<Body> {
+    request(
+        Method::POST,
+        "/v1/auth/device/poll",
+        None,
+        Some(serde_json::json!({"grant_id": grant_id.to_string()})),
+    )
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_desktop_approves_its_computers_grant_and_the_daemon_collects_tokens() {
+    let state = test_state().await;
+    let desktop = actor(&state, ConnectDeviceKind::Desktop, None).await;
+    let (grant_id, user_code) = pending_grant(&state, ConnectDeviceKind::Daemon, None).await;
+
+    // The code is compared without regard to case or the dash.
+    let typed = user_code.to_lowercase().replace('-', "");
+    let (status, body) = send(&state, approve(&desktop, grant_id, &typed)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["device"]["kind"], "daemon", "{body}");
+    let device_id = body["device"]["id"].as_str().unwrap().to_owned();
+    let machine_id = body["device"]["machine_id"]
+        .as_str()
+        .expect("the daemon has a machine")
+        .to_owned();
+
+    // The daemon's ordinary poll collects tokens, as after a provider
+    // approval, for the desktop's account.
+    let (status, first) = send(&state, grant_poll(grant_id)).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["status"], "approved", "{first}");
+    assert_eq!(first["user"]["id"], desktop.user.id.to_string(), "{first}");
+    assert_eq!(first["device"]["id"], device_id, "{first}");
+    assert_eq!(first["device"]["kind"], "daemon", "{first}");
+    assert!(
+        first["tokens"]["access_token"].as_str().is_some(),
+        "{first}"
+    );
+
+    // A repeated poll is idempotent: the same session, not a second one.
+    let (status, again) = send(&state, grant_poll(grant_id)).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again["status"], "approved", "{again}");
+    assert_eq!(
+        again["tokens"]["refresh_token"],
+        first["tokens"]["refresh_token"]
+    );
+    let sessions: i64 = sqlx::query_scalar("SELECT count(*) FROM sessions WHERE device_id = $1")
+        .bind(Uuid::parse_str(&device_id).unwrap())
+        .fetch_one(state.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(sessions, 1);
+
+    // The machine belongs to the desktop's account and is listed there.
+    let machine = state
+        .store
+        .machine(Uuid::parse_str(&machine_id).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(machine.user_id, desktop.user.id);
+    let (status, machines) = send(
+        &state,
+        request(Method::GET, "/v1/machines", Some(&desktop), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{machines}");
+    assert!(
+        machines
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|machine| machine["id"] == machine_id),
+        "{machines}"
+    );
+
+    // The same account approving again (a retried request) gets the same
+    // device back and registers nothing new.
+    let (status, body) = send(&state, approve(&desktop, grant_id, &user_code)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["device"]["id"], device_id, "{body}");
+
+    // A provider approval that arrives afterwards changes nothing: the grant
+    // keeps the first approval.
+    let raced = state
+        .store
+        .approve_device_grant(
+            grant_id,
+            desktop.user.id,
+            desktop.device.id,
+            Uuid::now_v7(),
+            b"never stored",
+        )
+        .await
+        .unwrap();
+    assert!(!raced);
+
+    let audited: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action = 'auth.device_approved'
+         AND actor_device_id = $1 AND target_id = $2",
+    )
+    .bind(desktop.device.id)
+    .bind(&device_id)
+    .fetch_one(state.store.pool())
+    .await
+    .unwrap();
+    assert!(audited >= 1);
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn approving_a_grant_refuses_every_case_it_must() {
+    let state = test_state().await;
+    let desktop = actor(&state, ConnectDeviceKind::Desktop, None).await;
+
+    // A wrong code, and a grant that does not exist.
+    let (grant_id, user_code) = pending_grant(&state, ConnectDeviceKind::Daemon, None).await;
+    let (status, body) = send(&state, approve(&desktop, grant_id, &fresh_user_code())).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "grant_code_mismatch", "{body}");
+    let (status, body) = send(&state, approve(&desktop, Uuid::now_v7(), &user_code)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["code"], "grant_not_found", "{body}");
+
+    // Only a desktop may approve: not a phone, not a daemon.
+    let phone = actor(&state, ConnectDeviceKind::Mobile, None).await;
+    let (status, body) = send(&state, approve(&phone, grant_id, &user_code)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "desktop_required", "{body}");
+    let daemon = actor(&state, ConnectDeviceKind::Daemon, Some("other")).await;
+    let (status, body) = send(&state, approve(&daemon, grant_id, &user_code)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "desktop_required", "{body}");
+
+    // Only a computer's grant: a viewer's sign-in is never approved this way.
+    let (viewer_grant, viewer_code) = pending_grant(&state, ConnectDeviceKind::Desktop, None).await;
+    let (status, body) = send(&state, approve(&desktop, viewer_grant, &viewer_code)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "grant_not_daemon", "{body}");
+
+    // An expired grant.
+    let (expired, expired_code) = pending_grant(&state, ConnectDeviceKind::Daemon, None).await;
+    sqlx::query(
+        "UPDATE device_authorizations SET expires_at = now() - interval '1 second' WHERE id = $1",
+    )
+    .bind(expired)
+    .execute(state.store.pool())
+    .await
+    .unwrap();
+    let (status, body) = send(&state, approve(&desktop, expired, &expired_code)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "grant_expired", "{body}");
+
+    // A grant another account already approved.
+    let (status, body) = send(&state, approve(&desktop, grant_id, &user_code)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let stranger = actor(&state, ConnectDeviceKind::Desktop, None).await;
+    let (status, body) = send(&state, approve(&stranger, grant_id, &user_code)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "grant_already_approved", "{body}");
+    assert!(
+        !body.to_string().contains(&desktop.user.id.to_string()),
+        "the refusal must not name the other account: {body}"
+    );
+
+    // A key whose device was revoked is never registered again.
+    let revoked = actor(&state, ConnectDeviceKind::Daemon, Some("revoked")).await;
+    state
+        .store
+        .revoke_device(revoked.user.id, revoked.device.id)
+        .await
+        .unwrap();
+    let (grant, code) = pending_grant(
+        &state,
+        ConnectDeviceKind::Daemon,
+        Some(revoked.device.proof_public_key.clone()),
+    )
+    .await;
+    let (status, body) = send(&state, approve(&desktop, grant, &code)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "device_revoked", "{body}");
+    let (status, body) = send(&state, grant_poll(grant)).await;
+    assert_ne!(body["status"], "approved", "{status} {body}");
+
+    // Refusals are audited against the caller.
+    let refused: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action = 'auth.device_approve_refused'
+         AND actor_device_id = $1",
+    )
+    .bind(desktop.device.id)
+    .fetch_one(state.store.pool())
+    .await
+    .unwrap();
+    assert!(refused >= 4, "{refused}");
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn approving_grants_is_rate_limited_per_account() {
+    let state = test_state_with(|config| config.rate_limits.auth_per_minute = 2).await;
+    let desktop = actor(&state, ConnectDeviceKind::Desktop, None).await;
+    let (grant_id, _) = pending_grant(&state, ConnectDeviceKind::Daemon, None).await;
+    for _ in 0..2 {
+        let (status, body) = send(&state, approve(&desktop, grant_id, &fresh_user_code())).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    }
+    let (status, body) = send(&state, approve(&desktop, grant_id, &fresh_user_code())).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+}

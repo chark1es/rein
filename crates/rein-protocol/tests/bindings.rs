@@ -9,13 +9,13 @@ use std::path::{Path, PathBuf};
 
 use rein_protocol::connect::{
     AccountDeleteRequest, AuditEntry, AuditPage, ConnectDevice, ConnectErrorBody,
-    ConnectMeResponse, ConnectSessionTokens, ConnectUser, DeviceGrantPollResponse,
-    DeviceGrantStartResponse, DeviceRenameRequest, LoginCompleteRequest, LoginCompleteResponse,
-    LoginStartRequest, LoginStartResponse, LogoutRequest, MachineHost, MachineHostEnabledUpdate,
-    MachineHostInput, MachineHostsUpdate, MachineSummary, PairingClaimRequest,
-    PairingClaimResponse, PairingCreateRequest, PairingCreateResponse, PairingInfo, PairingPayload,
-    PresenceUpdate, ProviderInfo, PushDeviceRegistration, RefreshRequest, RelayFrame,
-    RelayServerEvent, UsageEvent,
+    ConnectMeResponse, ConnectSessionTokens, ConnectUser, DeviceGrantApproveRequest,
+    DeviceGrantApproveResponse, DeviceGrantPollResponse, DeviceGrantStartResponse,
+    DeviceRenameRequest, LoginCompleteRequest, LoginCompleteResponse, LoginStartRequest,
+    LoginStartResponse, LogoutRequest, MachineHost, MachineHostEnabledUpdate, MachineHostInput,
+    MachineHostsUpdate, MachineSummary, PairingClaimRequest, PairingClaimResponse,
+    PairingCreateRequest, PairingCreateResponse, PairingInfo, PairingPayload, PresenceUpdate,
+    ProviderInfo, PushDeviceRegistration, RefreshRequest, RelayFrame, RelayServerEvent, UsageEvent,
 };
 use rein_protocol::skills::{
     SkillSyncAck, SkillSyncConflict, SkillSyncEntry, SkillSyncPull, SkillSyncPullResponse,
@@ -88,6 +88,8 @@ fn export_typescript_bindings() {
     ConnectMeResponse::export_all_to(&dir).expect("export connect me");
     ConnectSessionTokens::export_all_to(&dir).expect("export session tokens");
     ConnectUser::export_all_to(&dir).expect("export connect user");
+    DeviceGrantApproveRequest::export_all_to(&dir).expect("export device grant approve request");
+    DeviceGrantApproveResponse::export_all_to(&dir).expect("export device grant approve");
     DeviceGrantPollResponse::export_all_to(&dir).expect("export device grant poll");
     DeviceGrantStartResponse::export_all_to(&dir).expect("export device grant start");
     DeviceRenameRequest::export_all_to(&dir).expect("export device rename");

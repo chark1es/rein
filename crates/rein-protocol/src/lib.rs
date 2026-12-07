@@ -141,7 +141,10 @@ pub use projects::{
     ProjectCloneEvent, ProjectSettings, ProjectSource,
 };
 pub use proxy::*;
-pub use relay_status::{RelayLinkError, RelayLinkState, RelayLinkStatus};
+pub use relay_status::{
+    ConnectSignInConflict, ConnectSignInOutcome, RelayLinkError, RelayLinkState, RelayLinkStatus,
+    RelaySignIn, RelaySignInError, RelaySignInState,
+};
 pub use rewind::{
     PendingRewind, RewindMethod, RewindPlan, RewindSettings, RewoundPrompt, SessionRewind,
 };
