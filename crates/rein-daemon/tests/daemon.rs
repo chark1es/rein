@@ -7581,9 +7581,8 @@ fn a_sidecar_with_its_control_channel_open_still_exits_on_sigterm() {
         let _ = child.kill();
         panic!("reind did not start");
     }
-    // "ready" is logged just before the serve loop installs its SIGTERM
-    // handler; a signal before that would kill it outright.
-    std::thread::sleep(Duration::from_secs(2));
+    // "ready" is logged after the SIGTERM listener is installed, so the
+    // signal can follow at once.
 
     // SAFETY: signalling our own child by its pid.
     unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };

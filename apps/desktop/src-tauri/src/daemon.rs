@@ -122,7 +122,7 @@ impl StopTarget for Sidecar {
     fn request_stop(&mut self) -> bool {
         // Spawned with `set_process_group(true)`, so the pid leads a group
         // that also holds the harness processes the daemon started. The
-        // daemon's `shutdown_signal` handles SIGTERM and ends them cleanly.
+        // daemon's `ShutdownSignal` handles SIGTERM and ends them cleanly.
         if !self.has_exited() {
             shutdown::signal_tree(self.pid, libc::SIGTERM);
         }

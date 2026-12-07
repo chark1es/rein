@@ -1990,12 +1990,15 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
     // first picker opens on a fresh list. Reads are answered from the cache
     // meanwhile.
     models.start();
+    // Listening for SIGTERM before saying it is ready: from that line on, a
+    // stop is graceful (a signal before the listener would kill it outright).
+    let shutdown = crate::supervisor::ShutdownSignal::install();
     tracing::info!(addr = %bound.local_addr(), "reind ready");
     let stop = Arc::clone(&restart);
     bound
         .serve(async move {
             tokio::select! {
-                () = crate::supervisor::shutdown_signal() => {}
+                () = shutdown.recv() => {}
                 () = stop.wait() => tracing::info!("stopping to start the updated reind"),
             }
         })
