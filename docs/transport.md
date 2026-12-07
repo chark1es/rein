@@ -298,14 +298,15 @@ Rules:
 - **A refused resume ends the session at once.** Once a ticket was presented,
   any reject ends the session: `revoked` and `unsupported version` keep their
   words, anything else closes with `session expired`. An older daemon drops
-  the socket after reading the stale `Open` instead of rejecting; a path that
-  completes Noise and is closed before its `Welcome` twice is treated the
-  same. The browser transport then starts a fresh session in place, without
+  the socket after reading the stale `Open` instead of rejecting; two such
+  closes are treated the same, counting only a path whose own `Open` carried
+  the ticket, while no other path carries the session, and never a relay
+  restart. The browser transport then starts a fresh session in place, without
   backoff, when it had not opened yet; otherwise it closes with the
   `sessionExpired` kind, which the client reconnects on at once.
 - **A restarting relay.** A relay socket closed with 1012 (`relay_restarting`)
-  is re-dialed after 0–3 s of jitter (`on_path_restarting`), not the backoff,
-  and the status detail is `relay_restarting`. See the browser client section
+  is re-dialed after 0–3 s of jitter (`on_path_restarting`), not the backoff;
+  the status detail is `relay_restarting` only when no path is active. See the browser client section
   for what the app shows.
 - **Paths can join and leave a running session** (`add_path`, `remove_path`),
   so the session follows the machine's advertised addresses.
@@ -375,7 +376,11 @@ was idle for longer than the grace can still resume as soon as its path
 detaches. Memory stays bounded: a detached session holds at most its retransmit
 buffer (1024 records / 16 MiB) and is closed early when that fills, and one
 device keeps at most `max_detached_per_device` (4) detached sessions, the oldest
-reclaimed first. An evicted session's application loop is told to stop. A
+reclaimed first. Frames the application sends while the window is full wait
+in an overflow of 1024 frames / 8 MiB (`max_overflow_*`) and enter the window
+in order as acknowledgements free it, so a busy session keeps its grace; only
+past that cap is it closed. Every write on a path is bounded by the path
+timeout. An evicted session's application loop is told to stop. A
 resume with an unknown or wrong token is answered with the `session expired`
 reject and the client starts a fresh session.
 
@@ -680,10 +685,13 @@ last carried the session, or of the relay when the relay is the only way; a
 standby's trouble is never shown while another path carries the session.
 
 When the relay closes its socket with 1012 (`relay_restarting`): if another
-path carries the session nothing shows; if no path is usable and others are
-still dialing, the status is `degraded` with detail `relay_restarting`; if
-nothing else is left the transport closes with code 1012, reason
-`relay_restarting` and kind `relayRestarting`, and the client reconnects soon.
+path carries the session nothing shows. With a session and no usable path the
+transport stays open, `degraded` with detail `relay_restarting`, while the
+engine re-dials the relay in 0–3 s and resumes it. Before a session exists, if
+other paths are still dialing the status says the same; if nothing else is
+left the transport closes with code 1012, reason `relay_restarting` and kind
+`relayRestarting`, keeping the stored resume ticket, and the client reconnects
+soon.
 A browser cannot read the status of a refused WebSocket upgrade, so an HTTP 503
 `relay_restarting` is an ordinary failed socket there.
 
@@ -695,7 +703,7 @@ The running session follows the machine's advertised addresses: a machine-list
 refresh (`refresh()`, `refreshMachines`) writes the active machine's addresses
 when they change, and the transport then withdraws paths that are no longer
 advertised and adds and dials new ones of any kind. It does the same before
-every re-dial.
+every re-dial, and a fresh restart dials the current addresses.
 
 ## Threat model
 

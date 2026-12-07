@@ -5317,7 +5317,10 @@ subscribe replay ran, and any request in flight failed.
 
 - **Resume grace 120 s** (`SecureOptions::resume_grace`), counted from the session's last
   authenticated record as before. Memory stays bounded: one detached session holds at most its
-  retransmit buffer (1024 records / 16 MiB) and is closed early when that fills; a device holds
+  retransmit buffer (1024 records / 16 MiB) plus an overflow of 1024 frames / 8 MiB
+  (`max_overflow_*`) that drains in order as acknowledgements free the window, so a busy session
+  keeps its grace; only past that does it close. Every write on a path is bounded by the path
+  timeout, so a half-open socket cannot delay a session's release. A device holds
   at most four detached sessions (`max_detached_per_device`, oldest reclaimed first). An evicted
   session's application loop is told to stop. The session's command loop owns its end: it stops
   on close, wakes itself when the grace runs out while detached (no reconnect needed), applies
@@ -5332,8 +5335,10 @@ subscribe replay ran, and any request in flight failed.
   client reconnects on at once (ADR-092). An older client reads byte 5 as a generic rejection and
   drops its ticket, as before. Once a ticket was presented, any reject ends the session (revoked
   and unsupported keep their words; anything else is an expired session). An older daemon drops
-  the socket after reading the stale `Open`; a path that completes Noise and is closed before its
-  `Welcome` twice is treated the same way.
+  the socket after reading the stale `Open`; two such closes end the session the same way, but a
+  close counts only when that path's own `Open` carried the ticket, no other path carries the
+  session, and it is not a relay restart. Ticketless `Open`s that lose the first-connect race and
+  a flapping standby next to a working path therefore never end a session.
 - **Path timeouts by kind:** direct 1.5 s, Tailscale 3 s, relay 4 s (`path_timeout_ms` remains the
   floor for all three). A socket that closes still fails its path at once. A handshake in flight
   and a re-dial waiting for its socket are bounded by the 10 s establish timeout.
@@ -5368,9 +5373,11 @@ subscribe replay ran, and any request in flight failed.
   standby's trouble is never reported while another path carries the session.
 - **A restarting relay is not a failure.** A relay socket closed with 1012 (`relay_restarting`,
   ADR-089) is re-dialed after 0–3 s of jitter, not the backoff. If another path carries the
-  session nothing shows; if no path is usable and others are still dialing, the status is
-  `degraded` with detail `relay_restarting`; if nothing else is left the transport closes with
-  1012 / `relayRestarting` and the client reconnects soon. A native relay connector reports the
+  session nothing shows (the engine adds the `relay_restarting` detail only when no path is
+  active). With a session and no usable path, the transport stays open, `degraded` with detail
+  `relay_restarting`, and the re-dial resumes it. Before a session exists, if no other path is
+  still dialing, the transport closes with 1012 / `relayRestarting` and the client reconnects soon;
+  the stored resume ticket is kept, because the daemon still holds the session. A native relay connector reports the
   same with `RelayError::Restarting` (an HTTP 503 `relay_restarting` upgrade); a browser cannot see
   the upgrade's status, so there it is an ordinary failed socket.
 - **Socket events carry an identity.** Every socket gets an identity from one counter for the
@@ -5379,7 +5386,8 @@ subscribe replay ran, and any request in flight failed.
 - **Candidates follow the machine.** The running session reconciles its paths with the machine's
   advertised candidates whenever they change (`refresh()` and `refreshMachines` write the active
   machine's addresses) and on every re-dial: withdrawn paths leave the engine (`remove_path`), new
-  ones of any kind join it (`add_path`) and are dialed.
+  ones of any kind join it (`add_path`) and are dialed. A fresh restart dials the current
+  candidates too.
 
 Rejected: re-dialing before a session exists (the client's reconnect policy and status own the
 first connection, and the engine cannot tell an unpaired device from a slow one); a resume grace
