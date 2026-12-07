@@ -2,8 +2,8 @@ apiVersion: v2
 name: rein-connect
 description: Self-hosted rein relay (OIDC, pairing, presence and the opaque /relay WebSocket)
 type: application
-version: 2.2.0
-appVersion: "2.2.0"
+version: 2.3.0
+appVersion: "2.3.0"
 kubeVersion: ">=1.25.0-0"
 home: https://github.com/chark1es/rein
 sources:

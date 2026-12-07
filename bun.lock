@@ -7,7 +7,7 @@
     },
     "apps/desktop": {
       "name": "@rein/desktop",
-      "version": "2.2.0",
+      "version": "2.3.0",
       "dependencies": {
         "@tauri-apps/api": "2.12.4",
         "@tauri-apps/plugin-deep-link": "2.6.3",
@@ -20,7 +20,7 @@
     },
     "apps/mobile": {
       "name": "@rein/mobile",
-      "version": "2.2.0",
+      "version": "2.3.0",
       "dependencies": {
         "@tauri-apps/api": "2.12.4",
         "@tauri-apps/plugin-barcode-scanner": "2.5.3",
@@ -34,7 +34,7 @@
     },
     "apps/site": {
       "name": "@rein/site",
-      "version": "2.2.0",
+      "version": "2.3.0",
       "dependencies": {
         "@blobatar/react": "2.7.0",
         "@fontsource-variable/geist": "^5.3.0",
@@ -62,7 +62,7 @@
     },
     "apps/ui": {
       "name": "@rein/ui",
-      "version": "2.2.0",
+      "version": "2.3.0",
       "dependencies": {
         "@blobatar/react": "2.7.0",
         "@codemirror/commands": "^6.11.1",
@@ -123,7 +123,7 @@
     },
     "apps/web": {
       "name": "@rein/web",
-      "version": "2.2.0",
+      "version": "2.3.0",
     },
   },
   "packages": {

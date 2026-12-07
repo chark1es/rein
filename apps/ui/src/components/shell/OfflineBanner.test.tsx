@@ -28,6 +28,7 @@ vi.mock("@/lib/store/appStore", () => ({
   navigate: mock.navigate,
 }));
 
+import { APP_VERSION } from "@/lib/client/client";
 import { diagnoseConnection } from "@/lib/client/connectionStatus";
 import { clientProto, protoError } from "@/lib/client/errors";
 import { setLocalePreference } from "@/lib/i18n";
@@ -274,7 +275,7 @@ describe("connection banner (ADR-092)", () => {
     );
     expect(details.textContent).toContain("Reasonhost_unreachable");
     expect(details.textContent).toContain("Attempts3");
-    expect(details.textContent).toContain("App version2.2.0");
+    expect(details.textContent).toContain(`App version${APP_VERSION}`);
 
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Copy details" }));
