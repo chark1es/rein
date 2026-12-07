@@ -150,9 +150,7 @@ impl ConnectSignIn {
         // just started): ask rein-connect once.
         match tokio::time::timeout(SESSION_CHECK, self.client.me()).await {
             Ok(Ok(_)) | Err(_) => false,
-            Ok(Err(error)) => {
-                super::connect::refuses_session(&error) || self.client.is_refused()
-            }
+            Ok(Err(error)) => super::connect::refuses_session(&error) || self.client.is_refused(),
         }
     }
 
@@ -205,9 +203,8 @@ impl ConnectSignIn {
         // A session rein-connect refused (this computer was removed under
         // Devices, or its refresh token is dead) counts as signed out, so the
         // desktop's automatic run signs it in again.
-        let same_relay = |session: &super::Credentials| {
-            session.connect_url.trim_end_matches('/') == connect_url
-        };
+        let same_relay =
+            |session: &super::Credentials| session.connect_url.trim_end_matches('/') == connect_url;
         let same_account = |session: &super::Credentials| match request.expected_user_id.as_deref()
         {
             Some(expected) => session.user_id.is_empty() || session.user_id == expected,
@@ -291,22 +288,21 @@ impl ConnectSignIn {
                     .await
             }
         };
-        let (grant_id, summary) = started
-            .map_err(|error| {
-                tracing::warn!(%error, "could not start this computer's sign-in");
-                let failed = RelaySignIn {
-                    state: RelaySignInState::Failed,
-                    connect_url: connect_url.clone(),
-                    expires_at: None,
-                    error: Some(RelaySignInError::Unreachable),
-                };
-                self.set_progress(id, failed);
-                ProtoError::new(
-                    ProtoErrorCode::Internal,
-                    "rein-connect did not start the sign-in",
-                    "Check that rein-connect is reachable and try again",
-                )
-            })?;
+        let (grant_id, summary) = started.map_err(|error| {
+            tracing::warn!(%error, "could not start this computer's sign-in");
+            let failed = RelaySignIn {
+                state: RelaySignInState::Failed,
+                connect_url: connect_url.clone(),
+                expires_at: None,
+                error: Some(RelaySignInError::Unreachable),
+            };
+            self.set_progress(id, failed);
+            ProtoError::new(
+                ProtoErrorCode::Internal,
+                "rein-connect did not start the sign-in",
+                "Check that rein-connect is reachable and try again",
+            )
+        })?;
 
         let expires_at = chrono::Utc::now() + chrono::Duration::seconds(summary.expires_in.max(1));
         self.set_progress(
@@ -752,7 +748,10 @@ mod tests {
         signed_in(&fixture.dir, &server.uri(), "user-0");
         fixture.client.reload_credentials();
         let before = fixture.client.proof_public_key();
-        let refresh = Credentials::load(&fixture.dir).unwrap().unwrap().refresh_token;
+        let refresh = Credentials::load(&fixture.dir)
+            .unwrap()
+            .unwrap()
+            .refresh_token;
 
         fixture
             .service
@@ -778,7 +777,10 @@ mod tests {
         signed_in(&fixture.dir, &server.uri(), "user-0");
         fixture.client.reload_credentials();
         let before = fixture.client.proof_public_key();
-        let refresh = Credentials::load(&fixture.dir).unwrap().unwrap().refresh_token;
+        let refresh = Credentials::load(&fixture.dir)
+            .unwrap()
+            .unwrap()
+            .refresh_token;
 
         fixture
             .service
@@ -806,7 +808,10 @@ mod tests {
         signed_in(&fixture.dir, &server.uri(), "user-0");
         fixture.client.reload_credentials();
         let before = fixture.client.proof_public_key();
-        let refresh = Credentials::load(&fixture.dir).unwrap().unwrap().refresh_token;
+        let refresh = Credentials::load(&fixture.dir)
+            .unwrap()
+            .unwrap()
+            .refresh_token;
 
         fixture
             .service

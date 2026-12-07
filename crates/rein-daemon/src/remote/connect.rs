@@ -828,8 +828,10 @@ impl ConnectClient {
                         let staged = candidate.clone().map(|key| (key, self.proof_key.current()));
                         // One blocking task, so a cancel cannot split the key
                         // from the session it goes with.
-                        blocking(move || save_session_with_key(&dir, &credentials, key_path, staged))
-                            .await?;
+                        blocking(move || {
+                            save_session_with_key(&dir, &credentials, key_path, staged)
+                        })
+                        .await?;
                     }
                     if let Some(key) = candidate {
                         self.proof_key.adopt(key);
