@@ -86,6 +86,10 @@ pub(super) struct ForwardContext {
     pub(super) last_seq: Arc<AtomicU64>,
     /// Held for writing while a subscribe replay streams.
     pub(super) replay_gate: Arc<tokio::sync::RwLock<()>>,
+    /// Gains a permit for every item taken into the replay backlog, so a
+    /// test can wait for the forwarder without polling.
+    #[cfg(test)]
+    pub(super) backlog_taken: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 impl ForwardContext {
@@ -99,6 +103,8 @@ impl ForwardContext {
             notify: Arc::clone(&conn.notify),
             last_seq: Arc::clone(&conn.last_seq),
             replay_gate: Arc::clone(&conn.replay_gate),
+            #[cfg(test)]
+            backlog_taken: None,
         }
     }
 }
@@ -224,6 +230,10 @@ pub(super) async fn forward_loop<T, F>(
                     return;
                 }
                 backlog.push_back(item);
+                #[cfg(test)]
+                if let Some(taken) = &context.backlog_taken {
+                    taken.add_permits(1);
+                }
             }
         }
     }

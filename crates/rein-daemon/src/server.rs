@@ -4287,7 +4287,23 @@ mod tests {
         let (connection, mut rx) = replay_connection(&state, 256);
         // A broadcast far smaller than the live traffic during the replay.
         let (sender, subscription) = tokio::sync::broadcast::channel(8);
-        let forwarder = journal_forwarder(subscription, &connection);
+        let taken = Arc::new(tokio::sync::Semaphore::new(0));
+        let mut context = forward::ForwardContext::for_connection(&connection);
+        context.backlog_taken = Some(Arc::clone(&taken));
+        let forwarder = tokio::spawn(forward::forward_loop(
+            subscription,
+            context,
+            forward::ForwardConfig::JOURNAL,
+            |event: crate::journal::WireEvent, _last| {
+                Some(forward::ForwardFrame::durable(
+                    ServerFrame::Event {
+                        seq: event.seq,
+                        event: event.event,
+                    },
+                    event.seq,
+                ))
+            },
+        ));
 
         let gate = connection.replay_gate.write().await;
         let base = state.manager.journal_head().await.expect("head");
@@ -4302,22 +4318,25 @@ mod tests {
                     })
                     .expect("send");
             }
-            // The forwarder takes them off the channel even though it may not
-            // send them yet: the channel never fills, so nothing lags.
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while !sender.is_empty() {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("the forwarder stopped draining behind the replay");
+            // The forwarder takes all six off the channel into its backlog,
+            // although it may not send them yet: the channel never fills.
+            taken.acquire_many(6).await.expect("permits").forget();
         }
         assert!(rx.try_recv().is_err(), "a live row overtook the replay");
 
         drop(gate);
-        let last = base + 30;
-        let seqs = frames_through(&mut rx, last).await;
-        assert_eq!(seqs, ((base + 1)..=last).collect::<Vec<_>>());
+        let mut seqs = Vec::new();
+        while seqs.len() < 30 {
+            match rx.recv().await.expect("frame") {
+                Outbound::Text(text) => {
+                    if let Ok(ServerFrame::Event { seq, .. }) = serde_json::from_str(&text) {
+                        seqs.push(seq);
+                    }
+                }
+                Outbound::Binary(_) => {}
+            }
+        }
+        assert_eq!(seqs, ((base + 1)..=base + 30).collect::<Vec<_>>());
         assert!(!connection.overflowed.load(Ordering::Relaxed));
         forwarder.abort();
     }
