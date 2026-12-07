@@ -91,3 +91,28 @@ describe("sign-in callback under /app/", () => {
     expect(router.safeReturnTo("//evil.example/")).toBe("/");
   });
 });
+
+describe("a thread's address (Copy link)", () => {
+  it("is under the base in the hosted app", async () => {
+    vi.stubGlobal("window", { location: { origin: "https://relay.example" } });
+    const router = await routerAt("/app/");
+    expect(router.threadUrl("thr_1")).toBe("https://relay.example/app/t/thr_1");
+    expect(router.threadUrl("thr a/b")).toBe("https://relay.example/app/t/thr%20a%2Fb");
+  });
+
+  it("is at the root in a build served there", async () => {
+    vi.stubGlobal("window", { location: { origin: "http://localhost:1420" } });
+    const router = await routerAt("/");
+    expect(router.threadUrl("thr_1")).toBe("http://localhost:1420/t/thr_1");
+  });
+
+  it("reads back as the same thread", async () => {
+    vi.stubGlobal("window", { location: { origin: "https://relay.example" } });
+    const router = await routerAt("/app/");
+    const url = new URL(router.threadUrl("thr a/b"));
+    expect(router.parseRoute(router.stripBase(url.pathname))).toEqual({
+      kind: "thread",
+      threadId: "thr a/b",
+    });
+  });
+});

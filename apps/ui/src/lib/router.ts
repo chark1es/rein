@@ -73,6 +73,16 @@ export function withBase(path: string): string {
   return BASE ? `${BASE}${path === "/" ? "/" : path}` : path;
 }
 
+/**
+ * The address of a thread on this page's origin, under the serving base:
+ * what Copy link puts on the clipboard. `https://relay/app/t/<id>` in the
+ * hosted app, `<origin>/t/<id>` in a build served at the root.
+ */
+export function threadUrl(threadId: string): string {
+  const origin = typeof window === "undefined" ? "" : window.location.origin;
+  return `${origin}${withBase(routePath({ kind: "thread", threadId }))}`;
+}
+
 /** The route a browser sign-in returns through (ADR-011), before the base. */
 export const AUTH_CALLBACK_ROUTE = "/auth/callback";
 

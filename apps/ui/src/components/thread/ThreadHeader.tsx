@@ -46,6 +46,7 @@ import { absoluteDateTime } from "@/lib/format";
 import { formatRelativeTime } from "@/lib/i18n";
 import { isSettled, isWorking } from "@/lib/inbox";
 import { titleWithShortcut } from "@/lib/keybindings";
+import { threadUrl } from "@/lib/router";
 import {
   forkThread,
   interruptThread,
@@ -227,7 +228,7 @@ export function ThreadHeader({
           icon={<LinkIcon />}
           onSelect={() => {
             void navigator.clipboard
-              ?.writeText(`${window.location.origin}/t/${summary.thread_id}`)
+              ?.writeText(threadUrl(summary.thread_id))
               .then(() => pushToast({ title: t("header.menu.linkCopied"), variant: "success" }));
           }}
         >
