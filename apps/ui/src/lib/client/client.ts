@@ -552,6 +552,12 @@ const STABLE_CONNECTION_MS = 30_000;
 const IDLE_PROBE_MS = 10_000;
 /** No frame at all for this long and the socket is treated as dead. */
 const LIVENESS_DEAD_MS = 15_000;
+/**
+ * How often the shown latency is refreshed on a busy link, when the
+ * transport does not report its own round trip (`rtt_ms`). An idle link
+ * gets it from the liveness probe anyway.
+ */
+const LATENCY_REFRESH_MS = 15_000;
 /** How long a wake probe (foreground, network change) waits for an answer. */
 const WAKE_PROBE_MS = 3_000;
 /** A frame this recent proves the link alive; a wake needs no probe then. */
@@ -707,6 +713,12 @@ export class ReinClient {
   private lastInboundAt = 0;
   /** A liveness or wake probe is waiting for its answer. */
   private probing = false;
+  /** The latency refresh, running while liveness does. */
+  private latencyTimer: ReturnType<typeof setInterval> | null = null;
+  /** When the shown latency was last measured (ms). */
+  private latencyAt = 0;
+  /** The transport reports its own round trip, so no request is spent on it. */
+  private transportRtt = false;
   /** When the current socket finished its hello, for the backoff reset. */
   private onlineAt: number | null = null;
   /** Failed attempts before the current socket's hello; restored on a quick drop. */
@@ -1077,6 +1089,7 @@ export class ReinClient {
 
     this.socketOpen = false;
     this.transportDegraded = false;
+    this.transportRtt = false;
     this.receivedChunk = null;
     this.attemptStartedAt = Date.now();
     if (this.snapshot.nextRetryAt != null) this.patchSnapshot({ nextRetryAt: null });
@@ -1242,6 +1255,8 @@ export class ReinClient {
   /** Surfaces the active secure path (and its RTT) in the status bar. */
   private handleTransportStatus(status: TransportStatus): void {
     const active = status.active;
+    this.transportRtt = active?.rtt_ms != null;
+    if (this.transportRtt) this.latencyAt = Date.now();
     this.patchSnapshot({
       transport: active?.kind ?? "encrypted",
       latencyMs: active?.rtt_ms ?? null,
@@ -1773,6 +1788,7 @@ export class ReinClient {
     try {
       await this.request({ type: "list_hosts" }, { timeoutMs: 5_000 });
       const latencyMs = Date.now() - started;
+      this.latencyAt = Date.now();
       this.patchSnapshot({ latencyMs });
       return latencyMs;
     } catch {
@@ -1799,6 +1815,9 @@ export class ReinClient {
     // liveness has nothing to do until it reports online again, which
     // restarts it, or closes.
     if (this.transportDegraded) return;
+    if (!this.latencyTimer) {
+      this.latencyTimer = setInterval(() => this.refreshLatency(), LATENCY_REFRESH_MS);
+    }
     const idle = Date.now() - this.lastInboundAt;
     const delay =
       idle < IDLE_PROBE_MS
@@ -1842,9 +1861,21 @@ export class ReinClient {
     this.scheduleLiveness();
   }
 
+  /**
+   * Keeps the shown latency current on a link that is never idle (the idle
+   * probe measures it otherwise), unless the transport reports its own.
+   */
+  private refreshLatency(): void {
+    if (this.transportRtt || this.probing || !this.socketOpen || !this.handshaken) return;
+    if (Date.now() - this.latencyAt < LATENCY_REFRESH_MS - 1_000) return;
+    void this.measureLatency();
+  }
+
   private stopLiveness(): void {
     if (this.livenessTimer) clearTimeout(this.livenessTimer);
     this.livenessTimer = null;
+    if (this.latencyTimer) clearInterval(this.latencyTimer);
+    this.latencyTimer = null;
     this.livenessDueAt = null;
     this.probing = false;
   }
@@ -1873,6 +1904,7 @@ export class ReinClient {
       () => {
         if (this.transport !== transport) return;
         this.probing = false;
+        this.latencyAt = Date.now();
         this.patchSnapshot({ latencyMs: Date.now() - started });
       },
       (error: unknown) => {

@@ -2227,12 +2227,13 @@ describe("the newest evidence wins (ADR-092, council r2)", () => {
           detail: null,
           updated_at: "",
         });
-      expect(vi.getTimerCount()).toBe(1);
+      // Online: the liveness check and the latency refresh.
+      expect(vi.getTimerCount()).toBe(2);
       status("degraded");
       await vi.advanceTimersByTimeAsync(30_000);
       expect(vi.getTimerCount()).toBe(0);
       status("online");
-      expect(vi.getTimerCount()).toBe(1);
+      expect(vi.getTimerCount()).toBe(2);
       client.stop();
     } finally {
       vi.useRealTimers();
@@ -2262,6 +2263,66 @@ describe("an expired session (ADR-091 contract, council r2)", () => {
       expect(client.getSnapshot().status).toBe("online");
       // Back within the grace second, so nothing was ever shown.
       expect(client.getSnapshot().downSince).toBeNull();
+      client.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("the shown latency (council r2)", () => {
+  function probes(transport: FakeTransport | undefined): number {
+    return transport?.sent.filter((frame) => frame.body.type === "list_hosts").length ?? 0;
+  }
+
+  it("refreshes every 15 s on a busy link when the transport reports none", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, transports } = harness(() => new FakeTransport());
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      const first = transports[0];
+      // A frame every 2 s: never idle, so the liveness probe never runs.
+      for (let second = 2; second <= 16; second += 2) {
+        await vi.advanceTimersByTimeAsync(2_000);
+        first?.emit(second, approvalEvent(`a${second}`));
+      }
+      expect(probes(first)).toBe(1);
+      expect(client.getSnapshot().latencyMs).not.toBeNull();
+      client.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("spends no request on it when the transport reports its own round trip", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, transports } = harness(() => new FakeTransport());
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      const first = transports[0];
+      first?.handlers?.onTransportStatus?.({
+        session_id: "00",
+        state: "online",
+        active: {
+          kind: "direct",
+          endpoint: "ws://atlas",
+          state: "active",
+          rtt_ms: 12,
+          encrypted: true,
+        } as never,
+        candidates: [],
+        switched: false,
+        detail: null,
+        updated_at: "",
+      });
+      for (let second = 2; second <= 32; second += 2) {
+        await vi.advanceTimersByTimeAsync(2_000);
+        first?.emit(second, approvalEvent(`a${second}`));
+      }
+      expect(probes(first)).toBe(0);
+      expect(client.getSnapshot().latencyMs).toBe(12);
       client.stop();
     } finally {
       vi.useRealTimers();
