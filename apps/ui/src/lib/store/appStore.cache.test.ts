@@ -685,3 +685,23 @@ describe("identity edges (round 2)", () => {
     expect(app.getState().logs.t1).toBeUndefined();
   });
 });
+
+describe("switching computers (round 3)", () => {
+  it("never points the new computer's target at the old computer's threads", async () => {
+    const cache = new ThreadCache(memoryBackend());
+    const app = await boot(cache);
+    connect(ready());
+    await flush();
+    expect(Object.keys(app.getState().threads)).toEqual(["t1", "t3"]);
+
+    // The switch writes the new active computer before the restart saves.
+    fake.active.current = { machineId: "m_2" };
+    app.restartConnection();
+    await flush();
+
+    expect(await cache.loadTarget("machine:m_2")).toBeNull();
+    expect((await cache.loadTarget("machine:m_1"))?.hostKey).toBe("journal:jrn_a");
+    expect(app.getState().threads).toEqual({});
+    expect(app.getState().savedData).toBeNull();
+  });
+});

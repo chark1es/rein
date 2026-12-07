@@ -1196,6 +1196,12 @@ let cacheTargetKey: string | null = null;
 let liveHostKey: string | null = null;
 /** The rein-connect machine that daemon belongs to, when known. */
 let liveMachineId: string | null = null;
+/**
+ * The target the live connection was reached through, read when its hello
+ * named the host. Saves go under this one only: by the time a save runs the
+ * active computer may already be another one (a switch writes it first).
+ */
+let liveTarget: string | null = null;
 /** The forget epoch the live host was adopted in; a later forget stops its saves. */
 let liveEpoch = -1;
 /**
@@ -1245,6 +1251,7 @@ export function setThreadCacheForTests(cache: ThreadCache | null): void {
 
 function resetCacheSession(): void {
   liveHostKey = null;
+  liveTarget = null;
   noteLiveIdentity(null);
   liveMachineId = null;
   liveEpoch = -1;
@@ -1435,7 +1442,8 @@ function adoptLiveHost(info: ReadyInfo): void {
   // The target is read again now: a pairing whose handshake just finished
   // has a pin it did not have at boot.
   cacheTargetKey = cacheTarget();
-  noteLiveIdentity(hostKey === null ? null : { target: cacheTargetKey, hostKey });
+  liveTarget = cacheTargetKey;
+  noteLiveIdentity(hostKey === null ? null : { target: liveTarget, hostKey });
   liveMachineId = info.daemonMachineId ?? (activeMachineId() || null);
   liveEpoch = savedThreadsEpoch();
   // The list on screen is this connection's only once it sends one.
@@ -1519,9 +1527,10 @@ async function saveToCache(): Promise<void> {
   if (state.savedData !== null || state.lastSyncAt === null) return;
   const cursor = app.cursor();
   const pendingIds = new Set(state.pendingCreates.map((pending) => pending.tempId));
-  // Read now, not at boot: a pairing finished during this session points
-  // its new pin at this host from the first save.
-  const target = cacheTarget();
+  // The target this host was reached through, recorded at its hello (a
+  // pairing that finished before it already has its new pin). Never the one
+  // active now: a switch to another computer writes that before this runs.
+  const target = liveTarget;
   const writes: Array<Promise<void>> = [];
   if (state.threads !== savedThreadsRef || cursor.seq !== savedCursor) {
     savedThreadsRef = state.threads;
