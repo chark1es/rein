@@ -1,6 +1,13 @@
 import { describe, expect, it } from "bun:test";
 import { readFile } from "node:fs/promises";
-import { APP_BASE, hostedIndex, ICONS, manifest } from "./hosted";
+import {
+  APP_BASE,
+  hostedIndex,
+  ICONS,
+  manifest,
+  PREVIEW_LOADER_FILE,
+  previewLoader,
+} from "./hosted";
 
 const root = new URL("../../../", import.meta.url);
 
@@ -61,5 +68,23 @@ describe("hosted index.html", () => {
 
   it("refuses a page without a head", () => {
     expect(() => hostedIndex("<html></html>")).toThrow();
+  });
+});
+
+describe("preview loader", () => {
+  it("sits where the app and the relay expect it", async () => {
+    const ui = await readFile(new URL("apps/ui/src/features/preview/previewFrame.ts", root), "utf8");
+    expect(ui).toContain(`PREVIEW_LOADER_PATH = "/${PREVIEW_LOADER_FILE}"`);
+    const relay = await readFile(new URL("crates/rein-connect/src/web.rs", root), "utf8");
+    expect(relay).toContain(`APP_PREVIEW_LOADER: &str = "/app/${PREVIEW_LOADER_FILE}"`);
+  });
+
+  it("asks its parent for the document and writes only that", () => {
+    const html = previewLoader();
+    expect(html).toContain('parent.postMessage({ type: "rein:preview-loader" }, "*")');
+    expect(html).toContain("event.source !== parent");
+    expect(html).toContain('data.type !== "rein:preview-document"');
+    // No network, no storage: the page is the prepared document alone.
+    expect(html).not.toMatch(/fetch|localStorage|indexedDB|src=/);
   });
 });

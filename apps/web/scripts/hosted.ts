@@ -56,3 +56,34 @@ export function hostedIndex(html: string, base = APP_BASE): string {
   if (!withoutTheme.includes("</head>")) throw new Error("index.html has no </head>");
   return withoutTheme.replace(/\s*<\/head>/, `\n    ${headTags(base)}\n  </head>`);
 }
+
+/** Where the loader lives inside the build (PREVIEW_LOADER_PATH in apps/ui). */
+export const PREVIEW_LOADER_FILE = "preview-frame.html";
+
+/**
+ * The HTML preview's loader page. The relay serves it with the preview's
+ * policy and `sandbox allow-scripts` (crates/rein-connect/src/web.rs), so it
+ * runs on an opaque origin. It asks the parent app for the prepared document
+ * and writes it over itself; `document.open` drops this script's listener, so
+ * only the first document is ever written.
+ */
+export function previewLoader(): string {
+  return `<!doctype html>
+<meta charset="utf-8">
+<script>
+(function () {
+  var done = false;
+  addEventListener("message", function (event) {
+    if (done || event.source !== parent) return;
+    var data = event.data;
+    if (!data || data.type !== "rein:preview-document" || typeof data.html !== "string") return;
+    done = true;
+    document.open();
+    document.write(data.html);
+    document.close();
+  });
+  parent.postMessage({ type: "rein:preview-loader" }, "*");
+})();
+</script>
+`;
+}

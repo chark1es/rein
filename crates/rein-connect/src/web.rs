@@ -10,6 +10,15 @@
 //! that isn't a GET or HEAD gets the router's plain 404, so a client probing a
 //! relay for an endpoint it lacks sees the same answer with or without a web
 //! directory.
+//!
+//! The hosted web app lives at [`APP_PATH`] (ADR-098). It holds the browser's
+//! device keys and signs in to this relay, so a script injected there could
+//! act as the person's device. Every response under it carries a strict
+//! Content-Security-Policy, `Referrer-Policy: no-referrer` and
+//! `X-Content-Type-Options: nosniff`. The preview loader beside it
+//! ([`APP_PREVIEW_LOADER`]) renders workspace HTML instead, so it gets the
+//! preview's own policy and a CSP sandbox: an opaque origin with no access to
+//! the app's storage, even when it is opened on its own.
 
 use std::convert::Infallible;
 use std::future::Future;
@@ -17,10 +26,73 @@ use std::path::{Path, PathBuf};
 
 use axum::body::Body;
 use axum::extract::Request;
-use axum::http::{Method, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use tower::Service;
 use tower_http::services::{ServeDir, ServeFile};
+
+/// Where the hosted web app is served: `<web dir>/app/`.
+pub const APP_PATH: &str = "/app";
+
+/// The page the hosted app frames HTML previews in (`apps/web` writes it).
+pub const APP_PREVIEW_LOADER: &str = "/app/preview-frame.html";
+
+/// The hosted app's policy. Scripts and styles come from the relay's own
+/// origin (plus inline styles, which xterm, CodeMirror and toasts insert);
+/// `'wasm-unsafe-eval'` runs the Noise transport's WebAssembly. A browser
+/// reaches daemons only through relays, over `https:`/`wss:` (an `https:`
+/// page may not open `ws:`), and the sign-in form may name another relay.
+/// Images match the desktop shell's policy: the app's own, `data:` and `blob:`.
+pub const APP_CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; \
+style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; \
+font-src 'self' data:; connect-src 'self' https: wss:; frame-src 'self'; worker-src 'self'; \
+manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; \
+frame-ancestors 'none'";
+
+/// The preview loader's policy: the preview's own (`PREVIEW_CSP` in
+/// apps/ui/src/features/preview/htmlPreview.ts) plus a sandbox that keeps the
+/// page on an opaque origin, and framing only by the app.
+pub const APP_PREVIEW_CSP: &str = "sandbox allow-scripts; default-src 'none'; \
+img-src data: https:; media-src data: https:; object-src data:; \
+style-src 'unsafe-inline' https:; script-src 'unsafe-inline' https:; font-src data: https:; \
+connect-src https:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
+
+/// Whether `path` is the hosted app or something under it.
+pub fn is_app_path(path: &str) -> bool {
+    path == APP_PATH
+        || path
+            .strip_prefix(APP_PATH)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Adds the hosted app's security headers to a response for `path`.
+fn app_headers(path: &str, headers: &mut HeaderMap) {
+    if !is_app_path(path) {
+        return;
+    }
+    let csp = if path == APP_PREVIEW_LOADER {
+        APP_PREVIEW_CSP
+    } else {
+        APP_CSP
+    };
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(csp),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+}
+
+/// Whether `dir` holds the hosted web app (`app/index.html`).
+pub fn serves_app(dir: &Path) -> bool {
+    dir.join("app").join("index.html").is_file()
+}
 
 /// The service the router falls back to when a web directory is configured.
 pub fn service(
@@ -47,9 +119,14 @@ pub fn service(
             if api || !matches!(*request.method(), Method::GET | Method::HEAD) {
                 return Ok(StatusCode::NOT_FOUND.into_response());
             }
+            let path = path.to_owned();
             // ServeDir is always ready, so it is called without polling.
             match files.call(request).await {
-                Ok(response) => Ok(response.map(Body::new)),
+                Ok(response) => {
+                    let mut response = response.map(Body::new);
+                    app_headers(&path, response.headers_mut());
+                    Ok(response)
+                }
                 Err(never) => match never {},
             }
         }
@@ -181,6 +258,115 @@ mod tests {
             get(dir.path(), "/demo/../../etc/passwd").await.0,
             StatusCode::NOT_FOUND
         );
+    }
+
+    async fn headers(dir: &Path, path: &str) -> (StatusCode, HeaderMap) {
+        let app: Router = Router::new().fallback_service(service(dir));
+        let response = app
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        (response.status(), response.headers().clone())
+    }
+
+    fn app_site() -> tempfile::TempDir {
+        let dir = site();
+        let write = |path: &str, body: &[u8]| {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        };
+        write("app/index.html", b"app");
+        write("app/assets/index-abc.js", b"js");
+        write("app/assets/transport-abc.wasm", b"\0asm");
+        write("app/preview-frame.html", b"loader");
+        dir
+    }
+
+    #[tokio::test]
+    async fn the_hosted_app_reloads_on_its_own_routes() {
+        let dir = app_site();
+        for path in [
+            "/app/",
+            "/app/t/thr_1",
+            "/app/settings/hosts",
+            "/app/auth/callback",
+            "/app/hosts",
+        ] {
+            assert_eq!(
+                get(dir.path(), path).await,
+                (StatusCode::OK, "app".into()),
+                "{path}"
+            );
+        }
+        assert_eq!(
+            get(dir.path(), "/app/assets/index-abc.js").await,
+            (StatusCode::OK, "js".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn the_hosted_app_serves_webassembly_with_its_type() {
+        let dir = app_site();
+        let (status, headers) = headers(dir.path(), "/app/assets/transport-abc.wasm").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CONTENT_TYPE], "application/wasm");
+    }
+
+    #[tokio::test]
+    async fn the_hosted_app_carries_a_strict_policy() {
+        let dir = app_site();
+        for path in [
+            "/app/",
+            "/app/t/thr_1",
+            "/app/assets/index-abc.js",
+            "/app/nope.js",
+        ] {
+            let (_, headers) = headers(dir.path(), path).await;
+            assert_eq!(headers[header::CONTENT_SECURITY_POLICY], APP_CSP, "{path}");
+            assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
+            assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        }
+        for directive in [
+            "default-src 'self'",
+            "script-src 'self' 'wasm-unsafe-eval';",
+            "frame-ancestors 'none'",
+            "object-src 'none'",
+            "base-uri 'self'",
+        ] {
+            assert!(APP_CSP.contains(directive), "{directive}");
+        }
+        assert!(!APP_CSP.contains("'unsafe-eval'"));
+        assert!(!APP_CSP.contains("script-src 'self' 'unsafe-inline'"));
+    }
+
+    #[tokio::test]
+    async fn the_preview_loader_is_sandboxed_to_an_opaque_origin() {
+        let dir = app_site();
+        let (status, headers) = headers(dir.path(), APP_PREVIEW_LOADER).await;
+        assert_eq!(status, StatusCode::OK);
+        let csp = headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+        assert_eq!(csp, APP_PREVIEW_CSP);
+        assert!(csp.starts_with("sandbox allow-scripts;"));
+        assert!(!csp.contains("allow-same-origin"));
+        assert!(csp.contains("frame-ancestors 'self'"));
+    }
+
+    #[tokio::test]
+    async fn the_site_and_the_demo_keep_their_headers() {
+        let dir = app_site();
+        for path in ["/", "/demo/", "/demo/t/thr_g", "/application", "/apps/x"] {
+            let (_, headers) = headers(dir.path(), path).await;
+            assert!(
+                !headers.contains_key(header::CONTENT_SECURITY_POLICY),
+                "{path}"
+            );
+        }
+        assert!(is_app_path("/app"));
+        assert!(is_app_path("/app/x"));
+        assert!(!is_app_path("/application"));
+        assert!(serves_app(dir.path()));
+        assert!(!serves_app(site().path()));
     }
 
     #[tokio::test]

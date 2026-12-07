@@ -10,7 +10,7 @@
 import { spawnSync } from "node:child_process";
 import { cp, mkdir, readFile, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
-import { APP_BASE, hostedIndex, manifest } from "./hosted";
+import { APP_BASE, hostedIndex, manifest, PREVIEW_LOADER_FILE, previewLoader } from "./hosted";
 
 const ui = fileURLToPath(new URL("../../ui/", import.meta.url));
 const out = fileURLToPath(new URL("../dist/", import.meta.url));
@@ -30,6 +30,7 @@ if (result.status !== 0) process.exit(result.status ?? 1);
 
 await mkdir(`${out}icons`, { recursive: true });
 await cp(icons, `${out}icons`, { recursive: true });
+await writeFile(`${out}${PREVIEW_LOADER_FILE}`, previewLoader());
 await writeFile(`${out}manifest.webmanifest`, `${JSON.stringify(manifest(), null, 2)}\n`);
 const index = `${out}index.html`;
 await writeFile(index, hostedIndex(await readFile(index, "utf8")));

@@ -13,12 +13,14 @@ import { LoadingState } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
 import type { ThreadSummary } from "@/gen";
 import { formatNumber, i18n } from "@/lib/i18n";
+import { isHostedWeb } from "@/lib/platform/hosted";
 import { openExternalUrl } from "@/lib/platform/openExternal";
+import { withBase } from "@/lib/router";
 import { closePreview, collapsePreview, expandPreview, setPanelTab } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import { PREVIEW_SANDBOX, previewOpenRequest } from "./htmlPreview";
 import type { PreviewFailure as PreviewFailureKind } from "./loadPreview";
-import { type PreviewCapabilities, previewCapabilities } from "./previewFrame";
+import { PREVIEW_LOADER_PATH, type PreviewCapabilities, previewCapabilities } from "./previewFrame";
 import { useHtmlPreview } from "./useHtmlPreview";
 
 function fileName(path: string): string {
@@ -123,6 +125,9 @@ function NoticeReload({ onReload }: { onReload: (() => void) | undefined }) {
  * message never opens a link by itself: it only raises the inline bar, and the
  * user's click is what hands the URL to the system browser.
  */
+/** Counts loader documents so each one gets a fresh frame. */
+let loaderGeneration = 0;
+
 export function PreviewFrame({
   srcdoc,
   url,
@@ -146,6 +151,14 @@ export function PreviewFrame({
   const readyTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const frozen = useRef(false);
   const documentBytes = useMemo(() => new TextEncoder().encode(srcdoc).length, [srcdoc]);
+  // The hosted web app frames the document through its loader page, which it
+  // hands the document to once the loader asks (PREVIEW_LOADER_PATH).
+  const loader = !url && isHostedWeb() ? withBase(PREVIEW_LOADER_PATH) : null;
+  const latestDocument = useRef(srcdoc);
+  latestDocument.current = srcdoc;
+  // A new document needs a new loader page: the iframe's `src` stays the same.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a new document must remount the loader
+  const loaderKey = useMemo(() => ++loaderGeneration, [srcdoc]);
   // The shell knows whether this WebView can run the shell's scripts at
   // document start. Without that feature Wry injects them into the HTML with
   // CSP hashes, so the page's bridge can never run; that is a fact about the
@@ -187,6 +200,17 @@ export function PreviewFrame({
     const onMessage = (event: MessageEvent) => {
       if (event.source !== frame.current?.contentWindow) return;
       const data = event.data as { type?: unknown; token?: unknown; href?: unknown } | null;
+      if (data?.type === "rein:preview-loader") {
+        // The loader is opaque-origin like `srcdoc`; only the frame's own
+        // window gets the document, and it is the same one it would render.
+        if (isHostedWeb()) {
+          frame.current?.contentWindow?.postMessage(
+            { type: "rein:preview-document", html: latestDocument.current },
+            "*",
+          );
+        }
+        return;
+      }
       if (data?.token !== token) return;
       if (data.type === "rein:preview-ready") {
         ready.current = true;
@@ -253,11 +277,12 @@ export function PreviewFrame({
         </div>
       ) : (
         <iframe
+          key={loader ? loaderKey : "frame"}
           ref={frame}
           className="q-pv-frame"
           title={title}
           sandbox={PREVIEW_SANDBOX}
-          {...(url ? { src: url } : { srcDoc: srcdoc })}
+          {...(url ? { src: url } : loader ? { src: loader } : { srcDoc: srcdoc })}
           referrerPolicy="no-referrer"
           onLoad={onFrameLoad}
         />
