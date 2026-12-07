@@ -179,12 +179,6 @@ export type SecureTransportOptions = {
 };
 
 /**
- * Creates a factory that `ReinClient` calls once per reconnect attempt.
- *
- * The returned transport keeps its own socket set; session continuity comes
- * from the persisted identity and resume token, not from object identity.
- */
-/**
  * The factories whose `pairing` the decoder refused. A factory is made once
  * per page load and keeps its options for every reconnect, so this is how a
  * refused pairing stays refused until the page reloads, when the forgotten
@@ -192,6 +186,12 @@ export type SecureTransportOptions = {
  */
 const refusedPairings = new WeakSet<SecureTransportOptions>();
 
+/**
+ * Creates a factory that `ReinClient` calls once per reconnect attempt.
+ *
+ * The returned transport keeps its own socket set; session continuity comes
+ * from the persisted identity and resume token, not from object identity.
+ */
 export function createSecureTransportFactory(
   options: SecureTransportOptions = {},
 ): TransportFactory {
