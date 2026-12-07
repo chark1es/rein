@@ -983,12 +983,17 @@ export class SecureTransport implements Transport {
         kind: "relayError",
         message: event.error?.hint ?? event.error?.message ?? undefined,
       });
-      // The relay names a `conn_id` only when it refused this path's `open`
-      // (ADR-089: busy, conn_id in use, not allowed); it keeps no session, so
-      // fail the path now and let the engine re-dial it. Without one the error
-      // is informational (backpressure on a live session, a rate limit): the
-      // session layer retransmits whatever the relay dropped.
-      if (event.conn_id && event.conn_id === connId) {
+      // An error naming this path's `conn_id` means the relay refused its
+      // `open` (busy, conn_id in use, not allowed) or a frame on it (session
+      // gone or not this device's, ADR-089); either way the path can't carry
+      // the session, so fail it now and let the engine re-dial it. One
+      // exception: an older relay (2.1.x) also names the `conn_id` on
+      // `relay_backpressure` for a dropped DATA frame on a live session.
+      // Once a session exists that is informational, like an error without a
+      // `conn_id` (a rate limit): the session layer retransmits whatever the
+      // relay dropped, and dropping a working path would only add a re-dial.
+      const informational = this.established && code === "relay_backpressure";
+      if (event.conn_id && event.conn_id === connId && !informational) {
         this.pathLost(index, id, "relay refused the open");
       }
       return;

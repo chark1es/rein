@@ -924,6 +924,31 @@ describe("secure transport and the relay", () => {
     });
   });
 
+  it("keeps a live path through an older relay's backpressure that names its conn_id", async () => {
+    await withSockets(async () => {
+      const { frames } = start({
+        remote: remote([{ kind: "relay", endpoint: "relay" }], "test.old-relay-backpressure"),
+        mintRelayUrl: async () => "wss://relay.invalid/relay",
+      });
+      await waitFor(() => FakeSocket.instances.length === 1);
+      const socket = FakeSocket.instances[0] as FakeSocket;
+      socket.accept();
+      const core = cores[0] as FakeCore;
+      (core.callbacks.ticket as (token: string) => void)("22".repeat(32));
+      const connId = (JSON.parse(String(socket.sent[0])) as { conn_id: string }).conn_id;
+      // A 2.1.x relay scopes a dropped data frame's backpressure to the path.
+      socket.onmessage?.({
+        data: JSON.stringify({
+          type: "error",
+          conn_id: connId,
+          error: { code: "relay_backpressure", message: "slow" },
+        }),
+      });
+      expect(core.calls.some(([name]) => name === "path_closed")).toBe(false);
+      expect(frames).toEqual([]);
+    });
+  });
+
   for (const [reason, kind] of [
     ["signed_out", "relaySignedOut"],
     ["network", "relayUnreachable"],
@@ -1205,7 +1230,11 @@ describe("secure transport and the stored ticket", () => {
       // Not an `allPathsClosed` close: a fresh session in place, no ticket.
       expect(frames).toEqual([]);
       expect(cores[1]?.config.resumeToken).toBeUndefined();
-      expect(secrets.store.has("test.engine-first")).toBe(true);
+      // The refused ticket is gone from the stored session, not just unused.
+      const stored = JSON.parse(secrets.store.get("test.engine-first") ?? "{}") as {
+        resumeToken?: string | null;
+      };
+      expect(stored.resumeToken ?? null).toBeNull();
     });
   });
 });
