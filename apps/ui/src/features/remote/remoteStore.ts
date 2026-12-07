@@ -980,7 +980,10 @@ export async function refresh(): Promise<boolean> {
     const device =
       me.devices.find((candidate) => candidate.id === client.device.id) ?? client.device;
     const fresh = machineReadIsFresh(read);
-    if (fresh) noteMachines(machines);
+    if (fresh) {
+      noteMachines(machines);
+      refreshActiveAddresses(machines);
+    }
     patch({
       phase: "signed_in",
       user: me.user,

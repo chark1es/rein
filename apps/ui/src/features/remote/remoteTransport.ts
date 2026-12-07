@@ -1,7 +1,7 @@
 import { RelayMintError, remoteSessionKey, SecureTransport } from "@/lib/client/secure";
 import type { TransportFactory } from "@/lib/client/types";
 
-import { pathsFor, readActiveRemote } from "./active";
+import { onActiveRemoteChange, pathsFor, readActiveRemote } from "./active";
 import { mintRelayUrlFor } from "./session";
 import { machineAdmitted, noteMachineRefused } from "./switchGate";
 
@@ -28,6 +28,12 @@ export function createRemoteTransportFactory(): TransportFactory {
               const current = readActiveRemote();
               return current?.machineId === active.machineId ? pathsFor(current) : null;
             },
+            // A machine-list refresh that changes this machine's addresses
+            // reaches the running session at once (`refreshActiveAddresses`).
+            watchPaths: (listener) =>
+              onActiveRemoteChange((current) => {
+                if (current?.machineId === active.machineId) listener();
+              }),
           }
         : null,
       // A machine switched off for the account is never dialed, not even on

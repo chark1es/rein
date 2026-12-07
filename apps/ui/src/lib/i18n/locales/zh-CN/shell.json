@@ -270,6 +270,10 @@
       "message": "无法连接到 rein-connect。",
       "hint": "请检查这台设备的网络连接。rein 会持续重试。"
     },
+    "relayRestarting": {
+      "message": "rein-connect 正在重启。",
+      "hint": "rein 会在几秒内重新连接。"
+    },
     "sessionExpired": {
       "message": "这台电脑上的会话已不存在。",
       "hint": "rein 会立即开始一个新会话。"

@@ -67,6 +67,7 @@ vi.mock("@/gen/transport-wasm/rein_transport_wasm", () => ({
     const on = (name: string) => (callback: (...args: never[]) => void) => {
       core.callbacks[name] = callback;
     };
+    let pathCount = core.config.paths?.length ?? 0;
     return {
       status_json: () => "{}",
       send: record("send"),
@@ -75,6 +76,13 @@ vi.mock("@/gen/transport-wasm/rein_transport_wasm", () => ({
       path_closed: record("path_closed"),
       receive: record("receive"),
       redial_now: record("redial_now"),
+      remove_path: record("remove_path"),
+      path_restarting: record("path_restarting"),
+      add_path: (kind: string, endpoint: string) => {
+        core.calls.push(["add_path", kind, endpoint]);
+        pathCount += 1;
+        return pathCount - 1;
+      },
       on_packet: on("packet"),
       on_frame: on("frame"),
       on_status: on("status"),
@@ -579,19 +587,115 @@ describe("secure transport while every path is down", () => {
     });
   });
 
-  it("re-dials a direct path at the address the machine advertises now", async () => {
+  it("follows the machine's advertised paths: withdraws stale ones and adds new kinds", async () => {
     await withSockets(async () => {
-      let latest = [{ kind: "direct" as const, endpoint: "ws://192.168.1.20:47810/secure" }];
+      let latest: Array<{ kind: "direct" | "tailscale" | "relay"; endpoint: string }> = [
+        { kind: "direct", endpoint: "ws://192.168.1.20:47810/secure" },
+      ];
+      const listeners = new Set<() => void>();
       start({
-        remote: remote(latest, "test.latest", () => latest),
+        remote: {
+          ...remote(latest, "test.latest", () => latest),
+          watchPaths: (listener) => {
+            listeners.add(listener);
+            return () => listeners.delete(listener);
+          },
+        },
       });
       await waitFor(() => FakeSocket.instances.length === 1);
       const core = cores[0] as FakeCore;
       (core.callbacks.ticket as (token: string) => void)("22".repeat(32));
-      latest = [{ kind: "direct", endpoint: "ws://192.168.1.77:47810/secure" }];
+      const lan = FakeSocket.instances[0] as FakeSocket;
+      lan.accept();
+
+      // The LAN address is withdrawn and a Tailscale address appears.
+      latest = [{ kind: "tailscale", endpoint: "ws://100.64.0.9:47810/secure" }];
+      for (const listener of listeners) listener();
+      expect(core.calls).toContainEqual(["remove_path", 0, expect.any(Number)]);
+      expect(core.calls).toContainEqual(["add_path", "tailscale", "ws://100.64.0.9:47810/secure"]);
+      expect(lan.readyState).toBe(FakeSocket.CLOSED);
+      expect(FakeSocket.opened).toEqual([
+        "ws://192.168.1.20:47810/secure",
+        "ws://100.64.0.9:47810/secure",
+      ]);
+
+      // A re-dial of the withdrawn path does nothing.
       (core.callbacks.redial as (index: number) => void)(0);
+      await flush();
+      expect(FakeSocket.instances).toHaveLength(2);
+    });
+  });
+
+  it("opens the LAN path at once while the relay URL is still being minted", async () => {
+    await withSockets(async () => {
+      start({
+        remote: remote(
+          [
+            { kind: "direct", endpoint: "ws://192.168.1.20:47810/secure" },
+            { kind: "relay", endpoint: "relay" },
+          ],
+          "test.slow-mint",
+        ),
+        // A token refresh that never answers.
+        mintRelayUrl: () => new Promise<string | null>(() => undefined),
+      });
+      await waitFor(() => FakeSocket.instances.length === 1);
+      expect(FakeSocket.opened).toEqual(["ws://192.168.1.20:47810/secure"]);
+    });
+  });
+
+  it("keeps a failed relay mint eligible for a later re-dial", async () => {
+    await withSockets(async () => {
+      let mints = 0;
+      start({
+        remote: remote(
+          [
+            { kind: "direct", endpoint: "ws://192.168.1.20:47810/secure" },
+            { kind: "relay", endpoint: "relay" },
+          ],
+          "test.mint-retry",
+        ),
+        mintRelayUrl: async () => {
+          mints += 1;
+          if (mints === 1) throw new RelayMintError("network");
+          return "wss://relay.invalid/relay";
+        },
+      });
+      await waitFor(() => cores.length === 1 && mints === 1);
+      await flush();
+      const core = cores[0] as FakeCore;
+      expect(core.calls).toContainEqual(["path_closed", 1, expect.any(String), expect.any(Number)]);
+      (core.callbacks.ticket as (token: string) => void)("22".repeat(32));
+      (core.callbacks.redial as (index: number) => void)(1);
+      await waitFor(() => FakeSocket.opened.includes("wss://relay.invalid/relay"));
+    });
+  });
+
+  it("ignores a late close from a socket a fresh restart replaced", async () => {
+    await withSockets(async () => {
+      secrets.store.set(
+        "test.late-close",
+        JSON.stringify({ sessionId: "33".repeat(16), resumeToken: "44".repeat(32) }),
+      );
+      const { frames } = start({
+        remote: remote(
+          [{ kind: "direct", endpoint: "ws://192.168.1.20:47810/secure" }],
+          "test.late-close",
+        ),
+      });
+      await waitFor(() => FakeSocket.instances.length === 1);
+      const refused = FakeSocket.instances[0] as FakeSocket;
+      const first = cores[0] as FakeCore;
+      (first.callbacks.closed as (reason: string) => void)("session expired");
       await waitFor(() => FakeSocket.instances.length === 2);
-      expect(FakeSocket.opened[1]).toBe("ws://192.168.1.77:47810/secure");
+      const second = cores[1] as FakeCore;
+
+      // The refused socket's close arrives after the replacement exists.
+      refused.onclose?.({ reason: "" });
+      expect(second.calls.filter(([name]) => name === "path_closed")).toEqual([]);
+      expect(frames).toEqual([]);
+      (FakeSocket.instances[1] as FakeSocket).accept();
+      expect(second.calls.filter(([name]) => name === "path_open")).toHaveLength(1);
     });
   });
 
@@ -776,4 +880,166 @@ describe("secure transport and the relay", () => {
       });
     });
   }
+});
+
+describe("secure transport failures that name a reason", () => {
+  it("does not report a standby relay's trouble while another path carries the session", async () => {
+    await withSockets(async () => {
+      const { errors, frames } = start({
+        remote: remote(
+          [
+            { kind: "direct", endpoint: "ws://192.168.1.20:47810/secure" },
+            { kind: "relay", endpoint: "relay" },
+          ],
+          "test.standby",
+        ),
+        mintRelayUrl: async () => "wss://relay.invalid/relay",
+      });
+      await waitFor(() => FakeSocket.instances.length === 2);
+      const core = cores[0] as FakeCore;
+      (core.callbacks.ticket as (token: string) => void)("22".repeat(32));
+      (core.callbacks.status as (json: string) => void)(
+        JSON.stringify({
+          session_id: "11".repeat(16),
+          state: "online",
+          active: { kind: "direct", endpoint: "ws://192.168.1.20:47810/secure" },
+          candidates: [],
+          detail: null,
+        }),
+      );
+      const relay = FakeSocket.instances.find((socket) => socket.url.startsWith("wss:"));
+      relay?.accept();
+      relay?.onmessage?.({
+        data: JSON.stringify({ type: "error", error: { code: "daemon_offline", message: "x" } }),
+      });
+      expect(errors.some((error) => error.kind === "relayHostOffline")).toBe(false);
+
+      // Later the LAN path dies too: the outage is not the relay's to explain.
+      (core.callbacks.status as (json: string) => void)(status("offline"));
+      await flush();
+      expect(frames).toHaveLength(1);
+      expect(frames[0]?.error?.kind).toBe("noSecurePath");
+    });
+  });
+
+  it("forgets a relay failure once the relay accepts a socket again", async () => {
+    await withSockets(async () => {
+      let mints = 0;
+      const { frames } = start({
+        remote: remote([{ kind: "relay", endpoint: "relay" }], "test.clear"),
+        mintRelayUrl: async () => {
+          mints += 1;
+          return `wss://relay.invalid/relay?${mints}`;
+        },
+      });
+      await waitFor(() => FakeSocket.instances.length === 1);
+      const core = cores[0] as FakeCore;
+      const first = FakeSocket.instances[0] as FakeSocket;
+      first.accept();
+      (core.callbacks.ticket as (token: string) => void)("22".repeat(32));
+      first.onmessage?.({
+        data: JSON.stringify({ type: "error", error: { code: "daemon_offline", message: "x" } }),
+      });
+      (core.callbacks.redial as (index: number) => void)(0);
+      await waitFor(() => FakeSocket.instances.length === 2);
+      (FakeSocket.instances[1] as FakeSocket).accept();
+      (core.callbacks.status as (json: string) => void)(status("offline", "grace"));
+      await flush();
+      expect(frames[0]?.error?.kind).toBe("noSecurePath");
+    });
+  });
+});
+
+describe("secure transport when the relay restarts", () => {
+  const restart = (socket: FakeSocket) =>
+    (socket.onclose as unknown as (event: { code: number; reason: string }) => void)({
+      code: 1012,
+      reason: "relay_restarting",
+    });
+
+  it("closes with 1012 / relayRestarting when the relay was the only way", async () => {
+    await withSockets(async () => {
+      const { frames } = start({
+        remote: remote([{ kind: "relay", endpoint: "relay" }], "test.restart-only"),
+        mintRelayUrl: async () => "wss://relay.invalid/relay",
+      });
+      await waitFor(() => FakeSocket.instances.length === 1);
+      const socket = FakeSocket.instances[0] as FakeSocket;
+      socket.accept();
+      const core = cores[0] as FakeCore;
+      (core.callbacks.ticket as (token: string) => void)("22".repeat(32));
+      restart(socket);
+      expect(core.calls.some(([name]) => name === "path_restarting")).toBe(true);
+      expect(frames).toHaveLength(1);
+      expect(frames[0]?.code).toBe(1012);
+      expect(frames[0]?.reason).toBe("relay_restarting");
+      expect(frames[0]?.error?.kind).toBe("relayRestarting");
+    });
+  });
+
+  it("stays open, degraded with relay_restarting, while another path is still being dialed", async () => {
+    await withSockets(async () => {
+      const statuses: Array<{ state: string; detail: string | null }> = [];
+      const transport = createSecureTransportFactory({
+        remote: remote(
+          [
+            { kind: "direct", endpoint: "ws://192.168.1.20:47810/secure" },
+            { kind: "relay", endpoint: "relay" },
+          ],
+          "test.restart-degraded",
+        ),
+        mintRelayUrl: async () => "wss://relay.invalid/relay",
+      })({ url: "ws://daemon.test:47800/secure", token: null, attempt: 0 });
+      const frames: CloseFrame[] = [];
+      transport.connect({
+        onOpen: () => undefined,
+        onMessage: () => undefined,
+        onClose: (frame) => frames.push(frame),
+        onError: () => undefined,
+        onTransportStatus: (next) => statuses.push({ state: next.state, detail: next.detail }),
+      });
+      await waitFor(() => FakeSocket.instances.length === 2);
+      const core = cores[0] as FakeCore;
+      (core.callbacks.ticket as (token: string) => void)("22".repeat(32));
+      (core.callbacks.status as (json: string) => void)(status("degraded", "all paths failed"));
+      const relay = FakeSocket.instances.find((socket) => socket.url.startsWith("wss:"));
+      relay?.accept();
+      restart(relay as FakeSocket);
+      await flush();
+      expect(frames).toEqual([]);
+      expect(statuses.at(-1)).toEqual({ state: "degraded", detail: "relay_restarting" });
+    });
+  });
+
+  it("shows nothing while another path carries the session", async () => {
+    await withSockets(async () => {
+      const { frames } = start({
+        remote: remote(
+          [
+            { kind: "direct", endpoint: "ws://192.168.1.20:47810/secure" },
+            { kind: "relay", endpoint: "relay" },
+          ],
+          "test.restart-standby",
+        ),
+        mintRelayUrl: async () => "wss://relay.invalid/relay",
+      });
+      await waitFor(() => FakeSocket.instances.length === 2);
+      const core = cores[0] as FakeCore;
+      (core.callbacks.ticket as (token: string) => void)("22".repeat(32));
+      (core.callbacks.status as (json: string) => void)(
+        JSON.stringify({
+          session_id: "11".repeat(16),
+          state: "online",
+          active: { kind: "direct", endpoint: "ws://192.168.1.20:47810/secure" },
+          candidates: [],
+          detail: null,
+        }),
+      );
+      const relay = FakeSocket.instances.find((socket) => socket.url.startsWith("wss:"));
+      relay?.accept();
+      restart(relay as FakeSocket);
+      expect(frames).toEqual([]);
+      expect(core.calls.some(([name]) => name === "path_restarting")).toBe(true);
+    });
+  });
 });
