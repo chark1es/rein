@@ -6105,10 +6105,20 @@ computer that already holds a session on the same rein-connect for the same acco
 `already_signed_in`; one signed in to another relay or another account answers
 `signed_in_elsewhere { connect_url, conflict: different_relay | different_account }` and starts
 nothing. Only `replace: true`, from the person's "Use this account" button, signs it in again.
-Switching accounts on the same relay first gives the daemon a new connect proof key, because the old
-key belongs to the old account there and would be refused (`device_key_claimed`). The old account
-keeps a stale computer until someone removes it; we do not sign the old session out first, so a
-failed switch leaves the computer where it was as far as possible.
+Switching accounts on the same relay registers the grant with a new connect proof key, because the
+old key belongs to the old account there and would be refused (`device_key_claimed`). The new key is
+held in memory only, and reaches the disk in one step with the approved session (key first, then the
+session; the old key goes back if the session cannot be written). A switch whose start fails, whose
+grant is never approved, or that is cancelled or replaced leaves the old key and session exactly as
+they were. The old account keeps a stale computer until someone removes it; we do not sign the old
+session out first.
+
+**A dead session is not a session.** A stored session that rein-connect refuses (this computer was
+removed under Devices, or its refresh token died) counts as signed out: the relay link reports
+`signed_out`, or, while the link has not got that far (a daemon that just started), a quick `/v1/me`
+check gets `invalid_grant` or `device_revoked`. Then a plain start signs the computer in again with
+its key (a revoked key is replaced on start, as for `reind login`), so the desktop's automatic run
+brings it back. A check that fails for any other reason (the network) keeps the session.
 
 **The app.** It runs once per app start, sign-in or new connection to the local daemon (a daemon
 that could not be asked is tried again when that connection is next ready), and again only when

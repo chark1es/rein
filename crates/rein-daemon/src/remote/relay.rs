@@ -856,7 +856,7 @@ impl RelayDialer {
         self.generation.subscribe()
     }
 
-    fn set_status(&self, status: RelayLinkStatus) {
+    pub(super) fn set_status(&self, status: RelayLinkStatus) {
         self.status.send_replace(status);
     }
 
