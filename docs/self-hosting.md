@@ -292,8 +292,8 @@ to the relay that serves it with the same OIDC flow as the apps and lists the ac
 computers; a tap connects one through the relay. It signs in only to that relay: it has no
 relay chooser, and a link for another relay tells the person to open that relay's own `/app/`.
 Each relay that should offer the web app serves its own. It can't use a `reind pair --direct`
-link that offers only a `ws://` address, which a page on `https:` may not open; computers
-reach it through rein-connect. To enable it:
+link that offers a `ws://` address, loopback included, which its policy (`connect-src 'self'
+wss:`) blocks; computers reach it through rein-connect. To enable it:
 
 1. Serve it as above (the `site` image below already includes it at `/app/`).
 2. Register `<relay URL>/app/auth/callback` with the identity provider, once for

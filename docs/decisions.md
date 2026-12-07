@@ -6385,13 +6385,15 @@ internals. Then:
   this account, links to the website's downloads (`/#download`), and keeps **Add a computer** for a
   code (ADR-083). With ADR-097, a signed-in browser lists the account's computers and a tap
   connects one.
-- **No direct pairing a page can't open.** A stock `reind pair --direct` link is a bare host and
-  port, which the transport dials as `ws://`. From `https:` that is mixed content, blocked before
-  it dials, and a direct pairing has no relay to fall back on. The one gate for direct links
-  (`readDirectLink`) refuses a `ws://` endpoint to a host other than loopback there, before any
-  state changes (the stored pairing and the computer in use stay as they were), and says to sign
-  that computer in to rein-connect instead. `wss://`, loopback and a hosted page on plain `http:`
-  still go through. The hosted app never shows `reind pair --direct`.
+- **No direct pairing the app can't open.** A stock `reind pair --direct` link is a bare host and
+  port, which the transport dials as `ws://`. The app's policy allows `'self'` and `wss:` only
+  (below), so every `ws://` socket is blocked before it dials, loopback included and whatever the
+  page's own scheme, and a direct pairing has no relay to fall back on. The hosted app has no
+  daemon on this computer to reach over loopback either. So the one gate for direct links
+  (`readDirectLink`) refuses every `ws://` endpoint in the hosted app, before any state changes
+  (the stored pairing and the computer in use stay as they were), and says to sign that computer
+  in to rein-connect instead. Only `wss://` goes through. The hosted app never shows
+  `reind pair --direct`.
 - **Copy that speaks to a browser.** Add a computer offers no scanning, calls the device "this
   browser", and its empty list says computers signed in to this account appear by themselves,
   with a link to the downloads, instead of `reind login`.
@@ -6460,8 +6462,9 @@ object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'
 
 Inline styles stay allowed because xterm, CodeMirror and the toaster insert `<style>`; scripts
 never are. The app talks only to the relay that served it, so `connect-src` is `'self'`, plus
-`wss:` for the relay socket connect mints and `wss://` direct paths a computer advertises (`ws:`
-is useless from an `https:` page). Images match the desktop shell's policy.
+`wss:` for the relay socket connect mints and `wss://` direct paths a computer advertises. `ws:`
+stays out, loopback included: the hosted app has no local daemon, and the direct-link gate refuses
+`ws://` before anything changes. Images match the desktop shell's policy.
 
 The demo's policy is the sandbox above plus the app's, with `connect-src 'self'` (it talks to
 nothing) and `frame-ancestors 'self'` (the landing page frames it). The website's (`/`,

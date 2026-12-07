@@ -84,7 +84,7 @@
       "daemonLinkDevOnly": "Los enlaces de daemon solo funcionan en compilaciones de depuración. Usa rein-connect o un enlace de reind pair --direct.",
       "signInForCode": "Inicia sesión en rein-connect arriba para usar un código.",
       "badDirectLink": "Este enlace de vinculación está incompleto o dañado. Vuelve a ejecutar reind pair --direct en el ordenador y escanea o copia el enlace nuevo.",
-      "directLinkInsecure": "Una página en https no puede abrir este enlace: apunta a la dirección local del ordenador sin cifrar (ws://). Inicia sesión en rein-connect en ese ordenador con esta cuenta y aparecerá aquí por sí solo.",
+      "directLinkInsecure": "La aplicación web no puede abrir este enlace: se conecta directamente al ordenador sin cifrar (ws://), y la aplicación web solo abre conexiones cifradas. Inicia sesión en rein-connect en ese ordenador con esta cuenta y aparecerá aquí por sí solo.",
       "badDirectLinkHosted": "Este enlace de vinculación está incompleto o dañado. Inicia sesión en rein-connect en el ordenador con esta cuenta y aparecerá aquí por sí solo.",
       "daemonLinkHosted": "Los enlaces de daemon solo funcionan en compilaciones de depuración. Inicia sesión en rein-connect en el ordenador con esta cuenta."
     },

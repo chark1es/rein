@@ -83,7 +83,7 @@
       "daemonLinkDevOnly": "Daemon links work only in debug builds. Use rein-connect or a link from reind pair --direct.",
       "signInForCode": "Sign in to rein-connect above to use a code.",
       "badDirectLink": "This pairing link is incomplete or damaged. Run reind pair --direct on the computer again and scan or copy the new link.",
-      "directLinkInsecure": "A browser page on https can't open this link: it points at the computer's local address without encryption (ws://). Sign that computer in to rein-connect with this account instead, and it shows up here by itself.",
+      "directLinkInsecure": "The web app can't open this link: it reaches the computer directly without encryption (ws://), and the web app only opens encrypted connections. Sign that computer in to rein-connect with this account instead, and it shows up here by itself.",
       "badDirectLinkHosted": "This pairing link is incomplete or damaged. Sign the computer in to rein-connect with this account instead, and it shows up here by itself.",
       "daemonLinkHosted": "Daemon links work only in debug builds. Sign the computer in to rein-connect with this account instead."
     },

@@ -82,7 +82,7 @@
       "daemonLinkDevOnly": "守护进程链接仅适用于调试构建。请使用 rein-connect 或 reind pair --direct 生成的链接。",
       "signInForCode": "请先在上方登录 rein-connect，再使用配对码。",
       "badDirectLink": "该配对链接不完整或已损坏。请在电脑上重新运行 reind pair --direct，然后扫描或复制新的链接。",
-      "directLinkInsecure": "https 网页无法打开此链接：它指向电脑上未加密的本地地址（ws://）。请改为用此账户让那台电脑登录 rein-connect，它会自动出现在这里。",
+      "directLinkInsecure": "网页版无法打开此链接：它以未加密的方式（ws://）直接连接电脑，而网页版只打开加密连接。请改为用此账户让那台电脑登录 rein-connect，它会自动出现在这里。",
       "badDirectLinkHosted": "该配对链接不完整或已损坏。请改为用此账户让这台电脑登录 rein-connect，它会自动出现在这里。",
       "daemonLinkHosted": "守护进程链接仅在调试版本中可用。请改为用此账户让这台电脑登录 rein-connect。"
     },

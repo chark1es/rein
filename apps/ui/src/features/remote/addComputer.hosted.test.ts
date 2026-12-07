@@ -65,18 +65,23 @@ afterEach(() => {
 });
 
 describe("a direct pairing link in the hosted web app (ADR-098)", () => {
-  it("is refused on https before anything is stored or replaced", async () => {
+  it("is refused for any plain socket, loopback included, before anything is stored or replaced", async () => {
     vi.stubEnv("VITE_REIN_WEB_HOSTED", "1");
-    servedFrom("https://relay.example");
-    for (const endpoint of [
-      "192.168.1.24:47800",
-      "ws://atlas.tail1234.ts.net:47800",
-      "http://100.64.0.7:47800",
-    ]) {
-      calls.endpoint = endpoint;
-      await expect(adoptDirectPairing(DIRECT)).rejects.toThrow(
-        i18n.t("pairing:add.errors.directLinkInsecure"),
-      );
+    for (const origin of ["https://relay.example", "http://relay.example"]) {
+      servedFrom(origin);
+      for (const endpoint of [
+        "192.168.1.24:47800",
+        "ws://atlas.tail1234.ts.net:47800",
+        "http://100.64.0.7:47800",
+        "127.0.0.1:47800",
+        "localhost:47800",
+        "ws://[::1]:47800",
+      ]) {
+        calls.endpoint = endpoint;
+        await expect(adoptDirectPairing(DIRECT)).rejects.toThrow(
+          i18n.t("pairing:add.errors.directLinkInsecure"),
+        );
+      }
     }
     expect(calls.forgetSavedTarget).not.toHaveBeenCalled();
     expect(calls.setSecret).not.toHaveBeenCalled();
@@ -84,17 +89,12 @@ describe("a direct pairing link in the hosted web app (ADR-098)", () => {
     expect(i18n.t("pairing:add.errors.directLinkInsecure")).not.toContain("reind pair");
   });
 
-  it("is taken when the browser can open it: wss, loopback, or a hosted page on http", async () => {
+  it("is taken over wss, the one socket the relay's policy allows", async () => {
     vi.stubEnv("VITE_REIN_WEB_HOSTED", "1");
     servedFrom("https://relay.example");
-    for (const endpoint of ["wss://atlas.example:47800", "127.0.0.1:47800", "localhost:47800"]) {
-      calls.endpoint = endpoint;
-      await adoptDirectPairing(DIRECT);
-    }
-    servedFrom("http://relay.example");
-    calls.endpoint = "192.168.1.24:47800";
+    calls.endpoint = "wss://atlas.example:47800";
     await adoptDirectPairing(DIRECT);
-    expect(calls.setSecret).toHaveBeenCalledTimes(4);
+    expect(calls.setSecret).toHaveBeenCalledTimes(1);
   });
 
   it("is unchanged on the desktop and phone builds", async () => {

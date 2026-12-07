@@ -12,8 +12,10 @@
  *   relay's own web app;
  * - there is no daemon on this computer to start, update or sign in;
  * - the browser's own shortcuts win, so a few bindings move (keybindings);
- * - a page on https can't open a plain `ws://` socket to another computer,
- *   so a direct LAN/Tailscale pairing link that only offers one is refused.
+ * - the relay's policy lets the app open only `wss:` sockets (and its own
+ *   origin), so a direct LAN/Tailscale pairing link that offers a plain
+ *   `ws://` socket, loopback included, is refused: there is no daemon on
+ *   this computer to dial, and the policy would block the socket anyway.
  */
 import { tauriInternals } from "./tauri";
 
@@ -48,28 +50,20 @@ export function otherRelayApp(relayUrl: string | null | undefined): string | nul
   return new URL(import.meta.env.BASE_URL ?? "/", url.origin).toString();
 }
 
-/** Whether `hostname` (as `URL.hostname` gives it) is this computer. */
-export function isLoopbackHost(hostname: string): boolean {
-  const host = hostname.toLowerCase().replace(/\.$/, "");
-  if (host === "localhost" || host.endsWith(".localhost")) return true;
-  if (host === "[::1]") return true;
-  return /^127(?:\.\d{1,3}){3}$/.test(host);
-}
-
 /**
- * Whether the hosted app, served over https, could never open `socketUrl`:
- * a plain `ws://` socket to another computer is mixed content, which the
- * browser blocks before it dials. Loopback is the browser's one exception.
- * False for every other build and for a hosted page on plain http.
+ * Whether the hosted app could never open `socketUrl`. The relay serves it
+ * with `connect-src 'self' wss:` (ADR-098), so every plain `ws://` socket is
+ * blocked before it dials, loopback included, whatever the page's own
+ * scheme; the hosted app has no daemon on this computer to reach anyway.
+ * False for every other build.
  */
 export function hostedPageCannotOpen(socketUrl: string): boolean {
   if (typeof window === "undefined" || !isHostedWeb()) return false;
-  if (window.location.protocol !== "https:") return false;
   let url: URL;
   try {
     url = new URL(socketUrl);
   } catch {
     return false;
   }
-  return url.protocol === "ws:" && !isLoopbackHost(url.hostname);
+  return url.protocol === "ws:";
 }
