@@ -1,4 +1,4 @@
-//! Updating this machine from another rein (ADR-089).
+//! Updating this machine from another rein (ADR-095).
 
 use rein_protocol::{ClientRequest, ProtoError, ResponseBody, ServerFrame, Topic};
 use tokio::task::JoinHandle;

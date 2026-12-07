@@ -1,4 +1,4 @@
-//! How the Windows installer runs when an update installs (ADR-089).
+//! How the Windows installer runs when an update installs (ADR-095).
 //!
 //! The updater plugin reads `plugins.updater.windows.installMode` from the
 //! config once, when it is built, and has no runtime setter. So the shell

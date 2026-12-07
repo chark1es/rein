@@ -30,7 +30,7 @@ export type AppUpdateView = {
   runningCount: number | null;
   /**
    * "Update all" is updating other machines: this app's own restart waits
-   * for it, because it would end the batch halfway (ADR-089).
+   * for it, because it would end the batch halfway (ADR-095).
    */
   restartHeld: boolean;
 };

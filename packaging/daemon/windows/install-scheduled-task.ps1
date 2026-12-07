@@ -81,7 +81,7 @@ $quote = { param($value) "'" + $value.Replace("'", "''") + "'" }
 # rename so a crash cannot leave a truncated reind.exe.
 #
 # The daemon then runs in a loop: exit code 75 means it replaced its own binary
-# for an update asked for from another rein (ADR-089), so the launcher starts
+# for an update asked for from another rein (ADR-095), so the launcher starts
 # the new one at once. REIN_SERVICE_LAUNCHER tells the daemon this launcher
 # loops; one started by an older launcher does not offer remote updates.
 $format = '$b = {0}; $p = {1}; $o = {2}; $x = {3}; $d = {4}; $l = {5}; $f = {6}; ' +

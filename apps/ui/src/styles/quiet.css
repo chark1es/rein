@@ -9721,7 +9721,7 @@ button.q-upd-notes:hover {
   text-align: left;
 }
 
-/* Settings → Hosts: a machine's version and its update (ADR-089). */
+/* Settings → Hosts: a machine's version and its update (ADR-095). */
 .q-host-ver {
   display: inline-flex;
   flex-wrap: wrap;

@@ -1905,7 +1905,7 @@ pub enum ClientRequest {
         /// Harness to update.
         harness: HarnessKind,
     },
-    /// Check for and download a newer rein for this machine (ADR-089).
+    /// Check for and download a newer rein for this machine (ADR-095).
     ///
     /// Answered with [`crate::ResponseBody::HostUpdate`] once admitted or
     /// refused; progress follows as `HostUpdateEvent` frames on the `hosts`

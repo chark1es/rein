@@ -178,7 +178,7 @@ export function MachineRows({
     }
     void setHostEnabled(machine.id, host.id, enabled);
   };
-  // Each machine's rein version, and updating it from here (ADR-089).
+  // Each machine's rein version, and updating it from here (ADR-095).
   const { list: fleet, target } = useFleet(machines);
   return (
     <div className="q-group">

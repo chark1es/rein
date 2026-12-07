@@ -320,7 +320,7 @@ describe("device identity", () => {
     expect(await ensureDeviceIdentity()).toBe(rotated);
     expect(secrets.store.has("rein.secure.session")).toBe(false);
     expect(secrets.store.has(remoteSessionKey("mac_1"))).toBe(false);
-    // The side sessions' tickets (ADR-089) go with it.
+    // The side sessions' tickets (ADR-095) go with it.
     expect(secrets.store.has("rein.secure.session.mac_1.probe")).toBe(false);
     expect(secrets.store.has("rein.secure.session.mac_1.update")).toBe(false);
     // Not named, so it clears itself after one failed resume instead.

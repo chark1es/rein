@@ -1,5 +1,5 @@
 //! What the shell does next for an update another rein asked for
-//! (ADR-089), as pure functions. A port of T3 Code's `remoteUpdateFlow`.
+//! (ADR-095), as pure functions. A port of T3 Code's `remoteUpdateFlow`.
 //!
 //! `remote_updates.rs` runs the steps against the real updater; these rules
 //! decide them from the updater's state alone, so they are tested here.

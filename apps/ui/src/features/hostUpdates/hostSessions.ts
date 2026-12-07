@@ -1,5 +1,5 @@
 /**
- * Sessions to the machines being probed or updated (ADR-089).
+ * Sessions to the machines being probed or updated (ADR-095).
  *
  * Every probe and every update gets a short-lived client of its own, the
  * machine in use included, over the same encrypted transport and relay as

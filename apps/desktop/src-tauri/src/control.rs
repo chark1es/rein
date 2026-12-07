@@ -1,4 +1,4 @@
-//! The control channel to the bundled daemon (ADR-089).
+//! The control channel to the bundled daemon (ADR-095).
 //!
 //! The shell starts `reind serve` with `REIN_DESKTOP_CONTROL=stdio` and keeps
 //! its stdin and stdout, the way T3 Code's desktop app keeps a control fd to

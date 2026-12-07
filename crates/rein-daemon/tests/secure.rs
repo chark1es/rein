@@ -1896,7 +1896,7 @@ async fn a_direct_pairing_grants_exactly_the_requested_scopes() {
 #[tokio::test]
 async fn updating_the_machine_needs_the_admin_scope() {
     // A device paired for viewing and files learns it may not update this
-    // machine, and the daemon refuses every step of it (ADR-089).
+    // machine, and the daemon refuses every step of it (ADR-095).
     let client_identity = device_identity();
     let service = Arc::new(secure(SecureOptions::new(device_identity())));
     let daemon = boot_with(Arc::clone(&service), Arc::new(DeviceRegistry::in_memory())).await;

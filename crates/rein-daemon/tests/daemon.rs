@@ -670,7 +670,7 @@ async fn rejects_missing_and_wrong_tokens() {
 async fn a_development_build_says_it_cannot_be_updated_from_elsewhere() {
     // The loopback session holds every scope, but a test build has no
     // signing key, so it reports why not and refuses a preparation
-    // (ADR-089).
+    // (ADR-095).
     let daemon = boot().await;
     let mut client = Client::connect(&daemon).await;
     match client.hello().await {
@@ -7531,7 +7531,7 @@ async fn custom_model_prices_are_saved_cleared_and_checked() {
 }
 
 /// The desktop app keeps the sidecar's stdin open while it waits for a
-/// graceful exit after SIGTERM (ADR-089). The control channel's reader must not
+/// graceful exit after SIGTERM (ADR-095). The control channel's reader must not
 /// hold the process: a real `reind serve` with an open stdin pipe exits.
 #[cfg(unix)]
 #[test]

@@ -238,7 +238,7 @@ memory?: boolean,
 usage_model_merges?: boolean, 
 /**
  * How another rein can update this machine, and whether this
- * connection may ask (ADR-089). An older daemon omits it: it cannot
+ * connection may ask (ADR-095). An older daemon omits it: it cannot
  * be updated from elsewhere.
  */
 self_update?: SelfUpdate, } | { "type": "host_update", 

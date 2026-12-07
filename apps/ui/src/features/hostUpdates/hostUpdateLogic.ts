@@ -1,5 +1,5 @@
 /**
- * Updating other machines from this rein (ADR-089), as pure functions: which
+ * Updating other machines from this rein (ADR-095), as pure functions: which
  * machines are behind, which of them can be updated from here and why not,
  * the order "Update all" runs in, and how a machine's progress reads. A port
  * of T3 Code's `collectServerUpdateTargets` and its run states.

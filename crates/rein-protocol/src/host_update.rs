@@ -1,4 +1,4 @@
-//! Updating a machine from another rein (ADR-089).
+//! Updating a machine from another rein (ADR-095).
 //!
 //! Any client with the admin scope can ask a daemon to update the rein on its
 //! machine, the way T3 Code's "Update everything" does:

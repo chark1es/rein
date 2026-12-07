@@ -126,7 +126,7 @@ fn carry_over_login_item(app: &tauri::AppHandle) {
 pub fn run() {
     let mut context = tauri::generate_context!();
     // The updater plugin reads its Windows install mode once, when it is
-    // built: an NSIS install updates silently, an MSI one passively (ADR-089).
+    // built: an NSIS install updates silently, an MSI one passively (ADR-095).
     let windows_install = install_mode::configure(&mut context);
     // h4rn 1.x's folders, WebView storage included, move to the rein
     // identifier before Tauri reads a file or creates a webview (ADR-066).

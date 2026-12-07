@@ -420,7 +420,7 @@ pub fn admit_install(
 pub enum InstallOrigin {
     /// The person's "Restart to update" in this app.
     Local,
-    /// Another rein committed a preparation of this app's update (ADR-089).
+    /// Another rein committed a preparation of this app's update (ADR-095).
     Remote,
 }
 

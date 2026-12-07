@@ -769,7 +769,7 @@ export class ReinClient {
   }
 
   /**
-   * Progress of updates of this connection's machine (ADR-089). Per client,
+   * Progress of updates of this connection's machine (ADR-095). Per client,
    * because an update of another machine runs on its own short-lived client.
    */
   onHostUpdateEvent(listener: (event: HostUpdateEvent) => void): () => void {
@@ -1237,7 +1237,7 @@ export class ReinClient {
       return;
     }
 
-    // An update of this machine moved on (ADR-089); not replayed.
+    // An update of this machine moved on (ADR-095); not replayed.
     if (frame.kind === "host_update_event") {
       for (const listener of this.hostUpdateListeners) listener(frame.event);
       return;

@@ -1,5 +1,5 @@
 /**
- * Updating other machines in Settings (ADR-089): the version cell of the
+ * Updating other machines in Settings (ADR-095): the version cell of the
  * Machines table, "Update all", and the question before running work stops.
  */
 

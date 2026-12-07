@@ -54,7 +54,7 @@ function PillBody({
   notes: string | null;
   /** Whether a check can start now (the retry for `not-applied`). */
   checkable: boolean;
-  /** "Update all" runs: the restart waits for it (ADR-089). */
+  /** "Update all" runs: the restart waits for it (ADR-095). */
   held: boolean;
 }) {
   const { t } = useTranslation(["shell", "common"]);

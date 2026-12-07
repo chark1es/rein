@@ -188,7 +188,7 @@ On Windows the install itself is silent for the NSIS installer
 An MSI install is per-machine and needs an administrator, so it keeps the
 `passive` mode (a progress bar and the UAC prompt). The shell picks the mode at
 startup from the bundle it was installed with; neither `tauri.conf.json` nor
-the release overlay sets `plugins.updater.windows.installMode` (ADR-089).
+the release overlay sets `plugins.updater.windows.installMode` (ADR-095).
 
 Another rein (a desktop app or the phone, with the admin scope on that
 machine) can update this app from Settings → Hosts: its bundled daemon asks
@@ -197,7 +197,7 @@ downloads the release and installs exactly that download through the same
 handoff as **Restart to update** (without its re-check of the feed, so a
 release published in between is never installed under the consent given for
 the prepared one), and the asking rein sees the machine come back on that
-version (ADR-089). A version that did not apply here is not installed again
+version (ADR-095). A version that did not apply here is not installed again
 from elsewhere.
 
 - **No placeholder key in releases.** The committed `__REIN_UPDATER_PUBKEY__` is
@@ -359,7 +359,7 @@ Release metadata requests have a short total timeout (20 s). Asset downloads do
 not: a large archive may legitimately take minutes, so they are bounded by a
 30 s idle/read timeout and give up only when the transfer stops making progress.
 
-#### From another rein (ADR-089)
+#### From another rein (ADR-095)
 
 A standalone daemon can also be updated from another rein's hosts list, when
 its service started it and starts it again after a failure exit: the systemd

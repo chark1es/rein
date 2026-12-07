@@ -576,7 +576,7 @@ pub async fn app_update_install(app: AppHandle, expected_version: Option<String>
 }
 
 /// [`app_update_install`] (`InstallOrigin::Local`), and the install of an
-/// update another rein committed (`InstallOrigin::Remote`, ADR-089). `None`
+/// update another rein committed (`InstallOrigin::Remote`, ADR-095). `None`
 /// when the install was not admitted at all.
 ///
 /// Only the person's own "Restart to update" re-checks the feed under the

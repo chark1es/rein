@@ -1604,7 +1604,7 @@ function activeFor(
 
 /**
  * The transport descriptor for another machine on the account, for a
- * short-lived session beside the one in use (updating it, ADR-089). `null`
+ * short-lived session beside the one in use (updating it, ADR-095). `null`
  * when it is not listed or its daemon key is unknown. Nothing is saved.
  */
 export function remoteDescriptorFor(machineId: string): ActiveRemote | null {

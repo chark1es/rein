@@ -1,4 +1,4 @@
-//! A standalone `reind` updating itself for another rein (ADR-089).
+//! A standalone `reind` updating itself for another rein (ADR-095).
 //!
 //! Prepare does what `reind update` does before it touches the install:
 //! read the latest release, download the archive for this target with the

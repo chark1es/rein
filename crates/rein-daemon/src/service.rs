@@ -811,7 +811,7 @@ pub fn same_binary(left: &Path, right: &Path) -> bool {
     canonical(left) == canonical(right)
 }
 
-// --- Restart after a remote update (ADR-089) --------------------------------
+// --- Restart after a remote update (ADR-095) --------------------------------
 
 /// The exit code a daemon uses after replacing its own binary, so the service
 /// starts the new one: systemd's `Restart=on-failure` and launchd's

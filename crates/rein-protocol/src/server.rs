@@ -96,7 +96,7 @@ pub enum ServerFrame {
         event: crate::HarnessUpdateEvent,
     },
     /// Progress of an update of this machine, outside the durable log
-    /// (ADR-089). Not replayed; the client that asked follows it live and
+    /// (ADR-095). Not replayed; the client that asked follows it live and
     /// proves the install by reconnecting.
     HostUpdateEvent {
         /// The request and its new stage.
@@ -254,7 +254,7 @@ pub enum ResponseBody {
         #[ts(as = "Option<bool>", optional)]
         usage_model_merges: bool,
         /// How another rein can update this machine, and whether this
-        /// connection may ask (ADR-089). An older daemon omits it: it cannot
+        /// connection may ask (ADR-095). An older daemon omits it: it cannot
         /// be updated from elsewhere.
         #[serde(default)]
         #[ts(optional)]

@@ -2525,7 +2525,7 @@ class MockDaemon {
           memory: true,
           usage_model_merges: true,
           // The mock machine was started by hand, so it says to update it
-          // there (ADR-089).
+          // there (ADR-095).
           self_update: {
             method: "none",
             blocked: "no_service",

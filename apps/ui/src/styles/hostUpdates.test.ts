@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 /**
- * A machine's Update in Settings → Hosts (ADR-089). The row's button is
+ * A machine's Update in Settings → Hosts (ADR-095). The row's button is
  * compact on a desktop; on a phone a finger needs the full 44 px.
  */
 describe("host update controls", () => {
