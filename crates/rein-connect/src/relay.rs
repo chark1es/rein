@@ -30,8 +30,8 @@ use axum::response::Response;
 use chrono::{DateTime, Utc};
 use futures::{Sink, SinkExt as _, Stream, StreamExt as _};
 use rein_protocol::{
-    ConnectDevice, ConnectErrorBody, PresenceUpdate, RelayFrame, RelayFrameKind, RelayOpen,
-    RelayServerEvent, RelayService,
+    ConnectErrorBody, PresenceUpdate, RelayFrame, RelayFrameKind, RelayOpen, RelayServerEvent,
+    RelayService,
 };
 use serde::Deserialize;
 use tokio::sync::{Notify, RwLock, oneshot, watch};
@@ -328,6 +328,8 @@ pub struct RelayHub {
     /// so an older read can never be sent after a newer one (ADR-097). An
     /// entry lives only while a guard holds or waits for it.
     snapshots: SnapshotLocks,
+    /// A test's hold on the next device-list publication.
+    publication_hold: std::sync::Mutex<Option<PublicationHold>>,
     /// Wakes every guest exchange that is waiting for a peer's hello.
     greeted_now: Notify,
     /// Data frames dropped because their target was too slow.
@@ -343,6 +345,17 @@ pub struct RelayHub {
     /// Holds `/relay` upgrades just after they are counted, for tests.
     #[cfg(test)]
     auth_gate: std::sync::Mutex<Option<AuthGate>>,
+}
+
+/// A test's hold on one publication: `reached` fires once it read its list,
+/// `release` lets it send.
+#[doc(hidden)]
+#[derive(Clone, Debug, Default)]
+pub struct PublicationHold {
+    /// Fires when the publication has read its list and is parked.
+    pub reached: Arc<Notify>,
+    /// Lets the parked publication send.
+    pub release: Arc<Notify>,
 }
 
 /// The per-machine snapshot locks; see [`RelayHub::snapshot_guard`].
@@ -398,6 +411,7 @@ impl Default for RelayHub {
             guests: RwLock::default(),
             features: RwLock::default(),
             snapshots: SnapshotLocks::default(),
+            publication_hold: std::sync::Mutex::default(),
             greeted_now: Notify::new(),
             dropped: AtomicU64::new(0),
             heartbeats: AtomicU64::new(0),
@@ -764,6 +778,31 @@ impl RelayHub {
             lock,
             machine_id,
             locks: Arc::clone(&self.snapshots),
+        }
+    }
+
+    /// Holds the next device-list publication after it read the list and
+    /// before it sends it, for tests that race a change against it.
+    #[doc(hidden)]
+    pub fn hold_next_publication(&self) -> PublicationHold {
+        let hold = PublicationHold::default();
+        *self
+            .publication_hold
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(hold.clone());
+        hold
+    }
+
+    /// Where a publication parks when a test asked it to.
+    pub(crate) async fn publication_checkpoint(&self) {
+        let hold = self
+            .publication_hold
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(hold) = hold {
+            hold.reached.notify_one();
+            hold.release.notified().await;
         }
     }
 
@@ -1248,37 +1287,6 @@ impl RelayHub {
             .collect();
         for tx in targets {
             let _ = tx.try_send(event.clone());
-        }
-    }
-
-    /// Tells a daemon that a device was paired with its machine.
-    pub async fn notify_paired(&self, machine_id: Uuid, device: ConnectDevice) {
-        let target = self.daemon_for_machine(machine_id).await;
-        if let Some(device_id) = target {
-            let _ = self
-                .send(
-                    device_id,
-                    RelayServerEvent::DevicePaired {
-                        machine_id: machine_id.to_string(),
-                        device,
-                    },
-                )
-                .await;
-        }
-    }
-
-    /// Tells every daemon paired with a machine that a device was revoked.
-    pub async fn notify_revoked(&self, machine_id: Uuid, device_id: Uuid) {
-        if let Some(daemon) = self.daemon_for_machine(machine_id).await {
-            let _ = self
-                .send(
-                    daemon,
-                    RelayServerEvent::DeviceRevoked {
-                        machine_id: machine_id.to_string(),
-                        device_id: device_id.to_string(),
-                    },
-                )
-                .await;
         }
     }
 
@@ -2048,20 +2056,14 @@ where
                 {
                     tracing::warn!(%machine_id, %error, "could not record a daemon's account-link support");
                 }
-                let ordered = state.relay.snapshot_guard(machine_id).await;
-                if let Ok(devices) = state.store.paired_device_wires(machine_id).await {
-                    let _ = state
-                        .relay
-                        .send_to(
-                            connection,
-                            RelayServerEvent::Snapshot {
-                                machine_id: machine_id.to_string(),
-                                devices,
-                            },
-                        )
-                        .await;
-                }
-                drop(ordered);
+                crate::api::publish_devices(
+                    &state.store,
+                    &state.relay,
+                    machine_id,
+                    crate::api::DeviceAudience::Connection(connection),
+                    None,
+                )
+                .await;
                 state
                     .relay
                     .broadcast_presence(

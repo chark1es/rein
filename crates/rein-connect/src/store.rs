@@ -110,6 +110,26 @@ impl DeviceRow {
     }
 }
 
+/// A device linked to a machine, with its link, as one consistent read.
+#[derive(Clone, Debug, FromRow)]
+struct LinkedDeviceRow {
+    #[sqlx(flatten)]
+    device: DeviceRow,
+    scopes: Vec<String>,
+    #[allow(dead_code)]
+    origin: String,
+    account_links: bool,
+}
+
+impl LinkedDeviceRow {
+    fn into_wire(self) -> ConnectDevice {
+        let mut wire = self.device.to_wire();
+        wire.scopes = parse_scopes(&self.scopes);
+        wire.account_trusted = self.account_links;
+        wire
+    }
+}
+
 /// One phone registered for push alerts (ADR-051, ADR-052).
 #[derive(Clone, Debug, FromRow)]
 pub struct PushDeviceRow {
@@ -1465,17 +1485,25 @@ impl Store {
     /// records say the account vouches for them only when the machine's
     /// daemon said it understands that (ADR-097); an older daemon keeps the
     /// code comparison.
+    ///
+    /// One statement reads the whole list, so it is one consistent view of
+    /// the database: a change that commits while it runs is either wholly in
+    /// it or wholly in the next one (see [`crate::api::publish_devices`]).
     pub async fn paired_device_wires(&self, machine_id: Uuid) -> Result<Vec<ConnectDevice>> {
-        let trusted = self.machine_account_links(machine_id).await?;
-        let devices = self.paired_devices(machine_id).await?;
-        let mut out = Vec::with_capacity(devices.len());
-        for device in devices {
-            let mut wire = device.to_wire();
-            wire.scopes = self.link_scopes(machine_id, device.id).await?;
-            wire.account_trusted = trusted;
-            out.push(wire);
-        }
-        Ok(out)
+        let rows = sqlx::query_as::<_, LinkedDeviceRow>(&format!(
+            "SELECT d.id, d.user_id, d.machine_id, d.kind, d.name, d.proof_public_key,
+             d.noise_static_public_key, d.platform, d.last_seen, d.revoked_at, d.created_at,
+             md.scopes, md.origin, m.account_links
+             FROM devices d
+             JOIN machine_devices md ON md.device_id = d.id
+             JOIN machines m ON m.id = md.machine_id
+             WHERE md.machine_id = $1 AND d.revoked_at IS NULL AND {LINK_IN_EFFECT}
+             ORDER BY d.created_at ASC"
+        ))
+        .bind(machine_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(LinkedDeviceRow::into_wire).collect())
     }
 
     /// Whether this machine's daemon said it admits devices the account

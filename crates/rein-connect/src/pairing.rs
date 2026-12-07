@@ -266,7 +266,6 @@ async fn finish(
             .await?;
     }
 
-    let device = state.store.device(authed.device.id).await?;
     let mut summary = machine_summary(state, &machine).await?;
     // The claimant owns the machine, so the account vouches for the link
     // (ADR-097) once the machine's daemon admits such devices: a current
@@ -291,10 +290,16 @@ async fn finish(
         .await
         .ok();
 
-    let mut wire = device.to_wire();
-    wire.scopes = crate::store::parse_scopes(&pairing.scopes);
-    wire.account_trusted = vouched;
-    state.relay.notify_paired(machine_id, wire).await;
+    // The daemon learns of the new link the one ordered way (ADR-097): a
+    // list read after the claim committed, under the machine's lock.
+    crate::api::publish_devices(
+        &state.store,
+        &state.relay,
+        machine_id,
+        crate::api::DeviceAudience::Daemon,
+        None,
+    )
+    .await;
 
     Ok(PairingClaimResponse {
         pairing: pairing.to_wire(Utc::now()),

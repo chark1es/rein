@@ -6233,14 +6233,8 @@ async fn an_older_daemon_keeps_the_pairing_and_its_code_comparison() {
         "{claimed}"
     );
     let phone_id = phone.device.id.to_string();
-    let event = next_event(&mut socket, |event| {
-        matches!(event, rein_protocol::RelayServerEvent::DevicePaired { device, .. }
-            if device.id == phone_id)
-    })
-    .await;
-    let rein_protocol::RelayServerEvent::DevicePaired { device, .. } = event else {
-        unreachable!()
-    };
+    let devices = snapshot_where(&mut socket, |devices| lists(devices, &phone)).await;
+    let device = devices.iter().find(|device| device.id == phone_id).unwrap();
     assert!(!device.account_trusted);
     drop(socket);
 
@@ -6684,5 +6678,275 @@ async fn an_account_link_ends_with_its_devices_last_live_session() {
         .await
         .unwrap();
     assert_eq!(link_row(&state, machine_id, expiring.device.id).await, None);
+    let _ = stop.send(());
+}
+
+// ---------------------------------------------------------------------------
+// One ordered publication path per machine (ADR-097)
+// ---------------------------------------------------------------------------
+
+/// The device events (`Snapshot`, `DevicePaired`, `DeviceRevoked`) the
+/// daemon receives, in order, up to and including the first that `last`
+/// accepts. Waits at most 10 s.
+async fn device_events_until(
+    socket: &mut RelaySocket,
+    last: impl Fn(&rein_protocol::RelayServerEvent) -> bool,
+) -> Vec<rein_protocol::RelayServerEvent> {
+    use rein_protocol::RelayServerEvent;
+    let mut events = Vec::new();
+    loop {
+        let event = next_event(socket, |event| {
+            matches!(
+                event,
+                RelayServerEvent::Snapshot { .. }
+                    | RelayServerEvent::DevicePaired { .. }
+                    | RelayServerEvent::DeviceRevoked { .. }
+            )
+        })
+        .await;
+        let done = last(&event);
+        events.push(event);
+        if done {
+            return events;
+        }
+    }
+}
+
+/// The scopes a device event gives `actor` (a snapshot listing it, or a
+/// `DevicePaired` for it, as older relays sent on a claim), or `None`.
+fn snapshot_scopes(
+    event: &rein_protocol::RelayServerEvent,
+    actor: &Actor,
+) -> Option<Vec<rein_protocol::PairScope>> {
+    use rein_protocol::RelayServerEvent;
+    let id = actor.device.id.to_string();
+    match event {
+        RelayServerEvent::Snapshot { devices, .. } => devices
+            .iter()
+            .find(|device| device.id == id)
+            .map(|device| device.scopes.clone()),
+        RelayServerEvent::DevicePaired { device, .. } if device.id == id => {
+            Some(device.scopes.clone())
+        }
+        _ => None,
+    }
+}
+
+/// Renames `actor` and publishes its machine's list, so the daemon's next
+/// snapshot carrying `name` marks the end of what came before it.
+async fn publish_marker(state: &AppState, machine_id: Uuid, actor: &Actor, name: &str) {
+    state
+        .store
+        .rename_device(actor.user.id, actor.device.id, name)
+        .await
+        .unwrap();
+    rein_connect::api::resync_machine(&state.store, &state.relay, machine_id).await;
+}
+
+fn names(event: &rein_protocol::RelayServerEvent, actor: &Actor, name: &str) -> bool {
+    let id = actor.device.id.to_string();
+    matches!(event, rein_protocol::RelayServerEvent::Snapshot { devices, .. }
+        if devices.iter().any(|device| device.id == id && device.name == name))
+}
+
+/// Waits, at most 10 s, until `check` holds.
+async fn eventually<F, Fut>(what: &str, check: F)
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !check().await {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what} did not happen within 10 s"));
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_list_read_before_a_narrower_pairing_never_arrives_after_it() {
+    use rein_protocol::PairScope;
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let daemon =
+        actor_with_subject(&state, ConnectDeviceKind::Daemon, Some("ordered"), &subject).await;
+    let machine_id = daemon.device.machine_id.expect("daemon machine");
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let (base, _server) = serve_relay(&state, async {
+        let _ = stopped.await;
+    })
+    .await;
+    let mut socket = greeting_socket(&base, &daemon, CURRENT_DAEMON).await;
+    account_links_recorded(&state, machine_id).await;
+    let phone = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+    let wide = PairScope::DEFAULT.to_vec();
+    snapshot_where(&mut socket, |devices| lists(devices, &phone)).await;
+    let (status, created) = send(
+        &state,
+        request(
+            Method::POST,
+            "/v1/pairings",
+            Some(&daemon),
+            Some(serde_json::json!({
+                "machine_id": machine_id.to_string(),
+                "scopes": ["view"],
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+
+    // A publication reads the list (the account link's default scopes) and
+    // is held before it sends it.
+    let hold = state.relay.hold_next_publication();
+    let stale = tokio::spawn({
+        let state = state.clone();
+        async move { rein_connect::api::resync_machine(&state.store, &state.relay, machine_id).await }
+    });
+    tokio::time::timeout(Duration::from_secs(10), hold.reached.notified())
+        .await
+        .expect("a publication read its list");
+
+    // Meanwhile the phone claims a view-only pairing. It commits, then its
+    // own publication waits for the machine.
+    let claim = request(
+        Method::POST,
+        "/v1/pairings/claim-code",
+        Some(&phone),
+        Some(claim_code_body(
+            created["short_code"].as_str().unwrap(),
+            &phone,
+        )),
+    );
+    let claimed = tokio::spawn({
+        let state = state.clone();
+        async move { send(&state, claim).await }
+    });
+    eventually("the claim's commit", || async {
+        link_row(&state, machine_id, phone.device.id)
+            .await
+            .is_some_and(|(_, origin)| origin == "pairing")
+    })
+    .await;
+    hold.release.notify_one();
+    let (status, body) = claimed.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    stale.await.unwrap();
+    publish_marker(&state, machine_id, &phone, "after the claim").await;
+
+    // The held list arrives first, then the narrower one, and nothing older
+    // after it: the daemon ends where the database is.
+    let events =
+        device_events_until(&mut socket, |event| names(event, &phone, "after the claim")).await;
+    let scopes: Vec<_> = events
+        .iter()
+        .filter_map(|event| snapshot_scopes(event, &phone))
+        .collect();
+    let narrowed = scopes
+        .iter()
+        .position(|scopes| scopes == &vec![PairScope::View])
+        .unwrap_or_else(|| panic!("the narrower pairing never arrived: {scopes:?}"));
+    assert!(scopes[..narrowed].contains(&wide), "{scopes:?}");
+    assert!(
+        scopes[narrowed..]
+            .iter()
+            .all(|scopes| scopes == &vec![PairScope::View]),
+        "a list read before the claim arrived after it: {scopes:?}"
+    );
+    let _ = stop.send(());
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_list_read_before_a_revocation_never_arrives_after_it() {
+    use rein_protocol::RelayServerEvent;
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let daemon = actor_with_subject(
+        &state,
+        ConnectDeviceKind::Daemon,
+        Some("revoking"),
+        &subject,
+    )
+    .await;
+    let machine_id = daemon.device.machine_id.expect("daemon machine");
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let (base, _server) = serve_relay(&state, async {
+        let _ = stopped.await;
+    })
+    .await;
+    let mut socket = greeting_socket(&base, &daemon, CURRENT_DAEMON).await;
+    account_links_recorded(&state, machine_id).await;
+    let phone = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+    let witness = actor_with_subject(&state, ConnectDeviceKind::Web, None, &subject).await;
+    snapshot_where(&mut socket, |devices| {
+        lists(devices, &phone) && lists(devices, &witness)
+    })
+    .await;
+
+    // A publication reads the list (the phone still on it) and is held.
+    let hold = state.relay.hold_next_publication();
+    let stale = tokio::spawn({
+        let state = state.clone();
+        async move { rein_connect::api::resync_machine(&state.store, &state.relay, machine_id).await }
+    });
+    tokio::time::timeout(Duration::from_secs(10), hold.reached.notified())
+        .await
+        .expect("a publication read its list");
+
+    // Meanwhile the phone is revoked. The revocation commits, then waits for
+    // the machine to tell its daemon.
+    let revoke = request(
+        Method::DELETE,
+        &format!("/v1/devices/{}", phone.device.id),
+        Some(&phone),
+        None,
+    );
+    let revoked = tokio::spawn({
+        let state = state.clone();
+        async move { send(&state, revoke).await }
+    });
+    eventually("the revocation's commit", || async {
+        sqlx::query_scalar::<_, bool>("SELECT revoked_at IS NOT NULL FROM devices WHERE id = $1")
+            .bind(phone.device.id)
+            .fetch_one(state.store.pool())
+            .await
+            .unwrap()
+    })
+    .await;
+    hold.release.notify_one();
+    let (status, body) = revoked.await.unwrap();
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    stale.await.unwrap();
+    publish_marker(&state, machine_id, &witness, "after the revocation").await;
+
+    // The held list may still name the phone, but only before the
+    // revocation: nothing after it brings the key back.
+    let phone_id = phone.device.id.to_string();
+    let events = device_events_until(&mut socket, |event| {
+        names(event, &witness, "after the revocation")
+    })
+    .await;
+    let revocation = events
+        .iter()
+        .position(|event| {
+            matches!(event, RelayServerEvent::DeviceRevoked { device_id, .. }
+                if *device_id == phone_id)
+        })
+        .unwrap_or_else(|| panic!("the daemon was never told: {events:?}"));
+    assert!(
+        events[..revocation]
+            .iter()
+            .any(|event| snapshot_scopes(event, &phone).is_some()),
+        "the held list was read before the revocation: {events:?}"
+    );
+    assert!(
+        events[revocation..]
+            .iter()
+            .all(|event| snapshot_scopes(event, &phone).is_none()),
+        "a list read before the revocation arrived after it: {events:?}"
+    );
     let _ = stop.send(());
 }

@@ -692,9 +692,7 @@ async fn auth_complete(
 /// snapshot, for as long as the relay runs.
 ///
 /// The store marks the machines after every commit that changed who is
-/// linked; this task drains them. A snapshot is authoritative, so it carries
-/// additions and removals alike, and the per-machine snapshot lock keeps an
-/// older read from overtaking a newer one.
+/// linked; this task drains them through [`publish_devices`].
 pub fn spawn_link_resync(store: Store, relay: Arc<RelayHub>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
@@ -707,25 +705,75 @@ pub fn spawn_link_resync(store: Store, relay: Arc<RelayHub>) -> tokio::task::Joi
 
 /// Sends a machine's online daemon its current paired devices.
 pub async fn resync_machine(store: &Store, relay: &RelayHub, machine_id: Uuid) {
+    publish_devices(store, relay, machine_id, DeviceAudience::Daemon, None).await;
+}
+
+/// Who a machine's device list goes to.
+#[derive(Clone, Copy, Debug)]
+pub enum DeviceAudience {
+    /// The machine's connected daemon, whichever socket that is.
+    Daemon,
+    /// One socket: the daemon connection that just came up.
+    Connection(Uuid),
+}
+
+/// The one way a daemon learns who may reach its machine (ADR-097).
+///
+/// Every change to what a daemon admits (its connect-time snapshot, a
+/// pairing claim, a revocation, an account link added or dropped) ends here,
+/// after its transaction committed. Under the machine's snapshot lock it
+/// reads the machine's devices in one statement and sends them to the daemon
+/// on its control lane, which delivers in order. So the daemon is sent the
+/// lists in the order they were read, and each read sees every change
+/// committed before it: a slower publication can never deliver an older
+/// list after a newer one, whatever the interleaving.
+///
+/// `revoked` names a device revoked by the change being published. Its
+/// `DeviceRevoked` goes first, under the same lock, so a daemon (or an older
+/// daemon that only understands that event) drops the key at once; the
+/// list that follows no longer has it.
+pub async fn publish_devices(
+    store: &Store,
+    relay: &RelayHub,
+    machine_id: Uuid,
+    audience: DeviceAudience,
+    revoked: Option<Uuid>,
+) {
     let _ordered = relay.snapshot_guard(machine_id).await;
-    let Some(daemon) = relay.daemon_for_machine(machine_id).await else {
-        // Offline: it reads them in the snapshot it gets when it connects.
-        return;
+    let send = |event| async move {
+        match audience {
+            DeviceAudience::Daemon => match relay.daemon_for_machine(machine_id).await {
+                Some(daemon) => relay.send(daemon, event).await,
+                // Offline: it reads the list in the snapshot it gets when it
+                // connects.
+                None => Ok(()),
+            },
+            DeviceAudience::Connection(connection) => relay.send_to(connection, event).await,
+        }
     };
+    if let Some(device_id) = revoked {
+        let _ = send(rein_protocol::RelayServerEvent::DeviceRevoked {
+            machine_id: machine_id.to_string(),
+            device_id: device_id.to_string(),
+        })
+        .await;
+    }
+    if matches!(audience, DeviceAudience::Daemon)
+        && relay.daemon_for_machine(machine_id).await.is_none()
+    {
+        return;
+    }
     match store.paired_device_wires(machine_id).await {
         Ok(devices) => {
-            let _ = relay
-                .send(
-                    daemon,
-                    rein_protocol::RelayServerEvent::Snapshot {
-                        machine_id: machine_id.to_string(),
-                        devices,
-                    },
-                )
-                .await;
+            relay.publication_checkpoint().await;
+            let _ = send(rein_protocol::RelayServerEvent::Snapshot {
+                machine_id: machine_id.to_string(),
+                devices,
+            })
+            .await;
         }
         Err(error) => {
-            tracing::warn!(%machine_id, %error, "could not resync a daemon's devices")
+            tracing::warn!(%machine_id, %error, "could not send a daemon its devices")
         }
     }
 }
@@ -1495,7 +1543,14 @@ async fn revoke_device(
     }
     let machines = state.store.revoke_device(authed.user.id, device_id).await?;
     for machine_id in machines {
-        state.relay.notify_revoked(machine_id, device_id).await;
+        publish_devices(
+            &state.store,
+            &state.relay,
+            machine_id,
+            DeviceAudience::Daemon,
+            Some(device_id),
+        )
+        .await;
     }
     state
         .store
