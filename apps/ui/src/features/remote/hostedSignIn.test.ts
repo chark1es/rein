@@ -34,11 +34,27 @@ vi.mock("./connect", async (original) => ({
     return { provider: "orbit", authorize_url: "https://id.example/authorize", state: "s1" };
   }),
   completeLogin: vi.fn(
-    async (_url: string, _p: string, _s: string, _c: string, redirect: string) => {
+    async (_url: string, _p: string, state: string, _c: string, redirect: string) => {
       relay.completions.push(redirect);
-      throw new Error("exchange stubbed");
+      if (state !== "ok") throw new Error("exchange stubbed");
+      return {
+        tokens: {
+          access_token: ["access", "e2e"].join("-"),
+          refresh_token: ["refresh", "e2e"].join("-"),
+          expires_in: 3600,
+          token_type: "Bearer",
+        },
+        user: { id: "u1", email: "u@example.com", display_name: "U", avatar_url: null },
+        device: { id: "d1", name: "web", kind: "web", platform: "web" },
+      };
     },
   ),
+  writeCredentials: vi.fn(async () => {}),
+  ConnectClient: class {
+    async listMachines() {
+      return [];
+    }
+  },
 }));
 
 function memoryStorage(): Storage {
@@ -61,8 +77,14 @@ function memoryStorage(): Storage {
 
 type FakeWindow = {
   sessionStorage: Storage;
-  location: { pathname: string; search: string; assign: ReturnType<typeof vi.fn> };
+  location: {
+    pathname: string;
+    search: string;
+    assign: ReturnType<typeof vi.fn>;
+    replace: ReturnType<typeof vi.fn>;
+  };
   history: { replaceState: ReturnType<typeof vi.fn> };
+  dispatchEvent: ReturnType<typeof vi.fn>;
 };
 
 async function hostedApp(pathname: string, search = "", session = memoryStorage()) {
@@ -81,6 +103,7 @@ async function hostedApp(pathname: string, search = "", session = memoryStorage(
     },
     history: { replaceState: vi.fn() },
     addEventListener: vi.fn(),
+    dispatchEvent: vi.fn(),
   });
   vi.resetModules();
   const store = await import("./remoteStore");
@@ -134,6 +157,54 @@ describe("hosted web app sign-in", () => {
     store.initializeRemote();
     await vi.waitFor(() => expect(page.history.replaceState).toHaveBeenCalledWith({}, "", "/app/"));
     expect(store.getRemoteState().error).toEqual({ kind: "sent", text: "Denied" });
+    // The router follows the address it now shows.
+    expect(page.dispatchEvent).toHaveBeenCalledWith(expect.objectContaining({ type: "popstate" }));
+    expect(page.location.replace).not.toHaveBeenCalled();
+  });
+
+  it("reloads into the base root after a sign-in that started there", async () => {
+    const session = memoryStorage();
+    session.setItem(
+      "rein.remote.pending-login",
+      JSON.stringify({
+        provider: "orbit",
+        state: "ok",
+        redirectUri: "https://relay.example/app/auth/callback",
+        connectUrl: "https://relay.example",
+        returnTo: "/app/",
+      }),
+    );
+    const { store, window: page } = await hostedApp(
+      "/app/auth/callback",
+      "?code=c1&state=ok",
+      session,
+    );
+    store.initializeRemote();
+    // The router read the callback path at boot, so the page reloads even
+    // for the base root rather than only rewriting the address.
+    await vi.waitFor(() => expect(page.location.replace).toHaveBeenCalledWith("/app/"));
+    expect(page.history.replaceState).not.toHaveBeenCalled();
+  });
+
+  it("reloads into a dot-free return path inside the base", async () => {
+    const session = memoryStorage();
+    session.setItem(
+      "rein.remote.pending-login",
+      JSON.stringify({
+        provider: "orbit",
+        state: "ok",
+        redirectUri: "https://relay.example/app/auth/callback",
+        connectUrl: "https://relay.example",
+        returnTo: "/app/settings/../t/thr_1",
+      }),
+    );
+    const { store, window: page } = await hostedApp(
+      "/app/auth/callback",
+      "?code=c1&state=ok",
+      session,
+    );
+    store.initializeRemote();
+    await vi.waitFor(() => expect(page.location.replace).toHaveBeenCalledWith("/app/t/thr_1"));
   });
 
   it("exchanges the code with the redirect it started with", async () => {

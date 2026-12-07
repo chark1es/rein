@@ -739,17 +739,20 @@ async function finishRedirectCallback(): Promise<void> {
   if (!isAuthCallbackPath(window.location.pathname)) return;
   const params = new URLSearchParams(window.location.search);
   const finished = await finishCallback(params);
-  // Only somewhere inside this build's base (ADR-098).
-  const returnTo = finished && safeReturnTo(finished);
   try {
-    if (returnTo && returnTo !== withBase("/")) {
-      // Reloading is deliberate: the app booted on the callback route and its
-      // router already read that path. A fresh load returns to the route the
-      // person left, with the new credentials already in the secret store.
-      window.location.replace(returnTo);
+    if (finished !== null) {
+      // Reloading is deliberate, the base root included: the app booted on
+      // the callback route and its router already read that path. A fresh
+      // load returns to the route the person left (only somewhere inside
+      // this build's base, ADR-098), with the new credentials already in the
+      // secret store.
+      window.location.replace(safeReturnTo(finished));
       return;
     }
+    // A failed or foreign callback keeps its error on screen, so it stays on
+    // this page, and the router reads the base root it now shows.
     window.history.replaceState({}, "", withBase("/"));
+    window.dispatchEvent(new Event("popstate"));
   } catch {
     // A webview that refuses history edits still has a working app.
   }
