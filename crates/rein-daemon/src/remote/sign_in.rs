@@ -343,13 +343,19 @@ impl ConnectSignIn {
                             %connect_url,
                             "signed this computer in to rein-connect"
                         );
+                        // Report first, then wake the connector: whoever sees
+                        // the link move on sees `signed_in` with it.
+                        service.set_progress(
+                            id,
+                            RelaySignIn {
+                                state: RelaySignInState::SignedIn,
+                                connect_url,
+                                expires_at: None,
+                                error: None,
+                            },
+                        );
                         service.dialer.session_saved();
-                        RelaySignIn {
-                            state: RelaySignInState::SignedIn,
-                            connect_url,
-                            expires_at: None,
-                            error: None,
-                        }
+                        return;
                     }
                     Err(error) => {
                         let reason = match error.downcast_ref::<GrantFailure>() {
