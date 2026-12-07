@@ -34,7 +34,7 @@ Home shows the threads this phone saved from that computer at once, before the c
 and with no network at all, marked as saved (`AppState.savedData`) until the computer answers.
 Saved threads are bound to the computer's identity: the rein-connect machine in use, or a direct
 pairing's pinned key, and then the daemon's journal id from its `hello`; a computer reached only by
-address shows nothing saved until it answers. Opening a saved thread shows its saved copy (tool
+address shows its saved threads only once it answers with its journal id. Opening a saved thread shows its saved copy (tool
 calls by name only, a file tool with its path; credentials redacted), then reads only what happened since when the
 computer confirms where the copy left off, and reloads it whole otherwise. The copy is bounded to
 the 50 most recently opened threads per computer, 2 MB each and 50 MB in all, and forgotten after

@@ -5347,17 +5347,19 @@ server replay with a snapshot fallback; this adopts that shape without changing 
 
 *Rule B: a transcript is only extended from a cursor the daemon confirmed on that journal.*
 - The first subscribe waits up to 250 ms for the saved cursor and uses it only when
-  `hello.journal_id` matches. `ReadyInfo.resumedFrom` is the cursor the daemon accepted and replayed
-  after. A saved log follows on from its `nextSeq` only when that is at or below `resumedFrom`;
-  otherwise (no confirmed cursor, a `machine:` host, a trimmed copy, `snapshot_required`, or a
-  daemon answering `get_thread` with `next_seq` below the cursor asked from) it is rebuilt from 0
-  and swapped in whole.
+  `hello.journal_id` matches. A subscribe answer whose head is below the cursor asked from is a
+  reset (an older daemon reports a wiped or replaced journal only this way): the client moves its
+  cursors to the head, confirms no cursor and reports `snapshotRequired`. `ReadyInfo.resumedFrom` is
+  the cursor the daemon accepted and replayed after. A saved log follows on from its `nextSeq` only
+  when that is at or below `resumedFrom`; otherwise (no confirmed cursor, a `machine:` host, a
+  trimmed copy, `snapshot_required` or a reset) it is rebuilt from 0 and swapped in whole. Retrying
+  a failed thread follows the same rule.
 - `snapshot_required` stops every open log from taking live events at once and rebuilds each from
   0, so an event that lands between the answer and the reload cannot move a log past the gap.
 - A saved or stale log never folds live events. A loading log holds them (up to 2,000) and the load
   merges them by sequence onto the pages it read: one the pages carried is skipped, a later one is
-  applied. Past 2,000 the log reads its gap again from its own cursor. A failed load leaves a log
-  that had held events marked stale, so it reads its gap before taking events again.
+  applied. Past 2,000 the log reads its gap again from its own cursor. A failed load leaves any log
+  with content marked stale, so it reads its gap before taking events again.
 
 *Saved copy.* IndexedDB (`rein-thread-cache`): 50 logs per daemon, 2 MB per log (newest turns
 kept, marked trimmed), lists of at most 1,000 summaries and 4 MB, 50 MB in all (least recently
@@ -5378,8 +5380,8 @@ without the flag is replayed in full, and an older daemon never sends the flag.
 
 **Consequences.** A phone opens on its threads offline and a reconnect after hours costs one list
 plus a gap read per open thread, never an unbounded replay. The desktop app and a browser on a
-daemon URL no longer show a saved list before the first `hello` (no trusted identity yet); they
-still read saved logs as threads open. A saved tool call shows only its name (a file tool also its path) until
+daemon URL show their saved list only once the first `hello` names the journal (no trusted
+identity before it); they read saved logs as threads open. A saved tool call shows only its name (a file tool also its path) until
 the thread catches up. Saved threads are readable on the device by anyone who can read the app's storage; the
 privacy policy says what is kept. Saves happen at most every 5 s and when the app is put away. The
 list is still reloaded on every connect (one request), because a summary can change without a
