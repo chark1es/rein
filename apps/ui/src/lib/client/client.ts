@@ -630,6 +630,15 @@ export function chunkText(text: string, size: number): Array<[number, string, bo
   return pieces.map((piece, index) => [index, piece, index === pieces.length - 1]);
 }
 
+/** The Network Information API's object, where the browser has one. */
+function networkInformation(): EventTarget | null {
+  if (typeof navigator === "undefined") return null;
+  const connection = (navigator as Navigator & { connection?: unknown }).connection;
+  return connection && typeof (connection as EventTarget).addEventListener === "function"
+    ? (connection as EventTarget)
+    : null;
+}
+
 export class ReinClient {
   private readonly options: Required<
     Pick<ClientOptions, "url" | "transportLabel" | "requestTimeoutMs">
@@ -693,6 +702,8 @@ export class ReinClient {
   private readonly onWake = (): void => this.wake();
   /** A network change or an app resume: the paths may be gone, re-dial them. */
   private readonly onNetworkWake = (): void => this.wake({ redial: true });
+  /** `navigator.connection`, while the client listens to its changes. */
+  private networkInfo: EventTarget | null = null;
   /** The transport reported `degraded`: it is re-dialing within its grace. */
   private transportDegraded = false;
   private readonly onVisibilityChange = (): void => {
@@ -1614,6 +1625,11 @@ export class ReinClient {
     if (hasDocument) {
       document.addEventListener("visibilitychange", this.onVisibilityChange);
     }
+    // A handoff between networks (Wi-Fi to cellular) often fires no
+    // `online` event; the Network Information API's change does, where the
+    // browser has it.
+    this.networkInfo = networkInformation();
+    this.networkInfo?.addEventListener("change", this.onNetworkWake);
   }
 
   private removeWakeListeners(): void {
@@ -1628,6 +1644,8 @@ export class ReinClient {
     if (typeof document !== "undefined") {
       document.removeEventListener("visibilitychange", this.onVisibilityChange);
     }
+    this.networkInfo?.removeEventListener("change", this.onNetworkWake);
+    this.networkInfo = null;
   }
 
   private scheduleReconnect(options: { relayRestart?: boolean } = {}): void {

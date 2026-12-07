@@ -2015,3 +2015,38 @@ describe("Retry now (council r1)", () => {
     }
   });
 });
+
+describe("a network handoff without an online event (council r1)", () => {
+  it("re-dials and probes when navigator.connection changes", async () => {
+    vi.useFakeTimers();
+    const windowStub = new EventTarget();
+    const connection = new EventTarget();
+    Object.defineProperty(globalThis, "window", { value: windowStub, configurable: true });
+    Object.defineProperty(globalThis.navigator, "connection", {
+      value: connection,
+      configurable: true,
+    });
+    try {
+      class RedialTransport extends FakeTransport {
+        readonly redialNow = vi.fn();
+      }
+      const { client, transports } = harness(() => new RedialTransport());
+      client.start();
+      await vi.advanceTimersByTimeAsync(2_000);
+      const first = transports[0] as RedialTransport;
+      connection.dispatchEvent(new Event("change"));
+      expect(first.redialNow).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(first.sent.some((frame) => frame.body.type === "list_hosts")).toBe(true);
+
+      // Stopping stops listening.
+      client.stop();
+      connection.dispatchEvent(new Event("change"));
+      expect(first.redialNow).toHaveBeenCalledTimes(1);
+    } finally {
+      Reflect.deleteProperty(globalThis.navigator, "connection");
+      Reflect.deleteProperty(globalThis, "window");
+      vi.useRealTimers();
+    }
+  });
+});
