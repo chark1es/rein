@@ -592,10 +592,17 @@ function PairFirst({
   onType: () => void;
   onClose: () => void;
 }) {
-  const { t } = useTranslation(["pairing", "common"]);
+  const { t } = useTranslation(["pairing", "common", "sidebar", "settings"]);
   const titleId = useId();
   const busy = useRemote((state) => state.busy);
   const [retrying, setRetrying] = useState(false);
+  // Where the desktop app makes a pairing code, in the app's own words, so
+  // the path matches what the person sees there.
+  const pairingPath = [
+    t("sidebar:footer.settings"),
+    t("settings:nav.sections.hosts"),
+    t("settings:hosts.pairThroughRelay"),
+  ].join(" → ");
   const retry = async () => {
     setRetrying(true);
     const outcome = await pickMachine(machine.id, { quiet: true });
@@ -629,7 +636,7 @@ function PairFirst({
                 ? "add.connect.pairAgainBody"
                 : "add.connect.pairFirstBody"
           }
-          values={{ name: machine.name, command: PAIR_COMMAND }}
+          values={{ name: machine.name, command: PAIR_COMMAND, path: pairingPath }}
           components={{ code: <span className="q-mono" /> }}
         />
       </p>

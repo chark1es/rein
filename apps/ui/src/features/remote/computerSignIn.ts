@@ -31,7 +31,13 @@ import { getClient, onClientChange } from "@/lib/store/appStore";
 import type { ConnectError } from "./connect";
 import { isUnsupported, loadRelayStatus, type RelayLinkSignIn } from "./RelayLinkRow";
 import { RemoteFailure } from "./remoteError";
-import { connectProviders, remoteStore, shellKind, useRemote } from "./remoteStore";
+import {
+  connectProviders,
+  refreshMachines,
+  remoteStore,
+  shellKind,
+  useRemote,
+} from "./remoteStore";
 import { currentConnectClient, loadConnectClient } from "./session";
 
 /** Why making this computer reachable did not finish. */
@@ -41,8 +47,11 @@ export type ComputerSignInPhase =
   | { kind: "idle" }
   /** Starting the grant, approving it, or waiting for the link. */
   | { kind: "working" }
-  /** Signed in during this session; the link takes over from here. */
-  | { kind: "reachable" }
+  /**
+   * Signed in during this session; the link takes over from here.
+   * `machineId` is this computer's entry, when the approval named it.
+   */
+  | { kind: "reachable"; machineId?: string }
   | { kind: "failed"; reason: ComputerSignInFailure }
   /** Signed in to another account or rein-connect; only a switch moves it. */
   | { kind: "elsewhere"; conflict: ConnectSignInConflict; connectUrl: string }
@@ -81,8 +90,17 @@ export type ComputerSignInDeps = {
     },
   ): Promise<ConnectSignInOutcome>;
   cancel(client: ReinClient): Promise<void>;
-  /** Approves with the app's session; refuses when it is no longer `target`'s. */
-  approve(target: SignInTarget, grantId: string, userCode: string): Promise<void>;
+  /**
+   * Approves with the app's session; refuses when it is no longer
+   * `target`'s. Answers the computer's machine id when the relay names it.
+   */
+  approve(target: SignInTarget, grantId: string, userCode: string): Promise<string | null>;
+  /**
+   * This computer just became reachable from this app's sign-in: the
+   * account's computer list is out of date, and pairing a phone with this
+   * computer needs its new entry.
+   */
+  onReachable(machineId: string | null): void;
   delay(ms: number): Promise<void>;
   now(): number;
 };
@@ -279,10 +297,12 @@ export function createComputerSignIn(deps: ComputerSignInDeps): ComputerSignIn {
       }
 
       report({ kind: "working" });
+      let machineId: string | null = null;
       try {
         // The last check before the app's session vouches for the grant.
         if (!live()) throw STALE;
-        await settle(deps.approve(target, outcome.grant_id, outcome.user_code));
+        machineId =
+          (await settle(deps.approve(target, outcome.grant_id, outcome.user_code))) ?? null;
       } catch (error) {
         if (error === STALE || !live()) return "stale";
         await deps.cancel(client).catch(() => undefined);
@@ -308,11 +328,18 @@ export function createComputerSignIn(deps: ComputerSignInDeps): ComputerSignIn {
         }
         return "done";
       }
+      let ended: ComputerSignInPhase;
       try {
-        report(await waitForLink(client));
+        ended = await waitForLink(client);
       } catch (error) {
         if (error === STALE) return "stale";
         throw error;
+      }
+      if (ended.kind === "reachable") {
+        report(machineId ? { kind: "reachable", machineId } : ended);
+        deps.onReachable(machineId);
+      } else {
+        report(ended);
       }
       return "done";
     };
@@ -401,7 +428,13 @@ export const computerSignIn = createComputerSignIn({
     ) {
       throw new RemoteFailure({ kind: "connectStatus", params: { status: 401 } });
     }
-    await client.approveDeviceGrant(grantId, userCode);
+    const approved = await client.approveDeviceGrant(grantId, userCode);
+    return approved.device.machine_id ?? null;
+  },
+  onReachable() {
+    // The new computer joins the account's list, so Settings → Hosts &
+    // devices → Pair through relay can make a code for it right away.
+    void refreshMachines();
   },
   delay: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   now: () => Date.now(),

@@ -94,15 +94,15 @@
       "inUse": "In use",
       "notPaired": "Not paired with this phone",
       "pairFirstTitle": "Pair with {{name}} first",
-      "pairFirstBody": "On {{name}}, run <code>{{command}}</code>, then scan the QR code or type the code it shows. {{name}} approves this phone once you compare a code.",
+      "pairFirstBody": "On {{name}}, open the rein app and go to {{path}}, then scan the QR code or type the code it shows. {{name}} approves this phone once you compare a code. Without the app, run <code>{{command}}</code> on {{name}} instead.",
       "pairFirstClose": "Close",
       "pairFirstScan": "Scan QR code",
       "pairFirstType": "Type code",
       "unconfirmedTitle": "Couldn't check {{name}}",
-      "unconfirmedBody": "rein-connect didn't say whether this phone is paired with {{name}}. Try again, or pair now: on {{name}}, run <code>{{command}}</code>, then scan the QR code or type the code it shows.",
+      "unconfirmedBody": "rein-connect didn't say whether this phone is paired with {{name}}. Try again, or pair now: on {{name}}, open the rein app and go to {{path}}, then scan the QR code or type the code it shows. Without the app, run <code>{{command}}</code> there.",
       "codeNotCompared": "Code not compared yet",
       "pairAgainTitle": "Compare the code with {{name}} first",
-      "pairAgainBody": "This phone is linked to {{name}}, but it never compared {{name}}'s code here, or {{name}} has a new key since. On {{name}}, run <code>{{command}}</code>, then scan the QR code or type the code it shows, and compare the code.",
+      "pairAgainBody": "This phone is linked to {{name}}, but it never compared {{name}}'s code here, or {{name}} has a new key since. On {{name}}, open the rein app and go to {{path}}, then scan the QR code or type the code it shows, and compare the code. Without the app, run <code>{{command}}</code> there.",
       "pickAs": "Signed in as {{account}}. Tap the computer this phone should use."
     },
     "resume": {

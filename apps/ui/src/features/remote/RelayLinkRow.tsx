@@ -159,11 +159,14 @@ export function RelayLinkView({
   now,
   connectUrl,
   signIn: controls,
+  onPair,
 }: {
   status: RelayLinkStatus;
   now: number;
   connectUrl?: string | null | undefined;
   signIn?: RelayLinkSignIn | null | undefined;
+  /** Opens the pairing code, offered once this app made the computer reachable. */
+  onPair?: (() => void) | undefined;
 }) {
   const { t } = useTranslation("settings");
   if (status.state === "off") return null;
@@ -237,7 +240,20 @@ export function RelayLinkView({
         }
         break;
       case "reachable":
-        if (status.state === "connected") detail = t("hosts.relayLink.reachable");
+        if (status.state === "connected") {
+          // The next step for a phone, as a quiet link: a pairing code for
+          // this computer.
+          detail = onPair ? (
+            <>
+              {t("hosts.relayLink.reachable")}{" "}
+              <button type="button" className="q-link" onClick={onPair}>
+                {t("hosts.relayLink.pairPhone")}
+              </button>
+            </>
+          ) : (
+            t("hosts.relayLink.reachable")
+          );
+        }
         break;
       case "failed":
         if (status.state !== "connected") {
@@ -307,13 +323,21 @@ export function RelayLinkRow({
   now,
   connectUrl,
   signIn,
+  onPair,
 }: {
   now: number;
   connectUrl?: string | null | undefined;
   signIn?: RelayLinkSignIn | null | undefined;
+  onPair?: (() => void) | undefined;
 }) {
   const status = useRelayLinkStatus();
   return status ? (
-    <RelayLinkView status={status} now={now} connectUrl={connectUrl} signIn={signIn} />
+    <RelayLinkView
+      status={status}
+      now={now}
+      connectUrl={connectUrl}
+      signIn={signIn}
+      onPair={onPair}
+    />
   ) : null;
 }

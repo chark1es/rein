@@ -249,7 +249,12 @@ describe("Add a computer (ADR-083)", () => {
     expect(store.pickMachine).not.toHaveBeenCalled();
     expect(remoteStore.getState().activeMachineId).toBeNull();
     const note = screen.getByRole("status", { name: "Pair with orion first" });
-    expect(note.textContent).toContain("reind pair");
+    // The desktop app's own pairing screen comes first, by its real path;
+    // the command stays for a computer without the app.
+    expect(note.textContent).toContain(
+      "open the rein app and go to Settings → Hosts & devices → Pair through relay",
+    );
+    expect(note.textContent).toContain("Without the app, run reind pair on orion");
 
     // Its QR code goes through the scanner; its code goes in the field.
     scanner.scanQrCode.mockResolvedValueOnce(CONNECT_LINK);
@@ -352,6 +357,7 @@ describe("Add a computer (ADR-083)", () => {
     expect(store.pickMachine).toHaveBeenCalledWith("m-orion", { quiet: true });
     expect(window.location.pathname).toBe("/add");
     const note = screen.getByRole("status", { name: "Couldn't check orion" });
+    expect(note.textContent).toContain("Settings → Hosts & devices → Pair through relay");
     expect(note.textContent).toContain("reind pair");
     expect(within(note).getByRole("button", { name: "Scan QR code" })).toBeTruthy();
 

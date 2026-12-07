@@ -168,6 +168,17 @@ describe("relay link row", () => {
       expect(working).not.toContain("<button");
       const done = withSignIn(status({ state: "connected" }), { kind: "reachable" });
       expect(done).toContain("Reachable from your other devices.");
+      // With a way to open pairing, the next step is a quiet link.
+      const withPair = renderToStaticMarkup(
+        createElement(RelayLinkView, {
+          status: status({ state: "connected" }),
+          now: NOW,
+          signIn: controls({ kind: "reachable", machineId: "m-desk" }),
+          onPair: () => {},
+        }),
+      );
+      expect(withPair).toContain('class="q-link">Pair a phone</button>');
+      expect(done).not.toContain("Pair a phone");
     });
 
     it("names a failure briefly and offers to try again", () => {

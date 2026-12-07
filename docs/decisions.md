@@ -6136,6 +6136,14 @@ the client cannot match to anything, and the app would wait out its deadline. Th
 today's `reind login` hint. A relay older than the approve endpoint answers 404; the app cancels the
 daemon's grant and falls back the same way.
 
+**Then the phone pairs.** A computer the phone can see still needs the phone paired with it, and
+the code comparison stays (ADR-042, ADR-083). The phone's "Pair with … first" note now points at the
+desktop app's own pairing screen by its real path (Settings → Hosts & devices → Pair through relay),
+with `reind pair` as the line for a computer without the app. Once the app has made its computer
+reachable, it reads the account's computers again, so that screen can make a code for the new
+computer without a restart, and picks this computer by default (the approval names its machine).
+The relay-link row adds a quiet "Pair a phone" link to that screen.
+
 **Signing out.** Signing the desktop app out does not sign the computer out: the phone should still
 reach it. The app's sign-out confirmation says so. `reind logout` (or revoking the computer under
 Devices) is how a computer leaves the account.

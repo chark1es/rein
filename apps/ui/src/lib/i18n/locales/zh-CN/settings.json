@@ -572,6 +572,7 @@
       "makeReachable": "让这台电脑可被连接",
       "useThisAccount": "改用此账号",
       "signInHere": "让这台电脑登录到这里",
+      "pairPhone": "配对手机",
       "elsewhereAccount": "这台电脑登录的是另一个账号，你的其他设备无法连接它。",
       "elsewhereRelay": "这台电脑登录的是 {{host}}，你的其他设备无法连接它。",
       "failed": {

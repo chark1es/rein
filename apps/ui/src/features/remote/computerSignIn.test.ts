@@ -8,6 +8,7 @@ vi.mock("@/lib/store/appStore", () => ({
 }));
 vi.mock("./remoteStore", () => ({
   connectProviders: vi.fn(),
+  refreshMachines: vi.fn(),
   remoteStore: { getState: vi.fn(), subscribe: () => () => {} },
   shellKind: () => "desktop",
   useRemote: vi.fn(),
@@ -62,7 +63,8 @@ function fakes(overrides: Partial<ComputerSignInDeps> = {}): Fakes {
     provider: vi.fn(async () => "orbit"),
     start: vi.fn(async () => started),
     cancel: vi.fn(async () => {}),
-    approve: vi.fn(async () => {}),
+    approve: vi.fn(async () => null),
+    onReachable: vi.fn(),
     delay: vi.fn(async (ms: number) => {
       clock += ms;
     }),
@@ -94,6 +96,27 @@ describe("computer sign-in", () => {
     expect(deps.approve).toHaveBeenCalledWith(TARGET, "grant-1", "ABCD-1234");
     expect(deps.delay).toHaveBeenCalledWith(SIGN_IN_POLL_MS);
     expect(runner.getPhase()).toEqual({ kind: "reachable" });
+  });
+
+  it("refreshes the account's computers once this one is reachable", async () => {
+    // The app can pair a phone with this computer only once its new entry is
+    // in the list, without a restart.
+    const deps = fakes({ approve: vi.fn(async () => "machine-new") });
+    deps.relayStatus
+      .mockResolvedValueOnce(status({ state: "not_signed_in" }))
+      .mockResolvedValueOnce(status({ state: "connected" }));
+    const runner = createComputerSignIn(deps);
+    await runner.run({ auto: true });
+    expect(runner.getPhase()).toEqual({ kind: "reachable", machineId: "machine-new" });
+    expect(deps.onReachable).toHaveBeenCalledTimes(1);
+    expect(deps.onReachable).toHaveBeenCalledWith("machine-new");
+
+    // A failure, or a computer that needed nothing, refreshes nothing.
+    deps.start.mockResolvedValueOnce({ outcome: "already_signed_in" });
+    await runner.run({ auto: true });
+    deps.approve.mockRejectedValueOnce(connectError(403, "grant_code_mismatch"));
+    await runner.run();
+    expect(deps.onReachable).toHaveBeenCalledTimes(1);
   });
 
   it("does nothing for a remote machine, a phone or a signed-out app", async () => {
