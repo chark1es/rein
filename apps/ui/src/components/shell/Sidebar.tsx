@@ -88,6 +88,7 @@ import {
 } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import { hostStatus } from "./hostStatus";
+import { sidebarSpeaksFor, useConnectionProblem } from "./useConnectionProblem";
 
 const SKELETON_WIDTHS: Array<[string, string]> = [
   ["78%", "42%"],
@@ -629,6 +630,8 @@ function ThreadsSidebar() {
   const selectedId = useApp((state) => state.ui.selectedThreadId);
   const layout = useApp((state) => state.ui.layout);
   const connection = useApp((state) => state.connection);
+  // Said once: a blocked reason belongs to the banner (ADR-092).
+  const { problem: connectionProblem } = useConnectionProblem({ effects: false });
   // A phone with no computer is not offline (ADR-083).
   const noComputer = useApp((state) => state.noComputer);
   const state = useApp((s) => s);
@@ -728,7 +731,7 @@ function ThreadsSidebar() {
         </button>
       </div>
 
-      {connection.status === "offline" && !error && !noComputer ? (
+      {!error && !noComputer && sidebarSpeaksFor(connectionProblem, connection.status) ? (
         <OfflineNotice
           connection={connection}
           remoteName={stored?.machineName ?? null}

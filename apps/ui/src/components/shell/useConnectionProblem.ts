@@ -7,6 +7,7 @@ import {
   problemDelayMs,
   type RemoteConnectionFacts,
 } from "@/lib/client/connectionStatus";
+import type { ConnectionSnapshot } from "@/lib/client/types";
 import { getClient, useApp } from "@/lib/store/appStore";
 
 /** While the link is down, rein-connect's presence is re-read this often. */
@@ -91,7 +92,13 @@ function useRemoteFacts(): { facts: RemoteConnectionFacts | null; name: string |
  * presence is re-read every 15 s, and a computer coming back online wakes
  * the client at once instead of waiting out its backoff.
  */
-export function useConnectionProblem(): { problem: ConnectionProblem | null; name: string | null } {
+export function useConnectionProblem(options: { effects?: boolean } = {}): {
+  problem: ConnectionProblem | null;
+  name: string | null;
+} {
+  // Only the banner and the phone inbox drive presence reads and wakes; a
+  // reader that just needs the answer (the sidebar) passes `effects: false`.
+  const effects = options.effects !== false;
   const snapshot = useApp((state) => state.connection);
   const noComputer = useApp((state) => state.noComputer);
   const localName = useApp((state) =>
@@ -122,7 +129,8 @@ export function useConnectionProblem(): { problem: ConnectionProblem | null; nam
   }, [waiting, dueAt]);
 
   // Fresh presence while a rein-connect computer is unreachable.
-  const down = problem !== null && remote.facts !== null && problem.severity === "transient";
+  const down =
+    effects && problem !== null && remote.facts !== null && problem.severity === "transient";
   useEffect(() => {
     if (!down) return;
     refreshPresenceSoon();
@@ -136,13 +144,27 @@ export function useConnectionProblem(): { problem: ConnectionProblem | null; nam
   useEffect(() => {
     const before = wasOnline.current;
     wasOnline.current = hostOnline;
-    if (before === false && hostOnline === true && snapshot.status !== "online") {
+    if (effects && before === false && hostOnline === true && snapshot.status !== "online") {
       getClient().wake();
     }
-  }, [hostOnline, snapshot.status]);
+  }, [effects, hostOnline, snapshot.status]);
 
   return {
     problem: problem && !waiting ? problem : null,
     name: remote.name ?? localName,
   };
+}
+
+/**
+ * Whether the sidebar's own notice speaks for this problem beside the thread
+ * list: only a connection the client stopped retrying for a reason retrying
+ * could fix. A blocked reason (sign in, refused device, switched off, old
+ * version) always shows in the banner with its action and Details, and the
+ * sidebar's generic notice stands down, so the reason is said in one place.
+ */
+export function sidebarSpeaksFor(
+  problem: ConnectionProblem | null,
+  status: ConnectionSnapshot["status"],
+): boolean {
+  return status === "offline" && problem?.severity !== "blocked";
 }

@@ -12,7 +12,7 @@ import {
   runConnectionAction,
 } from "./ConnectionDetails";
 import { connectionHeadline, connectionSecondary } from "./connectionCopy";
-import { useConnectionProblem } from "./useConnectionProblem";
+import { sidebarSpeaksFor, useConnectionProblem } from "./useConnectionProblem";
 
 /**
  * The desktop connection banner (ADR-092): what is wrong in one plain
@@ -21,7 +21,8 @@ import { useConnectionProblem } from "./useConnectionProblem";
  * a blip that heals within a second never shows it.
  *
  * `beside` names where it sits: next to the thread list, a stopped
- * connection is already explained by the sidebar's own notice.
+ * connection retrying could fix is the sidebar notice's to say; a blocked
+ * reason is always said here (`sidebarSpeaksFor`).
  */
 export function OfflineBanner({
   inline = false,
@@ -39,7 +40,7 @@ export function OfflineBanner({
   const detailsId = useId();
 
   if (!problem) return null;
-  if (beside === "threads" && status === "offline" && sidebarOpen) return null;
+  if (beside === "threads" && sidebarOpen && sidebarSpeaksFor(problem, status)) return null;
 
   const secondary = connectionSecondary(problem, lastSyncAt, t);
   const action = problemAction(problem);

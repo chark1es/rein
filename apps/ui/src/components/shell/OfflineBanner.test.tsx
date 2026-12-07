@@ -27,9 +27,20 @@ vi.mock("@/lib/store/appStore", () => ({
   navigate: mock.navigate,
 }));
 
+import { diagnoseConnection } from "@/lib/client/connectionStatus";
 import { clientProto, protoError } from "@/lib/client/errors";
 import { setLocalePreference } from "@/lib/i18n";
 import { OfflineBanner } from "./OfflineBanner";
+import { sidebarSpeaksFor } from "./useConnectionProblem";
+
+/** The current mock connection, diagnosed as the shell would. */
+function diagnosed() {
+  return diagnoseConnection({
+    snapshot: mock.state.connection as unknown as ConnectionSnapshot,
+    deviceOnline: true,
+    remote: null,
+  });
+}
 
 const initialRemote = remoteStore.getState();
 
@@ -243,6 +254,30 @@ describe("connection banner (ADR-092)", () => {
     mock.state.ui.layout.sidebarOpen = false;
     rerender(<OfflineBanner beside="threads" />);
     expect(text()).toBe("Can't reach atlas");
+  });
+
+  it("says a blocked reason beside the thread list even with the sidebar open", () => {
+    mock.state.ui.layout.sidebarOpen = true;
+    connection({
+      status: "offline",
+      error: clientProto("unauthorized", "unauthorized"),
+      lastClose: { code: 4401, reason: "bad token" },
+    });
+    const { rerender } = render(<OfflineBanner beside="threads" />);
+    expect(text()).toBe("atlas no longer accepts this device");
+    expect(screen.getByRole("button", { name: "Open settings" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Details" })).toBeTruthy();
+    // The sidebar's generic notice stands down for it: one place only.
+    expect(sidebarSpeaksFor(diagnosed(), "offline")).toBe(false);
+
+    connection({
+      status: "offline",
+      error: clientProto("unsupported", "unsupportedVersion"),
+      lastClose: { code: 4402, reason: "unsupported" },
+    });
+    rerender(<OfflineBanner beside="threads" />);
+    expect(text()).toBe("atlas runs a rein version this app can't use");
+    expect(screen.getByRole("button", { name: "Retry now" })).toBeTruthy();
   });
 
   it("says nothing while online, during a first connect, or with no computer", () => {
