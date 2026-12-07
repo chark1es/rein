@@ -147,6 +147,23 @@ export type PendingMessage = {
   attachments: Attachment[];
   at: string;
   sending: boolean;
+  /** Held by the outbox until the connection is back (ADR-093). */
+  waiting?: boolean;
+  /**
+   * Never confirmed: the host refused it after the composer cleared, or stayed
+   * out of reach. The row keeps the text and offers Retry (ADR-093).
+   */
+  unsent?: boolean;
+  /**
+   * With `unsent`: it may already be in the thread, and the daemon cannot
+   * recognise a repeat, so only an explicit Send again sends it (ADR-093).
+   */
+  uncertain?: boolean;
+  /**
+   * Sent to a daemon that names its own item ids: equal text is the only way
+   * to match its transcript row. Every other row matches by its id alone.
+   */
+  legacy?: boolean;
 };
 
 export type ApprovalState = {
@@ -448,11 +465,17 @@ export function foldEvent(
       if (item.kind === "message") {
         if (item.role === "user") {
           if (messageExists(log, item.item_id)) return log;
-          const pendingIndex = log.pending.findIndex(
-            (message) => message.text.trim() === item.text.trim(),
-          );
+          // A row sent with a client message id carries the item id the
+          // daemon journals it under (ADR-093). A keyed item replaces only the
+          // row with its id: never a different reply with the same words, or
+          // one still waiting. Equal text matches only an item a daemon named
+          // itself, and only a row actually sent to such a daemon.
+          const pendingIndex = item.item_id.startsWith("item_client_")
+            ? log.pending.findIndex((message) => message.id === item.item_id)
+            : log.pending.findIndex(
+                (message) => message.legacy === true && message.text.trim() === item.text.trim(),
+              );
           if (pendingIndex >= 0) log.pending.splice(pendingIndex, 1);
-          log.pending = log.pending.filter((message) => message.id !== item.item_id);
           const cue: StreamTurn = {
             id: `cue:user:${item.item_id}`,
             startedAt: itemAt,

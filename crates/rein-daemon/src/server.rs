@@ -72,6 +72,9 @@ pub struct AppState {
     /// second thread (ADR-062).
     pub thread_starts:
         Arc<crate::thread_starts::StartRegistry<crate::thread_starts::ThreadStartOutcome>>,
+    /// Sends by thread and client message id, so a resent message is never
+    /// appended twice (ADR-093).
+    pub message_sends: Arc<crate::thread_starts::StartRegistry<MessageSendOutcome>>,
     /// This machine's defaults for new thread worktrees.
     pub worktree_settings: Arc<crate::worktrees::settings::WorktreeSettingsStore>,
     /// This machine's Labs switches for rewinding a thread.
@@ -1207,6 +1210,101 @@ impl Connection {
     }
 }
 
+/// What one send under a client message id produced, or the refusal the
+/// client saw (ADR-093).
+pub type MessageSendOutcome = Result<ResponseBody, ProtoError>;
+
+/// Sends a client's message under the id the client chose for it (ADR-093).
+///
+/// The send is idempotent per thread and id, the way `create_thread` is by its
+/// start id (ADR-062):
+///
+/// - A send still running is joined: a resend waits for its outcome.
+/// - A send that finished within the registry's window answers again with its
+///   outcome (the acceptance, or the same refusal).
+/// - Past that window, or after a daemon restart, the thread itself is read:
+///   the message is journaled under an item id derived from the client's id,
+///   so a message the thread holds is answered as accepted and never appended
+///   twice.
+///
+/// The send itself runs in its own task, so a request whose connection drops
+/// never cancels the send a resend is going to join. A transient internal
+/// failure is not remembered: it changed nothing, so a resend tries again.
+async fn send_message_for_client(
+    state: &AppState,
+    thread_id: rein_protocol::ThreadId,
+    text: String,
+    attachments: Vec<rein_protocol::AttachmentId>,
+    mode: crate::threads::SendMode,
+    turn_id: Option<rein_protocol::TurnId>,
+    client_message_id: String,
+) -> Result<ResponseBody, ProtoError> {
+    if !crate::thread_starts::valid_start_id(&client_message_id) {
+        return Err(ProtoError::new(
+            ProtoErrorCode::InvalidRequest,
+            format!(
+                "client_message_id must be 1 to {} printable characters with no spaces",
+                crate::thread_starts::START_ID_MAX_LEN
+            ),
+            "Send a UUID as the message id",
+        ));
+    }
+    let key = format!("{}\u{1f}{client_message_id}", thread_id.as_str());
+    // The thread's record (its kept receipt first) is read for every send, and
+    // the answer is handed to the registry as `known`. The registry still
+    // answers from its own entry when it has one, so a send that is running
+    // now is joined and its half-written state is never taken for an answer;
+    // and an entry that expires between this read and `run` cannot let the
+    // send run again, because the receipt read here already answers it.
+    let known = match state
+        .manager
+        .client_message_receipt(&thread_id, &client_message_id)
+        .await
+    {
+        Ok(Some(accepted)) => Some(Ok(message_accepted(accepted))),
+        Ok(None) => None,
+        Err(error) => Some(Err(error.into_proto())),
+    };
+    let manager = Arc::clone(&state.manager);
+    let task_id = client_message_id.clone();
+    let outcome = state
+        .message_sends
+        .run(
+            &key,
+            || known,
+            move || async move {
+                manager
+                    .send_client_message(&thread_id, text, attachments, mode, turn_id, &task_id)
+                    .await
+                    .map(message_accepted)
+                    .map_err(crate::threads::ManagerError::into_proto)
+            },
+        )
+        .await
+        .ok_or_else(|| {
+            ProtoError::new(
+                ProtoErrorCode::Internal,
+                "the send stopped before it finished",
+                "Send the message again",
+            )
+        })?;
+    if matches!(&outcome, Err(error) if error.code == ProtoErrorCode::Internal) {
+        state.message_sends.forget_finished(&key);
+    }
+    outcome
+}
+
+/// The answer to an accepted send.
+fn message_accepted(accepted: crate::threads::AcceptedMessage) -> ResponseBody {
+    ResponseBody::MessageAccepted {
+        thread_id: accepted.thread_id,
+        turn_id: accepted.turn_id,
+        seq: accepted.seq,
+        queued_message_id: accepted.queued_message_id,
+        unrecorded: accepted.unrecorded,
+    }
+}
+
 /// Creates a thread for a client's `create_thread`.
 ///
 /// With a start id the create is idempotent (ADR-062): it runs once, in its
@@ -1764,6 +1862,7 @@ impl Connection {
                             memory: true,
                             usage_model_merges: true,
                             journal_id: self.state.manager.journal_id().await,
+                            client_message_ids: true,
                         })
                     }
                 }
@@ -1901,6 +2000,30 @@ impl Connection {
                     attachments,
                     steer,
                     turn_id,
+                    client_message_id: Some(client_message_id),
+                } => {
+                    send_message_for_client(
+                        &self.state,
+                        thread_id,
+                        text,
+                        attachments,
+                        if steer {
+                            crate::threads::SendMode::Steer
+                        } else {
+                            crate::threads::SendMode::Queue
+                        },
+                        turn_id,
+                        client_message_id,
+                    )
+                    .await
+                }
+                ClientRequest::SendMessage {
+                    thread_id,
+                    text,
+                    attachments,
+                    steer,
+                    turn_id,
+                    client_message_id: None,
                 } => self
                     .state
                     .manager
@@ -1916,13 +2039,7 @@ impl Connection {
                         turn_id,
                     )
                     .await
-                    .map(|accepted| ResponseBody::MessageAccepted {
-                        thread_id: accepted.thread_id,
-                        turn_id: accepted.turn_id,
-                        seq: accepted.seq,
-                        queued_message_id: accepted.queued_message_id,
-                        unrecorded: accepted.unrecorded,
-                    })
+                    .map(message_accepted)
                     .map_err(crate::threads::ManagerError::into_proto),
                 ClientRequest::RewindThread {
                     thread_id,

@@ -256,6 +256,15 @@ pub enum ResponseBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(as = "Option<String>", optional)]
         journal_id: Option<String>,
+        /// Whether the daemon makes `SendMessage` idempotent by its
+        /// `client_message_id` (ADR-093).
+        ///
+        /// A client resends a message whose answer it lost only when this is
+        /// set: an older daemon omits it (`false`), ignores the id, and would
+        /// append the message a second time.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        client_message_ids: bool,
     },
     /// Host list.
     Hosts {
@@ -1824,6 +1833,7 @@ mod tests {
                 usage_hidden_models,
                 memory,
                 usage_model_merges,
+                client_message_ids,
                 ..
             } => {
                 assert_eq!(daemon_machine_id, None);
@@ -1838,6 +1848,8 @@ mod tests {
                 assert!(!memory);
                 // ... and merges no models.
                 assert!(!usage_model_merges);
+                // ... and would append a resent message twice.
+                assert!(!client_message_ids);
             }
             other => panic!("unexpected body: {other:?}"),
         }

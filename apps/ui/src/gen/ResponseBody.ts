@@ -243,7 +243,16 @@ usage_model_merges?: boolean,
  * to a different daemon or to a journal whose sequences restarted,
  * whatever address reached it. Omitted by an older daemon.
  */
-journal_id?: string, } | { "type": "hosts", 
+journal_id?: string, 
+/**
+ * Whether the daemon makes `SendMessage` idempotent by its
+ * `client_message_id` (ADR-093).
+ *
+ * A client resends a message whose answer it lost only when this is
+ * set: an older daemon omits it (`false`), ignores the id, and would
+ * append the message a second time.
+ */
+client_message_ids?: boolean, } | { "type": "hosts", 
 /**
  * Reachable hosts.
  */

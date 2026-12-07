@@ -5303,6 +5303,195 @@ project); letting agents edit the person's memories directly and relying on revi
 (the edited text would already have reached other turns); a separate review table (a suggestion
 is a memory row with a `proposal`, so search, export and deletion treat it like any other).
 
+## ADR-089: The relay watches its sockets, drops data instead of sessions, and drains on restart
+
+**Status:** Accepted
+
+**Context.** The relay only noticed a peer when its TCP connection closed. A laptop that went to
+sleep left a half-open socket that stayed "online" forever, and opens to it hung until the
+client's 10 s timeout. A slow reader made `Hub::send` answer `relay_backpressure` with the
+session's `conn_id`, which the daemon treats as end of stream, so a burst of output could cut a
+healthy session. A redeploy killed every socket with no warning, two browser tabs of one device
+evicted each other, `relay_max_frame_bytes` was never enforced, and the `presence` table was
+written but never read.
+
+**Decision.**
+
+- **Liveness.** The relay sends a WebSocket ping on every socket every 15 s and drops a socket
+  that has sent nothing (no frame of any kind, pongs included) for 45 s. Dropping runs the normal
+  close path: the socket's sessions get a `close` at their other end, and a daemon is marked
+  offline as of its *last frame*, not the moment the relay noticed. The timings are
+  `RELAY_PING_INTERVAL_SECS` / `RELAY_IDLE_TIMEOUT_SECS` in `rein-protocol`.
+- **One writer, two lanes, no waiting on shared loops.** Each socket has exactly one writer
+  task and one outbox (`relay/outbox.rs`) with two lanes, every queue bounded. The *control*
+  lane (errors, presence, snapshots, pairing notices) holds 256; a socket that lets it fill has
+  stopped reading and is dropped (`overloaded`). The *ordered* lane holds everything that belongs
+  to a session, first in, first out: opens, data, closes, guest requests, chunks and cancels, and
+  ping echoes. Payload-bearing frames are charged against a byte budget (`relay_queue_bytes`,
+  4 MiB; an empty queue always takes one frame so any allowed frame fits) and an event cap
+  (`relay_queue_depth`, 1024) and dropped when they do not fit. Lifecycle events have their own
+  reserves: 64 pending opens (one more is refused with `relay_backpressure` under its `conn_id`;
+  the daemon socket and its other sessions stay up) and 256 pending closes and cancels (a second
+  close for a `conn_id` that has one waiting coalesces into it; overflowing this reserve means the
+  socket is not reading and it is dropped). Lifecycle entries are also bounded in bytes
+  (256 KiB), and a `conn_id` longer than 128 bytes is refused at ingress for every frame kind
+  (`conn_id_too_long`). A second close coalesces only into a waiting close of the same session:
+  an open in between starts a new one. A close carries only its `conn_id`; a peer's close
+  payload is never forwarded. Because opens and closes share the FIFO lane, a reused `conn_id`
+  gets the old close before the new open. When the hub lets a socket go (replaced, account
+  deleted, socket ended) it releases the outbox explicitly: the writer sends a close and stops
+  without draining the backlog, and a guest exchange waiting for room learns at once, even though
+  it still holds a sender (`guest_connection_replaced` or `peer_offline`). The writer takes, in order: a restart, a ping that is
+  due, control, then the ordered lane; every write races the restart signal and a 20 s deadline.
+- **The presence heartbeat is never awaited on a read loop.** A connected daemon's
+  `last_seen_at` heartbeat is queued (latest per daemon wins, at most 10 000 daemons, a retired
+  socket's entry dropped) for one background writer per hub, each write bounded by 5 s; a
+  blocked pool delays only that writer. Frames that need the database to answer (an `open`
+  checks the machine, its pairing and its host switch) still query it on the socket's read loop,
+  bounded by the pool's acquire timeout; only that socket waits, and only for that frame.
+- **Backpressure never ends a session, and never waits.** Routing a data frame happens on the
+  sender's read loop, which all of that socket's sessions share (a daemon serving two tabs), so
+  it never waits: the frame fits the target's budget now or is dropped silently, and the Noise
+  session layer retransmits unacknowledged records. "Full" is read under the same lock the
+  writer releases into, so a queue that drained is never left reporting full. Only a guest
+  exchange's own HTTP task waits for room (up to its timeout). **The relay no longer sends
+  `relay_backpressure` for data at all**, informational or not: a per-frame error would only add
+  traffic, and older daemons treat any error with a `conn_id` as end of stream. A session ends
+  only when one end closes it or its socket is gone (`peer_offline`).
+- **A refused open names its `conn_id`.** Every error answering an `open` (`daemon_offline`,
+  `daemon_missing`, `machine_forbidden`, `host_disabled`, `open_invalid`, ...) carries the open's
+  `conn_id`, so the client fails that relay path at once. Errors for other frames stay unscoped
+  unless they concern a session (`session_not_found`, `session_forbidden`, `peer_offline`).
+- **Graceful restart.** On SIGTERM/SIGINT the relay stops accepting, refuses new `/relay`
+  upgrades with `503 relay_restarting`, closes every relay socket with close code 1012 ("service
+  restart") and reason `relay_restarting`, and waits up to 10 s for socket cleanup and in-flight
+  HTTP requests before exiting. An upgrade counts toward the drain from before it authenticates
+  and checks for the shutdown again just before upgrading, and the drain waits for HTTP to stop
+  before it waits for sockets, so no socket can appear after the drain finished. A socket stuck in
+  a write, or one that overflowed while the restart began, still gets its close attempt (bounded
+  to 1 s). The compose files set `stop_grace_period: 15s` so Docker does not kill the drain. It publishes no offline presence for daemons during a restart:
+  every socket is closing and the daemons are back within seconds. *Contract for daemons and
+  apps:* 1012 means "reconnect after a random 0–3 s, don't count it as a failure or grow the
+  backoff".
+- **Sockets per device.** Peers are keyed by connection. A person's device may hold up to eight
+  sockets (browser tabs); the oldest goes beyond that. A daemon keeps one, the newest, because
+  presence is per daemon. Frames route to the socket that owns the session's `conn_id`, and only
+  the two sockets that opened a session may use it.
+- **Frame size.** The WebSocket refuses a message larger than the JSON encoding of a
+  `relay_max_frame_bytes` payload (base64 plus 64 KiB of envelope); a decoded payload above the
+  limit is answered `frame_too_large`.
+- **Presence detail.** `presence.last_seen_at` is written at connect, refreshed about once a
+  minute while connected (so a crash leaves it at most a minute stale) and set to the last frame
+  on disconnect. `MachineSummary` and `PresenceUpdate` gain optional `last_seen_at` and
+  `online_since` (the current connection's start, taken from the hub); older clients ignore them
+  and older relays omit them. The older `last_seen` (device activity) is unchanged.
+
+**Consequences.** A sleeping host shows offline within about a minute and its sessions end
+cleanly. A slow phone sees retransmits instead of a reconnect. Redeploys cost a few seconds of
+relay path, not an error. Memory per socket is bounded by the byte budget plus the event bound.
+
+Rejected: waiting for a slow reader at all, even briefly (a 2 s wait on the daemon's read loop
+for one stalled tab delays the other tab's probe replies past a 1 s path timeout); a congestion
+flag beside the counts (it could be set after the queue drained and stay set); a per-session
+forwarding task (more tasks and state for nothing the drop policy does not already give); keeping
+`relay_backpressure` as an informational event (no client needs it, and old daemons would end
+the session on it); moving relay state out of process for zero-downtime deploys (a larger
+change; the drain plus fast reconnect covers redeploys).
+
+## ADR-093: A message is idempotent by a client message id; the client keeps an outbox
+
+**Status:** Accepted
+
+A reply in flight when the connection dropped was rejected as an internal
+error: the composer showed "Couldn't send the reply" and the row vanished,
+although the daemon may already have appended it. Resending blindly could put
+the same words in the thread (or into a running turn) twice, so the client
+never resent a write, and a reply written while the app was reconnecting could
+not be sent at all.
+
+**Daemon.** `SendMessage.client_message_id` is an optional, client-generated id
+(a UUID) that makes a send idempotent per thread, the way `create_thread.start_id`
+makes a start idempotent (ADR-062). `hello.client_message_ids` says a daemon
+does this.
+
+- The message is journaled under the item id `item_client_<id>`, so the client
+  can match its optimistic row to the transcript row by id.
+- The answer (turn, seq, queued id, unrecorded) is a **receipt** written in the
+  same SQLite transaction as the append that accepts the message, with that
+  append's last sequence. A crash leaves both or neither, so there is no window
+  in which the message is journaled but its answer is not. Receipts are kept for
+  24 hours.
+- A send still running is joined; one that finished within an hour is answered
+  again from memory (the acceptance, or the same refusal), in its own task, so a
+  request whose connection dropped never cancels the send a resend joins.
+- Past that, or after a restart, the receipt answers: exactly the first answer,
+  even after the person removed the queued row (the message never comes back).
+  Without a receipt (an unclear steer, which was never accepted) the thread is
+  read: a steer whose delivery is unknown answers `delivery_unclear` again; a
+  row found by its item id answers as accepted.
+- A transient internal failure is not remembered: it changed nothing.
+
+Guest sends keep their own item ids and attachment holds; a client id names
+the item without holding attachments.
+
+**Client.** Every reply goes through a per-thread outbox, in order. With the
+connection up and nothing waiting ahead, the composer gets the first answer as
+before (sent, unclear, or a refusal that keeps the draft). A reply written while
+the connection or host is down (the composer accepts text for an existing
+thread then; files, mentions, steering and queue edits still need a live
+daemon), or whose answer was lost to a drop, timeout or missing socket, waits
+(*Waiting for connection*) and is sent again with the same id once the
+connection is online. A deduplicating daemon's internal error is asked again
+under the same id too.
+
+One rule guards every resend, in `ReinClient`'s retry loop and in the outbox
+alike: a message that may already have reached a daemon is sent again only to a
+daemon whose own hello, on the connection the resend goes to, reports
+`client_message_ids`. An older daemon (or an older build reached after a
+reconnect) leaves the outcome unknown: the row says **May have been delivered**,
+and only an explicit **Send again**, a new message, sends it. It is never shown
+as failed and never resent on its own.
+
+Only a daemon's refusal ends a reply. While the composer waits it keeps the
+draft as before; after the composer cleared, the row stays as *Not sent* with
+the words, Retry (a new id, since the daemon remembers the refusal) and
+Discard. A reply still unsent two minutes after it first waited is kept the
+same way, with Retry under the same id: long enough for a sleep or a network
+change, short enough that it never lands long after the person stopped
+expecting it. Each thread holds at most 20 waiting replies; a send or a Retry
+past that leaves the draft or the row as it is and says so. When the client
+knows which rein-connect machine it reached (`daemon_machine_id`), a reply
+written for one machine is not sent to another.
+
+Matching: a keyed transcript item replaces only the row with its id. Equal text
+matches only an item the daemon named itself, and only a row actually sent to
+such an older daemon, so a replay never removes a different reply's waiting row
+and another device's same words never take this device's row.
+
+A reply the outbox holds for the person (the composer cleared) is also kept on
+the device, in its own localStorage entry per host and thread beside the
+drafts (at most 20 per thread, dropped after a week): written when it is held,
+rewritten when its state changes, removed when the daemon accepts it or the
+person discards it. On the next start the outbox takes them back before the
+first connect: waiting ones as waiting rows it sends under the same id where
+the resend rule allows, Not sent and May have been delivered ones as those
+rows. The composer's draft is cleared as for a sent reply, so a reload never
+shows a second copy that could be sent again.
+
+The resend rule tracks every attempt: each attempt that may have arrived
+records whether its daemon deduplicated. A reply is sent again under its id
+only if the daemon reached now deduplicates and every such attempt went to a
+deduplicating daemon; an older daemon may have appended it under an id of its
+own that no later daemon can recognise.
+
+Rejected: a receipts table written after the append (a crash between the two
+would let a resend duplicate the message); deriving the answer from the thread
+alone (a restart answered with a different seq, and a removed queue row let a
+resend append the message again); resending writes without an id (an older
+daemon appends twice); keeping the held reply in the composer's draft slot (the
+person's next typing overwrote it, and a reload showed it in the box as well
+as in the outbox).
+
 ## ADR-094: Saved threads per daemon journal, and a bounded replay that never holds the append lock
 
 **Status:** Accepted (provisional number; renumbered at landing)

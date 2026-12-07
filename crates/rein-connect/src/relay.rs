@@ -7,29 +7,80 @@
 //! relay fills in the authenticated device id before forwarding, so a client
 //! cannot impersonate another device.
 //!
+//! Every socket is watched (ADR-089): the relay pings it every 15 s and drops
+//! one it has heard nothing from for 45 s, so a sleeping laptop does not stay
+//! "online" and its sessions end at the other side. A slow peer never ends a
+//! session either: data it cannot take right now is dropped and the Noise
+//! session layer retransmits it. Nothing that routes a frame ever waits on a
+//! slow socket ([`outbox`]). A restarting relay closes every socket with code
+//! 1012 so peers reconnect at once without counting a failure.
+//!
 //! Logging is metadata-only: conn ids and machine ids are fine, payloads are
 //! never formatted.
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use axum::extract::Query;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocketUpgrade};
 use axum::http::HeaderMap;
 use axum::response::Response;
-use chrono::Utc;
-use futures::{SinkExt as _, StreamExt as _};
+use chrono::{DateTime, Utc};
+use futures::{Sink, SinkExt as _, Stream, StreamExt as _};
 use rein_protocol::{
     ConnectDevice, ConnectErrorBody, PresenceUpdate, RelayFrame, RelayFrameKind, RelayOpen,
     RelayServerEvent, RelayService,
 };
 use serde::Deserialize;
-use tokio::sync::{Notify, RwLock, mpsc, oneshot};
+use tokio::sync::{Notify, RwLock, oneshot, watch};
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::api::{AppState, Authed, ClientIp};
 use crate::error::{AppError, Result};
+
+pub mod outbox;
+
+pub use outbox::{
+    CONTROL_QUEUE_DEPTH, Enqueued, MIN_QUEUE_BYTES, Outbox, PeerSender, SendBudget, frame_cost,
+    outbox,
+};
+
+/// How many sockets one person's device may hold at once (browser tabs). The
+/// oldest goes when another opens. A daemon always has exactly one.
+pub const MAX_CLIENT_SOCKETS_PER_DEVICE: usize = 8;
+
+/// How long a stopping relay waits for its sockets to close (ADR-089).
+pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long one socket write may take before the socket counts as broken.
+pub const WRITE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How long a restarting relay tries to deliver its 1012 close.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// How the relay watches one socket it cannot otherwise see.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Liveness {
+    /// How often the relay sends a WebSocket ping.
+    pub ping_every: Duration,
+    /// How long the socket may stay silent (no frame of any kind) before the
+    /// relay drops it.
+    pub idle_timeout: Duration,
+    /// How often a connected daemon's `last_seen_at` is written.
+    pub heartbeat_every: Duration,
+}
+
+impl Liveness {
+    /// The relay's production timings.
+    pub const RELAY: Self = Self {
+        ping_every: Duration::from_secs(rein_protocol::RELAY_PING_INTERVAL_SECS),
+        idle_timeout: Duration::from_secs(rein_protocol::RELAY_IDLE_TIMEOUT_SECS),
+        heartbeat_every: Duration::from_secs(60),
+    };
+}
 
 /// One live peer on the relay.
 #[derive(Clone, Debug)]
@@ -37,7 +88,8 @@ pub struct Peer {
     /// Device id.
     pub device_id: Uuid,
     /// Identity of this WebSocket. A hello or close from an older socket
-    /// cannot speak for the connection that replaced it.
+    /// cannot speak for the connection that replaced it, and frames are
+    /// routed to the socket that opened a session, not just to its device.
     pub connection_id: Uuid,
     /// Whether this socket promised a relay hello in its connect query. A
     /// connection that does not is a build that predates hellos.
@@ -48,8 +100,17 @@ pub struct Peer {
     pub machine_id: Option<Uuid>,
     /// `daemon|desktop|mobile|web`.
     pub kind: String,
-    /// Outbound queue.
-    pub tx: mpsc::Sender<RelayServerEvent>,
+    /// Outbound queues, read by the socket's one writer.
+    pub tx: PeerSender,
+    /// When this socket registered.
+    pub connected_at: DateTime<Utc>,
+}
+
+impl Peer {
+    /// Whether this socket belongs to a daemon, whose presence is per device.
+    pub fn is_daemon(&self) -> bool {
+        self.kind == "daemon"
+    }
 }
 
 /// One client/daemon session.
@@ -69,27 +130,174 @@ pub struct Session {
     ///
     /// A session belongs to the two sockets that opened it, not only to their
     /// devices: a reconnect replaces the socket, and a session left behind must
-    /// not route to the replacement under its old `conn_id`.
+    /// not route to the replacement under its old `conn_id`. Two tabs of one
+    /// browser are two sockets of one device; each only reaches its own
+    /// sessions.
     pub client_connection: Uuid,
     /// The daemon's socket when the session opened.
     pub daemon_connection: Uuid,
 }
 
+impl Session {
+    /// The other end of the session from `connection`, if it is one end.
+    pub fn partner_of(&self, connection: Uuid) -> Option<Uuid> {
+        if connection == self.client_connection {
+            Some(self.daemon_connection)
+        } else if connection == self.daemon_connection {
+            Some(self.client_connection)
+        } else {
+            None
+        }
+    }
+}
+
 /// What closing one socket did to the relay.
 pub struct Unregistered {
-    /// Whether this socket was still the device's live peer. Only a live
-    /// socket's close says anything about the device's presence.
+    /// Whether this socket was still registered. Only a live socket's close
+    /// says anything about the device's presence.
     pub live: bool,
     /// Sessions opened on this socket. The caller tells each partner they are
     /// gone; the device's own presence is untouched when `live` is false.
     pub sessions: Vec<Session>,
 }
 
+/// The connected sockets, by connection and by device.
+#[derive(Debug, Default)]
+struct PeerTable {
+    by_connection: HashMap<Uuid, Peer>,
+    /// Each device's sockets, oldest first.
+    by_device: HashMap<Uuid, Vec<Uuid>>,
+}
+
+impl PeerTable {
+    /// Adds a socket and returns the ones it pushed out.
+    ///
+    /// A daemon is one presence, so its newest socket replaces any older one.
+    /// A person's device may hold several (two tabs of the browser app) up to
+    /// [`MAX_CLIENT_SOCKETS_PER_DEVICE`]; the oldest goes beyond that.
+    fn insert(&mut self, peer: Peer) -> Vec<Peer> {
+        let keep = if peer.is_daemon() {
+            0
+        } else {
+            MAX_CLIENT_SOCKETS_PER_DEVICE - 1
+        };
+        let connections = self.by_device.entry(peer.device_id).or_default();
+        let mut evicted = Vec::new();
+        while connections.len() > keep {
+            let oldest = connections.remove(0);
+            if let Some(old) = self.by_connection.remove(&oldest) {
+                evicted.push(old);
+            }
+        }
+        connections.push(peer.connection_id);
+        self.by_connection.insert(peer.connection_id, peer);
+        evicted
+    }
+
+    fn remove(&mut self, connection: Uuid) -> Option<Peer> {
+        let peer = self.by_connection.remove(&connection)?;
+        if let Some(connections) = self.by_device.get_mut(&peer.device_id) {
+            connections.retain(|known| *known != connection);
+            if connections.is_empty() {
+                self.by_device.remove(&peer.device_id);
+            }
+        }
+        Some(peer)
+    }
+
+    fn get(&self, connection: Uuid) -> Option<&Peer> {
+        self.by_connection.get(&connection)
+    }
+
+    fn of_device(&self, device_id: Uuid) -> impl Iterator<Item = &Peer> {
+        self.by_device
+            .get(&device_id)
+            .into_iter()
+            .flatten()
+            .filter_map(|connection| self.by_connection.get(connection))
+    }
+
+    fn newest(&self, device_id: Uuid) -> Option<&Peer> {
+        self.by_device
+            .get(&device_id)?
+            .last()
+            .and_then(|connection| self.by_connection.get(connection))
+    }
+
+    fn values(&self) -> impl Iterator<Item = &Peer> {
+        self.by_connection.values()
+    }
+}
+
+/// `last_seen_at` refreshes waiting to be written, the latest per daemon.
+///
+/// A daemon socket's read loop never awaits the database: it leaves its
+/// heartbeat here and one background writer per hub writes them. The map has
+/// at most one entry per daemon, so it is bounded by the connected daemons.
+#[derive(Debug, Default)]
+struct HeartbeatQueue {
+    /// Device to (the socket that sent it, when it last heard from it).
+    pending: std::sync::Mutex<HashMap<Uuid, (Uuid, DateTime<Utc>)>>,
+    wake: Notify,
+    started: std::sync::atomic::AtomicBool,
+    written: AtomicU64,
+}
+
+impl HeartbeatQueue {
+    fn pending(&self) -> std::sync::MutexGuard<'_, HashMap<Uuid, (Uuid, DateTime<Utc>)>> {
+        self.pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn take(&self) -> Vec<(Uuid, DateTime<Utc>)> {
+        self.pending()
+            .drain()
+            .map(|(device, (_, at))| (device, at))
+            .collect()
+    }
+}
+
+/// At most this many daemons' heartbeats wait at once; past it a heartbeat
+/// is skipped (the next one a minute later tries again).
+pub const HEARTBEAT_QUEUE_CAP: usize = 10_000;
+
+/// How long one heartbeat write may take before it is given up.
+pub const HEARTBEAT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Writes queued heartbeats for as long as the process runs.
+async fn write_heartbeats(queue: Arc<HeartbeatQueue>, store: crate::store::Store) {
+    loop {
+        queue.wake.notified().await;
+        for (device_id, at) in queue.take() {
+            match tokio::time::timeout(HEARTBEAT_WRITE_TIMEOUT, store.touch_presence(device_id, at))
+                .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    tracing::debug!(%device_id, code = %error.body().code, "presence heartbeat not written");
+                }
+                Err(_) => tracing::debug!(%device_id, "presence heartbeat timed out"),
+            }
+            queue.written.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Counts one open socket for the drain; dropping it uncounts.
+pub struct SocketGuard(Arc<watch::Sender<usize>>);
+
+impl Drop for SocketGuard {
+    fn drop(&mut self) {
+        self.0.send_modify(|open| *open = open.saturating_sub(1));
+    }
+}
+
 /// Peers and sessions. All methods are async and lock-free at the await points
 /// that send to a peer: the maps are only read for a target id.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct RelayHub {
-    peers: RwLock<HashMap<Uuid, Peer>>,
+    peers: RwLock<PeerTable>,
     sessions: RwLock<HashMap<String, Session>>,
     /// The generation of each device's current connection, bumped on every
     /// register. A presence write reads it under the device's lock, so a socket
@@ -106,7 +314,8 @@ pub struct RelayHub {
     /// missed its body would leave a chunked answer assembling forever. One
     /// lock makes a forgotten exchange either wholly present or wholly gone.
     guests: RwLock<GuestBook>,
-    /// What each connected peer said, or promised to say, on its relay hello.
+    /// What each connected daemon said, or promised to say, on its relay
+    /// hello.
     ///
     /// The state belongs to one WebSocket, not to the device: a reconnecting
     /// daemon starts again from what its own handshake promised, so a stale
@@ -117,6 +326,49 @@ pub struct RelayHub {
     features: RwLock<HashMap<Uuid, PeerHello>>,
     /// Wakes every guest exchange that is waiting for a peer's hello.
     greeted_now: Notify,
+    /// Data frames dropped because their target was too slow.
+    dropped: AtomicU64,
+    /// How many `last_seen_at` heartbeats connected daemons have queued.
+    heartbeats: AtomicU64,
+    /// Heartbeats waiting for the background writer.
+    heartbeat_queue: Arc<HeartbeatQueue>,
+    /// Becomes true once the relay starts shutting down.
+    shutdown: watch::Sender<bool>,
+    /// How many socket tasks are still running, for the drain.
+    sockets: Arc<watch::Sender<usize>>,
+    /// Holds `/relay` upgrades just after they are counted, for tests.
+    #[cfg(test)]
+    auth_gate: std::sync::Mutex<Option<AuthGate>>,
+}
+
+/// A test's hold on `/relay` upgrades: `reached` fires when one is parked,
+/// `release` lets it go on.
+#[cfg(test)]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AuthGate {
+    pub(crate) reached: Arc<Notify>,
+    pub(crate) release: Arc<Notify>,
+}
+
+impl Default for RelayHub {
+    fn default() -> Self {
+        Self {
+            peers: RwLock::default(),
+            sessions: RwLock::default(),
+            generations: RwLock::default(),
+            presence_locks: std::sync::Mutex::default(),
+            guests: RwLock::default(),
+            features: RwLock::default(),
+            greeted_now: Notify::new(),
+            dropped: AtomicU64::new(0),
+            heartbeats: AtomicU64::new(0),
+            heartbeat_queue: Arc::default(),
+            shutdown: watch::Sender::new(false),
+            sockets: Arc::new(watch::Sender::new(0)),
+            #[cfg(test)]
+            auth_gate: std::sync::Mutex::default(),
+        }
+    }
 }
 
 /// The relay's hello state for one peer connection.
@@ -165,6 +417,19 @@ pub struct DaemonLink {
     pub connection_id: Uuid,
 }
 
+/// The error for a guest exchange whose daemon socket is gone: `replaced` when
+/// a newer socket from the same daemon is live, otherwise the daemon is offline.
+fn lost_link_error(replaced: bool) -> AppError {
+    if replaced {
+        AppError::unavailable(
+            "guest_connection_replaced",
+            "the machine reconnected; try again",
+        )
+    } else {
+        AppError::unavailable("peer_offline", "the other device is not connected")
+    }
+}
+
 /// A browser request and the chunked answers being assembled for it.
 #[derive(Debug, Default)]
 struct GuestBook {
@@ -211,28 +476,41 @@ impl RelayHub {
         Self::default()
     }
 
-    /// Registers a peer, replacing a stale connection for the same device.
+    /// Registers a peer.
     ///
-    /// The replacement also resets what the relay knows about this peer's
+    /// A daemon's new socket replaces its older one: presence is per daemon.
+    /// A person's device keeps its other sockets (two browser tabs), up to
+    /// [`MAX_CLIENT_SOCKETS_PER_DEVICE`]. A replaced socket's queue closes, so
+    /// its writer ends and the socket closes.
+    ///
+    /// The replacement also resets what the relay knows about a daemon's
     /// hello: capability is a property of the socket, and the new socket has
     /// not spoken yet. Returns the generation this connection now owns; a
     /// presence write checks it so an older socket cannot publish after it.
     pub async fn register(&self, peer: Peer) -> u64 {
         let device_id = peer.device_id;
         let connection = peer.connection_id;
-        let state = if peer.announces_hello {
-            HelloState::Expected
-        } else {
-            HelloState::PreHello
-        };
-        // Publish the new capability before the peer becomes routable. A
-        // guest request in this gap must see "unknown", never the previous
-        // socket's hello.
-        self.features
-            .write()
-            .await
-            .insert(device_id, PeerHello { connection, state });
-        self.peers.write().await.insert(device_id, peer);
+        if peer.is_daemon() {
+            let state = if peer.announces_hello {
+                HelloState::Expected
+            } else {
+                HelloState::PreHello
+            };
+            // Publish the new capability before the peer becomes routable. A
+            // guest request in this gap must see "unknown", never the previous
+            // socket's hello.
+            self.features
+                .write()
+                .await
+                .insert(device_id, PeerHello { connection, state });
+        }
+        let evicted = self.peers.write().await.insert(peer);
+        // A replaced socket is let go explicitly: its writer stops and any
+        // guest exchange parked on its queue fails at once, even though that
+        // exchange still holds a clone of its sender.
+        for old in evicted {
+            old.tx.release();
+        }
         let generation = {
             let mut generations = self.generations.write().await;
             let generation = generations.get(&device_id).copied().unwrap_or(0) + 1;
@@ -285,28 +563,22 @@ impl RelayHub {
     }
 
     /// Removes a peer and the sessions opened on its socket. Returns what that
-    /// close means for the caller: whether the device went away, and the
-    /// sessions whose partners must be told.
+    /// close means for the caller: whether the socket was still registered,
+    /// and the sessions whose partners must be told.
     ///
-    /// Only the socket that is still the registered one reports the device
-    /// offline: an old connection closing after a reconnect must not erase the
-    /// new connection's capability or presence. Its sessions still go, though:
-    /// they were opened on a socket that is gone, and leaving them would route
+    /// A daemon socket that a reconnect already replaced is no longer
+    /// registered, so its close does not report the device offline or erase
+    /// the new connection's capability. Its sessions still go, though: they
+    /// were opened on a socket that is gone, and leaving them would route
     /// frames to the replacement under a `conn_id` it never opened.
     pub async fn unregister(&self, device_id: Uuid, connection: Uuid) -> Unregistered {
         // The check and the removal are one critical section, so a socket that
         // reconnects in this instant cannot be erased by the old one closing.
-        let live = {
-            let mut peers = self.peers.write().await;
-            match peers.get(&device_id) {
-                Some(peer) if peer.connection_id != connection => false,
-                Some(_) => {
-                    peers.remove(&device_id);
-                    true
-                }
-                None => false,
-            }
-        };
+        let removed = self.peers.write().await.remove(connection);
+        if let Some(peer) = &removed {
+            peer.tx.release();
+        }
+        let live = removed.is_some();
         if live {
             let mut features = self.features.write().await;
             // A newer connection may have registered since the peers lock was
@@ -324,9 +596,7 @@ impl RelayHub {
         let mut sessions = self.sessions.write().await;
         let dead: Vec<String> = sessions
             .iter()
-            .filter(|(_, session)| {
-                session.client_connection == connection || session.daemon_connection == connection
-            })
+            .filter(|(_, session)| session.partner_of(connection).is_some())
             .map(|(conn_id, _)| conn_id.clone())
             .collect();
         Unregistered {
@@ -341,16 +611,14 @@ impl RelayHub {
     /// Tells each session's other end that the session is gone.
     ///
     /// `closed_connection` names the socket that went away, so the partner is
-    /// the other party, never the device that is closing.
+    /// the other socket, never the one that is closing.
     pub async fn close_partners(&self, closed_connection: Uuid, sessions: Vec<Session>) {
         for session in sessions {
-            let other = if session.client_connection == closed_connection {
-                session.daemon_device_id
-            } else {
-                session.client_device_id
+            let Some(other) = session.partner_of(closed_connection) else {
+                continue;
             };
             let _ = self
-                .send(
+                .send_to(
                     other,
                     RelayServerEvent::Frame {
                         frame: RelayFrame::close(session.conn_id.clone()),
@@ -379,10 +647,10 @@ impl RelayHub {
                 .collect()
         };
         for session in closed {
-            for device in [session.client_device_id, session.daemon_device_id] {
+            for connection in [session.client_connection, session.daemon_connection] {
                 let _ = self
-                    .send(
-                        device,
+                    .send_to(
+                        connection,
                         RelayServerEvent::Frame {
                             frame: RelayFrame::close(session.conn_id.clone()),
                         },
@@ -405,10 +673,13 @@ impl RelayHub {
             let ids: Vec<Uuid> = peers
                 .values()
                 .filter(|peer| peer.user_id == user_id)
-                .map(|peer| peer.device_id)
+                .map(|peer| peer.connection_id)
                 .collect();
-            ids.iter().filter_map(|id| peers.remove(id)).collect()
+            ids.into_iter().filter_map(|id| peers.remove(id)).collect()
         };
+        for peer in &dropped {
+            peer.tx.release();
+        }
         {
             let mut features = self.features.write().await;
             for peer in &dropped {
@@ -428,9 +699,14 @@ impl RelayHub {
         dropped.len()
     }
 
-    /// Whether a daemon is connected.
+    /// Whether a device has at least one connected socket.
     pub async fn online(&self, device_id: Uuid) -> bool {
-        self.peers.read().await.contains_key(&device_id)
+        self.peers.read().await.newest(device_id).is_some()
+    }
+
+    /// How many sockets a device holds.
+    pub async fn sockets_of(&self, device_id: Uuid) -> usize {
+        self.peers.read().await.of_device(device_id).count()
     }
 
     /// Records the features a peer announced on its relay hello.
@@ -481,7 +757,7 @@ impl RelayHub {
         self.peers
             .read()
             .await
-            .get(&device_id)
+            .newest(device_id)
             .map(|peer| DaemonLink {
                 device_id,
                 connection_id: peer.connection_id,
@@ -561,49 +837,76 @@ impl RelayHub {
 
     /// Whether the daemon for a machine is connected.
     pub async fn machine_online(&self, machine_id: Uuid) -> bool {
+        self.machine_online_since(machine_id).await.is_some()
+    }
+
+    /// When the daemon for a machine connected, if it is connected now.
+    pub async fn machine_online_since(&self, machine_id: Uuid) -> Option<DateTime<Utc>> {
         self.peers
             .read()
             .await
             .values()
-            .any(|peer| peer.machine_id == Some(machine_id))
+            .find(|peer| peer.machine_id == Some(machine_id))
+            .map(|peer| peer.connected_at)
     }
 
-    /// Snapshot of the caller's connected machines.
-    pub async fn online_machines(&self, user_id: Uuid) -> std::collections::HashSet<Uuid> {
+    /// The caller's connected machines, each with when its daemon connected.
+    pub async fn online_machines(&self, user_id: Uuid) -> HashMap<Uuid, DateTime<Utc>> {
         self.peers
             .read()
             .await
             .values()
             .filter(|peer| peer.user_id == user_id)
-            .filter_map(|peer| peer.machine_id)
+            .filter_map(|peer| peer.machine_id.map(|machine| (machine, peer.connected_at)))
             .collect()
     }
 
-    /// Registers a session and forwards its open frame to the daemon.
+    /// Registers a session and forwards its open frame to the daemon socket
+    /// the session names, without waiting.
+    ///
+    /// A daemon socket that is gone answers `daemon_offline`; one with
+    /// [`outbox::OPEN_ALLOWANCE`] opens already waiting answers
+    /// `relay_backpressure`, and that socket and its other sessions stay up.
+    /// Either way the session is not kept, and the caller tells the client
+    /// under the open's `conn_id`.
     pub async fn open(&self, session: Session, frame: RelayFrame) -> Result<()> {
         let conn_id = session.conn_id.clone();
-        if self.sessions.read().await.contains_key(&conn_id) {
-            return Err(AppError::conflict(
-                "conn_id_in_use",
-                "a session with this conn_id already exists",
-            ));
+        {
+            let mut sessions = self.sessions.write().await;
+            if sessions.contains_key(&conn_id) {
+                return Err(AppError::conflict(
+                    "conn_id_in_use",
+                    "a session with this conn_id already exists",
+                ));
+            }
+            sessions.insert(conn_id.clone(), session.clone());
         }
-        self.sessions
-            .write()
-            .await
-            .insert(conn_id.clone(), session.clone());
         if let Err(error) = self
-            .send(session.daemon_device_id, RelayServerEvent::Frame { frame })
+            .send_to(session.daemon_connection, RelayServerEvent::Frame { frame })
             .await
         {
             self.sessions.write().await.remove(&conn_id);
+            if error.body().code == "peer_offline" {
+                return Err(AppError::unavailable(
+                    "daemon_offline",
+                    "the machine's daemon is not connected",
+                ));
+            }
             return Err(error);
         }
         Ok(())
     }
 
-    /// Routes a data or close frame to the other end of a session.
-    pub async fn route(&self, from_device: Uuid, frame: RelayFrame) -> Result<()> {
+    /// Routes a data or close frame from one socket to the other end of its
+    /// session. Never waits.
+    ///
+    /// Only the two sockets that opened a session may use its `conn_id`. A
+    /// data frame the other end has no room for is dropped, not answered with
+    /// an error: the session stays open and the Noise layer retransmits. The
+    /// only error that ends a session here is `peer_offline`, when the other
+    /// end's socket is gone. A close is never dropped and arrives after the
+    /// data queued before it.
+    pub async fn route(&self, from_connection: Uuid, frame: RelayFrame) -> Result<()> {
         let conn_id = frame.conn_id.clone();
         let session = self
             .sessions
@@ -614,76 +917,185 @@ impl RelayHub {
             .ok_or_else(|| {
                 AppError::not_found("session_not_found", "no relay session with this conn_id")
             })?;
-        let target = if session.client_device_id == from_device {
-            session.daemon_device_id
-        } else if session.daemon_device_id == from_device {
-            session.client_device_id
-        } else {
+        let Some(target) = session.partner_of(from_connection) else {
             return Err(AppError::forbidden(
                 "session_forbidden",
-                "device is not part of this relay session",
+                "this socket is not part of this relay session",
             ));
         };
         if frame.kind == RelayFrameKind::Close {
             self.sessions.write().await.remove(&conn_id);
+            // A close carries nothing but its conn_id: whatever the peer put
+            // in it is not forwarded. The other end may already be gone; the
+            // close is done either way.
+            let _ = self
+                .send_to(
+                    target,
+                    RelayServerEvent::Frame {
+                        frame: RelayFrame::close(conn_id),
+                    },
+                )
+                .await;
+            return Ok(());
         }
-        self.send(target, RelayServerEvent::Frame { frame }).await
+        match self.route_data(target, frame).await {
+            Enqueued::Queued | Enqueued::Dropped => Ok(()),
+            Enqueued::Gone => {
+                let mut sessions = self.sessions.write().await;
+                if sessions
+                    .get(&conn_id)
+                    .is_some_and(|current| current.partner_of(target).is_some())
+                {
+                    sessions.remove(&conn_id);
+                }
+                Err(peer_offline())
+            }
+        }
     }
 
-    /// Sends an event to one device, with backpressure instead of unbounded
-    /// buffering.
-    pub async fn send(&self, device_id: Uuid, event: RelayServerEvent) -> Result<()> {
-        let tx = self
-            .peers
-            .read()
-            .await
+    /// Queues one data frame for a socket if its data lane has room now, or
+    /// drops it. Never waits: the caller is usually a socket's read loop,
+    /// which other sessions share.
+    pub async fn route_data(&self, target: Uuid, frame: RelayFrame) -> Enqueued {
+        let Some(tx) = self.sender(target).await else {
+            return Enqueued::Gone;
+        };
+        let conn_id = frame.conn_id.clone();
+        let cost = frame_cost(&frame);
+        let outcome = tx.try_send(RelayServerEvent::Frame { frame });
+        if outcome == Enqueued::Dropped {
+            let total = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+            tracing::debug!(
+                conn_id,
+                bytes = cost,
+                total,
+                "relay dropped a data frame for a slow peer"
+            );
+        }
+        outcome
+    }
+
+    /// How many data frames this hub dropped for slow peers.
+    pub fn dropped_frames(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
+    /// How many `last_seen_at` heartbeats connected daemons have queued.
+    pub fn heartbeats(&self) -> u64 {
+        self.heartbeats.load(Ordering::Relaxed)
+    }
+
+    /// Drops a socket's waiting heartbeat when that socket ends: its offline
+    /// write is the last word, and a retired socket keeps nothing queued.
+    pub fn forget_heartbeat(&self, device_id: Uuid, connection: Uuid) {
+        let mut pending = self.heartbeat_queue.pending();
+        if pending
             .get(&device_id)
-            .map(|peer| peer.tx.clone())
-            .ok_or_else(|| {
-                AppError::unavailable("peer_offline", "the other device is not connected")
-            })?;
-        tx.try_send(event).map_err(|error| match error {
-            mpsc::error::TrySendError::Full(_) => {
-                AppError::unavailable("relay_backpressure", "the other device is too slow")
-            }
-            mpsc::error::TrySendError::Closed(_) => {
-                AppError::unavailable("peer_offline", "the other device is not connected")
-            }
-        })
+            .is_some_and(|(owner, _)| *owner == connection)
+        {
+            pending.remove(&device_id);
+        }
     }
 
-    /// Sends an event to one device, waiting for queue capacity instead of
-    /// failing the moment the peer's queue is momentarily full.
-    ///
-    /// Guest chunk streams can produce dozens of frames in a burst; a short
-    /// backpressure wait keeps an otherwise healthy daemon from seeing a
-    /// spurious 503.
-    pub async fn send_wait(
+    /// How many heartbeats are waiting for the background writer.
+    pub fn heartbeats_pending(&self) -> usize {
+        self.heartbeat_queue.pending().len()
+    }
+
+    /// How many queued heartbeats the background writer has finished.
+    pub fn heartbeats_written(&self) -> u64 {
+        self.heartbeat_queue.written.load(Ordering::Relaxed)
+    }
+
+    /// Leaves a daemon's `last_seen_at` refresh for the background writer,
+    /// which it starts on first use. Never waits: a later heartbeat for the
+    /// same daemon replaces one that is still waiting.
+    pub fn queue_heartbeat(
         &self,
+        store: &crate::store::Store,
         device_id: Uuid,
-        event: RelayServerEvent,
-        wait: Duration,
-    ) -> Result<()> {
-        let tx = self
+        connection: Uuid,
+        at: DateTime<Utc>,
+    ) {
+        self.heartbeats.fetch_add(1, Ordering::Relaxed);
+        let queue = &self.heartbeat_queue;
+        {
+            let mut pending = queue.pending();
+            let full = pending.len() >= HEARTBEAT_QUEUE_CAP;
+            match pending.get_mut(&device_id) {
+                Some(latest) => {
+                    if at >= latest.1 {
+                        *latest = (connection, at);
+                    }
+                }
+                None if full => {
+                    tracing::debug!(%device_id, "presence heartbeat skipped: queue full");
+                    return;
+                }
+                None => {
+                    pending.insert(device_id, (connection, at));
+                }
+            }
+        }
+        if !queue.started.swap(true, Ordering::SeqCst) {
+            tokio::spawn(write_heartbeats(Arc::clone(queue), store.clone()));
+        }
+        queue.wake.notify_one();
+    }
+
+    async fn sender(&self, connection: Uuid) -> Option<PeerSender> {
+        self.peers
+            .read()
+            .await
+            .get(connection)
+            .map(|peer| peer.tx.clone())
+    }
+
+    /// Sends an event to one socket now, or not at all.
+    pub async fn send_to(&self, connection: Uuid, event: RelayServerEvent) -> Result<()> {
+        let tx = self.sender(connection).await.ok_or_else(peer_offline)?;
+        enqueued(tx.try_send(event))
+    }
+
+    /// Sends an event to every socket of one device now, without waiting.
+    ///
+    /// Succeeds when at least one socket took it. A device whose every queue
+    /// is full answers `relay_backpressure` instead of buffering without
+    /// bound.
+    pub async fn send(&self, device_id: Uuid, event: RelayServerEvent) -> Result<()> {
+        let targets: Vec<PeerSender> = self
             .peers
             .read()
             .await
-            .get(&device_id)
+            .of_device(device_id)
             .map(|peer| peer.tx.clone())
-            .ok_or_else(|| {
-                AppError::unavailable("peer_offline", "the other device is not connected")
-            })?;
-        wait_for_capacity(tx, event, wait).await
+            .collect();
+        let mut outcome = Err(peer_offline());
+        for tx in targets {
+            match enqueued(tx.try_send(event.clone())) {
+                Ok(()) => outcome = Ok(()),
+                Err(error) if outcome.is_err() && error.body().code == "relay_backpressure" => {
+                    outcome = Err(error);
+                }
+                Err(_) => {}
+            }
+        }
+        outcome
     }
 
-    /// Sends an event to one pinned daemon connection.
+    /// Sends an event to one pinned daemon connection, waiting up to `wait`
+    /// for room in its data lane.
+    ///
+    /// Only a guest exchange's own HTTP task calls this, so its wait holds up
+    /// nobody else. Guest requests and chunks are charged like session data,
+    /// so a stalled daemon bounds what the relay holds for it.
     ///
     /// The write fails retryably once that socket is no longer the live peer,
     /// so an exchange whose connection was replaced never delivers a chunk (or
-    /// a cancel) to the socket that replaced it. The check is made again at the
-    /// moment the enqueue commits: a frame that waited for queue capacity may
-    /// have waited long enough for the connection to be replaced, and entering
-    /// the old queue then would deliver it to a socket the daemon has dropped.
+    /// a cancel) to the socket that replaced it. The check is made after the
+    /// wait, right before the commit: a frame that waited for room may have
+    /// waited long enough for the connection to be replaced, and entering the
+    /// old queue then would deliver it to a socket the daemon has dropped.
     pub async fn send_wait_to(
         &self,
         link: DaemonLink,
@@ -691,67 +1103,59 @@ impl RelayHub {
         wait: Duration,
     ) -> Result<()> {
         let tx = self.link_sender(link).await?;
-        let permit = match tokio::time::timeout(wait, tx.reserve()).await {
-            Ok(Ok(permit)) => permit,
-            Ok(Err(_)) => {
-                return Err(AppError::unavailable(
-                    "peer_offline",
-                    "the other device is not connected",
-                ));
+        let room = match tx.reserve_until(&event, Instant::now() + wait).await {
+            Ok(room) => room,
+            Err(Enqueued::Gone) if !self.is_live(link).await => {
+                return Err(self.link_lost(link).await);
             }
-            Err(_) => {
-                return Err(AppError::unavailable(
-                    "relay_backpressure",
-                    "the other device is too slow",
-                ));
-            }
+            Err(outcome) => return enqueued(outcome),
         };
-        // No await between this check and the send: the replacement either
+        // No await between this check and the commit: the replacement either
         // committed before the check (and this frame is refused) or after
         // (and it was already committed to the old queue, which holds it).
         if !self.is_live(link).await {
-            drop(permit);
-            return Err(AppError::unavailable(
-                "guest_connection_replaced",
-                "the machine reconnected; try again",
-            ));
+            drop(room);
+            return Err(self.link_lost(link).await);
         }
-        permit.send(event);
-        Ok(())
+        enqueued(room.send(event))
     }
 
     /// Whether `link` is still the device's live connection.
+    /// Why a guest exchange's connection is no longer usable: a newer socket
+    /// replaced it (retry reaches the new one), or the daemon went offline.
+    async fn link_lost(&self, link: DaemonLink) -> AppError {
+        lost_link_error(self.peers.read().await.newest(link.device_id).is_some())
+    }
+
     async fn is_live(&self, link: DaemonLink) -> bool {
         self.peers
             .read()
             .await
-            .get(&link.device_id)
+            .newest(link.device_id)
             .is_some_and(|peer| peer.connection_id == link.connection_id)
     }
 
-    /// The outbound queue of one exact connection, while it is still live.
-    async fn link_sender(&self, link: DaemonLink) -> Result<mpsc::Sender<RelayServerEvent>> {
+    /// The outbound queues of one exact connection, while it is still live.
+    async fn link_sender(&self, link: DaemonLink) -> Result<PeerSender> {
         let peers = self.peers.read().await;
-        match peers.get(&link.device_id) {
+        match peers.newest(link.device_id) {
             Some(peer) if peer.connection_id == link.connection_id => Ok(peer.tx.clone()),
-            _ => Err(AppError::unavailable(
-                "guest_connection_replaced",
-                "the machine reconnected; try again",
-            )),
+            newest => Err(lost_link_error(newest.is_some())),
         }
     }
 
-    /// Sends a relay error scoped to a session, ignoring failures.
-    pub async fn send_error(
+    /// Sends a relay error to one socket, scoped to a session when `conn_id`
+    /// is given, ignoring failures.
+    pub async fn send_error_to(
         &self,
-        device_id: Uuid,
+        connection: Uuid,
         conn_id: Option<String>,
         code: &str,
         message: &str,
     ) {
         let _ = self
-            .send(
-                device_id,
+            .send_to(
+                connection,
                 RelayServerEvent::Error {
                     conn_id,
                     error: ConnectErrorBody::new(code, message, None),
@@ -760,18 +1164,19 @@ impl RelayHub {
             .await;
     }
 
-    /// Broadcasts an event to every connection of one user.
+    /// Broadcasts an event to every socket of one user, without waiting on a
+    /// slow one.
     pub async fn broadcast_user(&self, user_id: Uuid, event: RelayServerEvent) {
-        let targets: Vec<Uuid> = self
+        let targets: Vec<PeerSender> = self
             .peers
             .read()
             .await
             .values()
             .filter(|peer| peer.user_id == user_id)
-            .map(|peer| peer.device_id)
+            .map(|peer| peer.tx.clone())
             .collect();
-        for device_id in targets {
-            let _ = self.send(device_id, event.clone()).await;
+        for tx in targets {
+            let _ = tx.try_send(event.clone());
         }
     }
 
@@ -819,6 +1224,56 @@ impl RelayHub {
             .values()
             .find(|peer| peer.machine_id == Some(machine_id))
             .map(|peer| peer.device_id)
+    }
+
+    /// Starts the shutdown: every socket closes with code 1012 and new relay
+    /// connections are refused (ADR-089).
+    pub fn begin_shutdown(&self) {
+        self.shutdown.send_replace(true);
+    }
+
+    /// Whether the relay is shutting down.
+    pub fn shutting_down(&self) -> bool {
+        *self.shutdown.borrow()
+    }
+
+    /// A receiver that turns true when the relay starts shutting down.
+    pub fn shutdown_signal(&self) -> watch::Receiver<bool> {
+        self.shutdown.subscribe()
+    }
+
+    /// Parks every later `/relay` upgrade right after it is counted.
+    #[cfg(test)]
+    pub(crate) fn gate_authentication(&self) -> AuthGate {
+        let gate = AuthGate::default();
+        *self.auth_gate.lock().unwrap() = Some(gate.clone());
+        gate
+    }
+
+    #[cfg(test)]
+    async fn wait_at_auth_gate(&self) {
+        let gate = self.auth_gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.reached.notify_one();
+            gate.release.notified().await;
+        }
+    }
+
+    /// Counts one running socket task until the guard drops.
+    pub fn track_socket(&self) -> SocketGuard {
+        self.sockets.send_modify(|open| *open += 1);
+        SocketGuard(Arc::clone(&self.sockets))
+    }
+
+    /// How many socket tasks are still running.
+    pub fn open_sockets(&self) -> usize {
+        *self.sockets.borrow()
+    }
+
+    /// Waits until every socket task has finished, cleanup included.
+    pub async fn drained(&self) {
+        let mut open = self.sockets.subscribe();
+        let _ = open.wait_for(|open| *open == 0).await;
     }
 
     /// Registers one guest HTTP exchange before it is sent to a daemon.
@@ -985,6 +1440,23 @@ impl RelayHub {
     }
 }
 
+fn peer_offline() -> AppError {
+    AppError::unavailable("peer_offline", "the other device is not connected")
+}
+
+fn backpressure() -> AppError {
+    AppError::unavailable("relay_backpressure", "the other device is too slow")
+}
+
+/// What an enqueue outcome means for a caller that needs an answer.
+fn enqueued(outcome: Enqueued) -> Result<()> {
+    match outcome {
+        Enqueued::Queued => Ok(()),
+        Enqueued::Dropped => Err(backpressure()),
+        Enqueued::Gone => Err(peer_offline()),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct RelayAuthQuery {
     access_token: Option<String>,
@@ -994,6 +1466,24 @@ pub struct RelayAuthQuery {
     /// `1` when the daemon promises a relay hello on this socket.
     #[serde(default)]
     hello: Option<String>,
+}
+
+/// The largest WebSocket message a relay socket accepts: one frame whose
+/// payload is `max_frame_bytes`, base64 in JSON, plus room for its envelope.
+pub fn max_message_bytes(max_frame_bytes: usize) -> usize {
+    max_frame_bytes
+        .div_ceil(3)
+        .saturating_mul(4)
+        .saturating_add(64 * 1024)
+}
+
+/// Applies the relay's message size limit to an upgrade (ADR-089).
+///
+/// A peer that sends a larger message has its socket closed by the WebSocket
+/// layer before the message is buffered whole.
+pub fn limit_upgrade(ws: WebSocketUpgrade, max_frame_bytes: usize) -> WebSocketUpgrade {
+    let limit = max_message_bytes(max_frame_bytes);
+    ws.max_message_size(limit).max_frame_size(limit)
 }
 
 /// `GET /relay`: authenticate, then upgrade.
@@ -1025,6 +1515,17 @@ async fn upgrade_inner(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Result<Response> {
+    // A relay that is draining takes no new sockets; the peer retries and
+    // reaches the instance that replaces this one.
+    if state.relay.shutting_down() {
+        return Err(restarting_error());
+    }
+    // Counted for the drain from before authentication, which may wait on the
+    // database. A shutdown that starts meanwhile either sees this upgrade
+    // refused by the check below, or waits for its socket to get its 1012.
+    let counted = state.relay.track_socket();
+    #[cfg(test)]
+    state.relay.wait_at_auth_gate().await;
     state.rate.check(
         "relay_connect",
         &client.0,
@@ -1115,20 +1616,323 @@ async fn upgrade_inner(
     // legacy upload path while a current one can never be mistaken for it.
     let announces_hello = query.hello.as_deref() == Some("1");
 
+    let ws = limit_upgrade(ws, state.config.relay_max_frame_bytes);
+    // The last check, made while counted: a shutdown that began during
+    // authentication refuses this upgrade instead of racing it.
+    if state.relay.shutting_down() {
+        return Err(restarting_error());
+    }
     Ok(ws.on_upgrade(move |socket| async move {
-        handle_socket(state, socket, authed, announces_hello).await;
+        let _counted = counted;
+        let (sink, stream) = socket.split();
+        serve_peer(
+            state,
+            sink,
+            stream,
+            authed,
+            announces_hello,
+            Liveness::RELAY,
+        )
+        .await;
     }))
 }
 
-async fn handle_socket(state: AppState, socket: WebSocket, authed: Authed, announces_hello: bool) {
+/// The current time at the precision Postgres stores (microseconds), so a
+/// time the relay pushes equals the one `/v1/machines` later reads back.
+fn stored_now() -> DateTime<Utc> {
+    use chrono::SubsecRound as _;
+    Utc::now().trunc_subsecs(6)
+}
+
+/// What a draining relay answers a new `/relay` upgrade.
+fn restarting_error() -> AppError {
+    AppError::unavailable(
+        rein_protocol::RELAY_RESTART_CLOSE_REASON,
+        "the relay is restarting; reconnect in a moment",
+    )
+}
+
+/// Why a relay socket ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SocketEnd {
+    /// The peer closed it, or it broke (including a write that took longer
+    /// than [`WRITE_TIMEOUT`]).
+    Closed,
+    /// Nothing arrived for the idle timeout: the peer is asleep or the path is
+    /// half-open. The relay dropped it.
+    Idle,
+    /// The hub let it go: a newer socket of the same daemon replaced it, or
+    /// the account was deleted.
+    Released,
+    /// Its control lane overflowed: the peer stopped reading. The relay
+    /// dropped it.
+    Overloaded,
+    /// The relay is restarting and closed it with code 1012.
+    Restarting,
+}
+
+impl SocketEnd {
+    /// Stable spelling for audits and logs.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Closed => "closed",
+            Self::Idle => "idle",
+            Self::Released => "released",
+            Self::Overloaded => "overloaded",
+            Self::Restarting => "restarting",
+        }
+    }
+}
+
+/// The close frame a restarting relay sends.
+fn restart_close() -> Message {
+    Message::Close(Some(CloseFrame {
+        code: rein_protocol::RELAY_RESTART_CLOSE_CODE,
+        reason: Utf8Bytes::from_static(rein_protocol::RELAY_RESTART_CLOSE_REASON),
+    }))
+}
+
+/// Resolves once the relay starts shutting down; never if it cannot.
+async fn restarting(shutdown: &mut watch::Receiver<bool>) {
+    if shutdown.wait_for(|stop| *stop).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// How one socket write ended.
+enum Written {
+    Done,
+    Failed,
+    Restarting,
+}
+
+/// Writes one message, giving up when the relay starts shutting down or the
+/// write takes longer than [`WRITE_TIMEOUT`]. A socket whose peer stopped
+/// reading cannot hold the writer past either.
+async fn write_one<Si>(
+    sink: &mut Si,
+    message: Message,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Written
+where
+    Si: Sink<Message> + Unpin,
+{
+    tokio::select! {
+        biased;
+        () = restarting(shutdown) => Written::Restarting,
+        sent = tokio::time::timeout(WRITE_TIMEOUT, sink.send(message)) => match sent {
+            Ok(Ok(())) => Written::Done,
+            Ok(Err(_)) | Err(_) => Written::Failed,
+        },
+    }
+}
+
+/// The one task that writes to a socket: its queues and its pings, until the
+/// queues close, the socket breaks or the relay restarts.
+///
+/// Each turn takes, in order: a restart, a ping that is due, a control event,
+/// then data. A queue that never empties therefore cannot delay a ping past
+/// its tick, and a restart is seen even in the middle of a stalled write.
+async fn write_loop<Si>(
+    mut sink: Si,
+    mut outbox: Outbox,
+    ping_every: Duration,
+    mut shutdown: watch::Receiver<bool>,
+) -> SocketEnd
+where
+    Si: Sink<Message> + Unpin,
+{
+    let mut ping = tokio::time::interval_at(Instant::now() + ping_every, ping_every);
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        let message = tokio::select! {
+            biased;
+            () = restarting(&mut shutdown) => break,
+            _ = ping.tick() => Message::Ping(Default::default()),
+            event = outbox.recv() => {
+                let Some(event) = event else {
+                    // The hub released this socket (`PeerSender::release`) or
+                    // every sender was dropped: a reconnect replaced it, it
+                    // was unregistered, or the account was deleted. Nothing
+                    // can reach it any more, so it closes.
+                    let _ = tokio::time::timeout(CLOSE_TIMEOUT, sink.send(Message::Close(None)))
+                        .await;
+                    return SocketEnd::Released;
+                };
+                match serde_json::to_string(&event) {
+                    Ok(text) => Message::Text(text.into()),
+                    Err(_) => continue,
+                }
+            }
+        };
+        match write_one(&mut sink, message, &mut shutdown).await {
+            Written::Done => {}
+            Written::Failed => return SocketEnd::Closed,
+            Written::Restarting => break,
+        }
+    }
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT, async {
+        let _ = sink.send(restart_close()).await;
+        let _ = sink.flush().await;
+    })
+    .await;
+    SocketEnd::Restarting
+}
+
+/// What the read side of a socket produced.
+enum Inbound {
+    /// A text frame.
+    Text(Utf8Bytes),
+    /// A binary frame, which the relay does not accept.
+    Binary,
+    /// Time to refresh a daemon's `last_seen_at`.
+    Heartbeat,
+    /// The socket is done.
+    End(SocketEnd),
+}
+
+/// The read side of one socket, with its idle deadline.
+///
+/// Any inbound frame (text, binary, ping, pong) proves the peer is there and
+/// pushes the deadline back. A socket whose deadline passes is dropped even
+/// though its TCP connection may still look open. The deadline starts when
+/// the reader is made, which is right before the read loop runs.
+struct PeerReader<St> {
+    stream: St,
+    writer: Option<tokio::task::JoinHandle<SocketEnd>>,
+    overloaded: Arc<Notify>,
+    idle: std::pin::Pin<Box<tokio::time::Sleep>>,
+    heartbeat: tokio::time::Interval,
+    liveness: Liveness,
+    last_inbound_at: DateTime<Utc>,
+}
+
+/// One step of [`PeerReader::next`], decided inside the select.
+enum Step {
+    Message(Option<Message>),
+    Writer(SocketEnd),
+    Overloaded,
+    Idle,
+    Heartbeat,
+}
+
+impl<St, E> PeerReader<St>
+where
+    St: Stream<Item = std::result::Result<Message, E>> + Unpin,
+{
+    fn new(
+        stream: St,
+        writer: tokio::task::JoinHandle<SocketEnd>,
+        overloaded: Arc<Notify>,
+        liveness: Liveness,
+    ) -> Self {
+        let now = Instant::now();
+        let mut heartbeat =
+            tokio::time::interval_at(now + liveness.heartbeat_every, liveness.heartbeat_every);
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        Self {
+            stream,
+            writer: Some(writer),
+            overloaded,
+            idle: Box::pin(tokio::time::sleep_until(now + liveness.idle_timeout)),
+            heartbeat,
+            liveness,
+            last_inbound_at: stored_now(),
+        }
+    }
+
+    async fn next(&mut self) -> Inbound {
+        loop {
+            let Some(writer) = self.writer.as_mut() else {
+                return Inbound::End(SocketEnd::Closed);
+            };
+            let step = tokio::select! {
+                // A writer that ended means the hub let this socket go, the
+                // relay is restarting, or the socket broke; the read side
+                // stops with it instead of acting for a peer that is gone.
+                end = writer => Step::Writer(end.unwrap_or(SocketEnd::Closed)),
+                () = self.overloaded.notified() => Step::Overloaded,
+                () = &mut self.idle => Step::Idle,
+                _ = self.heartbeat.tick() => Step::Heartbeat,
+                message = self.stream.next() => Step::Message(match message {
+                    Some(Ok(message)) => Some(message),
+                    Some(Err(_)) | None => None,
+                }),
+            };
+            match step {
+                Step::Writer(end) => {
+                    self.writer = None;
+                    return Inbound::End(end);
+                }
+                Step::Overloaded => return Inbound::End(SocketEnd::Overloaded),
+                Step::Idle => return Inbound::End(SocketEnd::Idle),
+                Step::Heartbeat => return Inbound::Heartbeat,
+                Step::Message(None) => return Inbound::End(SocketEnd::Closed),
+                Step::Message(Some(message)) => {
+                    self.last_inbound_at = stored_now();
+                    self.idle
+                        .as_mut()
+                        .reset(Instant::now() + self.liveness.idle_timeout);
+                    match message {
+                        Message::Text(text) => return Inbound::Text(text),
+                        Message::Binary(_) => return Inbound::Binary,
+                        Message::Close(_) => return Inbound::End(SocketEnd::Closed),
+                        Message::Ping(_) | Message::Pong(_) => {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// Wall-clock time of the last frame that arrived.
+    fn last_inbound_at(&self) -> DateTime<Utc> {
+        self.last_inbound_at
+    }
+
+    /// Waits for a writer that is closing for a restart, at most a little
+    /// longer than its own bounded close, then stops it.
+    async fn finish(&mut self) {
+        if let Some(writer) = self.writer.as_mut() {
+            let _ = tokio::time::timeout(CLOSE_TIMEOUT * 2, writer).await;
+        }
+        self.stop();
+    }
+
+    /// Stops the writer if it is still running.
+    fn stop(&mut self) {
+        if let Some(writer) = self.writer.take() {
+            writer.abort();
+        }
+    }
+}
+
+/// Serves one authenticated relay socket until it ends, then cleans up: its
+/// sessions close at their other ends and a daemon goes offline.
+async fn serve_peer<Si, St, E>(
+    state: AppState,
+    sink: Si,
+    stream: St,
+    authed: Authed,
+    announces_hello: bool,
+    liveness: Liveness,
+) -> SocketEnd
+where
+    Si: Sink<Message> + Unpin + Send + 'static,
+    St: Stream<Item = std::result::Result<Message, E>> + Unpin,
+{
     let device = authed.device.clone();
     let user_id = authed.user.id;
     let machine_id = device.machine_id;
     let kind = device.kind.clone();
+    let is_daemon = kind == "daemon";
     let connection = Uuid::now_v7();
 
-    let (mut sink, mut stream) = socket.split();
-    let (tx, mut rx) = mpsc::channel(state.config.relay_queue_depth.max(1));
+    let (tx, queues) = outbox(
+        state.config.relay_queue_bytes,
+        state.config.relay_queue_depth,
+    );
+    let overloaded = tx.overloaded();
+    let connected_at = stored_now();
     let generation = state
         .relay
         .register(Peer {
@@ -1139,165 +1943,237 @@ async fn handle_socket(state: AppState, socket: WebSocket, authed: Authed, annou
             machine_id,
             kind: kind.clone(),
             tx,
+            connected_at,
         })
         .await;
+    let writer = tokio::spawn(write_loop(
+        sink,
+        queues,
+        liveness.ping_every,
+        state.relay.shutdown_signal(),
+    ));
 
     let _ = state.store.touch_device(device.id).await;
-    if kind == "daemon" {
+    if is_daemon {
         // The presence write is serialized per device and checks the
         // connection's generation, so a socket a reconnect already replaced
-        // cannot publish "online" after the replacement's own write.
+        // cannot publish "online" after the replacement's own write. Such a
+        // socket's writer has already ended, so the loop below stops at once.
         let _presence = state.relay.presence_guard(device.id).await;
-        if !state.relay.owns_presence(device.id, generation).await {
-            return;
-        }
-        let _ = state
-            .store
-            .set_presence(device.id, user_id, machine_id, true)
-            .await;
-        if let Some(machine_id) = machine_id {
-            if let Ok(devices) = state.store.paired_device_wires(machine_id).await {
-                let _ = state
-                    .relay
-                    .send(
-                        device.id,
-                        RelayServerEvent::Snapshot {
-                            machine_id: machine_id.to_string(),
-                            devices,
-                        },
-                    )
-                    .await;
-            }
-            let last_seen = Some(Utc::now());
-            state
-                .relay
-                .broadcast_presence(
-                    user_id,
-                    crate::store::presence_update(machine_id, true, last_seen),
-                )
+        if state.relay.owns_presence(device.id, generation).await {
+            let _ = state
+                .store
+                .set_presence(device.id, user_id, machine_id, true, connected_at)
                 .await;
-        }
-        state
-            .store
-            .audit(
-                Some(user_id),
-                Some(device.id),
-                "relay.connected",
-                Some("device"),
-                Some(&device.id.to_string()),
-                serde_json::json!({"kind": kind, "machine_id": machine_id.map(|id| id.to_string())}),
-            )
-            .await
-            .ok();
-    }
-
-    let mut writer = tokio::spawn(async move {
-        while let Some(event) = rx.recv().await {
-            let Ok(text) = serde_json::to_string(&event) else {
-                continue;
-            };
-            if sink.send(Message::Text(text.into())).await.is_err() {
-                return;
-            }
-        }
-        // The hub dropped this socket's sender: a reconnect replaced it, or the
-        // account was deleted. Nothing can reach it any more, so it closes.
-        let _ = sink.send(Message::Close(None)).await;
-    });
-
-    let state_for_loop = state.clone();
-    let device_for_loop = authed.clone();
-    loop {
-        // A writer that ended means the hub let this socket go (or it broke);
-        // the read loop stops with it instead of acting for a peer that is gone.
-        let message = tokio::select! {
-            message = stream.next() => message,
-            _ = &mut writer => break,
-        };
-        let Some(message) = message else { break };
-        match message {
-            Ok(Message::Text(text)) => match serde_json::from_str::<RelayFrame>(&text) {
-                Ok(frame) => {
-                    if let Err(error) =
-                        dispatch(&state_for_loop, &device_for_loop, frame, connection).await
-                    {
-                        state_for_loop
-                            .relay
-                            .send_error(device.id, None, &error.body().code, &error.body().message)
-                            .await;
-                    }
-                }
-                Err(_) => {
-                    state_for_loop
+            if let Some(machine_id) = machine_id {
+                if let Ok(devices) = state.store.paired_device_wires(machine_id).await {
+                    let _ = state
                         .relay
-                        .send_error(
-                            device.id,
-                            None,
-                            "invalid_frame",
-                            "relay frames must be JSON",
+                        .send_to(
+                            connection,
+                            RelayServerEvent::Snapshot {
+                                machine_id: machine_id.to_string(),
+                                devices,
+                            },
                         )
                         .await;
                 }
-            },
-            Ok(Message::Binary(_)) => {
-                state_for_loop
+                state
                     .relay
-                    .send_error(device.id, None, "invalid_frame", "send text JSON frames")
+                    .broadcast_presence(
+                        user_id,
+                        crate::store::presence_update(
+                            machine_id,
+                            true,
+                            Some(Utc::now()),
+                            Some(connected_at),
+                            Some(connected_at),
+                        ),
+                    )
                     .await;
             }
-            Ok(Message::Close(_)) | Err(_) => break,
-            _ => {}
+            state
+                .store
+                .audit(
+                    Some(user_id),
+                    Some(device.id),
+                    "relay.connected",
+                    Some("device"),
+                    Some(&device.id.to_string()),
+                    serde_json::json!({"kind": kind, "machine_id": machine_id.map(|id| id.to_string())}),
+                )
+                .await
+                .ok();
         }
+    }
+
+    // The idle clock starts here, after the start-up writes above, so a slow
+    // database cannot eat into a peer's 45 s.
+    let mut reader = PeerReader::new(stream, writer, overloaded, liveness);
+    let end = loop {
+        match reader.next().await {
+            Inbound::Text(text) => handle_text(&state, &authed, connection, text.as_str()).await,
+            Inbound::Binary => {
+                state
+                    .relay
+                    .send_error_to(connection, None, "invalid_frame", "send text JSON frames")
+                    .await;
+            }
+            Inbound::Heartbeat => {
+                // Queued, never awaited: a slow database must not hold up
+                // this socket's sessions.
+                if is_daemon && state.relay.owns_presence(device.id, generation).await {
+                    state.relay.queue_heartbeat(
+                        &state.store,
+                        device.id,
+                        connection,
+                        reader.last_inbound_at(),
+                    );
+                }
+            }
+            Inbound::End(end) => break end,
+        }
+    };
+    let last_seen_at = reader.last_inbound_at();
+    if state.relay.shutting_down() {
+        // The writer owes this socket its 1012: let it finish that bounded
+        // close instead of aborting it mid-send, whatever ended the loop.
+        reader.finish().await;
+    } else {
+        reader.stop();
+    }
+    match end {
+        SocketEnd::Idle => tracing::info!(
+            device_id = %device.id,
+            kind = %kind,
+            silent_secs = liveness.idle_timeout.as_secs(),
+            "relay dropped a silent socket"
+        ),
+        SocketEnd::Overloaded => tracing::info!(
+            device_id = %device.id,
+            kind = %kind,
+            "relay dropped a socket that stopped reading"
+        ),
+        SocketEnd::Restarting => {
+            tracing::debug!(device_id = %device.id, "relay socket closed for restart")
+        }
+        SocketEnd::Closed | SocketEnd::Released => {}
     }
 
     // A socket that a reconnect already replaced must not report the device
     // offline: the new connection is the device's presence now. Its sessions
     // still go, though, so frames stop routing to the replacement under a
     // `conn_id` the replacement never opened.
+    if is_daemon {
+        state.relay.forget_heartbeat(device.id, connection);
+    }
     let closed = state.relay.unregister(device.id, connection).await;
     state
         .relay
         .close_partners(connection, closed.sessions)
         .await;
-    writer.abort();
-    if !closed.live {
-        return;
+    if !closed.live || !is_daemon {
+        return end;
     }
 
-    if kind == "daemon" {
-        // The offline write holds the device's presence lock and re-checks the
-        // connection generation: a replacement that registered (and published
-        // online) since `unregister` must not be overwritten by this socket's
-        // close, and one that registers now publishes after this write.
-        let _presence = state.relay.presence_guard(device.id).await;
-        if !state.relay.owns_presence(device.id, generation).await {
-            return;
-        }
-        let _ = state
-            .store
-            .set_presence(device.id, user_id, machine_id, false)
-            .await;
-        if let Some(machine_id) = machine_id {
-            state
-                .relay
-                .broadcast_presence(
-                    user_id,
-                    crate::store::presence_update(machine_id, false, Some(Utc::now())),
-                )
-                .await;
-        }
+    // The offline write holds the device's presence lock and re-checks the
+    // connection generation: a replacement that registered (and published
+    // online) since `unregister` must not be overwritten by this socket's
+    // close, and one that registers now publishes after this write.
+    let _presence = state.relay.presence_guard(device.id).await;
+    if !state.relay.owns_presence(device.id, generation).await {
+        return end;
+    }
+    let _ = state
+        .store
+        .set_presence(device.id, user_id, machine_id, false, last_seen_at)
+        .await;
+    // A restarting relay is closing every socket, the owner's included; the
+    // daemon reconnects within seconds, so it publishes no offline flicker.
+    if let Some(machine_id) = machine_id
+        && end != SocketEnd::Restarting
+    {
         state
-            .store
-            .audit(
-                Some(user_id),
-                Some(device.id),
-                "relay.disconnected",
-                Some("device"),
-                Some(&device.id.to_string()),
-                serde_json::json!({"machine_id": machine_id.map(|id| id.to_string())}),
+            .relay
+            .broadcast_presence(
+                user_id,
+                crate::store::presence_update(
+                    machine_id,
+                    false,
+                    Some(last_seen_at),
+                    Some(last_seen_at),
+                    None,
+                ),
             )
-            .await
-            .ok();
+            .await;
+    }
+    state
+        .store
+        .audit(
+            Some(user_id),
+            Some(device.id),
+            "relay.disconnected",
+            Some("device"),
+            Some(&device.id.to_string()),
+            serde_json::json!({
+                "machine_id": machine_id.map(|id| id.to_string()),
+                "reason": end.as_str(),
+            }),
+        )
+        .await
+        .ok();
+    end
+}
+
+/// Handles one text frame from a socket.
+///
+/// A refused `open` is answered under its own `conn_id` (ADR-089): the client
+/// fails that relay path at once instead of waiting out its open timeout.
+async fn handle_text(state: &AppState, authed: &Authed, connection: Uuid, text: &str) {
+    let Ok(frame) = serde_json::from_str::<RelayFrame>(text) else {
+        state
+            .relay
+            .send_error_to(
+                connection,
+                None,
+                "invalid_frame",
+                "relay frames must be JSON",
+            )
+            .await;
+        return;
+    };
+    // Every queue that keeps a conn_id (pending closes, opens) is sized for
+    // short ids; a long one is refused here, unechoed, for every frame kind.
+    if frame.conn_id.len() > outbox::MAX_CONN_ID_BYTES {
+        state
+            .relay
+            .send_error_to(
+                connection,
+                None,
+                "conn_id_too_long",
+                "a conn_id may be at most 128 bytes",
+            )
+            .await;
+        return;
+    }
+    let scope = (frame.kind == RelayFrameKind::Open).then(|| frame.conn_id.clone());
+    if frame.payload.len() > state.config.relay_max_frame_bytes {
+        state
+            .relay
+            .send_error_to(
+                connection,
+                scope,
+                "frame_too_large",
+                "the frame payload is larger than this relay accepts",
+            )
+            .await;
+        return;
+    }
+    if let Err(error) = dispatch(state, authed, frame, connection).await {
+        state
+            .relay
+            .send_error_to(connection, scope, &error.body().code, &error.body().message)
+            .await;
     }
 }
 
@@ -1332,8 +2208,8 @@ async fn dispatch(
         RelayFrameKind::Ping => {
             state
                 .relay
-                .send(
-                    authed.device.id,
+                .send_to(
+                    connection,
                     RelayServerEvent::Frame {
                         frame: RelayFrame {
                             conn_id: frame.conn_id,
@@ -1423,6 +2299,8 @@ async fn dispatch(
             let daemon_device_id = machine.daemon_device_id.ok_or_else(|| {
                 AppError::unavailable("daemon_missing", "the machine has no daemon")
             })?;
+            // Answered under the open's conn_id by the caller, so the client
+            // fails this relay path at once (ADR-089).
             let Some(daemon_link) = state.relay.link(daemon_device_id).await else {
                 return Err(AppError::unavailable(
                     "daemon_offline",
@@ -1472,13 +2350,15 @@ async fn dispatch(
         }
         RelayFrameKind::Data | RelayFrameKind::Close => {
             let conn_id = frame.conn_id.clone();
-            match state.relay.route(authed.device.id, frame).await {
+            // Only a missing, foreign or ended session is answered: a frame
+            // dropped for a slow peer is not an error and ends nothing.
+            match state.relay.route(connection, frame).await {
                 Ok(()) => Ok(()),
                 Err(error) => {
                     state
                         .relay
-                        .send_error(
-                            authed.device.id,
+                        .send_error_to(
+                            connection,
                             Some(conn_id),
                             &error.body().code,
                             &error.body().message,
@@ -1594,25 +2474,6 @@ async fn dispatch(
     }
 }
 
-/// Waits for room in one peer's outbound queue, bounded by `wait`.
-async fn wait_for_capacity(
-    tx: mpsc::Sender<RelayServerEvent>,
-    event: RelayServerEvent,
-    wait: Duration,
-) -> Result<()> {
-    match tokio::time::timeout(wait, tx.send(event)).await {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(_)) => Err(AppError::unavailable(
-            "peer_offline",
-            "the other device is not connected",
-        )),
-        Err(_) => Err(AppError::unavailable(
-            "relay_backpressure",
-            "the other device is too slow",
-        )),
-    }
-}
-
 fn bearer(headers: &HeaderMap) -> Option<String> {
     headers
         .get(axum::http::header::AUTHORIZATION)
@@ -1643,16 +2504,37 @@ mod tests {
     /// The Activity arm answers before it touches storage, so a lazy pool is
     /// enough to drive the real `dispatch` path without Postgres.
     fn inert_state() -> AppState {
-        let config = Arc::new(Config {
+        inert_state_with(|_| {})
+    }
+
+    fn inert_state_with(tweak: impl FnOnce(&mut Config)) -> AppState {
+        inert_state_on(
+            "postgres://inert:inert@127.0.0.1:1/rein",
+            Duration::from_millis(50),
+            tweak,
+        )
+    }
+
+    /// An `AppState` whose pool dials `database_url` and gives up on a
+    /// connection after `acquire_timeout`.
+    fn inert_state_on(
+        database_url: &str,
+        acquire_timeout: Duration,
+        tweak: impl FnOnce(&mut Config),
+    ) -> AppState {
+        let mut config = Config {
             public_base_url: "http://localhost:8787".to_string(),
-            database_url: "postgres://inert:inert@127.0.0.1:1/rein".to_string(),
+            database_url: database_url.to_string(),
             kek: b64(&random_bytes(32)),
             signing_key: Some(b64(&random_bytes(32))),
             allow_insecure: true,
             ..Config::default()
-        });
+        };
+        tweak(&mut config);
+        let config = Arc::new(config);
         let pool = PgPoolOptions::new()
             .max_connections(1)
+            .acquire_timeout(acquire_timeout)
             .connect_lazy(&config.database_url)
             .expect("a well-formed lazy pool URL");
         let store = Store::from_pool(pool);
@@ -1753,8 +2635,8 @@ mod tests {
         user_id: Uuid,
         machine_id: Option<Uuid>,
         depth: usize,
-    ) -> (Peer, mpsc::Receiver<RelayServerEvent>) {
-        let (tx, rx) = mpsc::channel(depth);
+    ) -> (Peer, Outbox) {
+        let (tx, rx) = outbox(1 << 20, depth);
         (
             Peer {
                 device_id,
@@ -1769,6 +2651,7 @@ mod tests {
                 }
                 .to_string(),
                 tx,
+                connected_at: Utc::now(),
             },
             rx,
         )
@@ -1806,7 +2689,7 @@ mod tests {
             matches!(open, RelayServerEvent::Frame { frame } if frame.kind == RelayFrameKind::Open)
         );
 
-        hub.route(client, RelayFrame::data("c1", b"ping".to_vec()))
+        hub.route(client_connection, RelayFrame::data("c1", b"ping".to_vec()))
             .await
             .unwrap();
         let forwarded = daemon_rx.recv().await.unwrap();
@@ -1818,7 +2701,7 @@ mod tests {
             other => panic!("unexpected event: {other:?}"),
         }
 
-        hub.route(daemon, RelayFrame::data("c1", b"pong".to_vec()))
+        hub.route(daemon_connection, RelayFrame::data("c1", b"pong".to_vec()))
             .await
             .unwrap();
         let back = client_rx.recv().await.unwrap();
@@ -1827,21 +2710,24 @@ mod tests {
         // A third device cannot inject into someone else's session.
         let outsider = Uuid::now_v7();
         let (outsider_peer, _) = peer(outsider, user, None, 2);
+        let outsider_connection = outsider_peer.connection_id;
         hub.register(outsider_peer).await;
         let error = hub
-            .route(outsider, RelayFrame::data("c1", b"x".to_vec()))
+            .route(outsider_connection, RelayFrame::data("c1", b"x".to_vec()))
             .await
             .unwrap_err();
         assert_eq!(error.body().code, "session_forbidden");
 
         // Closing removes the session.
-        hub.route(client, RelayFrame::close("c1")).await.unwrap();
+        hub.route(client_connection, RelayFrame::close("c1"))
+            .await
+            .unwrap();
         let closed = daemon_rx.recv().await.unwrap();
         assert!(
             matches!(closed, RelayServerEvent::Frame { frame } if frame.kind == RelayFrameKind::Close)
         );
         assert_eq!(
-            hub.route(client, RelayFrame::data("c1", b"x".to_vec()))
+            hub.route(client_connection, RelayFrame::data("c1", b"x".to_vec()))
                 .await
                 .unwrap_err()
                 .body()
@@ -1950,7 +2836,7 @@ mod tests {
         // The removal is also what stops the old conn_id from routing to the
         // replacement.
         let error = hub
-            .route(client, RelayFrame::data("c1", b"late".to_vec()))
+            .route(client_connection, RelayFrame::data("c1", b"late".to_vec()))
             .await
             .unwrap_err();
         assert_eq!(error.body().code, "session_not_found");
@@ -1997,7 +2883,67 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
+    async fn a_frame_waiting_on_a_daemon_that_went_offline_reports_offline() {
+        // Not a replacement: the daemon just disconnects while a guest frame
+        // waits for room. The exchange must say the machine is offline, not
+        // that it reconnected.
+        let hub = Arc::new(RelayHub::new());
+        let machine = Uuid::now_v7();
+        let daemon = Uuid::now_v7();
+        let user = Uuid::now_v7();
+        let (daemon_peer, old_rx) = peer(daemon, user, Some(machine), 1);
+        let connection = daemon_peer.connection_id;
+        hub.register(daemon_peer).await;
+        hub.send(
+            daemon,
+            RelayServerEvent::Frame {
+                frame: RelayFrame::data("fill", b"fill".to_vec()),
+            },
+        )
+        .await
+        .unwrap();
+
+        let link = link_for(daemon, connection);
+        let waiting = {
+            let hub = Arc::clone(&hub);
+            tokio::spawn(async move {
+                hub.send_wait_to(
+                    link,
+                    RelayServerEvent::Frame {
+                        frame: RelayFrame::data("c1", b"chunk".to_vec()),
+                    },
+                    Duration::from_secs(5),
+                )
+                .await
+            })
+        };
+        while old_rx.budget().waiting() == 0 {
+            tokio::task::yield_now().await;
+        }
+        hub.unregister(daemon, connection).await;
+
+        let error = waiting
+            .await
+            .expect("the send task")
+            .expect_err("a frame waiting on an offline daemon was accepted");
+        assert_eq!(error.body().code, "peer_offline");
+
+        // A frame sent after the daemon is gone gets the same answer.
+        let error = hub
+            .send_wait_to(
+                link,
+                RelayServerEvent::Frame {
+                    frame: RelayFrame::data("c2", b"chunk".to_vec()),
+                },
+                Duration::from_secs(5),
+            )
+            .await
+            .expect_err("a frame reached an offline daemon");
+        assert_eq!(error.body().code, "peer_offline");
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_frame_that_waited_for_capacity_never_enters_a_replaced_queue() {
         let hub = Arc::new(RelayHub::new());
         let machine = Uuid::now_v7();
@@ -2030,25 +2976,41 @@ mod tests {
                 .await
             })
         };
-        // The task's only await before the capacity wait is the peer lookup, so
-        // a short pause leaves it parked on the full queue.
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Drive the task until it is parked on the full queue, not for a while.
+        while old_rx.budget().waiting() == 0 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            old_rx.budget().queued_events(),
+            1,
+            "only the filler is queued"
+        );
 
         // The daemon reconnects while the frame is still waiting.
         let (replacement, mut replacement_rx) = peer(daemon, user, Some(machine), 8);
         hub.register(replacement).await;
 
-        // Room appears on the old queue: the frame must be refused instead of
-        // committed to a socket the daemon has replaced.
-        match old_rx.recv().await.expect("the old queue") {
-            RelayServerEvent::Frame { frame } => assert_eq!(frame.conn_id, "fill"),
-            other => panic!("unexpected event: {other:?}"),
-        }
+        // The replacement lets the old socket go explicitly. The parked frame
+        // fails at once, though its task still holds a clone of the old
+        // sender and nobody read the old queue, and the old writer stops
+        // instead of draining.
         let error = waiting
             .await
             .expect("the send task")
             .expect_err("a frame waiting on a replaced socket was accepted");
         assert_eq!(error.body().code, "guest_connection_replaced");
+        assert!(old_rx.is_closed());
+        assert!(
+            old_rx.recv().await.is_none(),
+            "the replaced socket's writer kept writing"
+        );
+        match old_rx
+            .try_recv()
+            .expect("the filler is still in the dead queue")
+        {
+            RelayServerEvent::Frame { frame } => assert_eq!(frame.conn_id, "fill"),
+            other => panic!("unexpected event: {other:?}"),
+        }
         assert!(
             old_rx.try_recv().is_err(),
             "the chunk entered the replaced socket's queue"
@@ -2060,39 +3022,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_full_queue_is_backpressure_not_an_unbounded_buffer() {
+    async fn a_full_control_lane_is_backpressure_not_an_unbounded_buffer() {
         let hub = RelayHub::new();
         let device = Uuid::now_v7();
         let (slow_peer, _rx) = peer(device, Uuid::now_v7(), None, 1);
+        let overloaded = slow_peer.tx.overloaded();
         hub.register(slow_peer).await;
-        hub.send(
-            device,
-            RelayServerEvent::Presence {
-                presence: PresenceUpdate {
-                    machine_id: Uuid::now_v7().to_string(),
-                    online: true,
-                    last_seen: None,
-                },
+        let presence = || RelayServerEvent::Presence {
+            presence: PresenceUpdate {
+                machine_id: Uuid::now_v7().to_string(),
+                online: true,
+                last_seen: None,
+                last_seen_at: None,
+                online_since: None,
             },
-        )
-        .await
-        .unwrap();
-        let error = hub
-            .send(
-                device,
-                RelayServerEvent::Presence {
-                    presence: PresenceUpdate {
-                        machine_id: Uuid::now_v7().to_string(),
-                        online: false,
-                        last_seen: None,
-                    },
-                },
-            )
-            .await
-            .unwrap_err();
+        };
+        for _ in 0..CONTROL_QUEUE_DEPTH {
+            hub.send(device, presence()).await.unwrap();
+        }
+        let error = hub.send(device, presence()).await.unwrap_err();
         assert_eq!(error.body().code, "relay_backpressure");
+        assert!(
+            futures::FutureExt::now_or_never(overloaded.notified()).is_some(),
+            "a socket that stopped reading was not flagged for dropping"
+        );
     }
-
     #[tokio::test]
     async fn a_guest_exchange_is_bound_to_the_daemon_it_was_sent_to() {
         let hub = RelayHub::new();
@@ -2155,7 +3109,7 @@ mod tests {
     /// Registers one daemon connection and returns the socket's id.
     async fn register_daemon(hub: &RelayHub, device: Uuid, announces_hello: bool) -> Uuid {
         let connection = Uuid::now_v7();
-        let (tx, _rx) = mpsc::channel(1);
+        let (tx, _rx) = outbox(1 << 20, 1);
         hub.register(Peer {
             device_id: device,
             connection_id: connection,
@@ -2164,6 +3118,7 @@ mod tests {
             machine_id: Some(Uuid::now_v7()),
             kind: "daemon".to_owned(),
             tx,
+            connected_at: chrono::Utc::now(),
         })
         .await;
         connection
@@ -2175,7 +3130,7 @@ mod tests {
         let (deleted, kept) = (Uuid::now_v7(), Uuid::now_v7());
         let mut queues = Vec::new();
         let mut peer = |user_id: Uuid, kind: &str| {
-            let (tx, rx) = mpsc::channel(4);
+            let (tx, rx) = outbox(1 << 20, 4);
             queues.push(rx);
             Peer {
                 device_id: Uuid::now_v7(),
@@ -2185,6 +3140,7 @@ mod tests {
                 machine_id: (kind == "daemon").then(Uuid::now_v7),
                 kind: kind.to_owned(),
                 tx,
+                connected_at: chrono::Utc::now(),
             }
         };
         let (daemon, phone, other) = (
@@ -2764,5 +3720,1520 @@ mod tests {
         .await
         .expect_err("a malformed daemon payload is refused");
         assert_eq!(error.body().code, "activity_invalid");
+    }
+
+    // ---- liveness, backpressure, restarts, multiple sockets (ADR-089) ----
+
+    type Inbound = futures::channel::mpsc::UnboundedSender<
+        std::result::Result<Message, std::convert::Infallible>,
+    >;
+
+    /// One end of a socket served by `serve_peer`, without a network.
+    struct FakeSocket {
+        /// What the peer sends. Kept alive: dropping it ends the stream.
+        inbound: Inbound,
+        /// What the relay wrote to the peer.
+        outbound: futures::channel::mpsc::UnboundedReceiver<Message>,
+    }
+
+    impl FakeSocket {
+        /// Everything the relay has written so far.
+        fn written(&mut self) -> Vec<Message> {
+            let mut out = Vec::new();
+            while let Ok(message) = self.outbound.try_recv() {
+                out.push(message);
+            }
+            out
+        }
+    }
+
+    fn spawn_peer(
+        state: &AppState,
+        authed: Authed,
+    ) -> (FakeSocket, tokio::task::JoinHandle<SocketEnd>) {
+        let (inbound, stream) = futures::channel::mpsc::unbounded();
+        let (sink, outbound) = futures::channel::mpsc::unbounded();
+        let task = tokio::spawn(serve_peer(
+            state.clone(),
+            sink,
+            stream,
+            authed,
+            false,
+            Liveness::RELAY,
+        ));
+        (FakeSocket { inbound, outbound }, task)
+    }
+
+    /// The connection a device's newest socket registered under.
+    async fn connection_of(hub: &RelayHub, device: Uuid) -> Uuid {
+        loop {
+            if let Some(peer) = hub.peers.read().await.newest(device) {
+                return peer.connection_id;
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    fn session(
+        conn_id: &str,
+        client: &Peer,
+        daemon: &Peer,
+        client_connection: Uuid,
+        daemon_connection: Uuid,
+    ) -> Session {
+        Session {
+            conn_id: conn_id.to_owned(),
+            client_device_id: client.device_id,
+            daemon_device_id: daemon.device_id,
+            machine_id: daemon.machine_id.expect("a daemon peer"),
+            user_id: client.user_id,
+            client_connection,
+            daemon_connection,
+        }
+    }
+
+    async fn next_presence(rx: &mut Outbox) -> PresenceUpdate {
+        loop {
+            if let RelayServerEvent::Presence { presence } =
+                rx.recv().await.expect("the watcher's queue is open")
+            {
+                return presence;
+            }
+        }
+    }
+
+    fn is_close(event: &RelayServerEvent, conn_id: &str) -> bool {
+        matches!(event, RelayServerEvent::Frame { frame }
+            if frame.kind == RelayFrameKind::Close && frame.conn_id == conn_id)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_socket_is_dropped_after_45_seconds_and_its_sessions_close() {
+        // A laptop that went to sleep leaves a half-open socket: no close, no
+        // frames. The relay must notice on its own, drop it, and tell the
+        // other end of every session it held.
+        let state = inert_state();
+        let client = authed("desktop");
+        let client_device = client.device.id;
+        let user = client.user.id;
+        let (daemon_peer, mut daemon_rx) = peer(Uuid::now_v7(), user, Some(Uuid::now_v7()), 8);
+        let daemon_connection = daemon_peer.connection_id;
+        state.relay.register(daemon_peer.clone()).await;
+
+        let started = Instant::now();
+        let (mut socket, task) = spawn_peer(&state, client);
+        let client_connection = connection_of(&state.relay, client_device).await;
+        let client_peer = state
+            .relay
+            .peers
+            .read()
+            .await
+            .get(client_connection)
+            .cloned()
+            .unwrap();
+        state.relay.sessions.write().await.insert(
+            "c1".into(),
+            session(
+                "c1",
+                &client_peer,
+                &daemon_peer,
+                client_connection,
+                daemon_connection,
+            ),
+        );
+        drop(client_peer);
+
+        assert_eq!(task.await.expect("socket task"), SocketEnd::Idle);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_secs(45) && elapsed < Duration::from_secs(46),
+            "dropped after {elapsed:?}, not 45 s"
+        );
+        let pings = socket
+            .written()
+            .into_iter()
+            .filter(|message| matches!(message, Message::Ping(_)))
+            .count();
+        assert!(pings >= 2, "the relay sent {pings} pings in 45 s");
+        assert!(
+            is_close(&daemon_rx.recv().await.expect("daemon queue"), "c1"),
+            "the session's other end was not told"
+        );
+        assert!(!state.relay.online(client_device).await);
+        assert!(state.relay.sessions.read().await.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn any_inbound_frame_keeps_a_socket_alive() {
+        let state = inert_state();
+        let client = authed("desktop");
+        let device = client.device.id;
+        let started = Instant::now();
+        let (socket, task) = spawn_peer(&state, client);
+        connection_of(&state.relay, device).await;
+
+        tokio::time::sleep(Duration::from_secs(40)).await;
+        socket
+            .inbound
+            .unbounded_send(Ok(Message::Pong(Default::default())))
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert!(
+            !task.is_finished(),
+            "a socket that answered 30 s ago was dropped"
+        );
+        assert!(state.relay.online(device).await);
+
+        assert_eq!(task.await.expect("socket task"), SocketEnd::Idle);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_secs(85) && elapsed < Duration::from_secs(86),
+            "the deadline did not restart at the pong: {elapsed:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_quiet_daemon_goes_offline_as_of_the_last_frame_it_sent() {
+        let state = inert_state();
+        let daemon = authed("daemon");
+        let device = daemon.device.id;
+        let user = daemon.user.id;
+        let machine = daemon.device.machine_id.unwrap();
+        let (watcher, mut watcher_rx) = peer(Uuid::now_v7(), user, None, 16);
+        state.relay.register(watcher).await;
+
+        let before_connect = stored_now();
+        let (socket, task) = spawn_peer(&state, daemon);
+        let online = next_presence(&mut watcher_rx).await;
+        assert!(online.online);
+        assert_eq!(online.machine_id, machine.to_string());
+        let since = online.online_since.expect("an online push says since when");
+        assert!(since >= before_connect);
+        assert_eq!(state.relay.machine_online_since(machine).await, Some(since));
+        assert_eq!(connection_of(&state.relay, device).await, {
+            state.relay.link(device).await.unwrap().connection_id
+        });
+
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let before = stored_now();
+        socket
+            .inbound
+            .unbounded_send(Ok(Message::Pong(Default::default())))
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let after = Utc::now();
+
+        assert_eq!(task.await.expect("socket task"), SocketEnd::Idle);
+        let offline = next_presence(&mut watcher_rx).await;
+        assert!(!offline.online);
+        assert_eq!(offline.online_since, None);
+        let last = offline
+            .last_seen_at
+            .expect("an offline push says since when");
+        assert!(
+            last >= before && last <= after,
+            "offline since {last}, but the last frame arrived between {before} and {after}"
+        );
+        assert!(!state.relay.machine_online(machine).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_peer_loses_frames_never_its_session() {
+        let hub = RelayHub::new();
+        let user = Uuid::now_v7();
+        let (mut daemon_peer, _) = peer(Uuid::now_v7(), user, Some(Uuid::now_v7()), 1024);
+        // A 64 KiB budget, read by nobody.
+        let (small, mut daemon_rx) = outbox(MIN_QUEUE_BYTES, 1024);
+        daemon_peer.tx = small;
+        let (client_peer, mut client_rx) = peer(Uuid::now_v7(), user, None, 8);
+        let (client_connection, daemon_connection) =
+            (client_peer.connection_id, daemon_peer.connection_id);
+        hub.register(daemon_peer.clone()).await;
+        hub.register(client_peer.clone()).await;
+        hub.open(
+            session(
+                "c1",
+                &client_peer,
+                &daemon_peer,
+                client_connection,
+                daemon_connection,
+            ),
+            RelayFrame::open("c1", daemon_peer.machine_id.unwrap().to_string()),
+        )
+        .await
+        .unwrap();
+        daemon_rx.recv().await.expect("the open");
+
+        // Twenty 16 KiB frames overflow the 64 KiB budget many times over.
+        let started = Instant::now();
+        for _ in 0..20 {
+            hub.route(
+                client_connection,
+                RelayFrame::data("c1", vec![7; 16 * 1024]),
+            )
+            .await
+            .expect("a slow peer is never an error for the sender");
+        }
+        assert_eq!(
+            started.elapsed(),
+            Duration::ZERO,
+            "routing waited on a slow peer"
+        );
+        assert!(
+            hub.dropped_frames() >= 17,
+            "{} dropped",
+            hub.dropped_frames()
+        );
+        assert!(daemon_rx.budget().queued() <= MIN_QUEUE_BYTES);
+        assert!(
+            hub.sessions.read().await.contains_key("c1"),
+            "backpressure ended the session"
+        );
+        assert!(
+            client_rx.try_recv().is_err(),
+            "the sender was told something about a dropped frame"
+        );
+
+        // The daemon catches up; the very next frame is taken.
+        let mut delivered = 0;
+        while daemon_rx.try_recv().is_ok() {
+            delivered += 1;
+        }
+        assert!(delivered >= 1);
+        assert_eq!(daemon_rx.budget().queued(), 0);
+        hub.route(client_connection, RelayFrame::data("c1", b"after".to_vec()))
+            .await
+            .unwrap();
+        match daemon_rx.recv().await.expect("daemon queue") {
+            RelayServerEvent::Frame { frame } => assert_eq!(frame.payload, b"after"),
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_slow_tab_never_delays_the_daemons_frames_to_another() {
+        // A daemon serves two tabs. Tab A stopped reading; tab B is healthy.
+        // The daemon's read loop routes to both and must never wait on A, or
+        // B's probe replies would miss a 1 s path timeout.
+        let hub = RelayHub::new();
+        let user = Uuid::now_v7();
+        let device = Uuid::now_v7();
+        let (daemon_peer, _daemon_rx) = peer(Uuid::now_v7(), user, Some(Uuid::now_v7()), 64);
+        let (mut tab_a, _a_rx) = peer(device, user, None, 64);
+        let (slow, _slow_rx) = outbox(MIN_QUEUE_BYTES, 4);
+        tab_a.tx = slow;
+        let (tab_b, mut b_rx) = peer(device, user, None, 1024);
+        let d = daemon_peer.connection_id;
+        hub.register(daemon_peer.clone()).await;
+        hub.register(tab_a.clone()).await;
+        hub.register(tab_b.clone()).await;
+        hub.sessions.write().await.insert(
+            "ca".into(),
+            session("ca", &tab_a, &daemon_peer, tab_a.connection_id, d),
+        );
+        hub.sessions.write().await.insert(
+            "cb".into(),
+            session("cb", &tab_b, &daemon_peer, tab_b.connection_id, d),
+        );
+
+        let started = Instant::now();
+        for n in 0..200u32 {
+            hub.route(d, RelayFrame::data("ca", vec![1; 8 * 1024]))
+                .await
+                .unwrap();
+            hub.route(d, RelayFrame::data("cb", n.to_be_bytes().to_vec()))
+                .await
+                .unwrap();
+        }
+        assert_eq!(started.elapsed(), Duration::ZERO, "the shared loop waited");
+        for n in 0..200u32 {
+            match b_rx.try_recv().expect("every frame for the healthy tab") {
+                RelayServerEvent::Frame { frame } => {
+                    assert_eq!(frame.payload, n.to_be_bytes());
+                }
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        assert!(hub.dropped_frames() >= 196);
+        assert_eq!(hub.sessions.read().await.len(), 2);
+    }
+    #[tokio::test(start_paused = true)]
+    async fn a_full_event_cap_drops_data_without_ending_the_session() {
+        // A small event cap fills before the byte budget does.
+        let hub = RelayHub::new();
+        let user = Uuid::now_v7();
+        let (daemon_peer, mut daemon_rx) = peer(Uuid::now_v7(), user, Some(Uuid::now_v7()), 1);
+        let (client_peer, _client_rx) = peer(Uuid::now_v7(), user, None, 8);
+        let (client_connection, daemon_connection) =
+            (client_peer.connection_id, daemon_peer.connection_id);
+        hub.register(daemon_peer.clone()).await;
+        hub.register(client_peer.clone()).await;
+        hub.sessions.write().await.insert(
+            "c1".into(),
+            session(
+                "c1",
+                &client_peer,
+                &daemon_peer,
+                client_connection,
+                daemon_connection,
+            ),
+        );
+        for _ in 0..3 {
+            hub.route(client_connection, RelayFrame::data("c1", b"x".to_vec()))
+                .await
+                .expect("never an error");
+        }
+        assert_eq!(hub.dropped_frames(), 2);
+        assert!(hub.sessions.read().await.contains_key("c1"));
+        daemon_rx.recv().await.unwrap();
+        assert_eq!(
+            daemon_rx.budget().queued_events(),
+            0,
+            "a dropped frame kept its room"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_open_and_a_partners_close_get_through_a_saturated_data_lane() {
+        let state = inert_state();
+        let client = authed("desktop");
+        let user = client.user.id;
+        let (mut client_peer, _) = peer(client.device.id, user, None, 1);
+        let (full, mut client_rx) = outbox(MIN_QUEUE_BYTES, 1);
+        client_peer.tx = full;
+        let connection = client_peer.connection_id;
+        state.relay.register(client_peer.clone()).await;
+        let (daemon_peer, _daemon_rx) = peer(Uuid::now_v7(), user, Some(Uuid::now_v7()), 8);
+        state.relay.register(daemon_peer.clone()).await;
+        // Saturate the client's data lane.
+        assert_eq!(
+            client_peer.tx.try_send(RelayServerEvent::Frame {
+                frame: RelayFrame::data("old", vec![0; 10]),
+            }),
+            Enqueued::Queued
+        );
+        assert_eq!(
+            client_peer.tx.try_send(RelayServerEvent::Frame {
+                frame: RelayFrame::data("old", vec![0; 10]),
+            }),
+            Enqueued::Dropped
+        );
+
+        // A refused open still reaches the client under its conn_id.
+        let open = RelayFrame {
+            conn_id: "c-open".into(),
+            kind: RelayFrameKind::Open,
+            payload: b"not json".to_vec(),
+        };
+        handle_text(
+            &state,
+            &client,
+            connection,
+            &serde_json::to_string(&open).unwrap(),
+        )
+        .await;
+        // And so does the close for a session whose other end went away.
+        let gone = session(
+            "c-gone",
+            &client_peer,
+            &daemon_peer,
+            connection,
+            daemon_peer.connection_id,
+        );
+        state
+            .relay
+            .close_partners(daemon_peer.connection_id, vec![gone])
+            .await;
+
+        let mut seen = Vec::new();
+        while let Ok(event) = client_rx.try_recv() {
+            seen.push(match event {
+                RelayServerEvent::Error { conn_id, error } => {
+                    format!("error:{}:{}", conn_id.unwrap_or_default(), error.code)
+                }
+                RelayServerEvent::Frame { frame } => format!("{:?}:{}", frame.kind, frame.conn_id),
+                other => format!("{other:?}"),
+            });
+        }
+        assert_eq!(
+            seen,
+            ["error:c-open:open_invalid", "Data:old", "Close:c-gone"]
+        );
+    }
+    #[tokio::test]
+    async fn only_a_gone_peer_ends_a_session() {
+        let hub = RelayHub::new();
+        let user = Uuid::now_v7();
+        let (daemon_peer, daemon_rx) = peer(Uuid::now_v7(), user, Some(Uuid::now_v7()), 8);
+        let (client_peer, _client_rx) = peer(Uuid::now_v7(), user, None, 8);
+        let (client_connection, daemon_connection) =
+            (client_peer.connection_id, daemon_peer.connection_id);
+        hub.register(daemon_peer.clone()).await;
+        hub.register(client_peer.clone()).await;
+        hub.sessions.write().await.insert(
+            "c1".into(),
+            session(
+                "c1",
+                &client_peer,
+                &daemon_peer,
+                client_connection,
+                daemon_connection,
+            ),
+        );
+        // The daemon's socket is gone but its cleanup has not run yet.
+        drop(daemon_rx);
+        let error = hub
+            .route(client_connection, RelayFrame::data("c1", b"x".to_vec()))
+            .await
+            .unwrap_err();
+        assert_eq!(error.body().code, "peer_offline");
+        assert!(!hub.sessions.read().await.contains_key("c1"));
+    }
+
+    #[tokio::test]
+    async fn an_open_to_a_daemon_socket_that_is_gone_answers_daemon_offline() {
+        let hub = RelayHub::new();
+        let user = Uuid::now_v7();
+        let (daemon_peer, daemon_rx) = peer(Uuid::now_v7(), user, Some(Uuid::now_v7()), 8);
+        let (client_peer, _client_rx) = peer(Uuid::now_v7(), user, None, 8);
+        hub.register(daemon_peer.clone()).await;
+        hub.register(client_peer.clone()).await;
+        drop(daemon_rx);
+        let error = hub
+            .open(
+                session(
+                    "c1",
+                    &client_peer,
+                    &daemon_peer,
+                    client_peer.connection_id,
+                    daemon_peer.connection_id,
+                ),
+                RelayFrame::open("c1", daemon_peer.machine_id.unwrap().to_string()),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.body().code, "daemon_offline");
+        assert!(
+            hub.sessions.read().await.is_empty(),
+            "a failed open was kept"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_open_is_answered_under_its_conn_id() {
+        let state = inert_state();
+        let client = authed("desktop");
+        let (client_peer, mut rx) = peer(client.device.id, client.user.id, None, 8);
+        let connection = client_peer.connection_id;
+        state.relay.register(client_peer).await;
+        let open = RelayFrame {
+            conn_id: "c-open".into(),
+            kind: RelayFrameKind::Open,
+            payload: b"not json".to_vec(),
+        };
+        handle_text(
+            &state,
+            &client,
+            connection,
+            &serde_json::to_string(&open).unwrap(),
+        )
+        .await;
+        match rx.recv().await.expect("an answer") {
+            RelayServerEvent::Error { conn_id, error } => {
+                assert_eq!(conn_id.as_deref(), Some("c-open"));
+                assert_eq!(error.code, "open_invalid");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        // Other refusals stay unscoped: they end no session.
+        handle_text(&state, &client, connection, "{ not a frame").await;
+        assert!(matches!(
+            rx.recv().await.expect("an answer"),
+            RelayServerEvent::Error { conn_id: None, .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_payload_over_the_frame_limit_is_refused() {
+        let state = inert_state_with(|config| config.relay_max_frame_bytes = 8);
+        let client = authed("desktop");
+        let (client_peer, mut rx) = peer(client.device.id, client.user.id, None, 8);
+        let connection = client_peer.connection_id;
+        state.relay.register(client_peer).await;
+        let frame = RelayFrame::data("c1", vec![0; 9]);
+        handle_text(
+            &state,
+            &client,
+            connection,
+            &serde_json::to_string(&frame).unwrap(),
+        )
+        .await;
+        match rx.recv().await.expect("an answer") {
+            RelayServerEvent::Error { conn_id, error } => {
+                assert_eq!(conn_id, None);
+                assert_eq!(error.code, "frame_too_large");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_over_the_limit_closes_the_socket() {
+        use futures::{SinkExt as _, StreamExt as _};
+        use tokio_tungstenite::tungstenite::Message as Client;
+
+        let app = axum::Router::new().route(
+            "/ws",
+            axum::routing::get(|ws: WebSocketUpgrade| async move {
+                limit_upgrade(ws, 1024).on_upgrade(|mut socket| async move {
+                    while let Some(Ok(message)) = socket.recv().await {
+                        if let Message::Text(text) = message {
+                            let _ = socket.send(Message::Text(text)).await;
+                        }
+                    }
+                })
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{address}/ws"))
+            .await
+            .unwrap();
+
+        socket.send(Client::Text("hi".into())).await.unwrap();
+        assert_eq!(
+            socket.next().await.unwrap().unwrap(),
+            Client::Text("hi".into())
+        );
+
+        let too_big = "x".repeat(max_message_bytes(1024) + 1);
+        let _ = socket.send(Client::Text(too_big.into())).await;
+        let ended = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match socket.next().await {
+                    None | Some(Err(_)) | Some(Ok(Client::Close(_))) => return,
+                    Some(Ok(_)) => {}
+                }
+            }
+        })
+        .await;
+        assert!(ended.is_ok(), "an oversized message was accepted");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_restart_closes_every_socket_with_1012() {
+        let state = inert_state();
+        let desktop = authed("desktop");
+        let daemon = authed("daemon");
+        let devices = [desktop.device.id, daemon.device.id];
+        let (mut first, first_task) = spawn_peer(&state, desktop);
+        let (mut second, second_task) = spawn_peer(&state, daemon);
+        for device in devices {
+            connection_of(&state.relay, device).await;
+        }
+
+        state.relay.begin_shutdown();
+        for (socket, task) in [(&mut first, first_task), (&mut second, second_task)] {
+            assert_eq!(task.await.expect("socket task"), SocketEnd::Restarting);
+            let close = socket
+                .written()
+                .into_iter()
+                .find_map(|message| match message {
+                    Message::Close(frame) => frame,
+                    _ => None,
+                })
+                .expect("a close frame");
+            assert_eq!(close.code, rein_protocol::RELAY_RESTART_CLOSE_CODE);
+            assert_eq!(close.code, 1012);
+            assert_eq!(close.reason.as_str(), "relay_restarting");
+        }
+        for device in devices {
+            assert!(!state.relay.online(device).await);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stopping_relay_waits_for_its_sockets_then_exits() {
+        let state = inert_state();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socket = state.relay.track_socket();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let server = tokio::spawn(crate::serve_until(listener, state.clone(), async {
+            let _ = stopped.await;
+        }));
+        stop.send(()).unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(state.relay.shutting_down());
+        assert!(!server.is_finished(), "exited with a socket still open");
+        let started = Instant::now();
+        drop(socket);
+        tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .expect("the drain finished once the socket closed")
+            .unwrap()
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drain_gives_up_after_ten_seconds() {
+        let state = inert_state();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _stuck = state.relay.track_socket();
+        let started = Instant::now();
+        crate::serve_until(listener, state.clone(), async {})
+            .await
+            .unwrap();
+        let took = started.elapsed();
+        assert!(
+            took >= DRAIN_TIMEOUT && took < DRAIN_TIMEOUT + Duration::from_secs(1),
+            "the drain took {took:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_draining_relay_refuses_new_sockets_with_relay_restarting() {
+        let state = inert_state();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = crate::router(state.clone())
+            .into_make_service_with_connect_info::<std::net::SocketAddr>();
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        state.relay.begin_shutdown();
+        let refused = tokio_tungstenite::connect_async(format!("ws://{address}/relay"))
+            .await
+            .expect_err("a draining relay took a socket");
+        match refused {
+            tokio_tungstenite::tungstenite::Error::Http(response) => {
+                assert_eq!(response.status(), 503);
+                let body = String::from_utf8_lossy(response.body().as_deref().unwrap_or_default())
+                    .to_string();
+                assert!(body.contains("relay_restarting"), "{body}");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn two_sockets_of_one_device_both_work_and_never_cross() {
+        // Two browser tabs on one profile are one device with two sockets.
+        let hub = RelayHub::new();
+        let user = Uuid::now_v7();
+        let device = Uuid::now_v7();
+        let (daemon_peer, mut daemon_rx) = peer(Uuid::now_v7(), user, Some(Uuid::now_v7()), 8);
+        let (tab_a, mut a_rx) = peer(device, user, None, 8);
+        let (tab_b, mut b_rx) = peer(device, user, None, 8);
+        let (a, b, d) = (
+            tab_a.connection_id,
+            tab_b.connection_id,
+            daemon_peer.connection_id,
+        );
+        hub.register(daemon_peer.clone()).await;
+        hub.register(tab_a.clone()).await;
+        hub.register(tab_b.clone()).await;
+        assert!(!a_rx.is_closed(), "the second tab evicted the first");
+        assert_eq!(hub.sockets_of(device).await, 2);
+
+        let machine = daemon_peer.machine_id.unwrap().to_string();
+        hub.open(
+            session("ca", &tab_a, &daemon_peer, a, d),
+            RelayFrame::open("ca", machine.clone()),
+        )
+        .await
+        .unwrap();
+        hub.open(
+            session("cb", &tab_b, &daemon_peer, b, d),
+            RelayFrame::open("cb", machine),
+        )
+        .await
+        .unwrap();
+        daemon_rx.recv().await.unwrap();
+        daemon_rx.recv().await.unwrap();
+
+        hub.route(d, RelayFrame::data("ca", b"to a".to_vec()))
+            .await
+            .unwrap();
+        hub.route(d, RelayFrame::data("cb", b"to b".to_vec()))
+            .await
+            .unwrap();
+        assert!(matches!(a_rx.recv().await.unwrap(),
+            RelayServerEvent::Frame { frame } if frame.payload == b"to a"));
+        assert!(matches!(b_rx.recv().await.unwrap(),
+            RelayServerEvent::Frame { frame } if frame.payload == b"to b"));
+        assert!(a_rx.try_recv().is_err() && b_rx.try_recv().is_err());
+
+        // A tab cannot speak for the other tab's session.
+        let error = hub
+            .route(a, RelayFrame::data("cb", b"x".to_vec()))
+            .await
+            .unwrap_err();
+        assert_eq!(error.body().code, "session_forbidden");
+
+        // Closing one tab ends only its own session.
+        let closed = hub.unregister(device, a).await;
+        assert!(closed.live);
+        assert_eq!(closed.sessions.len(), 1);
+        assert_eq!(closed.sessions[0].conn_id, "ca");
+        assert!(hub.online(device).await);
+        hub.route(d, RelayFrame::data("cb", b"still".to_vec()))
+            .await
+            .unwrap();
+        assert!(matches!(b_rx.recv().await.unwrap(),
+            RelayServerEvent::Frame { frame } if frame.payload == b"still"));
+    }
+
+    #[tokio::test]
+    async fn a_device_keeps_a_bounded_number_of_sockets() {
+        let hub = RelayHub::new();
+        let (user, device) = (Uuid::now_v7(), Uuid::now_v7());
+        let mut queues = Vec::new();
+        for _ in 0..=MAX_CLIENT_SOCKETS_PER_DEVICE {
+            let (tab, rx) = peer(device, user, None, 1);
+            hub.register(tab).await;
+            queues.push(rx);
+        }
+        assert_eq!(hub.sockets_of(device).await, MAX_CLIENT_SOCKETS_PER_DEVICE);
+        assert!(queues[0].is_closed(), "the oldest socket was kept");
+        assert!(queues[1..].iter().all(|rx| !rx.is_closed()));
+    }
+
+    #[tokio::test]
+    async fn a_daemon_keeps_one_socket() {
+        let hub = RelayHub::new();
+        let (user, device, machine) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let (first, first_rx) = peer(device, user, Some(machine), 1);
+        let (second, second_rx) = peer(device, user, Some(machine), 1);
+        hub.register(first).await;
+        hub.register(second.clone()).await;
+        assert!(first_rx.is_closed(), "the older daemon socket was kept");
+        assert!(!second_rx.is_closed());
+        assert_eq!(hub.sockets_of(device).await, 1);
+        assert_eq!(
+            hub.link(device).await.unwrap().connection_id,
+            second.connection_id
+        );
+    }
+
+    // ---- council round 1: writer priority, idle start, heartbeat, guests ----
+
+    /// A sink whose peer never reads: no write ever completes.
+    struct StalledSink;
+
+    impl Sink<Message> for StalledSink {
+        type Error = std::convert::Infallible;
+
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::result::Result<(), Self::Error>> {
+            std::task::Poll::Pending
+        }
+
+        fn start_send(
+            self: std::pin::Pin<&mut Self>,
+            _: Message,
+        ) -> std::result::Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::result::Result<(), Self::Error>> {
+            std::task::Poll::Pending
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::result::Result<(), Self::Error>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    fn data_event(n: u32) -> RelayServerEvent {
+        RelayServerEvent::Frame {
+            frame: RelayFrame::data("c", n.to_be_bytes().to_vec()),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_due_ping_goes_out_even_while_the_queue_never_empties() {
+        const QUEUED: u32 = 20_000;
+        let (tx, queues) = outbox(1 << 30, QUEUED as usize);
+        for n in 0..QUEUED {
+            assert_eq!(tx.try_send(data_event(n)), Enqueued::Queued);
+        }
+        let (sink, mut written) = futures::channel::mpsc::unbounded();
+        let (_stop, shutdown) = watch::channel(false);
+        let writer = tokio::spawn(write_loop(sink, queues, Duration::from_secs(15), shutdown));
+        // The writer starts, then the ping falls due while thousands of
+        // frames are still waiting.
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(15)).await;
+
+        let mut texts_before_ping = None;
+        let mut texts = 0u32;
+        while texts < QUEUED {
+            match written.next().await.expect("the writer is running") {
+                Message::Ping(_) if texts_before_ping.is_none() => {
+                    texts_before_ping = Some(texts);
+                }
+                Message::Text(_) => texts += 1,
+                _ => {}
+            }
+        }
+        let before = texts_before_ping.expect("no ping was sent");
+        assert!(
+            before < QUEUED - 1_000,
+            "the ping waited behind {before} of {QUEUED} queued frames"
+        );
+        writer.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_write_still_sees_the_restart() {
+        let (tx, queues) = outbox(1 << 20, 8);
+        tx.try_send(data_event(1));
+        let (stop, shutdown) = watch::channel(false);
+        let writer = tokio::spawn(write_loop(
+            StalledSink,
+            queues,
+            Duration::from_secs(15),
+            shutdown,
+        ));
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(!writer.is_finished(), "the stalled write finished");
+        let started = Instant::now();
+        stop.send(true).unwrap();
+        assert_eq!(writer.await.unwrap(), SocketEnd::Restarting);
+        assert!(
+            started.elapsed() <= CLOSE_TIMEOUT,
+            "the restart waited {:?} on a stalled socket",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_write_that_never_finishes_breaks_the_socket() {
+        let (tx, queues) = outbox(1 << 20, 8);
+        tx.try_send(data_event(1));
+        let (_stop, shutdown) = watch::channel(false);
+        let started = Instant::now();
+        let end = write_loop(StalledSink, queues, Duration::from_secs(15), shutdown).await;
+        assert_eq!(end, SocketEnd::Closed);
+        assert_eq!(started.elapsed(), WRITE_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_idle_clock_starts_when_the_reader_does() {
+        // serve_peer makes its reader after the start-up writes, so slow
+        // start-up work never counts against the peer's 45 s.
+        let (_inbound, stream) = futures::channel::mpsc::unbounded::<
+            std::result::Result<Message, std::convert::Infallible>,
+        >();
+        let writer = tokio::spawn(std::future::pending::<SocketEnd>());
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        let started = Instant::now();
+        let mut reader = PeerReader::new(stream, writer, Arc::new(Notify::new()), Liveness::RELAY);
+        loop {
+            if let super::Inbound::End(end) = reader.next().await {
+                assert_eq!(end, SocketEnd::Idle);
+                break;
+            }
+        }
+        assert_eq!(started.elapsed(), Liveness::RELAY.idle_timeout);
+        reader.stop();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connected_daemon_refreshes_last_seen_every_minute() {
+        let state = inert_state();
+        let daemon = authed("daemon");
+        let device = daemon.device.id;
+        let (socket, task) = spawn_peer(&state, daemon);
+        connection_of(&state.relay, device).await;
+        // Let start-up finish so the reader is running.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(state.relay.heartbeats(), 0);
+        // Keep the socket alive with a pong every 30 s for a little over two
+        // minutes.
+        for _ in 0..4 {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            socket
+                .inbound
+                .unbounded_send(Ok(Message::Pong(Default::default())))
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(
+            state.relay.heartbeats(),
+            2,
+            "expected heartbeats at 60 s and 120 s"
+        );
+        drop(socket);
+        assert_eq!(task.await.unwrap(), SocketEnd::Closed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn guest_chunks_count_against_a_stalled_daemons_budget() {
+        let hub = RelayHub::new();
+        let device = Uuid::now_v7();
+        let (mut daemon_peer, _) = peer(device, Uuid::now_v7(), Some(Uuid::now_v7()), 1024);
+        let (small, queues) = outbox(MIN_QUEUE_BYTES, 1024);
+        daemon_peer.tx = small;
+        let link = link_for(device, daemon_peer.connection_id);
+        hub.register(daemon_peer).await;
+        let chunk = |seq: u64| RelayServerEvent::Frame {
+            frame: RelayFrame {
+                conn_id: String::new(),
+                kind: RelayFrameKind::GuestHttpChunk,
+                payload: serde_json::to_vec(&rein_protocol::GuestHttpChunk {
+                    request_id: "g1".into(),
+                    seq,
+                    last: false,
+                    body: vec![0; rein_protocol::GUEST_CHUNK_BYTES],
+                })
+                .unwrap(),
+            },
+        };
+        let one = match &chunk(0) {
+            RelayServerEvent::Frame { frame } => frame_cost(frame),
+            _ => unreachable!(),
+        };
+        // An empty queue takes one chunk, however large.
+        hub.send_wait_to(link, chunk(0), Duration::from_secs(2))
+            .await
+            .unwrap();
+        let started = Instant::now();
+        let error = hub
+            .send_wait_to(link, chunk(1), Duration::from_secs(2))
+            .await
+            .unwrap_err();
+        assert_eq!(error.body().code, "relay_backpressure");
+        assert_eq!(started.elapsed(), Duration::from_secs(2));
+        assert_eq!(
+            queues.budget().queued(),
+            one,
+            "the relay held more than one chunk"
+        );
+        drop(queues);
+    }
+
+    // ---- council round 2: lifecycle order, open allowance, closure ----
+
+    fn kinds(rx: &mut Outbox) -> Vec<String> {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|event| match event {
+                RelayServerEvent::Frame { frame } => format!("{:?}:{}", frame.kind, frame.conn_id),
+                RelayServerEvent::Error { conn_id, error } => {
+                    format!("error:{}:{}", conn_id.unwrap_or_default(), error.code)
+                }
+                other => format!("{other:?}"),
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_reopened_conn_id_never_gets_the_previous_sessions_close_after_its_open() {
+        let hub = RelayHub::new();
+        let user = Uuid::now_v7();
+        let (daemon_peer, mut daemon_rx) = peer(Uuid::now_v7(), user, Some(Uuid::now_v7()), 64);
+        let (client_peer, _client_rx) = peer(Uuid::now_v7(), user, None, 8);
+        let (c, d) = (client_peer.connection_id, daemon_peer.connection_id);
+        hub.register(daemon_peer.clone()).await;
+        hub.register(client_peer.clone()).await;
+        let machine = daemon_peer.machine_id.unwrap().to_string();
+        let first = session("c1", &client_peer, &daemon_peer, c, d);
+        hub.open(first.clone(), RelayFrame::open("c1", machine.clone()))
+            .await
+            .unwrap();
+        hub.route(c, RelayFrame::data("c1", b"x".to_vec()))
+            .await
+            .unwrap();
+        // The peer's close carries a payload the relay must not forward.
+        hub.route(
+            c,
+            RelayFrame {
+                conn_id: "c1".into(),
+                kind: RelayFrameKind::Close,
+                payload: vec![1; 64],
+            },
+        )
+        .await
+        .unwrap();
+        hub.open(first, RelayFrame::open("c1", machine))
+            .await
+            .unwrap();
+        assert_eq!(
+            kinds(&mut daemon_rx),
+            ["Open:c1", "Data:c1", "Close:c1", "Open:c1"]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_open_past_the_daemons_allowance_is_refused_and_its_sessions_live_on() {
+        let state = inert_state();
+        let user = Uuid::now_v7();
+        let (daemon_peer, _daemon_rx) = peer(Uuid::now_v7(), user, Some(Uuid::now_v7()), 64);
+        let overloaded = daemon_peer.tx.overloaded();
+        let (client_peer, _client_rx) = peer(Uuid::now_v7(), user, None, 8);
+        let (c, d) = (client_peer.connection_id, daemon_peer.connection_id);
+        state.relay.register(daemon_peer.clone()).await;
+        state.relay.register(client_peer.clone()).await;
+        let machine = daemon_peer.machine_id.unwrap().to_string();
+        for n in 0..outbox::OPEN_ALLOWANCE {
+            let conn_id = format!("c{n}");
+            state
+                .relay
+                .open(
+                    session(&conn_id, &client_peer, &daemon_peer, c, d),
+                    RelayFrame::open(conn_id.clone(), machine.clone()),
+                )
+                .await
+                .unwrap();
+        }
+        let error = state
+            .relay
+            .open(
+                session("late", &client_peer, &daemon_peer, c, d),
+                RelayFrame::open("late", machine),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.body().code, "relay_backpressure");
+        assert!(
+            futures::FutureExt::now_or_never(overloaded.notified()).is_none(),
+            "one refused open flagged the daemon socket"
+        );
+        let sessions = state.relay.sessions.read().await;
+        assert!(!sessions.contains_key("late"), "a refused open was kept");
+        assert_eq!(sessions.len(), outbox::OPEN_ALLOWANCE);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_guest_frame_waiting_for_room_fails_as_soon_as_the_daemon_goes() {
+        let hub = Arc::new(RelayHub::new());
+        let device = Uuid::now_v7();
+        let (daemon_peer, daemon_rx) = peer(device, Uuid::now_v7(), Some(Uuid::now_v7()), 1);
+        let budget = Arc::clone(daemon_peer.tx.budget());
+        let link = link_for(device, daemon_peer.connection_id);
+        hub.register(daemon_peer).await;
+        hub.send_wait_to(link, data_event(0), Duration::from_secs(30))
+            .await
+            .unwrap();
+        let waiting = {
+            let hub = Arc::clone(&hub);
+            tokio::spawn(async move {
+                let started = Instant::now();
+                let outcome = hub
+                    .send_wait_to(link, data_event(1), Duration::from_secs(30))
+                    .await;
+                (outcome, started.elapsed())
+            })
+        };
+        while budget.waiting() == 0 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        // The daemon's socket task ends and its writer drops the outbox.
+        drop(daemon_rx);
+        let (outcome, waited) = waiting.await.unwrap();
+        assert_eq!(outcome.unwrap_err().body().code, "peer_offline");
+        assert_eq!(waited, Duration::from_secs(2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_replaced_socket_closes_without_writing_its_backlog() {
+        let (tx, queues) = outbox(1 << 20, 1024);
+        for n in 0..100 {
+            tx.try_send(data_event(n));
+        }
+        drop(tx);
+        let (sink, mut written) = futures::channel::mpsc::unbounded();
+        let (_stop, shutdown) = watch::channel(false);
+        let end = write_loop(sink, queues, Duration::from_secs(15), shutdown).await;
+        assert_eq!(end, SocketEnd::Released);
+        let messages: Vec<Message> = std::iter::from_fn(|| written.try_recv().ok()).collect();
+        assert_eq!(messages, [Message::Close(None)]);
+    }
+
+    /// Sends a relay ping frame on a fake socket and waits for its echo.
+    async fn echo(socket: &mut FakeSocket, tag: &str) {
+        let frame = RelayFrame {
+            conn_id: tag.to_owned(),
+            kind: RelayFrameKind::Ping,
+            payload: tag.as_bytes().to_vec(),
+        };
+        socket
+            .inbound
+            .unbounded_send(Ok(Message::Text(
+                serde_json::to_string(&frame).unwrap().into(),
+            )))
+            .unwrap();
+        loop {
+            let Message::Text(text) = socket.outbound.next().await.expect("socket open") else {
+                continue;
+            };
+            if let Ok(RelayServerEvent::Frame { frame }) =
+                serde_json::from_str::<RelayServerEvent>(text.as_str())
+                && frame.kind == RelayFrameKind::Ping
+                && frame.conn_id == tag
+            {
+                return;
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_blocked_database_never_holds_up_a_daemons_sessions() {
+        // A database that accepts connections and never answers: every query
+        // waits out the pool's 10 s acquire timeout.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "postgres://inert:inert@{}/rein",
+            silent.local_addr().unwrap()
+        );
+        let state = inert_state_on(&url, Duration::from_secs(10), |_| {});
+        let daemon = authed("daemon");
+        let device = daemon.device.id;
+        let (mut socket, task) = spawn_peer(&state, daemon);
+        connection_of(&state.relay, device).await;
+        // The first echo comes once start-up is done and the reader runs.
+        echo(&mut socket, "ready").await;
+
+        // Keep the socket alive until its first heartbeat is queued.
+        while state.relay.heartbeats() == 0 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            socket
+                .inbound
+                .unbounded_send(Ok(Message::Pong(Default::default())))
+                .unwrap();
+        }
+        // The writer is now stuck on the silent database, and the socket
+        // still answers at once.
+        let started = Instant::now();
+        echo(&mut socket, "after-heartbeat").await;
+        assert_eq!(
+            started.elapsed(),
+            Duration::ZERO,
+            "the read loop waited on the database"
+        );
+        assert_eq!(
+            state.relay.heartbeats_written(),
+            0,
+            "the heartbeat was written already, so nothing was blocked"
+        );
+        // The writer gives the stuck write up after its own timeout, not the
+        // pool's 10 s, so nothing queued behind it waits that long.
+        tokio::time::sleep(HEARTBEAT_WRITE_TIMEOUT).await;
+        assert_eq!(state.relay.heartbeats_written(), 1);
+        drop(socket);
+        task.await.unwrap();
+        drop(silent);
+    }
+
+    #[tokio::test]
+    async fn the_heartbeat_queue_is_capped_and_forgets_retired_sockets() {
+        let state = inert_state();
+        // No writer: entries stay put so the test can count them.
+        state
+            .relay
+            .heartbeat_queue
+            .started
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let now = Utc::now();
+        for _ in 0..HEARTBEAT_QUEUE_CAP {
+            state
+                .relay
+                .queue_heartbeat(&state.store, Uuid::now_v7(), Uuid::now_v7(), now);
+        }
+        assert_eq!(state.relay.heartbeats_pending(), HEARTBEAT_QUEUE_CAP);
+        state
+            .relay
+            .queue_heartbeat(&state.store, Uuid::now_v7(), Uuid::now_v7(), now);
+        assert_eq!(
+            state.relay.heartbeats_pending(),
+            HEARTBEAT_QUEUE_CAP,
+            "the queue grew past its cap"
+        );
+        let _ = state.relay.heartbeat_queue.take();
+
+        // A socket that ends takes its waiting heartbeat with it, but not one
+        // a newer socket of the same daemon queued.
+        let (device, old, new) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        state.relay.queue_heartbeat(&state.store, device, old, now);
+        state.relay.forget_heartbeat(device, old);
+        assert_eq!(state.relay.heartbeats_pending(), 0);
+        state.relay.queue_heartbeat(&state.store, device, new, now);
+        state.relay.forget_heartbeat(device, old);
+        assert_eq!(state.relay.heartbeats_pending(), 1);
+    }
+
+    #[tokio::test]
+    async fn heartbeats_for_one_daemon_coalesce_to_the_latest() {
+        let state = inert_state();
+        let device = Uuid::now_v7();
+        let at = |secs: i64| DateTime::<Utc>::from_timestamp(1_800_000_000 + secs, 0).unwrap();
+        // Queued without a writer having run yet: only the latest survives.
+        {
+            let queue = &state.relay.heartbeat_queue;
+            queue
+                .started
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        let socket = Uuid::now_v7();
+        state
+            .relay
+            .queue_heartbeat(&state.store, device, socket, at(60));
+        state
+            .relay
+            .queue_heartbeat(&state.store, device, socket, at(30));
+        state
+            .relay
+            .queue_heartbeat(&state.store, device, socket, at(120));
+        assert_eq!(state.relay.heartbeats(), 3);
+        assert_eq!(state.relay.heartbeat_queue.take(), [(device, at(120))]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_upgrade_still_authenticating_holds_the_drain() {
+        // An upgrade parked in authentication must already count as a socket,
+        // or a shutdown that starts now could exit before it upgrades and its
+        // socket would never get 1012.
+        let state = inert_state();
+        let gate = state.relay.gate_authentication();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let server = tokio::spawn(crate::serve_until(listener, state.clone(), async {
+            let _ = stopped.await;
+        }));
+        let client = tokio::spawn(tokio_tungstenite::connect_async(format!(
+            "ws://{address}/relay"
+        )));
+        gate.reached.notified().await;
+        assert_eq!(
+            state.relay.open_sockets(),
+            1,
+            "the parked upgrade was not counted"
+        );
+
+        stop.send(()).unwrap();
+        while !state.relay.shutting_down() {
+            tokio::task::yield_now().await;
+        }
+        let stopping = Instant::now();
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+            assert!(
+                !server.is_finished(),
+                "the relay exited with an upgrade still in flight"
+            );
+        }
+
+        gate.release.notify_one();
+        match client.await.unwrap() {
+            Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+                // This request carried no token; what matters is that it was
+                // answered before the relay exited.
+                assert_eq!(response.status(), 401);
+            }
+            other => panic!("unexpected upgrade result: {other:?}"),
+        }
+        server.await.unwrap().unwrap();
+        assert!(
+            stopping.elapsed() < DRAIN_TIMEOUT,
+            "the relay only exited when its drain gave up"
+        );
+        assert_eq!(state.relay.open_sockets(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_socket_that_upgrades_after_the_shutdown_began_still_gets_1012() {
+        let state = inert_state();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // Counted while it authenticated, before the shutdown.
+        let counted = state.relay.track_socket();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let server = tokio::spawn(crate::serve_until(listener, state.clone(), async {
+            let _ = stopped.await;
+        }));
+        stop.send(()).unwrap();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(
+            !server.is_finished(),
+            "the drain did not wait for the upgrade"
+        );
+
+        // The upgrade completes now; its socket closes for the restart.
+        let (mut socket, task) = {
+            let (inbound, stream) = futures::channel::mpsc::unbounded();
+            let (sink, outbound) = futures::channel::mpsc::unbounded();
+            let state = state.clone();
+            let task = tokio::spawn(async move {
+                let _counted = counted;
+                serve_peer(
+                    state,
+                    sink,
+                    stream,
+                    authed("desktop"),
+                    false,
+                    Liveness::RELAY,
+                )
+                .await
+            });
+            (FakeSocket { inbound, outbound }, task)
+        };
+        assert_eq!(task.await.unwrap(), SocketEnd::Restarting);
+        assert!(socket.written().iter().any(|message| matches!(message,
+            Message::Close(Some(frame)) if frame.code == rein_protocol::RELAY_RESTART_CLOSE_CODE)));
+        tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .expect("the relay exited once the late socket closed")
+            .unwrap()
+            .unwrap();
+    }
+
+    /// A sink that takes `delay` to accept each message.
+    struct SlowSink {
+        inner: futures::channel::mpsc::UnboundedSender<Message>,
+        delay: Duration,
+        ready: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+    }
+
+    impl Sink<Message> for SlowSink {
+        type Error = futures::channel::mpsc::SendError;
+
+        fn poll_ready(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::result::Result<(), Self::Error>> {
+            let delay = self.delay;
+            let ready = self
+                .ready
+                .get_or_insert_with(|| Box::pin(tokio::time::sleep(delay)));
+            ready.as_mut().poll(cx).map(Ok)
+        }
+
+        fn start_send(
+            mut self: std::pin::Pin<&mut Self>,
+            message: Message,
+        ) -> std::result::Result<(), Self::Error> {
+            self.ready = None;
+            self.inner
+                .unbounded_send(message)
+                .map_err(|error| error.into_send_error())
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::result::Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::result::Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_overload_during_a_restart_still_lets_the_1012_go_out() {
+        let state = inert_state();
+        let client = authed("desktop");
+        let device = client.device.id;
+        let (inbound, stream) = futures::channel::mpsc::unbounded::<
+            std::result::Result<Message, std::convert::Infallible>,
+        >();
+        let (inner, mut outbound) = futures::channel::mpsc::unbounded();
+        let sink = SlowSink {
+            inner,
+            delay: Duration::from_millis(500),
+            ready: None,
+        };
+        let task = tokio::spawn(serve_peer(
+            state.clone(),
+            sink,
+            stream,
+            client,
+            false,
+            Liveness::RELAY,
+        ));
+        let connection = connection_of(&state.relay, device).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        // The restart and an overflowing control lane land together: the
+        // reader sees the overload at once, while the writer's close takes
+        // 500 ms to go out.
+        state.relay.begin_shutdown();
+        for _ in 0..=CONTROL_QUEUE_DEPTH {
+            let _ = state
+                .relay
+                .send_to(
+                    connection,
+                    RelayServerEvent::Presence {
+                        presence: PresenceUpdate {
+                            machine_id: "m".into(),
+                            online: true,
+                            last_seen: None,
+                            last_seen_at: None,
+                            online_since: None,
+                        },
+                    },
+                )
+                .await;
+        }
+        let end = task.await.unwrap();
+        assert!(matches!(end, SocketEnd::Overloaded | SocketEnd::Restarting));
+        let written: Vec<Message> = std::iter::from_fn(|| outbound.try_recv().ok()).collect();
+        assert!(
+            written.iter().any(|message| matches!(message,
+                Message::Close(Some(frame)) if frame.code == rein_protocol::RELAY_RESTART_CLOSE_CODE)),
+            "the restart close was aborted: {written:?}"
+        );
+        drop(inbound);
+    }
+
+    #[tokio::test]
+    async fn a_conn_id_past_its_limit_is_refused_for_every_frame_kind() {
+        let state = inert_state();
+        let client = authed("desktop");
+        let (client_peer, mut rx) = peer(client.device.id, client.user.id, None, 8);
+        let connection = client_peer.connection_id;
+        state.relay.register(client_peer).await;
+        let long = "c".repeat(outbox::MAX_CONN_ID_BYTES + 1);
+        for kind in [
+            RelayFrameKind::Open,
+            RelayFrameKind::Data,
+            RelayFrameKind::Close,
+            RelayFrameKind::Ping,
+        ] {
+            let frame = RelayFrame {
+                conn_id: long.clone(),
+                kind,
+                payload: Vec::new(),
+            };
+            handle_text(
+                &state,
+                &client,
+                connection,
+                &serde_json::to_string(&frame).unwrap(),
+            )
+            .await;
+            match rx.try_recv().expect("an answer") {
+                RelayServerEvent::Error { conn_id, error } => {
+                    assert_eq!(conn_id, None, "the long conn_id was echoed back");
+                    assert_eq!(error.code, "conn_id_too_long");
+                }
+                other => panic!("unexpected event for {kind:?}: {other:?}"),
+            }
+        }
+        assert!(rx.try_recv().is_err());
+        assert!(state.relay.sessions.read().await.is_empty());
     }
 }
