@@ -176,6 +176,8 @@ mod tests {
             name: id.into(),
             online,
             last_seen: None,
+            last_seen_at: None,
+            online_since: None,
             daemon_device_id: None,
             hosts: Vec::new(),
             addresses: addresses

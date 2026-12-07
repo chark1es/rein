@@ -22,6 +22,18 @@ online: boolean,
  */
 last_seen: string | null, 
 /**
+ * When the relay last heard from the daemon's socket (any frame, ping or
+ * pong). For an offline machine this is when it went quiet, so a client
+ * can say "offline since 14:02". Absent from older relays and for a
+ * machine whose daemon never connected.
+ */
+last_seen_at?: string, 
+/**
+ * When the daemon's current relay connection opened. Present only while
+ * the machine is online.
+ */
+online_since?: string, 
+/**
  * The daemon device that owns this machine.
  */
 daemon_device_id: string | null, 
