@@ -401,7 +401,12 @@ and browser to every computer of the account whose daemon says it admits them
 scopes `view`, `approve`, `terminal`, `files`, never `admin`), and drops those
 links when the device signs out, is revoked or its last session expires (the
 retention sweep removes them, and an expired session's links are ignored even
-before it runs). Migration
+before it runs). Each link the relay sends a daemon says when it lapses (the
+latest expiry of the device's sessions), and the daemon stops admitting the
+device at that time on its own clock, so turning the sweep down or off
+(`REIN_CONNECT_RETENTION_SWEEP_SECS=0`) does not keep a signed-out device in.
+A pairing claimed with a QR or typed code is never vouched for this way: its
+code is compared on both screens. Migration
 `0012_account_links.sql` adds the columns and links nothing by itself: each
 computer's links appear when its upgraded daemon next connects, and a computer
 whose daemon is older keeps the pairing and its code comparison. Daemons admit

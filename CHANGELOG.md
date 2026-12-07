@@ -25,7 +25,11 @@ All notable changes to rein are recorded here. The format follows
   connects with a tap: no QR code, typed code or code comparison. It works whichever signs in
   first, and a phone that signs in later reaches a running computer within seconds. These links
   can view, approve, use the terminal and files, but not administer the computer; a pairing you
-  made keeps its own permissions. Signing a device out, or its sign-in expiring, drops its links.
+  made keeps its own permissions. Signing a device out, or its sign-in expiring, drops its links:
+  the computer stops admitting it when its sign-in runs out by its own clock, even if the relay
+  never tells it. Switching the computer to another account, or signing it out, cuts off the old
+  account's devices at once, over the LAN too; phones paired directly keep working. A QR or typed
+  code still shows the code on both screens, including on an older phone.
   The trade-off: whoever controls your rein-connect account, or the relay, can now reach your
   computers; pair over
   LAN/Tailscale (`reind pair --direct`) to keep the relay out of it. Older relays, and computers
@@ -44,6 +48,14 @@ All notable changes to rein are recorded here. The format follows
   longer offers **Pair a phone** when the relay links the account's devices.
 - A daemon that is not signed in to rein-connect says so once in its log, and logs when it first
   becomes reachable.
+- A phone that holds both a LAN pairing and an account link keeps its open session when one of the
+  two goes, as long as the other still allows everything it was doing.
+
+### Fixed
+
+- A daemon could be sent an older device list after a newer change and widen a phone's permissions
+  again, or let a revoked phone back in until the next list. rein-connect now sends each computer
+  its devices through one ordered path, so the last list it gets is always current (ADR-097).
 
 ## 2.2.0 — 2026-12-07
 

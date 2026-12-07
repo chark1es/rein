@@ -494,9 +494,25 @@ to every computer of that account whose daemon names `account_links` in its
 relay hello, with `view`, `approve`, `terminal` and `files` (never `admin`).
 The relay keeps that answer per machine and sends no account links, and no
 `account_trusted`, to a daemon that has not given it. The daemon learns the
-links from its snapshots (a fresh one follows every change) and from
-`DevicePaired` events, both of which mark them `account_trusted`, and admits
-those keys at once: there is no code comparison. The client uses the daemon key
+links from its snapshots, which mark them `account_trusted`, and admits those
+keys at once: there is no code comparison. A pairing claimed with a QR or typed
+code is never marked, so the host still shows its code card; a key the account
+had vouched for goes back to waiting for the host when the relay lists it as a
+pairing.
+
+Every change to a machine's devices (a claim, a revocation, an account link
+added or dropped, a lapse time that moved) reaches its daemon the same way: the
+relay takes the machine's lock, reads the whole list in one statement after the
+change committed, and queues it on the socket's ordered control lane (a
+revocation's `DeviceRevoked` first). A list read earlier can therefore never
+arrive after a newer change. Each account link carries `link_expires_at`, the
+latest expiry of its device's sessions, refreshed when they change; the daemon
+refuses the device after it (with 60 s of clock skew to spare) and a timer ends
+its sessions then. When the computer's own rein-connect session changes
+(another account, a sign-out, a refusal), the daemon drops every connect grant
+at that moment and ignores lists from the old session's socket. A key that loses
+one of two grants (a LAN pairing and an account link) keeps its sessions while
+the other still allows everything they could do. The client uses the daemon key
 rein-connect publishes for a computer marked `account_trusted` in
 `/v1/machines`, pins it, and follows a new one the account publishes. For these
 devices the account and the relay are the trust root: whoever controls either
@@ -542,7 +558,8 @@ again. `GetRelayStatus` reports the link (`connected` since when,
 `connecting` with the next try and a reason code, `not_signed_in`,
 `signed_out`), shown in Settings → Remote.
 
-`DevicePaired` registers the device's Noise key as pending and persists it; it is
+A relay pairing (a snapshot entry, or `DevicePaired` from relays before
+ADR-097) registers the device's Noise key as pending and persists it; it is
 not on the allowlist until the host confirms the SAS with `ConfirmPairing`.
 `DeviceRevoked` removes the key and drops every matching live session, which
 sends a transport `Close` control so the client learns immediately rather than
@@ -593,7 +610,7 @@ write actions), `terminal`, `files` (browse, read and edit) and `admin`
 (configuration: MCP, skills, proxy, forge accounts, policy). With no `--scope`
 the device gets everything but `admin`. The relay records them on the
 device-machine link, signs them into the device's access token (`scp`), and
-sends them to the daemon in the snapshot and `DevicePaired` event. The daemon
+sends them to the daemon in its device lists. The daemon
 checks every request with `ClientRequest::required_scope()` and answers
 `forbidden` ("this device was paired without the `approve` permission") when the
 device lacks it; re-pairing replaces the scopes. Local sessions are unrestricted.

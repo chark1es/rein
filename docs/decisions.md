@@ -6203,10 +6203,24 @@ device's session (every sign-in), in a computer's enrolment, when a device recor
 while claiming a pairing, when a device is revoked, when a daemon's hello changes what it supports,
 when a session family is revoked, and in the retention sweep. After each commit the store marks the computers whose links changed, and one
 relay task sends each of their daemons, when online, a fresh snapshot. A snapshot is authoritative,
-so it carries additions and removals alike, and a per-machine lock keeps an older snapshot from
-being sent after a newer one. A phone that signs in after its computer enrolled is admitted within
-moments, with no daemon restart. A second account never gets a link: ADR-030's same-user boundary
-stands.
+so it carries additions and removals alike. A phone that signs in after its computer enrolled is
+admitted within moments, with no daemon restart. A second account never gets a link: ADR-030's
+same-user boundary stands.
+
+**One ordered publication per machine.** A daemon learns who may reach its machine in exactly one
+way (`publish_devices`): its connect-time snapshot, a claimed pairing, a revoked device, an account
+link added or dropped, and a lapse date that moved all go through it, after their transaction
+committed. It takes the machine's lock, reads the machine's devices in a single statement (one
+consistent view of the database), and queues the list on the daemon socket's control lane, which
+delivers in order. A revocation sends its `DeviceRevoked` first, under the same lock, so an older
+daemon that only understands that event drops the key too. Because every read happens under the
+lock after the change it publishes committed, each list the daemon receives was read after the one
+before it, and sees every change committed before it was read: a slower publication can never
+deliver an older list after a newer one, so no interleaving can restore a wider scope or readmit a
+revoked key. The relay no longer sends `DevicePaired` (a claim publishes a list like everything
+else); daemons still accept it from older relays. The control lane never drops silently: a daemon
+that stops reading has its socket closed, and the snapshot on reconnect is current. A lock entry
+lives only while a publication holds or waits for it.
 
 **One commit point per account.** Every transaction that reconciles an account's links, or changes
 who qualifies, first takes a Postgres advisory lock on the account (`account_links:<user id>`,
@@ -6226,6 +6240,38 @@ every account that still has an account link without a live session behind it. E
 affected daemons a fresh snapshot, so they drop the key. Pairing links do not depend on sessions
 and stay, as before; revoking a device removes all its links.
 
+**Lapsing on the computer's own clock.** The relay's checks and the sweep are not enough on their
+own: a daemon keeps a key it admitted until it hears otherwise, and a self-hosted relay may run its
+sweep rarely or never. So each account link in a list carries `link_expires_at`, the latest expiry
+among its device's live sessions. The daemon treats the account grant as void after that time on
+its own clock, with 60 seconds of skew to spare (`LINK_EXPIRY_SKEW`): every request checks it, so a
+session that is already open is refused at once, and a timer set for the earliest expiry (and
+re-checked at least every minute, so a wall-clock jump is noticed) drops the grant and settles the
+key's sessions (below). The relay lists the device again whenever its sessions change that time: a
+new session, a rotated refresh token, a revoked family. A direct pairing, and a pairing link, carry
+no expiry and never lapse this way. An older relay sends no expiry, which keeps today's behaviour;
+an older daemon ignores the field.
+
+**The computer's session owns its grants.** The daemon's connect grants belong to the rein-connect
+session the computer holds. The moment that session changes (a sign-in to another account or relay
+commits, at the same point as ADR-096's commit; a `reind login` or `reind logout` from another
+process is picked up; the session is signed out; rein-connect refuses it as revoked), every connect
+grant leaves the registry, persisted, and the keys' sessions settle, before anything can use the new
+session. The old account's phones are refused at once, over the LAN as well as the relay, even
+while the new session's relay cannot be reached. Device lists are applied only while the socket
+they arrived on belongs to the session that owns the grants, checked and held for the whole change,
+so a late list from the old account's socket cannot bring its devices back. Direct pairings stay,
+with their sessions. The session the daemon starts with owns the grants it loaded; they start
+unverified until that session's first list, as before.
+
+**Losing one grant.** One key can hold a direct pairing and a connect grant. When one of them goes
+(an account signs out, a link lapses, a direct pairing is removed, a pairing is rejected), the key's
+live sessions are kept if what is left still allows everything the key could do; requests already
+read their scopes from the registry, so nothing else needs re-applying. Only when the key can now do
+less, or nothing, do its sessions end; a key still admitted is let back in and reconnects with what
+is left. The same rule settles every change to the registry, including a list that narrows a
+link's scopes.
+
 **Mixed versions.** A daemon says it admits devices the account vouches for with the
 `account_links` feature on its relay hello. The relay keeps the answer per machine
 (`machines.account_links`), so it holds while the computer is offline, and updates it on every
@@ -6243,12 +6289,15 @@ snapshot. The pairs:
   pending until the code is confirmed, as before.
 - *New client, older relay:* `/v1/machines` has no `account_trusted`; the client keeps the code check
   and its pinned key.
-- *Older phone, new daemon and relay:* the relay cannot tell an older phone from a new one, so the
-  phone's account link is made and the daemon admits its key. The older phone still asks for a QR or
-  code and then shows its code check. That check waits only for its Noise handshake with the
-  computer to complete (`waitForHostApproval`), never for a card on the host, and the handshake
-  completes because the key is admitted: the person's "They match" finishes the flow. The host shows
-  no code card for it, since nothing is waiting for a decision.
+- *Older phone, new daemon and relay:* the older phone still asks for a QR or code and then shows its
+  code. A claimed code is a pairing, never an account link, so the relay lists it without
+  `account_trusted` and the daemon shows the same code on a card, computed from the same two keys,
+  and admits the phone only once the person confirms it, exactly as before account links. That holds
+  even when the account had already linked the phone: the claim turns the link into a pairing, and
+  the daemon puts a key it held only through the account back to waiting for the host. Both screens
+  show one code.
+- *Expiry:* a relay that sends no `link_expires_at` leaves account grants without an expiry, as
+  before; an older daemon ignores the field and relies on the relay's lists.
 
 **Scopes.** An account link carries `view`, `approve`, `terminal` and `files`: never `admin`, which
 can create pairings, revoke devices and change the computer's account. An existing link keeps its
@@ -6259,19 +6308,24 @@ a device's base scopes are computed from its pairing links exactly as before (th
 browser and daemon keep every scope, an unpaired phone `view`), and account links are added to that.
 The owner's desktop app therefore keeps `admin` and can still revoke a lost phone.
 
-**The daemon admits them without a code.** Every link is between devices of one account, so for a
-computer whose daemon said it admits them `ConnectDevice` carries `account_trusted: true` in
-snapshots and `DevicePaired` events, pairing links included. The daemon admits such a key at once, with its link's scopes, and never shows a confirmation
-for it; a key that was waiting for a code comparison is promoted. A record without the flag (an
-older relay) still waits for the host to confirm the code. Admitted keys are persisted as before and
+**The daemon admits them without a code.** For a computer whose daemon said it admits them, an
+account link's `ConnectDevice` carries `account_trusted: true`. The daemon admits such a key at once,
+with its link's scopes and expiry, and never shows a confirmation for it; a key that was waiting for
+a code comparison is promoted. A pairing link never carries the flag, even between devices of one
+account: its code was claimed, so it is confirmed on the host by comparing that code, as before. A
+key the daemon admitted only because the account vouched for it, and that the relay then lists as a
+pairing, waits for the host again and gets its card. A record without the flag (an older relay)
+still waits for the host to confirm the code. Admitted keys are persisted as before and
 start each run unverified until rein-connect's snapshot confirms them, so a sign-out or revocation
 missed while the daemon was offline is honoured.
 
 **The phone and the other clients.** `/v1/machines` marks the machines the asking device is linked
-to, and whose daemons admit account devices, with `account_trusted: true`. Such a computer is picked with a tap and no code: the client uses
-the daemon key rein-connect publishes, pins it (the allowlist of ADR-083 and the saved computer), and
-connects. The person still taps the computer; nothing is picked for them (ADR-083). A QR or typed
-code for such a computer connects at once instead of opening the code check. If the computer's key
+through an account link, and whose daemons admit account devices, with `account_trusted: true`; a
+computer the device is linked to by a pairing is not marked. Such a computer is picked with a tap and
+no code: the client uses the daemon key rein-connect publishes, pins it (the allowlist of ADR-083 and
+the saved computer), and connects. The person still taps the computer; nothing is picked for them
+(ADR-083). A QR or typed code is a pairing, so it always opens the code check, and the computer shows
+the same code. If the computer's key
 changes later (it signed in again with a new key, such as after a reinstall), the client follows the
 key the account publishes and reconnects; that is what trusting the account means. A computer
 without the flag (an older relay) keeps the code check and its pinned key, and direct LAN/Tailscale
@@ -6289,5 +6343,10 @@ claim would skip the code without the relay vouching for anything); vouching for
 whatever its daemon's version (an older daemon would keep the key pending while a new client skipped
 the code check, and neither side would finish); a backfill in the migration (it would link computers
 whose daemons may not admit account devices); asking clients to declare support (the relay cannot
-make an older phone's flow any better than the handshake already does). Not done yet: a relay setting to turn account links off for
-operators who want the code comparison back.
+make an older phone's flow any better than the handshake already does); a per-machine version
+number on every message (with every publication read after commit under the machine's lock and
+delivered in order on one lane, a version would order nothing that is not already ordered, and a
+lapse by time has no transaction to bump it); separate `DevicePaired` and `DeviceRevoked` paths
+beside the snapshot (they are what let an older list overtake a newer change); relying on the
+relay's sweep for expiry (a self-hosted relay can turn it down). Not done yet: a relay setting to
+turn account links off for operators who want the code comparison back.
