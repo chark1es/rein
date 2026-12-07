@@ -5365,7 +5365,12 @@ the app's updater. The daemon offers `desktop` only after the app's hello and st
 variables are read once at startup and removed, so harnesses do not inherit them. Stdin is read on
 a plain thread of its own, outside Tokio's blocking pool: the app keeps the pipe open while it
 waits for the daemon to exit after SIGTERM, and a runtime waits for its pool's threads when it
-shuts down, so a pool thread blocked on that read would hold the graceful exit. The shell and the
+shuts down, so a pool thread blocked on that read would hold the graceful exit. The shell handles
+the daemon's lines in the order they come: each is admitted before the next is read, and only a
+preparation's download or a commit's install runs on a task of its own. The daemon writes
+`prepare` from the request's task and `cancel` from the cancel request, so a `cancel` can still
+arrive first; the shell remembers the last 32 such ids and drops a `prepare` that names one, as
+T3 Code's `cancelledBeforeStart` does. The shell and the
 daemon each define the messages (the shell is outside the workspace) and test the same lines.
 
 **Two phases, as T3 Code.** `PrepareHostUpdate {request_id}` (admin scope) is answered with

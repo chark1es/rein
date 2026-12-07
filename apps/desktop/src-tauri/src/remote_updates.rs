@@ -9,15 +9,14 @@
 //! stopped, `reind` verified unlocked, the install recorded, and the app
 //! relaunches. Every stage goes back to the daemon as a report.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tauri::{AppHandle, Manager};
 
 use crate::control::{Failure, FromShell, Stage, ToShell};
 use crate::diagnostics;
-use crate::remote_update::{self as flow, Attempts, CommitRefusal, Prepared, Step};
+use crate::remote_update::{self as flow, Attempts, CommitRefusal, Ledger, PrepareAdmission, Step};
 use crate::update_machine::UpdateStatus;
 use crate::updates::{self, UpdateState};
 
@@ -27,29 +26,23 @@ const POLL: Duration = Duration::from_millis(250);
 /// The longest a preparation may run here; the daemon bounds it too.
 const PREPARE_BUDGET: Duration = Duration::from_secs(20 * 60);
 
-/// The request running now and the preparation waiting for a commit.
+/// The request running now, the preparation waiting for a commit, and the
+/// requests cancelled before they started.
 #[derive(Default)]
 pub struct RemoteUpdates {
-    inner: Mutex<Inner>,
-}
-
-#[derive(Default)]
-struct Inner {
-    active: Option<Active>,
-    prepared: Option<Prepared>,
-}
-
-struct Active {
-    request_id: String,
-    cancelled: Arc<AtomicBool>,
+    inner: Mutex<Ledger>,
 }
 
 impl RemoteUpdates {
-    fn lock(&self) -> MutexGuard<'_, Inner> {
+    fn lock(&self) -> MutexGuard<'_, Ledger> {
         self.inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+}
+
+fn ledger(app: &AppHandle) -> MutexGuard<'_, Ledger> {
+    app.state::<RemoteUpdates>().inner().lock()
 }
 
 fn now_ms() -> u64 {
@@ -73,83 +66,80 @@ fn snapshot(app: &AppHandle) -> UpdateStatus {
     app.state::<UpdateState>().snapshot()
 }
 
-/// Handles one message from the daemon.
-pub async fn handle(app: AppHandle, message: ToShell) {
+/// Handles one message from the daemon, in the order the lines came: each
+/// is admitted here before the next line is read, and only the long part (a
+/// preparation's download, a commit's install) runs on a task of its own. So
+/// a `cancel` read after its `prepare` always finds it, and one read before
+/// it is remembered and drops it.
+pub fn receive(app: &AppHandle, message: ToShell) {
     match message {
-        ToShell::Prepare { request_id } => prepare(&app, request_id).await,
-        ToShell::Commit { request_id } => commit(&app, request_id).await,
-        ToShell::Cancel { request_id } => cancel(&app, &request_id),
+        ToShell::Prepare { request_id } => {
+            let admission = ledger(app).admit_prepare(&request_id);
+            match admission {
+                PrepareAdmission::Start => {
+                    diagnostics::info("another rein asked this app to prepare an update");
+                    let app = app.clone();
+                    tauri::async_runtime::spawn(async move { prepare(&app, request_id).await });
+                }
+                PrepareAdmission::Busy => report(
+                    app,
+                    &request_id,
+                    Stage::Failed {
+                        failure: Failure::Busy,
+                        detail: None,
+                    },
+                ),
+                PrepareAdmission::CancelledBeforeStart => {
+                    diagnostics::info("an update another rein cancelled is not prepared");
+                }
+            }
+        }
+        ToShell::Commit { request_id } => {
+            let downloaded = snapshot(app).downloaded_version;
+            let admitted = ledger(app).admit_commit(&request_id, now_ms(), downloaded.as_deref());
+            match admitted {
+                Ok(version) => {
+                    let app = app.clone();
+                    tauri::async_runtime::spawn(
+                        async move { commit(&app, request_id, version).await },
+                    );
+                }
+                Err(CommitRefusal::AlreadyCommitting) => {}
+                Err(CommitRefusal::NotPrepared) => report(
+                    app,
+                    &request_id,
+                    Stage::Failed {
+                        failure: Failure::NotPrepared,
+                        detail: None,
+                    },
+                ),
+            }
+        }
+        ToShell::Cancel { request_id } => ledger(app).cancel(&request_id),
     }
 }
 
+/// Runs an admitted preparation and keeps it when it is ready.
 async fn prepare(app: &AppHandle, request_id: String) {
-    let cancelled = Arc::new(AtomicBool::new(false));
-    {
-        let state = app.state::<RemoteUpdates>();
-        let mut inner = state.lock();
-        if inner.active.is_some() {
-            drop(inner);
-            report(
-                app,
-                &request_id,
-                Stage::Failed {
-                    failure: Failure::Busy,
-                    detail: None,
-                },
-            );
-            return;
-        }
-        // A new preparation replaces one nobody committed.
-        if inner
-            .prepared
-            .as_ref()
-            .is_some_and(|prepared| !prepared.committing)
-        {
-            inner.prepared = None;
-        }
-        inner.active = Some(Active {
-            request_id: request_id.clone(),
-            cancelled: Arc::clone(&cancelled),
-        });
-    }
-    diagnostics::info("another rein asked this app to prepare an update");
-
-    let outcome = run_prepare(app, &request_id, &cancelled).await;
-
-    let state = app.state::<RemoteUpdates>();
-    let mut inner = state.lock();
-    if inner
-        .active
-        .as_ref()
-        .is_some_and(|active| active.request_id == request_id)
-    {
-        inner.active = None;
-    }
-    if cancelled.load(Ordering::SeqCst) {
-        // The daemon already said "cancelled".
-        return;
-    }
-    if let Some(Stage::ReadyToInstall { target_version }) = &outcome {
-        inner.prepared = Some(Prepared {
-            request_id: request_id.clone(),
-            downloaded_version: target_version.clone(),
-            expires_at_ms: now_ms() + flow::PREPARED_TTL_MS,
-            committing: false,
-        });
-    }
-    drop(inner);
-    if let Some(stage) = outcome {
+    let outcome = run_prepare(app, &request_id).await;
+    let ready = match &outcome {
+        Some(Stage::ReadyToInstall { target_version }) => Some(target_version.as_str()),
+        _ => None,
+    };
+    // A cancelled one keeps nothing: the daemon already said "cancelled".
+    let reports = ledger(app).finish_prepare(&request_id, ready, now_ms() + flow::PREPARED_TTL_MS);
+    if let (true, Some(stage)) = (reports, outcome) {
         report(app, &request_id, stage);
     }
 }
 
 /// Runs the steps until the request ends. `None` when it was cancelled.
-async fn run_prepare(app: &AppHandle, request_id: &str, cancelled: &AtomicBool) -> Option<Stage> {
+async fn run_prepare(app: &AppHandle, request_id: &str) -> Option<Stage> {
     let deadline = tokio::time::Instant::now() + PREPARE_BUDGET;
     let mut attempts = Attempts::default();
     let mut last_progress = None;
     loop {
-        if cancelled.load(Ordering::SeqCst) {
+        if ledger(app).is_cancelled(request_id) {
             return None;
         }
         if tokio::time::Instant::now() >= deadline {
@@ -196,52 +186,8 @@ async fn run_prepare(app: &AppHandle, request_id: &str, cancelled: &AtomicBool) 
     }
 }
 
-async fn commit(app: &AppHandle, request_id: String) {
-    let admitted = {
-        let state = app.state::<RemoteUpdates>();
-        let mut inner = state.lock();
-        let downloaded = snapshot(app).downloaded_version;
-        let admitted = flow::admit_commit(
-            inner.prepared.as_ref(),
-            &request_id,
-            now_ms(),
-            downloaded.as_deref(),
-        );
-        match &admitted {
-            Ok(_) => {
-                if let Some(prepared) = inner.prepared.as_mut() {
-                    prepared.committing = true;
-                }
-            }
-            // A stale or replaced preparation is gone for good.
-            Err(CommitRefusal::NotPrepared) => {
-                if inner
-                    .prepared
-                    .as_ref()
-                    .is_some_and(|prepared| prepared.request_id == request_id)
-                {
-                    inner.prepared = None;
-                }
-            }
-            Err(CommitRefusal::AlreadyCommitting) => {}
-        }
-        admitted
-    };
-    let version = match admitted {
-        Ok(version) => version,
-        Err(CommitRefusal::AlreadyCommitting) => return,
-        Err(CommitRefusal::NotPrepared) => {
-            report(
-                app,
-                &request_id,
-                Stage::Failed {
-                    failure: Failure::NotPrepared,
-                    detail: None,
-                },
-            );
-            return;
-        }
-    };
+/// Installs an admitted preparation of `version`.
+async fn commit(app: &AppHandle, request_id: String, version: String) {
     diagnostics::info(&format!(
         "another rein asked this app to install rein {version}"
     ));
@@ -264,17 +210,7 @@ async fn commit(app: &AppHandle, request_id: String) {
         crate::update_machine::InstallOrigin::Remote,
     )
     .await;
-    {
-        let state = app.state::<RemoteUpdates>();
-        let mut inner = state.lock();
-        if inner
-            .prepared
-            .as_ref()
-            .is_some_and(|prepared| prepared.request_id == request_id)
-        {
-            inner.prepared = None;
-        }
-    }
+    ledger(app).forget_prepared(&request_id);
     let detail = outcome.and_then(|status| status.message);
     report(
         app,
@@ -284,23 +220,6 @@ async fn commit(app: &AppHandle, request_id: String) {
             detail,
         },
     );
-}
-
-fn cancel(app: &AppHandle, request_id: &str) {
-    let state = app.state::<RemoteUpdates>();
-    let mut inner = state.lock();
-    if let Some(active) = &inner.active {
-        if active.request_id == request_id {
-            active.cancelled.store(true, Ordering::SeqCst);
-        }
-    }
-    if inner
-        .prepared
-        .as_ref()
-        .is_some_and(|prepared| prepared.request_id == request_id && !prepared.committing)
-    {
-        inner.prepared = None;
-    }
 }
 
 /// The hello the shell writes to a daemon it just started.

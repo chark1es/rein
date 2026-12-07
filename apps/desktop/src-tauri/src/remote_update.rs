@@ -4,6 +4,8 @@
 //! `remote_updates.rs` runs the steps against the real updater; these rules
 //! decide them from the updater's state alone, so they are tested here.
 
+use std::collections::VecDeque;
+
 use crate::control::{Failure, Stage};
 use crate::update_machine::{self as machine, ErrorContext, Status, UpdateStatus};
 
@@ -152,6 +154,166 @@ pub fn admit_commit(
         return Err(CommitRefusal::NotPrepared);
     }
     Ok(prepared.downloaded_version.clone())
+}
+
+/// How many cancels of requests not started here are remembered.
+const CANCELLED_BEFORE_START: usize = 32;
+
+/// The request running here, the preparation waiting for a commit, and the
+/// requests cancelled before their `prepare` arrived. The daemon writes
+/// `prepare` from the request's own task and `cancel` from the cancel
+/// request, so a cancel can come first (T3 Code's `cancelledBeforeStart`).
+#[derive(Debug, Default)]
+pub struct Ledger {
+    active: Option<ActiveRequest>,
+    pub prepared: Option<Prepared>,
+    cancelled_before_start: VecDeque<String>,
+}
+
+#[derive(Debug)]
+struct ActiveRequest {
+    request_id: String,
+    cancelled: bool,
+}
+
+/// What to do with a `prepare`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrepareAdmission {
+    /// Run it.
+    Start,
+    /// Another request runs: refuse it as busy.
+    Busy,
+    /// It was cancelled before it arrived: drop it without a word; the
+    /// daemon already said "cancelled".
+    CancelledBeforeStart,
+}
+
+impl Ledger {
+    /// Admits a `prepare` of `request_id`.
+    pub fn admit_prepare(&mut self, request_id: &str) -> PrepareAdmission {
+        if let Some(index) = self
+            .cancelled_before_start
+            .iter()
+            .position(|id| id == request_id)
+        {
+            self.cancelled_before_start.remove(index);
+            return PrepareAdmission::CancelledBeforeStart;
+        }
+        if self.active.is_some() {
+            return PrepareAdmission::Busy;
+        }
+        // A new preparation replaces one nobody committed.
+        if self
+            .prepared
+            .as_ref()
+            .is_some_and(|prepared| !prepared.committing)
+        {
+            self.prepared = None;
+        }
+        self.active = Some(ActiveRequest {
+            request_id: request_id.to_owned(),
+            cancelled: false,
+        });
+        PrepareAdmission::Start
+    }
+
+    /// Whether the running `request_id` was cancelled.
+    pub fn is_cancelled(&self, request_id: &str) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|active| active.request_id == request_id && active.cancelled)
+    }
+
+    /// Ends the running `request_id`, keeping a ready download as its
+    /// preparation until `expires_at_ms`. False when it was cancelled: then
+    /// nothing is kept and nothing is reported.
+    pub fn finish_prepare(
+        &mut self,
+        request_id: &str,
+        ready: Option<&str>,
+        expires_at_ms: u64,
+    ) -> bool {
+        let cancelled = self.is_cancelled(request_id);
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.request_id == request_id)
+        {
+            self.active = None;
+        }
+        if cancelled {
+            return false;
+        }
+        if let Some(version) = ready {
+            self.prepared = Some(Prepared {
+                request_id: request_id.to_owned(),
+                downloaded_version: version.to_owned(),
+                expires_at_ms,
+                committing: false,
+            });
+        }
+        true
+    }
+
+    /// Cancels `request_id`: stops it while it runs, drops its preparation
+    /// unless a commit started, and otherwise remembers it so a `prepare`
+    /// that arrives later is dropped.
+    pub fn cancel(&mut self, request_id: &str) {
+        if let Some(active) = self
+            .active
+            .as_mut()
+            .filter(|active| active.request_id == request_id)
+        {
+            active.cancelled = true;
+            return;
+        }
+        if let Some(prepared) = self
+            .prepared
+            .as_ref()
+            .filter(|prepared| prepared.request_id == request_id)
+        {
+            if !prepared.committing {
+                self.prepared = None;
+            }
+            return;
+        }
+        if self.cancelled_before_start.len() == CANCELLED_BEFORE_START {
+            self.cancelled_before_start.pop_front();
+        }
+        self.cancelled_before_start.push_back(request_id.to_owned());
+    }
+
+    /// Admits a commit of `request_id` (see [`admit_commit`]), marking the
+    /// preparation committing on `Ok` and dropping a stale one for good.
+    pub fn admit_commit(
+        &mut self,
+        request_id: &str,
+        now_ms: u64,
+        downloaded: Option<&str>,
+    ) -> Result<String, CommitRefusal> {
+        let admitted = admit_commit(self.prepared.as_ref(), request_id, now_ms, downloaded);
+        match &admitted {
+            Ok(_) => {
+                if let Some(prepared) = self.prepared.as_mut() {
+                    prepared.committing = true;
+                }
+            }
+            Err(CommitRefusal::NotPrepared) => self.forget_prepared(request_id),
+            Err(CommitRefusal::AlreadyCommitting) => {}
+        }
+        admitted
+    }
+
+    /// Drops `request_id`'s preparation, committing or not.
+    pub fn forget_prepared(&mut self, request_id: &str) {
+        if self
+            .prepared
+            .as_ref()
+            .is_some_and(|prepared| prepared.request_id == request_id)
+        {
+            self.prepared = None;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -392,6 +554,92 @@ mod tests {
         assert_eq!(
             admit_commit(Some(&committing), "r1", 0, Some("1.2.4")),
             Err(CommitRefusal::AlreadyCommitting)
+        );
+    }
+
+    #[test]
+    fn a_cancel_that_arrives_before_its_prepare_drops_that_prepare() {
+        let mut ledger = Ledger::default();
+        ledger.cancel("r1");
+        assert_eq!(
+            ledger.admit_prepare("r1"),
+            PrepareAdmission::CancelledBeforeStart
+        );
+        // Remembered once: the id is free again, and nothing runs.
+        assert_eq!(ledger.admit_prepare("r2"), PrepareAdmission::Start);
+        assert_eq!(ledger.admit_prepare("r3"), PrepareAdmission::Busy);
+    }
+
+    #[test]
+    fn a_cancel_during_a_preparation_keeps_nothing_and_reports_nothing() {
+        let mut ledger = Ledger::default();
+        assert_eq!(ledger.admit_prepare("r1"), PrepareAdmission::Start);
+        assert!(!ledger.is_cancelled("r1"));
+        ledger.cancel("r1");
+        assert!(ledger.is_cancelled("r1"));
+        assert!(!ledger.finish_prepare("r1", Some("1.2.4"), 1_000));
+        assert_eq!(ledger.prepared, None);
+        assert_eq!(ledger.admit_prepare("r2"), PrepareAdmission::Start);
+    }
+
+    #[test]
+    fn a_ready_preparation_is_committed_once_or_cancelled_before_its_commit() {
+        let mut ledger = Ledger::default();
+        ledger.admit_prepare("r1");
+        assert!(ledger.finish_prepare("r1", Some("1.2.4"), 1_000));
+        assert_eq!(ledger.prepared, Some(prepared()));
+        assert_eq!(
+            ledger.admit_commit("r1", 0, Some("1.2.4")),
+            Ok("1.2.4".into())
+        );
+        // A cancel after the commit started changes nothing.
+        ledger.cancel("r1");
+        assert!(
+            ledger
+                .prepared
+                .as_ref()
+                .is_some_and(|ready| ready.committing)
+        );
+        assert_eq!(
+            ledger.admit_commit("r1", 0, Some("1.2.4")),
+            Err(CommitRefusal::AlreadyCommitting)
+        );
+
+        let mut ledger = Ledger::default();
+        ledger.admit_prepare("r1");
+        ledger.finish_prepare("r1", Some("1.2.4"), 1_000);
+        ledger.cancel("r1");
+        assert_eq!(ledger.prepared, None);
+        assert_eq!(
+            ledger.admit_commit("r1", 0, Some("1.2.4")),
+            Err(CommitRefusal::NotPrepared)
+        );
+        // That cancel was for a known request: a later prepare of another
+        // id is not affected.
+        assert_eq!(ledger.admit_prepare("r2"), PrepareAdmission::Start);
+    }
+
+    #[test]
+    fn a_new_preparation_replaces_one_nobody_committed() {
+        let mut ledger = Ledger::default();
+        ledger.admit_prepare("r1");
+        ledger.finish_prepare("r1", Some("1.2.4"), 1_000);
+        assert_eq!(ledger.admit_prepare("r2"), PrepareAdmission::Start);
+        assert_eq!(ledger.prepared, None);
+    }
+
+    #[test]
+    fn cancels_of_requests_never_seen_are_remembered_within_a_bound() {
+        let mut ledger = Ledger::default();
+        for index in 0..=CANCELLED_BEFORE_START {
+            ledger.cancel(&format!("old{index}"));
+        }
+        // The oldest fell out; the newest is still remembered.
+        assert_eq!(ledger.admit_prepare("old0"), PrepareAdmission::Start);
+        ledger.finish_prepare("old0", None, 0);
+        assert_eq!(
+            ledger.admit_prepare(&format!("old{CANCELLED_BEFORE_START}")),
+            PrepareAdmission::CancelledBeforeStart
         );
     }
 }

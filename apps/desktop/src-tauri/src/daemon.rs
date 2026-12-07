@@ -710,9 +710,9 @@ async fn drain(
     while let Some(event) = receiver.recv().await {
         match event {
             CommandEvent::Stdout(line) if crate::control::is_control(&line) => {
+                // In order: each line is admitted before the next is read.
                 if let Some(message) = crate::control::decode(&line) {
-                    let app = app.clone();
-                    tauri::async_runtime::spawn(crate::remote_updates::handle(app, message));
+                    crate::remote_updates::receive(&app, message);
                 }
             }
             CommandEvent::Stdout(line) => {
