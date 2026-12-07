@@ -391,7 +391,8 @@
     "title": "演示模式",
     "detail": "示例数据仅在本设备上，不会发送到任何地方。",
     "exit": "退出演示",
-    "unavailable": "演示模式下不可用。"
+    "unavailable": "演示模式下不可用。",
+    "notOnRelay": "此中继不提供演示。"
   },
   "connection": {
     "headline": {

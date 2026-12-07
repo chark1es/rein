@@ -6388,7 +6388,10 @@ internals. Then:
 - **No demo in the app's own document.** The desktop's demo switch (`demo.example.com` as the
   relay, ADR-069) snapshots this origin's storage and runs mock data in the same document. The
   hosted app holds real credentials, so there the switch, from `?connect=` or a pairing link,
-  sends the top-level page to the relay's sandboxed `/demo/` and writes nothing. A demo record an
+  sends the top-level page to the relay's sandboxed `/demo/` and writes nothing. It first asks
+  for `/demo/index.html` (a same-origin `HEAD`, allowed by `connect-src 'self'`); a relay that
+  serves only `app/` answers 404, and the app stays put and says this relay doesn't host the
+  demo. A demo record an
   earlier build left in the app's storage is removed at start-up, with its snapshot, without
   running it. Nothing else changes: storage isn't cleared and the snapshot isn't put back, since
   it is older than whatever the real app saved since. A restart

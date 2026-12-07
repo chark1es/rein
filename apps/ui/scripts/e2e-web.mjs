@@ -23,7 +23,8 @@
  *   boots, opens a thread and switches views, on its own and framed by the
  *   landing page;
  * - the app's demo switch (`/app/?connect=demo.example.com`) lands on the
- *   sandboxed `/demo/`, and `/app/` is still the real app afterwards, even
+ *   sandboxed `/demo/` (or, on a relay without one, stays put and says
+ *   so), and `/app/` is still the real app afterwards, even
  *   with a stale demo record in its storage, whose old snapshot never
  *   overwrites newer settings;
  * - a `?connect=` that is no http(s) relay still boots, and one for another
@@ -664,6 +665,24 @@ try {
       .catch(() => false),
     "the app boots to No computer connected after the demo switch",
   );
+  // On a relay without /demo/ the switch stays put and says so (fix r3).
+  await switched.route("**/demo/index.html", (route) =>
+    route.fulfill({ status: 404, body: "", contentType: "text/html" }),
+  );
+  await switched.goto(`${origin}/app/?connect=demo.example.com`);
+  await switched.waitForSelector("#root > *", { timeout: 30_000 });
+  const noDemo = await switched
+    .getByText("This relay doesn't host the demo.")
+    .first()
+    .isVisible({ timeout: 10_000 })
+    .catch(() => false);
+  check(
+    noDemo && new URL(switched.url()).pathname === "/app/",
+    "the demo switch stays put on a relay without /demo/",
+    switched.url(),
+  );
+  await switched.unroute("**/demo/index.html");
+
   // A demo record an earlier build left in the app's storage is removed,
   // and its older snapshot never overwrites what the app saved since (fix r3).
   await switched.evaluate(() => {

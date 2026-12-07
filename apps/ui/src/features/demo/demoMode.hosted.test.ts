@@ -41,6 +41,7 @@ beforeEach(() => {
 afterEach(() => {
   localStorage.clear();
   sessionStorage.clear();
+  vi.doUnmock("@/lib/toast");
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
@@ -50,17 +51,50 @@ describe("the demo switch in the hosted web app", () => {
   it("sends the page to the sandboxed /demo/ and writes nothing", async () => {
     vi.stubEnv("VITE_REIN_WEB_HOSTED", "1");
     const replace = stubLocation("https://relay.example/app/?connect=demo.example.com");
+    const fetch = vi.fn(async () => new Response(null, { status: 200 }));
+    vi.stubGlobal("fetch", fetch);
     const demo = await loadDemo();
     localStorage.setItem("rein.theme", "dark");
 
     expect(demo.enterDemoMode("https://relay.example")).toBe(true);
-    expect(replace).toHaveBeenCalledWith("https://relay.example/demo/");
+    await vi.waitFor(() => expect(replace).toHaveBeenCalledWith("https://relay.example/demo/"));
+    // It asked this relay, same-origin, whether it serves the demo.
+    expect(fetch).toHaveBeenCalledOnce();
+    const [url, init] = fetch.mock.calls[0] as unknown as [URL, RequestInit];
+    expect(String(url)).toBe("https://relay.example/demo/index.html");
+    expect(init).toMatchObject({ method: "HEAD", credentials: "omit" });
     expect(localStorage.getItem(DEMO_KEY)).toBeNull();
     expect(Object.keys(localStorage)).toEqual(["rein.theme"]);
 
     // The next start of the hosted app is the real app.
     demo.settleDemoStorage();
     expect(demo.isDemoMode()).toBe(false);
+  });
+
+  it("stays put and says so on a relay that serves no demo", async () => {
+    vi.stubEnv("VITE_REIN_WEB_HOSTED", "1");
+    for (const answer of [
+      async () => new Response(null, { status: 404 }),
+      async () => {
+        throw new TypeError("network");
+      },
+    ]) {
+      const replace = stubLocation("https://relay.example/app/add");
+      vi.stubGlobal("fetch", vi.fn(answer));
+      const pushToast = vi.fn();
+      vi.doMock("@/lib/toast", () => ({ pushToast }));
+      const demo = await loadDemo();
+
+      expect(demo.enterDemoMode("https://relay.example")).toBe(true);
+      await vi.waitFor(() => expect(pushToast).toHaveBeenCalledOnce());
+      expect(pushToast).toHaveBeenCalledWith({
+        variant: "error",
+        title: "This relay doesn't host the demo.",
+      });
+      expect(replace).not.toHaveBeenCalled();
+      expect(localStorage.getItem(DEMO_KEY)).toBeNull();
+      expect(demo.isDemoMode()).toBe(false);
+    }
   });
 
   it("drops a switch an earlier build left that never started", async () => {
