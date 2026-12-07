@@ -66,6 +66,17 @@ describe("held replies (ADR-093)", () => {
     ]);
   });
 
+  it("keeps a rewritten reply in its place, so the order stays the order written", () => {
+    setHeldReplyStorageForTests(memoryStorage());
+    saveHeldReply("h", "th", reply("a", 1_000));
+    saveHeldReply("h", "th", reply("b", 1_100));
+    saveHeldReply("h", "th", { ...reply("a", 1_000), maybeSent: true });
+
+    const replies = readAllHeldReplies(2_000)[0]?.replies ?? [];
+    expect(replies.map((held) => held.clientMessageId)).toEqual(["a", "b"]);
+    expect(replies[0]?.maybeSent).toBe(true);
+  });
+
   it("works without storage at all", () => {
     setHeldReplyStorageForTests(null);
     saveHeldReply("h", "th", reply("a"));

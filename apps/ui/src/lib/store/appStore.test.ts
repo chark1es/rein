@@ -2503,6 +2503,43 @@ describe("the send outbox (ADR-093)", () => {
     expect(sends().map((body) => body.text)).toEqual(["first", "second"]);
   });
 
+  it("never resends blindly a reply whose attempt was cut off by the app closing", async () => {
+    // Held while offline, then sent to an older daemon that may append it, and
+    // the app dies before any answer.
+    fake.client.clientMessageIds = false;
+    setConnection("offline");
+    await sendMessage(threadId, "mid-flight");
+    fake.request.mockImplementationOnce(() => new Promise(() => {}));
+    setConnection("online");
+    await settle();
+    expect(sends()).toHaveLength(1);
+
+    reload();
+    fake.request.mockResolvedValue(accepted);
+    await settle();
+
+    expect(sends()).toHaveLength(1);
+    expect(pending()[0]).toMatchObject({ text: "mid-flight", unsent: true, uncertain: true });
+  });
+
+  it("still sends a held reply on its own after the app was closed past the give-up window", async () => {
+    vi.useFakeTimers();
+    setConnection("offline");
+    await sendMessage(threadId, "after a long close");
+    // The app closes; three minutes pass before it opens again.
+    resetOutboxForTests();
+    vi.setSystemTime(Date.now() + OUTBOX_GIVE_UP_MS + 60_000);
+
+    reload();
+    expect(pending()[0]).toMatchObject({ text: "after a long close", waiting: true });
+    fake.request.mockResolvedValue(accepted);
+    setConnection("online");
+    await vi.advanceTimersByTimeAsync(10);
+
+    expect(sends().map((body) => body.text)).toEqual(["after a long close"]);
+    expect(pending()[0]?.unsent).toBeFalsy();
+  });
+
   it("restores a reply that may have been delivered as that, never resending it", async () => {
     fake.client.clientMessageIds = false;
     fake.request.mockImplementationOnce(async () => {

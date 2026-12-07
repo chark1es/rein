@@ -2595,8 +2595,18 @@ export function clientItemId(clientMessageId: string): string {
   return `item_client_${clientMessageId}`;
 }
 
-/** Writes a held reply's stored copy, as it stands now. */
-function persistHeld(entry: OutboxEntry, status: HeldStatus): void {
+/**
+ * Writes a held reply's stored copy, as it stands now. `inFlight` marks an
+ * attempt that is about to leave: the stored copy then says it may have
+ * arrived (to a daemon that does or does not deduplicate), so a run that dies
+ * before the answer never resends it blindly. The attempt's outcome rewrites
+ * or removes the copy.
+ */
+function persistHeld(
+  entry: OutboxEntry,
+  status: HeldStatus,
+  inFlight?: { deduplicates: boolean },
+): void {
   if (!entry.held) return;
   saveHeldReply(entry.host, entry.threadId, {
     clientMessageId: entry.clientMessageId,
@@ -2605,8 +2615,8 @@ function persistHeld(entry: OutboxEntry, status: HeldStatus): void {
     at: entry.at,
     since: entry.since,
     daemonMachineId: entry.daemonMachineId,
-    maybeSent: entry.maybeSent,
-    maybeSentUnkeyed: entry.maybeSentUnkeyed,
+    maybeSent: entry.maybeSent || inFlight !== undefined,
+    maybeSentUnkeyed: entry.maybeSentUnkeyed || (inFlight !== undefined && !inFlight.deduplicates),
     status,
   });
 }
@@ -2832,6 +2842,7 @@ async function pumpOutbox(threadId: ThreadId): Promise<void> {
       // A daemon that names its own item ids leaves equal text as the only
       // way to match the transcript row to this one.
       patchPending(threadId, entry.localId, { waiting: false, legacy: !deduplicates });
+      persistHeld(entry, "waiting", { deduplicates });
       const attempt = await attemptSend(entry);
       switch (attempt.kind) {
         case "accepted": {
@@ -3080,13 +3091,19 @@ export function restoreHeldReplies(): void {
   heldRestored = true;
   const restored = readAllHeldReplies();
   if (restored.length === 0) return;
+  // Time with the app closed doesn't count toward giving up: a reply whose
+  // window already ran out gets a fresh one from now, so it is still sent
+  // on its own once the computer is reachable.
+  const now = Date.now();
   const state = getState();
   const logs = { ...state.logs };
   const waitingThreads = new Set<ThreadId>();
   for (const { host, threadId, replies } of restored) {
     const log = logs[threadId] ?? createThreadLog();
     const rows: PendingMessage[] = [];
-    for (const reply of replies) {
+    // Oldest first, so replies are sent again in the order they were written.
+    const ordered = [...replies].sort((a, b) => a.since - b.since);
+    for (const reply of ordered) {
       const localId = clientItemId(reply.clientMessageId);
       if (log.pending.some((message) => message.id === localId)) continue;
       const entry: OutboxEntry = {
@@ -3097,7 +3114,8 @@ export function restoreHeldReplies(): void {
         attachments: reply.attachments,
         steer: false,
         observedTurn: undefined,
-        since: reply.since,
+        since:
+          reply.status === "waiting" && reply.since + OUTBOX_GIVE_UP_MS <= now ? now : reply.since,
         daemonMachineId: reply.daemonMachineId,
         maybeSent: reply.maybeSent,
         maybeSentUnkeyed: reply.maybeSentUnkeyed,

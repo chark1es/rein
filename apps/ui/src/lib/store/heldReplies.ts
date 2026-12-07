@@ -135,10 +135,13 @@ export function saveHeldReply(host: string, threadId: ThreadId, reply: HeldReply
   const store = storage();
   if (!store) return;
   const key = keyFor(host, threadId);
-  const others = readKey(store, key).filter(
-    (held) => held.clientMessageId !== reply.clientMessageId,
-  );
-  writeKey(store, key, [...others, reply].slice(-MAX_HELD_PER_THREAD));
+  const kept = readKey(store, key);
+  const index = kept.findIndex((held) => held.clientMessageId === reply.clientMessageId);
+  // A rewrite keeps the reply's place, so the stored order stays the order
+  // the replies were written in.
+  const next =
+    index >= 0 ? kept.map((held, at) => (at === index ? reply : held)) : [...kept, reply];
+  writeKey(store, key, next.slice(-MAX_HELD_PER_THREAD));
 }
 
 /** Forgets one held reply: the daemon accepted it, or the person discarded it. */
