@@ -1614,12 +1614,19 @@ a presence push saying it is back retries at once.
 flapping link slows down. The app coming to the foreground, the window gaining focus, the network
 returning and the phone app resuming all reset the backoff and retry at once; on a socket the
 client still believes is open they send one cheap request with a 3 s deadline instead, asking the
-transport to re-dial its paths first on a network change or resume. With nothing received for
+transport to re-dial its paths first on a network change (including a handoff the browser reports
+only through `navigator.connection`) or resume. With nothing received for
 10 s the client asks the same; 15 s with nothing at all and it asks the transport to re-dial,
 then replaces the connection if that does not answer within 3 s. A liveness check that runs far
 later than planned means the device slept, so it probes rather than dropping. While the transport
 reports `degraded` it is re-dialing inside its resume grace, so the client shows Reconnecting and
-leaves it alone.
+leaves it alone. Any frame that arrives after a probe went out proves the link, so a
+slow answer never closes a working connection. A rein-connect restart (close 1012) retries after
+0–3 s without growing the backoff. A sign-out with no other path stops retrying until this device
+signs in again or the person presses Retry. **Retry now** keeps showing the problem, with
+"retrying", until the attempt succeeds. A failure seen now (rein-connect not answering) wins over
+presence read earlier, and a hop known only from stale evidence shows as not checked. Beside the
+thread list, a blocked reason shows in the banner and the sidebar's generic notice stands down.
 
 ---
 

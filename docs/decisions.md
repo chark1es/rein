@@ -5350,6 +5350,36 @@ computer going offline showed up only at the next 30 s poll.
   `applicationWillEnterForeground`) dispatches `rein-app-resumed` into the webview, which the
   client treats as a network wake. A DOM event keeps the UI free of the Tauri JS package.
 
+**Evidence rules** (council review).
+
+- *Any frame proves the link.* A probe whose own answer is late never closes a session that
+  received anything after the probe went out, and a probe deadline that elapsed while the device
+  slept is asked again, never judged.
+- *Current evidence beats cached presence.* A typed relay failure the transport reports now, or a
+  machine read rein-connect did not answer, is `relay_unavailable` whatever an earlier presence
+  said; presence counts only while its source still answers, and a hop with only stale evidence
+  shows as "not checked". Presence pushes take part in the same freshness ordering as machine
+  reads: a read that started before a push has the push laid back over its rows, and a push moves
+  `last_seen_at` as well as `last_seen`.
+- *A relay restart is not a failure.* A 1012 / `relay_restarting` / `relayRestarting` close
+  retries after 0–3 s of jitter without growing the backoff; a transport that stays `degraded`
+  with detail `relay_restarting` is shown as the quiet restart and never torn down for it
+  (contract with ADR-091: secure.ts closes with `finishClose(1012, "relay_restarting",
+  { kind: "relayRestarting" })` when no path is left).
+- *Retrying cannot fix a sign-out.* A close with `relaySignedOut` (or `reason: signed_out`) and no
+  other path stops automatic retries (wakes included) until the remote store reports a sign-in
+  (`rein-credentials-changed`) or the person presses Retry.
+- *A manual Retry keeps the reason.* The last error and `downSince` stand until a hello succeeds,
+  so the banner keeps saying what is wrong ("retrying") during the attempt; only a connect with
+  nothing down yet counts as a first connect.
+- *Said once.* Beside the thread list the sidebar's notice speaks for a connection the client
+  stopped retrying for a reason retrying could fix; a blocked reason always shows in the banner
+  with its action and Details, and the sidebar's notice stands down for it.
+- A failed hello closes its socket through the normal close path, so a Retry after an
+  `unsupported` hello opens a new socket and a hello timeout schedules a reconnect.
+- A Network Information API `change` (a Wi-Fi to cellular handoff that fires no `online`) is the
+  same wake as `online`.
+
 **Consequences.** The banner can blame the wrong hop when rein-connect has not been asked yet; it
 then says "Can't reach atlas" with the relay hop marked "not checked" rather than guessing. An
 idle connection costs one small request every 10 s (the 15 s latency ping it replaces cost about
