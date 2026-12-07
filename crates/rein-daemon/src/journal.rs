@@ -966,14 +966,26 @@ pub trait Journal: Send + Sync {
     async fn head(&self) -> Result<u64, JournalError>;
 
     /// How many projected events lie in `(after, through]`, and their stored
-    /// size in bytes.
+    /// size in bytes, counting at most `max_events + 1` of them.
     ///
     /// A subscribe asks this before replaying, to answer "snapshot required"
-    /// instead of streaming a gap longer than the replay cap (ADR-094).
-    async fn global_gap(&self, after: u64, through: u64) -> Result<GlobalGap, JournalError> {
+    /// instead of streaming a gap longer than the replay cap (ADR-094). The
+    /// count stops one past the cap, so a gap of millions costs no more than
+    /// one just over it; the byte total covers only the rows counted.
+    async fn global_gap(
+        &self,
+        after: u64,
+        through: u64,
+        max_events: u64,
+    ) -> Result<GlobalGap, JournalError> {
         let events = self.read_wire_since_global(after).await?;
         let mut gap = GlobalGap::default();
-        for event in events.iter().filter(|event| event.seq <= through) {
+        let limit = usize::try_from(max_events.saturating_add(1)).unwrap_or(usize::MAX);
+        for event in events
+            .iter()
+            .filter(|event| event.seq <= through)
+            .take(limit)
+        {
             gap.events += 1;
             gap.bytes += serde_json::to_string(&event.event)
                 .map(|text| text.len() as u64)
@@ -2488,14 +2500,25 @@ impl Journal for SqliteJournal {
         Ok(head.unwrap_or(0) as u64)
     }
 
-    async fn global_gap(&self, after: u64, through: u64) -> Result<GlobalGap, JournalError> {
+    async fn global_gap(
+        &self,
+        after: u64,
+        through: u64,
+        max_events: u64,
+    ) -> Result<GlobalGap, JournalError> {
+        // The inner LIMIT walks the primary key from `after` and stops one row
+        // past the cap, so the scan is bounded whatever the gap.
         let row = sqlx::query(
-            "SELECT COUNT(*) AS events, COALESCE(SUM(LENGTH(CAST(event_json AS BLOB))), 0) AS bytes
-               FROM daemon_wire_events
-              WHERE seq > ? AND seq <= ?",
+            "SELECT COUNT(*) AS events, COALESCE(SUM(size), 0) AS bytes
+               FROM (SELECT LENGTH(CAST(event_json AS BLOB)) AS size
+                       FROM daemon_wire_events
+                      WHERE seq > ? AND seq <= ?
+                      ORDER BY seq ASC
+                      LIMIT ?)",
         )
         .bind(after as i64)
         .bind(through as i64)
+        .bind(i64::try_from(max_events.saturating_add(1)).unwrap_or(i64::MAX))
         .fetch_one(&self.pool)
         .await?;
         let events: i64 = row.try_get("events")?;
@@ -4228,7 +4251,7 @@ mod tests {
             [6, 7, 8]
         );
 
-        let gap = journal.global_gap(2, 8).await.unwrap();
+        let gap = journal.global_gap(2, 8, 100).await.unwrap();
         assert_eq!(gap.events, 6);
         let stored: u64 = journal
             .read_wire_since_global(2)
@@ -4240,9 +4263,21 @@ mod tests {
             .sum();
         assert_eq!(gap.bytes, stored);
         assert_eq!(
-            journal.global_gap(10, 10).await.unwrap(),
+            journal.global_gap(10, 10, 100).await.unwrap(),
             GlobalGap::default()
         );
+        // A cap of 3 counts four rows (one past it) and no more.
+        let capped = journal.global_gap(0, 10, 3).await.unwrap();
+        assert_eq!(capped.events, 4);
+        let first_four: u64 = journal
+            .read_wire_since_global(0)
+            .await
+            .unwrap()
+            .iter()
+            .take(4)
+            .map(|event| serde_json::to_string(&event.event).unwrap().len() as u64)
+            .sum();
+        assert_eq!(capped.bytes, first_four);
     }
 
     #[tokio::test]

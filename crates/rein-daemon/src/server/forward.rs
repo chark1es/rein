@@ -129,12 +129,32 @@ impl ForwardFrame {
     }
 }
 
+/// How many journal items a forwarder holds while a subscribe replay owns
+/// the wire (ADR-094). It keeps draining the broadcast meanwhile, so a long
+/// replay never makes the receiver lag; only a backlog past this many items
+/// drops the connection with a resume hint.
+pub(super) const REPLAY_BACKLOG: usize = 4_096;
+
+/// What one item did to the connection.
+enum Step {
+    /// Sent or skipped; keep going.
+    Continue,
+    /// The connection is done (closed, or dropped with a resume hint).
+    Stop,
+}
+
 /// Forwards one broadcast channel into a client's outbound queue.
 ///
 /// `map` turns a channel item into a protocol frame. The current `last_seq` is
 /// passed in so a transient frame can echo the durable cursor, and the closure
 /// may capture service context such as the local host id. Returning `None`
 /// drops the item, which services use for internal events the UI never sees.
+///
+/// A forwarder with `after_replay` never sends while a subscribe replay holds
+/// the connection's replay gate: items received meanwhile wait, in order, in a
+/// bounded backlog, and go out once the gate opens. A durable row at or below
+/// the sequence the connection already reached (the replay sent it) is
+/// skipped, so no row is sent twice and the cursor never moves backward.
 pub(super) async fn forward_loop<T, F>(
     mut subscription: broadcast::Receiver<T>,
     context: ForwardContext,
@@ -144,14 +164,36 @@ pub(super) async fn forward_loop<T, F>(
     T: Clone + Send + 'static,
     F: Fn(T, &AtomicU64) -> Option<ForwardFrame> + Send + 'static,
 {
+    let mut backlog: std::collections::VecDeque<T> = std::collections::VecDeque::new();
     loop {
-        let item = match subscription.recv().await {
+        // Held items go first, in order, as soon as no replay owns the wire.
+        if !backlog.is_empty()
+            && let Ok(_gate) = context.replay_gate.try_read()
+        {
+            while let Some(item) = backlog.pop_front() {
+                if let Step::Stop = forward_one(item, &context, &config, &map) {
+                    return;
+                }
+            }
+            continue;
+        }
+
+        let received = if backlog.is_empty() {
+            subscription.recv().await
+        } else {
+            tokio::select! {
+                biased;
+                // The gate opened: loop back and flush under it.
+                _gate = context.replay_gate.read() => continue,
+                received = subscription.recv() => received,
+            }
+        };
+        let item = match received {
             Ok(item) => item,
             Err(broadcast::error::RecvError::Lagged(missed)) => match config.lag {
                 LagPolicy::Disconnect => {
                     tracing::warn!(missed, "client fell behind the {}", config.label);
-                    context.overflowed.store(true, Ordering::Relaxed);
-                    context.notify.notify_waiters();
+                    overflow(&context);
                     return;
                 }
                 LagPolicy::Skip => continue,
@@ -159,53 +201,85 @@ pub(super) async fn forward_loop<T, F>(
             Err(broadcast::error::RecvError::Closed) => return,
         };
 
-        // A replay in flight owns the wire until its last event is queued;
-        // holding the read side through the send keeps a replay from starting
-        // between the checks below and the queue.
-        let _replay = if config.after_replay {
-            Some(context.replay_gate.read().await)
-        } else {
-            None
-        };
-        if !context.ready.load(Ordering::Relaxed) {
-            continue;
-        }
-        if let Some(required) = config.topic {
-            let subscribed = {
-                let topics = context
-                    .topics
-                    .read()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                topics
-                    .iter()
-                    .any(|topic| matches!(topic, Topic::All) || *topic == required)
-            };
-            if !subscribed {
-                continue;
+        if !config.after_replay {
+            if let Step::Stop = forward_one(item, &context, &config, &map) {
+                return;
             }
-        }
-
-        let Some(forwarded) = map(item, &context.last_seq) else {
             continue;
-        };
-        if let Some(seq) = forwarded.advance_to {
-            context.last_seq.store(seq, Ordering::Relaxed);
         }
-        let Ok(text) = serde_json::to_string(&forwarded.frame) else {
-            continue;
-        };
-        match context.tx.try_send(Outbound::Text(text)) {
-            Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(_)) => match config.full {
-                FullPolicy::Disconnect => {
-                    tracing::warn!("client outbound queue is full; dropping the connection");
-                    context.overflowed.store(true, Ordering::Relaxed);
-                    context.notify.notify_waiters();
+        // The read side is held through the send, so a replay cannot start
+        // between the checks in `forward_one` and the queue.
+        match context.replay_gate.try_read() {
+            Ok(_gate) if backlog.is_empty() => {
+                if let Step::Stop = forward_one(item, &context, &config, &map) {
                     return;
                 }
-                FullPolicy::Drop => return,
-            },
-            Err(mpsc::error::TrySendError::Closed(_)) => return,
+            }
+            _ => {
+                if backlog.len() >= REPLAY_BACKLOG {
+                    tracing::warn!(
+                        "client backlog behind a replay is full; dropping the connection"
+                    );
+                    overflow(&context);
+                    return;
+                }
+                backlog.push_back(item);
+            }
         }
+    }
+}
+
+fn overflow(context: &ForwardContext) {
+    context.overflowed.store(true, Ordering::Relaxed);
+    context.notify.notify_waiters();
+}
+
+/// Filters, maps and queues one item.
+fn forward_one<T, F>(item: T, context: &ForwardContext, config: &ForwardConfig, map: &F) -> Step
+where
+    F: Fn(T, &AtomicU64) -> Option<ForwardFrame>,
+{
+    if !context.ready.load(Ordering::Relaxed) {
+        return Step::Continue;
+    }
+    if let Some(required) = config.topic {
+        let subscribed = {
+            let topics = context
+                .topics
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            topics
+                .iter()
+                .any(|topic| matches!(topic, Topic::All) || *topic == required)
+        };
+        if !subscribed {
+            return Step::Continue;
+        }
+    }
+
+    let Some(forwarded) = map(item, &context.last_seq) else {
+        return Step::Continue;
+    };
+    if let Some(seq) = forwarded.advance_to {
+        // The replay (or an earlier frame) already carried this row.
+        if seq <= context.last_seq.load(Ordering::Relaxed) {
+            return Step::Continue;
+        }
+        context.last_seq.fetch_max(seq, Ordering::Relaxed);
+    }
+    let Ok(text) = serde_json::to_string(&forwarded.frame) else {
+        return Step::Continue;
+    };
+    match context.tx.try_send(Outbound::Text(text)) {
+        Ok(()) => Step::Continue,
+        Err(mpsc::error::TrySendError::Full(_)) => match config.full {
+            FullPolicy::Disconnect => {
+                tracing::warn!("client outbound queue is full; dropping the connection");
+                overflow(context);
+                Step::Stop
+            }
+            FullPolicy::Drop => Step::Stop,
+        },
+        Err(mpsc::error::TrySendError::Closed(_)) => Step::Stop,
     }
 }

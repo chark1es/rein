@@ -1050,6 +1050,28 @@ async fn a_host_switch_pushes_the_new_host_list_to_connected_clients() {
 }
 
 #[tokio::test]
+async fn hello_names_the_journal_every_connection_resumes_against() {
+    let daemon = boot().await;
+    let journal_of = |hello: ResponseBody| match hello {
+        ResponseBody::Hello { journal_id, .. } => journal_id,
+        other => panic!("unexpected hello: {other:?}"),
+    };
+
+    let mut first = Client::connect(&daemon).await;
+    let id = journal_of(first.hello().await).expect("a journal id");
+    assert!(id.starts_with("jrn_"), "{id}");
+    // Another connection to the same daemon names the same journal, so a
+    // cursor saved from one is valid on the other.
+    let mut second = Client::connect(&daemon).await;
+    assert_eq!(
+        journal_of(second.hello().await).as_deref(),
+        Some(id.as_str())
+    );
+
+    daemon.stop().await;
+}
+
+#[tokio::test]
 async fn subscribe_answers_with_the_journal_head_it_served() {
     let daemon = boot().await;
     let host = host_id_for(&daemon).await;

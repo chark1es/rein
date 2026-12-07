@@ -2870,7 +2870,9 @@ impl Connection {
             let head = manager.journal_head().await;
             drop(guard);
             let replay_through = head.map_err(crate::threads::ManagerError::into_proto)?;
-            self.last_seq.store(replay_through, Ordering::Relaxed);
+            // A live event above the head may already have been forwarded;
+            // the cursor only ever moves forward.
+            self.last_seq.fetch_max(replay_through, Ordering::Relaxed);
             self.ready.store(true, Ordering::Relaxed);
             return Ok(ResponseBody::Subscribed {
                 replay_through,
@@ -2886,6 +2888,11 @@ impl Connection {
             manager.journal_head().await
         };
         let head = head.map_err(crate::threads::ManagerError::into_proto)?;
+        #[cfg(test)]
+        if let Some(pause) = &limits.pause {
+            pause.head_fixed.notify_one();
+            pause.resume.notified().await;
+        }
 
         let mut snapshot_required = false;
         if since > head {
@@ -2894,8 +2901,9 @@ impl Connection {
             // keep a cursor this journal never issued.
             snapshot_required = accepts_snapshot;
         } else if accepts_snapshot && since < head {
+            // The count stops one past the cap: a long gap is never scanned whole.
             let gap = manager
-                .global_gap(since, head)
+                .global_gap(since, head, limits.events)
                 .await
                 .map_err(crate::threads::ManagerError::into_proto)?;
             snapshot_required = gap.events > limits.events || gap.bytes > limits.bytes;
@@ -2926,7 +2934,7 @@ impl Connection {
             }
         }
 
-        self.last_seq.store(head, Ordering::Relaxed);
+        self.last_seq.fetch_max(head, Ordering::Relaxed);
         self.ready.store(true, Ordering::Relaxed);
         drop(gate);
         Ok(ResponseBody::Subscribed {
@@ -2937,7 +2945,7 @@ impl Connection {
 }
 
 /// How much of a gap a subscribe replays (ADR-094).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct ReplayLimits {
     /// The longest gap, in events, replayed to a client that can reload
     /// instead. Beyond it the client reloads its list and open threads, which
@@ -2947,6 +2955,17 @@ struct ReplayLimits {
     bytes: u64,
     /// Events read from the journal per replay page.
     page: usize,
+    /// Stops a replay right after it fixed its head, until resumed (tests).
+    #[cfg(test)]
+    pause: Option<Arc<ReplayPause>>,
+}
+
+/// A replay held between fixing its head and streaming (tests).
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct ReplayPause {
+    head_fixed: Notify,
+    resume: Notify,
 }
 
 impl ReplayLimits {
@@ -2954,6 +2973,8 @@ impl ReplayLimits {
         events: 2_000,
         bytes: 8 * 1024 * 1024,
         page: 256,
+        #[cfg(test)]
+        pause: None,
     };
 }
 
@@ -4102,8 +4123,14 @@ mod tests {
 
         let (connection, mut rx) = replay_connection(&state, 8);
         let connection = Arc::new(connection);
-        let (answer, seqs) =
-            drain_subscribe_within(Arc::clone(&connection), &mut rx, Some(0), true, limits).await;
+        let (answer, seqs) = drain_subscribe_within(
+            Arc::clone(&connection),
+            &mut rx,
+            Some(0),
+            true,
+            limits.clone(),
+        )
+        .await;
         let (head, snapshot) = boundary(&answer);
         assert!(snapshot, "a gap over the cap is not replayed");
         assert!(seqs.is_empty(), "a snapshot answer sends no history");
@@ -4161,13 +4188,14 @@ mod tests {
         assert!(!boundary(&answer).1);
     }
 
-    #[tokio::test]
-    async fn live_journal_events_wait_for_a_replay_in_flight() {
-        let (_data, state, thread_id) = replay_fixture().await;
-        let (connection, mut rx) = replay_connection(&state, 32);
-        let forward = tokio::spawn(forward::forward_loop(
-            state.manager.subscribe(),
-            forward::ForwardContext::for_connection(&connection),
+    /// The durable journal forwarder a real connection runs.
+    fn journal_forwarder(
+        subscription: tokio::sync::broadcast::Receiver<crate::journal::WireEvent>,
+        connection: &Connection,
+    ) -> JoinHandle<()> {
+        tokio::spawn(forward::forward_loop(
+            subscription,
+            forward::ForwardContext::for_connection(connection),
             forward::ForwardConfig::JOURNAL,
             |event: crate::journal::WireEvent, _last| {
                 Some(forward::ForwardFrame::durable(
@@ -4178,36 +4206,119 @@ mod tests {
                     event.seq,
                 ))
             },
-        ));
+        ))
+    }
 
-        // A replay holds the gate: the live event waits behind it.
-        let gate = connection.replay_gate.write().await;
-        let seq = state
+    /// Reads event frames until one carries `seq`, failing after five seconds.
+    async fn frames_through(rx: &mut mpsc::Receiver<Outbound>, seq: u64) -> Vec<u64> {
+        let mut seqs = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(message) = rx.recv().await {
+                if let Outbound::Text(text) = message
+                    && let Ok(ServerFrame::Event { seq: sent, .. }) = serde_json::from_str(&text)
+                {
+                    seqs.push(sent);
+                    if sent == seq {
+                        return;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the frame never arrived");
+        seqs
+    }
+
+    #[tokio::test]
+    async fn a_replay_and_the_live_forwarder_send_each_row_once_in_order() {
+        let (_data, state, thread_id) = replay_fixture().await;
+        let (connection, mut rx) = replay_connection(&state, 256);
+        let connection = Arc::new(connection);
+        // The forwarder's receiver exists before these rows, so it holds them
+        // as well as the replay: the same rows reach both paths.
+        let subscription = state.manager.subscribe();
+        state
+            .manager
+            .append_wire_only(&thread_id, filler(&thread_id, 5, 8))
+            .await
+            .expect("append");
+
+        let pause = Arc::new(ReplayPause::default());
+        let limits = ReplayLimits {
+            pause: Some(Arc::clone(&pause)),
+            ..ReplayLimits::DEFAULT
+        };
+        let replay = tokio::spawn({
+            let connection = Arc::clone(&connection);
+            async move {
+                connection
+                    .subscribe_within(Some(0), true, limits)
+                    .await
+                    .expect("subscribe")
+            }
+        });
+        // The replay has fixed its head and holds the gate.
+        pause.head_fixed.notified().await;
+        let forwarder = journal_forwarder(subscription, &connection);
+        let live = state
             .manager
             .append_wire_only(&thread_id, filler(&thread_id, 1, 8))
             .await
             .expect("append");
-        for _ in 0..64 {
-            tokio::task::yield_now().await;
+        pause.resume.notify_one();
+
+        let seqs = frames_through(&mut rx, live).await;
+        let (head, snapshot) = boundary(&replay.await.expect("join"));
+        assert!(!snapshot);
+        assert!(live > head);
+        // Every row through the live one exactly once and in order: the
+        // replay up to its head, then whatever was appended after it (the
+        // fake harness may add rows of its own). Nothing the replay sent comes
+        // twice through the forwarder.
+        assert_eq!(seqs, journal_seqs(&state, live).await);
+        // The cursor never went back below the head or the live row.
+        assert!(connection.last_seq.load(Ordering::Relaxed) >= live);
+        forwarder.abort();
+    }
+
+    #[tokio::test]
+    async fn the_forwarder_keeps_draining_while_a_replay_holds_the_wire() {
+        let (_data, state, thread_id) = replay_fixture().await;
+        let (connection, mut rx) = replay_connection(&state, 256);
+        // A broadcast far smaller than the live traffic during the replay.
+        let (sender, subscription) = tokio::sync::broadcast::channel(8);
+        let forwarder = journal_forwarder(subscription, &connection);
+
+        let gate = connection.replay_gate.write().await;
+        let base = state.manager.journal_head().await.expect("head");
+        let event = filler(&thread_id, 1, 8).remove(0);
+        for batch in 0..5_u64 {
+            for index in 0..6_u64 {
+                sender
+                    .send(crate::journal::WireEvent {
+                        seq: base + batch * 6 + index + 1,
+                        thread_id: thread_id.clone(),
+                        event: event.clone(),
+                    })
+                    .expect("send");
+            }
+            // The forwarder takes them off the channel even though it may not
+            // send them yet: the channel never fills, so nothing lags.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !sender.is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the forwarder stopped draining behind the replay");
         }
-        assert!(
-            queued_seqs(&mut rx).is_empty(),
-            "a live event overtook the replay"
-        );
+        assert!(rx.try_recv().is_err(), "a live row overtook the replay");
 
         drop(gate);
-        let frame = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-            .await
-            .expect("the live event follows the replay")
-            .expect("frame");
-        let Outbound::Text(text) = frame else {
-            panic!("journal frames are text");
-        };
-        let ServerFrame::Event { seq: sent, .. } = serde_json::from_str(&text).expect("frame")
-        else {
-            panic!("expected an event frame: {text}");
-        };
-        assert_eq!(sent, seq);
-        forward.abort();
+        let last = base + 30;
+        let seqs = frames_through(&mut rx, last).await;
+        assert_eq!(seqs, ((base + 1)..=last).collect::<Vec<_>>());
+        assert!(!connection.overflowed.load(Ordering::Relaxed));
+        forwarder.abort();
     }
 }

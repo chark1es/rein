@@ -5778,15 +5778,17 @@ impl ThreadManager {
             .map_err(|error| ManagerError::Internal(error.to_string()))
     }
 
-    /// The size of the global journal in `(after, through]`.
+    /// The size of the global journal in `(after, through]`, counting at
+    /// most `max_events + 1` events.
     pub async fn global_gap(
         &self,
         after: u64,
         through: u64,
+        max_events: u64,
     ) -> Result<crate::journal::GlobalGap, ManagerError> {
         self.inner
             .journal
-            .global_gap(after, through)
+            .global_gap(after, through, max_events)
             .await
             .map_err(|error| ManagerError::Internal(error.to_string()))
     }
