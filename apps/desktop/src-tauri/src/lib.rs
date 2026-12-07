@@ -21,13 +21,17 @@
 //!    (`lifecycle`).
 
 mod commands;
+mod control;
 mod daemon;
 mod diagnostics;
+mod install_mode;
 mod leftovers;
 mod legacy;
 mod lifecycle;
 mod platform;
 mod preview;
+mod remote_update;
+mod remote_updates;
 mod settings;
 mod shutdown;
 mod stall;
@@ -120,7 +124,10 @@ fn carry_over_login_item(app: &tauri::AppHandle) {
 
 /// Build and run the desktop shell.
 pub fn run() {
-    let context = tauri::generate_context!();
+    let mut context = tauri::generate_context!();
+    // The updater plugin reads its Windows install mode once, when it is
+    // built: an NSIS install updates silently, an MSI one passively (ADR-095).
+    let windows_install = install_mode::configure(&mut context);
     // h4rn 1.x's folders, WebView storage included, move to the rein
     // identifier before Tauri reads a file or creates a webview (ADR-066).
     let carried_over = legacy::migrate_app_dirs(&context.config().identifier);
@@ -172,6 +179,7 @@ pub fn run() {
         .manage(DaemonState::default())
         .manage(Quitting::default())
         .manage(preview::PreviewStore::default())
+        .manage(remote_updates::RemoteUpdates::default())
         // A prepared preview gets its own origin, because a `srcdoc` frame
         // would inherit this window's `script-src 'self'` policy.
         .register_uri_scheme_protocol(preview::PREVIEW_SCHEME, |context, request| {
@@ -202,6 +210,10 @@ pub fn run() {
             for note in &carried_over {
                 diagnostics::info(note);
             }
+            #[cfg(windows)]
+            diagnostics::info(&format!("updates install in {windows_install} mode"));
+            #[cfg(not(windows))]
+            let _ = windows_install;
             carry_over_login_item(&handle);
             // Reads the install record, so it needs the app's paths.
             app.manage(UpdateState::new(&handle));

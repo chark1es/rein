@@ -48,7 +48,9 @@ if pubkey.strip():
     config.setdefault("plugins", {})["updater"] = {
         "endpoints": [endpoint],
         "pubkey": pubkey.strip(),
-        "windows": {"installMode": "passive"},
+        # No `windows.installMode`: the shell picks it at startup from the
+        # bundle it was installed with (quiet for NSIS, passive for MSI;
+        # ADR-095), and a value here would only be overwritten.
     }
 
 bundle = {}

@@ -1925,6 +1925,33 @@ pub enum ClientRequest {
         /// Harness to update.
         harness: HarnessKind,
     },
+    /// Check for and download a newer rein for this machine (ADR-095).
+    ///
+    /// Answered with [`crate::ResponseBody::HostUpdate`] once admitted or
+    /// refused; progress follows as `HostUpdateEvent` frames on the `hosts`
+    /// topic, ending in `ready_to_install`, `up_to_date` or `failed`. One
+    /// update per machine at a time.
+    PrepareHostUpdate {
+        /// Chosen by the client; every progress frame carries it.
+        request_id: String,
+    },
+    /// Install what `PrepareHostUpdate` prepared under the same id.
+    ///
+    /// The daemon then stops and comes back on the new version. Refused
+    /// after the preparation expired or was replaced, and while turns run
+    /// unless `stop_running_turns` says the person agreed to stop them.
+    CommitHostUpdate {
+        /// The id of the preparation.
+        request_id: String,
+        /// The person agreed to stop running turns on that machine.
+        #[serde(default)]
+        stop_running_turns: bool,
+    },
+    /// Cancel a preparation that has not been committed.
+    CancelHostUpdate {
+        /// The id of the preparation.
+        request_id: String,
+    },
     // ------------------------------------------------------------------
     // User-configured ACP agents.
     // ------------------------------------------------------------------
@@ -2416,6 +2443,9 @@ impl ClientRequest {
             | Self::RevokeDirectDevice { .. }
             | Self::ForgeImportCli { .. }
             | Self::UpdateHarness { .. }
+            | Self::PrepareHostUpdate { .. }
+            | Self::CommitHostUpdate { .. }
+            | Self::CancelHostUpdate { .. }
             | Self::ClearWorktrees { .. }
             | Self::SetWorktreeSettings { .. }
             | Self::SetRewindSettingsEnabled { .. }
@@ -3059,6 +3089,25 @@ mod tests {
             (
                 ClientRequest::UpdateHarness {
                     harness: crate::common::HarnessKind::ClaudeCode,
+                },
+                Admin,
+            ),
+            (
+                ClientRequest::PrepareHostUpdate {
+                    request_id: "r1".into(),
+                },
+                Admin,
+            ),
+            (
+                ClientRequest::CommitHostUpdate {
+                    request_id: "r1".into(),
+                    stop_running_turns: false,
+                },
+                Admin,
+            ),
+            (
+                ClientRequest::CancelHostUpdate {
+                    request_id: "r1".into(),
                 },
                 Admin,
             ),

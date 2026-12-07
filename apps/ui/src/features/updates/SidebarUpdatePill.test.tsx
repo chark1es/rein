@@ -19,6 +19,7 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => ({
 import {
   applyUpdateState,
   connectAppUpdateBridgeForTests,
+  holdAppRestart,
   requestAppRestart,
   resetAppUpdateStoreForTests,
 } from "./appUpdateStore";
@@ -119,6 +120,22 @@ describe("SidebarUpdatePill", () => {
     expect(restart.className).toContain("primary");
     fireEvent.click(restart);
     await vi.waitFor(() => expect(active.install).toHaveBeenCalledWith("1.1.0"));
+  });
+
+  it("disables Restart to update while Update all updates other machines", () => {
+    connectAppUpdateBridgeForTests(bridge());
+    applyUpdateState(ready);
+    render(<SidebarUpdatePill />);
+    let release = () => {};
+    act(() => {
+      release = holdAppRestart();
+    });
+    expect(pill()).toBe("Updating other machines firstRestart to update");
+    const restart = screen.getByRole("button", { name: "Restart to update" }) as HTMLButtonElement;
+    expect(restart.disabled).toBe(true);
+    act(() => release());
+    expect(pill()).toBe("rein 1.1.0 is readyRestart to update");
+    expect(restart.disabled).toBe(false);
   });
 
   it("opens the release notes from the version", async () => {

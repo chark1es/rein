@@ -3,6 +3,7 @@ import type {
   ClientRequest,
   DeviceInfo,
   Event,
+  HostUpdateEvent,
   ResponseBody,
   ServerFrame,
   TerminalExitNotice,
@@ -461,7 +462,12 @@ export type ResponseOf<T extends ClientRequest["type"]> = T extends "memory"
                           ? Extract<ResponseBody, { type: "thread_lifecycle_settings" }>
                           : T extends "terminal_shells"
                             ? Extract<ResponseBody, { type: "terminal_shells" }>
-                            : ResponseOfRest<T>;
+                            : T extends
+                                  | "prepare_host_update"
+                                  | "commit_host_update"
+                                  | "cancel_host_update"
+                              ? Extract<ResponseBody, { type: "host_update" }>
+                              : ResponseOfRest<T>;
 
 /**
  * Events that carry no durable position: `seq` is the daemon's current
@@ -564,6 +570,9 @@ const DEFAULT_DEVICE: DeviceInfo = {
   app_version: "2.2.0",
 };
 
+/** This client's own rein version, as it tells daemons in `hello`. */
+export const CLIENT_VERSION = DEFAULT_DEVICE.app_version;
+
 const FATAL_CLOSE_CODES = new Map<number, ClientErrorKind>([
   [4401, "unauthorized"],
   [4403, "forbidden"],
@@ -607,6 +616,7 @@ export class ReinClient {
   private readonly binaryListeners = new Set<(data: ArrayBuffer) => void>();
   private readonly terminalListeners = new Set<(notice: TerminalExitNotice) => void>();
   private readonly readyListeners = new Set<(info: ReadyInfo) => void>();
+  private readonly hostUpdateListeners = new Set<(event: HostUpdateEvent) => void>();
   private readonly pending = new Map<number, Pending>();
   /** The server frame being joined from chunks, if any. */
   private receivedChunk: { index: number; text: string } | null = null;
@@ -777,6 +787,15 @@ export class ReinClient {
   onBinary(listener: (data: ArrayBuffer) => void): () => void {
     this.binaryListeners.add(listener);
     return () => this.binaryListeners.delete(listener);
+  }
+
+  /**
+   * Progress of updates of this connection's machine (ADR-095). Per client,
+   * because an update of another machine runs on its own short-lived client.
+   */
+  onHostUpdateEvent(listener: (event: HostUpdateEvent) => void): () => void {
+    this.hostUpdateListeners.add(listener);
+    return () => this.hostUpdateListeners.delete(listener);
   }
 
   /** Subscribes to ephemeral terminal exit notices. */
@@ -1098,6 +1117,7 @@ export class ReinClient {
         // A daemon older than ADR-056 omits it and speaks the three tabs.
         threadLifecycle: hello.thread_lifecycle ?? 1,
         serverVersion: hello.server_version,
+        selfUpdate: hello.self_update ?? null,
         deviceId: hello.device_id,
         // A daemon older than this field answers without it, and a signed-out
         // daemon has no machine to name.
@@ -1256,6 +1276,12 @@ export class ReinClient {
     // reconnecting view re-reads the versions instead of replaying it.
     if (frame.kind === "harness_event") {
       emitHarnessFrame(frame.event);
+      return;
+    }
+
+    // An update of this machine moved on (ADR-095); not replayed.
+    if (frame.kind === "host_update_event") {
+      for (const listener of this.hostUpdateListeners) listener(frame.event);
       return;
     }
 

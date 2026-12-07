@@ -122,7 +122,7 @@ impl StopTarget for Sidecar {
     fn request_stop(&mut self) -> bool {
         // Spawned with `set_process_group(true)`, so the pid leads a group
         // that also holds the harness processes the daemon started. The
-        // daemon's `shutdown_signal` handles SIGTERM and ends them cleanly.
+        // daemon's `ShutdownSignal` handles SIGTERM and ends them cleanly.
         if !self.has_exited() {
             shutdown::signal_tree(self.pid, libc::SIGTERM);
         }
@@ -628,7 +628,16 @@ fn spawn_local(app: &AppHandle) -> Result<Sidecar, String> {
         .sidecar("reind")
         .map_err(|error| format!("the bundled daemon is unavailable: {error}"))?;
 
-    let (receiver, child) = match sidecar.args(["serve"]).set_process_group(true).spawn() {
+    // The control channel for updates another rein asks for (ADR-095): the
+    // daemon reads this shell's lines on stdin and writes its own, prefixed,
+    // on stdout. A daemon too old to know the variable ignores it.
+    let (control_key, control_value) = crate::control::CONTROL_ENV;
+    let (receiver, mut child) = match sidecar
+        .args(["serve"])
+        .env(control_key, control_value)
+        .set_process_group(true)
+        .spawn()
+    {
         Ok(spawned) => spawned,
         Err(sidecar_error) => {
             diagnostics::warn(&format!(
@@ -637,6 +646,7 @@ fn spawn_local(app: &AppHandle) -> Result<Sidecar, String> {
             shell
                 .command("reind")
                 .args(["serve"])
+                .env(control_key, control_value)
                 .set_process_group(true)
                 .spawn()
                 .or_else(|path_error| {
@@ -644,6 +654,7 @@ fn spawn_local(app: &AppHandle) -> Result<Sidecar, String> {
                     shell
                         .command(crate::legacy::LEGACY_DAEMON_BINARY)
                         .args(["serve"])
+                        .env(control_key, control_value)
                         .set_process_group(true)
                         .spawn()
                         .map_err(|_| path_error)
@@ -654,9 +665,15 @@ fn spawn_local(app: &AppHandle) -> Result<Sidecar, String> {
         }
     };
 
+    // The daemon offers this app's updates to other machines only after
+    // this hello; it reads stdin from its first moment.
+    let hello = crate::control::encode(&crate::remote_updates::hello(app));
+    if let Err(error) = child.write(&hello) {
+        diagnostics::warn(&format!("could not open reind's control channel: {error}"));
+    }
     let exited = Arc::new(AtomicBool::new(false));
     let pid = child.pid();
-    tauri::async_runtime::spawn(drain(receiver, exited.clone()));
+    tauri::async_runtime::spawn(drain(app.clone(), receiver, exited.clone()));
     Ok(Sidecar {
         child: Some(child),
         pid,
@@ -666,11 +683,38 @@ fn spawn_local(app: &AppHandle) -> Result<Sidecar, String> {
     })
 }
 
+/// Writes one control message to the sidecar's stdin (ADR-095). Dropped when
+/// no sidecar of ours runs.
+pub fn send_control(app: &AppHandle, message: &crate::control::FromShell) {
+    let line = crate::control::encode(message);
+    let state = app.state::<DaemonState>();
+    let mut sidecar = lock(&state.sidecar);
+    let Some(child) = sidecar.as_mut().and_then(|sidecar| sidecar.child.as_mut()) else {
+        return;
+    };
+    if let Err(error) = child.write(&line) {
+        diagnostics::warn(&format!(
+            "could not write to reind's control channel: {error}"
+        ));
+    }
+}
+
 /// Drains sidecar output so its pipes never fill, and forwards it to the shell
-/// log. The daemon never prints access tokens.
-async fn drain(mut receiver: tokio::sync::mpsc::Receiver<CommandEvent>, exited: Arc<AtomicBool>) {
+/// log. The daemon never prints access tokens. Control lines go to
+/// `remote_updates` instead (ADR-095).
+async fn drain(
+    app: AppHandle,
+    mut receiver: tokio::sync::mpsc::Receiver<CommandEvent>,
+    exited: Arc<AtomicBool>,
+) {
     while let Some(event) = receiver.recv().await {
         match event {
+            CommandEvent::Stdout(line) if crate::control::is_control(&line) => {
+                // In order: each line is admitted before the next is read.
+                if let Some(message) = crate::control::decode(&line) {
+                    crate::remote_updates::receive(&app, message);
+                }
+            }
             CommandEvent::Stdout(line) => {
                 diagnostics::info(&format!("reind: {}", String::from_utf8_lossy(&line)));
             }

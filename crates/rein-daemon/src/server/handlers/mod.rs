@@ -19,6 +19,7 @@ pub(super) mod git_actions;
 pub(super) mod guest;
 pub(super) mod harness_models;
 pub(super) mod harness_versions;
+pub(super) mod host_update;
 pub(super) mod hosts;
 pub(super) mod import;
 pub(super) mod mcp;
@@ -94,6 +95,7 @@ declare_services! {
     Usage => usage,
     AccountLimits => account_limits,
     HarnessVersions => harness_versions,
+    HostUpdate => host_update,
     HarnessModels => harness_models,
     AcpAgents => acp_agents,
     Worktrees => worktrees,
