@@ -414,6 +414,8 @@ unsigned desktop bundles and compiles the iOS simulator app.
 | `MACOS_SIGNING_IDENTITY` | macOS | `Developer ID Application: <name> (<team id>)`. |
 | `IOS_CERTIFICATE` | iOS | Base64 of the **Apple Distribution** `.p12`. |
 | `IOS_CERTIFICATE_PASSWORD` | iOS | That `.p12`'s password. |
+| `IOS_APP_PROFILE` | iOS | Base64 of the **App Store** provisioning profile for `dev.spwnd.rein` (`rein App Store`, valid until 2027-09-29). |
+| `IOS_NSE_PROFILE` | iOS | Base64 of the **App Store** provisioning profile for `dev.spwnd.rein.notifications` (`rein notifications App Store`, valid until 2027-09-29). |
 | `APPLE_TEAM_ID` | macOS/iOS | Apple team id. |
 | `APPLE_API_KEY` | App Store Connect | `.p8` contents of a Team key with the App Manager role. Notarises the Mac app, provisions the iOS app and uploads to TestFlight. |
 | `APPLE_API_KEY_ID` | App Store Connect | Key id; CI writes the key as `AuthKey_<id>.p8`. |
@@ -490,13 +492,22 @@ artifact is collected. It is skipped when `PLAY_STORE_JSON_KEY` is empty.
 ### iOS
 
 `packaging/fastlane/ios` lane `beta` uploads `REIN_IPA_PATH` to TestFlight and
-is skipped unless `IOS_CERTIFICATE`, `IOS_CERTIFICATE_PASSWORD`, `APPLE_TEAM_ID`
-and the three `APPLE_API_*` secrets all exist. Tauri imports the Apple
-Distribution certificate from `IOS_CERTIFICATE*`, and the API key lets
-xcodebuild create the provisioning profiles for the app and the extension
-(automatic signing); the App IDs `dev.spwnd.rein` and
-`dev.spwnd.rein.notifications` and the App Store Connect app record must exist
-first. The job always builds the
+is skipped unless `IOS_CERTIFICATE`, `IOS_CERTIFICATE_PASSWORD`, `APPLE_TEAM_ID`,
+`IOS_APP_PROFILE`, `IOS_NSE_PROFILE` and the three `APPLE_API_*` secrets all
+exist. The release build signs manually: the job imports the Apple Distribution
+certificate into a keychain of its own, installs both App Store profiles and
+writes `ExportOptions.plist` naming the profile for each bundle, and
+`REIN_IOS_SIGNING_STYLE=Manual` switches the release configuration of the app
+and the extension to manual signing. Two easier routes do not work. Tauri's own
+`IOS_CERTIFICATE` path writes a profile map with only the app in it, so the
+extension shipped without a profile (App Store Connect error 90174). Xcode's
+automatic export needs cloud signing, which App Store Connect refuses an API key
+without the Admin role. "Collect the IPA" fails if any bundle in the IPA lacks
+`embedded.mobileprovision`. When the profiles expire, or the certificate is
+replaced, create new App Store profiles for both App IDs (in Certificates,
+Identifiers & Profiles or through the API) and replace the two secrets. The App
+IDs `dev.spwnd.rein` and `dev.spwnd.rein.notifications` and the App Store
+Connect app record must exist first. The job always builds the
 simulator target, which compiles `apps/mobile/native/ios` (the Swift Keychain
 plugin) through `apps/mobile/src-tauri/build.rs`. After `tauri ios init` it runs
 `scripts/mobile-ios-notifications.sh`, which adds the Notification Service

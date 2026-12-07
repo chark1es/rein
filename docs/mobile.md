@@ -402,8 +402,9 @@ Nothing in this repository can complete an App Store upload without account cred
 3. A **distribution certificate** (`.p12` + password) and a **provisioning profile** for that
    bundle id, or an App Store Connect API key (`.p8`, key id, issuer id) with App Manager access.
 4. The **team id**, and in CI: `IOS_CERTIFICATE`, `IOS_CERTIFICATE_PASSWORD` (the Apple
-   Distribution `.p12`), `APPLE_TEAM_ID` and the `APPLE_API_*` triple, which the signed build
-   needs to provision the app and its extension. These belong in the `release` environment's
+   Distribution `.p12`), `IOS_APP_PROFILE` and `IOS_NSE_PROFILE` (the App Store profiles for
+   the app and its extension), `APPLE_TEAM_ID` and the `APPLE_API_*` triple for the upload.
+   These belong in the `release` environment's
    secrets ([release.md §4](release.md#4-repository-secrets-and-variables)), never in the tree.
 5. A monotonically increasing build number; the release workflow passes the GitHub run number.
 

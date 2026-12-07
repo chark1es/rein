@@ -373,8 +373,10 @@ What the owner creates in the Apple Developer account, once:
    set `APPLE_DEVELOPMENT_TEAM` when running the script so the extension
    signs with the same team as the app. Tauri's manual signing
    (`IOS_CERTIFICATE` and `IOS_MOBILE_PROVISION`) sets a profile only on the
-   app target, so a release built that way must set the extension's profile
-   too, in Xcode or in the generated project.
+   app target, so the release workflow does not use it: it installs App Store
+   profiles for both App IDs, names them in `ExportOptions.plist` and runs
+   this script with `REIN_IOS_SIGNING_STYLE=Manual`
+   ([release.md](release.md#ios)).
 3. **No App Group.** The extension reads nothing the app wrote; it only
    rewords the alert it was handed.
 
