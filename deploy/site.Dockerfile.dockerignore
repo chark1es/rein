@@ -7,5 +7,6 @@
 !apps/*/package.json
 !apps/site
 !apps/ui
+!apps/web
 **/node_modules
 **/dist
