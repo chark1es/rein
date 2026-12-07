@@ -2014,6 +2014,11 @@ fn connect_entry(device: &ConnectDevice) -> Option<ConnectEntry> {
         key,
         scopes: device.scopes.clone(),
         account_trusted: device.account_trusted,
+        // Only an account link lapses; a pairing stays until it is revoked.
+        expires_at: device
+            .account_trusted
+            .then_some(device.link_expires_at)
+            .flatten(),
     })
 }
 
@@ -2036,7 +2041,12 @@ fn register_device(service: &SecureService, registry: &DeviceRegistry, device: &
     };
     let before = registry.grants_before([entry.key]);
     let written = if entry.account_trusted {
-        registry.insert_account(entry.device_id.clone(), entry.key, entry.scopes)
+        registry.insert_account(
+            entry.device_id.clone(),
+            entry.key,
+            entry.scopes,
+            entry.expires_at,
+        )
     } else {
         registry.provision_scoped(entry.device_id.clone(), entry.key, entry.scopes)
     };
@@ -2923,6 +2933,7 @@ mod tests {
             revoked_at: None,
             scopes,
             account_trusted: false,
+            link_expires_at: None,
         }
     }
 

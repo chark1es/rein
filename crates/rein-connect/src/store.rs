@@ -106,6 +106,7 @@ impl DeviceRow {
             revoked_at: self.revoked_at,
             scopes: Vec::new(),
             account_trusted: false,
+            link_expires_at: None,
         }
     }
 }
@@ -118,6 +119,8 @@ struct LinkedDeviceRow {
     scopes: Vec<String>,
     origin: String,
     account_links: bool,
+    /// The latest expiry among the device's live sessions.
+    session_expires_at: Option<DateTime<Utc>>,
 }
 
 impl LinkedDeviceRow {
@@ -129,6 +132,11 @@ impl LinkedDeviceRow {
         let mut wire = self.device.to_wire();
         wire.scopes = parse_scopes(&self.scopes);
         wire.account_trusted = self.account_links && self.origin == "account";
+        // An account link holds only while a session does: the daemon voids
+        // it after this on its own clock, sweep or not.
+        if wire.account_trusted {
+            wire.link_expires_at = self.session_expires_at;
+        }
         wire
     }
 }
@@ -1496,7 +1504,9 @@ impl Store {
         let rows = sqlx::query_as::<_, LinkedDeviceRow>(&format!(
             "SELECT d.id, d.user_id, d.machine_id, d.kind, d.name, d.proof_public_key,
              d.noise_static_public_key, d.platform, d.last_seen, d.revoked_at, d.created_at,
-             md.scopes, md.origin, m.account_links
+             md.scopes, md.origin, m.account_links,
+             (SELECT max(s.expires_at) FROM sessions s WHERE s.device_id = d.id
+              AND s.revoked_at IS NULL AND s.expires_at > now()) AS session_expires_at
              FROM devices d
              JOIN machine_devices md ON md.device_id = d.id
              JOIN machines m ON m.id = md.machine_id
@@ -1585,6 +1595,20 @@ impl Store {
         tx.commit().await?;
         self.relinked.mark(relinked.iter().copied());
         Ok(relinked)
+    }
+
+    /// Marks the machines `device_id` is account-linked to for a fresh list,
+    /// after a change to its sessions committed (ADR-097): each list says
+    /// when the link lapses, which a new, rotated or revoked session moves.
+    async fn relist_account_links_of(&self, device_id: Uuid) -> Result<()> {
+        let machines: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT machine_id FROM machine_devices WHERE device_id = $1 AND origin = 'account'",
+        )
+        .bind(device_id)
+        .fetch_all(&self.pool)
+        .await?;
+        self.relinked.mark(machines);
+        Ok(())
     }
 
     /// Lists the live client devices paired with a machine.
@@ -2277,6 +2301,8 @@ impl Store {
         let relinked = reconcile_account_links_in(&mut tx, user_id).await?;
         tx.commit().await?;
         self.relinked.mark(relinked);
+        // A new session can move the expiry the daemons were told.
+        self.relist_account_links_of(device_id).await?;
         let access_token = issue_access_token(
             keystore,
             &user_id.to_string(),
@@ -2419,8 +2445,10 @@ impl Store {
                 .await?;
                 tx.commit().await?;
                 // The family may have been the device's last live session:
-                // its account links go, and their daemons are told.
+                // its account links go, and their daemons are told. If
+                // another session keeps them, their expiry may move.
                 self.reconcile_account_links(current.user_id).await?;
+                self.relist_account_links_of(current.device_id).await?;
                 return Err(AppError::unauthorized(
                     "refresh_reused",
                     "refresh token reuse revoked the session family",
@@ -2477,6 +2505,9 @@ impl Store {
             config.session_ttl_secs,
         )?;
         tx.commit().await?;
+        // The rotated session lasts longer: the daemons this device reaches
+        // through its account are told the later expiry.
+        self.relist_account_links_of(successor.device_id).await?;
         Ok(IssuedSession {
             tokens: ConnectSessionTokens {
                 access_token,
@@ -2492,17 +2523,19 @@ impl Store {
     /// the device's account links go and their daemons are told (ADR-097);
     /// pairing links stay.
     pub async fn revoke_family(&self, family_id: Uuid, reason: &str) -> Result<()> {
-        let users: Vec<Uuid> = sqlx::query_scalar(
+        let revoked: Vec<(Uuid, Uuid)> = sqlx::query_as(
             "UPDATE sessions SET revoked_at = now(), revoke_reason = $2
              WHERE family_id = $1 AND revoked_at IS NULL
-             RETURNING user_id",
+             RETURNING user_id, device_id",
         )
         .bind(family_id)
         .bind(reason)
         .fetch_all(&self.pool)
         .await?;
-        if let Some(user_id) = users.first() {
+        if let Some((user_id, device_id)) = revoked.first() {
             self.reconcile_account_links(*user_id).await?;
+            // Another session may keep the links, with an earlier expiry.
+            self.relist_account_links_of(*device_id).await?;
         }
         Ok(())
     }

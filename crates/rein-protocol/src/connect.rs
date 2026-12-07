@@ -494,6 +494,15 @@ pub struct ConnectDevice {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(as = "Option<bool>", optional)]
     pub account_trusted: bool,
+    /// When the account link stops vouching for the device unless
+    /// rein-connect lists it again (ADR-097): the latest expiry among the
+    /// device's live sessions. Set only on account links. A daemon treats the
+    /// link as void after it, on its own clock, whether or not it hears from
+    /// the relay. Absent from older relays and on pairings, which do not
+    /// lapse this way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub link_expires_at: Option<DateTime<Utc>>,
 }
 
 /// A user account.
@@ -1345,15 +1354,22 @@ mod tests {
         }))
         .expect("an older device record still parses");
         assert!(!device.account_trusted);
+        assert_eq!(device.link_expires_at, None, "no expiry: as before");
         let json = serde_json::to_value(&device).unwrap();
         assert!(json.get("account_trusted").is_none(), "{json}");
+        assert!(json.get("link_expires_at").is_none(), "{json}");
 
+        let expires = chrono::Utc.with_ymd_and_hms(2027, 1, 6, 0, 0, 0).unwrap();
         let trusted = ConnectDevice {
             account_trusted: true,
+            link_expires_at: Some(expires),
             ..device
         };
         let json = serde_json::to_value(&trusted).unwrap();
         assert_eq!(json["account_trusted"], true);
+        assert_eq!(json["link_expires_at"], "2027-01-06T00:00:00Z");
+        let back: ConnectDevice = serde_json::from_value(json).unwrap();
+        assert_eq!(back.link_expires_at, Some(expires));
     }
 
     #[test]

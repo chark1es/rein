@@ -6973,3 +6973,108 @@ async fn a_list_read_before_a_revocation_never_arrives_after_it() {
     );
     let _ = stop.send(());
 }
+
+// ---------------------------------------------------------------------------
+// An account link says when it lapses (ADR-097)
+// ---------------------------------------------------------------------------
+
+/// The latest expiry among a device's live sessions.
+async fn session_expiry(state: &AppState, device_id: Uuid) -> chrono::DateTime<Utc> {
+    sqlx::query_scalar(
+        "SELECT max(expires_at) FROM sessions
+         WHERE device_id = $1 AND revoked_at IS NULL AND expires_at > now()",
+    )
+    .bind(device_id)
+    .fetch_one(state.store.pool())
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn an_account_link_carries_its_sessions_expiry_and_a_rotation_moves_it() {
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let daemon =
+        actor_with_subject(&state, ConnectDeviceKind::Daemon, Some("lapsing"), &subject).await;
+    let machine_id = daemon.device.machine_id.expect("daemon machine");
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let (base, _server) = serve_relay(&state, async {
+        let _ = stopped.await;
+    })
+    .await;
+    let mut socket = greeting_socket(&base, &daemon, CURRENT_DAEMON).await;
+    account_links_recorded(&state, machine_id).await;
+    let phone = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+    let phone_id = phone.device.id.to_string();
+    let listed = |devices: &[rein_protocol::ConnectDevice]| {
+        devices
+            .iter()
+            .find(|device| device.id == phone_id)
+            .and_then(|device| device.link_expires_at)
+    };
+
+    // The phone's session runs out in an hour: the daemon is told so.
+    sqlx::query("UPDATE sessions SET expires_at = now() + interval '1 hour' WHERE device_id = $1")
+        .bind(phone.device.id)
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+    let soon = session_expiry(&state, phone.device.id).await;
+    rein_connect::api::resync_machine(&state.store, &state.relay, machine_id).await;
+    let devices = snapshot_where(&mut socket, |devices| listed(devices) == Some(soon)).await;
+    let device = devices.iter().find(|device| device.id == phone_id).unwrap();
+    assert!(device.account_trusted);
+
+    // A refresh rotates the session to a later expiry; the relay lists the
+    // device again by itself, with the later time.
+    let (status, body) = send(
+        &state,
+        request(
+            Method::POST,
+            "/v1/auth/refresh",
+            None,
+            Some(serde_json::json!({"refresh_token": phone.refresh})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let later = session_expiry(&state, phone.device.id).await;
+    assert!(later > soon + chrono::TimeDelta::days(1), "{soon} {later}");
+    snapshot_where(&mut socket, |devices| listed(devices) == Some(later)).await;
+
+    // A pairing never lapses this way: no expiry on it.
+    let (status, created) = send(
+        &state,
+        request(
+            Method::POST,
+            "/v1/pairings",
+            Some(&daemon),
+            Some(serde_json::json!({"machine_id": machine_id.to_string()})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let (status, claimed) = send(
+        &state,
+        request(
+            Method::POST,
+            "/v1/pairings/claim-code",
+            Some(&phone),
+            Some(claim_code_body(
+                created["short_code"].as_str().unwrap(),
+                &phone,
+            )),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{claimed}");
+    let devices = snapshot_where(&mut socket, |devices| {
+        devices
+            .iter()
+            .any(|device| device.id == phone_id && !device.account_trusted)
+    })
+    .await;
+    assert_eq!(listed(&devices), None);
+    let _ = stop.send(());
+}

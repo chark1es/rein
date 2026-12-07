@@ -94,6 +94,43 @@ pub struct Entry {
     /// the grant waits for the host's confirmation like any new pairing.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub account: bool,
+    /// When an account grant stops being in effect unless rein-connect lists
+    /// the device again (ADR-097): the latest expiry of the device's live
+    /// sessions, as the relay reported it. Checked on every request, on this
+    /// daemon's clock with [`LINK_EXPIRY_SKEW`] to spare. `None` for every
+    /// other grant, and from relays that do not report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// How far this daemon's clock may run ahead of rein-connect's before an
+/// account grant that is still live there counts as lapsed here.
+pub const LINK_EXPIRY_SKEW: chrono::TimeDelta = chrono::TimeDelta::seconds(60);
+
+/// A clock for the registry; see [`DeviceRegistry::set_clock`].
+pub type Clock = std::sync::Arc<dyn Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync>;
+
+/// The registry's clock: the system's unless one was set.
+#[derive(Default)]
+struct ClockCell(RwLock<Option<Clock>>);
+
+impl std::fmt::Debug for ClockCell {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Clock")
+    }
+}
+
+impl ClockCell {
+    fn now(&self) -> chrono::DateTime<chrono::Utc> {
+        match &*self
+            .0
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        {
+            Some(clock) => clock(),
+            None => chrono::Utc::now(),
+        }
+    }
 }
 
 /// A direct pairing held next to a connect grant; see [`Entry::direct`].
@@ -111,32 +148,50 @@ impl Entry {
         hex::decode(&self.key).ok()?.as_slice().try_into().ok()
     }
 
-    /// Whether this entry's own grant is in effect: confirmed by the host and
-    /// verified by this run's source.
-    fn grant_live(&self) -> bool {
-        !self.pending && self.verified
+    /// Whether this entry's own grant is in effect at `now`: confirmed by the
+    /// host, verified by this run's source and, for an account grant, not
+    /// past its expiry.
+    fn grant_live(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
+        !self.pending && self.verified && !self.lapsed(now)
     }
 
-    fn admits(&self) -> bool {
-        self.grant_live() || self.direct.is_some()
+    /// Whether this entry's account grant has lapsed at `now`.
+    fn lapsed(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
+        self.expires_at
+            .is_some_and(|expires| now > expires + LINK_EXPIRY_SKEW)
     }
 
-    /// The scopes in effect: the union of the live grants.
-    fn effective_scopes(&self) -> Vec<PairScope> {
+    fn admits(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
+        self.grant_live(now) || self.direct.is_some()
+    }
+
+    /// The scopes in effect at `now`: the union of the live grants.
+    fn effective_scopes(&self, now: chrono::DateTime<chrono::Utc>) -> Vec<PairScope> {
         let Some(direct) = &self.direct else {
             return self.scopes.clone();
         };
         let mut scopes = direct.scopes.clone();
-        if self.grant_live() {
+        if self.grant_live(now) {
             scopes.extend(self.scopes.iter().copied());
         }
         PairScope::normalize(scopes)
     }
 
+    /// What this entry authorises at `now`, if anything.
+    fn authorization(&self, now: chrono::DateTime<chrono::Utc>) -> Option<Authorization> {
+        self.admits(now).then(|| Authorization {
+            role: self.role,
+            scopes: self.effective_scopes(now),
+            device_id: self.device_id.clone(),
+            provenance: self.effective_provenance(now),
+            machine: self.machine.clone().map(HostId::new),
+        })
+    }
+
     /// The grant `authorization` reports: the connect grant while it is live,
     /// otherwise the direct pairing the key also holds.
-    fn effective_provenance(&self) -> Provenance {
-        if self.direct.is_some() && !self.grant_live() {
+    fn effective_provenance(&self, now: chrono::DateTime<chrono::Utc>) -> Provenance {
+        if self.direct.is_some() && !self.grant_live(now) {
             Provenance::Direct
         } else {
             self.provenance
@@ -164,6 +219,7 @@ impl Entry {
                 verified: true,
                 direct: None,
                 account: false,
+                expires_at: None,
             },
             None => self.clone(),
         }
@@ -187,6 +243,7 @@ impl Entry {
                     verified: true,
                     direct: None,
                     account: false,
+                    expires_at: None,
                 };
                 true
             }
@@ -243,6 +300,8 @@ pub struct ConnectEntry {
     /// rein-connect vouches for the device through the account (ADR-097):
     /// it is admitted at once, with no code comparison.
     pub account_trusted: bool,
+    /// When that account grant lapses; see [`Entry::expires_at`].
+    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// How a connect grant being written stands.
@@ -250,8 +309,9 @@ pub struct ConnectEntry {
 enum ConnectGrant {
     /// Admitted: the host confirmed it, or the caller decided.
     Confirmed,
-    /// Admitted because rein-connect vouches for it through the account.
-    Account,
+    /// Admitted because rein-connect vouches for it through the account,
+    /// until the expiry it gave, if any.
+    Account(Option<chrono::DateTime<chrono::Utc>>),
     /// Announced by the relay as a pairing: waits for the host unless it
     /// was already confirmed.
     Announced,
@@ -266,6 +326,11 @@ pub struct DeviceRegistry {
     pending_direct: Mutex<Option<Vec<PairScope>>>,
     /// Typed-code pairings waiting for a human to compare the SAS.
     confirmations: Mutex<Vec<PairingConfirmation>>,
+    /// The clock account grants expire on.
+    clock: ClockCell,
+    /// Fired when the earliest account-grant expiry may have moved (a list
+    /// from rein-connect, a new clock), so the expiry timer looks again.
+    expiry_changed: tokio::sync::Notify,
     /// Fired when the relay reports that the account's machines or devices may
     /// have changed (snapshot, presence, pairing, revocation), so the peer
     /// directory refreshes on a push instead of polling connect.
@@ -320,6 +385,8 @@ impl DeviceRegistry {
             path: Some(path),
             pending_direct: Mutex::new(None),
             confirmations: Mutex::new(Vec::new()),
+            clock: ClockCell::default(),
+            expiry_changed: tokio::sync::Notify::new(),
             topology: tokio::sync::Notify::new(),
             owner: Mutex::new(None),
             #[cfg(test)]
@@ -469,13 +536,24 @@ impl DeviceRegistry {
     /// Registers a device rein-connect vouches for through the account
     /// (ADR-097): admitted at once, with no code comparison, and marked as
     /// held through the account rather than confirmed on the host.
+    ///
+    /// `expires_at` is when the account stops vouching for it unless
+    /// rein-connect lists it again; `None` (an older relay) never lapses.
     pub fn insert_account(
         &self,
         device_id: impl Into<String>,
         key: [u8; KEY_LEN],
         scopes: Vec<PairScope>,
+        expires_at: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<(), PersistError> {
-        self.upsert_connect(device_id.into(), key, scopes, ConnectGrant::Account)
+        let persisted = self.upsert_connect(
+            device_id.into(),
+            key,
+            scopes,
+            ConnectGrant::Account(expires_at),
+        );
+        self.expiry_changed.notify_one();
+        persisted
     }
 
     /// Registers a relay-announced device that is not admitted yet.
@@ -514,11 +592,14 @@ impl DeviceRegistry {
         scopes: Vec<PairScope>,
         grant: ConnectGrant,
     ) -> Result<(), PersistError> {
-        let account = grant == ConnectGrant::Account;
+        let (account, expires_at) = match grant {
+            ConnectGrant::Account(expires_at) => (true, expires_at),
+            ConnectGrant::Confirmed | ConnectGrant::Announced => (false, None),
+        };
         // `Some` for an explicit decision; `None` keeps an existing one (a
         // new entry stays pending).
         let pending = match grant {
-            ConnectGrant::Confirmed | ConnectGrant::Account => Some(false),
+            ConnectGrant::Confirmed | ConnectGrant::Account(_) => Some(false),
             ConnectGrant::Announced => None,
         };
         let scopes = PairScope::normalize(scopes);
@@ -534,6 +615,7 @@ impl DeviceRegistry {
             verified: true,
             direct: None,
             account,
+            expires_at,
         };
         let ((), persisted) = self.mutate(true, |entries| {
             // A peer daemon key is never silently re-roled into a client: MCP
@@ -574,6 +656,7 @@ impl DeviceRegistry {
                     existing.pending = pending.unwrap_or(true);
                     existing.verified = true;
                     existing.account = account;
+                    existing.expires_at = expires_at;
                 }
                 Some(existing) => {
                     // A snapshot refreshes the requested scopes but keeps a
@@ -589,6 +672,7 @@ impl DeviceRegistry {
                     existing.pending = pending.unwrap_or(existing.pending || unconfirmed);
                     existing.verified = true;
                     existing.account = account;
+                    existing.expires_at = expires_at;
                 }
                 None => {
                     entries.insert(key, entry);
@@ -621,6 +705,7 @@ impl DeviceRegistry {
             verified: true,
             direct: None,
             account: false,
+            expires_at: None,
         };
         let ((), persisted) = self.mutate(true, |entries| match entries.get_mut(&key) {
             Some(existing)
@@ -655,6 +740,7 @@ impl DeviceRegistry {
             verified: true,
             direct: None,
             account: false,
+            expires_at: None,
         };
         let ((), persisted) = self.mutate(true, |entries| {
             entries.insert(key, entry);
@@ -810,16 +896,94 @@ impl DeviceRegistry {
     /// waiting for the host to confirm its pairing, or has not been confirmed
     /// by this run's authoritative connect or peer source.
     pub fn authorization(&self, key: &[u8; KEY_LEN]) -> Option<Authorization> {
+        let now = self.now();
         self.read()
             .get(key)
-            .filter(|entry| entry.admits())
-            .map(|entry| Authorization {
-                role: entry.role,
-                scopes: entry.effective_scopes(),
-                device_id: entry.device_id.clone(),
-                provenance: entry.effective_provenance(),
-                machine: entry.machine.clone().map(HostId::new),
+            .and_then(|entry| entry.authorization(now))
+    }
+
+    /// The registry's time: the system clock unless [`Self::set_clock`] gave
+    /// it another.
+    pub fn now(&self) -> chrono::DateTime<chrono::Utc> {
+        self.clock.now()
+    }
+
+    /// Makes account grants expire on `clock` rather than the system clock
+    /// (tests that hold time still, tools that replay). The expiry timer
+    /// looks again at once.
+    pub fn set_clock(&self, clock: Clock) {
+        *self
+            .clock
+            .0
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(clock);
+        self.expiry_changed.notify_one();
+    }
+
+    /// Fires when the earliest account-grant expiry may have moved; see
+    /// [`super::run_grant_expiry`].
+    pub fn expiry_changed(&self) -> &tokio::sync::Notify {
+        &self.expiry_changed
+    }
+
+    /// When the next account grant lapses (its expiry plus
+    /// [`LINK_EXPIRY_SKEW`]), on [`Self::now`]'s clock. A grant that already
+    /// lapsed but was not dropped yet gives a time in the past.
+    pub fn next_expiry(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.read()
+            .values()
+            .filter(|entry| entry.provenance == Provenance::Connect && !entry.pending)
+            .filter_map(|entry| entry.expires_at)
+            .min()
+            .map(|expires| expires + LINK_EXPIRY_SKEW)
+    }
+
+    /// Drops every account grant that lapsed (ADR-097), persisted. A key that
+    /// also holds a direct pairing keeps it. Returns what the keys could do
+    /// just before their grant lapsed, for [`super::settle_grants`]: their
+    /// sessions end unless what is left still allows all of it.
+    pub fn expire_grants(&self) -> super::GrantsBefore {
+        let now = self.now();
+        let lapsed: super::GrantsBefore = self
+            .read()
+            .iter()
+            .filter(|(_, entry)| {
+                entry.provenance == Provenance::Connect
+                    && entry.role == Role::Client
+                    && !entry.pending
+                    && entry.lapsed(now)
             })
+            .map(|(key, entry)| {
+                // Just before it lapsed, the grant was still in effect.
+                let lived = entry.expires_at.unwrap_or(now);
+                (*key, entry.authorization(lived).map(|grant| grant.scopes))
+            })
+            .collect();
+        if lapsed.is_empty() {
+            return lapsed;
+        }
+        let (gone, persisted) = self.mutate(false, |entries| {
+            let mut gone = Vec::new();
+            for (key, _) in &lapsed {
+                // Checked again under the write lock: a list may have just
+                // renewed it.
+                if !entries.get(key).is_some_and(|entry| entry.lapsed(now)) {
+                    continue;
+                }
+                let kept = entries.get_mut(key).is_some_and(Entry::drop_connect_grant);
+                if !kept && entries.remove(key).is_some() {
+                    gone.push(*key);
+                }
+            }
+            gone
+        });
+        if let Err(error) = persisted {
+            if !gone.is_empty() {
+                self.remember_revocations(&gone);
+            }
+            tracing::warn!(%error, "dropping lapsed account devices could not be saved");
+        }
+        lapsed
     }
 
     /// What `keys` can do right now, to hand to
@@ -914,7 +1078,7 @@ impl DeviceRegistry {
     pub fn device_for_key(&self, key: &[u8; KEY_LEN]) -> Option<String> {
         self.read()
             .get(key)
-            .filter(|entry| entry.admits())
+            .filter(|entry| entry.admits(self.now()))
             .and_then(|entry| entry.device_id.clone())
     }
 
@@ -1020,7 +1184,12 @@ impl DeviceRegistry {
             // device the host has not confirmed, unless rein-connect vouches
             // for it through the account (ADR-097).
             let written = if device.account_trusted {
-                self.insert_account(device.device_id.clone(), device.key, device.scopes.clone())
+                self.insert_account(
+                    device.device_id.clone(),
+                    device.key,
+                    device.scopes.clone(),
+                    device.expires_at,
+                )
             } else {
                 self.provision_scoped(device.device_id.clone(), device.key, device.scopes.clone())
             };
@@ -1088,16 +1257,18 @@ impl DeviceRegistry {
     /// A pending relay device and an unverified connect entry are deliberately
     /// absent.
     pub fn admitted_keys(&self) -> Vec<[u8; KEY_LEN]> {
+        let now = self.now();
         self.read()
             .iter()
-            .filter(|(_, entry)| entry.admits())
+            .filter(|(_, entry)| entry.admits(now))
             .map(|(key, _)| *key)
             .collect()
     }
 
     /// Whether `key` may be admitted to the transport right now.
     pub fn is_admitted(&self, key: &[u8; KEY_LEN]) -> bool {
-        self.read().get(key).is_some_and(Entry::admits)
+        let now = self.now();
+        self.read().get(key).is_some_and(|entry| entry.admits(now))
     }
 
     /// Whether `key` is registered but still waiting for the host to confirm
@@ -1246,6 +1417,7 @@ mod tests {
                     key: [n; KEY_LEN],
                     scopes: PairScope::DEFAULT.to_vec(),
                     account_trusted: true,
+                    expires_at: None,
                 })
                 .collect()
         };
@@ -1281,6 +1453,7 @@ mod tests {
             key,
             scopes: PairScope::DEFAULT.to_vec(),
             account_trusted: true,
+            expires_at: None,
         };
         let devices = open_registry(&path);
         // Paired over the LAN for viewing only.
@@ -1417,6 +1590,7 @@ mod tests {
             key: [1u8; KEY_LEN],
             scopes: vec![PairScope::View, PairScope::Approve],
             account_trusted: false,
+            expires_at: None,
         }]);
         persisted.expect("persist");
         assert!(removed.is_empty());

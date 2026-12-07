@@ -3068,6 +3068,7 @@ fn account_device(id: &str, identity: &DeviceIdentity) -> rein_protocol::Connect
         revoked_at: None,
         scopes: PairScope::DEFAULT.to_vec(),
         account_trusted: true,
+        link_expires_at: None,
     }
 }
 
@@ -3149,5 +3150,85 @@ async fn signing_the_account_out_restarts_a_session_its_pairing_narrows() {
         .expect("view is left");
     assert_eq!(devices.scopes_for_key(&key), Some(vec![PairScope::View]));
     again.close().await;
+    daemon.stop().await;
+}
+
+/// An account link lapses mid-connection, on the computer's own clock: the
+/// session's next request is refused at once, and the daemon's expiry timer
+/// ends the session. A phone whose LAN pairing covers what it could do keeps
+/// its session on the same kind of key.
+#[tokio::test]
+async fn a_lapsed_account_link_ends_its_session_and_a_lan_pairing_stays() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    let phone = device_identity();
+    let phone_key = phone.public().noise_public;
+    let both = device_identity();
+    let both_key = both.public().noise_public;
+    let service = Arc::new(secure(SecureOptions::new(device_identity())));
+    let devices = Arc::new(DeviceRegistry::in_memory());
+    let start = chrono::Utc::now();
+    let offset = Arc::new(AtomicI64::new(0));
+    let held = {
+        let offset = Arc::clone(&offset);
+        move || start + chrono::TimeDelta::seconds(offset.load(Ordering::SeqCst))
+    };
+    devices.set_clock(Arc::new(held.clone()));
+    devices
+        .insert_direct(both_key, PairScope::DEFAULT.to_vec())
+        .expect("persist");
+    service.allow(both_key);
+    let daemon = boot_with(Arc::clone(&service), Arc::clone(&devices)).await;
+    let expires = Some(start + chrono::TimeDelta::minutes(10));
+    rein_daemon::remote::apply_connect_snapshot(
+        &service,
+        &devices,
+        &[
+            rein_protocol::ConnectDevice {
+                link_expires_at: expires,
+                ..account_device("phone", &phone)
+            },
+            rein_protocol::ConnectDevice {
+                link_expires_at: expires,
+                ..account_device("both", &both)
+            },
+        ],
+    );
+    let mut on_account = SecureClient::connect_in(&daemon, phone, None, 51).await;
+    on_account.hello().await;
+    let mut on_lan = SecureClient::connect_in(&daemon, both, None, 52).await;
+    on_lan.hello().await;
+    assert_eq!(service.session_count(), 2);
+
+    // The link lapses while the session is open: its next request is
+    // refused, before the timer has done anything.
+    offset.store(12 * 60, Ordering::SeqCst);
+    let refused = on_account
+        .request(ClientRequest::ListHosts)
+        .await
+        .expect_err("a lapsed link is refused");
+    assert_eq!(refused.code, ProtoErrorCode::Forbidden);
+
+    // The clock is set again (as after a wall-clock jump); the timer wakes
+    // and ends the session. The LAN-paired one stays up.
+    devices.set_clock(Arc::new(held));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while service.session_count() != 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the daemon ended the lapsed session");
+    assert!(!service.is_allowed(&phone_key));
+    assert!(
+        devices.key_for_device("phone").is_none(),
+        "the lapsed grant left"
+    );
+    assert!(service.is_allowed(&both_key));
+    on_lan
+        .request(ClientRequest::ListHosts)
+        .await
+        .expect("the LAN pairing still serves the same session");
+    on_account.close().await;
+    on_lan.close().await;
     daemon.stop().await;
 }

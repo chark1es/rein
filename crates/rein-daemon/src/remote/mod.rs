@@ -29,7 +29,10 @@ pub use credentials::{Credentials, SessionIdentity};
 pub use network::{advertised_addresses, local_ipv4};
 pub use pairing::{DirectPairingFile, render_qr};
 pub use peer_relay::PeerRelayConnector;
-pub use registry::{Authorization, ConnectEntry, DeviceRegistry, DirectGrant, Provenance, Role};
+pub use registry::{
+    Authorization, Clock, ConnectEntry, DeviceRegistry, DirectGrant, LINK_EXPIRY_SKEW, Provenance,
+    Role,
+};
 pub use relay::{RelayDialer, apply_snapshot as apply_connect_snapshot, run_relay};
 pub use sign_in::{ConnectSignIn, SignInRequest};
 pub use tailscale::TailscaleMode;
@@ -79,6 +82,55 @@ pub fn settle_grants(
                 }
             }
         }
+    }
+}
+
+/// How long the expiry timer sleeps at most. It re-reads the clock at least
+/// this often, so a wall-clock jump (a laptop waking from sleep) is noticed
+/// within it.
+const EXPIRY_TICK: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Drops the account grants that lapsed and settles their keys' sessions
+/// (ADR-097): a key whose only grant lapsed leaves the transport and its
+/// sessions end; one whose direct pairing still covers what it could do
+/// keeps them. [`run_grant_expiry`] calls it when the earliest expiry comes.
+pub fn expire_account_grants(
+    service: &rein_transport::server::SecureService,
+    devices: &DeviceRegistry,
+) {
+    let lapsed = devices.expire_grants();
+    if lapsed.is_empty() {
+        return;
+    }
+    tracing::info!(
+        devices = lapsed.len(),
+        "a signed-out device's account link lapsed; it can no longer reach this computer"
+    );
+    settle_grants(service, devices, lapsed);
+}
+
+/// Ends account grants when they lapse, for as long as the daemon runs.
+///
+/// Each request already checks a grant's expiry; this ends the live sessions
+/// too, at the earliest expiry, without waiting for rein-connect (whose own
+/// clean-up a self-hosted relay may run rarely or never). It wakes at that
+/// time, when a new list moves it, and at least every [`EXPIRY_TICK`].
+pub async fn run_grant_expiry(
+    service: std::sync::Arc<rein_transport::server::SecureService>,
+    devices: std::sync::Arc<DeviceRegistry>,
+) {
+    loop {
+        let wait = devices.next_expiry().map_or(EXPIRY_TICK, |at| {
+            (at - devices.now())
+                .to_std()
+                .unwrap_or_default()
+                .min(EXPIRY_TICK)
+        });
+        tokio::select! {
+            () = tokio::time::sleep(wait) => {}
+            () = devices.expiry_changed().notified() => {}
+        }
+        expire_account_grants(&service, &devices);
     }
 }
 
@@ -525,6 +577,7 @@ mod tests {
             key: [2u8; KEY_LEN],
             scopes: vec![PairScope::View, PairScope::Approve],
             account_trusted: false,
+            expires_at: None,
         }]);
         persisted.expect("persist");
         assert_eq!(removed, vec![[1u8; KEY_LEN]]);
@@ -545,5 +598,153 @@ mod tests {
         assert!(secure.label().starts_with("secure:"));
         let relay = SessionOrigin::relay(Some("device-1".into()), None);
         assert_eq!(relay.label(), "relay:device-1");
+    }
+
+    /// A clock the test moves by hand, starting now.
+    fn held_clock(
+        devices: &DeviceRegistry,
+    ) -> (
+        chrono::DateTime<chrono::Utc>,
+        std::sync::Arc<std::sync::atomic::AtomicI64>,
+    ) {
+        let start = chrono::Utc::now();
+        let offset = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0));
+        devices.set_clock(std::sync::Arc::new({
+            let offset = std::sync::Arc::clone(&offset);
+            move || {
+                start + chrono::TimeDelta::seconds(offset.load(std::sync::atomic::Ordering::SeqCst))
+            }
+        }));
+        (start, offset)
+    }
+
+    fn account_entry(
+        id: &str,
+        key: [u8; KEY_LEN],
+        expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> ConnectEntry {
+        ConnectEntry {
+            device_id: id.into(),
+            key,
+            scopes: PairScope::DEFAULT.to_vec(),
+            account_trusted: true,
+            expires_at,
+        }
+    }
+
+    fn may(devices: &DeviceRegistry, key: [u8; KEY_LEN], scope: PairScope) -> bool {
+        authorize_scope(devices, &SessionOrigin::secure(key), scope).is_ok()
+    }
+
+    /// An account link lapses on the daemon's own clock, whatever rein-connect
+    /// does: requests are refused the moment it lapses, and the timer drops
+    /// the key and ends its sessions at the earliest expiry. A direct pairing
+    /// on the same key stays.
+    #[tokio::test(start_paused = true)]
+    async fn an_account_grant_lapses_on_the_daemons_clock() {
+        use std::sync::atomic::Ordering;
+        let service = std::sync::Arc::new(rein_transport::server::SecureService::new(
+            rein_transport::server::SecureOptions::new(
+                rein_transport::keys::DeviceIdentity::generate().unwrap(),
+            ),
+        ));
+        let devices = std::sync::Arc::new(DeviceRegistry::in_memory());
+        let (start, offset) = held_clock(&devices);
+        let phone = [31u8; KEY_LEN];
+        let both = [32u8; KEY_LEN];
+        devices
+            .insert_direct(both, vec![PairScope::View])
+            .expect("persist");
+        let expires = start + chrono::TimeDelta::minutes(10);
+        let (_, persisted) = devices.reconcile_connect(&[
+            account_entry("phone", phone, Some(expires)),
+            account_entry("both", both, Some(expires)),
+        ]);
+        persisted.expect("persist");
+        service.allow(phone);
+        service.allow(both);
+        assert_eq!(devices.next_expiry(), Some(expires + LINK_EXPIRY_SKEW));
+        let timer = tokio::spawn(run_grant_expiry(
+            std::sync::Arc::clone(&service),
+            std::sync::Arc::clone(&devices),
+        ));
+        tokio::task::yield_now().await;
+        assert!(may(&devices, phone, PairScope::Terminal));
+
+        // Within the skew allowance it still holds.
+        offset.store(10 * 60 + 59, Ordering::SeqCst);
+        assert!(may(&devices, phone, PairScope::Terminal));
+
+        // Past it, the very next request is refused, before any timer runs.
+        offset.store(11 * 60 + 1, Ordering::SeqCst);
+        assert!(!may(&devices, phone, PairScope::View));
+        assert!(may(&devices, both, PairScope::View), "the direct pairing");
+        assert!(!may(&devices, both, PairScope::Terminal));
+
+        // The timer wakes within its tick and drops the lapsed grants.
+        tokio::time::sleep(EXPIRY_TICK + std::time::Duration::from_secs(1)).await;
+        assert!(devices.authorization(&phone).is_none());
+        assert!(!service.is_allowed(&phone), "its sessions ended");
+        assert!(service.is_allowed(&both), "the direct pairing admits it");
+        assert_eq!(devices.scopes_for_key(&both), Some(vec![PairScope::View]));
+        assert_eq!(devices.direct_devices().len(), 1);
+        assert_eq!(devices.next_expiry(), None);
+        timer.abort();
+    }
+
+    /// A list from rein-connect that renews the expiry (a session rotated)
+    /// keeps the link, and wakes the timer early when it brings the expiry
+    /// closer. An older relay sends no expiry: its links never lapse here.
+    #[tokio::test(start_paused = true)]
+    async fn a_renewed_expiry_keeps_the_link_and_an_older_relay_never_lapses() {
+        use std::sync::atomic::Ordering;
+        let service = std::sync::Arc::new(rein_transport::server::SecureService::new(
+            rein_transport::server::SecureOptions::new(
+                rein_transport::keys::DeviceIdentity::generate().unwrap(),
+            ),
+        ));
+        let devices = std::sync::Arc::new(DeviceRegistry::in_memory());
+        let (start, offset) = held_clock(&devices);
+        let phone = [33u8; KEY_LEN];
+        let older = [34u8; KEY_LEN];
+        let list = |expires| {
+            devices
+                .reconcile_connect(&[
+                    account_entry("phone", phone, Some(expires)),
+                    account_entry("older", older, None),
+                ])
+                .1
+                .expect("persist");
+            service.allow(phone);
+            service.allow(older);
+        };
+        list(start + chrono::TimeDelta::days(30));
+        let timer = tokio::spawn(run_grant_expiry(
+            std::sync::Arc::clone(&service),
+            std::sync::Arc::clone(&devices),
+        ));
+
+        // Renewed before it lapses: still in effect afterwards.
+        offset.store(29 * 24 * 3600, Ordering::SeqCst);
+        list(start + chrono::TimeDelta::days(60));
+        offset.store(31 * 24 * 3600, Ordering::SeqCst);
+        tokio::time::sleep(EXPIRY_TICK * 2).await;
+        assert!(may(&devices, phone, PairScope::Terminal));
+        assert!(service.is_allowed(&phone));
+
+        // A list that brings the expiry to just past now wakes the timer
+        // without waiting for its tick.
+        let now = start + chrono::TimeDelta::seconds(offset.load(Ordering::SeqCst));
+        list(now - LINK_EXPIRY_SKEW - chrono::TimeDelta::seconds(1));
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        assert!(!service.is_allowed(&phone));
+        assert!(devices.authorization(&phone).is_none());
+
+        // The older relay's link: years later, still in effect.
+        offset.store(5 * 365 * 24 * 3600, Ordering::SeqCst);
+        tokio::time::sleep(EXPIRY_TICK * 2).await;
+        assert!(may(&devices, older, PairScope::Terminal));
+        assert!(service.is_allowed(&older));
+        timer.abort();
     }
 }

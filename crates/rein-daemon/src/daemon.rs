@@ -1426,6 +1426,10 @@ impl Daemon {
                 Arc::clone(&devices),
                 Arc::clone(&self.hosts),
             )));
+            remote_tasks.push(tokio::spawn(crate::remote::run_grant_expiry(
+                Arc::clone(service),
+                Arc::clone(&devices),
+            )));
             remote_tasks.push(tokio::spawn(crate::remote::run_relay(
                 state.clone(),
                 Arc::clone(service),

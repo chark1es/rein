@@ -168,6 +168,7 @@ mod tests {
             revoked_at: revoked.then(chrono::Utc::now),
             scopes: Vec::new(),
             account_trusted: false,
+            link_expires_at: None,
         }
     }
 
