@@ -92,10 +92,38 @@ describe("connection status model (ADR-092)", () => {
         snapshot: snapshot({ error: clientProto("internal", "relayError") }),
       }),
     ).toMatchObject({ reason: "relay_unavailable" });
-    // Online by presence: the relay works, the path to the computer does not.
-    expect(diagnose({ remote: remote({ relayReachable: false, hostOnline: true }) })).toMatchObject(
-      { reason: "host_unreachable", hop: "host" },
-    );
+    // Online by presence and rein-connect answering: the relay works, the
+    // path to the computer does not.
+    expect(
+      diagnose({
+        remote: remote({ relayReachable: true, hostOnline: true }),
+        snapshot: snapshot({ error: clientProto("internal", "noAnswer") }),
+      }),
+    ).toMatchObject({ reason: "host_unreachable", hop: "host" });
+  });
+
+  it("lets current route failures beat cached presence, and marks stale hops unchecked", () => {
+    // The last machine read failed: its "offline" is from before the outage.
+    const stale = diagnose({ remote: remote({ hostOnline: false, relayReachable: false }) });
+    expect(stale).toMatchObject({ reason: "relay_unavailable", hop: "relay", offlineSince: null });
+    expect(stale?.hops).toEqual([
+      { hop: "device", result: "ok" },
+      { hop: "relay", result: "failed" },
+      { hop: "host", result: "unchecked" },
+    ]);
+    // The transport reports the relay unreachable now; cached "online" or
+    // "offline" does not move the blame to the computer.
+    const typedNow = snapshot({
+      error: {
+        ...clientProto("internal", "noAnswer"),
+        client: { kind: "relayUnreachable", params: { reason: "network" } },
+      } as ConnectionSnapshot["error"],
+    });
+    for (const hostOnline of [true, false]) {
+      expect(
+        diagnose({ remote: remote({ hostOnline, relayReachable: true }), snapshot: typedNow }),
+      ).toMatchObject({ reason: "relay_unavailable" });
+    }
   });
 
   it("reads the transport's typed relay failures (ADR-091)", () => {

@@ -123,6 +123,14 @@ function errorReason(error: ProtoError | null): string | null {
 }
 
 /**
+ * Whether rein-connect's presence answer can be trusted now: not when the
+ * last read of it got no answer (the presence is from before that).
+ */
+function presenceIsCurrent(remote: RemoteConnectionFacts | null): boolean {
+  return remote !== null && remote.relayReachable !== false;
+}
+
+/**
  * Whether rein-connect is restarting (ADR-089): the relay closed with 1012 or
  * `relay_restarting`, the transport closed with kind `relayRestarting`, or a
  * transport that keeps its session reports `degraded` with that detail while
@@ -169,21 +177,23 @@ function locate(input: ConnectionInput): { reason: ConnectionReason; hop: Connec
   }
 
   if (mentionsRestart(snapshot)) return { reason: "relay_restarting", hop: "relay" };
-  if (
-    remote?.hostOnline === false ||
-    (kind !== null && HOST_OFFLINE_KINDS.has(kind)) ||
-    reason === "host_offline"
-  ) {
+
+  // Current evidence beats cached presence. A failure the transport reports
+  // now, or a machine read that just got no answer from rein-connect, says
+  // more than an online/offline answer from an earlier read.
+  if ((kind !== null && HOST_OFFLINE_KINDS.has(kind)) || reason === "host_offline") {
     return { reason: "host_offline", hop: "host" };
   }
   if (remote?.viaRelay) {
-    const relayDown =
-      remote.relayReachable === false ||
+    const relayFailsNow =
       reason === "network" ||
       (kind !== null && (RELAY_KINDS.has(kind) || RELAY_DOWN_KINDS.has(kind)));
-    if (relayDown && remote.hostOnline !== true) {
+    if (relayFailsNow || remote.relayReachable === false) {
       return { reason: "relay_unavailable", hop: "relay" };
     }
+  }
+  if (presenceIsCurrent(remote) && remote?.hostOnline === false) {
+    return { reason: "host_offline", hop: "host" };
   }
   return { reason: "host_unreachable", hop: "host" };
 }
@@ -208,7 +218,10 @@ export function diagnoseConnection(input: ConnectionInput): ConnectionProblem | 
   // computer's: there is no relay hop to blame.
   const hop = order.includes(located.hop) ? located.hop : "host";
   const failedAt = order.indexOf(hop);
-  const relayAnswered = remote?.relayReachable === true || remote?.hostOnline != null;
+  // A hop before the failure is marked reached only on current evidence:
+  // rein-connect answered, or presence from a read that has not since failed.
+  const relayAnswered =
+    remote?.relayReachable === true || (presenceIsCurrent(remote) && remote?.hostOnline != null);
   const hops = order.map((each, index) => ({
     hop: each,
     result:
