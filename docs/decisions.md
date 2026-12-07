@@ -5416,7 +5416,9 @@ the last version beside "offline". A machine behind this app (or the newest rele
 of) offers **Update**, or says why not, with T3 Code's skip reasons (offline, turned off, no
 permission, already updating, update on that machine, reinstall its service, development build,
 and "did not apply there" when the version it would get is the one that did not apply). A finished
-update says so beside the version for a few seconds and never hides a later **Update**.
+update says so beside the version for a few seconds and never hides a later **Update**. A failed
+one offers **Retry** only where **Update** would be offered now (still behind, no skip reason);
+otherwise, say it came back newer or lost the admin scope, the failure stays until dismissed.
 
 Every update runs on a client of its own, the machine in use included, which follows the machine
 through its restart and closes when the run ends: switching machines meanwhile neither stops it

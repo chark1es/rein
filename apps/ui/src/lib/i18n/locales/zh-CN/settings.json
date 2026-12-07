@@ -1383,7 +1383,8 @@
       "updated": "已更新到 {{version}}",
       "upToDate": "已是最新",
       "failed": "失败：{{reason}}",
-      "retry": "重试"
+      "retry": "重试",
+      "dismiss": "关闭"
     },
     "failure": {
       "unavailable": "无法从这里更新",

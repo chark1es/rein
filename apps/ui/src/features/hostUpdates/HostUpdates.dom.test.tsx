@@ -25,7 +25,11 @@ vi.mock("./hostUpdateStore", async (original) => {
 
 import { HostUpdateConfirm, HostVersionCell } from "./HostUpdates";
 import type { FleetMachine } from "./hostUpdateLogic";
-import { patchHostUpdatesForTests, resetHostUpdatesForTests } from "./hostUpdateStore";
+import {
+  getHostUpdates,
+  patchHostUpdatesForTests,
+  resetHostUpdatesForTests,
+} from "./hostUpdateStore";
 
 const updatable: SelfUpdate = {
   method: "daemon",
@@ -117,6 +121,31 @@ describe("HostVersionCell", () => {
     expect(screen.getByRole("status").textContent).toBe("Failed: it came back on 2.1.0");
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(update).toHaveBeenCalledWith("m-orion");
+  });
+
+  it("offers Retry only where Update would be offered, and Dismiss otherwise", () => {
+    const failed = { kind: "failed", failure: { kind: "stillOld", version: "2.3.0" } } as const;
+    patchHostUpdatesForTests({ runs: { "m-orion": failed } });
+    // It came back newer than the target: nothing to retry.
+    const { rerender } = render(
+      <HostVersionCell
+        machine={machine({ probe: { version: "2.3.0", selfUpdate: updatable } })}
+        target="2.2.0"
+      />,
+    );
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+    // Still behind, but it lost the admin scope or was turned off meanwhile.
+    for (const blocked of [
+      machine({ probe: { version: "2.1.0", selfUpdate: { ...updatable, allowed: false } } }),
+      machine({ turnedOff: true }),
+    ]) {
+      rerender(<HostVersionCell machine={blocked} target="2.2.0" />);
+      expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+      expect(screen.getByRole("button", { name: "Dismiss" })).toBeTruthy();
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(getHostUpdates().runs["m-orion"]).toBeUndefined();
+    expect(update).not.toHaveBeenCalled();
   });
 
   it("says a machine updated, and still offers Update once the target moved on", () => {

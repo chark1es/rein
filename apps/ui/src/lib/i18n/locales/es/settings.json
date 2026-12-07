@@ -1429,7 +1429,8 @@
       "updated": "Actualizada a {{version}}",
       "upToDate": "Actualizada",
       "failed": "Error: {{reason}}",
-      "retry": "Reintentar"
+      "retry": "Reintentar",
+      "dismiss": "Descartar"
     },
     "failure": {
       "unavailable": "no se puede actualizar desde aquí",

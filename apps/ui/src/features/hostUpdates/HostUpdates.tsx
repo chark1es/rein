@@ -99,6 +99,13 @@ export function HostVersionCell({ machine, target }: { machine: FleetMachine; ta
   const version = machine.probe?.version ?? null;
 
   if (run && (runActive(run) || run.kind === "failed")) {
+    // Retry only what Update would offer now: a machine still behind with
+    // nothing in the way. Otherwise the failure stays until it is dismissed.
+    const retryable =
+      run.kind === "failed" &&
+      !machine.hostedByThisApp &&
+      isBehind(version, target) &&
+      skipReason(machine, target) === null;
     return (
       <span className="q-host-ver">
         {version ? <span className="q-mono q-muted">{version}</span> : null}
@@ -109,7 +116,7 @@ export function HostVersionCell({ machine, target }: { machine: FleetMachine; ta
         >
           {runText(run)}
         </span>
-        {run.kind === "failed" ? (
+        {run.kind !== "failed" ? null : retryable ? (
           <button
             type="button"
             className="q-btn secondary q-host-ver-btn"
@@ -120,7 +127,15 @@ export function HostVersionCell({ machine, target }: { machine: FleetMachine; ta
           >
             {t("hostUpdate.run.retry")}
           </button>
-        ) : null}
+        ) : (
+          <button
+            type="button"
+            className="q-btn secondary q-host-ver-btn"
+            onClick={() => dismissRun(machine.machineId)}
+          >
+            {t("hostUpdate.run.dismiss")}
+          </button>
+        )}
       </span>
     );
   }

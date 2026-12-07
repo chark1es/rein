@@ -1383,7 +1383,8 @@
       "updated": "{{version}} にアップデートしました",
       "upToDate": "最新です",
       "failed": "失敗: {{reason}}",
-      "retry": "再試行"
+      "retry": "再試行",
+      "dismiss": "閉じる"
     },
     "failure": {
       "unavailable": "ここからはアップデートできません",

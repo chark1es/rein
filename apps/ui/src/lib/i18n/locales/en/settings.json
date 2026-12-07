@@ -1406,7 +1406,8 @@
       "updated": "Updated to {{version}}",
       "upToDate": "Up to date",
       "failed": "Failed: {{reason}}",
-      "retry": "Retry"
+      "retry": "Retry",
+      "dismiss": "Dismiss"
     },
     "failure": {
       "unavailable": "it can't be updated from here",
