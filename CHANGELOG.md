@@ -3,7 +3,12 @@
 All notable changes to rein are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses semantic versioning.
 
-## Unreleased
+## 2.3.0 — 2026-12-07
+
+rein runs in a browser. The relay serves the app at `/app/` (`https://rein.spwnd.dev/app/`): sign in
+with your rein-connect account and use your computers from any browser, with the desktop's layout.
+Signing in on the desktop now also signs in that computer, and every device signed in to the same
+account reaches it without a pairing code, as in T3 Code.
 
 ### Added
 
