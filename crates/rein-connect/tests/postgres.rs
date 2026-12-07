@@ -6134,9 +6134,7 @@ async fn a_phone_signing_in_later_reaches_the_running_daemon_live() {
     let mut socket = greeting_socket(&base, &daemon, CURRENT_DAEMON).await;
     next_event(&mut socket, is_snapshot).await;
     synced(&mut socket).await;
-    while !state.store.machine_account_links(machine_id).await.unwrap() {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    account_links_recorded(&state, machine_id).await;
 
     // The phone signs in after the computer enrolled (the reported case):
     // the daemon is sent it within moments, with no restart.
@@ -6462,6 +6460,18 @@ async fn account_links_never_take_admin_or_touch_a_pairings_scopes() {
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+}
+
+/// Waits, at most 10 s, until the relay has recorded that `machine_id`'s
+/// daemon admits account devices (its hello is handled on the socket task).
+async fn account_links_recorded(state: &AppState, machine_id: Uuid) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !state.store.machine_account_links(machine_id).await.unwrap() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the relay never recorded the daemon's account_links hello");
 }
 
 /// Waits until `count` connections are queued on the account's link lock.
