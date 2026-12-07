@@ -70,7 +70,6 @@ import {
 } from "@/lib/threadUndo";
 import { dismissToast, pushToast, type ToastId } from "@/lib/toast";
 import {
-  fenceSavedThreads,
   forgetSavedTarget,
   noteLiveIdentity,
   replaceSavedThreads,
@@ -931,10 +930,11 @@ export function restartConnection(): void {
   const before = cacheTargetKey;
   resetCacheSession();
   // Another identity (or none that can be trusted yet) takes over: nothing
-  // the old one showed may stay on screen or be written back for the new one.
+  // the old one showed stays on screen. The save above still lands under the
+  // old host and the target it was reached through, which is where it
+  // belongs; the new connection saves only once its own hello and list arrive.
   const next = cacheTarget();
   if (before === null || next === null || before !== next) dropShownView();
-  else fenceSavedThreads();
   client = null;
   started = false;
   try {
@@ -1295,10 +1295,10 @@ export function cacheTarget(): string | null {
 /**
  * Empties what is on screen of another daemon's threads: the list, its
  * sequences, every log and queue, and the saved marker. Optimistic rows of
- * starts still in flight stay. Saves begun before this are fenced off.
+ * starts still in flight stay. A save never crosses identities (it is keyed
+ * by the host and target its connection named), so only a forget fences one.
  */
 function dropShownView(): void {
-  fenceSavedThreads();
   viewGeneration += 1;
   viewHostKey = null;
   lastLiveHostKey = null;
@@ -1532,22 +1532,29 @@ async function saveToCache(): Promise<void> {
   // active now: a switch to another computer writes that before this runs.
   const target = liveTarget;
   const writes: Array<Promise<void>> = [];
+  // Every write checks, when it runs, that no forget came in between.
+  const epoch = liveEpoch;
+  const stillWanted = () => epoch === savedThreadsEpoch();
   if (state.threads !== savedThreadsRef || cursor.seq !== savedCursor) {
     savedThreadsRef = state.threads;
     savedCursor = cursor.seq;
     writes.push(
-      cache.saveHost(target, {
-        hostKey,
-        journalId: cursor.journalId,
-        machineId: liveMachineId,
-        cursor: cursor.seq,
-        threads: Object.values(state.threads).filter(
-          (summary) => !pendingIds.has(summary.thread_id),
-        ),
-        threadSeqs: state.threadSeqs,
-        hosts: state.daemonHosts,
-        localHostId: state.localHostId,
-      }),
+      cache.saveHost(
+        target,
+        {
+          hostKey,
+          journalId: cursor.journalId,
+          machineId: liveMachineId,
+          cursor: cursor.seq,
+          threads: Object.values(state.threads).filter(
+            (summary) => !pendingIds.has(summary.thread_id),
+          ),
+          threadSeqs: state.threadSeqs,
+          hosts: state.daemonHosts,
+          localHostId: state.localHostId,
+        },
+        stillWanted,
+      ),
     );
   }
   const logs: Array<{ threadId: ThreadId; log: ThreadLog }> = [];
@@ -1560,7 +1567,7 @@ async function saveToCache(): Promise<void> {
     savedLogRefs.set(threadId, log);
     logs.push({ threadId, log });
   }
-  if (logs.length > 0) writes.push(cache.saveLogs(hostKey, logs));
+  if (logs.length > 0) writes.push(cache.saveLogs(hostKey, logs, stillWanted));
   try {
     await Promise.all(writes);
   } catch {

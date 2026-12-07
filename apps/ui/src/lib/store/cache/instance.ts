@@ -64,14 +64,6 @@ export async function forgetSavedThreads(): Promise<void> {
 }
 
 /**
- * Stops every save that began before now: a connection whose identity was
- * just replaced or forgotten must not write what it showed back.
- */
-export function fenceSavedThreads(): void {
-  epoch += 1;
-}
-
-/**
  * Forgets what one target (`machine:<id>`, `paired:<daemon key>`) last
  * reached, and that daemon's saved threads, when the person removes or
  * replaces it.
@@ -96,5 +88,19 @@ export async function forgetSavedTarget(target: string): Promise<void> {
 export function forgetRemovedMachines(machineIds: Iterable<string>): void {
   const cache = savedThreads();
   if (!cache) return;
-  void cache.keepMachines(new Set(machineIds)).catch(() => undefined);
+  const keep = new Set(machineIds);
+  // The live connection's computer left the account: nothing it shows may be
+  // written back, now or by a save already queued (rule A).
+  const retire = () => {
+    epoch += 1;
+    live = null;
+  };
+  if (live?.target?.startsWith("machine:") && !keep.has(live.target.slice("machine:".length))) {
+    retire();
+  }
+  void cache
+    .keepMachines(keep, (gone) => {
+      if (live !== null && gone.has(live.hostKey)) retire();
+    })
+    .catch(() => undefined);
 }

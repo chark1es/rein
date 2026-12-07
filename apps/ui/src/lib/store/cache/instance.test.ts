@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 
 import { memoryBackend } from "./backend";
 import {
+  forgetRemovedMachines,
   forgetSavedTarget,
   noteLiveIdentity,
   replaceSavedThreads,
@@ -46,5 +47,44 @@ describe("forgetSavedTarget", () => {
     const before = savedThreadsEpoch();
     await forgetSavedTarget("machine:m_9");
     expect(savedThreadsEpoch()).toBeGreaterThan(before);
+  });
+});
+
+describe("forgetRemovedMachines", () => {
+  it("stops the still-connected session from writing a removed machine back", async () => {
+    await cache.saveHost("machine:m_1", { ...host, hostKey: "journal:jrn_a", machineId: "m_1" });
+    noteLiveIdentity({ target: "machine:m_1", hostKey: "journal:jrn_a" });
+    const epoch = savedThreadsEpoch();
+    forgetRemovedMachines(["m_2"]);
+    // A save the live session queued right after: fenced when it runs.
+    await cache.saveHost(
+      "machine:m_1",
+      { ...host, hostKey: "journal:jrn_a", machineId: "m_1" },
+      () => epoch === savedThreadsEpoch(),
+    );
+    expect(await cache.loadHost("journal:jrn_a")).toBeNull();
+    expect(await cache.loadTarget("machine:m_1")).toBeNull();
+  });
+
+  it("fences a host reached another way whose machine left the account", async () => {
+    await cache.saveHost("paired:key_a", { ...host, hostKey: "journal:jrn_a", machineId: "m_1" });
+    noteLiveIdentity({ target: "paired:key_a", hostKey: "journal:jrn_a" });
+    const epoch = savedThreadsEpoch();
+    forgetRemovedMachines([]);
+    await cache.saveHost(
+      "paired:key_a",
+      { ...host, hostKey: "journal:jrn_a", machineId: "m_1" },
+      () => epoch === savedThreadsEpoch(),
+    );
+    expect(await cache.loadHost("journal:jrn_a")).toBeNull();
+  });
+
+  it("keeps saving for a machine still in the account", async () => {
+    await cache.saveHost("machine:m_1", { ...host, hostKey: "journal:jrn_a", machineId: "m_1" });
+    noteLiveIdentity({ target: "machine:m_1", hostKey: "journal:jrn_a" });
+    const epoch = savedThreadsEpoch();
+    forgetRemovedMachines(["m_1"]);
+    expect(savedThreadsEpoch()).toBe(epoch);
+    expect(await cache.loadHost("journal:jrn_a")).not.toBeNull();
   });
 });

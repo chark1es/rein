@@ -364,8 +364,15 @@ export class ThreadCache {
   }
 
   /** Saves a host's thread list and cursor, and points `target` at it. */
-  saveHost(target: string | null, snapshot: HostSnapshot): Promise<void> {
+  saveHost(
+    target: string | null,
+    snapshot: HostSnapshot,
+    stillWanted: () => boolean = () => true,
+  ): Promise<void> {
     return this.serial(async () => {
+      // Checked when the write runs, not when it was asked for: a forget
+      // queued in between wins.
+      if (!stillWanted()) return;
       const list = this.listWithin(snapshot);
       const existing = await this.backend.get<HostRow>("hosts", snapshot.hostKey);
       const now = this.now();
@@ -394,8 +401,13 @@ export class ThreadCache {
    * Saves opened threads' logs for a host already saved with {@link saveHost}.
    * A log that no longer fits its budget is removed rather than kept stale.
    */
-  saveLogs(hostKey: string, logs: ReadonlyArray<{ threadId: ThreadId; log: ThreadLog }>) {
+  saveLogs(
+    hostKey: string,
+    logs: ReadonlyArray<{ threadId: ThreadId; log: ThreadLog }>,
+    stillWanted: () => boolean = () => true,
+  ) {
     return this.serial(async () => {
+      if (!stillWanted()) return;
       const row = await this.backend.get<HostRow>("hosts", hostKey);
       if (!row) return;
       const now = this.now();
@@ -496,14 +508,22 @@ export class ThreadCache {
    * Forgets every rein-connect machine except `keep`: a machine that left the
    * account takes its saved threads with it.
    */
-  keepMachines(keep: ReadonlySet<string>): Promise<void> {
+  keepMachines(
+    keep: ReadonlySet<string>,
+    onGone: (hostKeys: ReadonlySet<string>) => void = () => undefined,
+  ): Promise<void> {
     return this.serial(async () => {
       const rows = await this.backend.getAll<HostRow>("hosts");
       const gone = new Set<string>();
       for (const row of rows) {
         if (row.machineId === null || keep.has(row.machineId)) continue;
         gone.add(row.key);
-        await this.dropHost(row);
+      }
+      // Told before anything is deleted, inside this write: a save queued
+      // behind it already sees the fence.
+      onGone(gone);
+      for (const row of rows) {
+        if (gone.has(row.key)) await this.dropHost(row);
       }
       await this.dropTargets(
         (pointer) =>

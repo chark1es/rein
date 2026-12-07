@@ -704,4 +704,25 @@ describe("switching computers (round 3)", () => {
     expect(app.getState().threads).toEqual({});
     expect(app.getState().savedData).toBeNull();
   });
+
+  it("stops saving a computer that was removed from the account while connected", async () => {
+    vi.useFakeTimers();
+    const cache = new ThreadCache(memoryBackend());
+    const app = await boot(cache);
+    connect(ready({ daemonMachineId: "m_1" }));
+    await flush();
+    await vi.advanceTimersByTimeAsync(5_000);
+    await flush();
+    expect(await cache.loadHost("journal:jrn_a")).not.toBeNull();
+
+    const { forgetRemovedMachines } = await import("./cache/instance");
+    forgetRemovedMachines(["m_other"]);
+    await flush();
+    // The list changes and the save timer fires: nothing is written back.
+    app.store.setState({ ...app.getState(), threads: { t9: summary("t9") } });
+    await vi.advanceTimersByTimeAsync(5_000);
+    await flush();
+    expect(await cache.loadHost("journal:jrn_a")).toBeNull();
+    expect(await cache.loadTarget("machine:m_1")).toBeNull();
+  });
 });
