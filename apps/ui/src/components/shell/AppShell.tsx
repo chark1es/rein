@@ -31,6 +31,7 @@ import { MemoryPage } from "@/features/memory/MemoryPage";
 import { ensureMemoryEvents } from "@/features/memory/store";
 import { InboxStart } from "@/features/newThread/InboxStart";
 import { NewThreadView } from "@/features/newThread/NewThreadView";
+import { useUnreadTabTitle } from "@/features/notifications/tabTitle";
 import { PreviewPanel } from "@/features/preview/PreviewPanel";
 import { AddProjectDialog } from "@/features/projects/AddProjectDialog";
 import { loadProjects } from "@/features/projects/store";
@@ -109,6 +110,7 @@ export function AppShell() {
   // Closing the desktop window only hides or minimizes it; Ctrl+Q quits on
   // Windows and Linux, where there is no app menu to carry it.
   useDesktopQuitShortcut();
+  useUnreadTabTitle();
   return (
     <>
       <ShellLayout />

@@ -13,6 +13,7 @@
 
 import { isDemoMode } from "@/features/demo/demoMode";
 import type { BootConfig } from "@/lib/client/config";
+import { isHostedWeb } from "./hosted";
 
 /**
  * Debug builds also offer the daemon URL + access token form, tucked under
@@ -64,9 +65,19 @@ export function connectionTarget(config: BootConfig, demo = isDemoMode()): Conne
 }
 
 /**
- * Whether the phone has no computer to talk to. Desktop and the browser always
- * have one: the local daemon, or the one the page was opened from.
+ * Whether this app has a daemon of its own to fall back on: the desktop app's
+ * local daemon, or the daemon a plain browser page was opened from. The phone
+ * app and the hosted web app (ADR-098) have none; they only use computers
+ * picked through rein-connect or paired directly.
  */
-export function needsComputer(config: BootConfig, phone = isPhoneApp()): boolean {
-  return phone && connectionTarget(config) === "none";
+export function hasLocalDaemon(): boolean {
+  return !isPhoneApp() && !isHostedWeb();
+}
+
+/**
+ * Whether an app without a local daemon has no computer to talk to. Desktop
+ * and a daemon-served browser page always have one.
+ */
+export function needsComputer(config: BootConfig, noLocal = !hasLocalDaemon()): boolean {
+  return noLocal && connectionTarget(config) === "none";
 }

@@ -70,7 +70,7 @@ describe("UseThisMachineButton", () => {
 
   it("offers only Disconnect on the mobile shell, which has no local daemon", () => {
     vi.stubGlobal("window", {
-      __TAURI_INTERNALS__: {},
+      __TAURI_INTERNALS__: { invoke: () => Promise.resolve(null) },
       navigator: { userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)" },
     });
 
@@ -82,5 +82,17 @@ describe("UseThisMachineButton", () => {
     expect(compact).not.toContain("Use local");
     expect(full).toContain(">Disconnect<");
     expect(full).not.toContain("Use this machine");
+  });
+
+  it("offers only Disconnect on the hosted web app, which has no local daemon", () => {
+    vi.stubEnv("VITE_REIN_WEB_HOSTED", "1");
+    vi.stubGlobal("window", {
+      navigator: { userAgent: "Mozilla/5.0 (X11; Linux x86_64) Chrome/140.0" },
+      location: { origin: "https://relay.example", search: "" },
+    });
+    const full = renderToStaticMarkup(createElement(UseThisMachineButton));
+    expect(full).toContain(">Disconnect<");
+    expect(full).not.toContain("Use this machine");
+    vi.unstubAllEnvs();
   });
 });

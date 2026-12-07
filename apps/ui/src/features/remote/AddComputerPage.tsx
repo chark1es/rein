@@ -28,6 +28,7 @@ import {
   openCameraSettings,
   ScanCancelledError,
   ScanUnavailableError,
+  scannerAvailable,
   scanQrCode,
 } from "@/lib/platform/scanner";
 import { navigate, useApp } from "@/lib/store/appStore";
@@ -644,15 +645,17 @@ function PairFirst({
         />
       </p>
       <div className="q-ac-note-acts">
-        <button
-          type="button"
-          className="q-btn primary"
-          disabled={scan.scanning}
-          onClick={() => void scan.start()}
-        >
-          <ScanLineIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-          {t("add.connect.pairFirstScan")}
-        </button>
+        {scannerAvailable() ? (
+          <button
+            type="button"
+            className="q-btn primary"
+            disabled={scan.scanning}
+            onClick={() => void scan.start()}
+          >
+            <ScanLineIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+            {t("add.connect.pairFirstScan")}
+          </button>
+        ) : null}
         <button type="button" className="q-btn secondary" onClick={onType}>
           <KeyRoundIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
           {t("add.connect.pairFirstType")}
@@ -1116,7 +1119,7 @@ export function AddComputerPage() {
       <div className="q-ph-body">
         <div className="q-ac-body">
           <ConnectSection scan={scan} pasteRef={pasteRef} />
-          <ScanSection scan={scan} />
+          {scannerAvailable() ? <ScanSection scan={scan} /> : null}
           <PasteSection inputRef={pasteRef} />
           {DEV_CONNECT ? <AdvancedSection /> : null}
         </div>

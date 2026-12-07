@@ -39,7 +39,7 @@ import { harnessLabel, machineSeed } from "@/lib/entities";
 import { rememberNeighbours } from "@/lib/focus";
 import { hostEnabled, machineEnabled, mainHost } from "@/lib/host-switch";
 import { formatList, formatNumber, formatRelativeTime, i18n } from "@/lib/i18n";
-import { isPhoneApp } from "@/lib/platform/phoneStart";
+import { hasLocalDaemon } from "@/lib/platform/phoneStart";
 import { ADD_COMPUTER_ROUTE } from "@/lib/router";
 import { getClient, navigate, pushToast, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
@@ -374,8 +374,9 @@ export function LiveHostsForm({ pairing: pairFirst = false }: { pairing?: boolea
   const active = useRemote((state) => state.active);
   const connectUrl = useRemote((state) => state.connectUrl);
   const error = useRemote((state) => state.error);
-  const mobile = shellKind() === "mobile";
-  const phoneApp = isPhoneApp();
+  // The phone and the hosted web app have no local daemon (ADR-098).
+  const mobile = !hasLocalDaemon();
+  const phoneApp = mobile;
   const noComputer = useApp((state) => state.noComputer);
   const now = useNow();
   const computerSignIn = useComputerSignInControls();

@@ -11,6 +11,8 @@
  * page, with no way out on iOS and none but Back on Android.
  */
 
+import { isHostedWeb } from "./hosted";
+
 type TauriInternals = {
   invoke<T>(command: string, args?: Record<string, unknown>): Promise<T>;
 };
@@ -79,6 +81,17 @@ function isRefusal(state: string | undefined): boolean {
  * Windowed: the preview sits behind the webview, so the page must be see-
  * through while it runs (the `q-scanning` class on `<html>` does that).
  */
+/**
+ * Whether a QR scan can be offered. The hosted web app (ADR-098) has no
+ * scanner plugin and no decoder of its own; its computers on the same account
+ * need no QR, and one on another relay takes a link or code instead. A
+ * browser standing in for the phone (`?shell=phone`) keeps the button, which
+ * explains that this browser cannot scan.
+ */
+export function scannerAvailable(): boolean {
+  return !isHostedWeb();
+}
+
 export async function scanQrCode(options: { onOpen?: () => void } = {}): Promise<string> {
   const tauri = internals();
   if (!tauri) throw new ScanUnavailableError();
