@@ -19,7 +19,7 @@
     "title": "Escanea un código de vinculación",
     "titleWeb": "Vincular con un código",
     "body": "Abre el código en el host desde Ajustes → Dispositivos y escanéalo con este dispositivo. El enlace te trae de vuelta aquí para confirmar.",
-    "bodyWeb": "Abre el código en el host desde Ajustes → Dispositivos y escríbelo aquí. Abrir su enlace de vinculación en este navegador también te trae de vuelta aquí para confirmar.",
+    "bodyWeb": "Abre el código en el host desde Ajustes → Dispositivos y escríbelo aquí. O pega su enlace o código de vinculación en Añadir un ordenador.",
     "typeCode": "O escribe el código que hay bajo el QR",
     "typeCodeWeb": "El código que muestra el host",
     "codeLabel": "Código de vinculación"

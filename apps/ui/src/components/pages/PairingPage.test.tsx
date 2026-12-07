@@ -284,10 +284,21 @@ describe("Pairing page in the hosted web app (ADR-098)", () => {
         "Credentials stay on the host. You can revoke this browser from any other device.",
       ),
     ).toBeTruthy();
+    // The host's pairing link is a `rein://` link: opening it hands it to
+    // the operating system, so the page sends it to Add a computer instead.
+    expect(
+      screen.getByText(
+        "Open the code on the host from Settings → Devices, then type it here. Or paste its pairing link or code into Add a computer.",
+      ),
+    ).toBeTruthy();
     for (const locale of ["en", "es", "zh-CN", "ja"] as const) {
       await act(() => setLocalePreference(locale));
       expect(document.body.textContent, locale).not.toMatch(PHONE);
       expect(document.body.textContent, locale).not.toMatch(SCAN);
+      expect(document.body.textContent, locale).toContain(i18n.t("pairing:add.title"));
+      expect(document.body.textContent, locale).not.toMatch(
+        /in this browser|此浏览器中打开|en este navegador|このブラウザーで/,
+      );
     }
   });
 

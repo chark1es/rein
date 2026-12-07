@@ -6419,7 +6419,9 @@ internals. Then:
 - **Copy that speaks to a browser.** Add a computer and the pairing confirmation offer no
   scanning, call the device "this browser" and a link's code check a link rather than a scan,
   and Add a computer's empty list says computers signed in to this account appear by
-  themselves, with a link to the downloads, instead of `reind login`.
+  themselves, with a link to the downloads, instead of `reind login`. The pairing page sends a
+  host's `rein://` pairing link to Add a computer's paste field: opened in the browser, it would
+  go to the operating system's handler, not back to the tab.
 
 **Sign-in under a base.** The router already honoured Vite's `BASE_URL`. The redirect URI is now
 `<origin><base>/auth/callback` and the callback route matches only under the base. `returnTo` is

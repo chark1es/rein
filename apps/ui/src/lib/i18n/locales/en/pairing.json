@@ -19,7 +19,7 @@
     "title": "Scan a pairing code",
     "titleWeb": "Pair with a code",
     "body": "Open the code on the host from Settings → Devices, then scan it with this device. The link brings you back here to confirm.",
-    "bodyWeb": "Open the code on the host from Settings → Devices, then type it here. Opening its pairing link in this browser also brings you back here to confirm.",
+    "bodyWeb": "Open the code on the host from Settings → Devices, then type it here. Or paste its pairing link or code into Add a computer.",
     "typeCode": "Or type the code under the QR",
     "typeCodeWeb": "The code the host shows",
     "codeLabel": "Pairing code"
