@@ -22,6 +22,8 @@ export type RemoteError =
   | { kind: "deviceRemoved" }
   | { kind: "noNoiseKey"; params: { name: string } }
   | { kind: "notPairingLink" }
+  /** A pasted link or code that isn't one; it says nothing of a QR code. */
+  | { kind: "notPairingLinkOrCode" }
   | { kind: "pairingExpired" }
   | { kind: "signInToScan" }
   | { kind: "signInToType" }
@@ -58,6 +60,8 @@ export function remoteErrorText(error: RemoteError): string {
       });
     case "notPairingLink":
       return i18n.t("pairing:errors.notPairingLink");
+    case "notPairingLinkOrCode":
+      return i18n.t("pairing:add.errors.notPairingLink");
     case "pairingExpired":
       return i18n.t("pairing:errors.expired");
     case "signInToScan":

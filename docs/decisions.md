@@ -6383,7 +6383,8 @@ internals. Then:
   crafted link can't get the app to send the person to another site. Only an `http:` or `https:` URL counts as a relay there: a `?connect=`
   naming anything else (`mailto:`, `javascript:`, `data:`, `rein:`, garbage) is ignored, the
   app keeps its own relay and boots as usual, and such a pairing link is refused as not a
-  pairing link. The desktop and phone keep the relay chooser.
+  pairing link or code (worded for a paste, with no QR code). The desktop and phone keep the
+  relay chooser.
 - **No demo in the app's own document.** The desktop's demo switch (`demo.example.com` as the
   relay, ADR-069) snapshots this origin's storage and runs mock data in the same document. The
   hosted app holds real credentials, so there the switch, from `?connect=` or a pairing link,

@@ -2368,7 +2368,8 @@ export async function pairMachine(raw: string): Promise<boolean> {
   }
   if (hostedKeepsOwnRelay(payload.connectUrl)) {
     pendingPairingRaw = null;
-    patch({ error: { kind: "notPairingLink" } });
+    // Pasted or opened, never scanned: the hosted app has no scanner.
+    patch({ error: { kind: "notPairingLinkOrCode" } });
     return false;
   }
   const state = remoteStore.getState();

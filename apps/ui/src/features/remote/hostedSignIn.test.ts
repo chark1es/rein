@@ -350,7 +350,23 @@ describe("hosted web app sign-in", () => {
     expect(store.getRemoteState().connectUrl).toBe("https://relay.example");
     // A link whose relay can't be read keeps this relay.
     expect(await store.pairMachine(link("https://"))).toBe(false);
-    expect(store.getRemoteState().error).toEqual({ kind: "notPairingLink" });
+    expect(store.getRemoteState().error).toEqual({ kind: "notPairingLinkOrCode" });
+    // Worded for a link or code someone pasted: there is no QR code here.
+    const { remoteErrorText } = await import("./remoteError");
+    const { setLocalePreference } = await import("@/lib/i18n");
+    const error = store.getRemoteState().error;
+    expect(error && remoteErrorText(error)).toBe("That isn't a rein pairing link or code.");
+    try {
+      for (const locale of ["es", "zh-CN", "ja"] as const) {
+        await setLocalePreference(locale);
+        expect(error && remoteErrorText(error), locale).toBe(
+          i18n.t("pairing:add.errors.notPairingLink"),
+        );
+        expect(error && remoteErrorText(error), locale).not.toMatch(/QR|二维码/);
+      }
+    } finally {
+      await setLocalePreference("en");
+    }
     expect(store.getRemoteState().connectUrl).toBe("https://relay.example");
     // Its own relay's link goes on to sign-in as before.
     expect(await store.pairMachine(link("https://relay.example"))).toBe(false);
