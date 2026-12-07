@@ -8,6 +8,7 @@ use rein_protocol::{ClientRequest, ProtoError, ProtoErrorCode, ResponseBody};
 use tokio::task::JoinHandle;
 
 use crate::remote::SignInRequest;
+use crate::remote::sign_in::CancelOutcome;
 use crate::server::Connection;
 
 /// Requests owned by this service.
@@ -58,8 +59,28 @@ pub(super) async fn handle(
             Ok(ResponseBody::ConnectSignIn { sign_in })
         }
         ClientRequest::CancelConnectSignIn => {
-            conn.state.connect_sign_in.cancel();
-            Ok(ResponseBody::Ack)
+            // The cancel takes the commit lock, which a commit holds for a
+            // file write: wait for it off the runtime.
+            let sign_in = std::sync::Arc::clone(&conn.state.connect_sign_in);
+            let outcome = tokio::task::spawn_blocking(move || sign_in.cancel())
+                .await
+                .map_err(|_| {
+                    ProtoError::new(
+                        ProtoErrorCode::Internal,
+                        "the cancel did not finish",
+                        "Try again",
+                    )
+                })?;
+            match outcome {
+                CancelOutcome::Cancelled | CancelOutcome::Idle => Ok(ResponseBody::Ack),
+                // Too late: the session is saved and stays. Saying "cancelled"
+                // here would be wrong.
+                CancelOutcome::AlreadyCommitted => Err(ProtoError::new(
+                    ProtoErrorCode::Conflict,
+                    "this computer's sign-in already finished",
+                    "It is signed in now; sign it out or switch it from Settings → Hosts & devices",
+                )),
+            }
         }
         other => Err(crate::server::not_implemented(&other)),
     }

@@ -6113,6 +6113,16 @@ grant is never approved, or that is cancelled or replaced leaves the old key and
 they were. The old account keeps a stale computer until someone removes it; we do not sign the old
 session out first.
 
+**One commit point.** Polling the grant writes nothing. Saving the approved key and session is a
+single synchronous step that runs off the runtime under the sign-in's commit lock, and holds it for
+the whole write, so no abort can leave it half done. `CancelConnectSignIn` takes the same lock: a
+cancel that gets it first means nothing is written (the commit finds itself replaced and stops); a
+cancel that arrives during or after the write waits for it and answers `conflict` ("already
+finished") instead of claiming to have cancelled. A start waits for a commit in flight before it
+reads the stored session, and decides again if one landed while it was deciding. A cancel that
+arrives while a start is still talking to rein-connect wins too: that start installs nothing and
+answers `conflict`.
+
 **A dead session is not a session.** A stored session that rein-connect refuses (this computer was
 removed under Devices, or its refresh token died) counts as signed out: the relay link reports
 `signed_out`, or, while the link has not got that far (a daemon that just started), a quick `/v1/me`

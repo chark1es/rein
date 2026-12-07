@@ -201,6 +201,14 @@ fn save_session_with_key(
     Ok(())
 }
 
+/// An approved device grant whose session is not saved yet; see
+/// [`ConnectClient::commit_device_grant`].
+#[derive(Clone, Debug)]
+pub struct ApprovedGrant {
+    credentials: Credentials,
+    outcome: LoginOutcome,
+}
+
 /// What a person needs to finish a started grant.
 fn grant_summary(start: DeviceGrantStartResponse) -> (String, DeviceGrantSummary) {
     (
@@ -755,8 +763,7 @@ impl ConnectClient {
     }
 
     /// Polls a started device grant until it is approved, then saves the
-    /// session exactly as `reind login` does. The desktop's sign-in of this
-    /// computer (ADR-096) runs the same loop in the background.
+    /// session exactly as `reind login` does.
     ///
     /// A grant that ends without a session fails with a [`GrantFailure`].
     ///
@@ -764,6 +771,10 @@ impl ConnectClient {
     /// ([`Self::start_device_grant_with_key`]). It is written to disk only
     /// with the approved session, and put back if that session cannot be
     /// saved: any failure leaves the old key and session as they were.
+    ///
+    /// `reind login` runs this in the foreground, where nothing cancels it;
+    /// the desktop's background sign-in commits under its own lock instead
+    /// (`sign_in.rs`).
     pub async fn finish_device_grant(
         &self,
         connect_url: &str,
@@ -772,6 +783,28 @@ impl ConnectClient {
         kind: ConnectDeviceKind,
         candidate: Option<DeviceIdentity>,
     ) -> Result<LoginOutcome> {
+        let approved = self
+            .await_device_grant(connect_url, grant_id, summary, kind, candidate.is_some())
+            .await?;
+        self.commit_device_grant(approved, candidate)
+    }
+
+    /// Polls a started device grant until it is approved. Nothing is saved:
+    /// the caller commits the answer with [`Self::commit_device_grant`], so
+    /// dropping this future (a cancelled sign-in) leaves no trace on disk.
+    /// The desktop's sign-in of this computer (ADR-096) uses it directly.
+    ///
+    /// `candidate` says the grant registered a key held only in memory: a
+    /// revoked answer then leaves the stored key alone, since the next
+    /// sign-in makes a new candidate anyway.
+    pub async fn await_device_grant(
+        &self,
+        connect_url: &str,
+        grant_id: &str,
+        summary: &DeviceGrantSummary,
+        kind: ConnectDeviceKind,
+        candidate: bool,
+    ) -> Result<ApprovedGrant> {
         let base = connect_url.trim_end_matches('/');
         let mut interval = Duration::from_secs(summary.interval.max(1) as u64);
         let deadline =
@@ -786,7 +819,7 @@ impl ConnectClient {
                     // register this key any more. Replace it so the next login
                     // works; a candidate key is simply dropped, and the next
                     // sign-in makes a new one.
-                    if candidate.is_none() {
+                    if !candidate {
                         self.proof_key.rotate()?;
                     }
                     return Err(GrantFailure::Revoked.into());
@@ -821,29 +854,13 @@ impl ConnectClient {
                         expires_at: Utc::now().timestamp() + tokens.expires_in,
                         token_type: tokens.token_type.clone(),
                     };
-                    {
-                        let credentials = credentials.clone();
-                        let dir = self.data_dir.clone();
-                        let key_path = self.proof_key.path.clone();
-                        let staged = candidate.clone().map(|key| (key, self.proof_key.current()));
-                        // One blocking task, so a cancel cannot split the key
-                        // from the session it goes with.
-                        blocking(move || {
-                            save_session_with_key(&dir, &credentials, key_path, staged)
-                        })
-                        .await?;
-                    }
-                    if let Some(key) = candidate {
-                        self.proof_key.adopt(key);
-                    }
-                    *self
-                        .credentials
-                        .write()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(credentials);
-                    return Ok(LoginOutcome {
-                        email: user.and_then(|user| user.email),
-                        device_id: device.id,
-                        machine_id,
+                    return Ok(ApprovedGrant {
+                        credentials,
+                        outcome: LoginOutcome {
+                            email: user.and_then(|user| user.email),
+                            device_id: device.id,
+                            machine_id,
+                        },
                     });
                 }
                 DeviceGrantStatus::Pending => {}
@@ -856,6 +873,37 @@ impl ConnectClient {
             }
             tokio::time::sleep(interval).await;
         }
+    }
+
+    /// Saves an approved grant: the candidate key (if any), then the session,
+    /// on disk and in memory. It blocks on file I/O, so run it off the async
+    /// runtime; it is synchronous so no cancellation can stop it half way,
+    /// with the key saved and the session not, or the disk updated and the
+    /// running client not.
+    pub fn commit_device_grant(
+        &self,
+        approved: ApprovedGrant,
+        candidate: Option<DeviceIdentity>,
+    ) -> Result<LoginOutcome> {
+        let ApprovedGrant {
+            credentials,
+            outcome,
+        } = approved;
+        let staged = candidate.clone().map(|key| (key, self.proof_key.current()));
+        save_session_with_key(
+            &self.data_dir,
+            &credentials,
+            self.proof_key.path.clone(),
+            staged,
+        )?;
+        if let Some(key) = candidate {
+            self.proof_key.adopt(key);
+        }
+        *self
+            .credentials
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(credentials);
+        Ok(outcome)
     }
 
     // ------------------------------------------------------------------

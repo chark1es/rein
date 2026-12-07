@@ -12,6 +12,13 @@
 //! One sign-in runs at a time; a new start replaces the one in progress. A
 //! computer already signed in is never silently moved to another relay or
 //! account: that takes an explicit `replace`.
+//!
+//! Saving the approved session is the one commit point. It runs off the
+//! runtime under the same lock a cancel and a start take, and it is
+//! synchronous, so nothing can stop it half way: a cancel that gets the lock
+//! first means nothing is written, a cancel that comes after reports the
+//! sign-in already finished, and a start waits for a commit in flight before
+//! it looks at the stored session.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -44,18 +51,56 @@ pub struct SignInRequest {
     pub replace: bool,
 }
 
-struct Job {
-    id: u64,
-    task: JoinHandle<()>,
+/// The sign-in that may commit, and its task. Guarded by the commit lock.
+#[derive(Default)]
+struct Slot {
+    /// The sign-in allowed to save its session. A commit, a failure, a cancel
+    /// or a newer start clears it.
+    live: Option<u64>,
+    /// The live sign-in's background task.
+    task: Option<JoinHandle<()>>,
+    /// The last sign-in that saved its session.
+    committed: Option<u64>,
+    /// How many sessions were saved, so a start notices one that landed while
+    /// it was deciding.
+    commits: u64,
+}
+
+/// What a cancel did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CancelOutcome {
+    /// The sign-in in progress stopped before saving anything.
+    Cancelled,
+    /// The newest sign-in had already saved its session; it stays.
+    AlreadyCommitted,
+    /// No sign-in was running.
+    Idle,
 }
 
 /// The desktop-started sign-in of this computer.
 pub struct ConnectSignIn {
     client: Arc<ConnectClient>,
     dialer: Arc<RelayDialer>,
-    job: Mutex<Option<Job>>,
+    /// The commit lock. A commit holds it for the whole write.
+    slot: Mutex<Slot>,
+    /// One start at a time, so a start's checks and its new job go together.
+    starting: tokio::sync::Mutex<()>,
+    /// Bumped by every explicit cancel, so a start that a cancel overtook
+    /// does not install its job afterwards.
+    cancels: AtomicU64,
     progress: Mutex<Option<(u64, RelaySignIn)>>,
     next_id: AtomicU64,
+    /// Test-only pauses around the commit point.
+    #[cfg(test)]
+    pauses: Mutex<Vec<CommitPause>>,
+}
+
+/// A test pause at one side of the commit point.
+#[cfg(test)]
+struct CommitPause {
+    locked: bool,
+    arrived: std::sync::mpsc::Sender<()>,
+    go: std::sync::mpsc::Receiver<()>,
 }
 
 impl std::fmt::Debug for ConnectSignIn {
@@ -69,13 +114,14 @@ impl std::fmt::Debug for ConnectSignIn {
 
 impl Drop for ConnectSignIn {
     fn drop(&mut self) {
-        if let Some(job) = self
-            .job
+        if let Some(task) = self
+            .slot
             .get_mut()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .task
             .take()
         {
-            job.task.abort();
+            task.abort();
         }
     }
 }
@@ -89,6 +135,14 @@ fn normalize_url(url: &str) -> Option<String> {
     usable.then(|| trimmed.to_owned())
 }
 
+/// What a start's checks decided.
+enum Decision {
+    /// No grant is needed: this is the answer.
+    Answer(ConnectSignInOutcome),
+    /// Start a grant, with a new key or the stored one.
+    Start { fresh_key: bool },
+}
+
 fn invalid(message: &str, hint: &str) -> ProtoError {
     ProtoError::new(ProtoErrorCode::InvalidRequest, message, hint)
 }
@@ -99,10 +153,29 @@ impl ConnectSignIn {
         Arc::new(Self {
             client,
             dialer,
-            job: Mutex::new(None),
+            slot: Mutex::new(Slot::default()),
+            starting: tokio::sync::Mutex::new(()),
+            cancels: AtomicU64::new(0),
             progress: Mutex::new(None),
             next_id: AtomicU64::new(1),
+            #[cfg(test)]
+            pauses: Mutex::new(Vec::new()),
         })
+    }
+
+    fn slot(&self) -> std::sync::MutexGuard<'_, Slot> {
+        self.slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Waits, off the runtime, for a commit in flight, and returns how many
+    /// sessions were saved so far.
+    async fn settled_commits(self: &Arc<Self>) -> u64 {
+        let service = Arc::clone(self);
+        tokio::task::spawn_blocking(move || service.slot().commits)
+            .await
+            .unwrap_or(u64::MAX)
     }
 
     /// The sign-in in progress, or how the last one ended.
@@ -112,6 +185,16 @@ impl ConnectSignIn {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .as_ref()
             .map(|(_, progress)| progress.clone())
+    }
+
+    fn clear_progress(&self, id: u64) {
+        let mut progress = self
+            .progress
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if progress.as_ref().is_some_and(|(current, _)| *current == id) {
+            *progress = None;
+        }
     }
 
     fn set_progress(&self, id: u64, progress: RelaySignIn) -> bool {
@@ -155,21 +238,122 @@ impl ConnectSignIn {
     }
 
     /// Stops the sign-in in progress, if any. Its grant expires unused.
-    pub fn cancel(&self) {
-        let job = self
-            .job
+    ///
+    /// It takes the commit lock, so it waits for a commit in flight and then
+    /// says it came too late instead of claiming to have cancelled it.
+    pub fn cancel(&self) -> CancelOutcome {
+        self.cancels.fetch_add(1, Ordering::SeqCst);
+        self.stop_live()
+    }
+
+    /// Stops the live sign-in under the commit lock.
+    fn stop_live(&self) -> CancelOutcome {
+        let mut slot = self.slot();
+        let Some(id) = slot.live.take() else {
+            let newest = self.next_id.load(Ordering::SeqCst).saturating_sub(1);
+            return if slot.committed.is_some_and(|committed| committed == newest) {
+                CancelOutcome::AlreadyCommitted
+            } else {
+                CancelOutcome::Idle
+            };
+        };
+        if let Some(task) = slot.task.take() {
+            task.abort();
+        }
+        let mut progress = self
+            .progress
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        if let Some(job) = job {
-            job.task.abort();
-            let mut progress = self
-                .progress
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if progress.as_ref().is_some_and(|(current, _)| *current == id) {
+            *progress = None;
+        }
+        CancelOutcome::Cancelled
+    }
+
+    /// The commit point: saves sign-in `id`'s approved session unless a
+    /// cancel or a newer start took its place. Runs off the runtime and
+    /// holds the commit lock for the whole write.
+    fn commit(
+        &self,
+        id: u64,
+        connect_url: String,
+        approved: super::connect::ApprovedGrant,
+        candidate: Option<rein_transport::keys::DeviceIdentity>,
+    ) {
+        #[cfg(test)]
+        self.pause(false);
+        let mut slot = self.slot();
+        #[cfg(test)]
+        self.pause(true);
+        if slot.live != Some(id) {
+            // A cancel or a newer start won: nothing is written.
+            return;
+        }
+        slot.live = None;
+        // This task is the one running; dropping its handle only detaches it.
+        slot.task = None;
+        match self.client.commit_device_grant(approved, candidate) {
+            Ok(outcome) => {
+                slot.committed = Some(id);
+                slot.commits += 1;
+                tracing::info!(
+                    machine = %outcome.machine_id,
+                    %connect_url,
+                    "signed this computer in to rein-connect"
+                );
+                // Report first, then wake the connector: whoever sees the
+                // link move on sees `signed_in` with it.
+                self.set_progress(
+                    id,
+                    RelaySignIn {
+                        state: RelaySignInState::SignedIn,
+                        connect_url,
+                        expires_at: None,
+                        error: None,
+                    },
+                );
+                drop(slot);
+                self.dialer.session_saved();
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not save this computer's rein-connect session");
+                self.set_progress(
+                    id,
+                    RelaySignIn {
+                        state: RelaySignInState::Failed,
+                        connect_url,
+                        expires_at: None,
+                        error: Some(RelaySignInError::Unreachable),
+                    },
+                );
+            }
+        }
+    }
+
+    /// Ends sign-in `id` with `failure`, unless it was already replaced.
+    fn fail(&self, id: u64, failure: RelaySignIn) {
+        let mut slot = self.slot();
+        if slot.live != Some(id) {
+            return;
+        }
+        slot.live = None;
+        slot.task = None;
+        self.set_progress(id, failure);
+    }
+
+    #[cfg(test)]
+    fn pause(&self, locked: bool) {
+        let pause = {
+            let mut pauses = self
+                .pauses
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if progress.as_ref().is_some_and(|(id, _)| *id == job.id) {
-                *progress = None;
-            }
+            let at = pauses.iter().position(|pause| pause.locked == locked);
+            at.map(|at| pauses.remove(at))
+        };
+        if let Some(pause) = pause {
+            let _ = pause.arrived.send(());
+            let _ = pause.go.recv();
         }
     }
 
@@ -198,6 +382,37 @@ impl ConnectSignIn {
             .filter(|name| !name.is_empty())
             .map(ToOwned::to_owned);
 
+        let _one_start = self.starting.lock().await;
+        let cancels = self.cancels.load(Ordering::SeqCst);
+        loop {
+            // A commit in flight finishes first, so the checks below see the
+            // session it saves.
+            let commits = self.settled_commits().await;
+            let fresh_key = match self.decide(&request, &connect_url).await {
+                Decision::Answer(outcome) => return Ok(outcome),
+                Decision::Start { fresh_key } => fresh_key,
+            };
+            // A new start replaces the one in progress. If that one saved its
+            // session after the checks above, decide again with it.
+            let service = Arc::clone(self);
+            let stopped = tokio::task::spawn_blocking(move || {
+                service.stop_live();
+                service.slot().commits
+            })
+            .await
+            .unwrap_or(u64::MAX);
+            if stopped != commits {
+                continue;
+            }
+            return self
+                .begin(&connect_url, provider, machine_name, fresh_key, cancels)
+                .await;
+        }
+    }
+
+    /// Whether a start needs a new grant, and with which key; or the answer
+    /// it gives without one.
+    async fn decide(&self, request: &SignInRequest, connect_url: &str) -> Decision {
         self.client.reload_credentials();
         let stored = self.client.credentials();
         // A session rein-connect refused (this computer was removed under
@@ -223,7 +438,7 @@ impl ConnectSignIn {
         if let Some(current) = &live {
             let (same_relay, same_account) = (same_relay(current), same_account(current));
             if !request.replace {
-                return Ok(if same_relay && same_account {
+                return Decision::Answer(if same_relay && same_account {
                     ConnectSignInOutcome::AlreadySignedIn
                 } else {
                     ConnectSignInOutcome::SignedInElsewhere {
@@ -251,8 +466,19 @@ impl ConnectSignIn {
             // grant is approved.
             fresh_key = true;
         }
+        Decision::Start { fresh_key }
+    }
 
-        self.cancel();
+    /// Starts the grant and its background poll.
+    async fn begin(
+        self: &Arc<Self>,
+        connect_url: &str,
+        provider: &str,
+        machine_name: Option<String>,
+        fresh_key: bool,
+        cancels: u64,
+    ) -> Result<ConnectSignInOutcome, ProtoError> {
+        let connect_url = connect_url.to_owned();
         // A replacing sign-in registers a key held only here. It reaches the
         // disk with the approved session and never before, so a sign-in that
         // fails, expires or is cancelled leaves the old key and session as
@@ -305,6 +531,71 @@ impl ConnectSignIn {
         })?;
 
         let expires_at = chrono::Utc::now() + chrono::Duration::seconds(summary.expires_in.max(1));
+
+        let service = Arc::clone(self);
+        let run = {
+            let grant_id = grant_id.clone();
+            let summary = summary.clone();
+            let connect_url = connect_url.clone();
+            async move {
+                let approved = service
+                    .client
+                    .await_device_grant(
+                        &connect_url,
+                        &grant_id,
+                        &summary,
+                        ConnectDeviceKind::Daemon,
+                        candidate.is_some(),
+                    )
+                    .await;
+                match approved {
+                    // The write runs to its end whatever happens to this
+                    // task: an abort can no longer split it from its lock.
+                    Ok(approved) => {
+                        let committer = Arc::clone(&service);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            committer.commit(id, connect_url, approved, candidate)
+                        })
+                        .await;
+                    }
+                    Err(error) => {
+                        let reason = match error.downcast_ref::<GrantFailure>() {
+                            Some(GrantFailure::Expired) => RelaySignInError::Expired,
+                            Some(GrantFailure::Denied) => RelaySignInError::Denied,
+                            Some(GrantFailure::Revoked) => RelaySignInError::Revoked,
+                            None => RelaySignInError::Unreachable,
+                        };
+                        tracing::warn!(%error, ?reason, "this computer's sign-in ended");
+                        service.fail(
+                            id,
+                            RelaySignIn {
+                                state: RelaySignInState::Failed,
+                                connect_url,
+                                expires_at: None,
+                                error: Some(reason),
+                            },
+                        );
+                    }
+                }
+            }
+        };
+        {
+            let mut slot = self.slot();
+            if self.cancels.load(Ordering::SeqCst) != cancels {
+                // A cancel arrived while this start was running: it wins.
+                drop(slot);
+                self.clear_progress(id);
+                return Err(ProtoError::new(
+                    ProtoErrorCode::Conflict,
+                    "this computer's sign-in was cancelled",
+                    "Start it again from Settings → Hosts & devices",
+                ));
+            }
+            // Installed before the task can reach the commit point, which
+            // needs this lock.
+            slot.live = Some(id);
+            slot.task = Some(tokio::spawn(run));
+        }
         self.set_progress(
             id,
             RelaySignIn {
@@ -315,82 +606,6 @@ impl ConnectSignIn {
             },
         );
         tracing::info!(%connect_url, "started signing this computer in to rein-connect");
-
-        let service = Arc::clone(self);
-        let task = {
-            let grant_id = grant_id.clone();
-            let summary = summary.clone();
-            let connect_url = connect_url.clone();
-            tokio::spawn(async move {
-                let result = service
-                    .client
-                    .finish_device_grant(
-                        &connect_url,
-                        &grant_id,
-                        &summary,
-                        ConnectDeviceKind::Daemon,
-                        candidate,
-                    )
-                    .await;
-                let progress = match result {
-                    Ok(outcome) => {
-                        tracing::info!(
-                            machine = %outcome.machine_id,
-                            %connect_url,
-                            "signed this computer in to rein-connect"
-                        );
-                        // Report first, then wake the connector: whoever sees
-                        // the link move on sees `signed_in` with it.
-                        service.set_progress(
-                            id,
-                            RelaySignIn {
-                                state: RelaySignInState::SignedIn,
-                                connect_url,
-                                expires_at: None,
-                                error: None,
-                            },
-                        );
-                        service.dialer.session_saved();
-                        return;
-                    }
-                    Err(error) => {
-                        let reason = match error.downcast_ref::<GrantFailure>() {
-                            Some(GrantFailure::Expired) => RelaySignInError::Expired,
-                            Some(GrantFailure::Denied) => RelaySignInError::Denied,
-                            Some(GrantFailure::Revoked) => RelaySignInError::Revoked,
-                            None => RelaySignInError::Unreachable,
-                        };
-                        tracing::warn!(%error, ?reason, "this computer's sign-in ended");
-                        RelaySignIn {
-                            state: RelaySignInState::Failed,
-                            connect_url,
-                            expires_at: None,
-                            error: Some(reason),
-                        }
-                    }
-                };
-                service.set_progress(id, progress);
-            })
-        };
-        {
-            let mut job = self
-                .job
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            match job.take() {
-                // A start that began later already owns the slot.
-                Some(newer) if newer.id > id => {
-                    task.abort();
-                    *job = Some(newer);
-                }
-                previous => {
-                    if let Some(previous) = previous {
-                        previous.task.abort();
-                    }
-                    *job = Some(Job { id, task });
-                }
-            }
-        }
 
         Ok(ConnectSignInOutcome::Started {
             grant_id,
@@ -944,9 +1159,10 @@ mod tests {
             fixture.service.progress().map(|progress| progress.state),
             Some(RelaySignInState::Waiting)
         );
-        fixture.service.cancel();
+        assert_eq!(fixture.service.cancel(), CancelOutcome::Cancelled);
         assert!(fixture.service.progress().is_none());
-        assert!(fixture.service.job.lock().unwrap().is_none());
+        assert!(fixture.service.slot().live.is_none());
+        assert_eq!(fixture.service.cancel(), CancelOutcome::Idle);
 
         // A second start replaces the first: one job, the newest.
         fixture
@@ -954,25 +1170,13 @@ mod tests {
             .start(request(&server.uri()))
             .await
             .expect("first");
-        let first = fixture
-            .service
-            .job
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|job| job.id);
+        let first = fixture.service.slot().live;
         fixture
             .service
             .start(request(&server.uri()))
             .await
             .expect("second");
-        let second = fixture
-            .service
-            .job
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|job| job.id);
+        let second = fixture.service.slot().live;
         assert!(second > first);
         assert_eq!(
             fixture.service.progress().map(|progress| progress.state),
@@ -980,6 +1184,130 @@ mod tests {
         );
         assert!(!fixture.client.is_logged_in());
         assert!(Credentials::load(&fixture.dir).unwrap().is_none());
+    }
+
+    /// Pauses the next commit at one side of its lock; returns the "it got
+    /// here" and "go on" ends.
+    fn pause_commit(
+        service: &ConnectSignIn,
+        locked: bool,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (arrived, arrived_rx) = std::sync::mpsc::channel();
+        let (go_tx, go) = std::sync::mpsc::channel();
+        service.pauses.lock().unwrap().push(CommitPause {
+            locked,
+            arrived,
+            go,
+        });
+        (arrived_rx, go_tx)
+    }
+
+    /// Waits for a paused commit without blocking the runtime.
+    async fn reached(arrived: std::sync::mpsc::Receiver<()>) {
+        tokio::task::spawn_blocking(move || arrived.recv_timeout(Duration::from_secs(10)))
+            .await
+            .expect("join")
+            .expect("the commit reaches the pause");
+    }
+
+    async fn approving_server() -> MockServer {
+        let server = MockServer::start().await;
+        mount_start(&server, 1).await;
+        mount_approval(&server).await;
+        server
+    }
+
+    #[tokio::test]
+    async fn a_cancel_that_wins_the_commit_lock_saves_nothing() {
+        let server = approving_server().await;
+        let fixture = fixture();
+        let (before_lock, go) = pause_commit(&fixture.service, false);
+        let (in_lock, go_in_lock) = pause_commit(&fixture.service, true);
+
+        fixture
+            .service
+            .start(request(&server.uri()))
+            .await
+            .expect("start");
+        // The grant is approved and its commit is about to take the lock.
+        reached(before_lock).await;
+        assert_eq!(fixture.service.cancel(), CancelOutcome::Cancelled);
+        go.send(()).unwrap();
+        // The commit gets the lock after the cancel and writes nothing.
+        reached(in_lock).await;
+        go_in_lock.send(()).unwrap();
+        let service = Arc::clone(&fixture.service);
+        let after = tokio::task::spawn_blocking(move || service.cancel())
+            .await
+            .unwrap();
+        assert_eq!(after, CancelOutcome::Idle, "nothing was committed");
+        assert!(Credentials::load(&fixture.dir).unwrap().is_none());
+        assert!(!fixture.client.is_logged_in());
+        assert!(fixture.service.progress().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_cancel_during_or_after_the_commit_says_it_already_finished() {
+        let server = approving_server().await;
+        let fixture = fixture();
+        let (in_lock, go) = pause_commit(&fixture.service, true);
+
+        fixture
+            .service
+            .start(request(&server.uri()))
+            .await
+            .expect("start");
+        // The commit holds the lock: a cancel now waits for it, then says so.
+        reached(in_lock).await;
+        let service = Arc::clone(&fixture.service);
+        let cancel = std::thread::spawn(move || service.cancel());
+        go.send(()).unwrap();
+        assert_eq!(cancel.join().unwrap(), CancelOutcome::AlreadyCommitted);
+        assert_eq!(
+            fixture.service.progress().map(|progress| progress.state),
+            Some(RelaySignInState::SignedIn)
+        );
+        assert_eq!(
+            Credentials::load(&fixture.dir).unwrap().unwrap().machine_id,
+            "machine-new"
+        );
+        assert!(fixture.client.is_logged_in());
+
+        // Later, the same answer.
+        assert_eq!(fixture.service.cancel(), CancelOutcome::AlreadyCommitted);
+        assert!(fixture.client.is_logged_in());
+    }
+
+    #[tokio::test]
+    async fn a_start_during_a_commit_waits_and_sees_the_saved_session() {
+        let server = approving_server().await;
+        let fixture = fixture();
+        let (in_lock, go) = pause_commit(&fixture.service, true);
+
+        fixture
+            .service
+            .start(request(&server.uri()))
+            .await
+            .expect("start");
+        reached(in_lock).await;
+        fixture.service.dialer.set_status(RelayLinkStatus {
+            connect_url: Some(server.uri()),
+            ..RelayLinkStatus::new(RelayLinkState::Connected)
+        });
+        let service = Arc::clone(&fixture.service);
+        let uri = server.uri();
+        let second = tokio::spawn(async move { service.start(request(&uri)).await });
+        go.send(()).unwrap();
+        assert_eq!(
+            second.await.unwrap(),
+            Ok(ConnectSignInOutcome::AlreadySignedIn),
+            "the second start saw the first one's session, not a blank one"
+        );
+        assert_eq!(registered_keys(&server).await.len(), 1, "one grant only");
+        assert_eq!(
+            Credentials::load(&fixture.dir).unwrap().unwrap().machine_id,
+            "machine-new"
+        );
     }
 
     #[tokio::test]
