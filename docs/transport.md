@@ -675,8 +675,10 @@ relay path, which is re-dialed later. The minted URL is only dialed; the path's
 status label stays `relay`, so the token never reaches the status bar. A relay
 error `peer_offline`, `daemon_offline` or `daemon_missing` for the path's
 `conn_id` (or with no `conn_id`, from an older relay) fails the relay path at
-once; any other relay error (backpressure, rate limits) is informational and
-ends nothing.
+once. Any other error naming the path's `conn_id` means the relay refused that
+`open` and kept no session (busy, `conn_id` in use), so it fails the path too
+and the engine re-dials it; an error without a `conn_id` (backpressure on a
+live session, rate limits) is informational and ends nothing.
 
 A path's named failure (`relayHostOffline`, `relaySignedOut`,
 `relayUnreachable`) is cleared when its relay socket opens or a session is
