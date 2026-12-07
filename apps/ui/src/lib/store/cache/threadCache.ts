@@ -156,7 +156,16 @@ function shortToolName(name: string): string {
 function savedItem(item: TurnItem): TurnItem {
   switch (item.kind) {
     case "message":
-      return { ...item, text: redactSecrets(item.text), streaming: false };
+      return {
+        ...item,
+        text: redactSecrets(item.text),
+        streaming: false,
+        attachments: item.attachments.map((attachment) => ({
+          ...attachment,
+          name: redactSecrets(attachment.name),
+          local_path: redactSecrets(attachment.local_path),
+        })),
+      };
     case "tool":
       return {
         ...item,
@@ -170,7 +179,17 @@ function savedItem(item: TurnItem): TurnItem {
         },
       };
     case "approval":
-      return { ...item, prompt: redactSecrets(item.prompt) };
+      return {
+        ...item,
+        // A command approval's prompt is the command line (Codex, OpenCode's
+        // shell, an ACP execute); a permission's can be any tool input. Both
+        // keep only their kind, options and decision.
+        prompt:
+          item.approvalKind === "command" || item.approvalKind === "permission"
+            ? ""
+            : redactSecrets(item.prompt),
+        options: item.options.map((option) => ({ ...option, label: redactSecrets(option.label) })),
+      };
     case "error":
       return {
         ...item,
@@ -190,12 +209,29 @@ function savedItem(item: TurnItem): TurnItem {
 }
 
 function savedTurn(turn: StreamTurn): StreamTurn {
-  return { ...turn, items: turn.items.map(savedItem) };
+  const changes = turn.changes && {
+    ...turn.changes,
+    note: turn.changes.note === null ? null : redactSecrets(turn.changes.note),
+    files: turn.changes.files.map((file) => ({ ...file, path: redactSecrets(file.path) })),
+  };
+  return { ...turn, items: turn.items.map(savedItem), changes };
 }
 
 /** A summary as it is saved: its title can be the first words of a prompt. */
 export function savedSummary(summary: ThreadSummary): ThreadSummary {
-  return { ...summary, title: redactSecrets(summary.title) };
+  return {
+    ...summary,
+    title: redactSecrets(summary.title),
+    workspace_path: redactSecrets(summary.workspace_path),
+    ...(summary.project_path === undefined
+      ? {}
+      : { project_path: redactSecrets(summary.project_path) }),
+    ...(summary.branch === undefined ? {} : { branch: redactSecrets(summary.branch) }),
+    limit: summary.limit && {
+      ...summary.limit,
+      message: summary.limit.message === null ? null : redactSecrets(summary.limit.message),
+    },
+  };
 }
 
 /**

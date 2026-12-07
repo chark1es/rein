@@ -153,15 +153,24 @@ Two features are exceptions, and the server can read what they carry:
 
 On your phone, sign-in and pairing secrets are kept in the iOS Keychain or the
 Android Keystore. App settings stay in the app's own storage on the phone. So the app can open on
-your threads before it reconnects, each device (phone, desktop app or browser) also keeps, in its
-own storage, a copy of each computer's thread list (titles and status) and of up to 50 recently
-opened threads per computer: the messages, plans and errors in them. A tool call is kept only as
-its name and whether it finished; for a tool that reads, edits or searches files, the file path or
-search pattern too. Its command line, input and output are never kept. Text that looks like a password, key or
-token is replaced with "[redacted]" before it is saved, and messages still being sent are not
-saved. The copy never leaves the device. It is deleted when you sign out or delete your account,
-when you remove, replace or leave a computer or pairing, when a computer refuses the device, and
-after 30 days unused.
+your threads before it reconnects, each device (phone, desktop app or browser) also keeps a copy,
+in its own storage, of what each of your computers last sent it:
+
+- the thread list: each thread's title, status, project and workspace folder, branch, model,
+  usage and flags, the computer's list of hosts (name, platform, agents, when last seen), and
+  where in the computer's history the copy left off;
+- for up to 50 recently opened threads per computer: the messages (with each attachment's name,
+  type, size and where it is stored on the computer), plans, errors and delegated-task text; for
+  each approval, its kind, choices and your answer, and the question or plan it asked about, but
+  never a command or a permission request; each tool call's name, status and timing (for a tool that
+  reads, edits or searches files, also the file path or search pattern); and the paths and line
+  counts of files a turn changed.
+
+Text and paths that look like a password, key or token are replaced with "[redacted]" before
+they are saved. Command lines, tool input and output, messages still being sent and guest
+messages are never saved. The copy never leaves the device. It is deleted when you sign out or
+delete your account, when you remove, replace or leave a computer or pairing, when a computer
+refuses the device, and after 30 days unused.
 
 ## Retention and deletion
 

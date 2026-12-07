@@ -167,6 +167,76 @@ describe("savedLogFrom", () => {
     expect(summaries).toEqual(["src/main.rs", "TODO", "", "", "", ""]);
   });
 
+  it("saves no command approval prompt and redacts paths and option labels", () => {
+    const key = `ghp_${"aB3dE5fG7hJ9kL2mN4pQ".repeat(2)}`;
+    const approval = (approvalKind: string, prompt: string) =>
+      ({
+        kind: "approval",
+        itemId: approvalKind,
+        approvalId: approvalKind,
+        approvalKind,
+        prompt,
+        options: [{ id: "allow", label: `Always allow curl -H "Bearer ${key}"` }],
+      }) as StreamTurn["items"][number];
+    const saved = savedLogFrom(
+      log([
+        {
+          ...turn("a", ""),
+          items: [
+            approval("command", "rm -rf build && make deploy"),
+            approval("permission", "Fetch https://example.com/?token=1"),
+            approval("question", "Which branch?"),
+          ],
+          changes: {
+            thread_id: "t",
+            turn_id: "a",
+            files: [
+              {
+                path: `config/${key}.env`,
+                added: 1,
+                removed: 0,
+                before_etag: null,
+                after_etag: null,
+              },
+            ],
+            complete: true,
+            note: null,
+          },
+        } as StreamTurn,
+      ]),
+    );
+    const items = saved?.log.turns[0]?.items ?? [];
+    const prompts = items.map((item) => (item.kind === "approval" ? item.prompt : null));
+    expect(prompts).toEqual(["", "", "Which branch?"]);
+    // Kind and options stay, without the credential in a label.
+    expect(items[0]).toMatchObject({ approvalKind: "command" });
+    expect(JSON.stringify(saved?.log)).not.toContain(key);
+    expect(saved?.log.turns[0]?.changes?.files[0]?.path).toBe("config/[redacted].env");
+  });
+
+  it("redacts a summary's workspace path, project path and branch", async () => {
+    const key = `sk-ant-${"aB3dE5fG7hJ9kL2mN4pQ".repeat(2)}`;
+    const cache = new ThreadCache(memoryBackend());
+    await cache.saveHost(
+      "machine:m_1",
+      snapshot("journal:jrn_a", {
+        threads: [
+          {
+            ...summary("t1"),
+            workspace_path: `/home/me/${key}/repo`,
+            project_path: `/home/me/${key}`,
+            branch: `fix/${key}`,
+          } as ThreadSummary,
+        ],
+        threadSeqs: { t1: 1 },
+      }),
+    );
+    const saved = (await cache.loadTarget("machine:m_1"))?.threads[0];
+    expect(saved?.workspace_path).toBe("/home/me/[redacted]/repo");
+    expect(saved?.project_path).toBe("/home/me/[redacted]");
+    expect(saved?.branch).toBe("fix/[redacted]");
+  });
+
   it("saves a list without a credential in a title", async () => {
     const key = `sk-ant-${"aB3dE5fG7hJ9kL2mN4pQ".repeat(2)}`;
     const cache = new ThreadCache(memoryBackend());

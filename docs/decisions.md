@@ -5552,10 +5552,12 @@ server replay with a snapshot fallback; this adopts that shape without changing 
 
 *Saved copy.* IndexedDB (`rein-thread-cache`): 50 logs per daemon, 2 MB per log (newest turns
 kept, marked trimmed), lists of at most 1,000 summaries and 4 MB, 50 MB in all (least recently
-used logs first, then whole least recently used hosts), 30 days. Messages, plans, approval prompts,
-errors, subagent tasks and thread titles go through a redactor ported from `rein-memory`'s
+used logs first, then whole least recently used hosts), 30 days. Messages, plans, approval prompts and
+option labels, errors, subagent tasks, attachment names and paths, changed-file paths and a
+summary's title, workspace and project paths and branch go through a redactor ported from `rein-memory`'s
 credential rules (`[redacted]` replaces the value); tool calls keep only name and status (plus the path or
-pattern of a file tool), never a command line, input or output; sends in flight, in-flight approvals and guest messages are not saved.
+pattern of a file tool), never a command line, input or output; command and permission approvals
+keep their kind, options and decision but not their prompt; sends in flight, in-flight approvals and guest messages are not saved.
 
 *Replay.* The daemon takes a per-connection replay gate, reads the head under the append lock,
 releases the lock and streams `(since, head]` in pages of 256. The journal forwarder keeps draining
