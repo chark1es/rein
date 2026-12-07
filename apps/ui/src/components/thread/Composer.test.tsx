@@ -1953,6 +1953,27 @@ describe("follow-up behaviour and queued messages", () => {
     );
   });
 
+  it("shows Queue, not Steer, while the computer is out of reach (ADR-093)", async () => {
+    setFollowUpBehavior("steer");
+    mock.state.connection.status = "offline";
+    mock.sendMessage.mockResolvedValue("queued");
+    render(showQueued());
+    const send = screen.getByRole("button", { name: "Send reply" });
+
+    // A press would queue, so the button says so.
+    expect(send.dataset.action).toBe("queue");
+    fireEvent.change(textarea(), { target: { value: "later" } });
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    await waitFor(() =>
+      expect(mock.sendMessage).toHaveBeenLastCalledWith(
+        THREAD,
+        "later",
+        [],
+        expect.objectContaining({ steer: false }),
+      ),
+    );
+  });
+
   it("shows Steer when the client default is Steer and the agent can take it", async () => {
     setFollowUpBehavior("steer");
     render(showQueued());

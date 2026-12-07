@@ -174,7 +174,8 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   const multiline = useMultilineEnter();
   const running = isTurnRunning(summary);
   const canSteer = summary.steer;
-  const defaultAction = running && canSteer ? followUp : "queue";
+  // `defaultAction` is set below, once `writable` is known: a reply written
+  // while the daemon is out of reach always waits in the queue (ADR-093).
   const beginEditRef = useRef<(message: QueuedMessage) => void>(() => {});
   // Rows come from the queue cache, which the daemon serves separately from
   // the summary; a bounded page is all this composer needs to act on.
@@ -262,6 +263,9 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
 
   const online = connection === "online";
   const writable = online && hostOnline;
+  // Steering needs the running turn's daemon now, so the button shows Steer
+  // only when a press would really steer; offline it queues and says so.
+  const defaultAction = running && canSteer && writable ? followUp : "queue";
   // A text reply to a thread the daemon already has can be written and sent
   // while its host reconnects: the outbox holds it and sends it when the host
   // is back (ADR-093). Files, mentions, steering and queue edits still need a
@@ -972,7 +976,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
           : (attachments.blockedReason ??
             (attachments.attachments.length > 0 ? attachReason : null) ??
             disabledReason ??
-            (defaultAction === "steer" && running && canSteer
+            (defaultAction === "steer"
               ? t("send.steerTitle")
               : running
                 ? t("send.queueTitle")
@@ -983,7 +987,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     >
       {editing ? (
         <CheckIcon className="q-icon" strokeWidth={2} aria-hidden />
-      ) : defaultAction === "steer" && running && canSteer ? (
+      ) : defaultAction === "steer" ? (
         <CornerDownRightIcon className="q-icon" strokeWidth={2} aria-hidden />
       ) : running ? (
         <ListEndIcon className="q-icon" strokeWidth={2} aria-hidden />
