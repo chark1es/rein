@@ -258,6 +258,18 @@
       "message": "デーモンへの安全な経路がありません。",
       "hint": "クライアントは自動的に再接続します。繰り返し起きる場合は、マシンのネットワークを確認してください。"
     },
+    "relaySignedOut": {
+      "message": "このデバイスは rein-connect からサインアウトしています。",
+      "hint": "リレー経由でこのマシンに接続するには、もう一度サインインしてください。"
+    },
+    "relayHostOffline": {
+      "message": "このマシンのデーモンは rein-connect に接続していません。",
+      "hint": "コンピューターがスリープ中かオフラインの可能性があります。復帰すると rein が自動で再接続します。"
+    },
+    "relayUnreachable": {
+      "message": "rein-connect に接続できませんでした。",
+      "hint": "このデバイスのインターネット接続を確認してください。rein は再試行を続けます。"
+    },
     "notPaired": {
       "message": "このブラウザーはどのデーモンともペアリングされていません。",
       "hint": "デーモンのペアリングコードをスキャンしてから、アプリを開き直してください。"
@@ -329,6 +341,10 @@
     "unsupportedVersion": {
       "message": "このアプリとデーモンに共通のプロトコルバージョンがありません。",
       "hint": "両方の rein を更新してから再接続してください。"
+    },
+    "relayRestarting": {
+      "message": "rein-connect が再起動しています。",
+      "hint": "rein は数秒以内に自動で再接続します。"
     }
   },
   "notifications": {

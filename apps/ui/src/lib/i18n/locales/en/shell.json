@@ -260,6 +260,18 @@
       "message": "No secure path to the daemon is available.",
       "hint": "The client reconnects automatically. If it keeps happening, check the machine's network."
     },
+    "relaySignedOut": {
+      "message": "This device is signed out of rein-connect.",
+      "hint": "Sign in again to reach this machine through the relay."
+    },
+    "relayHostOffline": {
+      "message": "This machine's daemon is not connected to rein-connect.",
+      "hint": "The computer may be asleep or offline. rein reconnects when it comes back."
+    },
+    "relayUnreachable": {
+      "message": "rein-connect could not be reached.",
+      "hint": "Check this device's internet connection. rein keeps retrying."
+    },
     "notPaired": {
       "message": "This browser is not paired with a daemon.",
       "hint": "Scan the daemon's pairing code, then reopen the app."
@@ -331,6 +343,10 @@
     "unsupportedVersion": {
       "message": "This app and the daemon don't share a protocol version.",
       "hint": "Update rein on both sides, then reconnect."
+    },
+    "relayRestarting": {
+      "message": "rein-connect is restarting.",
+      "hint": "rein reconnects on its own within a few seconds."
     }
   },
   "notifications": {
