@@ -201,4 +201,32 @@ describe("relay presence pushes (ADR-092)", () => {
     expect(await refresh()).toBe(true);
     expect(remoteStore.getState().relayReachable).toBe(true);
   });
+
+  it("never lets a slow account refresh undo a newer unreachable answer", async () => {
+    remoteStore.setState({ ...initial, phase: "signed_in" });
+    const unreachable = Object.assign(new Error("fetch failed"), { code: "network", hint: null });
+    const device = { id: "dev_1" };
+    let answerMe: (value: unknown) => void = () => undefined;
+    const client = {
+      device,
+      me: vi.fn(() => new Promise((resolve) => (answerMe = resolve))),
+      machines: vi
+        .fn()
+        .mockResolvedValueOnce([machine("m1", true)])
+        .mockRejectedValueOnce(unreachable),
+      linkedMachines: vi.fn(() => Promise.resolve(null)),
+      listPairings: vi.fn(() => Promise.resolve([])),
+    } as unknown as ConnectClient;
+    setConnectClient(client);
+
+    // The account refresh starts first and is slow; a later machine read fails.
+    const slow = refresh();
+    await vi.waitFor(() => expect(client.me).toHaveBeenCalled());
+    expect(await refreshMachines()).toBe(false);
+    expect(remoteStore.getState().relayReachable).toBe(false);
+
+    answerMe({ user: { id: "u1" }, devices: [device] });
+    expect(await slow).toBe(true);
+    expect(remoteStore.getState().relayReachable).toBe(false);
+  });
 });

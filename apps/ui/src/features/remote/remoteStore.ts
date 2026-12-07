@@ -1009,7 +1009,7 @@ export async function refresh(): Promise<boolean> {
       activeMachineId: remoteStore.getState().activeMachineId,
       lastSyncAt: Date.now(),
       error: null,
-      relayReachable: true,
+      ...reachabilityFrom(read, true),
     });
     if (fresh) leaveSwitchedOffMachine();
     // A device that never began its allowlist begins it now (`verified.ts`).
@@ -1018,7 +1018,7 @@ export async function refresh(): Promise<boolean> {
   } catch (error) {
     // Same as above: a session that already ended has no error to show.
     if (currentConnectClient() !== client) return false;
-    patch({ error: describe(error), relayReachable: relayAnswered(error) });
+    patch({ error: describe(error), ...reachabilityFrom(read, relayAnswered(error)) });
     return false;
   }
 }
@@ -1067,6 +1067,20 @@ type MachineRead = { seq: number; switchChanges: number; presencePushes: number 
 function startMachineRead(): MachineRead {
   machineReadsStarted += 1;
   return { seq: machineReadsStarted, switchChanges, presencePushes };
+}
+
+/**
+ * The newest evidence of whether rein-connect answers (ADR-092): the read it
+ * came from, or every read started so far for a presence push. A read that
+ * started earlier and finishes later never overwrites it, so a slow account
+ * refresh can't say "reachable" over a newer read that found it unreachable.
+ */
+let reachabilityApplied = 0;
+
+function reachabilityFrom(read: MachineRead, reachable: boolean): { relayReachable?: boolean } {
+  if (read.seq <= reachabilityApplied) return {};
+  reachabilityApplied = read.seq;
+  return { relayReachable: reachable };
 }
 
 /** A machine row with a presence push applied: online state and both "last seen" fields. */
@@ -1211,14 +1225,16 @@ export async function refreshMachines(): Promise<boolean> {
     patch({
       ...machinesPatch(machines, linked, read),
       lastSyncAt: Date.now(),
-      relayReachable: true,
+      ...reachabilityFrom(read, true),
     });
     leaveSwitchedOffMachine();
     return true;
   } catch (error) {
     // A failed background read keeps the last answer; Settings shows errors.
     // It still says whether rein-connect answered at all.
-    if (currentConnectClient() === client) patch({ relayReachable: relayAnswered(error) });
+    if (currentConnectClient() === client) {
+      patch(reachabilityFrom(read, relayAnswered(error)));
+    }
     return false;
   }
 }
@@ -1245,6 +1261,8 @@ export function applyRelayPresence(presence: RelayPresence): void {
   if (!known) return;
   presencePushes += 1;
   pushedPresence.set(presence.machineId, { seq: presencePushes, presence });
+  // Newer than every read started so far: none of them may undo it.
+  reachabilityApplied = machineReadsStarted;
   const apply = (machine: MachineSummary): MachineSummary =>
     machine.id === presence.machineId ? withPresence(machine, presence) : machine;
   patch({

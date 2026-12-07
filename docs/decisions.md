@@ -5576,7 +5576,8 @@ computer going offline showed up only at the next 30 s poll.
   only while the status is degraded; liveness schedules nothing while degraded and restarts when
   the transport reports online.
 - *An expired session is not a failure.* A `sessionExpired` close (ADR-091: the computer dropped a
-  session the app had opened) dials a fresh session at once, without backoff or a counted attempt.
+  session the app had opened) dials a fresh session at once, without backoff or a counted attempt;
+  a second expiry within 5 s of the last is treated as a loop and takes the normal backoff.
 - *Latency stays current.* The idle probe stays for liveness; while online, a 15 s refresh
   measures latency on a busy link unless the transport reports its own `rtt_ms`.
 - *Saved threads say so.* While `AppState.savedData` (ADR-094) is set and the connection is not
