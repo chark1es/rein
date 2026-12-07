@@ -68,8 +68,34 @@ export function stripBase(pathname: string): string {
   return pathname.startsWith(`${BASE}/`) ? pathname.slice(BASE.length) : pathname;
 }
 
-function withBase(path: string): string {
+/** A route path as the browser sees it, under the serving base. */
+export function withBase(path: string): string {
   return BASE ? `${BASE}${path === "/" ? "/" : path}` : path;
+}
+
+/** The route a browser sign-in returns through (ADR-011), before the base. */
+export const AUTH_CALLBACK_ROUTE = "/auth/callback";
+
+/** Whether `pathname` is this build's sign-in callback, base included. */
+export function isAuthCallbackPath(pathname: string): boolean {
+  return pathname.replace(/\/+$/, "") === withBase(AUTH_CALLBACK_ROUTE);
+}
+
+/**
+ * Where a finished sign-in may send the page: a path and query inside this
+ * build's base, never the callback itself, another base on the same origin
+ * (the website's `/demo/` beside `/app/`) or another origin. Anything else
+ * lands on the base's root.
+ */
+export function safeReturnTo(value: string | null | undefined): string {
+  const root = withBase("/");
+  if (!value?.startsWith("/") || value.startsWith("//") || value.includes("\\")) {
+    return root;
+  }
+  const pathname = value.split(/[?#]/, 1)[0] ?? "";
+  if (BASE && pathname !== BASE && !pathname.startsWith(`${BASE}/`)) return root;
+  if (isAuthCallbackPath(pathname)) return root;
+  return value;
 }
 
 export function readRoute(): Route {

@@ -1,0 +1,165 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+/**
+ * The hosted web app (ADR-098) is served by a relay at `/app/`. It signs in to
+ * that relay and comes back through `<origin>/app/auth/callback`.
+ */
+
+const relay = vi.hoisted(() => ({
+  starts: [] as Array<{ url: string; redirect: string }>,
+  completions: [] as string[],
+}));
+
+vi.mock("@/lib/store/appStore", () => ({
+  pushToast: vi.fn(),
+  navigate: vi.fn(),
+  getState: () => ({ connection: { status: "offline" } }),
+  restartConnection: vi.fn(),
+}));
+
+vi.mock("./connect", async (original) => ({
+  ...(await original<typeof import("./connect")>()),
+  deviceRegistration: vi.fn(async (kind: string, name: string) => ({
+    name,
+    kind,
+    proof_public_key: "proof",
+    noise_static_public_key: "noise",
+    platform: "web",
+    machine_name: null,
+  })),
+  readCredentials: vi.fn(async () => null),
+  connectProviders: vi.fn(async () => []),
+  startLogin: vi.fn(async (url: string, _provider: string, redirect: string) => {
+    relay.starts.push({ url, redirect });
+    return { provider: "orbit", authorize_url: "https://id.example/authorize", state: "s1" };
+  }),
+  completeLogin: vi.fn(
+    async (_url: string, _p: string, _s: string, _c: string, redirect: string) => {
+      relay.completions.push(redirect);
+      throw new Error("exchange stubbed");
+    },
+  ),
+}));
+
+function memoryStorage(): Storage {
+  const map = new Map<string, string>();
+  return {
+    get length() {
+      return map.size;
+    },
+    clear: () => map.clear(),
+    getItem: (key) => map.get(key) ?? null,
+    key: (index) => [...map.keys()][index] ?? null,
+    removeItem: (key) => {
+      map.delete(key);
+    },
+    setItem: (key, value) => {
+      map.set(key, value);
+    },
+  };
+}
+
+type FakeWindow = {
+  sessionStorage: Storage;
+  location: { pathname: string; search: string; assign: ReturnType<typeof vi.fn> };
+  history: { replaceState: ReturnType<typeof vi.fn> };
+};
+
+async function hostedApp(pathname: string, search = "", session = memoryStorage()) {
+  vi.stubEnv("BASE_URL", "/app/");
+  vi.stubEnv("VITE_REIN_WEB_HOSTED", "1");
+  vi.stubGlobal("window", {
+    localStorage: memoryStorage(),
+    sessionStorage: session,
+    navigator: { userAgent: "Mozilla/5.0 (X11; Linux x86_64) Chrome/140.0" },
+    location: {
+      origin: "https://relay.example",
+      pathname,
+      search,
+      assign: vi.fn(),
+      replace: vi.fn(),
+    },
+    history: { replaceState: vi.fn() },
+    addEventListener: vi.fn(),
+  });
+  vi.resetModules();
+  const store = await import("./remoteStore");
+  return { store, window: window as unknown as FakeWindow };
+}
+
+afterEach(() => {
+  relay.starts.length = 0;
+  relay.completions.length = 0;
+  vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
+  vi.resetModules();
+});
+
+describe("hosted web app sign-in", () => {
+  it("uses the relay that served the page", async () => {
+    const { store } = await hostedApp("/app/");
+    expect(store.DEFAULT_CONNECT_URL).toBe("https://relay.example");
+    expect(store.getRemoteState().connectUrl).toBe("https://relay.example");
+  });
+
+  it("starts with the callback under the base and remembers where it was", async () => {
+    const { store, window: page } = await hostedApp("/app/t/thr_1", "?x=1");
+    await store.signIn("orbit");
+    expect(relay.starts).toEqual([
+      { url: "https://relay.example", redirect: "https://relay.example/app/auth/callback" },
+    ]);
+    expect(page.location.assign).toHaveBeenCalledWith("https://id.example/authorize");
+    const pending = JSON.parse(page.sessionStorage.getItem("rein.remote.pending-login") ?? "{}");
+    expect(pending.returnTo).toBe("/app/t/thr_1?x=1");
+    expect(pending.redirectUri).toBe("https://relay.example/app/auth/callback");
+  });
+
+  it("finishes on /app/auth/callback and puts the base root back", async () => {
+    const session = memoryStorage();
+    session.setItem(
+      "rein.remote.pending-login",
+      JSON.stringify({
+        provider: "orbit",
+        state: "s1",
+        redirectUri: "https://relay.example/app/auth/callback",
+        connectUrl: "https://relay.example",
+        returnTo: "/app/",
+      }),
+    );
+    const { store, window: page } = await hostedApp(
+      "/app/auth/callback",
+      "?error=access_denied&error_description=Denied",
+      session,
+    );
+    store.initializeRemote();
+    await vi.waitFor(() => expect(page.history.replaceState).toHaveBeenCalledWith({}, "", "/app/"));
+    expect(store.getRemoteState().error).toEqual({ kind: "sent", text: "Denied" });
+  });
+
+  it("exchanges the code with the redirect it started with", async () => {
+    const session = memoryStorage();
+    session.setItem(
+      "rein.remote.pending-login",
+      JSON.stringify({
+        provider: "orbit",
+        state: "s1",
+        redirectUri: "https://relay.example/app/auth/callback",
+        connectUrl: "https://relay.example",
+        returnTo: "/app/",
+      }),
+    );
+    const { store } = await hostedApp("/app/auth/callback", "?code=c1&state=s1", session);
+    store.initializeRemote();
+    await vi.waitFor(() =>
+      expect(relay.completions).toEqual(["https://relay.example/app/auth/callback"]),
+    );
+  });
+
+  it("ignores the site's root callback path", async () => {
+    const { store, window: page } = await hostedApp("/auth/callback", "?code=c1&state=s1");
+    store.initializeRemote();
+    await Promise.resolve();
+    expect(relay.completions).toEqual([]);
+    expect(page.history.replaceState).not.toHaveBeenCalled();
+  });
+});

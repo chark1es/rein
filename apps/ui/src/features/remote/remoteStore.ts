@@ -44,6 +44,7 @@ import {
 } from "@/lib/host-switch";
 import { i18n } from "@/lib/i18n";
 import { APP_REDIRECT, isAppProtocol } from "@/lib/legacy";
+import { hostedRelayUrl } from "@/lib/platform/hosted";
 import { parsePairingUrl } from "@/lib/platform/pairingUrl";
 import { takeConnectPair, takeOidcCallback } from "@/lib/platform/pending";
 import {
@@ -52,6 +53,7 @@ import {
   writeSessionState,
 } from "@/lib/platform/sessionState";
 import { listenOnShell } from "@/lib/platform/tauri";
+import { AUTH_CALLBACK_ROUTE, isAuthCallbackPath, safeReturnTo, withBase } from "@/lib/router";
 import {
   getState as getAppState,
   navigate,
@@ -277,7 +279,8 @@ function newCodeCheck(check: Omit<SasConfirm, "waiting" | "attempt">, attempt: n
 }
 
 const PENDING_LOGIN_KEY = "rein.remote.pending-login";
-export const DEFAULT_CONNECT_URL = "https://rein.spwnd.dev";
+/** The hosted web app (ADR-098) signs in to the relay that served it. */
+export const DEFAULT_CONNECT_URL = hostedRelayUrl() ?? "https://rein.spwnd.dev";
 
 /** Which app shell is hosting this page; mobile has no local daemon. */
 export function shellKind(): "desktop" | "mobile" | "web" {
@@ -723,18 +726,20 @@ function finishDeepLinks(urls: unknown): void {
 
 async function finishRedirectCallback(): Promise<void> {
   if (typeof window === "undefined") return;
-  if (window.location.pathname !== "/auth/callback") return;
+  if (!isAuthCallbackPath(window.location.pathname)) return;
   const params = new URLSearchParams(window.location.search);
-  const returnTo = await finishCallback(params);
+  const finished = await finishCallback(params);
+  // Only somewhere inside this build's base (ADR-098).
+  const returnTo = finished && safeReturnTo(finished);
   try {
-    if (returnTo && returnTo !== "/auth/callback") {
+    if (returnTo && returnTo !== withBase("/")) {
       // Reloading is deliberate: the app booted on the callback route and its
       // router already read that path. A fresh load returns to the route the
       // person left, with the new credentials already in the secret store.
       window.location.replace(returnTo);
       return;
     }
-    window.history.replaceState({}, "", "/");
+    window.history.replaceState({}, "", withBase("/"));
   } catch {
     // A webview that refuses history edits still has a working app.
   }
@@ -1468,7 +1473,7 @@ async function persistAccount(user: ConnectUser, device: ConnectDevice): Promise
 function redirectUriForShell(): string {
   // The desktop and phone apps always return through their registered scheme.
   if (shellKind() !== "web") return APP_REDIRECT;
-  return `${window.location.origin}/auth/callback`;
+  return `${window.location.origin}${withBase(AUTH_CALLBACK_ROUTE)}`;
 }
 
 function deviceKind(): ConnectDeviceKind {
