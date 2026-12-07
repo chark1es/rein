@@ -53,6 +53,7 @@ async-trait.workspace = true
 http-body-util = "0.1.5"
 reqwest = { workspace = true, features = ["cookies"] }
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite.workspace = true
 tower = { workspace = true, features = ["util"] }
 wiremock.workspace = true

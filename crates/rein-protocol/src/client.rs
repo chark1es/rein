@@ -208,6 +208,26 @@ pub enum ClientRequest {
         #[serde(default)]
         #[ts(optional)]
         turn_id: Option<TurnId>,
+        /// Client-generated id for this message, normally a UUID.
+        ///
+        /// Makes the send idempotent (ADR-093): a second `send_message` with
+        /// the same id on the same thread never appends the message twice.
+        /// While the first is still running the second waits for its outcome;
+        /// once it has finished the second gets the same answer
+        /// (`message_accepted`, or the same refusal). The daemon journals the
+        /// message under an item id derived from this one, so the answer
+        /// survives a daemon restart for as long as the message is in the
+        /// thread. A steer is deduplicated the same way, and an unclear steer
+        /// stays unclear on a resend rather than being written twice.
+        ///
+        /// A client resends with the same id after a timeout or a dropped
+        /// connection to learn what happened, but only to a daemon whose
+        /// `hello` reports `client_message_ids`: an older daemon ignores the
+        /// field and would append the message again. Omitted means an
+        /// ordinary, non-idempotent send.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        client_message_id: Option<String>,
     },
     /// Change one message waiting in a thread's queue.
     ///
@@ -2525,6 +2545,31 @@ mod tests {
     }
 
     #[test]
+    fn a_client_message_id_is_optional_and_round_trips() {
+        let request: ClientRequest = serde_json::from_value(serde_json::json!({
+            "type": "send_message",
+            "thread_id": "th_1",
+            "text": "hello",
+            "attachments": [],
+            "client_message_id": "0193b2c4-7d1e-7a00-8000-000000000001"
+        }))
+        .expect("a send with an id parses");
+        let ClientRequest::SendMessage {
+            client_message_id, ..
+        } = &request
+        else {
+            panic!("expected send_message, got {request:?}");
+        };
+        assert_eq!(
+            client_message_id.as_deref(),
+            Some("0193b2c4-7d1e-7a00-8000-000000000001")
+        );
+        let back: ClientRequest =
+            serde_json::from_value(serde_json::to_value(&request).unwrap()).unwrap();
+        assert_eq!(back, request);
+    }
+
+    #[test]
     fn a_steer_names_the_turn_it_observed() {
         let request = ClientRequest::SendMessage {
             thread_id: ThreadId::new("th_1"),
@@ -2532,11 +2577,16 @@ mod tests {
             attachments: Vec::new(),
             steer: true,
             turn_id: Some(TurnId::new("turn_1")),
+            client_message_id: None,
         };
         let value = serde_json::to_value(&request).unwrap();
         assert_eq!(value["type"], "send_message");
         assert_eq!(value["steer"], true);
         assert_eq!(value["turn_id"], "turn_1");
+        assert!(
+            value.get("client_message_id").is_none(),
+            "a send without an id leaves the field out for older daemons"
+        );
         let back: ClientRequest = serde_json::from_value(value).unwrap();
         assert_eq!(back, request);
     }

@@ -609,6 +609,7 @@ async fn a_large_queue_stays_out_of_the_summary_and_comes_in_pages() {
                 attachments: Vec::new(),
                 steer: false,
                 turn_id: None,
+                client_message_id: None,
             })
             .await
             .expect("queue the message");
@@ -751,6 +752,7 @@ async fn a_large_prompt_fits_the_paired_frames_and_is_replayed_whole() {
                 attachments: Vec::new(),
                 steer: false,
                 turn_id: None,
+                client_message_id: None,
             })
             .await;
         assert!(

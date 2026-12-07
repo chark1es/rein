@@ -607,6 +607,15 @@ struct SendWork {
     /// watch wake), not typed by the person. It never ends a snooze
     /// (ADR-056).
     automatic: bool,
+    /// Record the attachment references this send takes under `item_id`.
+    ///
+    /// Only a guest Send does: its recovery confirms or releases exactly
+    /// those references. A client's message id (ADR-093) names the item but
+    /// leaves attachments to the ordinary path.
+    hold_attachments: bool,
+    /// The client's id for this message (ADR-093). Its answer is committed
+    /// as a receipt with the append that accepts it.
+    client_message_id: Option<String>,
 }
 
 /// Result of one queue change or read.
@@ -1392,6 +1401,10 @@ struct ThreadRecord {
     state: ThreadState,
     active: Option<ActiveTurn>,
     last_turn_id: Option<TurnId>,
+    /// The receipt the next append commits with: set by a send under a
+    /// client message id right before the append that accepts it (ADR-093),
+    /// and taken by that append whether or not it succeeds.
+    next_receipt: Option<crate::journal::SendReceipt>,
     /// The thread's one harness session: none, being started, or live.
     ///
     /// The slot is what keeps two startups from running at once: a Send or a
@@ -6087,6 +6100,7 @@ impl ThreadManager {
             state: ThreadState::new(now),
             active: None,
             last_turn_id: None,
+            next_receipt: None,
             session: SessionSlot::None,
             session_gen: 0,
             memory_epoch: 0,
@@ -6357,6 +6371,7 @@ impl ThreadManager {
             state,
             active: None,
             last_turn_id: None,
+            next_receipt: None,
             session: SessionSlot::None,
             session_gen: 0,
             memory_epoch: 0,
@@ -6887,6 +6902,7 @@ impl ThreadManager {
             state,
             active: None,
             last_turn_id: None,
+            next_receipt: None,
             session: SessionSlot::None,
             session_gen: 0,
             memory_epoch: 0,
@@ -7666,10 +7682,135 @@ impl ThreadManager {
             SendWork {
                 mode: SendMode::Queue,
                 item_id: Some(guest_item_id(request_id)),
+                hold_attachments: true,
                 ..SendWork::default()
             },
         )
         .await
+    }
+
+    /// Appends a person's message under the id their client chose for it
+    /// (ADR-093).
+    ///
+    /// The message is journaled as item [`client_item_id`], so the thread's
+    /// own record says whether this id already arrived; see
+    /// [`Self::client_message_receipt`]. Delivery is exactly
+    /// [`Self::send_message_with`]'s.
+    pub async fn send_client_message(
+        &self,
+        thread_id: &ThreadId,
+        text: String,
+        attachments: Vec<AttachmentId>,
+        mode: SendMode,
+        turn_id: Option<TurnId>,
+        client_message_id: &str,
+    ) -> Result<AcceptedMessage, ManagerError> {
+        self.send_message_with_work(
+            thread_id,
+            text,
+            attachments,
+            SendWork {
+                mode,
+                turn_id,
+                item_id: Some(client_item_id(client_message_id)),
+                client_message_id: Some(client_message_id.to_owned()),
+                ..SendWork::default()
+            },
+        )
+        .await
+    }
+
+    /// What an earlier send under `client_message_id` left in the thread, if
+    /// anything (ADR-093).
+    ///
+    /// The thread is the record of what arrived, so this reads it rather than
+    /// a marker written apart from the append: a waiting queue row answers
+    /// with its queued id, a turn's delivery claim or transcript row answers
+    /// as accepted, and a steer whose delivery is unknown answers
+    /// [`ManagerError::DeliveryUnclear`] again rather than inviting a second
+    /// write. `Ok(None)` means the thread holds no such message.
+    pub async fn client_message_receipt(
+        &self,
+        thread_id: &ThreadId,
+        client_message_id: &str,
+    ) -> Result<Option<AcceptedMessage>, ManagerError> {
+        // The answer committed with the accepting append is the one a resend
+        // gets: the same turn, sequence and queue row, even after the person
+        // removed the row from the queue or the daemon restarted.
+        let kept = self
+            .inner
+            .journal
+            .send_receipt(thread_id, client_message_id, self.now())
+            .await
+            .map_err(|error| ManagerError::Internal(error.to_string()))?;
+        if let Some(kept) = kept {
+            return Ok(Some(AcceptedMessage {
+                thread_id: thread_id.clone(),
+                turn_id: kept.turn_id,
+                seq: kept.seq,
+                queued_message_id: kept.queued_message_id,
+                unrecorded: kept.unrecorded,
+            }));
+        }
+        let item_id = client_item_id(client_message_id);
+        let handle = self.inner.handle(thread_id).await?;
+        {
+            let record = handle.lock().await;
+            let named = |stored: &StoredQueuedMessage| stored.item_id.as_deref() == Some(&item_id);
+            if let Some(queued) = record.meta.queued.iter().find(|stored| named(stored)) {
+                if queued.message.delivery_unknown {
+                    return Err(ManagerError::DeliveryUnclear(
+                        "this message may already have reached the agent; it was not sent again"
+                            .into(),
+                    ));
+                }
+                return Ok(Some(AcceptedMessage {
+                    thread_id: thread_id.clone(),
+                    turn_id: record.turn_id_for_event(),
+                    seq: self.inner.journal.head().await.unwrap_or(0),
+                    queued_message_id: Some(queued.message.message_id.clone()),
+                    unrecorded: false,
+                }));
+            }
+            if let Some(claim) = record
+                .meta
+                .claimed
+                .iter()
+                .find(|claim| named(&claim.message))
+            {
+                match claim.state {
+                    QueuedClaimState::Sending if !claim.from_queue && !claim.promoted => {
+                        return Err(ManagerError::DeliveryUnclear(
+                            "this message may already have reached the agent; it was not sent again"
+                                .into(),
+                        ));
+                    }
+                    QueuedClaimState::Refused if !claim.from_queue => {}
+                    _ => {
+                        return Ok(Some(AcceptedMessage {
+                            thread_id: thread_id.clone(),
+                            turn_id: claim.turn_id.clone(),
+                            seq: self.inner.journal.head().await.unwrap_or(0),
+                            queued_message_id: None,
+                            unrecorded: false,
+                        }));
+                    }
+                }
+            }
+        }
+        let found = self
+            .inner
+            .journal
+            .message_item(thread_id, &item_id)
+            .await
+            .map_err(|error| ManagerError::Internal(error.to_string()))?;
+        Ok(found.map(|(seq, turn_id)| AcceptedMessage {
+            thread_id: thread_id.clone(),
+            turn_id,
+            seq,
+            queued_message_id: None,
+            unrecorded: false,
+        }))
     }
 
     /// Whether a guest request's message is in the thread's journal.
@@ -7774,7 +7915,22 @@ impl ThreadManager {
             grant,
             item_id,
             automatic,
+            hold_attachments,
+            client_message_id,
         } = work;
+        // The answer this send gives, committed with its accepting append.
+        let receipt = |turn_id: &TurnId, queued: Option<&QueuedMessageId>| {
+            client_message_id
+                .as_ref()
+                .map(|id| crate::journal::SendReceipt {
+                    client_message_id: id.clone(),
+                    turn_id: turn_id.clone(),
+                    seq: 0,
+                    queued_message_id: queued.cloned(),
+                    unrecorded: false,
+                    recorded_at: self.now(),
+                })
+        };
         let source = if automatic {
             rein_core::MessageSource::Automatic
         } else {
@@ -7783,7 +7939,11 @@ impl ThreadManager {
         let handle = self.inner.handle(thread_id).await?;
         let resolved_attachments = self
             .inner
-            .resolve_attachments(thread_id, &attachments, item_id.as_deref())
+            .resolve_attachments(
+                thread_id,
+                &attachments,
+                item_id.as_deref().filter(|_| hold_attachments),
+            )
             .await?;
         let harness_attachments = harness_refs(&resolved_attachments);
 
@@ -8040,6 +8200,7 @@ impl ThreadManager {
                                 .claimed
                                 .retain(|claim| &claim.message.message.message_id != message_id);
                         }
+                        record.next_receipt = receipt(&active_turn_id, None);
                         match self
                             .inner
                             .emit_steer(&mut record, domain.clone(), wire.clone(), &steer_item)
@@ -8112,13 +8273,28 @@ impl ThreadManager {
                             );
                         }
                     }
-                    return Ok(AcceptedMessage {
+                    let accepted = AcceptedMessage {
                         thread_id: thread_id.clone(),
                         turn_id: active_turn_id,
                         seq: self.inner.journal.head().await.unwrap_or(0),
                         queued_message_id: None,
                         unrecorded: true,
-                    });
+                    };
+                    if let Some(mut kept) = receipt(&accepted.turn_id, None) {
+                        // No append accepted this steer, so its answer is kept
+                        // on its own; a resend must still never write it again.
+                        kept.seq = accepted.seq;
+                        kept.unrecorded = true;
+                        if let Err(error) = self
+                            .inner
+                            .journal
+                            .record_send_receipt(thread_id, &kept)
+                            .await
+                        {
+                            tracing::warn!(%error, "an unrecorded steer's receipt was not saved");
+                        }
+                    }
+                    return Ok(accepted);
                 }
                 // A turn runs but the client named none: it last saw idle, so
                 // this message waits in the queue instead of steering a turn
@@ -8191,6 +8367,7 @@ impl ThreadManager {
                 // pause it left behind even when it held no prompt to release.
                 record.meta.parked = None;
             }
+            record.next_receipt = receipt(&active_turn_id, Some(&queued.message_id));
             let emitted = self.inner.emit(&mut record, domain, Vec::new()).await;
             if emitted.is_err() {
                 // The send failed, so nothing of it may stay in memory: a row
@@ -8253,6 +8430,8 @@ impl ThreadManager {
                     grant,
                     item_id,
                     automatic,
+                    hold_attachments,
+                    client_message_id: client_message_id.clone(),
                     ..SendWork::default()
                 },
             ))
@@ -8342,6 +8521,7 @@ impl ThreadManager {
             // instead of reading back as a request that already happened.
             let item_id = promoted_item_id(&turn_id, &front);
             dispatch.set_prompt_item_id(item_id.clone());
+            record.next_receipt = receipt(&turn_id, Some(&queued.message_id));
             let (_, seq) = match self
                 .inner
                 .emit_sent(&mut record, domain, wire, &item_id)
@@ -8459,6 +8639,7 @@ impl ThreadManager {
         // The message and its "no provider has it yet" marker are one commit,
         // so neither can outlive the other. A refused commit puts the turn and
         // everything it staged back, so no phantom active turn outlives it.
+        record.next_receipt = receipt(&turn_id, None);
         let (_, seq) = match self
             .inner
             .emit_sent(&mut record, domain, wire, &item_id)
@@ -12610,6 +12791,8 @@ impl Inner {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<(), ManagerError>>,
     {
+        // A send's receipt belongs to this append only, written or not.
+        let receipt = record.next_receipt.take();
         for event in &domain {
             record.state = record.state.clone().apply(event);
         }
@@ -12647,18 +12830,30 @@ impl Inner {
         if let Some(message) = self.take_append_failure() {
             return Err(ManagerError::Internal(message));
         }
-        let appended = match (pending_item, steer_item) {
-            (Some(item_id), _) => {
+        let appended = match (receipt, pending_item, steer_item) {
+            (Some(receipt), pending_item, steer_item) => {
+                self.journal
+                    .append_receipted(
+                        &record.meta,
+                        &domain,
+                        &wire,
+                        pending_item,
+                        steer_item,
+                        &receipt,
+                    )
+                    .await
+            }
+            (None, Some(item_id), _) => {
                 self.journal
                     .append_sent(&record.meta, &domain, &wire, item_id)
                     .await
             }
-            (None, Some(item_id)) => {
+            (None, None, Some(item_id)) => {
                 self.journal
                     .append_steer(&record.meta, &domain, &wire, item_id)
                     .await
             }
-            (None, None) => self.journal.append(&record.meta, &domain, &wire).await,
+            (None, None, None) => self.journal.append(&record.meta, &domain, &wire).await,
         };
         let seqs = appended.map_err(|error| ManagerError::Internal(error.to_string()))?;
         commit().await?;
@@ -13147,6 +13342,7 @@ impl Inner {
                 state,
                 active: None,
                 last_turn_id: None,
+                next_receipt: None,
                 session: SessionSlot::None,
                 session_gen: 0,
                 memory_epoch: 0,
@@ -20045,6 +20241,15 @@ fn approval_cue_id() -> String {
 /// references are staged under until the append confirms them.
 pub(crate) fn guest_item_id(request_id: &str) -> String {
     format!("item_guest_{request_id}")
+}
+
+/// The transcript item id a client's message id is journaled under (ADR-093).
+///
+/// It is derived, never stored apart, so a resend after a daemon restart finds
+/// the message by reading the thread. A client can compute it too, and match
+/// its optimistic row to the transcript row by id instead of by text.
+pub(crate) fn client_item_id(client_message_id: &str) -> String {
+    format!("item_client_{client_message_id}")
 }
 
 /// Trims a requested effort and treats blank as "the harness default".
@@ -40075,6 +40280,295 @@ mod tests {
             "the restart sent the unsure direct steer on its own"
         );
         restarted.shutdown().await;
+    }
+
+    /// A message sent under a client's id (ADR-093) is found by that id in
+    /// the thread's own record: as its waiting queue row, then as the
+    /// transcript row once it ran, and still after a restart. A resend is
+    /// answered from that instead of being appended a second time.
+    #[tokio::test]
+    async fn a_client_message_is_found_by_its_id_while_queued_and_after_a_restart() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let journal: Arc<dyn Journal> =
+            Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+        let harness = FakeHarness::with_events(running_script());
+        let host = HostId::new("host_test");
+        let manager = open_test_manager_with_journal(harness, host.clone(), journal.clone()).await;
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(host.clone(), workspace.path(), "first"))
+            .await
+            .expect("create");
+        wait_for_running_turn(&mut events).await;
+
+        assert!(
+            manager
+                .client_message_receipt(&created.thread_id, "cm-queued")
+                .await
+                .expect("lookup")
+                .is_none(),
+            "an id the thread never received is not found"
+        );
+        let accepted = manager
+            .send_client_message(
+                &created.thread_id,
+                "behind the turn".into(),
+                Vec::new(),
+                SendMode::Queue,
+                None,
+                "cm-queued",
+            )
+            .await
+            .expect("queue");
+        let queued_id = accepted.queued_message_id.clone().expect("it waits");
+        let receipt = manager
+            .client_message_receipt(&created.thread_id, "cm-queued")
+            .await
+            .expect("lookup")
+            .expect("the queued row is found by its client id");
+        assert_eq!(receipt.queued_message_id, Some(queued_id.clone()));
+        assert_eq!(receipt.turn_id, accepted.turn_id);
+        assert_eq!(
+            receipt.seq, accepted.seq,
+            "the answer is the one first given"
+        );
+        manager.shutdown().await;
+        drop(manager);
+
+        // After a restart the registry is gone; the thread still knows.
+        let restarted =
+            open_test_manager_with_journal(FakeHarness::new(), host.clone(), journal.clone()).await;
+        // The restart may already be running it as the next turn; either way
+        // the thread holds it, so the id is answered rather than sent again.
+        let after = restarted
+            .client_message_receipt(&created.thread_id, "cm-queued")
+            .await
+            .expect("lookup after restart")
+            .expect("the message is found after a restart");
+        assert_eq!(
+            (
+                after.turn_id,
+                after.seq,
+                after.queued_message_id,
+                after.unrecorded
+            ),
+            (
+                accepted.turn_id,
+                accepted.seq,
+                accepted.queued_message_id,
+                accepted.unrecorded
+            ),
+            "a restart answers with exactly the first answer"
+        );
+        restarted.shutdown().await;
+    }
+
+    /// A queued message the person removed is gone from the thread, but its
+    /// answer is kept: a resend gets that answer, before and after a restart,
+    /// and the message never comes back (ADR-093).
+    #[tokio::test]
+    async fn a_resend_after_the_queued_row_was_removed_keeps_the_first_answer() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let journal: Arc<dyn Journal> =
+            Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+        let host = HostId::new("host_test");
+        let manager = open_test_manager_with_journal(
+            FakeHarness::with_events(running_script()),
+            host.clone(),
+            journal.clone(),
+        )
+        .await;
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(host.clone(), workspace.path(), "first"))
+            .await
+            .expect("create");
+        wait_for_running_turn(&mut events).await;
+        let accepted = manager
+            .send_client_message(
+                &created.thread_id,
+                "never mind".into(),
+                Vec::new(),
+                SendMode::Queue,
+                None,
+                "cm-removed",
+            )
+            .await
+            .expect("queue");
+        let queued_id = accepted.queued_message_id.clone().expect("it waits");
+        manager
+            .queue_message(&created.thread_id, &queued_id, QueueAction::Remove)
+            .await
+            .expect("remove");
+
+        let answer = |found: AcceptedMessage| {
+            (
+                found.turn_id,
+                found.seq,
+                found.queued_message_id,
+                found.unrecorded,
+            )
+        };
+        let first = (
+            accepted.turn_id.clone(),
+            accepted.seq,
+            accepted.queued_message_id.clone(),
+            accepted.unrecorded,
+        );
+        let found = manager
+            .client_message_receipt(&created.thread_id, "cm-removed")
+            .await
+            .expect("lookup")
+            .expect("the removed message's answer is kept");
+        assert_eq!(answer(found), first);
+        manager.shutdown().await;
+        drop(manager);
+
+        let restarted =
+            open_test_manager_with_journal(FakeHarness::new(), host, journal.clone()).await;
+        let found = restarted
+            .client_message_receipt(&created.thread_id, "cm-removed")
+            .await
+            .expect("lookup after restart")
+            .expect("the answer survives a restart");
+        assert_eq!(answer(found), first);
+        let queue = restarted
+            .thread_queue(&created.thread_id, 0)
+            .await
+            .expect("queue");
+        assert!(queue.queued.is_empty(), "the removed message came back");
+        restarted.shutdown().await;
+    }
+
+    /// A message that ran is journaled under the item id its client id names,
+    /// so the receipt answers with that row's turn and sequence.
+    #[tokio::test]
+    async fn a_client_message_that_ran_is_answered_from_its_transcript_row() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let journal: Arc<dyn Journal> =
+            Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+        let host = HostId::new("host_test");
+        let manager =
+            open_test_manager_with_journal(FakeHarness::new(), host.clone(), journal.clone()).await;
+        let created = manager
+            .create_thread(new_thread(host.clone(), workspace.path(), "first"))
+            .await
+            .expect("create");
+        wait_for_idle(&manager, &created.thread_id).await;
+
+        let accepted = manager
+            .send_client_message(
+                &created.thread_id,
+                "second".into(),
+                Vec::new(),
+                SendMode::Queue,
+                None,
+                "cm-ran",
+            )
+            .await
+            .expect("send");
+        assert_eq!(
+            accepted.queued_message_id, None,
+            "an idle thread runs it now"
+        );
+        let (seq, turn_id) = journal
+            .message_item(&created.thread_id, &client_item_id("cm-ran"))
+            .await
+            .expect("journal lookup")
+            .expect("the user row carries the client's item id");
+        assert_eq!(turn_id, accepted.turn_id);
+        let receipt = manager
+            .client_message_receipt(&created.thread_id, "cm-ran")
+            .await
+            .expect("lookup")
+            .expect("found");
+        assert_eq!(receipt.turn_id, accepted.turn_id);
+        assert!(receipt.seq >= seq, "the receipt is at or after the row");
+        assert_eq!(receipt.queued_message_id, None);
+        manager.shutdown().await;
+    }
+
+    /// A steer sent under a client id lands once; the thread then answers the
+    /// id as delivered, so a resend never reaches the turn a second time.
+    #[tokio::test]
+    async fn a_steer_under_a_client_id_is_answered_from_the_thread() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let (harness, steers) = FakeHarness::with_events(running_script())
+            .with_kind(HarnessKind::Codex)
+            .with_steer_count();
+        let host = HostId::new("host_test");
+        let manager = open_test_manager(harness, host.clone()).await;
+        let mut events = manager.subscribe();
+        let mut request = new_thread(host, workspace.path(), "first");
+        request.harness = HarnessKind::Codex;
+        let created = manager.create_thread(request).await.expect("create");
+        wait_for_running_turn(&mut events).await;
+
+        let steered = manager
+            .send_client_message(
+                &created.thread_id,
+                "go left".into(),
+                Vec::new(),
+                SendMode::Steer,
+                Some(created.turn_id.clone()),
+                "cm-steer",
+            )
+            .await
+            .expect("steer");
+        steers.wait_for(1).await;
+        let receipt = manager
+            .client_message_receipt(&created.thread_id, "cm-steer")
+            .await
+            .expect("lookup")
+            .expect("the steered row is found by its client id");
+        assert_eq!(receipt.turn_id, steered.turn_id);
+        assert_eq!(receipt.queued_message_id, None);
+        assert_eq!(steers.get(), 1, "the adapter received exactly one steer");
+        manager.shutdown().await;
+    }
+
+    /// An unclear steer stays unclear when its id is asked again: the answer
+    /// is never "accepted" (that would hide it) nor a fresh send (that could
+    /// put the words in the turn twice).
+    #[tokio::test]
+    async fn an_unclear_steer_under_a_client_id_stays_unclear() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let (harness, steers) = FakeHarness::with_events(running_script())
+            .with_kind(HarnessKind::Codex)
+            .with_steer_count();
+        let harness = harness.with_steer_failure("codex turn/steer timed out");
+        let host = HostId::new("host_test");
+        let manager = open_test_manager(harness, host.clone()).await;
+        let mut events = manager.subscribe();
+        let mut request = new_thread(host, workspace.path(), "first");
+        request.harness = HarnessKind::Codex;
+        let created = manager.create_thread(request).await.expect("create");
+        wait_for_running_turn(&mut events).await;
+
+        let failed = manager
+            .send_client_message(
+                &created.thread_id,
+                "maybe".into(),
+                Vec::new(),
+                SendMode::Steer,
+                Some(created.turn_id.clone()),
+                "cm-unclear",
+            )
+            .await;
+        assert!(
+            matches!(failed, Err(ManagerError::DeliveryUnclear(_))),
+            "{failed:?}"
+        );
+        let again = manager
+            .client_message_receipt(&created.thread_id, "cm-unclear")
+            .await;
+        assert!(
+            matches!(again, Err(ManagerError::DeliveryUnclear(_))),
+            "a resend of an unclear steer is answered as unclear, got {again:?}"
+        );
+        let attempts = steers.get();
+        assert!(attempts <= 1, "the harness saw the steer {attempts} times");
+        manager.shutdown().await;
     }
 
     #[tokio::test]

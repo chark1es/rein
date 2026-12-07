@@ -237,6 +237,15 @@ memory?: boolean,
  */
 usage_model_merges?: boolean, 
 /**
+ * Whether the daemon makes `SendMessage` idempotent by its
+ * `client_message_id` (ADR-093).
+ *
+ * A client resends a message whose answer it lost only when this is
+ * set: an older daemon omits it (`false`), ignores the id, and would
+ * append the message a second time.
+ */
+client_message_ids?: boolean, 
+/**
  * How another rein can update this machine, and whether this
  * connection may ask (ADR-095). An older daemon omits it: it cannot
  * be updated from elsewhere.

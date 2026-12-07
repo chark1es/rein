@@ -1312,11 +1312,12 @@ impl Store {
     }
 
     /// Lists a user's machines with hosts. `online` is a snapshot of the relay
-    /// hub's connected machines, taken before this query.
+    /// hub's connected machines and when each connection opened, taken before
+    /// this query.
     pub async fn machines(
         &self,
         user_id: Uuid,
-        online: &std::collections::HashSet<Uuid>,
+        online: &std::collections::HashMap<Uuid, DateTime<Utc>>,
     ) -> Result<Vec<MachineSummary>> {
         let rows = sqlx::query_as::<_, MachineRow>(
             "SELECT id, user_id, name, daemon_device_id, created_at, updated_at
@@ -1329,19 +1330,24 @@ impl Store {
         for row in rows {
             let hosts = self.hosts(row.id).await?;
             let addresses = self.addresses(row.id).await?;
-            let last_seen = match row.daemon_device_id {
-                Some(device_id) => self
-                    .device(device_id)
-                    .await
-                    .ok()
-                    .and_then(|device| device.last_seen),
-                None => None,
+            let (last_seen, last_seen_at) = match row.daemon_device_id {
+                Some(device_id) => (
+                    self.device(device_id)
+                        .await
+                        .ok()
+                        .and_then(|device| device.last_seen),
+                    self.presence_last_seen(device_id).await?,
+                ),
+                None => (None, None),
             };
+            let online_since = online.get(&row.id).copied();
             out.push(MachineSummary {
                 id: row.id.to_string(),
                 name: row.name.clone(),
-                online: online.contains(&row.id),
+                online: online_since.is_some(),
                 last_seen,
+                last_seen_at,
+                online_since,
                 daemon_device_id: row.daemon_device_id.map(|id| id.to_string()),
                 hosts: hosts.iter().map(HostRow::to_wire).collect(),
                 addresses,
@@ -2208,26 +2214,59 @@ impl Store {
     }
 
     /// Records presence.
+    ///
+    /// `last_seen_at` is when the relay last heard from the device: the
+    /// connect time for an online write, and the last inbound frame (not the
+    /// moment the relay noticed the silence) for an offline one (ADR-089).
     pub async fn set_presence(
         &self,
         device_id: Uuid,
         user_id: Uuid,
         machine_id: Option<Uuid>,
         online: bool,
+        last_seen_at: DateTime<Utc>,
     ) -> Result<()> {
         sqlx::query(
             "INSERT INTO presence (device_id, user_id, machine_id, status, last_seen_at, updated_at)
-             VALUES ($1, $2, $3, $4, now(), now())
+             VALUES ($1, $2, $3, $4, $5, now())
              ON CONFLICT (device_id) DO UPDATE SET status = $4, machine_id = $3,
-             last_seen_at = now(), updated_at = now()",
+             last_seen_at = $5, updated_at = now()",
         )
         .bind(device_id)
         .bind(user_id)
         .bind(machine_id)
         .bind(if online { "online" } else { "offline" })
+        .bind(last_seen_at)
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// Moves an online device's `last_seen_at` forward.
+    ///
+    /// The relay calls this about once a minute for each connected daemon, so
+    /// a relay that crashes without writing "offline" still leaves a
+    /// last-seen time no older than that.
+    pub async fn touch_presence(&self, device_id: Uuid, last_seen_at: DateTime<Utc>) -> Result<()> {
+        sqlx::query(
+            "UPDATE presence SET last_seen_at = GREATEST(last_seen_at, $2), updated_at = now()
+             WHERE device_id = $1 AND status = 'online'",
+        )
+        .bind(device_id)
+        .bind(last_seen_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// When the relay last heard from a device, if it ever connected.
+    pub async fn presence_last_seen(&self, device_id: Uuid) -> Result<Option<DateTime<Utc>>> {
+        Ok(
+            sqlx::query_scalar("SELECT last_seen_at FROM presence WHERE device_id = $1")
+                .bind(device_id)
+                .fetch_optional(&self.pool)
+                .await?,
+        )
     }
 
     /// Appends an audit entry. Metadata must never contain payloads or secrets.
@@ -3157,15 +3196,22 @@ async fn attach_daemon_machine(
 }
 
 /// Builds a presence update.
+///
+/// `last_seen` keeps its older meaning (the daemon device's last activity);
+/// `last_seen_at` and `online_since` are the relay's own view (ADR-089).
 pub fn presence_update(
     machine_id: Uuid,
     online: bool,
     last_seen: Option<DateTime<Utc>>,
+    last_seen_at: Option<DateTime<Utc>>,
+    online_since: Option<DateTime<Utc>>,
 ) -> PresenceUpdate {
     PresenceUpdate {
         machine_id: machine_id.to_string(),
         online,
         last_seen,
+        last_seen_at,
+        online_since: online.then_some(online_since).flatten(),
     }
 }
 

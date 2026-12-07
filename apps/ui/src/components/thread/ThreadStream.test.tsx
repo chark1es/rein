@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 
 import type { ThreadSummary, Usage } from "@/gen";
 import type { StreamTurn } from "@/lib/store/projection";
-import { nextTurnIndex, ThreadReceipt } from "./ThreadStream";
+import { nextTurnIndex, PendingTurn, ThreadReceipt } from "./ThreadStream";
 import { TurnBlock } from "./TurnBlock";
 
 const usage: Usage = {
@@ -275,5 +275,34 @@ describe("turn navigation", () => {
     expect(nextTurnIndex(real, 0, -1)).toBe(0);
     expect(nextTurnIndex(real, 4, 1)).toBe(4);
     expect(nextTurnIndex([], 3, 1)).toBe(3);
+  });
+});
+
+describe("PendingTurn (ADR-093)", () => {
+  const message = {
+    id: "item_client_1",
+    text: "written offline",
+    attachments: [],
+    at: "2026-01-01T00:00:00.000Z",
+    sending: true,
+  };
+
+  it("says a held message waits for the connection rather than failing", () => {
+    const html = renderToStaticMarkup(
+      <PendingTurn threadId="thread_1" message={{ ...message, waiting: true }} />,
+    );
+    expect(html).toContain("written offline");
+    expect(html).toContain("Waiting for connection");
+    expect(html).not.toContain("Not sent");
+  });
+
+  it("keeps a Not sent message's words with Retry and Discard", () => {
+    const html = renderToStaticMarkup(
+      <PendingTurn threadId="thread_1" message={{ ...message, sending: false, unsent: true }} />,
+    );
+    expect(html).toContain("written offline");
+    expect(html).toContain("Not sent");
+    expect(html).toContain("Retry");
+    expect(html).toContain("Discard");
   });
 });

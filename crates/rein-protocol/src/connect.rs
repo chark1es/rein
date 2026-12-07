@@ -21,6 +21,23 @@
 //! frames share one WebSocket. The relay is the fallback path, so the
 //! encoding overhead is paid only when the direct and tailnet paths are
 //! unavailable (ADR-009).
+//!
+//! # Liveness, errors and restarts (ADR-089)
+//!
+//! - The relay sends a WebSocket ping every [`RELAY_PING_INTERVAL_SECS`] and
+//!   drops a socket it has heard nothing from (no frame of any kind, pongs
+//!   included) for [`RELAY_IDLE_TIMEOUT_SECS`].
+//! - A [`RelayServerEvent::Error`] that carries a `conn_id` ends that session.
+//!   An `open` the relay refuses is always answered this way, so a client fails
+//!   the relay path at once; `daemon_offline` and `daemon_missing` mean the
+//!   machine is not reachable through the relay right now.
+//! - A data frame the relay cannot queue for a slow peer is dropped without an
+//!   error; the Noise session layer retransmits. A session ends only when one
+//!   end is gone or closes it.
+//! - A relay that is restarting closes every socket with close code
+//!   [`RELAY_RESTART_CLOSE_CODE`] and reason [`RELAY_RESTART_CLOSE_REASON`].
+//!   A peer reconnects after a random 0–3 s delay and does not count the close
+//!   as a failure.
 
 use std::collections::BTreeMap;
 
@@ -204,9 +221,10 @@ pub struct GuestHttpChunk {
 
 /// A single relay frame.
 ///
-/// `conn_id` is chosen by the client and must be unique among the device's
-/// live sessions. The relay uses it as the routing key and writes no payload
-/// to disk or logs (ADR-010).
+/// `conn_id` is chosen by the client, must be unique among the device's live
+/// sessions and at most [`RELAY_MAX_CONN_ID_BYTES`] long (a longer one is
+/// refused with `conn_id_too_long`). The relay uses it as the routing key and
+/// writes no payload to disk or logs (ADR-010).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct RelayFrame {
     /// Routing key for one client/daemon session.
@@ -266,6 +284,21 @@ impl RelayFrame {
         }
     }
 }
+
+/// WebSocket close code a restarting relay sends: 1012, "service restart".
+pub const RELAY_RESTART_CLOSE_CODE: u16 = 1012;
+
+/// Close reason that goes with [`RELAY_RESTART_CLOSE_CODE`].
+pub const RELAY_RESTART_CLOSE_REASON: &str = "relay_restarting";
+
+/// The longest `conn_id` a relay accepts on any frame.
+pub const RELAY_MAX_CONN_ID_BYTES: usize = 128;
+
+/// How often the relay pings each socket.
+pub const RELAY_PING_INTERVAL_SECS: u64 = 15;
+
+/// How long a socket may stay silent before the relay drops it.
+pub const RELAY_IDLE_TIMEOUT_SECS: u64 = 45;
 
 /// Which route an opened relay session is for.
 ///
@@ -345,6 +378,9 @@ pub enum RelayServerEvent {
         devices: Vec<ConnectDevice>,
     },
     /// A relay-level error, scoped to a session when `conn_id` is present.
+    ///
+    /// An error with a `conn_id` ends that session; one without is
+    /// informational. A refused `open` always names its `conn_id`.
     Error {
         /// Session the error refers to, when applicable.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -560,6 +596,18 @@ pub struct MachineSummary {
     pub online: bool,
     /// Last daemon activity.
     pub last_seen: Option<DateTime<Utc>>,
+    /// When the relay last heard from the daemon's socket (any frame, ping or
+    /// pong). For an offline machine this is when it went quiet, so a client
+    /// can say "offline since 14:02". Absent from older relays and for a
+    /// machine whose daemon never connected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub last_seen_at: Option<DateTime<Utc>>,
+    /// When the daemon's current relay connection opened. Present only while
+    /// the machine is online.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub online_since: Option<DateTime<Utc>>,
     /// The daemon device that owns this machine.
     pub daemon_device_id: Option<String>,
     /// Addressable hosts, including WSL distributions.
@@ -632,6 +680,17 @@ pub struct PresenceUpdate {
     pub online: bool,
     /// When the daemon was last seen.
     pub last_seen: Option<DateTime<Utc>>,
+    /// When the relay last heard from the daemon's socket. On an offline
+    /// update this is the last frame before the socket went quiet or closed,
+    /// not the moment the relay noticed. Absent from older relays.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub last_seen_at: Option<DateTime<Utc>>,
+    /// When the daemon's current relay connection opened. Present only on an
+    /// online update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub online_since: Option<DateTime<Utc>>,
 }
 
 /// What a paired device may do on a machine.
@@ -1253,6 +1312,8 @@ mod tests {
             name: "atlas".into(),
             online: true,
             last_seen: None,
+            last_seen_at: None,
+            online_since: None,
             daemon_device_id: None,
             hosts: vec![
                 host(MachineHostKind::Host, true),

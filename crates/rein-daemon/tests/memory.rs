@@ -313,6 +313,7 @@ impl Client {
             attachments: Vec::new(),
             steer: false,
             turn_id: None,
+            client_message_id: None,
         })
         .await
         .expect("send message");

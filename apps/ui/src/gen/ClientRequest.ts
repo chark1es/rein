@@ -204,7 +204,27 @@ steer: boolean,
  * Omitted (or `None`) means the client last saw an idle thread: while a
  * turn runs the message waits in the queue.
  */
-turn_id?: TurnId, } | { "type": "queue_message", 
+turn_id?: TurnId, 
+/**
+ * Client-generated id for this message, normally a UUID.
+ *
+ * Makes the send idempotent (ADR-093): a second `send_message` with
+ * the same id on the same thread never appends the message twice.
+ * While the first is still running the second waits for its outcome;
+ * once it has finished the second gets the same answer
+ * (`message_accepted`, or the same refusal). The daemon journals the
+ * message under an item id derived from this one, so the answer
+ * survives a daemon restart for as long as the message is in the
+ * thread. A steer is deduplicated the same way, and an unclear steer
+ * stays unclear on a resend rather than being written twice.
+ *
+ * A client resends with the same id after a timeout or a dropped
+ * connection to learn what happened, but only to a daemon whose
+ * `hello` reports `client_message_ids`: an older daemon ignores the
+ * field and would append the message again. Omitted means an
+ * ordinary, non-idempotent send.
+ */
+client_message_id?: string, } | { "type": "queue_message", 
 /**
  * Thread owning the queue.
  */

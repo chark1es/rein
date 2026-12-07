@@ -1490,6 +1490,13 @@
   align-items: center;
 }
 
+/* A message the outbox kept as Not sent (ADR-093): the words stay, the
+   state is said once in the meta line, next to Retry. */
+.q-unsent {
+  color: var(--danger);
+  font-weight: 500;
+}
+
 /* Edit from here: a quiet action under a sent message. */
 .q-edit-here {
   height: 22px;
