@@ -4280,8 +4280,8 @@ connect client, which re-reads the stored session before each sync and on every 
 new session also re-reads the proof key, because a login after connect revoked the device
 rotates it first. The inventory carries the current status, the sweep publishes a change within
 15 seconds, and a `signed_out` state lets the UI say that the app's own sign-in does not sign the
-computer's daemon in. Only skill sync picks a later `reind login` up: the relay connection and
-peer tasks are still started once at daemon start and need a restart.
+computer's daemon in. Only skill sync picked a later `reind login` up at the time; ADR-090 made
+the relay connection, peer sync, presence and usage sync follow it too.
 
 Rejected: renaming folders in place to a hidden name (each harness's scanning rules for hidden or
 nested folders differ and are not all verified); deleting on a bundle-version match (the version
@@ -5407,6 +5407,99 @@ forwarding task (more tasks and state for nothing the drop policy does not alrea
 the session on it); moving relay state out of process for zero-downtime deploys (a larger
 change; the drain plus fast reconnect covers redeploys).
 
+## ADR-090: The daemon's relay link notices a dead socket and follows the sign-in
+
+**Status:** Accepted
+
+The daemon's one WebSocket to rein-connect could look connected forever. It pinged every 30 s
+but never waited for an answer, so a laptop that slept or a NAT that dropped the mapping left a
+half-open socket: the host showed online, opens hung and nothing reconnected. Any relay error
+that named a session ended it, including `relay_backpressure`, which only means one frame could
+not be queued. A slow session's full queue made the shared relay loop wait, stalling every other
+session and the pings. The connector started only if the daemon was signed in at boot, retried a
+refused session every 30 s forever, and nothing told the person why their computer was
+unreachable. Phone alerts raised while the socket was down were dropped, and a network change
+reached connect's address list only at the next minute.
+
+The connector now:
+
+- **Belongs to one signed-in session.** Everything the connector holds (the socket, the alerts
+  waiting for it, the dial in flight) belongs to the session identity that authenticated it:
+  connect URL, account, device and machine. A token refresh keeps the identity; a sign-out, a new
+  account or a revocation drops all of it. A dial that finishes after the stored session changed
+  is never attached. A token refresh writes the credentials file under a lock and only if the file
+  still holds the session the refresh started from, so a refresh landing after `reind logout` or
+  another `reind login` cannot bring the old session back; refreshes inside one daemon are
+  single-flight (the second caller takes the first one's tokens), a file that already holds the
+  same successor counts as saved, and the file lock and write run off the async runtime. The
+  daemon's own `DeviceRevoked` on its socket closes the socket and enters `signed_out`. A session
+  connect refused is marked on the client, so usage sync, presence and peer sync stop calling
+  connect with it until a new sign-in stores another refresh token.
+- **Pings every 15 s and drops a silent socket after 30 s.** Each tick sends a WebSocket ping
+  (any relay answers with a pong) and the JSON ping older relays count as presence. Any inbound
+  frame resets the deadline. Dials time out after 10 s. Writes run in their own task, so a write
+  the relay is not taking never holds up the silence deadline or the credential check; a write
+  that cannot finish within the silence limit ends the socket too.
+- **Backs off with half jitter**, 1 s doubling to 30 s, and starts over after any connection that
+  lasted 30 s, however it ended. Close code 1012 (the relay's "restarting" contract, ADR-089), or
+  a 503 `relay_restarting` answer to a new upgrade during the restart, reconnects within 0–3 s and
+  is not counted as a failure.
+- **Ends a session only on a terminal relay error** (`peer_offline`, `daemon_offline`,
+  `session_not_found`, `host_disabled` and the other refusals). Backpressure and unknown codes are
+  logged and the session keeps running. Unknown codes are treated as advisory on purpose: a
+  newer relay's advice never cuts a session, at the cost of a newer refusal of an `open` costing
+  the dialler its establish timeout instead of failing at once.
+- **Never waits on a session's queue in the relay loop.** A full queue drops that packet, which
+  the Noise session layer retransmits.
+- **Follows the stored session.** It runs whenever the secure transport exists and re-reads
+  `connect-credentials.json` every 5 s, so `reind login` from another process starts it and
+  `reind logout` stops it (the socket is closed politely). A 401 on the upgrade refreshes the
+  token and dials once more. A refresh connect refuses (`invalid_grant` or `device_revoked`)
+  stops the loop with status `signed_out` until the stored session changes; any other 401/403
+  (a proxy page, a proof error such as `invalid_proof`) is retried, never read as a sign-out. Peer sync,
+  presence and usage sync now start the same way and skip their work while signed out; the remote
+  audit mirror still binds at start.
+- **Reports its state** through `GetRelayStatus` (view scope): `connected` with
+  `connected_since`, `connecting` with `next_retry_at`, `attempts` and a closed `last_error` code
+  (`unreachable`, `timeout`, `refused` plus `http_status`, `silent`, `closed`, `restarting`,
+  `refresh_failed`), `not_signed_in`, `signed_out`, or `off` without the secure transport, plus the
+  `connect_url` a sign-in needs. Codes, not error text: a dial error can quote the relay URL, whose
+  query carries the access token. The first status is set before the connector runs. Settings →
+  Remote shows it as one row: a timeout or dropped connection is retried with backoff up to a
+  minute and keeps the last answer; only the daemon answering that it does not know the request
+  hides the row, until the client changes. The sign-in hint is the whole `reind login --connect
+  <url>` command.
+- **Keeps alerts in a small outbox.** Nothing on the alert watcher's path waits for the network:
+  publishing and flushing hand the frame to the writer and return, with the alert kept in the
+  outbox, in flight, until a spawned task sees the writer's receipt (or not, within 5 s, in which
+  case it is held for the next round). The watcher reads the thread manager's bounded event
+  channel, so a stalled socket must never make it fall behind and miss a completion. An alert
+  counts as sent only once the writer has written its frame to the socket of the session it was
+  raised under, which is read once per alert; otherwise it is held, tagged with that session, the
+  latest per thread, at most 50 threads. A session change also clears the record of what was
+  published, so a new account's first alert is never taken for a repeat. A finished or failed turn is held at
+  most 2 minutes (rein-connect drops older completions by default, and an older relay without
+  that check would buzz the phone about a turn long done); anything else 10 minutes. Held alerts
+  are sent once, oldest first, when the socket attaches again and every 30 s while any wait; an
+  alert from another session is dropped, never sent. Every send goes through the outbox lock and
+  re-checks what was last published, so a fresh alert for a thread supersedes a held one, the
+  older state can never arrive after it, and a flush and a fresh publish never send the same state
+  twice. A held approval or question answered on the computer is retired (it becomes `working`
+  while the turn runs on). Switching alerts off empties the outbox. A resend carries the same
+  transition id, which connect already treats as a replay.
+- **Republishes addresses within seconds.** A cheap fingerprint (interface addresses, the
+  network-access switch, the relay URL) is compared every 5 s; a change, a relay reconnect or the
+  minute refresh rebuilds the list (which may run the tailscale CLI) and publishes it when it
+  differs or the refresh is due. A list connect did not take stays pending and is retried after
+  5 s, doubling to a minute, so a dead address is not left advertised and a connect that is down
+  is not asked every 5 s.
+
+Rejected: closing the socket on any relay error (the old behaviour; it turned the relay's own
+congestion into dropped sessions); an unbounded alert queue or replaying every transition (a phone
+needs the current state, not the history); watching the credentials file with a filesystem
+notifier (three platforms for a check that costs one small read every 5 s); a push event for the
+relay status (the row lives on one settings page, which asks every 5 s while open).
+
 ## ADR-091: A lost path is re-dialed and resumed, not torn down
 
 **Status:** Accepted
@@ -5698,7 +5791,6 @@ resend append the message again); resending writes without an id (an older
 daemon appends twice); keeping the held reply in the composer's draft slot (the
 person's next typing overwrote it, and a reload showed it in the box as well
 as in the outbox).
-
 
 ## ADR-095: Desktop updates install silently, and any rein can update other machines
 

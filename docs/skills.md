@@ -307,8 +307,8 @@ the Labs switch is off.
 - **A review-time Bring in that is not adoptable** sets the original aside
   without marking it as brought in, so turning the mode off restores it beside
   rein's copy.
-- **Relay and peer tasks** still read the connect session once at daemon start;
-  only skill sync follows a later `reind login`.
+- **Relay and peer tasks** follow a later `reind login` too since ADR-090; the
+  remote audit mirror still reads the session once at daemon start.
 - **Junk files count as the user's.** A `.DS_Store` or editor backup inside a
   managed copy makes it "not rebuildable", so deselecting or updating that skill
   sets the folder aside instead of deleting it. Safe, but noisy; the rebuild

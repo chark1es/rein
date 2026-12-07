@@ -237,6 +237,131 @@ pub fn advertised_addresses(config: &Config, relay_url: Option<&str>) -> Vec<Str
     out
 }
 
+/// How often the address publisher compares what the list depends on.
+///
+/// The comparison is cheap (an interface listing and a settings file), so a
+/// changed Wi-Fi network or a tailnet coming up reaches connect within
+/// seconds instead of at the next minute.
+pub const ADDRESS_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How often the list is published even when nothing changed, as before.
+pub const ADDRESS_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// What the advertised list depends on, cheap enough to read every few
+/// seconds: the interface addresses, the network-access switch and the relay.
+///
+/// The full list may run the tailscale CLI, so it is only rebuilt when this
+/// changes or the refresh is due.
+pub fn address_fingerprint(config: &Config, relay_url: Option<&str>) -> Vec<String> {
+    let mut fingerprint: Vec<String> = interface_addresses()
+        .into_iter()
+        .map(|ip| ip.to_string())
+        .collect();
+    fingerprint.push(format!("network:{}", config.network_access_enabled()));
+    fingerprint.push(format!("relay:{}", relay_url.unwrap_or_default()));
+    fingerprint
+}
+
+/// Where the address publisher reads from and publishes to. The daemon wires
+/// the real interfaces and connect; tests use a table.
+#[async_trait::async_trait]
+pub trait AddressPort: Send + Sync {
+    /// Whether there is a session to publish with.
+    fn signed_in(&self) -> bool;
+    /// See [`address_fingerprint`].
+    fn fingerprint(&self) -> Vec<String>;
+    /// The full advertised list.
+    async fn addresses(&self) -> Vec<String>;
+    /// Publishes the list to connect.
+    async fn publish(&self, addresses: Vec<String>) -> anyhow::Result<()>;
+}
+
+/// The longest wait between attempts to publish a list connect refused.
+pub const ADDRESS_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Keeps connect's address list for this machine current.
+///
+/// Every [`ADDRESS_CHECK_INTERVAL`] it compares the fingerprint; a change, a
+/// relay reconnect or the [`ADDRESS_REFRESH_INTERVAL`] rebuilds the list, and
+/// a list that differs from the last published one (or a due refresh) is
+/// published. A list connect did not take stays pending and is retried after
+/// [`ADDRESS_CHECK_INTERVAL`], doubling up to [`ADDRESS_RETRY_MAX`], so a
+/// dead address is not left advertised until the next refresh and a connect
+/// that is down is not asked every few seconds.
+pub async fn republish_addresses(
+    port: std::sync::Arc<dyn AddressPort>,
+    mut reconnects: tokio::sync::watch::Receiver<u64>,
+) {
+    let mut ticker = tokio::time::interval(ADDRESS_CHECK_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut fingerprint: Option<Vec<String>> = None;
+    let mut published: Option<Vec<String>> = None;
+    let mut refreshed: Option<tokio::time::Instant> = None;
+    // A list waiting to be published, and when to try next.
+    let mut pending: Option<Vec<String>> = None;
+    let mut retry_at = tokio::time::Instant::now();
+    let mut failures: u32 = 0;
+    let mut watching = true;
+    loop {
+        let reconnected = tokio::select! {
+            _ = ticker.tick() => false,
+            changed = reconnects.changed(), if watching => {
+                // A dialer that is gone leaves only the timer.
+                watching = changed.is_ok();
+                watching
+            }
+        };
+        if !port.signed_in() {
+            // Signing in again publishes at once.
+            fingerprint = None;
+            published = None;
+            refreshed = None;
+            pending = None;
+            failures = 0;
+            continue;
+        }
+        let now = tokio::time::Instant::now();
+        let current = port.fingerprint();
+        let due = refreshed.is_none_or(|at| now.duration_since(at) >= ADDRESS_REFRESH_INTERVAL);
+        let changed = fingerprint.as_ref() != Some(&current);
+        if changed || due || reconnected {
+            fingerprint = Some(current);
+            let addresses = port.addresses().await;
+            let new = published.as_ref() != Some(&addresses);
+            if new || due || reconnected {
+                if new || reconnected {
+                    // Something to say now: skip any wait left from a failure.
+                    retry_at = now;
+                }
+                pending = Some(addresses);
+                // The refresh is due again a minute from now, success or not.
+                refreshed = Some(now);
+            }
+        }
+        let Some(addresses) = pending.clone() else {
+            continue;
+        };
+        if now < retry_at {
+            continue;
+        }
+        match port.publish(addresses.clone()).await {
+            Ok(()) => {
+                published = Some(addresses);
+                pending = None;
+                failures = 0;
+            }
+            Err(error) => {
+                failures = failures.saturating_add(1);
+                let wait = ADDRESS_CHECK_INTERVAL
+                    .saturating_mul(1u32 << (failures - 1).min(8))
+                    .min(ADDRESS_RETRY_MAX);
+                retry_at = now + wait;
+                tracing::debug!(%error, ?wait, "could not publish addresses to connect");
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -358,5 +483,151 @@ mod tests {
         assert!(!is_virtual_interface("eth0"));
         assert!(!is_virtual_interface("tailscale0"));
         assert!(!is_virtual_interface("wlan0"));
+    }
+
+    /// Interfaces and connect as a table the test changes.
+    struct TableAddresses {
+        signed_in: std::sync::atomic::AtomicBool,
+        current: std::sync::Mutex<Vec<String>>,
+        builds: std::sync::atomic::AtomicUsize,
+        published: std::sync::Mutex<Vec<(tokio::time::Instant, Vec<String>)>>,
+        /// Publishes to refuse before accepting again.
+        refuse: std::sync::atomic::AtomicUsize,
+        attempts: std::sync::atomic::AtomicUsize,
+    }
+
+    impl TableAddresses {
+        fn new(addresses: &[&str]) -> std::sync::Arc<Self> {
+            std::sync::Arc::new(Self {
+                signed_in: std::sync::atomic::AtomicBool::new(true),
+                current: std::sync::Mutex::new(addresses.iter().map(|a| (*a).to_owned()).collect()),
+                builds: std::sync::atomic::AtomicUsize::new(0),
+                published: std::sync::Mutex::new(Vec::new()),
+                refuse: std::sync::atomic::AtomicUsize::new(0),
+                attempts: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+
+        fn set(&self, addresses: &[&str]) {
+            *self.current.lock().unwrap() = addresses.iter().map(|a| (*a).to_owned()).collect();
+        }
+
+        fn published(&self) -> Vec<(tokio::time::Instant, Vec<String>)> {
+            self.published.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AddressPort for TableAddresses {
+        fn signed_in(&self) -> bool {
+            self.signed_in.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn fingerprint(&self) -> Vec<String> {
+            self.current.lock().unwrap().clone()
+        }
+
+        async fn addresses(&self) -> Vec<String> {
+            self.builds
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut list = self.current.lock().unwrap().clone();
+            list.push("relay:https://connect.invalid".to_owned());
+            list
+        }
+
+        async fn publish(&self, addresses: Vec<String>) -> anyhow::Result<()> {
+            self.attempts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let left = self.refuse.load(std::sync::atomic::Ordering::SeqCst);
+            if left > 0 {
+                self.refuse
+                    .store(left - 1, std::sync::atomic::Ordering::SeqCst);
+                anyhow::bail!("connect is down");
+            }
+            self.published
+                .lock()
+                .unwrap()
+                .push((tokio::time::Instant::now(), addresses));
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_changed_address_is_republished_within_seconds() {
+        let table = TableAddresses::new(&["192.168.1.20:47810"]);
+        let (reconnects, watch) = tokio::sync::watch::channel(0u64);
+        let task = tokio::spawn(republish_addresses(table.clone(), watch));
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        assert_eq!(table.published().len(), 1, "published at start");
+
+        // Nothing changed: the minute refresh is the only publish, and the
+        // full list (which may run the tailscale CLI) is not rebuilt per tick.
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        assert_eq!(table.published().len(), 1);
+        assert_eq!(table.builds.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // A new Wi-Fi network: published at the next check.
+        table.set(&["10.0.0.7:47810"]);
+        let changed = tokio::time::Instant::now();
+        tokio::time::sleep(ADDRESS_CHECK_INTERVAL + std::time::Duration::from_millis(1)).await;
+        let published = table.published();
+        assert_eq!(published.len(), 2);
+        assert!(published[1].0.duration_since(changed) <= ADDRESS_CHECK_INTERVAL);
+        assert_eq!(published[1].1[0], "10.0.0.7:47810");
+
+        // A relay reconnect republishes at once.
+        reconnects.send_replace(1);
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        assert_eq!(table.published().len(), 3);
+        task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nothing_is_published_while_signed_out_and_signing_in_publishes_at_once() {
+        let table = TableAddresses::new(&["192.168.1.20:47810"]);
+        table
+            .signed_in
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let (_reconnects, watch) = tokio::sync::watch::channel(0u64);
+        let task = tokio::spawn(republish_addresses(table.clone(), watch));
+        tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+        assert!(table.published().is_empty());
+        table
+            .signed_in
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(ADDRESS_CHECK_INTERVAL + std::time::Duration::from_millis(1)).await;
+        assert_eq!(table.published().len(), 1);
+        task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_change_is_retried_with_backoff_until_it_lands() {
+        let table = TableAddresses::new(&["192.168.1.20:47810"]);
+        let (_reconnects, watch) = tokio::sync::watch::channel(0u64);
+        let task = tokio::spawn(republish_addresses(table.clone(), watch));
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        assert_eq!(table.published().len(), 1);
+
+        // The network changes while connect refuses three uploads.
+        table.refuse.store(3, std::sync::atomic::Ordering::SeqCst);
+        table.set(&["10.0.0.7:47810"]);
+        let changed = tokio::time::Instant::now();
+        // Tries at +5 s (refused), +10 s (refused), +20 s (refused), +40 s.
+        tokio::time::sleep(std::time::Duration::from_secs(41)).await;
+        let published = table.published();
+        assert_eq!(
+            published.len(),
+            2,
+            "the change landed without waiting for a refresh"
+        );
+        assert_eq!(published[1].1[0], "10.0.0.7:47810");
+        let landed = published[1].0.duration_since(changed);
+        assert!(landed < ADDRESS_REFRESH_INTERVAL, "landed after {landed:?}");
+        assert_eq!(
+            table.attempts.load(std::sync::atomic::Ordering::SeqCst),
+            5,
+            "the first publish, three refusals with backoff, then success"
+        );
+        task.abort();
     }
 }

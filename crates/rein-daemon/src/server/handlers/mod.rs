@@ -27,6 +27,7 @@ pub(super) mod memory;
 pub(super) mod network_access;
 pub(super) mod projects;
 pub(super) mod proxy;
+pub(super) mod relay_status;
 pub(super) mod schedules;
 pub(super) mod skills;
 pub(super) mod subagents;
@@ -101,6 +102,7 @@ declare_services! {
     Worktrees => worktrees,
     Projects => projects,
     NetworkAccess => network_access,
+    RelayStatus => relay_status,
     TextGeneration => text_generation,
     Guest => guest,
     Alerts => alerts,

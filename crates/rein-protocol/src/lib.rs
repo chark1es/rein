@@ -49,6 +49,7 @@ pub mod memory;
 mod notifications;
 pub mod projects;
 mod proxy;
+mod relay_status;
 mod rewind;
 mod schedules;
 mod server;
@@ -140,6 +141,7 @@ pub use projects::{
     ProjectCloneEvent, ProjectSettings, ProjectSource,
 };
 pub use proxy::*;
+pub use relay_status::{RelayLinkError, RelayLinkState, RelayLinkStatus};
 pub use rewind::{
     PendingRewind, RewindMethod, RewindPlan, RewindSettings, RewoundPrompt, SessionRewind,
 };

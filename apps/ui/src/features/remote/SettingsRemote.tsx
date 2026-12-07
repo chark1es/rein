@@ -59,6 +59,7 @@ import {
   toggleScope,
 } from "./pairingScopes";
 import { QrCode } from "./QrCode";
+import { RelayLinkRow } from "./RelayLinkRow";
 import {
   activateMachine,
   createPairing,
@@ -631,6 +632,7 @@ export function LiveHostsForm({ pairing: pairFirst = false }: { pairing?: boolea
 
       <div className="q-group">
         <h2>{t("hosts.table.connection")}</h2>
+        {noComputer ? null : <RelayLinkRow now={now} connectUrl={connectUrl} />}
         <div className="q-field">
           <div className="lab">
             <div className="t">{t("hosts.transport")}</div>

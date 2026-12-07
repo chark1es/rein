@@ -396,7 +396,8 @@ publishes presence and mirrors audit records.
 
 `PUT /v1/machines/{id}/addresses` stores the candidates a client should probe:
 LAN, tailnet when Tailscale is up, and `relay:<public base URL>` last. The
-daemon republishes them on startup and on new `reind login`. Addresses are
+daemon republishes them on startup, on a new `reind login`, after each relay
+reconnect, within about 5 s of a network change, and every minute. Addresses are
 metadata; nothing about the relay payload is stored.
 
 `PUT /v1/machines/{id}/hosts/{host_id}/enabled` with `{ "enabled": false }`
