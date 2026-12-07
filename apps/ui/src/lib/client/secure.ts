@@ -5,7 +5,7 @@ import {
   generate_identity,
   parse_pairing,
 } from "@/gen/transport-wasm/rein_transport_wasm";
-import { hostedRefusesPairing } from "@/lib/platform/hosted";
+import { hostedRefusesPairing, isHostedWeb } from "@/lib/platform/hosted";
 import {
   deleteSecret,
   forgetSecret,
@@ -14,10 +14,13 @@ import {
   setSecret,
 } from "@/lib/platform/secrets";
 import { forgetSavedTarget } from "@/lib/store/cache/instance";
+import { directEndpointUrl, normalizeSecureUrl } from "./endpoint";
 import { type ClientErrorSource, clientProto, clientSource, ReinRequestError } from "./errors";
 import { emitRelayPresence } from "./relayPresence";
 import type { Transport, TransportContext, TransportFactory, TransportHandlers } from "./types";
 import { loadTransportWasm } from "./wasm";
+
+export { directEndpointUrl, normalizeSecureUrl };
 
 /**
  * Browser adapter for the Rust Noise/multipath transport.
@@ -181,6 +184,14 @@ export type SecureTransportOptions = {
  * The returned transport keeps its own socket set; session continuity comes
  * from the persisted identity and resume token, not from object identity.
  */
+/**
+ * The factories whose `pairing` the decoder refused. A factory is made once
+ * per page load and keeps its options for every reconnect, so this is how a
+ * refused pairing stays refused until the page reloads, when the forgotten
+ * URI is gone too.
+ */
+const refusedPairings = new WeakSet<SecureTransportOptions>();
+
 export function createSecureTransportFactory(
   options: SecureTransportOptions = {},
 ): TransportFactory {
@@ -196,33 +207,6 @@ export type DirectPairing = {
   /** The `/secure` WebSocket URL the transport dials for `endpoint`. */
   url: string;
 };
-
-/**
- * The `/secure` WebSocket URL for a pairing's endpoint, normalised exactly as
- * the transport dials it (`normalizeSecureUrl`). Throws for an endpoint it
- * could never dial: one that is not a URL, names another scheme, has no host,
- * carries credentials, or has a fragment (a WebSocket URL cannot have one,
- * not even an empty `#`). The Rust decoder only checks that the endpoint is
- * not empty.
- */
-export function directEndpointUrl(endpoint: string): string {
-  const trimmed = endpoint.trim();
-  const scheme = /^([a-z][a-z0-9+.-]*):\/\//i.exec(trimmed)?.[1]?.toLowerCase();
-  // i18n-ignore-next-line: the decoder's own error, which the app never shows
-  const refuse = () => new Error("the pairing endpoint is not a reachable address");
-  if (scheme !== undefined && !["ws", "wss", "http", "https"].includes(scheme)) throw refuse();
-  let url: URL;
-  try {
-    url = new URL(normalizeSecureUrl(trimmed));
-  } catch {
-    throw refuse();
-  }
-  if (url.protocol !== "ws:" && url.protocol !== "wss:") throw refuse();
-  if (url.hostname === "" || url.username !== "" || url.password !== "") throw refuse();
-  // `hash` is empty for a bare `#`, which still names a fragment.
-  if (url.href.includes("#")) throw refuse();
-  return url.toString();
-}
 
 function readDirectPairing(uri: string): DirectPairing {
   const parsed = JSON.parse(parse_pairing(uri)) as Omit<DirectPairing, "url" | "label"> & {
@@ -506,39 +490,55 @@ export class SecureTransport implements Transport {
     // The hosted web app never saves or dials a pairing whose only path is a
     // plain `ws://` socket (ADR-098): what was paired before stays in use.
     const offered =
-      this.options.pairing && !hostedRefusesPairing(this.options.pairing)
+      this.options.pairing &&
+      !hostedRefusesPairing(this.options.pairing) &&
+      !refusedPairings.has(this.options)
         ? this.options.pairing
         : null;
+    let parsed: DirectPairing | null = null;
     if (offered) {
       try {
-        const parsed = readDirectPairing(offered);
-        const fresh: PendingPairing = {
-          endpoint: parsed.endpoint,
-          daemonPublic: parsed.daemonPublic,
-          psk: parsed.psk,
-          label: parsed.label ?? null,
-          relay: this.options.relay ?? pin?.relay ?? null,
-        };
-        notePinReplaced(fresh.daemonPublic);
-        await writeJson(PENDING_KEY, fresh);
-        // The pairing URI carries the one-time PSK; consume it so a reload
-        // does not replay a secret that the daemon has already burned.
-        forgetSecret(PAIRING_URI_KEY);
-        // The pin that survives pairing carries no one-time secret.
-        pin = {
-          endpoint: fresh.endpoint,
-          daemonPublic: fresh.daemonPublic,
-          label: fresh.label,
-          relay: fresh.relay,
-        };
-        psk = fresh.psk;
+        parsed = readDirectPairing(offered);
       } catch (error) {
-        throw new ReinRequestError(
-          error instanceof Error
-            ? clientProto("internal", "invalidPairingCode", { params: { detail: error.message } })
-            : clientProto("internal", "invalidPairingCodeBare"),
-        );
+        // A pairing the decoder refuses can never be used, here or after a
+        // reload: forget it and keep what was paired before (a pending
+        // pairing, the pin, or nothing). Only the copy this page was given
+        // goes; a newer one saved since stays. The hosted web app decoded a
+        // link it was opened with already, so one it meets here is what an
+        // earlier build saved: it says nothing. Every other build says why,
+        // once, and its next attempt dials the previous computer.
+        refusedPairings.add(this.options);
+        if (peekSecret(PAIRING_URI_KEY) === offered) forgetSecret(PAIRING_URI_KEY);
+        if (!isHostedWeb()) {
+          throw new ReinRequestError(
+            error instanceof Error
+              ? clientProto("internal", "invalidPairingCode", { params: { detail: error.message } })
+              : clientProto("internal", "invalidPairingCodeBare"),
+          );
+        }
       }
+    }
+    if (parsed) {
+      const fresh: PendingPairing = {
+        endpoint: parsed.endpoint,
+        daemonPublic: parsed.daemonPublic,
+        psk: parsed.psk,
+        label: parsed.label ?? null,
+        relay: this.options.relay ?? pin?.relay ?? null,
+      };
+      notePinReplaced(fresh.daemonPublic);
+      await writeJson(PENDING_KEY, fresh);
+      // The pairing URI carries the one-time PSK; consume it so a reload
+      // does not replay a secret that the daemon has already burned.
+      forgetSecret(PAIRING_URI_KEY);
+      // The pin that survives pairing carries no one-time secret.
+      pin = {
+        endpoint: fresh.endpoint,
+        daemonPublic: fresh.daemonPublic,
+        label: fresh.label,
+        relay: fresh.relay,
+      };
+      psk = fresh.psk;
     } else if (pending) {
       pin = pending;
       psk = pending.psk;
@@ -1544,22 +1544,6 @@ async function writeJson(key: string, value: unknown): Promise<void> {
   } catch {
     // A rejecting store leaves the in-memory cache serving this page load.
   }
-}
-
-/**
- * Accepts the pairing payload's `host:port`, a `ws(s)://` URL or an
- * `http(s)://` URL and returns the `/secure` WebSocket endpoint.
- */
-export function normalizeSecureUrl(endpoint: string): string {
-  const trimmed = endpoint.trim();
-  const withScheme = /^(wss?|https?):\/\//i.test(trimmed) ? trimmed : `ws://${trimmed}`;
-  const url = new URL(withScheme);
-  if (url.protocol === "http:") url.protocol = "ws:";
-  if (url.protocol === "https:") url.protocol = "wss:";
-  if (url.pathname === "/" || url.pathname === "") {
-    url.pathname = "/secure";
-  }
-  return url.toString();
 }
 
 /** Tailnet addresses and MagicDNS names get the tailscale preference rank. */

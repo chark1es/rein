@@ -19,6 +19,7 @@
  *   `ws://` socket, loopback included, is refused: there is no daemon on
  *   this computer to dial, and the policy would block the socket anyway.
  */
+import { directEndpointUrl } from "@/lib/client/endpoint";
 import { tauriInternals } from "./tauri";
 
 /** Whether this page is the hosted web app in a browser tab. */
@@ -98,12 +99,16 @@ export function hostedPageCannotOpen(socketUrl: string): boolean {
 /**
  * Whether the hosted app could open a socket to a direct endpoint written as
  * a pairing carries it (`host:port`, `ws(s)://…` or `http(s)://…`): only an
- * endpoint the transport dials as `wss:` (ADR-098). Mirrors the scheme
- * choice of `normalizeSecureUrl`, which treats a bare `host:port` as `ws:`.
+ * endpoint the transport can dial at all (`directEndpointUrl`: a host, no
+ * credentials, no fragment) and dials as `wss:` (ADR-098). A bare
+ * `host:port` is dialed as `ws:`.
  */
 function opensFromHostedPage(endpoint: string): boolean {
-  const scheme = /^([a-z][a-z0-9+.-]*):\/\//i.exec(endpoint.trim())?.[1]?.toLowerCase();
-  return scheme === "wss" || scheme === "https";
+  try {
+    return new URL(directEndpointUrl(endpoint)).protocol === "wss:";
+  } catch {
+    return false;
+  }
 }
 
 /** The `e` endpoint of a direct `rein://pair?e=&d=&p=` URI, or null. */
@@ -127,9 +132,13 @@ function pairingEndpoint(uri: string): string | null {
  * Whether the hosted app refuses a direct pairing URI before it is stored or
  * selected: true when the endpoint the browser would dial is not `wss:`
  * (every plain `ws://` socket, loopback included, and a bare `host:port`),
- * or when the URI names no endpoint at all. The relay's `connect-src 'self'
- * wss:` would block that socket, and the pairing has no other path the
- * browser dials. False for every other build. Never throws.
+ * is not an address the transport can dial (`wss://` with no host, a
+ * fragment), or when the URI names no endpoint at all. The relay's
+ * `connect-src 'self' wss:` would block that socket, and the pairing has no
+ * other path the browser dials. This reads the endpoint only: a link that
+ * comes in is also decoded in full (`readDirectLink`) before it is stored,
+ * and the transport forgets a saved one its decoder refuses. False for every
+ * other build. Never throws.
  */
 export function hostedRefusesPairing(uri: string): boolean {
   if (typeof window === "undefined" || !isHostedWeb()) return false;

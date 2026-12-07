@@ -89,8 +89,8 @@ const hexKey = (seed: number) =>
     ((seed + index) % 256).toString(16).padStart(2, "0"),
   ).join("");
 
-const pairing = (endpoint: string) =>
-  `rein://pair?e=${encodeURIComponent(endpoint)}&d=${hexKey(1)}&p=${hexKey(2)}`;
+const pairing = (endpoint: string, psk = hexKey(2)) =>
+  `rein://pair?e=${encodeURIComponent(endpoint)}&d=${hexKey(1)}&p=${psk}`;
 
 async function settle(condition: () => boolean): Promise<void> {
   for (let index = 0; index < 400; index += 1) {
@@ -99,9 +99,13 @@ async function settle(condition: () => boolean): Promise<void> {
   }
 }
 
-function connect(pairingUri: string) {
+function connect(
+  pairingUri: string,
+  factory = createSecureTransportFactory({ pairing: pairingUri }),
+) {
   const closes: Array<{ code: number }> = [];
-  const transport = createSecureTransportFactory({ pairing: pairingUri })({
+  const errors: unknown[] = [];
+  const transport = factory({
     url: "ws://127.0.0.1:47800/ws",
     token: null,
     attempt: 0,
@@ -110,9 +114,9 @@ function connect(pairingUri: string) {
     onOpen: () => undefined,
     onMessage: () => undefined,
     onClose: (event) => closes.push(event),
-    onError: () => undefined,
+    onError: (error) => errors.push(error),
   });
-  return { transport, closes };
+  return { transport, closes, errors };
 }
 
 beforeEach(() => {
@@ -170,5 +174,97 @@ describe("hosted secure client and a ws:// pairing (ADR-098)", () => {
       "wss://atlas.example.ts.net/secure",
     ]);
     transport.close();
+  });
+});
+
+describe("a saved pairing URI the decoder refuses", () => {
+  const PIN = {
+    endpoint: "wss://atlas.example.ts.net",
+    daemonPublic: hexKey(9),
+    label: "atlas",
+    relay: null,
+  };
+  // What an earlier build could have saved and boot would still select.
+  const REFUSED: Record<string, string> = {
+    "a truncated secret": pairing("wss://atlas.example.ts.net", hexKey(2).slice(0, 40)),
+    "a short daemon key": `rein://pair?e=${encodeURIComponent("wss://atlas.example.ts.net")}&d=${hexKey(1).slice(0, 10)}&p=${hexKey(2)}`,
+    garbage: `rein://pair?e=${encodeURIComponent("wss://atlas.example.ts.net")}`,
+  };
+  // Refused by the endpoint check before the decoder runs.
+  const UNDIALABLE: Record<string, string> = {
+    "wss:// with no host": pairing("wss://"),
+    "a fragment": pairing("wss://atlas.example.ts.net/secure#notes"),
+  };
+
+  it.each(Object.entries({ ...REFUSED, ...UNDIALABLE }))(
+    "is never dialed and the pinned computer is, for %s",
+    async (_, uri) => {
+      secrets.store.set("rein.secure.pin", JSON.stringify(PIN));
+      secrets.store.set("rein.secure.pairing-uri", uri);
+      const { transport, closes } = connect(uri);
+      await settle(() => cores.length > 0);
+      expect(closes).toEqual([]);
+      expect(cores[0]?.paths.map((path) => path.endpoint)).toEqual([
+        "wss://atlas.example.ts.net/secure",
+      ]);
+      expect(secrets.store.has("rein.secure.pending")).toBe(false);
+      expect(secrets.store.get("rein.secure.pin")).toBe(JSON.stringify(PIN));
+      transport.close();
+    },
+  );
+
+  it.each(Object.entries(REFUSED))(
+    "is forgotten, so a reload never replays it: %s",
+    async (_, uri) => {
+      secrets.store.set("rein.secure.pin", JSON.stringify(PIN));
+      secrets.store.set("rein.secure.pairing-uri", uri);
+      const { transport } = connect(uri);
+      await settle(() => cores.length > 0);
+      expect(secrets.store.has("rein.secure.pairing-uri")).toBe(false);
+      transport.close();
+    },
+  );
+
+  it("leaves a newer pairing saved since alone", async () => {
+    const newer = pairing("wss://orion.example.ts.net");
+    secrets.store.set("rein.secure.pin", JSON.stringify(PIN));
+    secrets.store.set("rein.secure.pairing-uri", newer);
+    const { transport } = connect(REFUSED["a truncated secret"] as string);
+    await settle(() => cores.length > 0);
+    expect(secrets.store.get("rein.secure.pairing-uri")).toBe(newer);
+    transport.close();
+  });
+
+  it("with no computer paired before, says the browser is not paired", async () => {
+    const uri = REFUSED["a truncated secret"] as string;
+    secrets.store.set("rein.secure.pairing-uri", uri);
+    const { closes } = connect(uri);
+    await settle(() => closes.length > 0);
+    expect(closes[0]?.code).toBe(4401);
+    expect(secrets.store.has("rein.secure.pairing-uri")).toBe(false);
+    expect(cores).toHaveLength(0);
+  });
+
+  it("outside the hosted build, says why once and then dials the pinned computer", async () => {
+    vi.stubEnv("VITE_REIN_WEB_HOSTED", "");
+    const uri = REFUSED["a truncated secret"] as string;
+    secrets.store.set("rein.secure.pin", JSON.stringify(PIN));
+    secrets.store.set("rein.secure.pairing-uri", uri);
+    const factory = createSecureTransportFactory({ pairing: uri });
+
+    const first = connect(uri, factory);
+    await settle(() => first.closes.length > 0);
+    expect(first.errors).toEqual([expect.objectContaining({ kind: "invalidPairingCode" })]);
+    expect(cores).toHaveLength(0);
+    expect(secrets.store.has("rein.secure.pairing-uri")).toBe(false);
+
+    // The client's next attempt, on the same options.
+    const second = connect(uri, factory);
+    await settle(() => cores.length > 0);
+    expect(second.closes).toEqual([]);
+    expect(cores[0]?.paths.map((path) => path.endpoint)).toEqual([
+      "wss://atlas.example.ts.net/secure",
+    ]);
+    second.transport.close();
   });
 });

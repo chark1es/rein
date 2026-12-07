@@ -45,7 +45,7 @@ import {
   prepareSecrets,
   rememberSecret,
   setSecret,
-  takeBootLinkRefusal,
+  takeBootPairing,
 } from "./secrets";
 
 const PAIRING_KEY = "rein.pairing";
@@ -302,11 +302,6 @@ const launchFailures: unknown[] = [];
 
 /** Says why a cold-start link could not be used, once the app can show it. */
 export function reportLaunchLinkFailures(): void {
-  // The hosted web app was opened with a `?pair=` or `?token=` for a plain
-  // `ws://` socket it can never open; it kept what it had (ADR-098).
-  if (takeBootLinkRefusal()) {
-    launchFailures.push(new LinkError(() => i18n.t("pairing:add.errors.directLinkInsecure")));
-  }
   for (const failure of launchFailures.splice(0)) linkFailed(failure);
 }
 
@@ -365,6 +360,28 @@ async function coldStartDirect(raw: string): Promise<boolean> {
   clearActiveRemote();
   rememberSecret(DIRECT_PAIRING_KEY, link.raw);
   return true;
+}
+
+/**
+ * Takes on the `?pair=` the hosted web app was opened with (ADR-098), through
+ * {@link readDirectLink} like every other direct link: one that fails the
+ * decoder or the endpoint check is not stored, the computer in use stays
+ * selected, and the shell says why once ({@link reportLaunchLinkFailures}).
+ * The link is already off the address bar. One that passes is stored for the
+ * client bootstrap, as `?pair=` always was; a rein-connect machine in use
+ * keeps precedence over it, as before.
+ */
+async function adoptBootPairing(): Promise<void> {
+  const raw = takeBootPairing();
+  if (raw === null) return;
+  let link: DirectLink;
+  try {
+    link = await readDirectLink(raw);
+  } catch (error) {
+    launchFailures.push(error);
+    return;
+  }
+  await setSecret(DIRECT_PAIRING_KEY, link.raw);
 }
 
 /** The first pairing among the launch links; a broken one is reported, not hidden. */
@@ -478,6 +495,7 @@ async function boot(): Promise<void> {
  */
 export async function preparePlatform(): Promise<void> {
   await prepareSecrets();
+  await adoptBootPairing();
   if (!isMobileShell) return;
   watchDeepLinks();
   await boot();

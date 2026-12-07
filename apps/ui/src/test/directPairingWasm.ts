@@ -1,8 +1,9 @@
 /**
  * A stand-in for `rein-transport-wasm`'s `parse_pairing`, for tests that
  * cannot load the wasm module. It refuses what the real decoder refuses in
- * the cases these tests use: a missing endpoint or secret, and a daemon key
- * that is not 32 bytes (64 hex digits). Use it as the module mock:
+ * the cases these tests use: a missing endpoint or secret, a daemon key that
+ * is not 32 bytes (64 hex digits), and a secret written in hex that is not
+ * 32 bytes either (a truncated copy). Use it as the module mock:
  *
  *     vi.mock("@/lib/client/wasm", () => ({ loadTransportWasm: async () => undefined }));
  *     vi.mock("@/gen/transport-wasm/rein_transport_wasm", () => fakeTransportWasm());
@@ -16,6 +17,8 @@ export function fakeParsePairing(uri: string): string {
   if (!endpoint || !psk) throw new Error("pairing is missing a field");
   // i18n-ignore-next-line: the decoder's own error, which the app never shows
   if (!/^[0-9a-f]{64}$/.test(daemon)) throw new Error("daemon key must be 32 bytes");
+  // i18n-ignore-next-line: the decoder's own error, which the app never shows
+  if (/^[0-9a-f]+$/.test(psk) && psk.length !== 64) throw new Error("psk must be 32 bytes");
   return JSON.stringify({ endpoint, daemonPublic: daemon, psk, label: null });
 }
 

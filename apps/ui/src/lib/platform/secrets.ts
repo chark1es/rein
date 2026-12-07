@@ -85,8 +85,11 @@ const generations = new Map<string, number>();
 let prepared: Promise<void> | null = null;
 let webDb: Promise<IDBDatabase | null> | null = null;
 let webKey: Promise<CryptoKey | null> | null = null;
-/** Whether this page load refused a `?pair=` it was opened with. */
-let bootLinkRefused = false;
+/**
+ * The `?pair=` the hosted web app was opened with, stripped from the address
+ * bar and not yet stored: `preparePlatform` decodes it in full first.
+ */
+let bootPairing: string | null = null;
 
 function internals(): TauriInternals | null {
   if (typeof window === "undefined") return null;
@@ -189,18 +192,20 @@ export function resetSecretStoreForTests(): void {
   webDb = null;
   webKey = null;
   legacyTimeoutMs = LEGACY_DB_TIMEOUT_MS;
-  bootLinkRefused = false;
+  bootPairing = null;
 }
 
 /**
- * Whether the page was opened with a `?pair=` the hosted app refused
- * (ADR-098), once: the shell says so after React mounts, so the
- * person hears it a single time.
+ * The `?pair=` the hosted web app was opened with (ADR-098), once, or null.
+ * Boot stripped it from the address bar and stored nothing: the caller
+ * decodes it with the same check as Add a computer (`readDirectLink`) and
+ * stores it only if that passes. Null in every other build, which stores the
+ * link at boot.
  */
-export function takeBootLinkRefusal(): boolean {
-  const refused = bootLinkRefused;
-  bootLinkRefused = false;
-  return refused;
+export function takeBootPairing(): string | null {
+  const raw = bootPairing;
+  bootPairing = null;
+  return raw;
 }
 
 /**
@@ -264,8 +269,8 @@ async function loadAll(): Promise<void> {
  * pairing URI (PSK included). Both are read once, persisted, and removed from
  * the visible URL so they cannot leak through history, screenshots or a copied
  * link (ADR-038). The hosted web app (ADR-098) drops `?token=` and `?daemon=`
- * unread, and strips a `?pair=` it can never use without storing it, keeps
- * what it had, and says so once.
+ * unread, and stores a `?pair=` only once `preparePlatform` has decoded it
+ * the way Add a computer does (`takeBootPairing`).
  */
 async function ingestBootSecrets(): Promise<void> {
   if (typeof window === "undefined") return;
@@ -291,8 +296,8 @@ async function ingestBootSecrets(): Promise<void> {
     }
     const pairing = url.searchParams.get("pair");
     if (pairing) {
-      if (hostedRefuses(PAIRING_URI_KEY, pairing)) {
-        bootLinkRefused = true;
+      if (isHostedWeb()) {
+        bootPairing = pairing;
       } else {
         memory.set(PAIRING_URI_KEY, pairing);
         await persist(PAIRING_URI_KEY, pairing);

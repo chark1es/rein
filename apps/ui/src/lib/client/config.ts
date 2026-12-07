@@ -75,15 +75,16 @@ export function readBootConfig(): BootConfig {
       remote: false,
     };
   }
-  // The hosted web app never selects a pairing it could not open (ADR-098);
-  // `preparePlatform()` already kept one out of the store.
+  // The hosted web app (ADR-098) selects only a pairing in the store, which
+  // `preparePlatform()` put there after decoding it the way Add a computer
+  // does; it never reads one straight from the address bar. It has no
+  // plaintext local-daemon mode either: it never takes a `?token=` or
+  // `?daemon=`, nor the token another page saved.
+  const hosted = isHostedWeb();
   const pairing =
-    [params.get("pair"), peekSecret(PAIRING_URI_KEY)].find(
+    [hosted ? null : params.get("pair"), peekSecret(PAIRING_URI_KEY)].find(
       (uri) => uri !== null && !hostedRefusesPairing(uri),
     ) ?? null;
-  // The hosted web app has no plaintext local-daemon mode (ADR-098): it never
-  // takes a `?token=` or `?daemon=`, nor the token another page saved.
-  const hosted = isHostedWeb();
   const active = readActiveRemote();
   return {
     mock: MOCK_ALLOWED && params.get("mock") === "1",

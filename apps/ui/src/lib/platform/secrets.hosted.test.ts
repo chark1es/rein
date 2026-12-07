@@ -9,7 +9,7 @@ import {
   rememberSecret,
   resetSecretStoreForTests,
   setSecret,
-  takeBootLinkRefusal,
+  takeBootPairing,
 } from "./secrets";
 
 /** A 32-byte hex key, made at runtime rather than written as a literal. */
@@ -86,7 +86,7 @@ afterEach(() => {
 const stored = () => [...(idb.rows("rein-secrets", "records")?.keys() ?? [])].sort();
 
 describe("hosted web app: direct pairings it can never open (ADR-098)", () => {
-  it("refuses a `?pair=` for a plain ws:// socket, strips it, keeps the pin and says so once", async () => {
+  it("strips a `?pair=` and stores nothing until boot has decoded it", async () => {
     const pin = JSON.stringify({
       endpoint: "wss://atlas.example.ts.net",
       daemonPublic: hexKey(3),
@@ -107,22 +107,23 @@ describe("hosted web app: direct pairings it can never open (ADR-098)", () => {
       expect(replaceState).toHaveBeenCalledOnce();
       const [, , url] = replaceState.mock.calls[0] as [unknown, unknown, string];
       expect(url).toBe("/app/t/abc?theme=dark");
-      expect(takeBootLinkRefusal()).toBe(true);
-      expect(takeBootLinkRefusal()).toBe(false);
+      // Handed over once, for `preparePlatform` to decode (hostedPairBoot.test.ts).
+      expect(takeBootPairing()).toBe(directPairing(endpoint));
+      expect(takeBootPairing()).toBeNull();
     }
 
-    // A clean reload: nothing pending, nothing to say.
+    // A clean reload: nothing pending, nothing handed over.
     await reload("https://relay.example/app/t/abc");
     expect(peekSecret(URI)).toBeNull();
     expect(peekSecret(PIN)).toBe(pin);
-    expect(takeBootLinkRefusal()).toBe(false);
+    expect(takeBootPairing()).toBeNull();
   });
 
-  it("takes a `?pair=` whose endpoint is wss://", async () => {
+  it("does not store even a `?pair=` whose endpoint is wss:// before it is decoded", async () => {
     const uri = directPairing("wss://atlas.example.ts.net");
     await reload(`https://relay.example/app/?pair=${encodeURIComponent(uri)}`);
-    expect(peekSecret(URI)).toBe(uri);
-    expect(takeBootLinkRefusal()).toBe(false);
+    expect(peekSecret(URI)).toBeNull();
+    expect(takeBootPairing()).toBe(uri);
   });
 
   it("never reads, writes or deletes the plaintext daemon token, whatever another tab opens", async () => {
@@ -172,7 +173,7 @@ describe("hosted web app: direct pairings it can never open (ADR-098)", () => {
       } else {
         expect(replaceState).not.toHaveBeenCalled();
       }
-      expect(takeBootLinkRefusal()).toBe(false);
+      expect(takeBootPairing()).toBeNull();
 
       // Tab one, reloaded: everything it had saved is as it was.
       await reload("https://relay.example/app/");
@@ -242,7 +243,7 @@ describe("hosted web app: direct pairings it can never open (ADR-098)", () => {
     // touches it).
     expect(stored()).toEqual([PIN, TOKEN]);
     // Dropping saved state is not a link the person just opened.
-    expect(takeBootLinkRefusal()).toBe(false);
+    expect(takeBootPairing()).toBeNull();
   });
 
   it("changes nothing outside the hosted build", async () => {
@@ -251,6 +252,6 @@ describe("hosted web app: direct pairings it can never open (ADR-098)", () => {
     await reload(`http://127.0.0.1:47800/?pair=${encodeURIComponent(uri)}&token=boot-token`);
     expect(peekSecret(URI)).toBe(uri);
     expect(peekSecret(TOKEN)).toBe("boot-token");
-    expect(takeBootLinkRefusal()).toBe(false);
+    expect(takeBootPairing()).toBeNull();
   });
 });

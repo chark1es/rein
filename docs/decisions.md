@@ -6408,16 +6408,24 @@ internals. Then:
   (below), so every `ws://` socket is blocked before it dials, loopback included and whatever the
   page's own scheme, and a direct pairing has no relay to fall back on. The hosted app has no
   daemon on this computer to reach over loopback either. So the hosted app refuses every direct
-  pairing whose endpoint is not `wss://` (`hostedRefusesPairing`), before any state changes (the
-  stored pairing and the computer in use stay as they were), and says to sign that computer in to
-  rein-connect instead. Every way in is gated: the paste field, launch links and Add a
-  computer's hand-off (`readDirectLink`); the `?pair=` bootstrap, which is still stripped from
-  the address bar but not stored, and says why once, as a shell toast after the app mounts; the
-  boot config that selects it; the secure client's pending save and dial; and the secret store
-  itself, which never stores such a pairing URI, pending pairing or pin, whoever writes it. What
-  an earlier build saved that the page can't open (a `ws://` pairing or pending pairing with no
-  `wss:` relay standby) is dropped at start-up, and a pin the pending pairing was going to
-  replace stays in use. Only `wss://` goes through. The hosted app never shows
+  pairing whose endpoint is not a `wss://` address the transport can dial (`hostedRefusesPairing`,
+  which reads the endpoint with the transport's own `directEndpointUrl`: no `wss://` without a
+  host, no fragment, no credentials), before any state changes (the stored pairing and the
+  computer in use stay as they were), and says to sign that computer in to rein-connect instead.
+  Every pairing that comes in goes through one decoder, `readDirectLink`, which decodes the keys
+  with the transport's `parse_pairing` and checks the endpoint as above: the paste field, launch
+  links, Add a computer's hand-off, and the `?pair=` bootstrap. Boot strips `?pair=` from the
+  address bar, then `preparePlatform` runs it through `readDirectLink` and stores it only if it
+  passes; one that fails (a `ws://` socket, a truncated key or secret, an endpoint that can't be
+  dialed, garbage) is not stored, and the app says why once, as a shell toast after it mounts.
+  The boot config selects only a stored pairing, never one from the address bar; the secure
+  client's pending save and dial and the secret store itself also refuse an endpoint the page
+  can't open, whoever writes it. What an earlier build saved that the page can't open (a `ws://`
+  pairing or pending pairing with no `wss:` relay standby) is dropped at start-up, and a pin the
+  pending pairing was going to replace stays in use. A saved pairing URI that the decoder refuses
+  when the transport reads it is forgotten rather than refused again on every reload, and the
+  pending pairing, the pin, or **No computer connected** takes over (outside the hosted app the
+  transport also says why, once). Only `wss://` goes through. The hosted app never shows
   `reind pair --direct`.
 - **No plaintext local-daemon mode.** `?daemon=` with `?token=` is the old plaintext loopback
   bootstrap (`docs/transport.md`): a bearer token for a daemon's `/ws` socket. It can never work

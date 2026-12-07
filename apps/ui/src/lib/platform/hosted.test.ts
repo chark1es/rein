@@ -144,7 +144,7 @@ describe("which relay the hosted app takes (ADR-098)", () => {
   });
 });
 
-describe("hosted app: direct pairings and daemon tokens it can open (ADR-098)", () => {
+describe("hosted app: direct pairings it can open (ADR-098)", () => {
   const key = (seed: number) => String(seed).repeat(64).slice(0, 64);
   const uri = (endpoint: string) =>
     `rein://pair?e=${encodeURIComponent(endpoint)}&d=${key(1)}&p=${key(2)}`;
@@ -162,6 +162,11 @@ describe("hosted app: direct pairings and daemon tokens it can open (ADR-098)", 
       "http://atlas.example",
       "atlas.example:47801",
       "ftp://atlas.example",
+      // Endpoints the transport could never dial, though they say wss:.
+      "wss://",
+      "wss://atlas.example/secure#notes",
+      "wss://atlas.example#",
+      "wss://user:pass@atlas.example",
     ]) {
       expect(hostedRefusesPairing(uri(endpoint)), endpoint).toBe(true);
     }
