@@ -55,6 +55,7 @@ function fakes(overrides: Partial<ComputerSignInDeps> = {}): Fakes {
   const deps = {
     target: vi.fn(() => TARGET),
     relayStatus: vi.fn(async () => status({ state: "not_signed_in" })),
+    supported: vi.fn(() => true),
     provider: vi.fn(async () => "orbit"),
     start: vi.fn(async () => started),
     cancel: vi.fn(async () => {}),
@@ -167,6 +168,23 @@ describe("computer sign-in", () => {
     await olderRunner.run({ auto: true });
     expect(olderRunner.getPhase()).toEqual({ kind: "unsupported" });
     expect(older.start).not.toHaveBeenCalled();
+  });
+
+  it("never asks a daemon that does not offer it, and keeps the reind login hint", async () => {
+    // A daemon from before ADR-096 omits `hello.connect_sign_in`: asking it
+    // would get an answer on frame id 0 and wait out the deadline.
+    const deps = fakes({ supported: vi.fn(() => false) });
+    const runner = createComputerSignIn(deps);
+    await expect(runner.run({ auto: true })).resolves.toBe("done");
+    expect(runner.getPhase()).toEqual({ kind: "unsupported" });
+    expect(deps.provider).not.toHaveBeenCalled();
+    expect(deps.start).not.toHaveBeenCalled();
+    expect(deps.delay).not.toHaveBeenCalled();
+
+    // Already linked through `reind login`: nothing to say.
+    deps.relayStatus.mockResolvedValueOnce(status({ state: "connected" }));
+    await runner.run({ auto: true });
+    expect(runner.getPhase()).toEqual({ kind: "idle" });
   });
 
   it("falls back on an older relay and stops the daemon's grant", async () => {

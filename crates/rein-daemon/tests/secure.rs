@@ -1913,9 +1913,17 @@ async fn updating_the_machine_needs_the_admin_scope() {
 
     let mut client = SecureClient::connect(&daemon, client_identity, Some(psk)).await;
     match client.hello().await {
-        ResponseBody::Hello { self_update, .. } => {
+        ResponseBody::Hello {
+            self_update,
+            connect_sign_in,
+            ..
+        } => {
             let self_update = self_update.expect("this daemon reports it");
             assert!(!self_update.allowed, "no admin scope");
+            assert!(
+                !connect_sign_in,
+                "a paired device may never sign this computer in (ADR-096)"
+            );
         }
         other => panic!("unexpected hello: {other:?}"),
     }

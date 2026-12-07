@@ -26,6 +26,7 @@ import type {
 } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
 import { readBootConfig } from "@/lib/client/config";
+import { clientSource, ReinRequestError } from "@/lib/client/errors";
 import { getClient, onClientChange } from "@/lib/store/appStore";
 import type { ConnectError } from "./connect";
 import { isUnsupported, loadRelayStatus, type RelayLinkSignIn } from "./RelayLinkRow";
@@ -58,6 +59,11 @@ export type ComputerSignInDeps = {
   /** The app's own sign-in, when this app is the desktop on its local daemon. */
   target(): SignInTarget | null;
   relayStatus(): Promise<RelayLinkStatus | null>;
+  /**
+   * Whether the daemon offers the sign-in on this connection
+   * (`hello.connect_sign_in`). Known once the daemon has answered a request.
+   */
+  supported(): boolean;
   provider(connectUrl: string): Promise<string | null>;
   start(request: {
     connect_url: string;
@@ -93,6 +99,14 @@ export type ComputerSignIn = {
   run(options?: { replace?: boolean; auto?: boolean }): Promise<RunResult>;
   reset(): void;
 };
+
+/** The client's own refusal: the daemon does not offer the sign-in. */
+function signInUnsupported(error: unknown): boolean {
+  return (
+    error instanceof ReinRequestError &&
+    clientSource(error.proto)?.kind === "connectSignInUnsupported"
+  );
+}
 
 function connectCode(error: unknown): { code: string | undefined; status: number | undefined } {
   const value = error as Partial<ConnectError> | null;
@@ -157,6 +171,13 @@ export function createComputerSignIn(deps: ComputerSignInDeps): ComputerSignIn {
       return "done";
     }
     const linked = status.state === "connected" || status.state === "connecting";
+    if (!deps.supported()) {
+      // An older daemon: it would answer the request on a frame the client
+      // cannot match, so it is never asked. The row keeps its `reind login`
+      // hint, and says nothing more about a computer that is already linked.
+      set(linked ? { kind: "idle" } : { kind: "unsupported" });
+      return "done";
+    }
 
     let provider: string | null;
     try {
@@ -180,9 +201,9 @@ export function createComputerSignIn(deps: ComputerSignInDeps): ComputerSignIn {
         replace,
       });
     } catch (error) {
-      if (isUnsupported(error)) {
-        // An older daemon: the row keeps its `reind login` hint, and says
-        // nothing more about a computer that is already linked.
+      if (isUnsupported(error) || signInUnsupported(error)) {
+        // A daemon that refused it after all (the connection was replaced by
+        // an older daemon's): as above.
         set(linked ? { kind: "idle" } : { kind: "unsupported" });
         return "done";
       }
@@ -275,6 +296,7 @@ export const computerSignIn = createComputerSignIn({
   // Called through, so the import cycle with the row is only ever used at
   // run time.
   relayStatus: () => loadRelayStatus(),
+  supported: () => getClient().connectSignIn,
   provider: (connectUrl) => deviceGrantProvider(connectUrl),
   async start(request) {
     const response = await getClient().request(

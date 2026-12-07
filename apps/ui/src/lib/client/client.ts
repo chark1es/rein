@@ -64,6 +64,14 @@ const MEMORY_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set(["memory"]);
 const USAGE_MODEL_MERGE_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set([
   "set_usage_model_merges",
 ]);
+/**
+ * Requests only a daemon that reports `hello.connect_sign_in` takes, and only
+ * on its own local socket (ADR-096).
+ */
+const CONNECT_SIGN_IN_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set([
+  "start_connect_sign_in",
+  "cancel_connect_sign_in",
+]);
 
 type ResponseOfRest<T extends ClientRequest["type"]> = T extends "hello" | "list_harness_models"
   ? Extract<ResponseBody, { type: T extends "hello" ? "hello" : "harness_models" }>
@@ -848,6 +856,11 @@ export class ReinClient {
    * connection is down, so a send made offline knows what the daemon was.
    */
   private clientMessageIdsSupported = false;
+  /**
+   * Whether this connection may ask the daemon to sign its computer in
+   * (`hello.connect_sign_in`, ADR-096).
+   */
+  private connectSignInSupported = false;
   private snapshot: ConnectionSnapshot;
   private readonly transportFactory: (context: {
     url: string;
@@ -1035,6 +1048,15 @@ export class ReinClient {
   }
 
   /**
+   * Whether the daemon last reached lets this connection sign its computer
+   * in to rein-connect (ADR-096). `false` before the first hello, for an
+   * older daemon, and for a session from another device.
+   */
+  get connectSignIn(): boolean {
+    return this.connectSignInSupported;
+  }
+
+  /**
    * Sends one request. Requests wait for the hello handshake (and its
    * subscribe replay) to finish instead of racing it, and an idempotent
    * request that is cut off by a dropped connection is sent again after each
@@ -1065,6 +1087,9 @@ export class ReinClient {
     }
     if (USAGE_MODEL_MERGE_REQUESTS.has(body.type) && !this.usageModelMergesSupported) {
       throw new ReinRequestError(clientProto("unsupported", "usageModelMergesUnsupported"));
+    }
+    if (CONNECT_SIGN_IN_REQUESTS.has(body.type) && !this.connectSignInSupported) {
+      throw new ReinRequestError(clientProto("unsupported", "connectSignInUnsupported"));
     }
     for (;;) {
       try {
@@ -1278,6 +1303,7 @@ export class ReinClient {
       this.memorySupported = hello.memory ?? false;
       this.usageModelMergesSupported = hello.usage_model_merges ?? false;
       this.clientMessageIdsSupported = hello.client_message_ids ?? false;
+      this.connectSignInSupported = hello.connect_sign_in ?? false;
 
       const reconnected = this.everReady;
       this.everReady = true;

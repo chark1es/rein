@@ -183,6 +183,10 @@
       "message": "此守护进程无法合并模型。",
       "hint": "更新该机器上的 rein 后即可在用量中合并模型。"
     },
+    "connectSignInUnsupported": {
+      "message": "此守护进程无法让这台电脑登录。",
+      "hint": "更新这台电脑上的 rein，或在其上运行 `reind login`。"
+    },
     "requestTimeout": {
       "message": "守护进程未在 {{seconds, number}} 秒内答复 `{{request}}`。",
       "hint": "守护进程可能正忙。请重试，或在状态栏中检查连接。"

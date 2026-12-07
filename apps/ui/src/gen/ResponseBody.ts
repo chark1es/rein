@@ -262,7 +262,16 @@ client_message_ids?: boolean,
  * connection may ask (ADR-095). An older daemon omits it: it cannot
  * be updated from elsewhere.
  */
-self_update?: SelfUpdate, } | { "type": "host_update", 
+self_update?: SelfUpdate, 
+/**
+ * Whether this connection may ask the daemon to sign this computer
+ * in to rein-connect (`StartConnectSignIn`, ADR-096): set on the
+ * local socket of a daemon that answers it, never on a session from
+ * another device. An older daemon omits it (`false`): it cannot parse
+ * the request and answers with an error the client cannot match to
+ * it, so a client checks this before asking.
+ */
+connect_sign_in?: boolean, } | { "type": "host_update", 
 /**
  * Why the request was refused; absent when it was accepted.
  */

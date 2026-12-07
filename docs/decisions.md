@@ -6126,8 +6126,11 @@ the person presses **Make this computer reachable**. It never loops on its own. 
 the app is attached to a remote machine, on the phone and in the browser. The relay-link row in
 Settings → Hosts says "Making this computer reachable…", then "Reachable from your other devices";
 a failure gets one short reason and the button, with the `reind login` command kept as quieter help.
-A daemon or relay older than this answers the request as unknown or the endpoint with 404, and the
-row falls back to today's `reind login` hint; the app cancels the daemon's grant first.
+A daemon says it takes the request with `hello.connect_sign_in`, set on its local socket only. An
+older daemon omits it and is never asked: it would answer the unknown request on frame id 0, which
+the client cannot match to anything, and the app would wait out its deadline. The row then keeps
+today's `reind login` hint. A relay older than the approve endpoint answers 404; the app cancels the
+daemon's grant and falls back the same way.
 
 **Signing out.** Signing the desktop app out does not sign the computer out: the phone should still
 reach it. The app's sign-out confirmation says so. `reind logout` (or revoking the computer under

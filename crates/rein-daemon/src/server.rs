@@ -1879,6 +1879,7 @@ impl Connection {
                                 ),
                             ),
                             client_message_ids: true,
+                            connect_sign_in: !self.origin.is_remote(),
                         })
                     }
                 }

@@ -187,6 +187,10 @@
       "message": "Este daemon no puede combinar modelos.",
       "hint": "Actualiza rein en esa máquina para combinar modelos en Uso."
     },
+    "connectSignInUnsupported": {
+      "message": "Este daemon no puede iniciar sesión en este equipo.",
+      "hint": "Actualiza rein en este equipo o ejecuta `reind login` en él."
+    },
     "requestTimeout": {
       "message": "El daemon no respondió a `{{request}}` en {{seconds, number}} s.",
       "hint": "Puede que el daemon esté ocupado. Vuelve a intentarlo o revisa la conexión en la barra de estado."
