@@ -127,11 +127,11 @@ export interface Transport {
   send: (data: string | ArrayBuffer | Uint8Array) => void;
   close: () => void;
   /**
-   * Re-probes the transport's paths now without ending the session (the
-   * secure transport's re-dial, ADR-091). Optional: a transport without it
-   * is closed and opened again when a probe goes unanswered.
+   * Checks the connection now, without closing it: live paths are probed and
+   * failed ones re-dialed at once. Call it on wake, foreground or a network
+   * change. Only the secure transport has it; others reconnect instead.
    */
-  redialNow?(): void;
+  redialNow?: () => void;
 }
 
 export type TransportContext = {

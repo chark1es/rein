@@ -173,7 +173,8 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   const multiline = useMultilineEnter();
   const running = isTurnRunning(summary);
   const canSteer = summary.steer;
-  const defaultAction = running && canSteer ? followUp : "queue";
+  // `defaultAction` is set below, once `writable` is known: a reply written
+  // while the daemon is out of reach always waits in the queue (ADR-093).
   const beginEditRef = useRef<(message: QueuedMessage) => void>(() => {});
   // Rows come from the queue cache, which the daemon serves separately from
   // the summary; a bounded page is all this composer needs to act on.
@@ -261,6 +262,16 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
 
   const online = connection === "online";
   const writable = online && hostOnline;
+  // Steering needs the running turn's daemon now, so the button shows Steer
+  // only when a press would really steer; offline it queues and says so.
+  const defaultAction = running && canSteer && writable ? followUp : "queue";
+  // A text reply to a thread the daemon already has can be written and sent
+  // while its host reconnects: the outbox holds it and sends it when the host
+  // is back (ADR-093). Files, mentions, steering and queue edits still need a
+  // live daemon, so they stay behind `writable`.
+  const typable = writable || !summary.thread_id.startsWith("local-");
+  /** Why files cannot be added or sent right now. */
+  const attachReason = writable ? null : t("disabled.attachOffline", { host: hostName });
   const disabledReason = !online
     ? t("disabled.offline", { host: hostName })
     : !hostOnline
@@ -425,7 +436,9 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   };
 
   const submit = async (opposite = false) => {
-    if (!writable || sending || attachments.blockedReason) return;
+    if (!typable || sending || attachments.blockedReason) return;
+    // Without a live daemon only a plain text reply can wait in the outbox.
+    if (!writable && (editing || attachments.attachments.length > 0)) return;
     if (editing) {
       await saveEdit();
       return;
@@ -456,7 +469,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     // mid-turn input now gets Steer when the client's default says so; the
     // opposite shortcut always means the other action.
     let steer = false;
-    if (running) {
+    if (running && writable) {
       const action = opposite ? (defaultAction === "steer" ? "queue" : "steer") : defaultAction;
       steer = action === "steer" && canSteer;
     }
@@ -498,6 +511,9 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     }
     // Clear only the draft that was sent. If this tab typed again, or another
     // tab saved newer text, that text stays in the box and in storage.
+    // A held reply (`queued`) clears like a sent one: the outbox keeps its
+    // words, on this device across a reload too, so the draft is not a
+    // second copy that could be sent again.
     const cleared = recalled
       ? false
       : clearThreadDraftIfRevision(submittedHost, submittedThread, submitted);
@@ -635,10 +651,12 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   }, [queued, editing, endEdit]);
 
   const canSend =
-    writable &&
+    typable &&
     !sending &&
     !attachments.blockedReason &&
-    (text.trim().length > 0 || attachments.attachments.length > 0);
+    (writable
+      ? text.trim().length > 0 || attachments.attachments.length > 0
+      : !editing && attachments.attachments.length === 0 && text.trim().length > 0);
 
   const replyTo = isPhone
     ? t("replyTo", { harness: harnessLabel(summary.harness) })
@@ -759,7 +777,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
         menu && rows.length > 0 ? `${menuListId}-option-${activeIndex}` : undefined
       }
       placeholder={disabledReason ?? replyTo}
-      disabled={!writable}
+      disabled={!typable}
       onChange={(event) => {
         const next = event.target.value;
         update(next);
@@ -948,8 +966,9 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
         editing
           ? t("send.saveTitle")
           : (attachments.blockedReason ??
+            (attachments.attachments.length > 0 ? attachReason : null) ??
             disabledReason ??
-            (defaultAction === "steer" && running && canSteer
+            (defaultAction === "steer"
               ? t("send.steerTitle")
               : running
                 ? t("send.queueTitle")
@@ -960,7 +979,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     >
       {editing ? (
         <CheckIcon className="q-icon" strokeWidth={2} aria-hidden />
-      ) : defaultAction === "steer" && running && canSteer ? (
+      ) : defaultAction === "steer" ? (
         <CornerDownRightIcon className="q-icon" strokeWidth={2} aria-hidden />
       ) : running ? (
         <ListEndIcon className="q-icon" strokeWidth={2} aria-hidden />
@@ -1007,7 +1026,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
             disabled={!writable}
             onClick={attachments.openPicker}
             aria-label={t("attach.label")}
-            title={disabledReason ?? t("attach.label")}
+            title={attachReason ?? t("attach.label")}
             className="q-ibtn"
             style={{ width: 40, height: 40, flex: "none" }}
           >
@@ -1115,7 +1134,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
             disabled={!writable}
             onClick={attachments.openPicker}
             aria-label={t("attach.label")}
-            title={disabledReason ?? titleWithShortcut(t("attach.label"), "composer.attach")}
+            title={attachReason ?? titleWithShortcut(t("attach.label"), "composer.attach")}
             className="q-ibtn"
           >
             <PaperclipIcon className="q-icon" strokeWidth={1.5} aria-hidden />

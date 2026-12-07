@@ -81,7 +81,7 @@ const mock = vi.hoisted(() => {
           text: string,
           attachments: unknown[],
           options?: { steer?: boolean },
-        ) => Promise<"sent" | "unclear" | "failed">
+        ) => Promise<"sent" | "queued" | "unclear" | "failed">
       >(),
     editQueuedMessage: vi.fn(async () => true),
     interruptThread: vi.fn(),
@@ -502,7 +502,51 @@ describe("Composer drafts and history", () => {
     fireEvent.click(screen.getByRole("button", { name: "Send reply" }));
 
     await waitFor(() => expect(input.value).toBe(""));
-    expect(mock.sendMessage).toHaveBeenCalledWith(THREAD, "send me", [], { steer: false });
+    expect(mock.sendMessage).toHaveBeenCalledWith(
+      THREAD,
+      "send me",
+      [],
+      expect.objectContaining({ steer: false }),
+    );
+    expect(readThreadDraft(HOST, THREAD)).toBe("");
+  });
+
+  it("lets a text reply be written and sent while the host reconnects (ADR-093)", async () => {
+    mock.state.connection.status = "offline";
+    mock.sendMessage.mockResolvedValue("queued");
+    renderComposer();
+    const input = textarea();
+
+    // The box takes text; files still need a live daemon.
+    expect(input.disabled).toBe(false);
+    expect(screen.getByRole("button", { name: "Attach files" }).hasAttribute("disabled")).toBe(
+      true,
+    );
+    fireEvent.change(input, { target: { value: "written on the train" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send reply" }));
+
+    await waitFor(() =>
+      expect(mock.sendMessage).toHaveBeenCalledWith(
+        THREAD,
+        "written on the train",
+        [],
+        expect.objectContaining({ steer: false }),
+      ),
+    );
+    await waitFor(() => expect(input.value).toBe(""));
+  });
+
+  it("clears the stored draft once the outbox holds the reply, so a reload has one copy", async () => {
+    mock.state.connection.status = "offline";
+    mock.sendMessage.mockResolvedValue("queued");
+    renderComposer();
+    const input = textarea();
+    fireEvent.change(input, { target: { value: "held elsewhere" } });
+    flushDrafts();
+    fireEvent.click(screen.getByRole("button", { name: "Send reply" }));
+
+    await waitFor(() => expect(input.value).toBe(""));
+    // The outbox keeps the words on this device; the draft is not a second copy.
     expect(readThreadDraft(HOST, THREAD)).toBe("");
   });
 
@@ -729,7 +773,12 @@ describe("Composer drafts and history", () => {
     fireEvent.click(screen.getByRole("button", { name: "Send reply" }));
 
     await waitFor(() =>
-      expect(mock.sendMessage).toHaveBeenCalledWith(THREAD, "earlier prompt", [], { steer: false }),
+      expect(mock.sendMessage).toHaveBeenCalledWith(
+        THREAD,
+        "earlier prompt",
+        [],
+        expect.objectContaining({ steer: false }),
+      ),
     );
     await waitFor(() => expect(input.value).toBe("half typed"));
     // The recalled prompt was sent; the unsent draft it replaced was not.
@@ -755,7 +804,12 @@ describe("Composer drafts and history", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Send reply" }));
     await waitFor(() =>
-      expect(mock.sendMessage).toHaveBeenCalledWith(THREAD, "newer prompt", [], { steer: false }),
+      expect(mock.sendMessage).toHaveBeenCalledWith(
+        THREAD,
+        "newer prompt",
+        [],
+        expect.objectContaining({ steer: false }),
+      ),
     );
 
     // The person recalls farther back while the send waits. That text is their
@@ -1097,7 +1151,12 @@ describe("Composer @ file picker", () => {
 
     fireEvent.keyDown(input, { key: "Enter" });
     await waitFor(() =>
-      expect(mock.sendMessage).toHaveBeenCalledWith(THREAD, "@comp", [], { steer: false }),
+      expect(mock.sendMessage).toHaveBeenCalledWith(
+        THREAD,
+        "@comp",
+        [],
+        expect.objectContaining({ steer: false }),
+      ),
     );
   });
 
@@ -1701,9 +1760,14 @@ describe("Composer rewind restore", () => {
     expect(await screen.findByText("notes.txt")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Send reply" }));
     await waitFor(() =>
-      expect(mock.sendMessage).toHaveBeenCalledWith(THREAD, "the edited prompt", [attachment], {
-        steer: false,
-      }),
+      expect(mock.sendMessage).toHaveBeenCalledWith(
+        THREAD,
+        "the edited prompt",
+        [attachment],
+        expect.objectContaining({
+          steer: false,
+        }),
+      ),
     );
   });
 
@@ -1831,10 +1895,15 @@ describe("follow-up behaviour and queued messages", () => {
     await act(async () => release());
 
     await waitFor(() => expect(mock.sendMessage).toHaveBeenCalledTimes(1));
-    expect(mock.sendMessage).toHaveBeenLastCalledWith(THREAD, "about this turn", [], {
-      steer: true,
-      observedTurnId: "turn_a",
-    });
+    expect(mock.sendMessage).toHaveBeenLastCalledWith(
+      THREAD,
+      "about this turn",
+      [],
+      expect.objectContaining({
+        steer: true,
+        observedTurnId: "turn_a",
+      }),
+    );
   });
 
   it("shows Queue while running and sends the opposite action with Cmd/Ctrl+Enter", async () => {
@@ -1846,19 +1915,50 @@ describe("follow-up behaviour and queued messages", () => {
     fireEvent.change(input, { target: { value: "follow up" } });
     fireEvent.keyDown(input, { key: "Enter" });
     await waitFor(() =>
-      expect(mock.sendMessage).toHaveBeenLastCalledWith(THREAD, "follow up", [], {
-        steer: false,
-      }),
+      expect(mock.sendMessage).toHaveBeenLastCalledWith(
+        THREAD,
+        "follow up",
+        [],
+        expect.objectContaining({
+          steer: false,
+        }),
+      ),
     );
     await waitFor(() => expect(input.value).toBe(""));
 
     fireEvent.change(input, { target: { value: "steer this" } });
     fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
     await waitFor(() =>
-      expect(mock.sendMessage).toHaveBeenLastCalledWith(THREAD, "steer this", [], {
-        steer: true,
-        observedTurnId: "turn_running",
-      }),
+      expect(mock.sendMessage).toHaveBeenLastCalledWith(
+        THREAD,
+        "steer this",
+        [],
+        expect.objectContaining({
+          steer: true,
+          observedTurnId: "turn_running",
+        }),
+      ),
+    );
+  });
+
+  it("shows Queue, not Steer, while the computer is out of reach (ADR-093)", async () => {
+    setFollowUpBehavior("steer");
+    mock.state.connection.status = "offline";
+    mock.sendMessage.mockResolvedValue("queued");
+    render(showQueued());
+    const send = screen.getByRole("button", { name: "Send reply" });
+
+    // A press would queue, so the button says so.
+    expect(send.dataset.action).toBe("queue");
+    fireEvent.change(textarea(), { target: { value: "later" } });
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    await waitFor(() =>
+      expect(mock.sendMessage).toHaveBeenLastCalledWith(
+        THREAD,
+        "later",
+        [],
+        expect.objectContaining({ steer: false }),
+      ),
     );
   });
 
@@ -1871,10 +1971,15 @@ describe("follow-up behaviour and queued messages", () => {
     fireEvent.change(input, { target: { value: "into the turn" } });
     fireEvent.keyDown(input, { key: "Enter" });
     await waitFor(() =>
-      expect(mock.sendMessage).toHaveBeenLastCalledWith(THREAD, "into the turn", [], {
-        steer: true,
-        observedTurnId: "turn_running",
-      }),
+      expect(mock.sendMessage).toHaveBeenLastCalledWith(
+        THREAD,
+        "into the turn",
+        [],
+        expect.objectContaining({
+          steer: true,
+          observedTurnId: "turn_running",
+        }),
+      ),
     );
     await waitFor(() => expect(input.value).toBe(""));
 
@@ -1882,9 +1987,14 @@ describe("follow-up behaviour and queued messages", () => {
     fireEvent.change(input, { target: { value: "wait a turn" } });
     fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
     await waitFor(() =>
-      expect(mock.sendMessage).toHaveBeenLastCalledWith(THREAD, "wait a turn", [], {
-        steer: false,
-      }),
+      expect(mock.sendMessage).toHaveBeenLastCalledWith(
+        THREAD,
+        "wait a turn",
+        [],
+        expect.objectContaining({
+          steer: false,
+        }),
+      ),
     );
   });
 
@@ -1897,9 +2007,14 @@ describe("follow-up behaviour and queued messages", () => {
     fireEvent.change(input, { target: { value: "queued" } });
     fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
     await waitFor(() =>
-      expect(mock.sendMessage).toHaveBeenLastCalledWith(THREAD, "queued", [], {
-        steer: false,
-      }),
+      expect(mock.sendMessage).toHaveBeenLastCalledWith(
+        THREAD,
+        "queued",
+        [],
+        expect.objectContaining({
+          steer: false,
+        }),
+      ),
     );
   });
 
@@ -1914,19 +2029,29 @@ describe("follow-up behaviour and queued messages", () => {
 
     fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
     await waitFor(() =>
-      expect(mock.sendMessage).toHaveBeenLastCalledWith(THREAD, "one\ntwo", [], {
-        steer: false,
-      }),
+      expect(mock.sendMessage).toHaveBeenLastCalledWith(
+        THREAD,
+        "one\ntwo",
+        [],
+        expect.objectContaining({
+          steer: false,
+        }),
+      ),
     );
     await waitFor(() => expect(input.value).toBe(""));
 
     fireEvent.change(input, { target: { value: "one\ntwo" } });
     fireEvent.keyDown(input, { key: "Enter", ctrlKey: true, shiftKey: true });
     await waitFor(() =>
-      expect(mock.sendMessage).toHaveBeenLastCalledWith(THREAD, "one\ntwo", [], {
-        steer: true,
-        observedTurnId: "turn_running",
-      }),
+      expect(mock.sendMessage).toHaveBeenLastCalledWith(
+        THREAD,
+        "one\ntwo",
+        [],
+        expect.objectContaining({
+          steer: true,
+          observedTurnId: "turn_running",
+        }),
+      ),
     );
   });
 

@@ -145,6 +145,19 @@ impl<T: Clone + Send + Sync + 'static> StartRegistry<T> {
         answer
     }
 
+    /// Forgets a finished outcome so the next request under this id runs
+    /// again. A running start is never forgotten.
+    ///
+    /// For an outcome that changed nothing and says nothing worth repeating,
+    /// such as a transient storage failure: a resend should try again rather
+    /// than get the same failure for an hour.
+    pub fn forget_finished(&self, start_id: &str) {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(entries.get(start_id), Some(Entry::Finished { .. })) {
+            entries.remove(start_id);
+        }
+    }
+
     /// Whether a start under this id is running now.
     #[cfg(test)]
     pub fn running(&self, start_id: &str) -> bool {

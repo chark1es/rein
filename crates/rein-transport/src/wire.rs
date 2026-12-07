@@ -105,6 +105,14 @@ pub enum RejectReason {
     BadHandshake = 3,
     /// The peer speaks a transport version this build does not implement.
     Unsupported = 4,
+    /// The device is allowed, but the session its resume token names is gone
+    /// (its grace ran out, or the daemon restarted). The client should start a
+    /// fresh session at once instead of retrying the token.
+    ///
+    /// Added after the first release: an older client reads the unknown byte
+    /// as a generic rejection, fails the path, and drops its ticket after the
+    /// attempt, which is what it did before when the socket simply closed.
+    SessionExpired = 5,
 }
 
 impl RejectReason {
@@ -115,6 +123,7 @@ impl RejectReason {
             2 => Some(Self::Revoked),
             3 => Some(Self::BadHandshake),
             4 => Some(Self::Unsupported),
+            5 => Some(Self::SessionExpired),
             _ => None,
         }
     }
@@ -126,6 +135,7 @@ impl RejectReason {
             Self::Revoked => "device was revoked",
             Self::BadHandshake => "handshake failed",
             Self::Unsupported => "unsupported transport version",
+            Self::SessionExpired => "session expired",
         }
     }
 }

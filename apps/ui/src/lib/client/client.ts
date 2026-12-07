@@ -505,6 +505,17 @@ export function outcomeUnknown(error: unknown): boolean {
   return kind !== undefined && UNKNOWN_OUTCOME_KINDS.has(kind);
 }
 
+/**
+ * Whether a failed request certainly never reached the daemon: there was no
+ * socket to write it to, or the handshake it waited for never finished. A
+ * request cut off after it was written is not one of these.
+ */
+export function neverDispatched(error: unknown): boolean {
+  if (!(error instanceof ReinRequestError) || DISCONNECTED.has(error)) return false;
+  const kind = (error.proto as { client?: { kind?: string } }).client?.kind;
+  return kind === "notConnected" || kind === "handshakeTimeout";
+}
+
 const UNKNOWN_OUTCOME_KINDS = new Set([
   "requestTimeout",
   "notConnected",
@@ -514,11 +525,15 @@ const UNKNOWN_OUTCOME_KINDS = new Set([
 ]);
 
 /**
- * Requests that are safe to send a second time: reads, and a thread start
- * that carries a start id (the daemon runs one start id once, ADR-062).
+ * Requests that are safe to send a second time: reads, a thread start that
+ * carries a start id (the daemon runs one start id once, ADR-062), and a
+ * message that carries a client message id when the daemon deduplicates them
+ * (`hello.client_message_ids`, ADR-093). An older daemon ignores the id and
+ * would append the message twice, so its sends are never resent.
  */
-function isIdempotent(body: ClientRequest): boolean {
+export function isIdempotent(body: ClientRequest, clientMessageIds: boolean): boolean {
   if (body.type === "create_thread") return body.start_id !== undefined;
+  if (body.type === "send_message") return clientMessageIds && body.client_message_id !== undefined;
   if (body.type === "mcp_list") return true;
   if (body.type === "mcp") {
     const inner = (body as { request?: { type?: string } }).request?.type ?? "";
@@ -786,6 +801,12 @@ export class ReinClient {
   private memorySupported = false;
   /** Whether the daemon merges usage models (`hello.usage_model_merges`). */
   private usageModelMergesSupported = false;
+  /**
+   * Whether the daemon deduplicates a resent message by its client message id
+   * (`hello.client_message_ids`, ADR-093). Kept from the last hello while the
+   * connection is down, so a send made offline knows what the daemon was.
+   */
+  private clientMessageIdsSupported = false;
   private snapshot: ConnectionSnapshot;
   private readonly transportFactory: (context: {
     url: string;
@@ -941,10 +962,19 @@ export class ReinClient {
   }
 
   /**
+   * Whether the daemon last reached deduplicates a resent message by its
+   * client message id (ADR-093). `false` before the first hello.
+   */
+  get clientMessageIds(): boolean {
+    return this.clientMessageIdsSupported;
+  }
+
+  /**
    * Sends one request. Requests wait for the hello handshake (and its
-   * subscribe replay) to finish instead of racing it, and an idempotent read
-   * that is cut off by a dropped connection is sent once more after the
-   * reconnect. Writes are never replayed: they may already have been applied.
+   * subscribe replay) to finish instead of racing it, and an idempotent
+   * request that is cut off by a dropped connection is sent again after each
+   * reconnect until its deadline. Other writes are never replayed: they may
+   * already have been applied.
    */
   async request<T extends ClientRequest["type"]>(
     body: Extract<ClientRequest, { type: T }>,
@@ -971,19 +1001,30 @@ export class ReinClient {
     if (USAGE_MODEL_MERGE_REQUESTS.has(body.type) && !this.usageModelMergesSupported) {
       throw new ReinRequestError(clientProto("unsupported", "usageModelMergesUnsupported"));
     }
-    try {
-      return await this.dispatch(body, { timeoutMs: Math.max(1, deadline - Date.now()) });
-    } catch (error) {
-      if (
-        error instanceof ReinRequestError &&
-        DISCONNECTED.has(error) &&
-        isIdempotent(body) &&
-        deadline - Date.now() > 0
-      ) {
-        await this.untilHandshaken(Math.max(1, deadline - Date.now()));
-        return this.dispatch(body, { timeoutMs: Math.max(1, deadline - Date.now()) });
+    for (;;) {
+      try {
+        return await this.dispatch(body, { timeoutMs: Math.max(1, deadline - Date.now()) });
+      } catch (error) {
+        // A connection that drops again during the resend is the same
+        // situation as the first drop: the daemon answers an idempotent
+        // request once however many times it arrives, so it is asked again on
+        // the next socket while the caller's deadline lasts.
+        if (
+          error instanceof ReinRequestError &&
+          DISCONNECTED.has(error) &&
+          isIdempotent(body, this.clientMessageIdsSupported) &&
+          deadline - Date.now() > 0
+        ) {
+          await this.untilHandshaken(Math.max(1, deadline - Date.now()));
+          // The resend goes to whatever daemon this new socket reached. Only
+          // its own hello says whether it deduplicates; one that does not
+          // (an older build after an update was rolled back) leaves the
+          // outcome unknown instead of risking a second copy.
+          if (!isIdempotent(body, this.clientMessageIdsSupported)) throw error;
+          continue;
+        }
+        throw error;
       }
-      throw error;
     }
   }
 
@@ -1171,6 +1212,7 @@ export class ReinClient {
       this.usageHiddenModelsSupported = hello.usage_hidden_models ?? false;
       this.memorySupported = hello.memory ?? false;
       this.usageModelMergesSupported = hello.usage_model_merges ?? false;
+      this.clientMessageIdsSupported = hello.client_message_ids ?? false;
 
       const reconnected = this.everReady;
       this.everReady = true;

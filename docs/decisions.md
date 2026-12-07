@@ -5397,6 +5397,100 @@ forwarding task (more tasks and state for nothing the drop policy does not alrea
 the session on it); moving relay state out of process for zero-downtime deploys (a larger
 change; the drain plus fast reconnect covers redeploys).
 
+## ADR-091: A lost path is re-dialed and resumed, not torn down
+
+**Status:** Accepted
+
+**Context.** The daemon kept a detached session for four path timeouts (8 s), every path timed out
+after 1 s of silence whatever its kind, and the browser transport closed itself as soon as the
+engine reported `degraded`. A phone that spent ten seconds in the background, a tunnel blip, or a
+relay that stalled for a second on cellular therefore cost a full reconnect: `ReinClient` rebuilt
+the transport, the resume ticket was refused, a fresh Noise handshake ran, `Hello` and the
+subscribe replay ran, and any request in flight failed.
+
+**Decision.**
+
+- **Resume grace 120 s** (`SecureOptions::resume_grace`), counted from the session's last
+  authenticated record as before. Memory stays bounded: one detached session holds at most its
+  retransmit buffer (1024 records / 16 MiB) plus an overflow of 1024 frames / 8 MiB
+  (`max_overflow_*`) that drains in order as acknowledgements free the window, so a busy session
+  keeps its grace; only past that does it close. Every write on a path is bounded by twice the
+  path timeout, so a half-open socket cannot delay a session's release. A device holds
+  at most four detached sessions (`max_detached_per_device`, oldest reclaimed first). An evicted
+  session's application loop is told to stop. The session's command loop owns its end: it stops
+  on close, wakes itself when the grace runs out while detached (no reconnect needed), applies
+  the per-device cap the moment the last path detaches, and leaves the registry, which ends the
+  daemon's frame stream for it. The daemon's own path timeout rises to 5 s, above every client
+  path timeout, so the client decides when a path is dead.
+- **A refused resume says so.** A ticket the daemon no longer honours (unknown session, wrong
+  token) is answered with a new reject reason, `SessionExpired` (wire byte 5), sent only after the
+  handshake authenticated an allowed device. The engine ends the session at once
+  (`SESSION_EXPIRED_REASON`). The browser transport then starts a fresh session in place, without
+  backoff, when nobody saw it open; otherwise it closes with the `sessionExpired` kind, which the
+  client reconnects on at once (ADR-092). An older client reads byte 5 as a generic rejection and
+  drops its ticket, as before. Once a ticket was presented, any reject ends the session (revoked
+  and unsupported keep their words; anything else is an expired session). An older daemon drops
+  the socket after reading the stale `Open`; two such closes end the session the same way, but a
+  close counts only when that path's own `Open` carried the ticket, no other path carries the
+  session, and it is not a relay restart. Ticketless `Open`s that lose the first-connect race and
+  a flapping standby next to a working path therefore never end a session.
+- **Path timeouts by kind:** direct 1.5 s, Tailscale 3 s, relay 4 s (`path_timeout_ms` remains the
+  floor for all three). A socket that closes still fails its path at once. A handshake in flight
+  and a re-dial waiting for its socket are bounded by the 10 s establish timeout.
+- **A path is usable only after its own authenticated `Welcome`.** A re-dialed path whose Noise
+  handshake finished stays probing until the daemon confirms the resume, so an unconfirmed resume
+  never reports online or pulls traffic off a working standby.
+- **Accepted frames are never dropped.** A frame that does not fit the retransmit window waits in
+  an overflow queue (1024 frames / 8 MiB) and enters the window in order as acknowledgements free
+  it; a send beyond that is refused with backpressure.
+- **Re-dial instead of tear down.** Once a session is established, a failed path is re-dialed with
+  `Effect::Redial`: half-jittered backoff from 250 ms to 5 s while no path is usable, to 30 s for a
+  failed standby while another path carries the session (so a better path comes back). The
+  session is `degraded`, not over: `SecureTransport` stays open, `ReinClient` keeps its session,
+  queued frames are retransmitted on the new path, and nothing is replayed. When no path is back
+  within the resume grace the engine ends the session (`RESUME_GRACE_EXPIRED_REASON`) and reports
+  `offline`. Before the first `Welcome` nothing is re-dialed: the caller owns that retry and its
+  status.
+- **`redial_now`** (wasm `redial_now`, `SecureTransport.redialNow()`, native `Client::redial_now`,
+  the optional `Transport.redialNow`) is the hook for wake, foreground and network-change events:
+  every live path is probed and must answer within 1.5 s (or its own timeout, if shorter), and
+  every failed path is re-dialed without waiting for its backoff.
+- **Each relay socket is new, and the LAN never waits for it.** Direct and Tailscale sockets open
+  at once; a relay URL is minted when the relay socket is dialed (the token is refreshed when it
+  expires within 60 s) with a fresh `conn_id`. Mint failures are typed (`RelayMintError`:
+  `signed_out` only for `invalid_grant` / `invalid_token`, otherwise `network`) and a failed mint
+  only fails the relay path, which is re-dialed later. A relay error `peer_offline`,
+  `daemon_offline` or `daemon_missing` for the path's `conn_id` (or with none, from an older relay)
+  fails the relay path at once; any other relay error is informational.
+- **Failures are per path.** A path's named failure (`relayHostOffline`, `relaySignedOut`,
+  `relayUnreachable`) is cleared when its relay socket opens or a session is established, and is
+  reported only for the path that last carried the session, or for a relay-only transport. A
+  standby's trouble is never reported while another path carries the session.
+- **A restarting relay is not a failure.** A relay socket closed with 1012 (`relay_restarting`,
+  ADR-089) is re-dialed after 0–3 s of jitter, not the backoff. If another path carries the
+  session nothing shows (the engine adds the `relay_restarting` detail only when no path is
+  active). With a session and no usable path, the transport stays open, `degraded` with detail
+  `relay_restarting`, and the re-dial resumes it. Before a session exists, if no other path is
+  still dialing, the transport closes with 1012 / `relayRestarting` and the client reconnects soon;
+  the stored resume ticket is kept, because the daemon still holds the session. A native relay connector reports the
+  same with `RelayError::Restarting` (an HTTP 503 `relay_restarting` upgrade); a browser cannot see
+  the upgrade's status, so there it is an ordinary failed socket.
+- **Socket events carry an identity.** Every socket gets an identity from one counter for the
+  transport's life, checked before any event or timer is handled, so a late event from a socket a
+  re-dial or fresh restart replaced can never touch its successor.
+- **Candidates follow the machine.** The running session reconciles its paths with the machine's
+  advertised candidates whenever they change (`refresh()` and `refreshMachines` write the active
+  machine's addresses) and on every re-dial: withdrawn paths leave the engine (`remove_path`), new
+  ones of any kind join it (`add_path`) and are dialed. A fresh restart dials the current
+  candidates too.
+
+Rejected: re-dialing before a session exists (the client's reconnect policy and status own the
+first connection, and the engine cannot tell an unpaired device from a slow one); a resume grace
+of several minutes or unbounded (a detached session pins its retransmit buffer and keeps its
+application loop running); opening a second socket on a path while the old one is suspected dead
+(two Noise channels for one path id would need a path-generation field in the engine; replacing
+the socket is simpler and the session layer already covers the gap).
+
 ## ADR-092: The app names why the connection is down and recovers on its own
 
 **Status:** Accepted
@@ -5499,3 +5593,97 @@ Rejected: a separate "diagnose" request to rein-connect before showing anything 
 second network dependency while the network is the likely problem); showing "Reconnecting" for
 every drop at once (flicker on every relay hop switch); tearing the transport down on the first
 silent probe (loses the 120 s resume grace and forces a full replay).
+
+## ADR-093: A message is idempotent by a client message id; the client keeps an outbox
+
+**Status:** Accepted
+
+A reply in flight when the connection dropped was rejected as an internal
+error: the composer showed "Couldn't send the reply" and the row vanished,
+although the daemon may already have appended it. Resending blindly could put
+the same words in the thread (or into a running turn) twice, so the client
+never resent a write, and a reply written while the app was reconnecting could
+not be sent at all.
+
+**Daemon.** `SendMessage.client_message_id` is an optional, client-generated id
+(a UUID) that makes a send idempotent per thread, the way `create_thread.start_id`
+makes a start idempotent (ADR-062). `hello.client_message_ids` says a daemon
+does this.
+
+- The message is journaled under the item id `item_client_<id>`, so the client
+  can match its optimistic row to the transcript row by id.
+- The answer (turn, seq, queued id, unrecorded) is a **receipt** written in the
+  same SQLite transaction as the append that accepts the message, with that
+  append's last sequence. A crash leaves both or neither, so there is no window
+  in which the message is journaled but its answer is not. Receipts are kept for
+  24 hours.
+- A send still running is joined; one that finished within an hour is answered
+  again from memory (the acceptance, or the same refusal), in its own task, so a
+  request whose connection dropped never cancels the send a resend joins.
+- Past that, or after a restart, the receipt answers: exactly the first answer,
+  even after the person removed the queued row (the message never comes back).
+  Without a receipt (an unclear steer, which was never accepted) the thread is
+  read: a steer whose delivery is unknown answers `delivery_unclear` again; a
+  row found by its item id answers as accepted.
+- A transient internal failure is not remembered: it changed nothing.
+
+Guest sends keep their own item ids and attachment holds; a client id names
+the item without holding attachments.
+
+**Client.** Every reply goes through a per-thread outbox, in order. With the
+connection up and nothing waiting ahead, the composer gets the first answer as
+before (sent, unclear, or a refusal that keeps the draft). A reply written while
+the connection or host is down (the composer accepts text for an existing
+thread then; files, mentions, steering and queue edits still need a live
+daemon), or whose answer was lost to a drop, timeout or missing socket, waits
+(*Waiting for connection*) and is sent again with the same id once the
+connection is online. A deduplicating daemon's internal error is asked again
+under the same id too.
+
+One rule guards every resend, in `ReinClient`'s retry loop and in the outbox
+alike: a message that may already have reached a daemon is sent again only to a
+daemon whose own hello, on the connection the resend goes to, reports
+`client_message_ids`. An older daemon (or an older build reached after a
+reconnect) leaves the outcome unknown: the row says **May have been delivered**,
+and only an explicit **Send again**, a new message, sends it. It is never shown
+as failed and never resent on its own.
+
+Only a daemon's refusal ends a reply. While the composer waits it keeps the
+draft as before; after the composer cleared, the row stays as *Not sent* with
+the words, Retry (a new id, since the daemon remembers the refusal) and
+Discard. A reply still unsent two minutes after it first waited is kept the
+same way, with Retry under the same id: long enough for a sleep or a network
+change, short enough that it never lands long after the person stopped
+expecting it. Each thread holds at most 20 waiting replies; a send or a Retry
+past that leaves the draft or the row as it is and says so. When the client
+knows which rein-connect machine it reached (`daemon_machine_id`), a reply
+written for one machine is not sent to another.
+
+Matching: a keyed transcript item replaces only the row with its id. Equal text
+matches only an item the daemon named itself, and only a row actually sent to
+such an older daemon, so a replay never removes a different reply's waiting row
+and another device's same words never take this device's row.
+
+A reply the outbox holds for the person (the composer cleared) is also kept on
+the device, in its own localStorage entry per host and thread beside the
+drafts (at most 20 per thread, dropped after a week): written when it is held,
+rewritten when its state changes, removed when the daemon accepts it or the
+person discards it. On the next start the outbox takes them back before the
+first connect: waiting ones as waiting rows it sends under the same id where
+the resend rule allows, Not sent and May have been delivered ones as those
+rows. The composer's draft is cleared as for a sent reply, so a reload never
+shows a second copy that could be sent again.
+
+The resend rule tracks every attempt: each attempt that may have arrived
+records whether its daemon deduplicated. A reply is sent again under its id
+only if the daemon reached now deduplicates and every such attempt went to a
+deduplicating daemon; an older daemon may have appended it under an id of its
+own that no later daemon can recognise.
+
+Rejected: a receipts table written after the append (a crash between the two
+would let a resend duplicate the message); deriving the answer from the thread
+alone (a restart answered with a different seq, and a removed queue row let a
+resend append the message again); resending writes without an id (an older
+daemon appends twice); keeping the held reply in the composer's draft slot (the
+person's next typing overwrote it, and a reload showed it in the box as well
+as in the outbox).

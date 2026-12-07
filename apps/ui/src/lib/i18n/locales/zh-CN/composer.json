@@ -4,7 +4,8 @@
   "replyToOn": "在 {{host}} 上回复 {{harness}}",
   "disabled": {
     "offline": "你的回复已保存为草稿，{{host}} 重新连接后发送",
-    "unreachable": "无法连接 {{host}}。草稿会保留在这里。"
+    "unreachable": "无法连接 {{host}}。你的回复会在这里等待，连接恢复后发送。",
+    "attachOffline": "附件需要连接到 {{host}}"
   },
   "send": {
     "sendLabel": "发送回复",
@@ -166,8 +167,16 @@
     "sendFailed": {
       "title": "无法将回复发送到 {{host}}。",
       "titleAnyHost": "无法将回复发送到主机。",
-      "description": "{{message}} 你的草稿仍在输入框中。"
+      "description": "{{message}} 你的草稿仍在输入框中。",
+      "kept": "{{message}} 它会留在对话中并标记为“未发送”，你可以重试。"
     },
+    "notSent": {
+      "title": "有一条回复未发送。",
+      "description": "{{host}} 两分钟内都无法连接。这条回复会留在对话中并标记为“未发送”，你可以重试。",
+      "descriptionAnyHost": "主机两分钟内都无法连接。这条回复会留在对话中并标记为“未发送”，你可以重试。"
+    },
+    "outboxFull": "此对话中已有太多回复在等待发送。你的草稿仍在输入框中。",
+    "outboxFullRetry": "此对话中已有太多回复在等待发送。这条回复会留在这里；等它们发出后再重试。",
     "queueFailed": {
       "edit": "无法编辑排队的消息。",
       "remove": "无法移除排队的消息。",

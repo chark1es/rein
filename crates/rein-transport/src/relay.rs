@@ -220,6 +220,11 @@ pub enum RelayError {
     /// The connection closed.
     #[error("the relay connection is closed")]
     Closed,
+    /// The relay is restarting: it refused the upgrade with HTTP 503
+    /// `relay_restarting` or closed the socket with code 1012 (ADR-089).
+    /// Reconnect after 0–3 s of jitter; it is not a failure.
+    #[error("the relay is restarting")]
+    Restarting,
 }
 
 /// An in-process relay used by tests and the UI's mock transport.

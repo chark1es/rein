@@ -40,6 +40,18 @@ All notable changes to rein are recorded here. The format follows
   without reporting an error. `/v1/machines` and presence updates say when a computer was last
   seen (`last_seen_at`) and since when it has been online (`online_since`). The frame size limit
   is now enforced (ADR-089, docs/self-hosting.md).
+- **A dropped connection comes back without starting over.** When every path to a computer is
+  lost (a phone in the background, a tunnel blip, Wi-Fi to cellular) the app keeps its session and
+  quietly re-dials, first after a quarter second and then up to every 5 s, for up to two minutes;
+  the computer keeps the session that long (it was 8 s). When a path comes back nothing is
+  reloaded or replayed and a message sent meanwhile is delivered once. A relay path now tolerates
+  a 4 s stall (Tailscale 3 s, direct 1.5 s; it was 1 s for all). If the computer no longer has the
+  session, the app starts a new one at once instead of waiting for its retry. A computer whose
+  daemon is not on the relay, a device signed out of rein-connect, and an unreachable
+  rein-connect are now named as such instead of "no route", and an access token close to expiry
+  is refreshed before the relay is dialed, without holding up a LAN connection. When rein-connect
+  restarts, the relay path reconnects within 3 s, and a computer that moves to a new address is
+  followed without reconnecting (ADR-091).
 
 - **The app says why it can't reach your computer, and gets back by itself.** The banner on the
   desktop and the line under Inbox on the phone now name the problem: this device is offline, rein-connect
@@ -60,6 +72,16 @@ All notable changes to rein are recorded here. The format follows
   (ADR-083). Demo mode starts from Add a computer → Server → `demo.example.com`.
 
 ### Fixed
+
+- **A reply sent while the connection drops is no longer lost or sent twice.** While the app is
+  offline or reconnecting you can still write a reply in an open thread; it shows as *Waiting for
+  connection* and is sent when the computer is back; a reload or a closed app before then
+  brings it back as the same waiting reply. A reply cut off mid-send is sent again after the reconnect instead of turning into
+  "Couldn't send the reply". Each reply carries an id the computer remembers with its answer, so a
+  resend (even after the computer restarted) is recognised and never appears twice. Only a real
+  refusal fails; a computer out of reach for two minutes leaves the reply as *Not sent* with
+  **Retry** and **Discard**. An older computer never gets an automatic resend: a reply that may
+  have reached it says *May have been delivered* with **Send again** (ADR-093).
 
 - **Undoing a hide on the Usage page leaves alone what another device changed since.** If a model
   you hid was shown or hidden again elsewhere before you pressed Undo, the Undo does nothing and
