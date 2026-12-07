@@ -170,10 +170,7 @@ pub async fn claim(
         None => None,
     };
     if let Some(key) = noise_key {
-        state
-            .store
-            .set_device_noise_key(authed.device.id, &key)
-            .await?;
+        record_noise_key(state, authed, &key).await?;
     }
 
     let (pairing, machine) = state
@@ -225,10 +222,7 @@ pub async fn claim_by_code(
                 "noise_static_public_key is not base64",
             )
         })?;
-        state
-            .store
-            .set_device_noise_key(authed.device.id, &key)
-            .await?;
+        record_noise_key(state, authed, &key).await?;
     }
     let (pairing, machine) = state
         .store
@@ -242,6 +236,20 @@ pub async fn claim_by_code(
         machine,
     )
     .await
+}
+
+/// Records the claimant's Noise key, then links it to its account's computers
+/// and tells their daemons (ADR-097), so a key registered (or replaced) at
+/// claim time reaches every computer, not only the one being claimed.
+async fn record_noise_key(state: &AppState, authed: &Authed, key: &[u8]) -> Result<()> {
+    state
+        .store
+        .set_device_noise_key(authed.device.id, key)
+        .await?;
+    state.store.link_device_to_account(authed.device.id).await?;
+    let device = state.store.device(authed.device.id).await?;
+    crate::api::announce_account_links(state, &device).await;
+    Ok(())
 }
 
 /// Shared tail of both claims: name the device, audit and tell the daemon.
@@ -261,7 +269,10 @@ async fn finish(
     }
 
     let device = state.store.device(authed.device.id).await?;
-    let summary = machine_summary(state, &machine).await?;
+    let mut summary = machine_summary(state, &machine).await?;
+    // The claimant owns the machine, so the account vouches for the link
+    // (ADR-097): a current client skips the code comparison.
+    summary.account_trusted = true;
     let daemon_noise_public_key = daemon_noise_key(state, &machine).await?;
 
     state
@@ -282,6 +293,7 @@ async fn finish(
 
     let mut wire = device.to_wire();
     wire.scopes = crate::store::parse_scopes(&pairing.scopes);
+    wire.account_trusted = true;
     state.relay.notify_paired(machine_id, wire).await;
 
     Ok(PairingClaimResponse {
@@ -342,6 +354,7 @@ pub async fn machine_summary(
         daemon_device_id: machine.daemon_device_id.map(|id| id.to_string()),
         hosts: hosts.iter().map(|host| host.to_wire()).collect(),
         addresses: state.store.addresses(machine.id).await?,
+        account_trusted: false,
     })
 }
 

@@ -105,6 +105,7 @@ impl DeviceRow {
             last_seen: self.last_seen,
             revoked_at: self.revoked_at,
             scopes: Vec::new(),
+            account_trusted: false,
         }
     }
 }
@@ -1224,22 +1225,40 @@ impl Store {
 
     /// The scopes a device holds, as typed values.
     ///
-    /// A device paired with machines holds the union of the scopes on its
-    /// links. An unpaired device holds `view` alone when it is a phone (it can
-    /// only claim a pairing) and everything otherwise: the account owner's
-    /// desktop, browser and daemon are not scope-limited until they are paired
-    /// like a remote.
+    /// The device's pairing links decide the base, as before account links:
+    /// a device paired with machines holds the union of the scopes on those
+    /// links. A device with no pairing link holds `view` alone when it is a
+    /// phone (it can only claim a pairing) and everything otherwise: the
+    /// account owner's desktop, browser and daemon are not scope-limited until
+    /// they are paired like a remote. The scopes of its account links
+    /// (ADR-097) are added to that base; they never take anything away.
     pub async fn device_scopes(&self, device_id: Uuid) -> Result<Vec<PairScope>> {
-        let rows: Vec<Vec<String>> =
-            sqlx::query_scalar("SELECT scopes FROM machine_devices WHERE device_id = $1")
+        let rows: Vec<(Vec<String>, String)> =
+            sqlx::query_as("SELECT scopes, origin FROM machine_devices WHERE device_id = $1")
                 .bind(device_id)
                 .fetch_all(&self.pool)
                 .await?;
-        if !rows.is_empty() {
-            return Ok(PairScope::normalize(
-                rows.iter().flat_map(|row| parse_scopes(row)),
-            ));
-        }
+        let paired: Vec<&Vec<String>> = rows
+            .iter()
+            .filter(|(_, origin)| origin != "account")
+            .map(|(scopes, _)| scopes)
+            .collect();
+        let mut scopes = if paired.is_empty() {
+            self.unpaired_default(device_id).await?
+        } else {
+            paired.iter().flat_map(|row| parse_scopes(row)).collect()
+        };
+        scopes.extend(
+            rows.iter()
+                .filter(|(_, origin)| origin == "account")
+                .flat_map(|(row, _)| parse_scopes(row)),
+        );
+        Ok(PairScope::normalize(scopes))
+    }
+
+    /// What a device with no pairing link holds: `view` for a phone, every
+    /// scope for the account owner's desktop, browser and daemon.
+    async fn unpaired_default(&self, device_id: Uuid) -> Result<Vec<PairScope>> {
         let kind: Option<String> = sqlx::query_scalar("SELECT kind FROM devices WHERE id = $1")
             .bind(device_id)
             .fetch_optional(&self.pool)
@@ -1261,26 +1280,32 @@ impl Store {
     /// union [`Self::device_scopes`] returns: admin on machine A must not let a
     /// device mint an admin pairing for machine B.
     ///
-    /// - A linked device holds exactly its link's scopes.
+    /// - A device paired with the machine holds exactly its pairing's scopes.
     /// - A machine's own daemon holds every scope on its machine.
-    /// - A device linked only to *other* machines holds nothing here.
-    /// - A device linked to no machine at all keeps the unpaired default: the
-    ///   account owner's desktop, browser and daemon are not scope-limited until
-    ///   they are paired like a remote, and an unpaired phone holds `view`.
+    /// - Otherwise the base is what the device held before account links: a
+    ///   device paired only with *other* machines holds nothing here, and a
+    ///   device paired with no machine keeps the unpaired default (the account
+    ///   owner's desktop, browser and daemon are not scope-limited; an
+    ///   unpaired phone holds `view`).
+    /// - An account link (ADR-097) adds its scopes to that base. It never
+    ///   lowers it, so the owner's desktop keeps `admin` and can still revoke
+    ///   a lost phone.
     pub async fn machine_scopes(
         &self,
         machine_id: Uuid,
         device_id: Uuid,
     ) -> Result<Vec<PairScope>> {
-        let link: Option<Vec<String>> = sqlx::query_scalar(
-            "SELECT scopes FROM machine_devices WHERE machine_id = $1 AND device_id = $2",
+        let link: Option<(Vec<String>, String)> = sqlx::query_as(
+            "SELECT scopes, origin FROM machine_devices WHERE machine_id = $1 AND device_id = $2",
         )
         .bind(machine_id)
         .bind(device_id)
         .fetch_optional(&self.pool)
         .await?;
-        if let Some(link) = link {
-            return Ok(PairScope::normalize(parse_scopes(&link)));
+        if let Some((scopes, origin)) = &link
+            && origin != "account"
+        {
+            return Ok(PairScope::normalize(parse_scopes(scopes)));
         }
         let own: Option<Option<Uuid>> =
             sqlx::query_scalar("SELECT machine_id FROM devices WHERE id = $1")
@@ -1290,22 +1315,21 @@ impl Store {
         if own.flatten() == Some(machine_id) {
             return Ok(PairScope::ALL.to_vec());
         }
-        let linked_elsewhere: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM machine_devices WHERE device_id = $1")
-                .bind(device_id)
-                .fetch_one(&self.pool)
-                .await?;
-        if linked_elsewhere > 0 {
-            return Ok(Vec::new());
+        let paired_elsewhere: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM machine_devices WHERE device_id = $1 AND origin <> 'account'",
+        )
+        .bind(device_id)
+        .fetch_one(&self.pool)
+        .await?;
+        let mut scopes = if paired_elsewhere > 0 {
+            Vec::new()
+        } else {
+            self.unpaired_default(device_id).await?
+        };
+        if let Some((account, _)) = &link {
+            scopes.extend(parse_scopes(account));
         }
-        let kind: Option<String> = sqlx::query_scalar("SELECT kind FROM devices WHERE id = $1")
-            .bind(device_id)
-            .fetch_optional(&self.pool)
-            .await?;
-        Ok(match kind.as_deref() {
-            Some("mobile") => vec![PairScope::View],
-            _ => PairScope::ALL.to_vec(),
-        })
+        Ok(PairScope::normalize(scopes))
     }
 
     /// Every machine a device is linked to, or runs.
@@ -1357,15 +1381,53 @@ impl Store {
     }
 
     /// The paired devices of a machine as wire records carrying link scopes.
+    ///
+    /// Every link is between devices of one account (a claim requires owning
+    /// the machine, an account link is only written within the account), so
+    /// every record says the account vouches for it (ADR-097).
     pub async fn paired_device_wires(&self, machine_id: Uuid) -> Result<Vec<ConnectDevice>> {
         let devices = self.paired_devices(machine_id).await?;
         let mut out = Vec::with_capacity(devices.len());
         for device in devices {
-            let mut wire = device.to_wire();
-            wire.scopes = self.link_scopes(machine_id, device.id).await?;
-            out.push(wire);
+            out.push(self.link_wire(machine_id, &device).await?);
         }
         Ok(out)
+    }
+
+    /// One device as the daemon of `machine_id` should see it: its link's
+    /// scopes, vouched for by the account (ADR-097).
+    pub async fn link_wire(&self, machine_id: Uuid, device: &DeviceRow) -> Result<ConnectDevice> {
+        let mut wire = device.to_wire();
+        wire.scopes = self.link_scopes(machine_id, device.id).await?;
+        wire.account_trusted = true;
+        Ok(wire)
+    }
+
+    /// Drops a device's account links once it has no live session left
+    /// (ADR-097): the account vouches for signed-in devices only. Pairing
+    /// links stay, as before. Returns the machines whose daemons must be told.
+    pub async fn drop_account_links_if_signed_out(&self, device_id: Uuid) -> Result<Vec<Uuid>> {
+        Ok(sqlx::query_scalar(
+            "DELETE FROM machine_devices md
+             WHERE md.device_id = $1 AND md.origin = 'account'
+             AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.device_id = $1
+                             AND s.revoked_at IS NULL AND s.expires_at > now())
+             RETURNING md.machine_id",
+        )
+        .bind(device_id)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// Links a signed-in client device to every computer of its account
+    /// (ADR-097), for a device that registered its Noise key after signing
+    /// in. Returns the machines newly linked.
+    pub async fn link_device_to_account(&self, device_id: Uuid) -> Result<Vec<Uuid>> {
+        let mut tx = self.pool.begin().await?;
+        let device = self.device_in_tx(&mut tx, device_id).await?;
+        let linked = link_device_to_account_in(&mut tx, &device).await?;
+        tx.commit().await?;
+        Ok(linked)
     }
 
     /// Lists the live client devices paired with a machine.
@@ -1470,6 +1532,7 @@ impl Store {
                 daemon_device_id: row.daemon_device_id.map(|id| id.to_string()),
                 hosts: hosts.iter().map(HostRow::to_wire).collect(),
                 addresses,
+                account_trusted: false,
             });
         }
         Ok(out)
@@ -1798,11 +1861,13 @@ impl Store {
         .ok_or_else(|| AppError::conflict("pairing_used", "pairing was already claimed"))?;
 
         // Re-pairing replaces the scopes: the newest pairing is what the owner
-        // chose last.
+        // chose last. A pairing over an account link (ADR-097) takes the link
+        // over, so the owner's explicit choice is what the device holds.
         sqlx::query(
-            "INSERT INTO machine_devices (machine_id, device_id, scopes) VALUES ($1, $2, $3)
+            "INSERT INTO machine_devices (machine_id, device_id, scopes, origin)
+             VALUES ($1, $2, $3, 'pairing')
              ON CONFLICT (machine_id, device_id) DO UPDATE SET scopes = EXCLUDED.scopes,
-             paired_at = now()",
+             origin = 'pairing', paired_at = now()",
         )
         .bind(machine_id)
         .bind(device_id)
@@ -3164,7 +3229,10 @@ async fn register_device_in(
 ) -> Result<DeviceRow> {
     let device = upsert_device_in(tx, user_id, new_device).await?;
     if new_device.kind == ConnectDeviceKind::Daemon {
-        attach_daemon_machine(tx, user_id, &device, new_device).await?;
+        let machine_id = attach_daemon_machine(tx, user_id, &device, new_device).await?;
+        link_machine_to_account_in(tx, user_id, machine_id).await?;
+    } else {
+        link_device_to_account_in(tx, &device).await?;
     }
     sqlx::query_as::<_, DeviceRow>(
         "SELECT id, user_id, machine_id, kind, name, proof_public_key,
@@ -3295,7 +3363,7 @@ async fn attach_daemon_machine(
     user_id: Uuid,
     device: &DeviceRow,
     new_device: &NewDevice,
-) -> Result<()> {
+) -> Result<Uuid> {
     let machine_name = new_device
         .machine_name
         .as_deref()
@@ -3362,7 +3430,71 @@ async fn attach_daemon_machine(
     .bind(host_name)
     .execute(&mut **tx)
     .await?;
-    Ok(())
+    Ok(machine_id)
+}
+
+/// Device kinds that are linked to their account's computers (ADR-097). A
+/// daemon is a computer, not a client of one.
+const ACCOUNT_LINK_KINDS: &str = "('desktop', 'mobile', 'web')";
+
+/// The scopes an account link carries (ADR-097): everything a person needs
+/// to work on the computer, never `admin`.
+fn account_link_scopes() -> Vec<String> {
+    scope_strings(&PairScope::DEFAULT)
+}
+
+/// Links a client device that is signing in to every computer of its account
+/// (ADR-097). An existing link, made by a pairing or earlier by the account,
+/// is left as it is: auto-linking never raises or lowers stored scopes.
+/// Returns the machines that were newly linked.
+async fn link_device_to_account_in(
+    tx: &mut Transaction<'_, Postgres>,
+    device: &DeviceRow,
+) -> Result<Vec<Uuid>> {
+    let client = ConnectDeviceKind::parse(&device.kind)
+        .is_some_and(|kind| kind != ConnectDeviceKind::Daemon);
+    if !client || device.revoked_at.is_some() || device.noise_static_public_key.is_none() {
+        return Ok(Vec::new());
+    }
+    Ok(sqlx::query_scalar(
+        "INSERT INTO machine_devices (machine_id, device_id, scopes, origin)
+         SELECT m.id, $1, $3, 'account' FROM machines m WHERE m.user_id = $2
+         ON CONFLICT (machine_id, device_id) DO NOTHING
+         RETURNING machine_id",
+    )
+    .bind(device.id)
+    .bind(device.user_id)
+    .bind(account_link_scopes())
+    .fetch_all(&mut **tx)
+    .await?)
+}
+
+/// Links every signed-in client device of the account to a computer that is
+/// enrolling (ADR-097). "Signed in" is a live session, so the keys of
+/// signed-out or long-gone devices are not handed to the daemon. Existing
+/// links are left as they are. The daemon learns them from the snapshot it
+/// receives when it connects.
+async fn link_machine_to_account_in(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: Uuid,
+    machine_id: Uuid,
+) -> Result<u64> {
+    let sql = format!(
+        "INSERT INTO machine_devices (machine_id, device_id, scopes, origin)
+         SELECT $1, d.id, $3, 'account' FROM devices d
+         WHERE d.user_id = $2 AND d.kind IN {ACCOUNT_LINK_KINDS}
+         AND d.revoked_at IS NULL AND d.noise_static_public_key IS NOT NULL
+         AND EXISTS (SELECT 1 FROM sessions s WHERE s.device_id = d.id
+                     AND s.revoked_at IS NULL AND s.expires_at > now())
+         ON CONFLICT (machine_id, device_id) DO NOTHING"
+    );
+    Ok(sqlx::query(&sql)
+        .bind(machine_id)
+        .bind(user_id)
+        .bind(account_link_scopes())
+        .execute(&mut **tx)
+        .await?
+        .rows_affected())
 }
 
 /// Builds a presence update.

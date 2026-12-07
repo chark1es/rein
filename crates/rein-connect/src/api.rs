@@ -685,6 +685,30 @@ async fn auth_complete(
     Ok(Json(finish_login(&state, &flow, login).await?))
 }
 
+/// Tells the daemons of every computer a client device is now linked to
+/// about it (ADR-097), so a phone that signs in after its computer enrolled
+/// is admitted within seconds, without a daemon restart. Repeating it for a
+/// link the daemon already knows is harmless: it refreshes the same entry.
+/// A daemon that is offline learns the link from its next snapshot.
+pub async fn announce_account_links(state: &AppState, device: &crate::store::DeviceRow) {
+    if device.kind == rein_protocol::ConnectDeviceKind::Daemon.as_str()
+        || device.noise_static_public_key.is_none()
+    {
+        return;
+    }
+    let Ok(machines) = state.store.device_machines(device.id).await else {
+        return;
+    };
+    for machine_id in machines {
+        if device.machine_id == Some(machine_id) {
+            continue;
+        }
+        if let Ok(wire) = state.store.link_wire(machine_id, device).await {
+            state.relay.notify_paired(machine_id, wire).await;
+        }
+    }
+}
+
 async fn finish_login(
     state: &AppState,
     flow: &AuthFlowRow,
@@ -719,6 +743,7 @@ async fn finish_login(
             new_device,
         )
         .await?;
+    announce_account_links(state, &device).await;
 
     if let Some(refresh) = login.refresh_token.as_deref() {
         state
@@ -1009,6 +1034,7 @@ async fn finish_grant(
             new_device,
         )
         .await?;
+    announce_account_links(state, &device).await;
     let issued = state
         .store
         .issue_session(
@@ -1273,6 +1299,19 @@ async fn logout(
         .store
         .revoke_family(authed.session.family_id, "logout")
         .await?;
+    // A signed-out device is no longer vouched for by the account (ADR-097):
+    // its account links go, and their daemons drop its key. Pairing links
+    // stay, as before.
+    for machine_id in state
+        .store
+        .drop_account_links_if_signed_out(authed.device.id)
+        .await?
+    {
+        state
+            .relay
+            .notify_revoked(machine_id, authed.device.id)
+            .await;
+    }
     // Signing out on the phone stops its alerts immediately; it must not keep
     // receiving pushes that open a thread the person can no longer reach.
     state
@@ -1657,17 +1696,24 @@ async fn list_machines(
 ) -> Result<(HeaderMap, Json<Vec<MachineSummary>>)> {
     let online = state.relay.online_machines(authed.user.id).await;
     let mut machines = state.store.machines(authed.user.id, &online).await?;
+    let linked: HashSet<Uuid> = state
+        .store
+        .device_machines(authed.device.id)
+        .await?
+        .into_iter()
+        .collect();
+    let is_linked = |machine: &MachineSummary| {
+        Uuid::parse_str(&machine.id).is_ok_and(|id| linked.contains(&id))
+    };
+    // Every link is within this account, so the account vouches for the
+    // machine's published daemon key (ADR-097).
+    for machine in &mut machines {
+        machine.account_trusted = is_linked(machine);
+    }
     if query.linked {
         // A device may see every machine on the account, but only the ones it
         // is linked to (or runs) are addressable for presence and switching.
-        let linked: HashSet<Uuid> = state
-            .store
-            .device_machines(authed.device.id)
-            .await?
-            .into_iter()
-            .collect();
-        machines
-            .retain(|machine| Uuid::parse_str(&machine.id).is_ok_and(|id| linked.contains(&id)));
+        machines.retain(is_linked);
     }
     Ok((machine_list_headers(query.linked), Json(machines)))
 }

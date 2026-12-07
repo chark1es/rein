@@ -2859,6 +2859,7 @@ mod tests {
             last_seen: None,
             revoked_at: None,
             scopes,
+            account_trusted: false,
         }
     }
 

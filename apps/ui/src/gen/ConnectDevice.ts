@@ -54,4 +54,11 @@ revoked_at: string | null,
  * record without recorded authority, which the daemon reads as `view`
  * only: missing authorisation is never widened.
  */
-scopes: Array<PairScope>, };
+scopes: Array<PairScope>, 
+/**
+ * The link is vouched for by the account (ADR-097): the device is signed
+ * in to the same rein-connect account as the machine, so the daemon
+ * admits it without a code comparison. Absent (false) from relays older
+ * than account links, whose links still wait for the code.
+ */
+account_trusted?: boolean, };

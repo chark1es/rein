@@ -480,6 +480,13 @@ pub struct ConnectDevice {
     /// only: missing authorisation is never widened.
     #[serde(default)]
     pub scopes: Vec<PairScope>,
+    /// The link is vouched for by the account (ADR-097): the device is signed
+    /// in to the same rein-connect account as the machine, so the daemon
+    /// admits it without a code comparison. Absent (false) from relays older
+    /// than account links, whose links still wait for the code.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub account_trusted: bool,
 }
 
 /// A user account.
@@ -617,6 +624,14 @@ pub struct MachineSummary {
     /// machine is online.
     #[serde(default)]
     pub addresses: Vec<String>,
+    /// The asking device reaches this machine through its account (ADR-097):
+    /// rein-connect linked them because both are signed in to it, so the
+    /// client uses the daemon key rein-connect publishes with no code
+    /// comparison. Absent (false) from older relays and for machines the
+    /// device is not linked to.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub account_trusted: bool,
 }
 
 impl MachineSummary {
@@ -1308,6 +1323,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn account_trust_is_absent_from_older_relays_and_omitted_when_false() {
+        let device: ConnectDevice = serde_json::from_value(serde_json::json!({
+            "id": "d1",
+            "kind": "mobile",
+            "name": "phone",
+            "machine_id": null,
+            "proof_public_key": "p",
+            "noise_static_public_key": "n",
+            "platform": "android",
+            "created_at": "2026-12-07T00:00:00Z",
+            "last_seen": null,
+            "revoked_at": null,
+        }))
+        .expect("an older device record still parses");
+        assert!(!device.account_trusted);
+        let json = serde_json::to_value(&device).unwrap();
+        assert!(json.get("account_trusted").is_none(), "{json}");
+
+        let trusted = ConnectDevice {
+            account_trusted: true,
+            ..device
+        };
+        let json = serde_json::to_value(&trusted).unwrap();
+        assert_eq!(json["account_trusted"], true);
+    }
+
+    #[test]
     fn a_host_from_an_older_connect_reads_as_enabled() {
         let host: MachineHost = serde_json::from_value(serde_json::json!({
             "id": "h1",
@@ -1341,6 +1383,7 @@ mod tests {
                 host(MachineHostKind::Wsl, false),
             ],
             addresses: Vec::new(),
+            account_trusted: false,
         };
         assert!(
             machine.main_host_enabled(),
