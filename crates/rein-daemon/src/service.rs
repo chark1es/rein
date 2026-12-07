@@ -811,6 +811,218 @@ pub fn same_binary(left: &Path, right: &Path) -> bool {
     canonical(left) == canonical(right)
 }
 
+// --- Restart after a remote update (ADR-095) --------------------------------
+
+/// The exit code a daemon uses after replacing its own binary, so the service
+/// starts the new one: systemd's `Restart=on-failure` and launchd's
+/// `KeepAlive { SuccessfulExit = false }` restart on any failure code, and the
+/// Windows launcher loops on exactly this one.
+pub const RESTART_EXIT_CODE: i32 = 75;
+
+/// The variable the Windows task's launcher sets for the daemon it runs, with
+/// [`WINDOWS_LAUNCHER_LOOP`] as its value: that launcher runs the daemon again
+/// when it exits with [`RESTART_EXIT_CODE`]. An older launcher sets nothing.
+pub const WINDOWS_LAUNCHER_ENV: &str = "REIN_SERVICE_LAUNCHER";
+
+/// The value of [`WINDOWS_LAUNCHER_ENV`] from a launcher that loops.
+pub const WINDOWS_LAUNCHER_LOOP: &str = "restart-loop";
+
+/// Whether this process runs under rein's registered service, and whether
+/// that service starts it again after it exits with [`RESTART_EXIT_CODE`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Supervision {
+    /// Started by hand, by a desktop app, or by a service that runs another
+    /// installation: nothing would bring it back.
+    NotStarted,
+    /// Started by the registered service.
+    Started {
+        /// The service starts it again after a failure exit.
+        restarts: bool,
+    },
+}
+
+/// The command that reports the unit's main process and its effective
+/// restart policy: `Restart=` and every exit-status list that changes what it
+/// does with [`RESTART_EXIT_CODE`], drop-ins included.
+pub fn systemd_supervision_command() -> CommandSpec {
+    CommandSpec::new(
+        "systemctl",
+        [
+            "--user",
+            "show",
+            systemd_unit_name(),
+            "--property=MainPID,Restart,RestartPreventExitStatus,RestartForceExitStatus,SuccessExitStatus",
+            "--no-pager",
+        ],
+    )
+}
+
+/// Whether a `systemctl show` exit-status list (`75 SIGKILL`, or empty)
+/// names [`RESTART_EXIT_CODE`].
+fn lists_restart_code(list: &str) -> bool {
+    let code = RESTART_EXIT_CODE.to_string();
+    list.split_whitespace().any(|status| status == code)
+}
+
+/// Reads `systemctl show` ([`systemd_supervision_command`]) for the process
+/// `pid`.
+///
+/// Only the unit's main process is its daemon. Whether systemd starts it
+/// again after it exits with [`RESTART_EXIT_CODE`] is the effective policy:
+/// `RestartPreventExitStatus=` listing it never restarts;
+/// `RestartForceExitStatus=` listing it always does; otherwise `always`
+/// restarts, `on-failure` restarts unless `SuccessExitStatus=` makes the code
+/// a clean exit, and `on-success` only when it does. `on-abnormal`,
+/// `on-watchdog` and `on-abort` ignore exit codes.
+pub fn parse_systemd_supervision(output: &str, pid: u32) -> Supervision {
+    let mut main_pid = None;
+    let mut restart = "";
+    let mut prevent = false;
+    let mut force = false;
+    let mut success = false;
+    for line in output.lines() {
+        let Some((key, value)) = line.trim().split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        match key {
+            "MainPID" => main_pid = value.parse::<u32>().ok(),
+            "Restart" => restart = value,
+            "RestartPreventExitStatus" => prevent = lists_restart_code(value),
+            "RestartForceExitStatus" => force = lists_restart_code(value),
+            "SuccessExitStatus" => success = lists_restart_code(value),
+            _ => {}
+        }
+    }
+    if main_pid != Some(pid) || pid == 0 {
+        return Supervision::NotStarted;
+    }
+    let by_policy = match restart {
+        "always" => true,
+        "on-failure" => !success,
+        "on-success" => success,
+        _ => false,
+    };
+    Supervision::Started {
+        restarts: !prevent && (force || by_policy),
+    }
+}
+
+/// Whether a launch agent's `KeepAlive` starts it again after a failure exit:
+/// `<true/>`, or a dictionary with `SuccessfulExit` set to `<false/>`.
+pub fn launchd_restarts_on_failure(plist: &str) -> bool {
+    let compact: String = plist.split_whitespace().collect();
+    let Some(start) = compact.find("<key>KeepAlive</key>") else {
+        return false;
+    };
+    let rest = &compact[start + "<key>KeepAlive</key>".len()..];
+    if rest.starts_with("<true/>") {
+        return true;
+    }
+    if !rest.starts_with("<dict>") {
+        return false;
+    }
+    let body = rest.find("</dict>").map_or(rest, |end| &rest[..end]);
+    body.contains("<key>SuccessfulExit</key><false/>")
+}
+
+/// Whether the job launchd has loaded starts it again after a failure exit,
+/// from `launchctl print gui/<uid>/<label>` ([`launchd_status_command`]).
+///
+/// That is the policy that decides the restart, whatever the plist on disk
+/// says since: an edit takes effect only when the job is loaded again.
+/// `KeepAlive = true` prints as a `keepalive` property; a `KeepAlive`
+/// dictionary prints its conditions in a `semaphores` block, where
+/// `SuccessfulExit = false` reads `successful exit => 0`. With a
+/// `semaphores` block only that condition restarts after exit
+/// [`RESTART_EXIT_CODE`] (crashes, paths and other jobs do not). `None` when
+/// the output does not describe a job, so the caller can fall back to the
+/// plist.
+pub fn parse_launchd_keepalive(output: &str) -> Option<bool> {
+    let lines: Vec<&str> = output.lines().map(str::trim).collect();
+    if !lines.iter().any(|line| line.starts_with("state =")) {
+        return None;
+    }
+    if let Some(start) = lines.iter().position(|line| *line == "semaphores = {") {
+        let restarts = lines[start + 1..]
+            .iter()
+            .take_while(|line| **line != "}")
+            .any(|line| {
+                line.split_once("=>").is_some_and(|(key, value)| {
+                    key.trim() == "successful exit" && value.trim() == "0"
+                })
+            });
+        return Some(restarts);
+    }
+    let keepalive = lines.iter().any(|line| {
+        line.strip_prefix("properties =")
+            .is_some_and(|value| value.split('|').any(|flag| flag.trim() == "keepalive"))
+    });
+    Some(keepalive)
+}
+
+/// [`parse_launchd_keepalive`] for this account's job, or `None` when
+/// `launchctl` cannot say.
+fn loaded_launchd_keepalive() -> Option<bool> {
+    if !command_available("launchctl") {
+        return None;
+    }
+    let output = run_capture_allow_failure(&launchd_status_command(current_uid().ok()?)).ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_launchd_keepalive(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// [`Supervision`] for this process, asking the platform's service manager.
+///
+/// `launcher_env` is the value [`WINDOWS_LAUNCHER_ENV`] had at startup, and
+/// `launchd_job` the value of `XPC_SERVICE_NAME` (the job launchd started).
+/// Blocking: it may run `systemctl` or PowerShell.
+pub fn supervision(launcher_env: Option<&str>, launchd_job: Option<&str>) -> Supervision {
+    match ServicePlatform::current() {
+        ServicePlatform::Systemd => {
+            if !command_available("systemctl") {
+                return Supervision::NotStarted;
+            }
+            match run_capture_allow_failure(&systemd_supervision_command()) {
+                Ok(output) if output.status.success() => parse_systemd_supervision(
+                    &String::from_utf8_lossy(&output.stdout),
+                    std::process::id(),
+                ),
+                _ => Supervision::NotStarted,
+            }
+        }
+        ServicePlatform::Launchd => {
+            if launchd_job != Some(launchd_label()) {
+                return Supervision::NotStarted;
+            }
+            // The loaded job decides; the plist only when launchctl can't say.
+            let restarts = loaded_launchd_keepalive().unwrap_or_else(|| {
+                launchd_plist_path()
+                    .ok()
+                    .and_then(|path| std::fs::read_to_string(path).ok())
+                    .is_some_and(|plist| launchd_restarts_on_failure(&plist))
+            });
+            Supervision::Started { restarts }
+        }
+        ServicePlatform::Windows => {
+            if launcher_env == Some(WINDOWS_LAUNCHER_LOOP) {
+                return Supervision::Started { restarts: true };
+            }
+            // An older launcher sets nothing. When the registered task runs
+            // this very binary it is most likely what started it, and a
+            // reinstall gives it the loop.
+            match (installed_service(), current_binary_path()) {
+                (InstalledService::Runs(binary), Ok(current)) if same_binary(&binary, &current) => {
+                    Supervision::Started { restarts: false }
+                }
+                _ => Supervision::NotStarted,
+            }
+        }
+    }
+}
+
 // --- Linux -----------------------------------------------------------------
 
 /// The text of a systemd unit and the drop-ins that override it.
@@ -3729,6 +3941,52 @@ mod tests {
         assert!(parse_linger("Linger=yes\n"));
         assert!(!parse_linger("Linger=no\n"));
         assert!(parse_launchd_print("state = running\n\tpid = 42\n").active);
+    }
+
+    /// A trimmed `launchctl print gui/501/dev.rein.reind`, with `tail`
+    /// spliced in before the closing brace.
+    fn launchd_print(tail: &str) -> String {
+        format!(
+            "gui/501/dev.rein.reind = {{\n\tactive count = 1\n\tpath = \
+             /Users/me/Library/LaunchAgents/dev.rein.reind.plist\n\ttype = LaunchAgent\n\t\
+             state = running\n\n\tprogram = /usr/local/bin/reind\n\targuments = {{\n\t\t\
+             /usr/local/bin/reind\n\t\tserve\n\t}}\n\n\tenvironment = {{\n\t\t\
+             XPC_SERVICE_NAME => dev.rein.reind\n\t}}\n\n\tpid = 4242\n\t\
+             last exit code = (never exited)\n{tail}}}\n"
+        )
+    }
+
+    #[test]
+    fn the_loaded_launchd_job_decides_whether_exit_75_restarts() {
+        // KeepAlive { SuccessfulExit = false }, as the shipped plist has it.
+        let on_failure = launchd_print(
+            "\n\tsemaphores = {\n\t\tsuccessful exit => 0\n\t}\n\n\t\
+             properties = runatload | inferred program\n",
+        );
+        assert_eq!(parse_launchd_keepalive(&on_failure), Some(true));
+        // KeepAlive = true.
+        let always = launchd_print("\n\tproperties = keepalive | runatload | inferred program\n");
+        assert_eq!(parse_launchd_keepalive(&always), Some(true));
+        // KeepAlive { SuccessfulExit = true }: only a clean exit restarts.
+        let on_success = launchd_print(
+            "\n\tsemaphores = {\n\t\tsuccessful exit => 1\n\t}\n\n\t\
+             properties = keepalive | runatload\n",
+        );
+        assert_eq!(parse_launchd_keepalive(&on_success), Some(false));
+        // KeepAlive { Crashed = true }: exit 75 is not a crash.
+        let crashed = launchd_print(
+            "\n\tsemaphores = {\n\t\tcrashed => 1\n\t}\n\n\tproperties = runatload\n",
+        );
+        assert_eq!(parse_launchd_keepalive(&crashed), Some(false));
+        // KeepAlive removed from the plist and the job loaded again.
+        let none = launchd_print("\n\tproperties = runatload | inferred program\n");
+        assert_eq!(parse_launchd_keepalive(&none), Some(false));
+        // Not a job: the caller reads the plist instead.
+        assert_eq!(
+            parse_launchd_keepalive("Could not find service \"dev.rein.reind\" in domain"),
+            None
+        );
+        assert_eq!(parse_launchd_keepalive(""), None);
         assert!(!parse_launchd_print("state = exited\n").active);
 
         // Task state comes from the enum, not localized status text.
@@ -4018,6 +4276,143 @@ mod tests {
             InstalledService::Runs(PathBuf::from(r"C:\rein\reind.exe"))
         );
         assert_eq!(windows_installed_binary(""), InstalledService::NotInstalled);
+    }
+
+    #[test]
+    fn only_the_units_main_process_with_a_failure_restart_counts_as_supervised() {
+        assert_eq!(
+            parse_systemd_supervision("MainPID=4242\nRestart=on-failure\n", 4242),
+            Supervision::Started { restarts: true }
+        );
+        assert_eq!(
+            parse_systemd_supervision("Restart=always\nMainPID=4242\n", 4242),
+            Supervision::Started { restarts: true }
+        );
+        assert_eq!(
+            parse_systemd_supervision("MainPID=4242\nRestart=no\n", 4242),
+            Supervision::Started { restarts: false }
+        );
+        assert_eq!(
+            parse_systemd_supervision("MainPID=4242\nRestart=on-abnormal\n", 4242),
+            Supervision::Started { restarts: false },
+            "on-abnormal ignores exit codes"
+        );
+        assert_eq!(
+            parse_systemd_supervision("MainPID=17\nRestart=on-failure\n", 4242),
+            Supervision::NotStarted,
+            "another process runs the unit"
+        );
+        assert_eq!(
+            parse_systemd_supervision("MainPID=0\nRestart=on-failure\n", 0),
+            Supervision::NotStarted
+        );
+        assert_eq!(parse_systemd_supervision("", 4242), Supervision::NotStarted);
+    }
+
+    #[test]
+    fn systemd_exit_status_lists_decide_whether_the_update_exit_restarts() {
+        let show = |extra: &str| format!("MainPID=4242\nRestart=on-failure\n{extra}");
+        assert_eq!(
+            parse_systemd_supervision(
+                &show("RestartPreventExitStatus=\nSuccessExitStatus=\nRestartForceExitStatus=\n"),
+                4242
+            ),
+            Supervision::Started { restarts: true },
+            "empty lists change nothing"
+        );
+        assert_eq!(
+            parse_systemd_supervision(&show("RestartPreventExitStatus=75\n"), 4242),
+            Supervision::Started { restarts: false },
+            "a drop-in that prevents the restart wins"
+        );
+        assert_eq!(
+            parse_systemd_supervision(&show("RestartPreventExitStatus=1 75 SIGKILL\n"), 4242),
+            Supervision::Started { restarts: false }
+        );
+        assert_eq!(
+            parse_systemd_supervision(&show("RestartPreventExitStatus=175 7\n"), 4242),
+            Supervision::Started { restarts: true },
+            "only the exact code counts"
+        );
+        assert_eq!(
+            parse_systemd_supervision(&show("SuccessExitStatus=75\n"), 4242),
+            Supervision::Started { restarts: false },
+            "a clean exit is not a failure"
+        );
+        assert_eq!(
+            parse_systemd_supervision(
+                "MainPID=4242\nRestart=always\nSuccessExitStatus=75 SIGHUP\n",
+                4242
+            ),
+            Supervision::Started { restarts: true },
+            "always restarts a clean exit too"
+        );
+        assert_eq!(
+            parse_systemd_supervision(
+                "MainPID=4242\nRestart=always\nRestartPreventExitStatus=75\n",
+                4242
+            ),
+            Supervision::Started { restarts: false }
+        );
+        assert_eq!(
+            parse_systemd_supervision(
+                "MainPID=4242\nRestart=no\nRestartForceExitStatus=75\n",
+                4242
+            ),
+            Supervision::Started { restarts: true },
+            "a forced restart"
+        );
+        assert_eq!(
+            parse_systemd_supervision(
+                "MainPID=4242\nRestart=on-success\nSuccessExitStatus=75\n",
+                4242
+            ),
+            Supervision::Started { restarts: true }
+        );
+        assert_eq!(
+            parse_systemd_supervision("MainPID=4242\nRestart=on-success\n", 4242),
+            Supervision::Started { restarts: false }
+        );
+    }
+
+    #[test]
+    fn a_launch_agent_restarts_after_a_failure_exit_only_when_keepalive_says_so() {
+        let shipped = include_str!("../../../packaging/daemon/launchd/dev.rein.reind.plist");
+        assert!(launchd_restarts_on_failure(shipped));
+        assert!(launchd_restarts_on_failure(
+            "<dict><key>KeepAlive</key>\n  <true/></dict>"
+        ));
+        assert!(!launchd_restarts_on_failure(
+            "<dict><key>KeepAlive</key><false/></dict>"
+        ));
+        assert!(!launchd_restarts_on_failure(
+            "<dict><key>KeepAlive</key><dict><key>SuccessfulExit</key><true/></dict></dict>"
+        ));
+        assert!(!launchd_restarts_on_failure(
+            "<dict><key>RunAtLoad</key><true/></dict>"
+        ));
+    }
+
+    #[test]
+    fn the_shipped_unit_restarts_after_the_update_exit_code() {
+        let unit = include_str!("../../../packaging/daemon/systemd/reind.service");
+        assert!(unit.contains("Restart=on-failure"));
+        assert_ne!(RESTART_EXIT_CODE, 0);
+    }
+
+    #[test]
+    fn the_windows_launcher_loops_on_the_update_exit_code_and_says_so() {
+        let launcher = &WINDOWS_INSTALL_SCRIPT[WINDOWS_INSTALL_SCRIPT.find("$format = ").unwrap()
+            ..WINDOWS_INSTALL_SCRIPT.find("$values = ").unwrap()];
+        assert!(launcher.contains(&format!(
+            "$env:{WINDOWS_LAUNCHER_ENV} = ''{WINDOWS_LAUNCHER_LOOP}''"
+        )));
+        assert!(launcher.contains(&format!("while ($c -eq {RESTART_EXIT_CODE})")));
+        // The marker is set before the daemon starts.
+        assert!(
+            launcher.find(WINDOWS_LAUNCHER_ENV).unwrap()
+                < launcher.find("& $b --data-dir").unwrap()
+        );
     }
 
     #[test]

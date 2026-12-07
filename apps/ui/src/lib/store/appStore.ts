@@ -21,6 +21,7 @@ import type {
   RewindPlan,
   RewoundPrompt,
   RuntimeMode,
+  SelfUpdate,
   ThreadId,
   ThreadOrderKey,
   ThreadSummary,
@@ -278,6 +279,11 @@ export type AppState = {
   threadsError: ProtoError | null;
   lastSyncAt: number | null;
   serverVersion: string | null;
+  /**
+   * How another rein can update the connected machine (ADR-095); `null`
+   * before the handshake and for an older daemon.
+   */
+  selfUpdate: SelfUpdate | null;
   /** Daemon host id of the machine this client is talking to. */
   localHostId: HostId | null;
   /**
@@ -372,6 +378,7 @@ function createInitialState(): AppState {
     threadsError: null,
     lastSyncAt: null,
     serverVersion: null,
+    selfUpdate: null,
     localHostId: null,
     daemonTimezone: null,
     threadLifecycle: 1,
@@ -1104,6 +1111,7 @@ export function startConnection(): void {
       ...state,
       ...hostsFrom(state, info.hosts, info.daemonMachineId),
       serverVersion: info.serverVersion,
+      selfUpdate: info.selfUpdate,
       localHostId: info.localHostId,
       daemonTimezone: info.daemonTimezone || null,
       threadLifecycle: info.threadLifecycle,

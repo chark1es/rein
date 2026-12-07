@@ -110,6 +110,7 @@ function ready(overrides: Partial<ReadyInfo> = {}): ReadyInfo {
     serverVersion: "test",
     deviceId: "dev_test",
     daemonMachineId: null,
+    selfUpdate: null,
     journalId: "jrn_a",
     snapshotRequired: false,
     // The daemon accepted the saved cursor (40) and replayed after it.

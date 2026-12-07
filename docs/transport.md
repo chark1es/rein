@@ -6,8 +6,9 @@ loss and path changes, and what the relay can and cannot see. The decisions
 behind it are [ADR-009](decisions.md#adr-009-multipath-transport-with-a-path-agnostic-session-layer),
 [ADR-010](decisions.md#adr-010-noise-e2e-between-device-and-daemon-the-relay-sees-metadata-only),
 [ADR-031](decisions.md#adr-031-one-noise-ik-handshake-per-path-pinned-daemon-key-and-device-allowlist),
-[ADR-032](decisions.md#adr-032-the-session-layer-owns-reliability-and-resume-not-the-socket) and
-[ADR-033](decisions.md#adr-033-wasm-owns-the-crypto-javascript-owns-sockets-and-timers).
+[ADR-032](decisions.md#adr-032-the-session-layer-owns-reliability-and-resume-not-the-socket),
+[ADR-033](decisions.md#adr-033-wasm-owns-the-crypto-javascript-owns-sockets-and-timers) and
+[ADR-091](decisions.md#adr-091-a-lost-path-is-re-dialed-and-resumed-not-torn-down).
 
 ## Goals
 
@@ -21,9 +22,10 @@ behind it are [ADR-009](decisions.md#adr-009-multipath-transport-with-a-path-agn
   probe interval (250 ms; the tests assert under 2 s, including a delayed
   probe).
 - **Reconnect without an application gap.** The daemon keeps a detached
-  session for a grace period and the client resumes with an opaque token, so
-  the protocol's `since_seq` replay is not needed for a transport-level
-  failure.
+  session for a grace period (120 s) and the client re-dials and resumes it
+  with an opaque token, so the protocol's `since_seq` replay is not needed for
+  a transport-level failure, even after a phone spent a minute in the
+  background.
 - **One implementation, native and wasm.** The core is a synchronous state
   machine with an injected clock; native async code and the browser wrapper
   are thin adapters. TypeScript never sees key material.
@@ -54,8 +56,11 @@ offset  size  field
 ```
 
 `Reject` carries one byte from `RejectReason` (`not paired`, `revoked`,
-`bad handshake`, `unsupported version`) and is sent in the clear before any
-session exists. It never contains peer-controlled text.
+`bad handshake`, `unsupported version`, `session expired`) and is sent in the
+clear. It never contains peer-controlled text. `session expired` (byte 5) is
+the answer to a resume ticket the daemon no longer honours; it is sent only
+after the handshake authenticated an allowed device, and an older client reads
+it as a generic rejection.
 
 A record body is a Noise transport message. Its plaintext is:
 
@@ -263,8 +268,49 @@ Rules:
   `switch_confirmations` probes (2) before it is promoted. A 2 ms wobble
   cannot flap the path.
 - **Health pings are authenticated control records.** A path that carries no
-  authenticated packet for `path_timeout_ms` (1 s) is declared failed, which
-  also removes half-open sockets.
+  authenticated packet for its kind's timeout is declared failed, which also
+  removes half-open sockets: direct 1.5 s (`path_timeout_ms`, also the floor
+  for the others), Tailscale 3 s, relay 4 s, so a relay over cellular can
+  stall for a few seconds without losing the session. A socket that closes
+  fails its path at once whatever the timeout. A handshake in flight, and a
+  re-dial waiting for its socket, are bounded by the 10 s establish timeout.
+- **Lost paths are re-dialed.** Once the session is established, a failed path
+  is re-dialed (`Effect::Redial`: the caller replaces that path's socket and the
+  new channel resumes the session with its ticket). The backoff is half-jittered
+  from 250 ms to 5 s while no path is usable, and up to 30 s for a failed
+  standby while another path carries the session. With no usable path the
+  session is `degraded`, not over: frames are queued, the browser transport
+  stays open and `ReinClient` keeps its session. Only when no path came back
+  within the resume grace (120 s from the last authenticated packet) does the
+  engine report `offline`. Nothing is re-dialed before the first `Welcome`;
+  that retry belongs to the caller.
+- **Wake check.** `redial_now` (wasm `redial_now`, `SecureTransport.redialNow()`,
+  native `Client::redial_now`) probes every live path, which must then answer
+  within 1.5 s, and re-dials every failed path without waiting for its
+  backoff. Call it on wake, app foreground or a network change.
+- **A path is usable only after its `Welcome`.** A re-dialed path whose Noise
+  handshake finished stays `probing` until the daemon's authenticated
+  `Welcome`, so an unconfirmed resume never looks online or takes traffic.
+- **Accepted frames are never dropped.** Frames beyond the retransmit window
+  wait in an overflow queue (1024 frames / 8 MiB, `max_queued_*`) and enter
+  the window in order as acknowledgements free it; a send beyond that is
+  refused with backpressure.
+- **A refused resume ends the session at once.** Once a ticket was presented,
+  any reject ends the session: `revoked` and `unsupported version` keep their
+  words, anything else closes with `session expired`. An older daemon drops
+  the socket after reading the stale `Open` instead of rejecting; two such
+  closes are treated the same, counting only a path whose own `Open` carried
+  the ticket, while no other path carries the session, and never a relay
+  restart. The browser transport then starts a fresh session in place, without
+  backoff, when it had not opened yet; otherwise it closes with the
+  `sessionExpired` kind, which the client reconnects on at once (a second
+  expiry within 5 s of the last is treated as a loop and backs off).
+- **A restarting relay.** A relay socket closed with 1012 (`relay_restarting`)
+  is re-dialed after 0–3 s of jitter (`on_path_restarting`), not the backoff;
+  the status detail is `relay_restarting` only when no path is active. See the browser client section
+  for what the app shows.
+- **Paths can join and leave a running session** (`add_path`, `remove_path`),
+  so the session follows the machine's advertised addresses.
 - **The relay is a standby, not on-demand.** Keeping it warm costs one idle
   connection and removes a multi-second provisioning delay at the exact
   moment the direct path died (ADR-009).
@@ -323,16 +369,25 @@ UI can enable network access later without a restart. Until network access is
 on it is reachable on loopback only, and an unpaired device still fails the
 handshake (fail closed); nothing is ever served in plaintext.
 
-Detached sessions are kept for a grace period of four path timeouts (8 s with
-the default 2 s) so a client that reconnects, or fails over from LAN to relay,
-can resume the same sequence space. The grace runs from the session's last
-authenticated record, and a health probe counts, so a device that was idle for
-longer than the grace can still resume as soon as its path detaches. A resume
-with an unknown or wrong token is rejected and the client starts a fresh
-session.
+Detached sessions are kept for `SecureOptions::resume_grace` (120 s, never less
+than four path timeouts) so a client that re-dials after a pause, or fails over
+from LAN to relay, can resume the same sequence space. The grace runs from the
+session's last authenticated record, and a health probe counts, so a device that
+was idle for longer than the grace can still resume as soon as its path
+detaches. Memory stays bounded: a detached session holds at most its retransmit
+buffer (1024 records / 16 MiB), and one
+device keeps at most `max_detached_per_device` (4) detached sessions, the oldest
+reclaimed first. Frames the application sends while the window is full wait
+in an overflow of 1024 frames / 8 MiB (`max_overflow_*`) and enter the window
+in order as acknowledgements free it, so a busy session keeps its grace; only
+past that cap is it closed. Every write on a path is bounded by twice the
+path timeout. An evicted session's application loop is told to stop. A
+resume with an unknown or wrong token is answered with the `session expired`
+reject and the client starts a fresh session.
 
 The daemon closes a path that has carried no authenticated packet for
-`SecureOptions::path_timeout` (2 s). A health probe is an authenticated control
+`SecureOptions::path_timeout` (5 s, above every client path timeout so the
+client decides when a path is dead). A health probe is an authenticated control
 record, so it counts: a session with no application traffic keeps its path open
 for as long as the client keeps probing every 250 ms.
 
@@ -612,6 +667,50 @@ When the relay path is used, the browser opens an authenticated
 query string), wraps outgoing binary packets in `RelayFrame` JSON and unwraps
 `data` frames for the core. The relay still cannot read them.
 
+Direct and Tailscale sockets open at once; the relay never holds them up.
+Every relay socket, including a re-dial, gets a URL minted when it is dialed
+and its own `conn_id`. Minting refreshes an access token that expires within
+60 s; a mint that fails says why (`signed_out` only when rein-connect answers
+`invalid_grant` or `invalid_token`, otherwise `network`) and fails only the
+relay path, which is re-dialed later. The minted URL is only dialed; the path's
+status label stays `relay`, so the token never reaches the status bar. A relay
+error `peer_offline`, `daemon_offline` or `daemon_missing` for the path's
+`conn_id` (or with no `conn_id`, from an older relay) fails the relay path at
+once. Any other error naming the path's `conn_id` means the relay refused that
+`open` (busy, `conn_id` in use) or a frame on it (`session_not_found`,
+`session_forbidden`), so it fails the path too and the engine re-dials it. The
+exception is `relay_backpressure` once a session exists: an older relay (2.1.x)
+names the `conn_id` when it drops a data frame on a live session, and the
+session layer retransmits it, so it ends nothing. An error without a `conn_id`
+(rate limits) is informational too.
+
+A path's named failure (`relayHostOffline`, `relaySignedOut`,
+`relayUnreachable`) is cleared when its relay socket opens or a session is
+established. When the transport gives up it names the failure of the path that
+last carried the session, or of the relay when the relay is the only way; a
+standby's trouble is never shown while another path carries the session.
+
+When the relay closes its socket with 1012 (`relay_restarting`): if another
+path carries the session nothing shows. With a session and no usable path the
+transport stays open, `degraded` with detail `relay_restarting`, while the
+engine re-dials the relay in 0–3 s and resumes it. Before a session exists, if
+other paths are still dialing the status says the same; if nothing else is
+left the transport closes with code 1012, reason `relay_restarting` and kind
+`relayRestarting`, keeping the stored resume ticket, and the client reconnects
+soon.
+A browser cannot read the status of a refused WebSocket upgrade, so an HTTP 503
+`relay_restarting` is an ordinary failed socket there.
+
+Every socket has an identity from one counter for the transport's life,
+checked before any of its events or timers is handled, so a late event from a
+replaced socket never reaches its successor.
+
+The running session follows the machine's advertised addresses: a machine-list
+refresh (`refresh()`, `refreshMachines`) writes the active machine's addresses
+when they change, and the transport then withdraws paths that are no longer
+advertised and adds and dials new ones of any kind. It does the same before
+every re-dial, and a fresh restart dials the current addresses.
+
 ## Threat model
 
 **Protected against**
@@ -654,9 +753,9 @@ query string), wraps outgoing binary packets in `RelayFrame` JSON and unwraps
 - The daemon sends on the newest attached path. A client that wants a
   different path must attach it; the daemon does not run its own selection.
 - A resume token is only valid while the daemon keeps the detached session
-  (four path timeouts, 8 s by default), counted from the last authenticated
-  record, probes included. After the grace period the client starts a new
-  session and the application protocol replays its own gap.
+  (120 s by default), counted from the last authenticated record, probes
+  included. After the grace period the client starts a new session and the
+  application protocol replays its own gap.
 - `TransportStatus` carries a wall-clock `updated_at`; all policy decisions
   use the injected monotonic clock, so a system clock jump cannot cause
   failover.
@@ -666,7 +765,8 @@ query string), wraps outgoing binary packets in `RelayFrame` JSON and unwraps
 | Test | What it proves |
 | --- | --- |
 | `rein-transport` unit tests | Framing, Noise handshake, pinned key, PSK, revocation, rekey, session acks/retransmit. |
-| `crates/rein-transport/tests/multipath.rs` | Reorder/duplication, failover with no loss or duplication in under 2 s, hysteretic switch-back, resume without replay. |
+| `crates/rein-transport/tests/multipath.rs` | Reorder/duplication, failover with no loss or duplication in under 2 s, hysteretic switch-back, resume without replay, per-kind path timeouts, re-dial while degraded with jittered backoff and no new session, offline after the resume grace, `redial_now`, a refused resume ending the session. |
+| `rein-transport` `server` tests | A session detached for 60 s resumes its application loop; after the grace, or with a wrong token, the resume is refused as `session expired`; detached sessions per device are capped. |
 | `crates/rein-daemon/tests/secure.rs` | Real daemon over Noise WebSocket: `CreateThread` with `FakeHarness`, revoked device, PSK pairing, a quiet session keeps its path, an idle session resumes after its path detaches. |
 | `crates/rein-daemon/tests/remote.rs` | Docker-backed end-to-end remote access: device grant, connect pairing, relay-only `CreateThread`, direct-to-relay failover under 2 s, revocation and audit. Run with `./scripts/test-remote.sh`. |
 | `scripts/wasm-relay-client.mjs` | The wasm core, driven from Node, completes a real Noise session over the connect relay, sends `Hello` and receives the host list. Also run by `./scripts/test-remote.sh`. |

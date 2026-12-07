@@ -33,7 +33,7 @@ use crate::shutdown::UpdateStopError;
 use crate::stall;
 use crate::tray;
 use crate::update_machine::{
-    self as machine, Action, InstallAdmission, InstallRecord, UpdateStatus,
+    self as machine, Action, InstallAdmission, InstallOrigin, InstallRecord, UpdateStatus,
 };
 
 /// Wait this long after launch so the window and daemon get the first seconds.
@@ -118,7 +118,7 @@ impl UpdateState {
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
-    fn snapshot(&self) -> UpdateStatus {
+    pub(crate) fn snapshot(&self) -> UpdateStatus {
         self.lock().status.clone()
     }
 }
@@ -311,7 +311,7 @@ async fn download_held(app: &AppHandle, update: Update) -> Result<String, ()> {
 
 /// One check. With `auto_download`, a newer release starts downloading in
 /// the background. A check while another action runs changes nothing.
-async fn run_check(app: &AppHandle, auto_download: bool) -> UpdateStatus {
+pub(crate) async fn run_check(app: &AppHandle, auto_download: bool) -> UpdateStatus {
     if !admit(app, Action::Check) {
         return app.state::<UpdateState>().snapshot();
     }
@@ -327,7 +327,7 @@ async fn run_check(app: &AppHandle, auto_download: bool) -> UpdateStatus {
 }
 
 /// Downloads the offered release, unless another action runs.
-async fn run_download(app: &AppHandle) -> UpdateStatus {
+pub(crate) async fn run_download(app: &AppHandle) -> UpdateStatus {
     let update = {
         let state = app.state::<UpdateState>();
         let mut inner = state.lock();
@@ -572,18 +572,41 @@ pub fn app_update_set_auto(app: AppHandle, enabled: bool) -> UpdateStatus {
 /// not happen; the state then says why.
 #[tauri::command]
 pub async fn app_update_install(app: AppHandle, expected_version: Option<String>) -> UpdateStatus {
-    let Some(admitted) = reserve_install(&app, expected_version.as_deref()).await else {
-        return app.state::<UpdateState>().snapshot();
-    };
+    install(&app, expected_version.as_deref()).await
+}
+
+/// [`app_update_install`] (`InstallOrigin::Local`), and the install of an
+/// update another rein committed (`InstallOrigin::Remote`, ADR-095). `None`
+/// when the install was not admitted at all.
+///
+/// Only the person's own "Restart to update" re-checks the feed under the
+/// reservation. A remote commit installs exactly the version it prepared and
+/// the person agreed to there, so a release published since is never swapped
+/// in under that consent; the asking rein proves that same version.
+pub(crate) async fn install_admitted(
+    app: &AppHandle,
+    expected_version: Option<&str>,
+    origin: InstallOrigin,
+) -> Option<UpdateStatus> {
+    let admitted = reserve_install(app, expected_version).await?;
 
     let mut authorized = admitted;
-    if let Some(update) = check_held(&app).await {
-        if machine::is_newer(&update.version, &authorized) {
-            if let Ok(version) = download_held(&app, update).await {
-                authorized = version;
+    if machine::rechecks_before_install(origin) {
+        if let Some(update) = check_held(app).await {
+            if machine::is_newer(&update.version, &authorized) {
+                if let Ok(version) = download_held(app, update).await {
+                    authorized = version;
+                }
             }
         }
     }
 
-    install_held(&app, &authorized).await
+    Some(install_held(app, &authorized).await)
+}
+
+async fn install(app: &AppHandle, expected_version: Option<&str>) -> UpdateStatus {
+    match install_admitted(app, expected_version, InstallOrigin::Local).await {
+        Some(status) => status,
+        None => app.state::<UpdateState>().snapshot(),
+    }
 }

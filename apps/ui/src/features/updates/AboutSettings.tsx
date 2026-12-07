@@ -1,5 +1,6 @@
 import { useTranslation } from "react-i18next";
 import { Switch } from "@/components/ui/switch";
+import { OtherMachinesField } from "@/features/hostUpdates/HostUpdates";
 import { formatNumber, formatRelativeTime, i18n } from "@/lib/i18n";
 import type { AppUpdateState } from "@/lib/platform/appUpdate";
 import { updateShell } from "@/lib/platform/appUpdate";
@@ -76,6 +77,7 @@ export function AboutSettings() {
   const supported = useAppUpdate((view) => view.supported);
   const update = useAppUpdate((view) => view.update);
   const pending = useAppUpdate((view) => view.pending);
+  const held = useAppUpdate((view) => view.restartHeld);
   const daemonVersion = useApp((state) => state.serverVersion);
   const shell = updateShell();
 
@@ -99,6 +101,8 @@ export function AboutSettings() {
             </div>
           </div>
         </div>
+        {/* The phone and the web update other machines too (ADR-095). */}
+        <OtherMachinesField desktop={false} />
       </div>
     );
   }
@@ -116,7 +120,7 @@ export function AboutSettings() {
         <div className="lab">
           <div className="t">{t("about.version")}</div>
           <div className="s" role="status" aria-live="polite">
-            {aboutStatus(update, pending)}
+            {ready && held ? t("shell:update.othersFirst") : aboutStatus(update, pending)}
           </div>
         </div>
         <div className="ctl">
@@ -136,7 +140,7 @@ export function AboutSettings() {
               <button
                 type="button"
                 className="q-btn primary"
-                disabled={pending !== null}
+                disabled={pending !== null || held}
                 onClick={requestAppRestart}
               >
                 {t("shell:update.restart")}
@@ -195,6 +199,7 @@ export function AboutSettings() {
           <span className="q-mono q-muted">{daemonVersion ?? "—"}</span>
         </div>
       </div>
+      <OtherMachinesField desktop />
     </div>
   );
 }

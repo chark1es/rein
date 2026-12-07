@@ -15,10 +15,14 @@
 //! attached one for outbound frames, which is the path the client just proved
 //! alive. Losing that path leaves the session resumable, not dead.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+// Tokio's clock is the real monotonic clock outside a paused test runtime, and
+// lets tests advance the resume grace deterministically.
+use tokio::time::Instant;
 
 use async_trait::async_trait;
 use tokio::sync::{mpsc, watch};
@@ -79,23 +83,43 @@ pub struct SecureOptions {
     /// How long the socket may stay silent after a `NotPaired` reject before
     /// the server gives up waiting for the client's `IKpsk2` restart.
     pub restart_timeout: Duration,
+    /// How long a session with no attached path stays resumable, counted from
+    /// its last authenticated record. Long enough to outlast a phone in the
+    /// background or a tunnel blip; the retransmit buffer (1024 records /
+    /// 16 MiB) still bounds what one detached session can hold, and a session
+    /// whose buffer fills is closed early.
+    pub resume_grace: Duration,
+    /// How many detached sessions one device may hold at once. Older ones are
+    /// reclaimed first, so a device that keeps starting fresh sessions cannot
+    /// pin `resume_grace` worth of buffers per attempt.
+    pub max_detached_per_device: usize,
+    /// Frames the application may queue beyond a full retransmit window (a
+    /// busy session whose device is away) before the session is closed.
+    pub max_overflow_frames: usize,
+    /// The same limit in payload bytes.
+    pub max_overflow_bytes: usize,
 }
 
 impl SecureOptions {
-    /// Shipping defaults: pairing closed, a two-second path timeout and a
-    /// 25 ms tick (matching the client's failover budget).
+    /// Shipping defaults: pairing closed, a five-second path timeout (longer
+    /// than any client path timeout, so the client decides when a path is
+    /// dead), a two-minute resume grace and a 25 ms tick.
     pub fn new(identity: DeviceIdentity) -> Self {
         Self {
             identity,
             policy: PairingPolicy::default(),
             psk: None,
             rekey: RekeyLimits::default(),
-            path_timeout: Duration::from_secs(2),
+            path_timeout: Duration::from_secs(5),
             ack_delay_ms: 40,
             tick: Duration::from_millis(25),
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
             handshake_timeout: Duration::from_secs(10),
             restart_timeout: Duration::from_secs(5),
+            resume_grace: Duration::from_secs(120),
+            max_detached_per_device: 4,
+            max_overflow_frames: 1024,
+            max_overflow_bytes: 8 * 1024 * 1024,
         }
     }
 
@@ -736,7 +760,7 @@ impl SecureService {
             mpsc::Receiver<AppFrame>,
             mpsc::UnboundedReceiver<SessionCommand>,
         );
-        let (endpoint, app_channels, welcome, pending, ticket) = {
+        let attached = 'attach: {
             let mut sessions = self
                 .sessions
                 .lock()
@@ -745,14 +769,17 @@ impl SecureService {
             let (endpoint, app_channels): (Arc<SessionEndpoint>, Option<AppChannels>) = match token
             {
                 Some(token) => {
-                    let endpoint = sessions
-                        .get(&session_id)
-                        .cloned()
-                        .ok_or(SecureError::NotPaired)?;
+                    // The device is authenticated and allowed, so telling it
+                    // that its session is gone leaks nothing: it lets the
+                    // client start a fresh session at once instead of waiting
+                    // for every path to time out.
+                    let Some(endpoint) = sessions.get(&session_id).cloned() else {
+                        break 'attach None;
+                    };
                     {
                         let mut guard = lock(&endpoint.session);
                         if !guard.token_matches(&token) {
-                            return Err(SecureError::NotPaired);
+                            break 'attach None;
                         }
                         match guard.device {
                             Some(existing) if existing != device => {
@@ -796,13 +823,17 @@ impl SecureService {
                 token: guard.token,
             };
             drop(guard);
-            (
+            Some((
                 Arc::clone(&endpoint),
                 app_channels,
                 (welcome, ack, ack_bits),
                 pending,
                 ticket,
-            )
+            ))
+        };
+        let Some((endpoint, app_channels, welcome, pending, ticket)) = attached else {
+            let _ = reject(&mut *link, session_id, RejectReason::SessionExpired).await;
+            return Err(SecureError::NotPaired);
         };
 
         let (welcome, ack, ack_bits) = welcome;
@@ -860,30 +891,129 @@ impl SecureService {
     /// Exactly one of these runs per logical session. A resumed path attaches
     /// to the same session and never starts a second loop, so a direct-to-relay
     /// failover cannot reorder or duplicate the outbound stream.
+    ///
+    /// It also owns the session's end. It stops as soon as the session is
+    /// closed (by the application, a revoke, a full retransmit window, or an
+    /// eviction), and while no path is attached it wakes itself when the
+    /// resume grace runs out, so an abandoned session is reclaimed even if no
+    /// client ever connects again. Losing the last path also applies the
+    /// per-device cap on detached sessions at once. On exit the session leaves
+    /// the registry and drops its endpoint, which ends the application's
+    /// frame stream once the path tasks are gone.
     async fn run_commands(
         &self,
         endpoint: Arc<SessionEndpoint>,
         mut commands: mpsc::UnboundedReceiver<SessionCommand>,
     ) {
-        while let Some(command) = commands.recv().await {
-            match command {
-                SessionCommand::Frame(frame) => {
-                    let now = self.now_ms();
-                    if lock(&endpoint.session).send(frame, now).is_err() {
-                        // The retransmit window is full because the peer is not
-                        // acknowledging. Stop pretending the session is healthy;
-                        // the path tasks send `Close` and detach.
-                        endpoint.closed.store(true, Ordering::SeqCst);
-                    }
-                    endpoint.notify.notify_waiters();
-                }
-                SessionCommand::Close => {
-                    endpoint.closed.store(true, Ordering::SeqCst);
-                    endpoint.notify.notify_waiters();
+        let mut attached = endpoint.liveness.subscribe();
+        // Frames that did not fit the retransmit window. A busy session whose
+        // device is away (a phone in the background) keeps queueing here for
+        // the resume grace instead of being closed; they enter the window in
+        // order as acknowledgements free it. Only past the cap does the
+        // session end.
+        let mut overflow = Overflow::default();
+        let mut drain = tokio::time::interval(self.options.tick);
+        drain.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // The loop starts with the first path attached; a detach may already
+        // have happened before it first runs, so transitions are seen here
+        // rather than only through `changed`.
+        let mut was_attached = true;
+        loop {
+            // Register for the wake-up before reading the flag, so a close
+            // that lands in between is never missed.
+            let notified = endpoint.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if endpoint.closed.load(Ordering::SeqCst) {
+                break;
+            }
+            let detached = !*attached.borrow_and_update();
+            if detached && was_attached {
+                self.evict_detached();
+                if endpoint.closed.load(Ordering::SeqCst) {
                     break;
                 }
             }
+            was_attached = !detached;
+            let expiry = detached.then(|| {
+                let last_seen = lock(&endpoint.session).last_seen_ms;
+                // One millisecond past the grace, so the eviction that runs
+                // then sees it as expired.
+                self.started + Duration::from_millis(last_seen + self.resume_grace_ms() + 1)
+            });
+            tokio::select! {
+                command = commands.recv() => match command {
+                    Some(SessionCommand::Frame(frame))
+                        if frame.payload.len() > DEFAULT_MAX_FRAME_BYTES =>
+                    {
+                        // Too large for any window: refused the same way
+                        // whether the window has room or is full, before it
+                        // could sit in the overflow.
+                        endpoint.closed.store(true, Ordering::SeqCst);
+                        endpoint.notify.notify_waiters();
+                    }
+                    Some(SessionCommand::Frame(frame)) => {
+                        let now = self.now_ms();
+                        let mut session = lock(&endpoint.session);
+                        overflow.drain(&mut session, now);
+                        let accepted = if overflow.is_empty()
+                            && session.has_room_for(frame.payload.len())
+                        {
+                            session.send(frame, now).is_ok()
+                        } else {
+                            overflow.push(
+                                frame,
+                                self.options.max_overflow_frames,
+                                self.options.max_overflow_bytes,
+                            )
+                        };
+                        drop(session);
+                        if !accepted {
+                            // The peer has not acknowledged a full window and
+                            // a full overflow: stop pretending the session is
+                            // healthy; the path tasks send `Close` and detach.
+                            endpoint.closed.store(true, Ordering::SeqCst);
+                        }
+                        endpoint.notify.notify_waiters();
+                    }
+                    Some(SessionCommand::Close) | None => {
+                        endpoint.closed.store(true, Ordering::SeqCst);
+                        endpoint.notify.notify_waiters();
+                    }
+                },
+                _ = &mut notified => {}
+                _ = drain.tick(), if !overflow.is_empty() => {
+                    let before = overflow.len();
+                    overflow.drain(&mut lock(&endpoint.session), self.now_ms());
+                    if overflow.len() != before {
+                        endpoint.notify.notify_waiters();
+                    }
+                }
+                changed = attached.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                }
+                _ = tokio::time::sleep_until(expiry.unwrap_or_else(Instant::now)), if expiry.is_some() => {
+                    self.evict_detached();
+                }
+            }
         }
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        sessions.retain(|_, other| !Arc::ptr_eq(other, &endpoint));
+    }
+
+    /// Reclaims expired detached sessions and applies the per-device cap.
+    fn evict_detached(&self) {
+        let now = self.now_ms();
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.evict_stale(&mut sessions, now);
     }
 
     /// Runs the handshake. A device the daemon does not know is answered with
@@ -1048,8 +1178,15 @@ impl SecureService {
         endpoint: Arc<SessionEndpoint>,
         path_id: PathId,
         mut path: ServerPath,
-        mut link: Box<dyn Link>,
+        link: Box<dyn Link>,
     ) {
+        // Twice the path timeout: long enough that a slow link with a full
+        // send buffer is not churned, short enough that a half-open socket
+        // cannot hold the session.
+        let mut link: Box<dyn Link> = Box::new(BoundedWrites {
+            inner: link,
+            timeout: self.options.path_timeout * 2,
+        });
         let mut ticker = tokio::time::interval(self.options.tick);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut idle_since = self.now_ms();
@@ -1214,14 +1351,54 @@ impl SecureService {
         // Keep a detached session long enough for a client to resume it, then
         // reclaim it. The application protocol replays its own gap if the
         // resume arrives too late.
-        let grace = self.options.path_timeout.as_millis() as u64 * 4;
+        let grace = self.resume_grace_ms();
         sessions.retain(|_, endpoint| {
-            if endpoint.closed.load(Ordering::SeqCst) {
-                return false;
+            let keep = if endpoint.closed.load(Ordering::SeqCst) {
+                false
+            } else {
+                let guard = lock(&endpoint.session);
+                !guard.attached.is_empty() || now.saturating_sub(guard.last_seen_ms) < grace
+            };
+            if !keep {
+                // Ends the application loop of a session nobody can resume.
+                endpoint.closed.store(true, Ordering::SeqCst);
+                endpoint.notify.notify_waiters();
             }
-            let guard = lock(&endpoint.session);
-            !guard.attached.is_empty() || now.saturating_sub(guard.last_seen_ms) < grace
+            keep
         });
+        // Bound the detached sessions each device holds, newest first.
+        let cap = self.options.max_detached_per_device.max(1);
+        let mut detached: HashMap<[u8; KEY_LEN], Vec<(u64, SessionId)>> = HashMap::new();
+        for (id, endpoint) in sessions.iter() {
+            let guard = lock(&endpoint.session);
+            if let Some(device) = guard.device
+                && guard.attached.is_empty()
+            {
+                detached
+                    .entry(device)
+                    .or_default()
+                    .push((guard.last_seen_ms, *id));
+            }
+        }
+        for (_, mut list) in detached {
+            if list.len() <= cap {
+                continue;
+            }
+            list.sort_by_key(|entry| std::cmp::Reverse(entry.0));
+            for (_, id) in list.into_iter().skip(cap) {
+                if let Some(endpoint) = sessions.remove(&id) {
+                    endpoint.closed.store(true, Ordering::SeqCst);
+                    endpoint.notify.notify_waiters();
+                }
+            }
+        }
+    }
+
+    /// The effective resume grace in milliseconds. Never shorter than four
+    /// path timeouts, the window a failover needs.
+    fn resume_grace_ms(&self) -> u64 {
+        let grace = self.options.resume_grace.as_millis() as u64;
+        grace.max(self.options.path_timeout.as_millis() as u64 * 4)
     }
 
     fn now_ms(&self) -> u64 {
@@ -1273,6 +1450,71 @@ async fn send_handshake(
     )
     .await
     .map_err(|error| SecureError::Link(error.to_string()))
+}
+
+/// Frames queued beyond a full retransmit window, bounded by count and bytes.
+#[derive(Default)]
+struct Overflow {
+    frames: VecDeque<AppFrame>,
+    bytes: usize,
+}
+
+impl Overflow {
+    fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.frames.len()
+    }
+
+    /// Queues `frame`; `false` when the cap is reached.
+    fn push(&mut self, frame: AppFrame, max_frames: usize, max_bytes: usize) -> bool {
+        if self.frames.len() >= max_frames || self.bytes + frame.payload.len() > max_bytes {
+            return false;
+        }
+        self.bytes += frame.payload.len();
+        self.frames.push_back(frame);
+        true
+    }
+
+    /// Moves queued frames into the session window, in order, while they fit.
+    fn drain(&mut self, session: &mut ServerSession, now: u64) {
+        while let Some(front) = self.frames.front() {
+            if !session.has_room_for(front.payload.len()) {
+                return;
+            }
+            let Some(frame) = self.frames.pop_front() else {
+                return;
+            };
+            self.bytes -= frame.payload.len();
+            // A frame too large for any window is dropped rather than
+            // blocking everything behind it; the application never sends one.
+            let _ = session.send(frame, now);
+        }
+    }
+}
+
+/// Bounds every write on a path, so a half-open socket whose send never
+/// completes cannot hold the path task (and with it the session's endpoint)
+/// past twice the path timeout.
+struct BoundedWrites {
+    inner: Box<dyn Link>,
+    timeout: Duration,
+}
+
+#[async_trait]
+impl Link for BoundedWrites {
+    async fn send_packet(&mut self, packet: Vec<u8>) -> Result<(), LinkError> {
+        match tokio::time::timeout(self.timeout, self.inner.send_packet(packet)).await {
+            Ok(result) => result,
+            Err(_) => Err(LinkError::Transport("write timed out".into())),
+        }
+    }
+
+    async fn recv_packet(&mut self) -> Result<Option<Vec<u8>>, LinkError> {
+        self.inner.recv_packet().await
+    }
 }
 
 async fn reject(
@@ -1861,5 +2103,441 @@ mod tests {
             Some(secret),
             "an already-paired device must not consume the secret"
         );
+    }
+
+    // ---- ADR-091: a long resume grace, and a refused resume says so ----
+
+    fn allowed_service(device: &DeviceIdentity) -> Arc<SecureService> {
+        let service = Arc::new(SecureService::new(SecureOptions::new(
+            DeviceIdentity::generate().unwrap(),
+        )));
+        service.allow(device.public().noise_public);
+        service
+    }
+
+    /// Attaches one path for `session` and returns the client side, the
+    /// accept outcome and the ticket token from the daemon's `Welcome`.
+    async fn attach(
+        service: &Arc<SecureService>,
+        device: &DeviceIdentity,
+        session: SessionId,
+        token: Option<[u8; TOKEN_LEN]>,
+    ) -> (
+        MemLink,
+        SecureChannel,
+        Result<AcceptOutcome, SecureError>,
+        Option<Vec<u8>>,
+    ) {
+        let (mut client, server) = mem_pair();
+        let task = tokio::spawn({
+            let service = Arc::clone(service);
+            async move { service.accept(Box::new(server)).await }
+        });
+        let mut channel = client_handshake(&mut client, service, device, session, None).await;
+        client
+            .send_packet(open_with_token(&mut channel, session, token))
+            .await
+            .unwrap();
+        let answer = client.recv_packet().await.unwrap();
+        let outcome = task.await.unwrap();
+        (client, channel, outcome, answer)
+    }
+
+    fn welcome_token(channel: &mut SecureChannel, packet: &[u8]) -> [u8; TOKEN_LEN] {
+        let packet = Packet::decode(packet).unwrap();
+        assert_eq!(packet.kind, PacketKind::Record);
+        let plaintext = channel.open(&packet.body).unwrap();
+        let record = Record::decode_plaintext(&plaintext).unwrap();
+        match Control::decode(&record.payload).unwrap() {
+            Control::Welcome { token, .. } => token,
+            other => panic!("expected Welcome, got {other:?}"),
+        }
+    }
+
+    /// Lets the path task notice its link closed and detach.
+    async fn settle() {
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_detached_for_a_minute_resumes_its_application_loop() {
+        let device = DeviceIdentity::generate().unwrap();
+        let service = allowed_service(&device);
+        let session = [30u8; SESSION_ID_LEN];
+        let (client, mut channel, outcome, welcome) =
+            attach(&service, &device, session, None).await;
+        let Ok(AcceptOutcome::New(handle)) = outcome else {
+            panic!("the first path must start a new session");
+        };
+        let token = welcome_token(&mut channel, &welcome.unwrap());
+        drop(client);
+        settle().await;
+        assert_eq!(service.attached_path_count(&session), Some(0));
+
+        // A phone in the background for a minute: far beyond the old 8 s.
+        tokio::time::advance(Duration::from_secs(60)).await;
+        let (_client, _channel, outcome, answer) =
+            attach(&service, &device, session, Some(token)).await;
+        assert!(
+            matches!(outcome, Ok(AcceptOutcome::Resumed { session_id }) if session_id == session),
+            "a resume within the grace must attach to the running session"
+        );
+        assert_ne!(
+            answer.as_deref().and_then(reject_reason),
+            Some(RejectReason::SessionExpired)
+        );
+        assert!(!handle.closed.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_resume_after_the_grace_is_refused_as_expired() {
+        let device = DeviceIdentity::generate().unwrap();
+        let service = allowed_service(&device);
+        let session = [31u8; SESSION_ID_LEN];
+        let (client, mut channel, outcome, welcome) =
+            attach(&service, &device, session, None).await;
+        let Ok(AcceptOutcome::New(handle)) = outcome else {
+            panic!("the first path must start a new session");
+        };
+        let token = welcome_token(&mut channel, &welcome.unwrap());
+        drop(client);
+        settle().await;
+
+        tokio::time::advance(Duration::from_secs(121)).await;
+        let (_client, _channel, outcome, answer) =
+            attach(&service, &device, session, Some(token)).await;
+        assert!(outcome.is_err());
+        assert_eq!(
+            answer.as_deref().and_then(reject_reason),
+            Some(RejectReason::SessionExpired),
+            "the client must learn the session is gone, not just see a closed socket"
+        );
+        assert!(
+            handle.closed.load(Ordering::SeqCst),
+            "an evicted session's application loop is told to stop"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_abandoned_session_ends_its_frame_stream_without_any_reconnect() {
+        let device = DeviceIdentity::generate().unwrap();
+        let service = allowed_service(&device);
+        let session = [34u8; SESSION_ID_LEN];
+        let (client, _channel, outcome, _welcome) = attach(&service, &device, session, None).await;
+        let Ok(AcceptOutcome::New(mut handle)) = outcome else {
+            panic!("new session");
+        };
+        drop(client);
+        settle().await;
+        assert_eq!(service.session_count(), 1);
+
+        // Nobody ever connects again. The grace still runs out on its own and
+        // the daemon's application loop sees its frame stream end.
+        let ended = tokio::time::timeout(Duration::from_secs(125), handle.recv()).await;
+        assert!(
+            matches!(ended, Ok(None)),
+            "the frame stream must end when the grace runs out"
+        );
+        assert_eq!(service.session_count(), 0);
+        assert!(handle.closed.load(Ordering::SeqCst));
+        assert!(
+            handle.send(AppFrame::text("late")).is_err(),
+            "the command loop has exited"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_detached_cap_applies_when_a_path_detaches() {
+        let device = DeviceIdentity::generate().unwrap();
+        let service = allowed_service(&device);
+        let cap = service.options().max_detached_per_device;
+        let mut handles = Vec::new();
+        for index in 0..(cap + 1) {
+            let session = [60 + index as u8; SESSION_ID_LEN];
+            let (client, _channel, outcome, _welcome) =
+                attach(&service, &device, session, None).await;
+            let Ok(AcceptOutcome::New(handle)) = outcome else {
+                panic!("new session");
+            };
+            handles.push(handle);
+            drop(client);
+            settle().await;
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        settle().await;
+        // No further attach: the last detach alone reclaimed the oldest.
+        assert_eq!(service.session_count(), cap);
+        let oldest = tokio::time::timeout(Duration::from_secs(1), handles[0].recv()).await;
+        assert!(
+            matches!(oldest, Ok(None)),
+            "the evicted session's stream ends"
+        );
+        assert!(!handles[cap].closed.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn a_wrong_token_is_refused_as_expired() {
+        let device = DeviceIdentity::generate().unwrap();
+        let service = allowed_service(&device);
+        let session = [32u8; SESSION_ID_LEN];
+        let (client, _channel, outcome, _welcome) = attach(&service, &device, session, None).await;
+        assert!(matches!(outcome, Ok(AcceptOutcome::New(_))));
+        drop(client);
+        // A stale ticket for a session id the daemon still holds, and a
+        // ticket for one it never knew, get the same answer.
+        for session in [session, [33u8; SESSION_ID_LEN]] {
+            let (_client, _channel, outcome, answer) =
+                attach(&service, &device, session, Some([0x42; TOKEN_LEN])).await;
+            assert!(outcome.is_err());
+            assert_eq!(
+                answer.as_deref().and_then(reject_reason),
+                Some(RejectReason::SessionExpired)
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_device_holds_a_bounded_number_of_detached_sessions() {
+        let device = DeviceIdentity::generate().unwrap();
+        let service = allowed_service(&device);
+        let cap = service.options().max_detached_per_device;
+        let mut handles = Vec::new();
+        for index in 0..(cap + 3) {
+            let session = [40 + index as u8; SESSION_ID_LEN];
+            let (client, _channel, outcome, _welcome) =
+                attach(&service, &device, session, None).await;
+            let Ok(AcceptOutcome::New(handle)) = outcome else {
+                panic!("new session");
+            };
+            handles.push(handle);
+            drop(client);
+            settle().await;
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        // One more attach runs the eviction; it is live, so it does not count.
+        let (_client, _channel, _outcome, _welcome) =
+            attach(&service, &device, [90u8; SESSION_ID_LEN], None).await;
+        assert_eq!(service.session_count(), cap + 1);
+        // The oldest were reclaimed, the newest kept.
+        assert!(handles[0].closed.load(Ordering::SeqCst));
+        assert!(!handles[cap + 2].closed.load(Ordering::SeqCst));
+    }
+
+    // ---- round 2: a busy detached session keeps its grace; bounded writes ----
+
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_session_keeps_queueing_while_its_device_is_away() {
+        let device = DeviceIdentity::generate().unwrap();
+        let service = allowed_service(&device);
+        let session = [70u8; SESSION_ID_LEN];
+        let (client, mut channel, outcome, welcome) =
+            attach(&service, &device, session, None).await;
+        let Ok(AcceptOutcome::New(handle)) = outcome else {
+            panic!("new session");
+        };
+        let token = welcome_token(&mut channel, &welcome.unwrap());
+        drop(client);
+        settle().await;
+
+        // More than the 1024-record window while nobody acknowledges.
+        let total = crate::session::DEFAULT_WINDOW_RECORDS + 200;
+        for index in 0..total {
+            handle
+                .send(AppFrame::text(format!("frame-{index}")))
+                .unwrap();
+        }
+        settle().await;
+        assert!(
+            !handle.closed.load(Ordering::SeqCst),
+            "a full window while detached must not end the session"
+        );
+
+        // The device comes back within the grace and acknowledges as it reads.
+        // Like a real client it reports that it has received nothing yet
+        // (`recv_next` 1), so the daemon keeps its whole window.
+        tokio::time::advance(Duration::from_secs(30)).await;
+        let (mut client, server) = mem_pair();
+        let accept = tokio::spawn({
+            let service = Arc::clone(&service);
+            async move { service.accept(Box::new(server)).await }
+        });
+        let mut channel = client_handshake(&mut client, &service, &device, session, None).await;
+        let open = Record::control(&Control::Open {
+            token: Some(token),
+            recv_next: 1,
+            send_next: 1,
+        });
+        client
+            .send_packet(
+                Packet {
+                    kind: PacketKind::Record,
+                    session_id: session,
+                    body: channel.seal(&open.encode_plaintext().unwrap()).unwrap(),
+                }
+                .encode(),
+            )
+            .await
+            .unwrap();
+        let welcome = client.recv_packet().await.unwrap();
+        assert!(matches!(
+            accept.await.unwrap(),
+            Ok(AcceptOutcome::Resumed { .. })
+        ));
+        let mut received = std::collections::BTreeMap::new();
+        // Every sequenced record counts toward the cumulative ack, control
+        // records (the Welcome) included.
+        let mut seen = std::collections::BTreeSet::new();
+        let mut packet = welcome;
+        while received.len() < total {
+            let Some(bytes) = packet.take() else {
+                packet = tokio::time::timeout(Duration::from_secs(5), client.recv_packet())
+                    .await
+                    .unwrap_or_else(|_| panic!("stalled after {} frames", received.len()))
+                    .unwrap();
+                continue;
+            };
+            let decoded = Packet::decode(&bytes).unwrap();
+            let plaintext = channel.open(&decoded.body).unwrap();
+            let record = Record::decode_plaintext(&plaintext).unwrap();
+            if record.seq > 0 {
+                seen.insert(record.seq);
+            }
+            if record.kind == RecordKind::Data {
+                received.insert(record.seq, String::from_utf8(record.payload).unwrap());
+                let contiguous = seen
+                    .iter()
+                    .zip(1u64..)
+                    .take_while(|(seq, expected)| **seq == *expected)
+                    .count() as u64;
+                let ack = Record::ack(contiguous, 0);
+                let sealed = channel.seal(&ack.encode_plaintext().unwrap()).unwrap();
+                client
+                    .send_packet(
+                        Packet {
+                            kind: PacketKind::Record,
+                            session_id: session,
+                            body: sealed,
+                        }
+                        .encode(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+        let texts: Vec<String> = received.into_values().collect();
+        let expected: Vec<String> = (0..total).map(|index| format!("frame-{index}")).collect();
+        assert_eq!(texts, expected, "every frame arrives once, in order");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_full_overflow_ends_a_detached_session() {
+        let device = DeviceIdentity::generate().unwrap();
+        let service = allowed_service(&device);
+        let session = [71u8; SESSION_ID_LEN];
+        let (client, _channel, outcome, _welcome) = attach(&service, &device, session, None).await;
+        let Ok(AcceptOutcome::New(handle)) = outcome else {
+            panic!("new session");
+        };
+        drop(client);
+        settle().await;
+        let window = crate::session::DEFAULT_WINDOW_RECORDS;
+        let cap = service.options().max_overflow_frames;
+        for index in 0..(window + cap) {
+            handle.send(AppFrame::text(format!("f{index}"))).unwrap();
+        }
+        settle().await;
+        assert!(!handle.closed.load(Ordering::SeqCst));
+        let _ = handle.send(AppFrame::text("one too many"));
+        settle().await;
+        assert!(handle.closed.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_oversized_frame_ends_the_session_whether_or_not_the_window_is_full() {
+        for fill_window in [false, true] {
+            let device = DeviceIdentity::generate().unwrap();
+            let service = allowed_service(&device);
+            let session = [if fill_window { 73u8 } else { 74u8 }; SESSION_ID_LEN];
+            let (client, _channel, outcome, _welcome) =
+                attach(&service, &device, session, None).await;
+            let Ok(AcceptOutcome::New(handle)) = outcome else {
+                panic!("new session");
+            };
+            drop(client);
+            settle().await;
+            if fill_window {
+                for index in 0..crate::session::DEFAULT_WINDOW_RECORDS + 5 {
+                    handle.send(AppFrame::text(format!("f{index}"))).unwrap();
+                }
+                settle().await;
+                assert!(!handle.closed.load(Ordering::SeqCst));
+            }
+            let _ = handle.send(AppFrame::binary(vec![0u8; DEFAULT_MAX_FRAME_BYTES + 1]));
+            settle().await;
+            assert!(
+                handle.closed.load(Ordering::SeqCst),
+                "fill_window={fill_window}: an oversized frame never waits in the overflow"
+            );
+        }
+    }
+
+    /// A link whose writes hang forever once `stuck` is set.
+    struct StuckLink {
+        inner: MemLink,
+        stuck: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl Link for StuckLink {
+        async fn send_packet(&mut self, packet: Vec<u8>) -> Result<(), LinkError> {
+            if self.stuck.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            self.inner.send_packet(packet).await
+        }
+        async fn recv_packet(&mut self) -> Result<Option<Vec<u8>>, LinkError> {
+            self.inner.recv_packet().await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_half_open_socket_cannot_hold_a_closed_session_open() {
+        let device = DeviceIdentity::generate().unwrap();
+        let service = allowed_service(&device);
+        let session = [72u8; SESSION_ID_LEN];
+        let (mut client, server) = mem_pair();
+        let stuck = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn({
+            let service = Arc::clone(&service);
+            let link = StuckLink {
+                inner: server,
+                stuck: Arc::clone(&stuck),
+            };
+            async move { service.accept(Box::new(link)).await }
+        });
+        let mut channel = client_handshake(&mut client, &service, &device, session, None).await;
+        client
+            .send_packet(open_with_token(&mut channel, session, None))
+            .await
+            .unwrap();
+        let _welcome = client.recv_packet().await.unwrap();
+        let Ok(AcceptOutcome::New(handle)) = task.await.unwrap() else {
+            panic!("new session");
+        };
+        // From now on the socket takes no writes, and the peer stays silent
+        // without closing it: a half-open connection.
+        stuck.store(true, Ordering::SeqCst);
+        let (sender, mut frames) = handle.into_parts();
+        // The application closes the session: the path task tries to send
+        // `Close` on a socket that never takes it.
+        sender.close();
+        let ended = tokio::time::timeout(Duration::from_secs(15), frames.recv()).await;
+        assert!(
+            matches!(ended, Ok(None)),
+            "the path task must give up on the write, releasing the session"
+        );
+        drop(client);
     }
 }

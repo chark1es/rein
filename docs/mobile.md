@@ -25,8 +25,14 @@ setup screen in front of it:
 
 - A phone with a rein-connect computer in use, a direct LAN/Tailscale pairing or a stored daemon
   pairing goes straight to home. The transport reconnects on its own, and one quiet line under the
-  title says what it is doing: "Connecting to atlas", "Reconnecting to atlas", or "Can't reach
-  atlas" with **Reconnect**.
+  title says what it is doing: "Connecting to atlas" during the first connect, then, once
+  something has failed for a second, what is wrong ("atlas is offline · since 14:02", "Can't reach
+  rein-connect", "Sign in again to reach atlas", "This device is offline · showing saved threads")
+  with the one action that helps and **Details** (docs/ux.md, ADR-092).
+- When the app comes back to the foreground, the shell's Tauri `Resumed` window event dispatches
+  `rein-app-resumed` into the webview. The client treats it like the network returning: it asks
+  the transport to re-dial, sends a cheap request with a 3 s deadline, and reconnects only if
+  nothing answers.
 - A phone with none of them shows **No computer connected** on home, one sentence and **Add a
   computer**. No socket is opened, and nothing calls it offline or an error.
 

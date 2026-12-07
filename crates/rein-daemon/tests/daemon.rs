@@ -411,6 +411,7 @@ impl Client {
                 | ServerFrame::AccountLimitsChanged { .. }
                 | ServerFrame::HarnessEvent { .. }
                 | ServerFrame::HarnessModelsEvent { .. }
+                | ServerFrame::HostUpdateEvent { .. }
                 | ServerFrame::ScheduleEvent { .. }
                 | ServerFrame::ImportEvent { .. }
                 | ServerFrame::ProjectCloneEvent { .. } => {}
@@ -662,6 +663,56 @@ async fn rejects_missing_and_wrong_tokens() {
         Client::connect_with_protocol(&daemon, &format!("bearer.{}", daemon.token)).await;
     header_client.hello().await;
 
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_development_build_says_it_cannot_be_updated_from_elsewhere() {
+    // The loopback session holds every scope, but a test build has no
+    // signing key, so it reports why not and refuses a preparation
+    // (ADR-095).
+    let daemon = boot().await;
+    let mut client = Client::connect(&daemon).await;
+    match client.hello().await {
+        ResponseBody::Hello { self_update, .. } => {
+            let self_update = self_update.expect("this daemon reports it");
+            assert!(self_update.allowed);
+            assert!(!self_update.busy);
+            assert_eq!(self_update.method, rein_protocol::SelfUpdateMethod::None);
+            assert_eq!(
+                self_update.blocked,
+                Some(rein_protocol::SelfUpdateBlock::DevBuild)
+            );
+        }
+        other => panic!("unexpected hello: {other:?}"),
+    }
+    let answer = client
+        .request(ClientRequest::PrepareHostUpdate {
+            request_id: "r1".into(),
+        })
+        .await
+        .expect("answered");
+    assert_eq!(
+        answer,
+        ResponseBody::HostUpdate {
+            refused: Some(rein_protocol::HostUpdateFailure::Unavailable {
+                blocked: Some(rein_protocol::SelfUpdateBlock::DevBuild)
+            })
+        }
+    );
+    let answer = client
+        .request(ClientRequest::CommitHostUpdate {
+            request_id: "r1".into(),
+            stop_running_turns: false,
+        })
+        .await
+        .expect("answered");
+    assert_eq!(
+        answer,
+        ResponseBody::HostUpdate {
+            refused: Some(rein_protocol::HostUpdateFailure::NotPrepared)
+        }
+    );
     daemon.stop().await;
 }
 
@@ -7514,6 +7565,81 @@ async fn custom_model_prices_are_saved_cleared_and_checked() {
             .expect("unmerge"),
     );
     assert!(unmerged.merged.is_empty(), "a row of one is dissolved");
+}
+
+/// The desktop app keeps the sidecar's stdin open while it waits for a
+/// graceful exit after SIGTERM (ADR-095). The control channel's reader must not
+/// hold the process: a real `reind serve` with an open stdin pipe exits.
+#[cfg(unix)]
+#[test]
+fn a_sidecar_with_its_control_channel_open_still_exits_on_sigterm() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).expect("home");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_reind"))
+        .args(["--data-dir"])
+        .arg(dir.path().join("data"))
+        .args(["--bind", "127.0.0.1:0", "--tailscale", "off", "serve"])
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("REIN_DESKTOP_CONTROL", "stdio")
+        .env("REIN_LOG", "rein_daemon=info")
+        .env_remove("REIN_DATA_DIR")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn reind");
+    // The app's hello, and the pipe stays open from here on.
+    let mut stdin = child.stdin.take().expect("stdin");
+    stdin
+        .write_all(b"{\"type\":\"hello\",\"version\":1,\"enabled\":false}\n")
+        .expect("hello");
+    stdin.flush().expect("flush");
+
+    let stdout = child.stdout.take().expect("stdout");
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut ready = Some(ready_tx);
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if line.contains("reind ready")
+                && let Some(ready) = ready.take()
+            {
+                let _ = ready.send(());
+            }
+        }
+    });
+    if ready_rx.recv_timeout(Duration::from_secs(60)).is_err() {
+        let _ = child.kill();
+        panic!("reind did not start");
+    }
+    // "ready" is logged after the SIGTERM listener is installed, so the
+    // signal can follow at once.
+
+    // SAFETY: signalling our own child by its pid.
+    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("wait") {
+            break Some(status);
+        }
+        if std::time::Instant::now() >= deadline {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    if status.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    drop(stdin);
+    let status = status.expect("reind exited after SIGTERM while its stdin stayed open");
+    assert!(status.success(), "graceful exit, got {status:?}");
 }
 
 /// The user rows of one thread that carry `item_id`.

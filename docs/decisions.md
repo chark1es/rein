@@ -1564,6 +1564,16 @@ with no shell and its arguments as an array, streams output as transient `Harnes
 the result names what is on disk, not what the registry promised. The registry client and the
 process runner are injectable seams, so no test touches the network or a real global CLI.
 
+**Update (ADR-095):** on Windows the installer no longer shows its own window. An NSIS install
+(the per-user `-setup.exe`) runs its update with `/S /UPDATE /R`: silent, and rein relaunches when
+it is done, as T3 Code's desktop app does. An MSI install keeps `passive`, because it is
+per-machine and `msiexec /quiet` from the unelevated app cannot ask for elevation. The plugin
+reads the mode only from its config, so the shell writes it into the context's config at startup
+from the bundle the running build was installed with (`bundle_type()`); the committed and release
+configs no longer name one. The handoff above (stop the daemon, verify `reind.exe` is unlocked,
+the install record) is unchanged. Other machines can now ask this shell to update, through the
+daemon it started (ADR-095).
+
 
 ## ADR-044: A guest link is a narrow HTTP surface bound to one thread and one browser
 
@@ -5398,6 +5408,204 @@ forwarding task (more tasks and state for nothing the drop policy does not alrea
 the session on it); moving relay state out of process for zero-downtime deploys (a larger
 change; the drain plus fast reconnect covers redeploys).
 
+## ADR-091: A lost path is re-dialed and resumed, not torn down
+
+**Status:** Accepted
+
+**Context.** The daemon kept a detached session for four path timeouts (8 s), every path timed out
+after 1 s of silence whatever its kind, and the browser transport closed itself as soon as the
+engine reported `degraded`. A phone that spent ten seconds in the background, a tunnel blip, or a
+relay that stalled for a second on cellular therefore cost a full reconnect: `ReinClient` rebuilt
+the transport, the resume ticket was refused, a fresh Noise handshake ran, `Hello` and the
+subscribe replay ran, and any request in flight failed.
+
+**Decision.**
+
+- **Resume grace 120 s** (`SecureOptions::resume_grace`), counted from the session's last
+  authenticated record as before. Memory stays bounded: one detached session holds at most its
+  retransmit buffer (1024 records / 16 MiB) plus an overflow of 1024 frames / 8 MiB
+  (`max_overflow_*`) that drains in order as acknowledgements free the window, so a busy session
+  keeps its grace; only past that does it close. Every write on a path is bounded by twice the
+  path timeout, so a half-open socket cannot delay a session's release. A device holds
+  at most four detached sessions (`max_detached_per_device`, oldest reclaimed first). An evicted
+  session's application loop is told to stop. The session's command loop owns its end: it stops
+  on close, wakes itself when the grace runs out while detached (no reconnect needed), applies
+  the per-device cap the moment the last path detaches, and leaves the registry, which ends the
+  daemon's frame stream for it. The daemon's own path timeout rises to 5 s, above every client
+  path timeout, so the client decides when a path is dead.
+- **A refused resume says so.** A ticket the daemon no longer honours (unknown session, wrong
+  token) is answered with a new reject reason, `SessionExpired` (wire byte 5), sent only after the
+  handshake authenticated an allowed device. The engine ends the session at once
+  (`SESSION_EXPIRED_REASON`). The browser transport then starts a fresh session in place, without
+  backoff, when nobody saw it open; otherwise it closes with the `sessionExpired` kind, which the
+  client reconnects on at once (ADR-092). An older client reads byte 5 as a generic rejection and
+  drops its ticket, as before. Once a ticket was presented, any reject ends the session (revoked
+  and unsupported keep their words; anything else is an expired session). An older daemon drops
+  the socket after reading the stale `Open`; two such closes end the session the same way, but a
+  close counts only when that path's own `Open` carried the ticket, no other path carries the
+  session, and it is not a relay restart. Ticketless `Open`s that lose the first-connect race and
+  a flapping standby next to a working path therefore never end a session.
+- **Path timeouts by kind:** direct 1.5 s, Tailscale 3 s, relay 4 s (`path_timeout_ms` remains the
+  floor for all three). A socket that closes still fails its path at once. A handshake in flight
+  and a re-dial waiting for its socket are bounded by the 10 s establish timeout.
+- **A path is usable only after its own authenticated `Welcome`.** A re-dialed path whose Noise
+  handshake finished stays probing until the daemon confirms the resume, so an unconfirmed resume
+  never reports online or pulls traffic off a working standby.
+- **Accepted frames are never dropped.** A frame that does not fit the retransmit window waits in
+  an overflow queue (1024 frames / 8 MiB) and enters the window in order as acknowledgements free
+  it; a send beyond that is refused with backpressure.
+- **Re-dial instead of tear down.** Once a session is established, a failed path is re-dialed with
+  `Effect::Redial`: half-jittered backoff from 250 ms to 5 s while no path is usable, to 30 s for a
+  failed standby while another path carries the session (so a better path comes back). The
+  session is `degraded`, not over: `SecureTransport` stays open, `ReinClient` keeps its session,
+  queued frames are retransmitted on the new path, and nothing is replayed. When no path is back
+  within the resume grace the engine ends the session (`RESUME_GRACE_EXPIRED_REASON`) and reports
+  `offline`. Before the first `Welcome` nothing is re-dialed: the caller owns that retry and its
+  status.
+- **`redial_now`** (wasm `redial_now`, `SecureTransport.redialNow()`, native `Client::redial_now`,
+  the optional `Transport.redialNow`) is the hook for wake, foreground and network-change events:
+  every live path is probed and must answer within 1.5 s (or its own timeout, if shorter), and
+  every failed path is re-dialed without waiting for its backoff.
+- **Each relay socket is new, and the LAN never waits for it.** Direct and Tailscale sockets open
+  at once; a relay URL is minted when the relay socket is dialed (the token is refreshed when it
+  expires within 60 s) with a fresh `conn_id`. Mint failures are typed (`RelayMintError`:
+  `signed_out` only for `invalid_grant` / `invalid_token`, otherwise `network`) and a failed mint
+  only fails the relay path, which is re-dialed later. A relay error `peer_offline`,
+  `daemon_offline` or `daemon_missing` for the path's `conn_id` (or with none, from an older relay)
+  fails the relay path at once; any other relay error is informational.
+- **Failures are per path.** A path's named failure (`relayHostOffline`, `relaySignedOut`,
+  `relayUnreachable`) is cleared when its relay socket opens or a session is established, and is
+  reported only for the path that last carried the session, or for a relay-only transport. A
+  standby's trouble is never reported while another path carries the session.
+- **A restarting relay is not a failure.** A relay socket closed with 1012 (`relay_restarting`,
+  ADR-089) is re-dialed after 0–3 s of jitter, not the backoff. If another path carries the
+  session nothing shows (the engine adds the `relay_restarting` detail only when no path is
+  active). With a session and no usable path, the transport stays open, `degraded` with detail
+  `relay_restarting`, and the re-dial resumes it. Before a session exists, if no other path is
+  still dialing, the transport closes with 1012 / `relayRestarting` and the client reconnects soon;
+  the stored resume ticket is kept, because the daemon still holds the session. A native relay connector reports the
+  same with `RelayError::Restarting` (an HTTP 503 `relay_restarting` upgrade); a browser cannot see
+  the upgrade's status, so there it is an ordinary failed socket.
+- **Socket events carry an identity.** Every socket gets an identity from one counter for the
+  transport's life, checked before any event or timer is handled, so a late event from a socket a
+  re-dial or fresh restart replaced can never touch its successor.
+- **Candidates follow the machine.** The running session reconciles its paths with the machine's
+  advertised candidates whenever they change (`refresh()` and `refreshMachines` write the active
+  machine's addresses) and on every re-dial: withdrawn paths leave the engine (`remove_path`), new
+  ones of any kind join it (`add_path`) and are dialed. A fresh restart dials the current
+  candidates too.
+
+Rejected: re-dialing before a session exists (the client's reconnect policy and status own the
+first connection, and the engine cannot tell an unpaired device from a slow one); a resume grace
+of several minutes or unbounded (a detached session pins its retransmit buffer and keeps its
+application loop running); opening a second socket on a path while the old one is suspected dead
+(two Noise channels for one path id would need a path-generation field in the engine; replacing
+the socket is simpler and the session layer already covers the gap).
+
+## ADR-092: The app names why the connection is down and recovers on its own
+
+**Status:** Accepted
+
+**Context.** A dropped connection showed "Reconnecting" with the reason only in a tooltip, and the
+phone said "Reconnecting to atlas" forever whether the computer was asleep, rein-connect was down
+or the account was signed out. Wake events (focus, network back, visible again) were ignored while
+the client believed its socket was open, so a socket that died while a phone slept stayed "online"
+until a request timed out. The relay's presence pushes were dropped by the browser transport, so a
+computer going offline showed up only at the next 30 s poll.
+
+**Decision.**
+
+- **One status model** (`apps/ui/src/lib/client/connectionStatus.ts`), after T3 Code's
+  `connection/{model,errors,diagnosis}`: a failure has a reason (`network`, `relay_unavailable`,
+  `relay_restarting`, `host_offline`, `host_unreachable`, `host_disabled`, `signed_out`,
+  `auth_expired`, `approval_pending`, `unsupported_version`), a kind (transient: rein keeps trying;
+  blocked: the person must act) and the hop where it stopped (device → relay → host). It is a pure
+  function of the client snapshot, `navigator.onLine` and what rein-connect last said (presence,
+  whether it answered, sign-in, a pending approval). Close code 1012 or `relay_restarting` is a
+  quiet transient restart (contract with ADR-089); 4402 and a daemon's `unsupported` hello are
+  blocked; the secure transport's typed relay failures (`relaySignedOut`, `relayHostOffline`,
+  `relayUnreachable`, or their `reason` param, ADR-091) map to their reasons.
+- **What the person sees.** The desktop banner (now on every screen, not only on settings-type
+  pages; beside the thread list a stopped connection stays with the sidebar's own notice) and the
+  phone's line under Inbox show one headline per reason, at most one action (Retry now, Sign in,
+  Open settings), and a Details disclosure with steps, the hops and copyable facts. A transient
+  problem shows only after the link has been down for a second (four for a relay restart); a
+  blocked one, a device with no network, or a client that stopped retrying shows at once. Cached
+  content stays on screen.
+- **Recovery.** First retry after about 250 ms, then the existing jittered backoff; a connection
+  that drops within 30 s of its hello keeps its backoff. Focus, visibility, `online` and the phone
+  app's resume reset the backoff and retry at once, and on a socket that still looks open send a
+  cheap `list_hosts` with a 3 s deadline. Idle liveness: nothing received for 10 s → probe; nothing
+  at all for 15 s → replace the connection. Before replacing anything the client calls the
+  transport's optional `redialNow()` (ADR-091) and gives it one more 3 s probe, because tearing the
+  transport down throws away its resume grace; while the transport reports `degraded` the client
+  shows Reconnecting and does not tear it down at all. A liveness check that fires far later than
+  planned means the device slept, so it probes instead of dropping.
+- **Presence.** The secure transport forwards relay `presence` events to a small registry
+  (`relayPresence.ts`, the only edit to `secure.ts`); the remote store applies them to its machine
+  rows at once, reads `last_seen_at` (ADR-089) or the older `last_seen` for "offline since", and
+  polls every 60 s instead of 30 s as a fallback. While a rein-connect computer is unreachable the
+  banner asks for a fresh read every 15 s, and a computer reported back online wakes the client.
+- **Mobile.** The shell's Tauri `WindowEvent::Resumed` (Android `onResume`, iOS
+  `applicationWillEnterForeground`) dispatches `rein-app-resumed` into the webview, which the
+  client treats as a network wake. A DOM event keeps the UI free of the Tauri JS package.
+
+**Evidence rules** (council review).
+
+- *Any frame proves the link.* A probe whose own answer is late never closes a session that
+  received anything after the probe went out, and a probe deadline that elapsed while the device
+  slept is asked again, never judged.
+- *Current evidence beats cached presence.* A typed relay failure the transport reports now, or a
+  machine read rein-connect did not answer, is `relay_unavailable` whatever an earlier presence
+  said; presence counts only while its source still answers, and a hop with only stale evidence
+  shows as "not checked". Presence pushes take part in the same freshness ordering as machine
+  reads: a read that started before a push has the push laid back over its rows, and a push moves
+  `last_seen_at` as well as `last_seen`.
+- *A relay restart is not a failure.* A 1012 / `relay_restarting` / `relayRestarting` close
+  retries after 0–3 s of jitter without growing the backoff; a transport that stays `degraded`
+  with detail `relay_restarting` is shown as the quiet restart and never torn down for it
+  (contract with ADR-091: secure.ts closes with `finishClose(1012, "relay_restarting",
+  { kind: "relayRestarting" })` when no path is left).
+- *Retrying cannot fix a sign-out.* A close with `relaySignedOut` (or `reason: signed_out`) and no
+  other path stops automatic retries (wakes included) until the remote store reports a sign-in
+  (`rein-credentials-changed`) or the person presses Retry.
+- *A manual Retry keeps the reason.* The last error and `downSince` stand until a hello succeeds,
+  so the banner keeps saying what is wrong ("retrying") during the attempt; only a connect with
+  nothing down yet counts as a first connect.
+- *Said once.* Beside the thread list the sidebar's notice speaks for a connection the client
+  stopped retrying for a reason retrying could fix; a blocked reason always shows in the banner
+  with its action and Details, and the sidebar's notice stands down for it.
+- A failed hello closes its socket through the normal close path, so a Retry after an
+  `unsupported` hello opens a new socket and a hello timeout schedules a reconnect.
+- A Network Information API `change` (a Wi-Fi to cellular handoff that fires no `online`) is the
+  same wake as `online`.
+- *The newest evidence wins* (council round 2). Every close replaces the recorded reason with its
+  typed one; a close that only says the link went (`allPathsClosed`, `noSecurePath`, `noAnswer`,
+  …) keeps a more specific reason the same socket reported. Events from a socket that was already
+  replaced, and an older socket's failed hello, never overwrite what the current one says. A
+  degraded transport's detail is replaced or cleared on every status change and close, and counts
+  only while the status is degraded; liveness schedules nothing while degraded and restarts when
+  the transport reports online.
+- *An expired session is not a failure.* A `sessionExpired` close (ADR-091: the computer dropped a
+  session the app had opened) dials a fresh session at once, without backoff or a counted attempt;
+  a second expiry within 5 s of the last is treated as a loop and takes the normal backoff.
+- *Latency stays current.* The idle probe stays for liveness; while online, a 15 s refresh
+  measures latency on a busy link unless the transport reports its own `rtt_ms`.
+- *Saved threads say so.* While `AppState.savedData` (ADR-094) is set and the connection is not
+  online, the banner and the phone line say "Showing saved threads from 13:58", alone or after a
+  problem's headline, replacing the last-sync wording. The field is read defensively. Only where
+  threads are on screen: the banner above Settings, Usage or Pull requests leaves threads out.
+
+**Consequences.** The banner can blame the wrong hop when rein-connect has not been asked yet; it
+then says "Can't reach atlas" with the relay hop marked "not checked" rather than guessing. An
+idle connection costs one small request every 10 s (the 15 s latency ping it replaces cost about
+the same). The status words live in `shell:connection.*` in all four languages.
+
+Rejected: a separate "diagnose" request to rein-connect before showing anything (slower, and a
+second network dependency while the network is the likely problem); showing "Reconnecting" for
+every drop at once (flicker on every relay hop switch); tearing the transport down on the first
+silent probe (loses the 120 s resume grace and forces a full replay).
+
 ## ADR-093: A message is idempotent by a client message id; the client keeps an outbox
 
 **Status:** Accepted
@@ -5589,3 +5797,148 @@ or live events into saved logs (a log saved before the cursor would get a hole);
 cursor the daemon did not accept; holding the append lock while streaming with a smaller cap (any
 slow client still stalls appends); a server-side snapshot response carrying the threads (the
 existing list and `GetThread` paging already bound it).
+
+
+## ADR-095: Desktop updates install silently, and any rein can update other machines
+
+**Status:** Accepted
+
+Two problems, one feature. On Windows every desktop update showed the stock NSIS installer window,
+because the updater ran in `passive` mode (`/P`). And a person with rein on several machines had
+to visit each one to update it, where T3 Code's "Update everything" does it from one place.
+
+**Silent NSIS installs.** The updater plugin takes its Windows install mode from its config only,
+and reads it once when it is built. So the shell writes `plugins.updater.windows.installMode` into
+the context's config before the plugin exists, from the bundle the running build was installed
+with (`tauri::utils::platform::bundle_type()`): `quiet` for NSIS (`/S /UPDATE /R /ARGS`), which is
+per-user, so the installer runs with no window and `/R` relaunches rein from `.onInstSuccess`, as
+T3 Code's `quitAndInstall({ isSilent: true, isForceRunAfter: true })` does; `passive` for MSI and
+anything unknown, because an MSI is per-machine and `msiexec /quiet` started from an unelevated app
+cannot raise the UAC prompt. Each install type downloads its own entry of `latest.json`, so the
+mode always matches the file. Under `/S` Tauri's template kills a running rein without a message
+box and skips every page, and rein's hooks show none; the ADR-043 handoff (stop the daemon, verify
+`reind.exe` unlocked, the install record) is unchanged. Neither `tauri.conf.json` nor the release
+overlay names a mode any more.
+
+**What a daemon says.** `Hello` carries `self_update`: the method (`daemon`, `desktop` or `none`),
+why not when `none` (`dev_build`, `no_service`, `service_no_restart`, `desktop_not_attached`),
+whether this connection holds the admin scope, whether an update runs, and a version that did not
+apply. Every field defaults, so an older daemon reads as "update it on that machine".
+
+- `daemon`: a standalone `reind` built with the signing key whose service started it and starts
+  it again after it exits with 75. Linux reads the effective policy, drop-ins included, from
+  `systemctl --user show` (`MainPID`, `Restart`, `RestartPreventExitStatus`,
+  `RestartForceExitStatus`, `SuccessExitStatus`): this process must be the unit's main process; 75
+  in `RestartPreventExitStatus=` never restarts and in `RestartForceExitStatus=` always does;
+  otherwise `always` restarts, `on-failure` unless `SuccessExitStatus=` makes 75 clean, and
+  `on-success` only when it does. macOS checks that `XPC_SERVICE_NAME` is the launch agent's label
+  and that its `KeepAlive` restarts on a failure exit, as the loaded job has it (`launchctl print
+  gui/<uid>/<label>`: a `keepalive` property, or `successful exit => 0` among its semaphores), not
+  the plist on disk, which takes effect only when the job is loaded again; the plist is read only
+  when launchctl cannot say. Windows checks
+  `REIN_SERVICE_LAUNCHER=restart-loop`, set by the task's
+  launcher, which now runs the daemon in a loop while it exits with code 75. A task registered
+  before this launcher reports `service_no_restart` until `reind service install` (or the next
+  `reind update`) rewrites it. A daemon started by hand reports `no_service`: nothing would bring
+  it back.
+- `desktop`: the bundled sidecar of a desktop app that holds its control channel (below). A
+  daemon the app did not start has no channel and reports `desktop_not_attached` once it was told
+  to expect one, `no_service` otherwise.
+
+**The control channel.** Like T3 Code's control fd, the shell starts `reind serve` with
+`REIN_DESKTOP_CONTROL=stdio` and keeps the child's pipes: the daemon reads one JSON object per
+line on stdin (`hello` with whether the app can update itself and any version that did not apply,
+then `report`s), and writes requests on stdout behind a record-separator prefix
+(`\u001erein-control {"type":"prepare",...}`) that no log line starts with. Only the process that
+started the daemon can write its stdin or read its stdout, so nothing else on the machine can drive
+the app's updater. The daemon offers `desktop` only after the app's hello and stops at EOF. The
+variables are read once at startup and removed, so harnesses do not inherit them. Stdin is read on
+a plain thread of its own, outside Tokio's blocking pool: the app keeps the pipe open while it
+waits for the daemon to exit after SIGTERM, and a runtime waits for its pool's threads when it
+shuts down, so a pool thread blocked on that read would hold the graceful exit. The shell handles
+the daemon's lines in the order they come: each is admitted before the next is read, and only a
+preparation's download or a commit's install runs on a task of its own. The daemon writes
+`prepare` from the request's task and `cancel` from the cancel request, so a `cancel` can still
+arrive first; the shell remembers the last 32 such ids and drops a `prepare` that names one, as
+T3 Code's `cancelledBeforeStart` does. The shell and the
+daemon each define the messages (the shell is outside the workspace) and test the same lines.
+
+**Two phases, as T3 Code.** `PrepareHostUpdate {request_id}` (admin scope) is answered with
+`HostUpdate {refused}` and followed by `HostUpdateEvent` frames on the `hosts` topic: `checking`,
+`downloading {percent}`, then `ready_to_install {target_version}`, `up_to_date` or `failed`. A
+standalone daemon reads the latest release, downloads the archive and the signed `SHA256SUMS` and
+verifies both against the compiled key as `reind update` does, and keeps the binary in memory; the
+desktop app runs a port of T3 Code's `remoteUpdateFlow` over its own updater (re-check a stale
+up-to-date or error state, at most two checks and three downloads, wait on a running check or
+download, ready once the download is installable). `CommitHostUpdate {request_id,
+stop_running_turns}` installs only the preparation it names, within five minutes; a stale,
+replaced, cancelled or unknown one is refused (`not_prepared`), and running turns refuse it unless
+the person agreed to stop them. A commit either finishes or never starts: the standalone daemon
+first asks its service again whether it still restarts it (a drop-in or a reinstall may have
+changed that since startup), takes the installation lock and brings the Windows task up to date,
+all within two minutes, and changes nothing if any of it fails or runs out of time. Only then does
+it record `{fromVersion, targetVersion}` and replace its binary like `reind update`; that part runs
+to the end on its own thread whether or not anyone still waits, and only a successful replace
+reports `restarting` and asks the daemon to shut down and exit with 75 so its service starts the
+new binary. The machine stays `busy` until then. The desktop app installs exactly the prepared
+download (the version the person agreed to; unlike its own **Restart to update** it does not
+re-check the feed and swap in a newer release) through the ADR-043 reservation and handoff, and
+relaunches. `CancelHostUpdate` drops a preparation that was not committed. One update per machine
+at a time (`busy`), and a new preparation replaces one nobody committed.
+
+**Proofs and refusals.** A commit's success is never reported by the machine that is about to
+stop: the client proves it by the machine dropping and answering again on exactly the prepared
+version (four minutes); a machine that comes back on any other version, its old one or one
+installed some other way meanwhile, did not take this update. A version that did
+not apply on that machine (the desktop app's install record, or the daemon's own
+`host-update.json`) is not installed again from elsewhere, only after that request's own check
+still offers it (T3 Code's `offersNotAppliedVersion`); someone retries it there. Every wait on the
+app is bounded: no first report within 30 seconds, no terminal stage within twenty minutes, or no
+install result within two minutes fails the request (`app_unresponsive`), so an app that never
+answers cannot hang it.
+
+**The client.** The hosts list reads each machine's version and capability from its hello: the
+machine in use from the app's own handshake, any other through a short-lived encrypted client over
+the same transport and relay a switch would use. A machine's probe is kept for a minute while its
+connection (daemon device and addresses) stays the same; a machine that comes online or changes
+connection is probed at once, a manual refresh asks them all again, and a probe that fails keeps
+the last version beside "offline". A machine behind this app (or the newest release the app knows
+of) offers **Update**, or says why not, with T3 Code's skip reasons (offline, turned off, no
+permission, already updating, update on that machine, reinstall its service, development build,
+and "did not apply there" when the version it would get is the one that did not apply). A finished
+update says so beside the version for a few seconds and never hides a later **Update**. A failed
+one offers **Retry** only where **Update** would be offered now (still behind, no skip reason);
+otherwise, say it came back newer or lost the admin scope, the failure stays until dismissed.
+
+Every update runs on a client of its own, the machine in use included, which follows the machine
+through its restart and closes when the run ends: switching machines meanwhile neither stops it
+nor hands it another machine's handshake. Probes and updates keep their resume tickets apart from
+the app's own session to the same machine, under `rein.secure.session.<machineId>.probe` and
+`rein.secure.session.<machineId>.update` beside `rein.secure.session.<machineId>`. All three go
+together: when connect revokes this device and its identity is replaced, and when the person signs
+out or deletes the account. (A direct pairing's ticket, the bare `rein.secure.session`, has no side
+sessions: they are opened only to machines on the account.) This desktop app's own machine is the one its loopback
+daemon names (asked over the socket and token the shell gave the page, whatever machine is on
+screen); it is never a target from here, because its update is this app's update. Until that
+daemon has answered in this page, the desktop app updates no machine at all: every row says "not
+checked yet" and Update all has no targets, because any machine on the list might be its own. No
+id saved on an earlier launch, and no handshake over a saved remote, stands in for the answer.
+
+**Update all** (in the Machines heading and Settings → About) updates every other machine at once
+and this app's own downloaded update last, because it restarts the app. While it runs, this app's
+own **Restart to update** (the sidebar pill, About, the toast) is held: the buttons are disabled
+and say the other machines go first, and an open restart question closes, so no click restarts
+the app while other machines are still preparing. Consent is per machine:
+one question names the machines with running turns, and only those are told to stop them. A
+machine whose turns started after that refuses the commit, keeps its preparation and is asked
+about on its own. A "no" (or a dismissed question) cancels the whole Update all: every preparation
+not yet committed is cancelled on its machine (`CancelHostUpdate`) and this app does not restart.
+The phone updates computers too; it is itself updated by its store. `rein-connect` forwards the
+frames unchanged, as it forwards every encrypted frame.
+
+Rejected: restarting a standalone daemon with `systemctl restart`/`schtasks /End` from inside it,
+which ends the caller's own process tree halfway; a separate updater process per platform, which
+the service managers already are; trusting the daemon's "installed" frame as success; letting any
+local process drive the app's updater through a loopback socket or an environment secret instead
+of the pipes only the parent holds; choosing the install mode in the release config, where one file
+serves both installers.

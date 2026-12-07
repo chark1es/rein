@@ -148,6 +148,7 @@
     "notesTitle": "rein {{version}} 的新内容",
     "toastBody": "准备好后重启即可更新。",
     "toastAction": "重启",
+    "othersFirst": "正在先更新其他机器",
     "confirmTitle": "重启以更新？",
     "confirmBody_other": "有 {{count, number}} 个线程正在运行。重启会停止它们的轮次，rein 将以 {{version}} 重新启动。",
     "confirmBodyUnknown": "这台电脑上正在运行的智能体将会停止，rein 将以 {{version}} 重新启动。",
@@ -258,6 +259,26 @@
       "message": "没有可通往守护进程的安全路径。",
       "hint": "客户端会自动重新连接。如果反复出现，请检查这台机器的网络。"
     },
+    "relaySignedOut": {
+      "message": "这台设备已退出 rein-connect。",
+      "hint": "请重新登录，以便通过中继连接这台机器。"
+    },
+    "relayHostOffline": {
+      "message": "这台机器的守护进程没有连接到 rein-connect。",
+      "hint": "这台电脑可能处于睡眠或离线状态。它恢复后 rein 会自动重新连接。"
+    },
+    "relayUnreachable": {
+      "message": "无法连接到 rein-connect。",
+      "hint": "请检查这台设备的网络连接。rein 会持续重试。"
+    },
+    "relayRestarting": {
+      "message": "rein-connect 正在重启。",
+      "hint": "rein 会在几秒内重新连接。"
+    },
+    "sessionExpired": {
+      "message": "这台电脑上的会话已不存在。",
+      "hint": "rein 会立即开始一个新会话。"
+    },
     "notPaired": {
       "message": "此浏览器尚未与守护进程配对。",
       "hint": "扫描守护进程的配对码，然后重新打开应用。"
@@ -325,6 +346,10 @@
     "memoryUnsupported": {
       "message": "此守护进程没有记忆功能。",
       "hint": "请更新该机器上的 rein，以使用跨代理共享的记忆。"
+    },
+    "unsupportedVersion": {
+      "message": "此应用与守护进程没有共同的协议版本。",
+      "hint": "请在两端都更新 rein，然后重新连接。"
     }
   },
   "notifications": {
@@ -363,5 +388,80 @@
     "detail": "示例数据仅在本设备上，不会发送到任何地方。",
     "exit": "退出演示",
     "unavailable": "演示模式下不可用。"
+  },
+  "connection": {
+    "headline": {
+      "network": "此设备已离线",
+      "relayUnavailable": "无法连接 rein-connect",
+      "relayRestarting": "正在重新连接 {{name}}",
+      "relayRestartingUnnamed": "正在重新连接你的电脑",
+      "hostOffline": "{{name}} 已离线",
+      "hostOfflineUnnamed": "你的电脑已离线",
+      "hostUnreachable": "无法连接 {{name}}",
+      "hostUnreachableUnnamed": "无法连接你的电脑",
+      "hostDisabled": "{{name}} 已停用",
+      "hostDisabledUnnamed": "你的电脑已停用",
+      "signedOut": "重新登录以连接 {{name}}",
+      "signedOutUnnamed": "重新登录以连接你的电脑",
+      "authExpired": "{{name}} 不再接受此设备",
+      "authExpiredUnnamed": "你的电脑不再接受此设备",
+      "approvalPending": "等待 {{name}} 允许此设备",
+      "approvalPendingUnnamed": "等待你的电脑允许此设备",
+      "unsupportedVersion": "{{name}} 运行的 rein 版本此应用无法使用",
+      "unsupportedVersionUnnamed": "你的电脑运行的 rein 版本此应用无法使用"
+    },
+    "offlineSince": "自 {{time}} 起",
+    "savedThreads": "正在显示已保存的对话",
+    "savedThreadsAt": "正在显示 {{time}} 的对话",
+    "savedFrom": "正在显示 {{time}} 保存的对话",
+    "savedFromLine": "正在显示 {{time}} 保存的对话",
+    "retrying": "正在重试",
+    "lineBreak": "，",
+    "actions": {
+      "retry": "立即重试",
+      "signIn": "登录",
+      "settings": "打开设置"
+    },
+    "details": "详情",
+    "hideDetails": "隐藏详情",
+    "detailsLabel": "连接详情",
+    "copy": "复制详情",
+    "copied": "已复制",
+    "hops": {
+      "label": "路径",
+      "device": "此设备",
+      "relay": "rein-connect",
+      "ok": "已连通",
+      "failed": "在此中断",
+      "unchecked": "未检查"
+    },
+    "facts": {
+      "reason": "原因",
+      "lastError": "最近的错误",
+      "attempts": "尝试次数",
+      "nextRetry": "下次重试",
+      "downSince": "中断时间",
+      "route": "路由",
+      "routeRelay": "rein-connect",
+      "routeDirect": "直连",
+      "appVersion": "应用版本"
+    },
+    "steps": {
+      "network1": "将此设备连接到 Wi-Fi 或移动数据。rein 会自动重新连接。",
+      "relayUnavailable1": "检查此设备的网络连接。",
+      "relayUnavailable2": "VPN、防火墙或内容拦截器可能阻止此设备连接 rein-connect。",
+      "relayUnavailable3": "如果 rein-connect 本身不可用，rein 会在它恢复后重新连接。",
+      "relayRestarting1": "rein-connect 正在重启。rein 会在几秒内自动重新连接。",
+      "hostOffline1": "确认 {{name}} 已唤醒并已联网。",
+      "hostOffline2": "确认 {{name}} 上的 rein 正在运行。运行后 rein 会立即重新连接。",
+      "hostUnreachable1": "确认 {{name}} 已唤醒，且其上的 rein 正在运行。",
+      "hostUnreachable2": "如果反复出现，请检查此设备与 {{name}} 之间的网络。",
+      "hostDisabled1": "在 设置 → 主机与设备 中重新启用 {{name}}。",
+      "signedOut1": "在此设备上重新登录 rein-connect。你的对话不受影响。",
+      "authExpired1": "在 设置 → 主机与设备 中将此设备与 {{name}} 重新配对。",
+      "approvalPending1": "在 {{name}} 上显示验证码核对的地方批准此设备。",
+      "unsupportedVersion1": "更新 {{name}} 和此设备上的 rein，使两者版本一致。"
+    },
+    "yourComputer": "你的电脑"
   }
 }

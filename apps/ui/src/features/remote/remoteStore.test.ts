@@ -24,7 +24,13 @@ vi.mock("@/lib/store/appStore", () => ({
 
 import type { MachineSummary, PairingInfo } from "@/gen";
 import { setLocalePreference } from "@/lib/i18n";
-import { clearActiveRemote } from "./active";
+import {
+  clearActiveRemote,
+  onActiveRemoteChange,
+  pathsFor,
+  readActiveRemote,
+  writeActiveRemote,
+} from "./active";
 import { remoteErrorText } from "./remoteError";
 import {
   activateMachine,
@@ -37,6 +43,7 @@ import {
   pairMachine,
   pickMachine,
   refresh,
+  refreshActiveAddresses,
   rejectPairingSas,
   remoteStore,
   setAsideCodeCheck,
@@ -1136,5 +1143,63 @@ describe("a pairing link that does not decode", () => {
     expect(getRemoteState().error).toEqual({ kind: "notPairingLink" });
     const { pendingPairing } = await import("./remoteStore");
     expect(pendingPairing()?.raw).not.toBe(truncated);
+  });
+});
+
+describe("the machine in use after a machine-list refresh", () => {
+  function memoryStorage(): Storage {
+    const map = new Map<string, string>();
+    return {
+      get length() {
+        return map.size;
+      },
+      clear: () => map.clear(),
+      getItem: (key) => map.get(key) ?? null,
+      key: (index) => [...map.keys()][index] ?? null,
+      removeItem: (key) => {
+        map.delete(key);
+      },
+      setItem: (key, value) => {
+        map.set(key, value);
+      },
+    };
+  }
+
+  it("takes the newly advertised addresses, so the next re-dial dials them", () => {
+    vi.stubGlobal("window", { localStorage: memoryStorage() });
+    try {
+      writeActiveRemote({
+        connectUrl: "https://connect.example",
+        machineId: "mac_1",
+        machineName: "atlas",
+        daemonNoiseKey: "ab".repeat(32),
+        addresses: ["192.168.1.20:47810", "relay:https://connect.example"],
+        online: true,
+        relay: true,
+      });
+      const writes: unknown[] = [];
+      const stop = onActiveRemoteChange((active) => writes.push(active));
+      const listed = (addresses: string[]) =>
+        [
+          { id: "mac_2", addresses: ["10.0.0.9:47810"] },
+          { id: "mac_1", addresses },
+        ] as unknown as MachineSummary[];
+
+      // Unchanged addresses write nothing.
+      refreshActiveAddresses(listed(["192.168.1.20:47810", "relay:https://connect.example"]));
+      expect(writes).toHaveLength(0);
+
+      refreshActiveAddresses(listed(["192.168.1.77:47810", "relay:https://connect.example"]));
+      stop();
+      expect(writes).toHaveLength(1);
+      const active = readActiveRemote();
+      expect(active?.addresses).toEqual(["192.168.1.77:47810", "relay:https://connect.example"]);
+      expect(active?.daemonNoiseKey).toBe("ab".repeat(32));
+      expect(pathsFor(active as NonNullable<typeof active>)[0]?.endpoint).toBe(
+        "ws://192.168.1.77:47810/secure",
+      );
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

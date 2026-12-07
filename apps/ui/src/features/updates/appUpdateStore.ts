@@ -28,6 +28,11 @@ export type AppUpdateView = {
    * local daemon reported them; `null` when it could not say.
    */
   runningCount: number | null;
+  /**
+   * "Update all" is updating other machines: this app's own restart waits
+   * for it, because it would end the batch halfway (ADR-095).
+   */
+  restartHeld: boolean;
 };
 
 const initialView: AppUpdateView = {
@@ -36,6 +41,7 @@ const initialView: AppUpdateView = {
   pending: null,
   confirming: false,
   runningCount: null,
+  restartHeld: false,
 };
 
 type Listener = () => void;
@@ -47,6 +53,8 @@ let started = false;
 let announced: string | null = null;
 /** A restart click is asking the local daemon what is running. */
 let checkingRestart = false;
+/** Holds on this app's restart; it may restart when none is left. */
+let holds = 0;
 const listeners = new Set<Listener>();
 
 function patch(next: Partial<AppUpdateView>): void {
@@ -134,6 +142,7 @@ async function run(
   call: (active: AppUpdateBridge) => Promise<AppUpdateState>,
 ): Promise<void> {
   if (!bridge || view.pending) return;
+  if (action === "install" && view.restartHeld) return;
   patch({ pending: action });
   try {
     applyUpdateState(await call(bridge));
@@ -220,7 +229,7 @@ export async function localRunningTurnCount(): Promise<number | null> {
  * it. When that cannot be known, it asks too.
  */
 export async function requestAppRestart(): Promise<void> {
-  if (!bridge || view.pending || checkingRestart) return;
+  if (!bridge || view.pending || checkingRestart || view.restartHeld) return;
   checkingRestart = true;
   let count: number | null;
   try {
@@ -228,7 +237,7 @@ export async function requestAppRestart(): Promise<void> {
   } finally {
     checkingRestart = false;
   }
-  if (!bridge || view.pending) return;
+  if (!bridge || view.pending || view.restartHeld) return;
   if (count !== 0) {
     patch({ confirming: true, runningCount: count });
     return;
@@ -237,7 +246,25 @@ export async function requestAppRestart(): Promise<void> {
 }
 
 export function setRestartConfirming(open: boolean): void {
-  patch({ confirming: open });
+  patch({ confirming: open && !view.restartHeld });
+}
+
+/**
+ * Holds this app's restart until the returned release is called: "Restart
+ * to update" (the pill, About, the toast) does nothing meanwhile, and an
+ * open restart question closes. "Update all" holds it while other machines
+ * update, so this app restarts last whoever clicks what.
+ */
+export function holdAppRestart(): () => void {
+  holds += 1;
+  patch({ restartHeld: true, confirming: false });
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    holds -= 1;
+    if (holds === 0) patch({ restartHeld: false });
+  };
 }
 
 export async function setAutoCheck(enabled: boolean): Promise<void> {
@@ -267,5 +294,6 @@ export function resetAppUpdateStoreForTests(): void {
   started = false;
   announced = null;
   checkingRestart = false;
+  holds = 0;
   for (const listener of listeners) listener();
 }

@@ -54,15 +54,21 @@ describe("the phone home with no computer (ADR-083)", () => {
           name: "atlas",
         } as ReturnType<typeof getState>["hosts"][string],
       },
-      connection: { ...getState().connection, status: "degraded", attempt: 2 },
+      // Down for a while: past the one-second grace (ADR-092).
+      connection: {
+        ...getState().connection,
+        status: "degraded",
+        attempt: 2,
+        downSince: Date.now() - 5_000,
+      },
       ui: { ...getState().ui, route: { kind: "inbox" } },
     });
     render(<PhoneInbox />);
-    expect(screen.getByRole("status").textContent).toBe("Reconnecting to atlas");
+    expect(screen.getByRole("status").textContent).toBe("Can't reach atlas, retrying");
     expect(screen.queryByRole("heading", { name: "No computer connected" })).toBeNull();
   });
 
-  it("offers Reconnect once the client stopped retrying", () => {
+  it("offers Retry now once the client stopped retrying", () => {
     store.setState({
       ...getState(),
       noComputer: false,
@@ -71,7 +77,32 @@ describe("the phone home with no computer (ADR-083)", () => {
       ui: { ...getState().ui, route: { kind: "inbox" } },
     });
     render(<PhoneInbox />);
-    expect(screen.getByRole("status").textContent).toContain("Can't reach your computer");
-    expect(screen.getByRole("button", { name: "Reconnect" })).toBeTruthy();
+    expect(screen.getByRole("status").textContent).toBe("Can't reach your computer");
+    expect(screen.getByRole("button", { name: "Retry now" })).toBeTruthy();
+  });
+
+  it("says the saved threads on screen are from the cache while it connects", () => {
+    store.setState({
+      ...getState(),
+      noComputer: false,
+      loadingThreads: false,
+      localHostId: "host_atlas",
+      hosts: {
+        host_atlas: {
+          host_id: "host_atlas",
+          name: "atlas",
+        } as ReturnType<typeof getState>["hosts"][string],
+      },
+      connection: { ...getState().connection, status: "connecting", attempt: 0, downSince: null },
+      ui: { ...getState().ui, route: { kind: "inbox" } },
+      // P6's field (ADR-094); absent from stores that predate it.
+      ...({
+        savedData: { savedAt: new Date(2026, 11, 6, 13, 58).getTime(), hostKey: "h" },
+      } as object),
+    });
+    render(<PhoneInbox />);
+    expect(screen.getByRole("status").textContent).toBe(
+      "Connecting to atlas, showing saved threads from 13:58",
+    );
   });
 });

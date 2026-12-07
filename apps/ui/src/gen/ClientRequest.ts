@@ -1836,7 +1836,23 @@ agent_id?: string, } | { "type": "update_harness",
 /**
  * Harness to update.
  */
-harness: HarnessKind, } | { "type": "list_acp_agents" } | { "type": "get_acp_agent", 
+harness: HarnessKind, } | { "type": "prepare_host_update", 
+/**
+ * Chosen by the client; every progress frame carries it.
+ */
+request_id: string, } | { "type": "commit_host_update", 
+/**
+ * The id of the preparation.
+ */
+request_id: string, 
+/**
+ * The person agreed to stop running turns on that machine.
+ */
+stop_running_turns: boolean, } | { "type": "cancel_host_update", 
+/**
+ * The id of the preparation.
+ */
+request_id: string, } | { "type": "list_acp_agents" } | { "type": "get_acp_agent", 
 /**
  * Instance id to read.
  */

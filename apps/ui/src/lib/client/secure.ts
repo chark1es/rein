@@ -15,6 +15,7 @@ import {
 
 import { forgetSavedTarget } from "@/lib/store/cache/instance";
 import { type ClientErrorSource, clientProto, clientSource, ReinRequestError } from "./errors";
+import { emitRelayPresence } from "./relayPresence";
 import type { Transport, TransportContext, TransportFactory, TransportHandlers } from "./types";
 import { loadTransportWasm } from "./wasm";
 
@@ -49,6 +50,57 @@ const TICK_MS = 50;
  * session never reports offline, so `ReinClient` never reconnects.
  */
 const OPEN_TIMEOUT_MS = 8_000;
+
+/**
+ * The engine's close reason when the daemon refused the resume ticket because
+ * the session is gone (`rein_transport::engine::SESSION_EXPIRED_REASON`). The
+ * transport then starts a fresh session at once instead of backing off.
+ */
+const SESSION_EXPIRED_REASON = "session expired";
+
+/**
+ * Engine close reasons that refuse the presented ticket for good
+ * (`RejectReason::Revoked`, `RejectReason::Unsupported`).
+ */
+const TICKET_REFUSED_REASONS = new Set(["device was revoked", "unsupported transport version"]);
+
+/**
+ * Relay error codes that mean the machine's daemon is not connected. They end
+ * the relay path at once (with or without a `conn_id`: an older relay omits
+ * it) instead of letting it wait out the handshake deadline.
+ */
+const HOST_OFFLINE_CODES = new Set(["peer_offline", "daemon_offline", "daemon_missing"]);
+
+/**
+ * WebSocket close code with which a restarting relay closes its sockets
+ * ("service restart", reason `relay_restarting`, ADR-089): reconnect soon
+ * with 0–3 s of jitter, and do not count it as a failure.
+ */
+export const RELAY_RESTART_CODE = 1012;
+
+/** Close reason and status detail for a restarting relay. */
+export const RELAY_RESTARTING = "relay_restarting";
+
+/**
+ * Why minting a relay URL failed, so a transport with no other path can say
+ * so instead of "no route".
+ *
+ * - `signed_out`: this device has no rein-connect session, or it was revoked
+ *   or expired beyond refresh. Only signing in again helps.
+ * - `network`: rein-connect could not be reached to refresh the token.
+ */
+export type RelayMintFailure = "signed_out" | "network";
+
+/** A relay URL could not be minted; `reason` says why. */
+export class RelayMintError extends Error {
+  constructor(
+    readonly reason: RelayMintFailure,
+    message?: string,
+  ) {
+    super(message ?? reason);
+    this.name = "RelayMintError";
+  }
+}
 
 type PairingPin = {
   endpoint: string;
@@ -88,6 +140,18 @@ export type RemoteTransportConfig = {
   machineId: string;
   /** Storage key for the resume ticket, so machines do not share tickets. */
   sessionKey?: string;
+  /**
+   * The machine's latest candidate paths. Read on every re-dial, so an
+   * address the daemon republished (a new DHCP lease, Wi-Fi to Ethernet)
+   * replaces a stale one without tearing the session down.
+   */
+  latestPaths?: (() => PathConfig[] | null) | null;
+  /**
+   * Calls the listener whenever the machine's advertised candidates may have
+   * changed (a machine-list refresh). Returns the unsubscribe. The running
+   * session then adds new paths and withdraws stale ones.
+   */
+  watchPaths?: ((listener: () => void) => () => void) | null;
 };
 
 export type SecureTransportOptions = {
@@ -99,7 +163,8 @@ export type SecureTransportOptions = {
   remote?: RemoteTransportConfig | null;
   /**
    * Mints an authenticated `wss://.../relay` URL. Called before every attempt
-   * so an expired access token never becomes a dead transport.
+   * and every relay re-dial, so an expired access token never becomes a dead
+   * transport. Throws {@link RelayMintError} to say why it could not.
    */
   mintRelayUrl?: (() => Promise<string | null>) | null;
   /**
@@ -235,18 +300,55 @@ export class SecureTransport implements Transport {
   private handlers: TransportHandlers | null = null;
   private wasm: WasmSecureTransport | null = null;
   private sockets: Array<WebSocket | null> = [];
+  /**
+   * The identity of each path's current socket (0: none). Identities come
+   * from one counter for the life of this transport, so an event from a
+   * socket a re-dial or fresh restart replaced is always recognised as stale.
+   */
+  private socketIds: number[] = [];
+  private socketSerial = 0;
+  /** Open timeouts, by socket identity. */
+  private openTimers = new Map<number, ReturnType<typeof setTimeout>>();
   private outbound: Array<Uint8Array[]> = [];
   private paths: PathConfig[] = [];
+  /** Paths the machine stopped advertising; their indexes stay retired. */
+  private retired = new Set<number>();
+  /** Paths whose socket is gone and that the engine has not re-dialed. */
+  private closedPaths = new Set<number>();
   private timer: ReturnType<typeof setInterval> | null = null;
   private sessionId: string | null = null;
   private established = false;
   private resumeAttempted = false;
   private notifiedClose = false;
   private closedByUs = false;
-  private closedSockets = 0;
   private openedOnce = false;
-  /** Relay session id for the single relay path, chosen once per transport. */
-  private relayConnId: string | null = null;
+  /** Set synchronously when the engine ends the session; see `onStatus`. */
+  private engineClosed = false;
+  /**
+   * The daemon refused the presented ticket for good (revoked, unsupported
+   * version). Only then is the ticket forgotten when the attempt ends; a
+   * dropped socket or a transport error leaves it for the next attempt.
+   */
+  private ticketRefused = false;
+  /** The next start ignores the stored ticket and begins a new session. */
+  private freshSession = false;
+  /** A refused resume restarted this transport once already. */
+  private restartedFresh = false;
+  /**
+   * Why each path could not be used, when it says more than "closed": the
+   * host is not on the relay, this device is signed out, rein-connect is
+   * unreachable. Cleared when that path's relay socket opens or a session is
+   * established; see `closeFailure` for which one is reported.
+   */
+  private pathFailures: Array<ClientErrorSource | null> = [];
+  /** The path carrying the session now, from the engine's status. */
+  private activeIndex: number | null = null;
+  /** The path that carried the session most recently. */
+  private lastActiveIndex: number | null = null;
+  private lastStatus: TransportStatus | null = null;
+  private stopWatching: (() => void) | null = null;
+  /** Relay connection id per path; a new one for every relay socket. */
+  private relayConnIds: Array<string | null> = [];
   /** Per-machine resume-ticket key; the local pairing uses the default. */
   private sessionKey: string = SESSION_KEY;
 
@@ -272,6 +374,22 @@ export class SecureTransport implements Transport {
     this.wasm.send(bytes, true, nowMs());
   }
 
+  /**
+   * Checks the session now: every live path is probed and must answer
+   * quickly, and every failed path is re-dialed without waiting for its
+   * backoff. For wake from sleep, an app returning to the foreground or the
+   * network coming back. The session (and `ReinClient`'s state) is kept; a
+   * fresh transport is only needed when this one closes.
+   */
+  redialNow(): void {
+    if (!this.wasm || this.notifiedClose || this.closedByUs) return;
+    try {
+      this.wasm.redial_now(nowMs());
+    } catch (error) {
+      this.reportFailure(error);
+    }
+  }
+
   close(): void {
     this.closedByUs = true;
     this.stopTimer();
@@ -280,10 +398,7 @@ export class SecureTransport implements Transport {
     } catch {
       // The core may already be closed; the sockets below still need closing.
     }
-    for (const socket of this.sockets) {
-      closeSocket(socket);
-    }
-    this.sockets = [];
+    this.dropSockets();
     this.wasm?.free();
     this.wasm = null;
   }
@@ -300,7 +415,7 @@ export class SecureTransport implements Transport {
       await loadTransportWasm();
       if (this.closedByUs) return;
 
-      if (this.options.remote && this.options.admit) {
+      if (this.options.remote && this.options.admit && !this.restartedFresh) {
         const admitted = await this.options.admit();
         if (this.closedByUs) return;
         if (!admitted) {
@@ -352,17 +467,25 @@ export class SecureTransport implements Transport {
       } catch {
         // Keep the id we asked for; status reporting is best-effort.
       }
-      this.persistSession({ sessionId: this.sessionId ?? resolved.sessionId });
+      // Keep the ticket this attempt presents: an attempt that ends before
+      // its Welcome (a relay restart, a dropped socket) must leave it for the
+      // next one. A refusal forgets it explicitly.
+      this.persistSession({
+        sessionId: this.sessionId ?? resolved.sessionId,
+        resumeToken: resolved.resumeToken ?? null,
+      });
       this.pinned = resolved.pin;
 
       wasm.on_packet((index: number, bytes: Uint8Array) => this.onPacket(index, bytes));
       wasm.on_frame((value: string | Uint8Array) => this.onFrame(value));
       wasm.on_status((json: string) => this.onStatus(json));
       wasm.on_ticket((token: string) => this.onTicket(token));
+      wasm.on_redial((index: number) => this.onRedial(index));
       wasm.on_closed((reason: string) => this.onEngineClosed(reason));
 
       this.openSockets();
       this.timer = setInterval(() => this.tick(), TICK_MS);
+      this.stopWatching = this.options.remote?.watchPaths?.(() => this.reconcilePaths()) ?? null;
     } catch (error) {
       this.reportFailure(error);
     }
@@ -370,15 +493,7 @@ export class SecureTransport implements Transport {
 
   private pinned: PairingPin | null = null;
 
-  private async resolveConfig(): Promise<{
-    identity: string;
-    daemonPublic: string;
-    psk: string | undefined;
-    sessionId: string;
-    resumeToken: string | undefined;
-    paths: PathConfig[];
-    pin: PairingPin | null;
-  } | null> {
+  private async resolveConfig(): Promise<ResolvedConfig | null> {
     if (this.options.remote) {
       return this.resolveRemote(this.options.remote);
     }
@@ -433,7 +548,7 @@ export class SecureTransport implements Transport {
       paths.push({ kind: "relay", endpoint: normalizeSecureUrl(relay) });
     }
 
-    const session = await readJson<StoredSession>(SESSION_KEY);
+    const session = this.freshSession ? null : await readJson<StoredSession>(SESSION_KEY);
     return {
       identity: await ensureDeviceIdentity(),
       daemonPublic: pin.daemonPublic,
@@ -448,39 +563,20 @@ export class SecureTransport implements Transport {
   /**
    * Resolves a connect-selected machine.
    *
-   * Relay endpoints are minted per attempt; a failed mint drops that path
-   * rather than poisoning the whole transport, so a reachable direct address
-   * still works when the relay is down.
+   * Nothing here waits on the network: a relay path keeps its label endpoint
+   * (what the status bar shows) and its authenticated URL is minted when the
+   * socket is dialed, so a reachable LAN path is never held up by a token
+   * refresh, and a failed mint only fails the relay path.
    */
-  private async resolveRemote(remote: RemoteTransportConfig): Promise<{
-    identity: string;
-    daemonPublic: string;
-    psk: string | undefined;
-    sessionId: string;
-    resumeToken: string | undefined;
-    paths: PathConfig[];
-    pin: PairingPin | null;
-  } | null> {
-    const paths: PathConfig[] = [];
-    for (const path of remote.paths) {
-      if (path.kind !== "relay" || !this.options.mintRelayUrl) {
-        paths.push(path);
-        continue;
-      }
-      try {
-        const endpoint = await this.options.mintRelayUrl();
-        if (endpoint) paths.push({ kind: "relay", endpoint });
-      } catch {
-        // No relay this attempt; a direct or tailnet path may still connect.
-      }
-    }
+  private async resolveRemote(remote: RemoteTransportConfig): Promise<ResolvedConfig | null> {
+    // The machine's current candidates, not the ones captured when this
+    // transport was built: a fresh restart may come long after.
+    const latest = remote.latestPaths?.() ?? null;
+    const paths = dedupePaths(latest && latest.length > 0 ? latest : remote.paths);
     if (paths.length === 0) return null;
 
     this.sessionKey = remote.sessionKey ?? SESSION_KEY;
-    const session = await readJson<StoredSession>(this.sessionKey);
-    if (paths.some((path) => path.kind === "relay")) {
-      this.relayConnId = randomHex(16);
-    }
+    const session = this.freshSession ? null : await readJson<StoredSession>(this.sessionKey);
     return {
       identity: await ensureDeviceIdentity(),
       daemonPublic: remote.daemonPublic,
@@ -496,93 +592,334 @@ export class SecureTransport implements Transport {
   // Socket plumbing
   // ---------------------------------------------------------------------
 
+  /**
+   * Opens every path at once. A relay path waits for its URL to be minted
+   * (which may refresh a token over the network); a direct or tailnet path
+   * never waits for that.
+   */
   private openSockets(): void {
-    this.closedSockets = 0;
+    this.closedPaths.clear();
     this.sockets = this.paths.map(() => null);
+    this.socketIds = this.paths.map(() => 0);
     this.outbound = this.paths.map(() => []);
+    this.relayConnIds = this.paths.map(() => null);
+    this.pathFailures = this.paths.map(() => null);
+    for (let index = 0; index < this.paths.length; index += 1) this.dial(index);
+  }
 
-    this.paths.forEach((path, index) => {
-      let socket: WebSocket;
-      try {
-        socket = new WebSocket(path.endpoint);
-      } catch (error) {
-        this.handlers?.onError(
-          error instanceof Error
-            ? { kind: "unreachable", params: { endpoint: path.endpoint } }
-            : { kind: "secureUrlRejected" },
-        );
-        this.socketClosed();
-        return;
+  /** The indexes of paths still in use (not withdrawn). */
+  private livePaths(): number[] {
+    return this.paths.map((_, index) => index).filter((index) => !this.retired.has(index));
+  }
+
+  /**
+   * Reserves a new socket identity for path `index`, retiring whatever socket
+   * it had. Identities are unique for the life of this transport, across
+   * re-dials and fresh restarts, so an event from any earlier socket can never
+   * be mistaken for one from the current socket.
+   */
+  private claimSocket(index: number): number {
+    this.retireSocket(index);
+    this.socketSerial += 1;
+    this.socketIds[index] = this.socketSerial;
+    this.closedPaths.delete(index);
+    this.outbound[index] = [];
+    return this.socketSerial;
+  }
+
+  /** Closes path `index`'s socket, if any, and forgets its identity. */
+  private retireSocket(index: number): void {
+    const id = this.socketIds[index] ?? 0;
+    if (id !== 0) this.clearOpenTimer(id);
+    this.socketIds[index] = 0;
+    closeSocket(this.sockets[index] ?? null);
+    this.sockets[index] = null;
+  }
+
+  /** Dials path `index` afresh: mints a relay URL first, if it is a relay. */
+  private dial(index: number): void {
+    const path = this.paths[index];
+    if (!path || this.retired.has(index)) return;
+    const id = this.claimSocket(index);
+    if (path.kind === "relay" && this.options.mintRelayUrl) {
+      void this.dialRelay(index, id);
+      return;
+    }
+    this.openPath(index, id, path.endpoint);
+  }
+
+  private async dialRelay(index: number, id: number): Promise<void> {
+    const url = await this.mintRelay(index);
+    if (this.closedByUs || this.notifiedClose || this.socketIds[index] !== id) return;
+    if (!url) {
+      // Still a path: the engine re-dials it (and mints again) later.
+      this.pathLost(index, id, "relay URL could not be minted");
+      return;
+    }
+    this.openPath(index, id, url);
+  }
+
+  /** Mints a relay URL, recording why it failed. `null` means no relay now. */
+  private async mintRelay(index: number): Promise<string | null> {
+    const mint = this.options.mintRelayUrl;
+    if (!mint) return null;
+    try {
+      return await mint();
+    } catch (error) {
+      if (error instanceof RelayMintError) {
+        this.pathFailures[index] =
+          error.reason === "signed_out"
+            ? { kind: "relaySignedOut", params: { reason: "signed_out" } }
+            : { kind: "relayUnreachable", params: { reason: "network" } };
       }
-      socket.binaryType = "arraybuffer";
-      this.sockets[index] = socket;
-      const openTimer = setTimeout(() => {
-        if (this.closedByUs) return;
-        // Failing the path wakes the engine, which either selects another path
-        // or reports the session offline so the client can reconnect.
-        closeSocket(socket);
-      }, OPEN_TIMEOUT_MS);
+      return null;
+    }
+  }
 
-      socket.onopen = () => {
-        clearTimeout(openTimer);
-        if (this.closedByUs) return;
+  /** Opens `url` as socket `id` of path `index`. */
+  private openPath(index: number, id: number, url: string): void {
+    const current = () => !this.closedByUs && this.socketIds[index] === id;
+    if (this.isRelay(index)) this.relayConnIds[index] = randomHex(16);
+
+    let socket: WebSocket;
+    try {
+      socket = new WebSocket(url);
+    } catch (error) {
+      this.handlers?.onError(
+        error instanceof Error
+          ? { kind: "unreachable", params: { endpoint: url } }
+          : { kind: "secureUrlRejected" },
+      );
+      this.pathLost(index, id, "socket could not be created");
+      return;
+    }
+    socket.binaryType = "arraybuffer";
+    this.sockets[index] = socket;
+    this.openTimers.set(
+      id,
+      setTimeout(() => {
+        this.openTimers.delete(id);
+        if (!current()) return;
+        // Failing the path wakes the engine, which either selects another
+        // path, re-dials it later, or reports the session offline.
+        this.pathLost(index, id, "socket did not open in time");
+      }, OPEN_TIMEOUT_MS),
+    );
+
+    socket.onopen = () => {
+      if (!current()) return;
+      this.clearOpenTimer(id);
+      if (this.isRelay(index)) {
+        // A relay that accepted this socket is reachable and this device is
+        // signed in: an older mint or presence failure no longer applies.
+        this.pathFailures[index] = null;
         // The relay routes by conn_id, so the open frame must precede the
         // first Noise packet on the same socket.
-        if (this.isRelay(index)) this.sendRelayOpen(socket);
-        try {
-          this.wasm?.path_open(index, nowMs());
-        } catch (error) {
-          this.reportFailure(error);
+        this.sendRelayOpen(index, socket);
+      }
+      try {
+        this.wasm?.path_open(index, nowMs());
+      } catch (error) {
+        this.reportFailure(error);
+        return;
+      }
+      const queued = this.outbound[index]?.splice(0) ?? [];
+      for (const packet of queued) this.sendPathPacket(index, socket, packet);
+    };
+    socket.onmessage = (message) => {
+      if (!current()) return;
+      if (this.isRelay(index)) {
+        if (typeof message.data !== "string") {
+          this.reportPathError(index, { kind: "relayBinary" });
           return;
         }
-        const queued = this.outbound[index]?.splice(0) ?? [];
-        for (const packet of queued) this.sendPathPacket(index, socket, packet);
-      };
-      socket.onmessage = (message) => {
-        if (this.closedByUs) return;
-        if (this.isRelay(index)) {
-          if (typeof message.data !== "string") {
-            this.handlers?.onError({ kind: "relayBinary" });
-            return;
-          }
-          this.handleRelayEvent(index, socket, message.data);
-          return;
-        }
-        if (typeof message.data === "string") {
-          this.handlers?.onError({ kind: "plaintext" });
-          return;
-        }
-        const buffer =
-          message.data instanceof ArrayBuffer
-            ? message.data
-            : message.data instanceof Blob
-              ? null
-              : null;
-        if (buffer) {
-          this.receive(index, buffer);
-        } else if (message.data instanceof Blob) {
-          void message.data.arrayBuffer().then((data) => this.receive(index, data));
-        }
-      };
-      socket.onerror = () => {
-        // `onclose` follows and carries the useful frame.
-      };
-      socket.onclose = (event) => {
-        clearTimeout(openTimer);
-        if (this.closedByUs) return;
-        this.socketClosed();
-        try {
-          this.wasm?.path_closed(index, event.reason || "socket closed", nowMs());
-        } catch {
-          // The engine may already be closed.
-        }
-        if (this.closedSockets >= this.paths.length && !this.notifiedClose) {
-          this.finishClose(1011, "Every secure path closed.", false, {
-            kind: "allPathsClosed",
-          });
-        }
-      };
+        this.handleRelayEvent(index, id, socket, message.data);
+        return;
+      }
+      if (typeof message.data === "string") {
+        this.reportPathError(index, { kind: "plaintext" });
+        return;
+      }
+      if (message.data instanceof ArrayBuffer) {
+        this.receive(index, message.data);
+      } else if (message.data instanceof Blob) {
+        void message.data.arrayBuffer().then((data) => {
+          if (current()) this.receive(index, data);
+        });
+      }
+    };
+    socket.onerror = () => {
+      // `onclose` follows and carries the useful frame.
+    };
+    socket.onclose = (event) => {
+      if (!current()) return;
+      this.clearOpenTimer(id);
+      if (this.isRelay(index) && event.code === RELAY_RESTART_CODE) {
+        this.relayRestarting(index, id);
+        return;
+      }
+      this.pathLost(index, id, event.reason || "socket closed");
+    };
+  }
+
+  /**
+   * One path's socket is gone. The engine decides what happens next: fail
+   * over, re-dial later, or (before a session exists) report offline.
+   */
+  private pathLost(index: number, id: number, reason: string): void {
+    if (this.closedByUs || this.socketIds[index] !== id) return;
+    this.retireSocket(index);
+    this.closedPaths.add(index);
+    try {
+      this.wasm?.path_closed(index, reason, nowMs());
+    } catch {
+      // The engine may already be closed.
+    }
+    // Before a session exists nothing re-dials: when every socket is gone
+    // the attempt is over and `ReinClient` retries it.
+    const live = this.livePaths();
+    if (
+      !this.established &&
+      !this.notifiedClose &&
+      // The engine may have ended the session inside `path_closed` (a
+      // silent refusal); its close callback decides how this attempt ends.
+      !this.engineClosed &&
+      live.length > 0 &&
+      live.every((other) => this.closedPaths.has(other))
+    ) {
+      this.finishClose(
+        1011,
+        "Every secure path closed.",
+        false,
+        this.closeFailure() ?? { kind: "allPathsClosed" },
+      );
+    }
+  }
+
+  /**
+   * The relay closed this path with 1012: it is restarting and asks to be
+   * reconnected to soon (ADR-089). If another path carries the session,
+   * nothing shows; the relay is re-dialed after 0–3 s. If no path is usable
+   * and other paths are still being dialed, the status says
+   * `relay_restarting`. If nothing else is left, the transport closes with
+   * 1012 / `relayRestarting`, which the client treats as "reconnect soon,
+   * not a failure".
+   */
+  private relayRestarting(index: number, id: number): void {
+    if (this.closedByUs || this.socketIds[index] !== id) return;
+    this.retireSocket(index);
+    this.closedPaths.add(index);
+    try {
+      // Fails the path and schedules its re-dial after 0–3 s; the status it
+      // emits arrives through `onStatus` before this returns.
+      this.wasm?.path_restarting(index, nowMs());
+    } catch {
+      // The engine may already be closed.
+    }
+    if (this.notifiedClose || this.lastStatus?.active) return;
+    // With a session, the engine re-dials the relay in 0–3 s and resumes it:
+    // stay open (and keep `ReinClient`'s session) and say why it is degraded.
+    // Before a session exists there is nothing to resume; if no other path is
+    // still being dialed, hand the attempt back with 1012 so the client
+    // reconnects soon without counting a failure.
+    if (!this.established) {
+      const others = this.livePaths().filter(
+        (other) => other !== index && !this.closedPaths.has(other),
+      );
+      if (others.length === 0) {
+        this.finishClose(RELAY_RESTART_CODE, RELAY_RESTARTING, false, {
+          kind: "relayRestarting",
+        });
+        return;
+      }
+    }
+    const base = this.lastStatus;
+    const handlers = this.handlers;
+    if (!base) return;
+    const status: TransportStatus = { ...base, state: "degraded", detail: RELAY_RESTARTING };
+    queueMicrotask(() => {
+      if (!this.notifiedClose && !this.closedByUs) handlers?.onTransportStatus?.(status);
     });
+  }
+
+  /**
+   * The engine asked for a fresh socket on path `index`. Deferred: this runs
+   * inside a wasm callback, and reporting a synchronous failure back into
+   * wasm from here would re-enter it.
+   */
+  private onRedial(index: number): void {
+    // Whatever the old socket still had queued belongs to a dead channel.
+    this.outbound[index] = [];
+    queueMicrotask(() => {
+      if (this.closedByUs || this.notifiedClose || !this.wasm) return;
+      // A re-dial is a good moment to pick up addresses the machine has
+      // started or stopped advertising.
+      this.reconcilePaths();
+      this.dial(index);
+    });
+  }
+
+  /**
+   * Makes the running session's paths match the machine's advertised
+   * candidates: a withdrawn address leaves the engine, a new one (of any
+   * kind, relay included) joins it and is dialed. Relay paths match by kind,
+   * the others by endpoint.
+   */
+  private reconcilePaths(): void {
+    const latest = this.options.remote?.latestPaths?.() ?? null;
+    // An empty list is a gap in what the machine reported, not an order to
+    // drop every route.
+    if (!latest || latest.length === 0 || !this.wasm || this.notifiedClose) return;
+    const same = (a: PathConfig, b: PathConfig) =>
+      a.kind === b.kind && (a.kind === "relay" || a.endpoint === b.endpoint);
+    for (const index of this.livePaths()) {
+      const path = this.paths[index];
+      if (!path || latest.some((candidate) => same(candidate, path))) continue;
+      this.retired.add(index);
+      this.retireSocket(index);
+      this.closedPaths.delete(index);
+      this.pathFailures[index] = null;
+      try {
+        this.wasm.remove_path(index, nowMs());
+      } catch {
+        // The engine may already be closed.
+      }
+    }
+    for (const candidate of latest) {
+      const known = this.livePaths().some((index) => {
+        const path = this.paths[index];
+        return path !== undefined && same(candidate, path);
+      });
+      if (known || !this.wasm) continue;
+      let index: number;
+      try {
+        index = this.wasm.add_path(candidate.kind, candidate.endpoint);
+      } catch {
+        continue;
+      }
+      this.paths[index] = { ...candidate };
+      this.sockets[index] = null;
+      this.socketIds[index] = 0;
+      this.outbound[index] = [];
+      this.relayConnIds[index] = null;
+      this.pathFailures[index] = null;
+      this.dial(index);
+    }
+  }
+
+  private clearOpenTimer(id: number): void {
+    const timer = this.openTimers.get(id);
+    if (timer) clearTimeout(timer);
+    this.openTimers.delete(id);
+  }
+
+  private dropSockets(): void {
+    this.stopWatching?.();
+    this.stopWatching = null;
+    for (let index = 0; index < this.paths.length; index += 1) this.retireSocket(index);
+    for (const timer of this.openTimers.values()) clearTimeout(timer);
+    this.openTimers.clear();
+    this.sockets = [];
   }
 
   private onPacket(index: number, bytes: Uint8Array): void {
@@ -608,7 +945,7 @@ export class SecureTransport implements Transport {
     try {
       socket.send(
         JSON.stringify({
-          conn_id: this.relayConnId ?? "",
+          conn_id: this.relayConnIds[index] ?? "",
           kind: "data",
           payload: encodeBase64Url(bytes),
         }),
@@ -618,21 +955,33 @@ export class SecureTransport implements Transport {
     }
   }
 
-  private sendRelayOpen(socket: WebSocket): void {
+  private sendRelayOpen(index: number, socket: WebSocket): void {
     const machineId = this.options.remote?.machineId ?? "";
     const payload = encodeBase64Url(
       new TextEncoder().encode(JSON.stringify({ machine_id: machineId })),
     );
     try {
-      socket.send(JSON.stringify({ conn_id: this.relayConnId ?? "", kind: "open", payload }));
+      socket.send(
+        JSON.stringify({ conn_id: this.relayConnIds[index] ?? "", kind: "open", payload }),
+      );
     } catch {
       // The socket may have closed immediately; `onclose` will report it.
     }
   }
 
-  private handleRelayEvent(index: number, socket: WebSocket, text: string): void {
+  /**
+   * Reports a path's error to the client, unless another path is carrying
+   * the session: a standby's trouble is not the connection's.
+   */
+  private reportPathError(index: number, error: ClientErrorSource): void {
+    if (this.activeIndex !== null && this.activeIndex !== index) return;
+    this.handlers?.onError(error);
+  }
+
+  private handleRelayEvent(index: number, id: number, socket: WebSocket, text: string): void {
     type RelayEvent = {
       type?: string;
+      conn_id?: string | null;
       frame?: { conn_id?: string; kind?: string; payload?: string };
       error?: { code?: string; message?: string; hint?: string | null };
     };
@@ -640,29 +989,64 @@ export class SecureTransport implements Transport {
     try {
       event = JSON.parse(text) as RelayEvent;
     } catch {
-      this.handlers?.onError({ kind: "relayNotJson" });
+      this.reportPathError(index, { kind: "relayNotJson" });
       return;
     }
+    const connId = this.relayConnIds[index];
     if (event.type === "error") {
-      if (event.error?.code === "host_disabled") {
+      // An error naming another connection is not about this path.
+      if (event.conn_id && event.conn_id !== connId) return;
+      const code = event.error?.code ?? "";
+      if (code === "host_disabled") {
         // The machine's main host is switched off (ADR-057): name that and
         // the way back, in the reader's language, rather than relay text.
         this.handlers?.onError({ kind: "relayHostDisabled" });
         return;
       }
-      this.handlers?.onError({
+      if (HOST_OFFLINE_CODES.has(code)) {
+        // The daemon is not on the relay: fail this path now rather than
+        // waiting out the handshake deadline. The engine re-dials it later
+        // (or, before a session exists, the attempt ends and says why).
+        const failure: ClientErrorSource = {
+          kind: "relayHostOffline",
+          params: { reason: "host_offline" },
+        };
+        this.pathFailures[index] = failure;
+        this.reportPathError(index, failure);
+        this.pathLost(index, id, "host offline");
+        return;
+      }
+      this.reportPathError(index, {
         kind: "relayError",
         message: event.error?.hint ?? event.error?.message ?? undefined,
       });
+      // An error naming this path's `conn_id` means the relay refused its
+      // `open` (busy, conn_id in use, not allowed) or a frame on it (session
+      // gone or not this device's, ADR-089); either way the path can't carry
+      // the session, so fail it now and let the engine re-dial it. One
+      // exception: an older relay (2.1.x) also names the `conn_id` on
+      // `relay_backpressure` for a dropped DATA frame on a live session.
+      // Once a session exists that is informational, like an error without a
+      // `conn_id` (a rate limit): the session layer retransmits whatever the
+      // relay dropped, and dropping a working path would only add a re-dial.
+      const informational = this.established && code === "relay_backpressure";
+      if (event.conn_id && event.conn_id === connId && !informational) {
+        this.pathLost(index, id, "relay refused the open");
+      }
+      return;
+    }
+    if (event.type === "presence") {
+      // A daemon of this account came or went; the machine list wants it.
+      emitRelayPresence((event as { presence?: unknown }).presence);
       return;
     }
     if (event.type !== "frame" || !event.frame) return;
-    if (event.frame.conn_id && event.frame.conn_id !== this.relayConnId) return;
+    if (event.frame.conn_id && event.frame.conn_id !== connId) return;
     switch (event.frame.kind) {
       case "data": {
         const bytes = decodeBase64Url(event.frame.payload ?? "");
         if (!bytes) {
-          this.handlers?.onError({ kind: "relayBadPayload" });
+          this.reportPathError(index, { kind: "relayBadPayload" });
           return;
         }
         const buffer = bytes.buffer.slice(
@@ -678,6 +1062,7 @@ export class SecureTransport implements Transport {
         } catch {
           // Already gone.
         }
+        this.pathLost(index, id, "relay closed");
         break;
       default:
         // `ping` is a relay keepalive, not a transport event.
@@ -685,11 +1070,31 @@ export class SecureTransport implements Transport {
     }
   }
 
+  /**
+   * The failure worth naming when the transport gives up: the one recorded
+   * for the path that last carried the session, or, when only relay paths
+   * exist, the relay's (a failed mint, the host not on the relay). A
+   * standby's trouble never explains an outage of another path.
+   */
+  private closeFailure(): ClientErrorSource | null {
+    if (this.lastActiveIndex !== null) return this.pathFailures[this.lastActiveIndex] ?? null;
+    const live = this.livePaths();
+    if (live.length > 0 && live.every((index) => this.isRelay(index))) {
+      for (const index of live) {
+        const failure = this.pathFailures[index];
+        if (failure) return failure;
+      }
+    }
+    return null;
+  }
+
   private receive(index: number, data: ArrayBuffer): void {
     try {
       this.wasm?.receive(index, new Uint8Array(data), nowMs());
     } catch (error) {
-      this.reportFailure(error);
+      // A malformed or unauthenticated packet fails only its own path inside
+      // the engine; the session goes on over the others (or a re-dial).
+      if (!this.established) this.reportFailure(error);
     }
   }
 
@@ -699,10 +1104,6 @@ export class SecureTransport implements Transport {
     } catch (error) {
       this.reportFailure(error);
     }
-  }
-
-  private socketClosed(): void {
-    this.closedSockets += 1;
   }
 
   // ---------------------------------------------------------------------
@@ -737,25 +1138,41 @@ export class SecureTransport implements Transport {
     } catch {
       return;
     }
+    this.lastStatus = status;
+    this.activeIndex = status.active ? this.indexOf(status.active) : null;
+    if (this.activeIndex !== null) this.lastActiveIndex = this.activeIndex;
     const handlers = this.handlers;
-    // `degraded` means the session was established but no path is usable any
-    // more. Nothing in this adapter reopens a socket, so hand the session back
-    // to `ReinClient` to reconnect with fresh paths instead of hanging.
-    const lost = status.state === "offline" || status.state === "degraded";
     queueMicrotask(() => {
       if (!this.notifiedClose) handlers?.onTransportStatus?.(status);
     });
-    if (lost && !this.notifiedClose) {
-      queueMicrotask(() => {
-        const { reason, error } = noSecurePathClose(status.detail);
-        this.finishClose(1011, reason, false, error);
-      });
-    }
+    // `degraded` means the session was established and every path is down
+    // for now. The engine keeps re-dialing for the daemon's resume grace, so
+    // the transport stays open: `ReinClient` keeps its session and nothing is
+    // replayed when a path comes back. Only `offline` ends it.
+    if (status.state !== "offline" || this.notifiedClose) return;
+    queueMicrotask(() => {
+      // When the engine ended the session itself, its close callback (sent in
+      // the same flush, after this status) knows the precise reason.
+      if (this.engineClosed) return;
+      const { reason, error } = noSecurePathClose(status.detail);
+      this.finishClose(1011, reason, false, this.closeFailure() ?? error);
+    });
+  }
+
+  /** The live path a status entry names. */
+  private indexOf(path: { kind: string; endpoint: string }): number | null {
+    const index = this.livePaths().find((candidate) => {
+      const config = this.paths[candidate];
+      return config?.kind === path.kind && config.endpoint === path.endpoint;
+    });
+    return index ?? null;
   }
 
   private onTicket(token: string): void {
     if (this.notifiedClose) return;
     this.established = true;
+    // A session exists: earlier mint or presence trouble is history.
+    this.pathFailures = this.pathFailures.map(() => null);
     if (this.sessionId) {
       this.persistSession({ sessionId: this.sessionId, resumeToken: token });
     }
@@ -777,10 +1194,51 @@ export class SecureTransport implements Transport {
 
   private onEngineClosed(reason: string): void {
     if (this.notifiedClose) return;
+    this.engineClosed = true;
+    if (TICKET_REFUSED_REASONS.has(reason)) this.ticketRefused = true;
+    if (reason === SESSION_EXPIRED_REASON) {
+      // The daemon no longer holds this session (its grace ran out or it
+      // restarted). The ticket is useless; never offer it again.
+      forgetSecret(this.sessionKey);
+      if (!this.openedOnce && !this.restartedFresh) {
+        // Nobody saw this transport open, so start a fresh session in place,
+        // at once and without `ReinClient`'s backoff.
+        queueMicrotask(() => this.restartFresh());
+        return;
+      }
+      // The app already said hello on this session, so it must say it again
+      // on a new one. `sessionExpired` tells `ReinClient` to reconnect at
+      // once rather than after its usual backoff (contract with ADR-092).
+      queueMicrotask(() => this.finishClose(1011, reason, false, { kind: "sessionExpired" }));
+      return;
+    }
     const code = closeCodeFor(reason, this.established, this.resumeAttempted, hasPendingPairing());
     // `finishClose` frees the wasm object; defer so the current wasm callback
     // has returned its borrow.
-    queueMicrotask(() => this.finishClose(code, reason, false));
+    queueMicrotask(() => this.finishClose(code, reason, false, this.closeFailure() ?? undefined));
+  }
+
+  /** Tears down this attempt quietly and starts a new logical session. */
+  private restartFresh(): void {
+    if (this.closedByUs || this.notifiedClose) return;
+    this.restartedFresh = true;
+    this.freshSession = true;
+    this.stopTimer();
+    this.dropSockets();
+    try {
+      this.wasm?.free();
+    } catch {
+      // Already freed.
+    }
+    this.wasm = null;
+    this.engineClosed = false;
+    this.established = false;
+    this.resumeAttempted = false;
+    this.retired.clear();
+    this.activeIndex = null;
+    this.lastActiveIndex = null;
+    this.lastStatus = null;
+    void this.run();
   }
 
   // ---------------------------------------------------------------------
@@ -800,12 +1258,15 @@ export class SecureTransport implements Transport {
     // A failed resume must not poison every later attempt: drop the ticket so
     // the next transport starts a fresh logical session. A first handshake
     // that never authenticated keeps the pending PSK for a retry or re-pair.
-    if (!this.established && this.resumeAttempted) {
+    // Forget the ticket only when the daemon refused it. A dropped socket,
+    // a relay restart or a transport error is not a refusal: the daemon may
+    // still hold the session for its resume grace, so the next attempt should
+    // present it again. (An expired session forgets it in `onEngineClosed`.)
+    if (!this.established && this.resumeAttempted && this.ticketRefused) {
       forgetSecret(this.sessionKey);
     }
 
-    for (const socket of this.sockets) closeSocket(socket);
-    this.sockets = [];
+    this.dropSockets();
     try {
       this.wasm?.free();
     } catch {
@@ -834,6 +1295,29 @@ export class SecureTransport implements Transport {
   private persistSession(session: StoredSession): void {
     void writeJson(this.sessionKey, session);
   }
+}
+
+type ResolvedConfig = {
+  identity: string;
+  daemonPublic: string;
+  psk: string | undefined;
+  sessionId: string;
+  resumeToken: string | undefined;
+  paths: PathConfig[];
+  pin: PairingPin | null;
+};
+
+/** Copies `paths`, keeping the first of each endpoint (and one relay). */
+function dedupePaths(paths: readonly PathConfig[]): PathConfig[] {
+  const seen = new Set<string>();
+  const unique: PathConfig[] = [];
+  for (const path of paths) {
+    const key = path.kind === "relay" ? "relay" : `${path.kind} ${path.endpoint}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push({ ...path });
+  }
+  return unique;
 }
 
 /**
@@ -942,6 +1426,39 @@ export function remoteSessionKey(machineId: string): string {
 }
 
 /**
+ * The short-lived sessions this device opens to a machine beside the app's
+ * own (ADR-095): a probe of its version, and an update it follows.
+ */
+export const SIDE_SESSION_PURPOSES = ["probe", "update"] as const;
+export type SideSessionPurpose = (typeof SIDE_SESSION_PURPOSES)[number];
+
+/**
+ * Where a side session keeps its resume ticket: apart from the app's own
+ * session to the same machine, which resuming it would take over.
+ */
+export function sideSessionKey(machineId: string, purpose: SideSessionPurpose): string {
+  return `${remoteSessionKey(machineId)}.${purpose}`;
+}
+
+/** Every resume ticket this device keeps for a connect machine. */
+export function machineSessionKeys(machineId: string): string[] {
+  return [
+    remoteSessionKey(machineId),
+    ...SIDE_SESSION_PURPOSES.map((purpose) => sideSessionKey(machineId, purpose)),
+  ];
+}
+
+/**
+ * Forgets every resume ticket of `machineIds`, side sessions included, when
+ * the identity they were issued to or the account that reached them goes.
+ */
+export function forgetMachineSessions(machineIds: readonly string[]): void {
+  for (const machineId of machineIds) {
+    for (const key of machineSessionKeys(machineId)) forgetSecret(key);
+  }
+}
+
+/**
  * Replaces this device's identity after rein-connect revoked it.
  *
  * Connect refuses a revoked proof key for good, and every daemon that knew
@@ -950,8 +1467,8 @@ export function remoteSessionKey(machineId: string): string {
  *
  * Resume tickets are cleared: each was issued to a session bound to the old
  * Noise key and cannot resume under the new one. `machineIds` names the
- * connect machines whose tickets to drop; a ticket missed here still clears
- * itself after one failed resume.
+ * connect machines whose tickets to drop, the side sessions' included; a
+ * ticket missed here still clears itself after one failed resume.
  *
  * The direct pairing pin and a pending pairing are kept. The pin names the
  * daemon (address, key, relay), not this device, so it still tells boot which
@@ -966,7 +1483,7 @@ export function rotateDeviceIdentity(machineIds: readonly string[] = []): Promis
     const identity = generate_identity();
     await setSecret(IDENTITY_KEY, identity);
     forgetSecret(SESSION_KEY);
-    for (const machineId of machineIds) forgetSecret(remoteSessionKey(machineId));
+    forgetMachineSessions(machineIds);
     return identity;
   });
 }
