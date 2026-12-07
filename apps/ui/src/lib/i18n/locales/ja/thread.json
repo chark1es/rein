@@ -73,6 +73,10 @@
     "label": "スレッドの内容",
     "sending": "送信中…",
     "sent": "送信済み",
+    "waiting": "接続を待っています",
+    "notSent": "未送信",
+    "retry": "再試行",
+    "discard": "破棄",
     "imported": "{{harness}} からインポート · {{time}}",
     "finished": "{{time}} に完了 · {{duration}} · {{tokens}} トークン · 約 {{cost}}"
   },
