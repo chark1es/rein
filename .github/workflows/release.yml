@@ -533,6 +533,11 @@ jobs:
           name: android
           path: dist/android/*
           if-no-files-found: error
+      # The runner's system Ruby is not writable, so fastlane gets its own.
+      - uses: ruby/setup-ruby@v1
+        if: github.event_name == 'push' && env.PLAY_STORE_JSON_KEY != ''
+        with:
+          ruby-version: "3.3"
       # The track is the repository variable REIN_PLAY_TRACK (`internal` when
       # unset; `alpha` is Play's default closed track). A completed release on
       # a reviewed track is sent for review when the edit is committed.
@@ -546,7 +551,6 @@ jobs:
           REIN_PLAY_RELEASE_STATUS: ${{ vars.REIN_PLAY_RELEASE_STATUS || 'completed' }}
         working-directory: packaging/fastlane/android
         run: |
-          gem install bundler --no-document
           bundle install
           bundle exec fastlane internal
 
@@ -624,9 +628,11 @@ jobs:
           IOS_CERTIFICATE_PASSWORD: ${{ github.event_name == 'push' && secrets.IOS_CERTIFICATE_PASSWORD || '' }}
           APPLE_DEVELOPMENT_TEAM: ${{ github.event_name == 'push' && secrets.APPLE_TEAM_ID || '' }}
         run: |
+          # `aarch64` is Tauri's name for a device build; `app-store-connect`
+          # is the export TestFlight accepts (`release-testing` is ad hoc).
           bun run --cwd apps/mobile tauri ios build --ci \
-            --target aarch64-apple-ios \
-            --export-method release-testing \
+            --target aarch64 \
+            --export-method app-store-connect \
             --build-number "${GITHUB_RUN_NUMBER}"
       - name: Collect the IPA
         if: env.REIN_HAS_APPLE_SIGNING == 'true'
@@ -641,6 +647,11 @@ jobs:
           name: ios
           path: dist/ios/*
           if-no-files-found: error
+      # The runner's system Ruby is not writable, so fastlane gets its own.
+      - uses: ruby/setup-ruby@v1
+        if: github.event_name == 'push' && env.REIN_HAS_APPLE_SIGNING == 'true'
+        with:
+          ruby-version: "3.3"
       # REIN_TESTFLIGHT_GROUPS (repository variable, comma-separated) names
       # the beta groups. With REIN_TESTFLIGHT_EXTERNAL=true the build waits for
       # processing, goes to those external groups and is submitted to Beta App
@@ -655,7 +666,6 @@ jobs:
           REIN_IOS_USES_NON_EXEMPT_ENCRYPTION: ${{ vars.REIN_IOS_USES_NON_EXEMPT_ENCRYPTION }}
         working-directory: packaging/fastlane/ios
         run: |
-          gem install bundler --no-document
           bundle install
           bundle exec fastlane beta
 
