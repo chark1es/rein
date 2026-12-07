@@ -6373,17 +6373,17 @@ The relay's nearest-`index.html` fallback (ADR-071) already serves `/app/t/<id>`
 **What "hosted" means in the app** (`lib/platform/hosted.ts`): the build flag and no Tauri
 internals. Then:
 
-- **One relay.** The relay is `window.location.origin`, and it is the only one the app signs in
-  to. The other relay's allowlist and its identity provider list only that relay's own callback,
-  so a sign-in started from here could never finish. The sign-in form and Add a computer show the
-  relay without a chooser, `setConnectUrl` refuses another one, and a `?connect=` link or a
-  pairing link for another relay says to open that relay's own `/app/` instead
-  (`otherRelayApp`). It says so in a toast, once, on whatever screen the link opened, signed in
-  or out, so an account refresh can't clear it; it names the address and offers no button, so a
-  crafted link can't get the app to send the person to another site. Only an `http:` or `https:` URL counts as a relay there: a `?connect=`
-  naming anything else (`mailto:`, `javascript:`, `data:`, `rein:`, garbage) is ignored, the
-  app keeps its own relay and boots as usual, and such a pairing link is refused as not a
-  pairing link or code (worded for a paste, with no QR code). The desktop and phone keep the
+- **One relay.** The relay is `window.location.origin`, and it is the only one the app signs in to.
+  The other relay's allowlist and its identity provider list only that relay's own callback, so a
+  sign-in started from here could never finish. The sign-in form and Add a computer show the relay
+  without a chooser, `setConnectUrl` refuses another one, and a `?connect=` link or a pairing link
+  for another relay says to open that relay's own `/app/` instead (`otherRelayApp`). It says so in
+  a toast, once, on whatever screen the link opened, signed in or out, so an account refresh can't
+  clear it; it names the address and offers no button, so a crafted link can't get the app to send
+  the person to another site. Only an `http:` or `https:` URL counts as a relay there: a
+  `?connect=` naming anything else (`mailto:`, `javascript:`, `data:`, `rein:`, garbage) is
+  ignored, the app keeps its own relay and boots as usual, and such a pairing link is refused as
+  not a pairing link or code (worded for a paste, with no QR code). The desktop and phone keep the
   relay chooser.
 - **No demo in the app's own document.** The desktop's demo switch (`demo.example.com` as the
   relay, ADR-069) snapshots this origin's storage and runs mock data in the same document. The
