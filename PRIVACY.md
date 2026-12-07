@@ -38,9 +38,13 @@ If you sign in to the rein service, the relay keeps the following:
   also keep the list of its hosts (such as WSL distributions) and the network
   addresses your phone can try to reach it on (for example its local network or
   Tailscale address). We use this to connect your phone to the right computer.
-- **Pairings.** When you pair a device, we keep a record of the pairing, which
-  devices it links, what it is allowed to do, and a hashed copy of the one-time
-  pairing code. We never keep the code itself.
+- **Pairings and device links.** When you pair a device, we keep a record of
+  the pairing, which devices it links, what it is allowed to do, and a hashed
+  copy of the one-time pairing code. We never keep the code itself. Devices
+  signed in to the same account are also linked to that account's computers
+  automatically, so your phone can reach your computer without a code; we keep
+  a record of each such link and remove it when the device signs out or is
+  removed.
 - **Sign-in sessions.** For each signed-in device we keep its session records.
   When a device renews its session we record the IP address the request came
   from and its user agent. We use these to keep your account secure and to spot
@@ -137,8 +141,13 @@ browser's storage.
 
 Everything between your phone and your computer, including prompts, replies,
 files and terminal sessions, is end-to-end encrypted with the Noise protocol.
-The keys are set up when you pair, and the relay never has them. The relay only
-sees which devices are connected, when, and roughly how much data they send.
+The keys are set up when you pair or sign in, and the relay never has them. The
+relay only sees which devices are connected, when, and roughly how much data they
+send. For devices signed in to the same account, your computer accepts the device
+keys the rein server vouches for, with no code to compare. That means someone who
+took over your account, or the rein server itself, could add a device that reaches
+your computers. If you pair over your own network instead, the server is not
+involved.
 Connections to the rein server use HTTPS or secure WebSockets.
 
 Two features are exceptions, and the server can read what they carry:

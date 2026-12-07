@@ -487,6 +487,20 @@ and the daemon saves the session exactly as `login` does. One sign-in runs at a
 time (`CancelConnectSignIn` stops it), and `GetRelayStatus` reports its progress
 in `sign_in { state, error }`. Signing the app out leaves the computer signed in.
 
+### Devices of one account (ADR-097)
+
+rein-connect links every signed-in phone, desktop app and browser of an account
+to every computer of that account, with `view`, `approve`, `terminal` and
+`files` (never `admin`). The daemon learns the links from its snapshot and from
+`DevicePaired` events, both of which mark them `account_trusted`, and admits
+those keys at once: there is no code comparison. The client uses the daemon key
+rein-connect publishes for a computer marked `account_trusted` in
+`/v1/machines`, pins it, and follows a new one the account publishes. For these
+devices the account and the relay are the trust root: whoever controls either
+can add a device or substitute a computer's key. A record without the flag (an
+older relay) still goes through the code comparison below, and direct
+LAN/Tailscale pairing (`reind pair --direct`) never involves rein-connect.
+
 ### Relay connector
 
 While signed in, `serve` keeps one authenticated WebSocket to

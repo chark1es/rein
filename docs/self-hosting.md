@@ -394,13 +394,24 @@ rate limited per user and per IP (`REIN_CONNECT_RATE_PAIRING_CODE_PER_HOUR`,
 default `10`). Pairings carry scopes (`view`, `approve`, `terminal`, `files`,
 `admin`); only a device holding `admin` *on that machine* can create or revoke its pairings
 or revoke a device linked to it (admin on one machine does not carry to another).
-Every relay-provisioned device is pending until it is confirmed in
-Settings → Devices on the host. A code claimed on the phone must match the
-short code the host shows; the host then confirms the device before it can
-reach any host, and rejecting it revokes the key. A QR pairing still needs the
-host confirmation: the QR pins the daemon key for the phone, while the host
-learns the device key from the relay. Apply migration `0005_pairing_scopes.sql`
-by upgrading the relay: existing device links keep every scope.
+Devices signed in to one account reach that account's computers with no
+pairing at all (ADR-097). The relay links every signed-in phone, desktop app
+and browser to every computer of the account (`machine_devices.origin =
+'account'`, scopes `view`, `approve`, `terminal`, `files`, never `admin`) when
+the device signs in and when a computer enrols, and drops those links when the
+device signs out or is revoked. Migration `0012_account_links.sql` adds the
+column and links existing devices that hold a live session; it runs when you
+upgrade the relay. Daemons admit these devices without a code comparison, so
+**whoever controls the relay or an account can reach that account's
+computers**. Run your own relay if that trust must stay with you, or pair over
+LAN/Tailscale with `reind pair --direct`.
+
+A pairing still works and still sets the device's scopes on that computer. On
+a relay older than account links, every relay-provisioned device is pending
+until it is confirmed in Settings → Devices on the host: a code claimed on the
+phone must match the short code the host shows, and rejecting it revokes the
+key. Apply migration `0005_pairing_scopes.sql` by upgrading the relay: existing
+device links keep every scope.
 
 `login` stores connect credentials in the OS keychain, or in an
 encrypted `connect-credentials.json` on headless hosts, and registers the

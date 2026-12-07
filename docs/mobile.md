@@ -185,11 +185,14 @@ choice: a computer is reached over its LAN or tailnet address whenever it can be
    account's computers are listed with their status, and none is picked for you, even when there
    is only one. A computer signed in to rein-connect is reached directly or over Tailscale when it
    can be and through the relay otherwise (`direct < tailscale < relay`, see `transport.md`). The
-   **Server** row changes the relay before sign-in. A computer on the account that this phone was
-   never paired with reads **Not paired with this phone**: rein-connect only opens sessions to
-   paired devices. Tapping it says how to pair: run `reind pair` on that computer, then scan its
-   QR code or type its code (steps 2 and 3), compare the code, and approve the phone on the
-   computer. If rein-connect cannot say whether this phone is paired with a computer, nothing is
+   **Server** row changes the relay before sign-in. Every computer signed in to the same account
+   is ready to use: the phone needs no QR code, typed code or code comparison for it (ADR-097),
+   because rein-connect links the account's devices and vouches for the computer's key. A computer
+   that signs in later appears in the list, and a phone that signs in later can use the computers
+   already there. On an older rein-connect that does not link devices, a computer this phone was
+   never paired with reads **Not paired with this phone**, and tapping it says how to pair: run
+   `reind pair` on that computer, then scan its QR code or type its code (steps 2 and 3), compare
+   the code, and approve the phone on the computer. If rein-connect cannot say whether this phone is paired with a computer, nothing is
    saved: the screen reads **Couldn't check {name}** and offers the same pairing steps and
    **Retry**. The computer in use reads **In use** in green only while it is connected. If you
    opened a pairing link before signing in, it is kept, and after sign-in this section offers
@@ -212,7 +215,8 @@ pairing and any token as they were. A direct link has one gate, `readDirectLink`
 `lib/platform/mobile.ts`, for cold and warm links, scans and pastes alike, and storing a direct
 pairing takes only the value it returns.
 
-A claim opens the code check (`/pairing`) once. Its **Back** only leaves: the code stays pending,
+A claim for a computer of the signed-in account (rein-connect marks it `account_trusted`) connects
+at once and goes home, with no code check. Otherwise, a claim opens the code check (`/pairing`) once. Its **Back** only leaves: the code stays pending,
 nothing is revoked, and Add a computer shows **Finish pairing with {name}** with **Compare code**
 and **Not now** (nothing is saved or revoked, and the computer stays unusable; see below). Once
 you confirm the code, the computer is saved and waits for the host's approval; Back still leaves,
@@ -222,7 +226,9 @@ wait: if you pick another computer meanwhile, it ends quietly, and nothing is re
 Claiming a pairing links the phone on the relay before the code is compared, so the phone
 keeps its own list of the computers whose code it compared (`rein.remote.verified`, with each
 daemon's key; no secrets) and uses a rein-connect computer only when it is on that list with the
-key it publishes now. **They match** adds the computer; revoking the phone empties the list. Any
+key it publishes now, or when rein-connect marks it `account_trusted` (ADR-097). A trusted
+computer is added to the list with its published key when it is picked, and a new key it
+publishes later replaces the pinned one. **They match** adds the computer; revoking the phone empties the list. Any
 other computer (a claim still on its way or whose answer was lost, one set aside with **Not
 now**, a retried QR, a host that changed its key) is not used: picking it from any list reopens
 its code check when this session still has it open, and otherwise says to compare the code first

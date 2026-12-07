@@ -1025,7 +1025,7 @@ the runtime-checked code needs no rewrite for that.
 
 ## ADR-030: Pairing claims are same-user, and the relay injects the authenticated device id
 
-**Status:** Accepted
+**Status:** Accepted. Amended by ADR-097 (devices of one account are linked without a claim).
 
 A pairing QR (`rein://pair?c=…&m=…&k=…&s=…&e=…`) is created only by the machine's daemon or
 another device of the machine's owner, stores only a BLAKE3 digest of the one-time secret,
@@ -1305,7 +1305,7 @@ a web backend, not another platform backend.
 
 ## ADR-042: Pairing scopes and a typed short code
 
-**Status:** Accepted
+**Status:** Accepted. Amended by ADR-097 (no code comparison for devices of one account).
 
 A pairing used to make an all-powerful device and showed a fake code. Now it
 grants a set of scopes (`view`, `approve`, `terminal`, `files`, `admin`; `view`
@@ -4698,7 +4698,7 @@ first for pushes (it publishes to the main project when git would push to the fo
 
 ## ADR-083: The phone opens on home; Add a computer follows T3 Code, rein-connect first
 
-**Status:** Accepted. Supersedes the phone's first-run **Connect this phone** overlay
+**Status:** Accepted; amended by ADR-097 (a computer of the account needs no code). Supersedes the phone's first-run **Connect this phone** overlay
 (`renderConnect` in `apps/ui/src/lib/platform/mobile.ts`) and the parts of ADR-069 that reached
 the relay field through it.
 
@@ -6046,7 +6046,7 @@ serves both installers.
 
 ## ADR-096: Signing in on the desktop also signs in this computer
 
-**Status:** Accepted
+**Status:** Accepted. Amended by ADR-097 (the phone needs no pairing afterwards).
 
 A person signed in to rein-connect on their Windows desktop app and on their Android phone, and the
 phone still had no computer to open. Signing the desktop app in registers only the app, as a
@@ -6156,3 +6156,83 @@ the app to speak for a key it does not hold); a second browser trip for the daem
 person already proved who they are on this computer); auto-replacing a session on another account
 or relay; a session-approval-only grant start that skips the provider (a second start shape for
 little gain).
+
+## ADR-097: Devices signed in to one account reach its computers without a code
+
+**Status:** Accepted. Amends ADR-030, ADR-042, ADR-083 and ADR-096 for devices of one account on
+one rein-connect.
+
+A person signed in to rein-connect on their phone and on their computer still had to pair the two:
+a QR or typed code, then a code comparison on both screens (ADR-042, ADR-083), and after ADR-096 a
+trip to the desktop app's pairing screen. T3 Connect needs none of this: a phone signed in to the
+account lists the account's computers and a tap connects. The person chose that model knowingly.
+
+**The trade-off, plainly.** The rein-connect account, and the relay that holds it, become the trust
+root for devices of that account. Anyone who gets into the account (a stolen sign-in at the identity
+provider, a phished session) or who controls the relay (its operator, or someone who breaks into
+it) can add a device to the account and reach every computer on it with `view`, `approve`,
+`terminal` and `files`, and can substitute a computer's key toward a phone. The code comparison
+existed to stop exactly that, and for same-account devices it is gone. The end-to-end encryption
+between device and computer is unchanged: the relay still cannot read a session between keys it did
+not substitute. People who do not want this trust in the relay pair directly over their LAN or
+Tailscale (`reind pair --direct`), which never involves rein-connect.
+
+**Explicit links, not computed ones.** rein-connect writes a `machine_devices` row with
+`origin = 'account'` (migration `0012_account_links.sql`) for every pair of a computer and a client
+device (`desktop`, `mobile`, `web`) of the same account whose device is not revoked and has a Noise
+key. We chose rows over computing the links on every read because every existing path already reads
+the table: the daemon's snapshot and `DevicePaired` event, `device_may_reach` for relay sessions,
+`/v1/machines?linked=true`, scopes, and revocation. A computed link would have had to be taught to
+each of them, and a pairing's chosen scopes would still need a row. Rows are written:
+
+- when a client device signs in (every sign-in goes through `register_device_in`), linking it to
+  every computer of the account; the relay then sends `DevicePaired` to each linked daemon that is
+  online, so a phone that signs in after its computer enrolled works within seconds, with no daemon
+  restart;
+- when a device records or replaces its Noise key while claiming a pairing, the same way;
+- when a computer enrols (any daemon sign-in, including ADR-096's), linking every client device of
+  the account that holds a live session; the daemon receives them in its snapshot when it connects;
+- once, by the migration, for every existing pair whose device holds a live session. A live session
+  is one that is neither revoked nor expired, so the keys of long-gone browsers and signed-out
+  phones are not handed to daemons.
+
+A device signing out drops its account links once it has no live session left, and their daemons
+drop its key (`DeviceRevoked`); its pairing links stay, as they did. Revoking a device removes all its
+links, as before. A second account never gets a link: ADR-030's same-user boundary stands.
+
+**Scopes.** An account link carries `view`, `approve`, `terminal` and `files`: never `admin`, which
+can create pairings, revoke devices and change the computer's account. An existing link keeps its
+stored scopes: auto-linking never raises or lowers them. A pairing claimed over an account link takes
+the row over (`origin = 'pairing'`) with the scopes the owner chose, so a view-only phone stays
+view-only through later sign-ins and enrolments. For the relay's own API an account link only adds:
+a device's base scopes are computed from its pairing links exactly as before (the unpaired desktop,
+browser and daemon keep every scope, an unpaired phone `view`), and account links are added to that.
+The owner's desktop app therefore keeps `admin` and can still revoke a lost phone.
+
+**The daemon admits them without a code.** Every link a current relay reports is between devices of
+one account, so `ConnectDevice` carries `account_trusted: true` in snapshots and `DevicePaired`
+events. The daemon admits such a key at once, with its link's scopes, and never shows a confirmation
+for it; a key that was waiting for a code comparison is promoted. A record without the flag (an
+older relay) still waits for the host to confirm the code. Admitted keys are persisted as before and
+start each run unverified until rein-connect's snapshot confirms them, so a sign-out or revocation
+missed while the daemon was offline is honoured.
+
+**The phone and the other clients.** `/v1/machines` marks the machines the asking device is linked
+to with `account_trusted: true`. Such a computer is picked with a tap and no code: the client uses
+the daemon key rein-connect publishes, pins it (the allowlist of ADR-083 and the saved computer), and
+connects. The person still taps the computer; nothing is picked for them (ADR-083). A QR or typed
+code for such a computer connects at once instead of opening the code check. If the computer's key
+changes later (it signed in again with a new key, such as after a reinstall), the client follows the
+key the account publishes and reconnects; that is what trusting the account means. A computer
+without the flag (an older relay) keeps the code check and its pinned key, and direct LAN/Tailscale
+pairing is unchanged. The desktop's relay-link row says "Your devices signed in to this account can
+reach it." and drops ADR-096's "Pair a phone" link when its computer is account-trusted; the phone's
+empty list says to sign in to the desktop app with this account, no code needed. The "Pair with …
+first" notes stay for computers that still need a code.
+
+Rejected: computed (implicit) links (every reader would need to learn them, and pairing scopes still
+need rows); `admin` on account links (an account sign-in would then be able to re-home computers and
+revoke devices from any phone); admitting relay-announced keys without the flag (an older relay's QR
+claim would skip the code without the relay vouching for anything); backfilling devices without a
+live session (stale keys on every daemon). Not done yet: a relay setting to turn account links off for
+operators who want the code comparison back.
