@@ -22,6 +22,31 @@ export class SecureTransport {
         wasm.__wbg_securetransport_free(ptr, 0);
     }
     /**
+     * Adds a path the machine started advertising; returns its index. Open
+     * its socket and report it through `path_open` / `path_closed`.
+     * @param {string} kind
+     * @param {string} endpoint
+     * @returns {number}
+     */
+    add_path(kind, endpoint) {
+        let ptr0, len0, ptr1, len1;
+        try {
+            ptr0 = passStringToWasm0(kind, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passStringToWasm0(endpoint, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.securetransport_add_path(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return ret[0] >>> 0;
+    }
+    /**
      * Closes the session.
      * @param {number} now_ms
      */
@@ -100,6 +125,18 @@ export class SecureTransport {
         }
     }
     /**
+     * The relay closed this path because it is restarting (close code 1012).
+     * It is re-dialed after 0–3 s instead of the usual backoff.
+     * @param {number} index
+     * @param {number} now_ms
+     */
+    path_restarting(index, now_ms) {
+        const ret = wasm.securetransport_path_restarting(this.__wbg_ptr, index, now_ms);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
      * Feeds one binary packet received on a socket.
      * @param {number} index
      * @param {Uint8Array | number[]} bytes
@@ -122,6 +159,18 @@ export class SecureTransport {
      */
     redial_now(now_ms) {
         wasm.securetransport_redial_now(this.__wbg_ptr, now_ms);
+    }
+    /**
+     * Stops using a path the machine no longer advertises. Close its socket;
+     * its index is never used again.
+     * @param {number} index
+     * @param {number} now_ms
+     */
+    remove_path(index, now_ms) {
+        const ret = wasm.securetransport_remove_path(this.__wbg_ptr, index, now_ms);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
     }
     /**
      * The current resume token, when the daemon has issued one.
