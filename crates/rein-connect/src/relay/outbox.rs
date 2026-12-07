@@ -299,7 +299,7 @@ impl SendBudget {
 
     fn release_held(&self, held: &Held) {
         match held {
-            Held::Data(cost) => return self.release(*cost),
+            Held::Data(cost) => self.release(*cost),
             Held::Open => {
                 let mut state = self.state();
                 state.opens = state.opens.saturating_sub(1);
