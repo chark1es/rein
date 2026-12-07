@@ -336,6 +336,18 @@ pub struct RelayHub {
     shutdown: watch::Sender<bool>,
     /// How many socket tasks are still running, for the drain.
     sockets: Arc<watch::Sender<usize>>,
+    /// Holds `/relay` upgrades just after they are counted, for tests.
+    #[cfg(test)]
+    auth_gate: std::sync::Mutex<Option<AuthGate>>,
+}
+
+/// A test's hold on `/relay` upgrades: `reached` fires when one is parked,
+/// `release` lets it go on.
+#[cfg(test)]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AuthGate {
+    pub(crate) reached: Arc<Notify>,
+    pub(crate) release: Arc<Notify>,
 }
 
 impl Default for RelayHub {
@@ -353,6 +365,8 @@ impl Default for RelayHub {
             heartbeat_queue: Arc::default(),
             shutdown: watch::Sender::new(false),
             sockets: Arc::new(watch::Sender::new(0)),
+            #[cfg(test)]
+            auth_gate: std::sync::Mutex::default(),
         }
     }
 }
@@ -1218,6 +1232,23 @@ impl RelayHub {
         self.shutdown.subscribe()
     }
 
+    /// Parks every later `/relay` upgrade right after it is counted.
+    #[cfg(test)]
+    pub(crate) fn gate_authentication(&self) -> AuthGate {
+        let gate = AuthGate::default();
+        *self.auth_gate.lock().unwrap() = Some(gate.clone());
+        gate
+    }
+
+    #[cfg(test)]
+    async fn wait_at_auth_gate(&self) {
+        let gate = self.auth_gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.reached.notify_one();
+            gate.release.notified().await;
+        }
+    }
+
     /// Counts one running socket task until the guard drops.
     pub fn track_socket(&self) -> SocketGuard {
         self.sockets.send_modify(|open| *open += 1);
@@ -1483,6 +1514,8 @@ async fn upgrade_inner(
     // database. A shutdown that starts meanwhile either sees this upgrade
     // refused by the check below, or waits for its socket to get its 1012.
     let counted = state.relay.track_socket();
+    #[cfg(test)]
+    state.relay.wait_at_auth_gate().await;
     state.rate.check(
         "relay_connect",
         &client.0,
@@ -4893,63 +4926,57 @@ mod tests {
         assert_eq!(state.relay.heartbeat_queue.take(), [(device, at(120))]);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_upgrade_still_authenticating_holds_the_drain() {
-        // Authentication waits on a database that never answers. The upgrade
-        // must already count as a socket, or a shutdown that starts now would
-        // exit before it upgrades and its socket would never get 1012.
-        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!(
-            "postgres://inert:inert@{}/rein",
-            silent.local_addr().unwrap()
-        );
-        let state = inert_state_on(&url, Duration::from_secs(60), |_| {});
+        // An upgrade parked in authentication must already count as a socket,
+        // or a shutdown that starts now could exit before it upgrades and its
+        // socket would never get 1012.
+        let state = inert_state();
+        let gate = state.relay.gate_authentication();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (stop, stopped) = oneshot::channel::<()>();
         let server = tokio::spawn(crate::serve_until(listener, state.clone(), async {
             let _ = stopped.await;
         }));
-        let token = crate::jwt::issue_access_token(
-            &state.keystore,
-            &Uuid::now_v7().to_string(),
-            &Uuid::now_v7().to_string(),
-            &Uuid::now_v7().to_string(),
-            &Uuid::now_v7().to_string(),
-            &Uuid::now_v7().to_string(),
-            &[],
-            60,
-        )
-        .unwrap();
-        let _client = tokio::spawn(tokio_tungstenite::connect_async(format!(
-            "ws://{address}/relay?access_token={token}&proof=p&timestamp=1&nonce=n"
+        let client = tokio::spawn(tokio_tungstenite::connect_async(format!(
+            "ws://{address}/relay"
         )));
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while state.relay.open_sockets() == 0 {
-                tokio::time::sleep(Duration::from_millis(2)).await;
-            }
-        })
-        .await
-        .expect("the authenticating upgrade was not counted");
+        gate.reached.notified().await;
+        assert_eq!(
+            state.relay.open_sockets(),
+            1,
+            "the parked upgrade was not counted"
+        );
 
         stop.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !state.relay.shutting_down() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        for _ in 0..10 {
-            tokio::time::sleep(Duration::from_millis(2)).await;
+        while !state.relay.shutting_down() {
+            tokio::task::yield_now().await;
+        }
+        let stopping = Instant::now();
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
             assert!(
                 !server.is_finished(),
                 "the relay exited with an upgrade still in flight"
             );
         }
-        assert_eq!(state.relay.open_sockets(), 1);
-        server.abort();
-        drop(silent);
+
+        gate.release.notify_one();
+        match client.await.unwrap() {
+            Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+                // This request carried no token; what matters is that it was
+                // answered before the relay exited.
+                assert_eq!(response.status(), 401);
+            }
+            other => panic!("unexpected upgrade result: {other:?}"),
+        }
+        server.await.unwrap().unwrap();
+        assert!(
+            stopping.elapsed() < DRAIN_TIMEOUT,
+            "the relay only exited when its drain gave up"
+        );
+        assert_eq!(state.relay.open_sockets(), 0);
     }
 
     #[tokio::test(start_paused = true)]
