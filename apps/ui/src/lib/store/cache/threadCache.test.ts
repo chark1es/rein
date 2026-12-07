@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { ThreadSummary } from "@/gen";
+import type { HostSummary, ThreadSummary } from "@/gen";
 import { fakeIndexedDb } from "@/test/indexedDb";
 
 import { createThreadLog, type StreamTurn, type ThreadLog } from "../projection";
@@ -235,6 +235,95 @@ describe("savedLogFrom", () => {
     expect(saved?.workspace_path).toBe("/home/me/[redacted]/repo");
     expect(saved?.project_path).toBe("/home/me/[redacted]");
     expect(saved?.branch).toBe("fix/[redacted]");
+  });
+
+  it("keeps no task wait label, attachment id, file etag or host route", async () => {
+    const cache = new ThreadCache(memoryBackend());
+    await cache.saveHost(
+      "machine:m_1",
+      snapshot("journal:jrn_a", {
+        threads: [
+          {
+            ...summary("t1"),
+            waits: [
+              {
+                kind: "task",
+                task_id: "bg1",
+                task: "shell",
+                label: "deploy with my token",
+                until: null,
+              },
+              { kind: "pull_request", repository: "acme/widgets", number: 7 },
+            ],
+          } as unknown as ThreadSummary,
+        ],
+        threadSeqs: { t1: 1 },
+        hosts: [
+          {
+            host_id: "h",
+            name: "atlas",
+            platform: "linux",
+            online: true,
+            last_seen: "2026-12-01T00:00:00.000Z",
+            harnesses: [],
+            latency_ms: 12,
+            path: "direct",
+            enabled: true,
+          } as HostSummary,
+        ],
+      }),
+    );
+    const saved = await cache.loadTarget("machine:m_1");
+    expect(saved?.threads[0]?.waits).toEqual([
+      { kind: "task", task_id: "bg1", task: "shell", label: null, until: null },
+      { kind: "pull_request", repository: "acme/widgets", number: 7 },
+    ]);
+    expect(saved?.hosts[0]).toMatchObject({ name: "atlas", latency_ms: null, path: null });
+
+    const logged = savedLogFrom(
+      log([
+        {
+          ...turn("a", ""),
+          items: [
+            {
+              kind: "message",
+              itemId: "m",
+              role: "user",
+              text: "see attached",
+              attachments: [
+                {
+                  id: "att_1",
+                  name: "notes.txt",
+                  mime: "text/plain",
+                  size: 4,
+                  local_path: "/tmp/n",
+                },
+              ],
+              streaming: false,
+            },
+          ],
+          changes: {
+            thread_id: "t",
+            turn_id: "a",
+            files: [
+              { path: "src/a.rs", added: 1, removed: 0, before_etag: "e1", after_etag: "e2" },
+            ],
+            complete: true,
+            note: null,
+          },
+        } as StreamTurn,
+      ]),
+    );
+    const message = logged?.log.turns[0]?.items[0];
+    expect(message?.kind === "message" && message.attachments[0]).toMatchObject({
+      id: "",
+      name: "notes.txt",
+    });
+    expect(logged?.log.turns[0]?.changes?.files[0]).toMatchObject({
+      path: "src/a.rs",
+      before_etag: null,
+      after_etag: null,
+    });
   });
 
   it("saves a list without a credential in a title", async () => {

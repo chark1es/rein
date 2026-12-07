@@ -160,8 +160,11 @@ function savedItem(item: TurnItem): TurnItem {
         ...item,
         text: redactSecrets(item.text),
         streaming: false,
+        // The saved copy shows an attachment; it never fetches one, so the
+        // content id is not kept.
         attachments: item.attachments.map((attachment) => ({
           ...attachment,
+          id: "",
           name: redactSecrets(attachment.name),
           local_path: redactSecrets(attachment.local_path),
         })),
@@ -212,7 +215,12 @@ function savedTurn(turn: StreamTurn): StreamTurn {
   const changes = turn.changes && {
     ...turn.changes,
     note: turn.changes.note === null ? null : redactSecrets(turn.changes.note),
-    files: turn.changes.files.map((file) => ({ ...file, path: redactSecrets(file.path) })),
+    files: turn.changes.files.map((file) => ({
+      ...file,
+      path: redactSecrets(file.path),
+      before_etag: null,
+      after_etag: null,
+    })),
   };
   return { ...turn, items: turn.items.map(savedItem), changes };
 }
@@ -227,6 +235,14 @@ export function savedSummary(summary: ThreadSummary): ThreadSummary {
       ? {}
       : { project_path: redactSecrets(summary.project_path) }),
     ...(summary.branch === undefined ? {} : { branch: redactSecrets(summary.branch) }),
+    // A task wait's label is the agent's own words; only what it waits on stays.
+    ...(summary.waits === undefined
+      ? {}
+      : {
+          waits: summary.waits.map((wait) =>
+            wait.kind === "task" ? { ...wait, label: null } : wait,
+          ),
+        }),
     limit: summary.limit && {
       ...summary.limit,
       message: summary.limit.message === null ? null : redactSecrets(summary.limit.message),
@@ -448,7 +464,8 @@ export class ThreadCache {
         key: snapshot.hostKey,
         threads: kept,
         threadSeqs,
-        hosts: snapshot.hosts,
+        // How each host was reached and how fast says nothing offline.
+        hosts: snapshot.hosts.map((host) => ({ ...host, latency_ms: null, path: null })),
         localHostId: snapshot.localHostId,
       };
     };
