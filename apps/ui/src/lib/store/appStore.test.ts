@@ -2373,6 +2373,24 @@ describe("the send outbox (ADR-093)", () => {
     expect(pending()[0]).toMatchObject({ unsent: true, uncertain: true });
   });
 
+  it("never resends under the same id once an attempt may have reached an older daemon", async () => {
+    // The first attempt goes to an older build and its answer is lost; the
+    // daemon reached after the reconnect deduplicates, but cannot recognise
+    // what the older one may have appended under an id of its own.
+    fake.client.clientMessageIds = false;
+    fake.request.mockImplementationOnce(async () => {
+      setConnection("offline");
+      fake.client.clientMessageIds = true;
+      throw dropped();
+    });
+    await sendMessage(threadId, "old then new");
+    setConnection("online");
+    await settle();
+
+    expect(sends()).toHaveLength(1);
+    expect(pending()[0]).toMatchObject({ unsent: true, uncertain: true });
+  });
+
   it("sends a may-have-been-delivered reply again only as a new message", async () => {
     fake.client.clientMessageIds = false;
     fake.request.mockImplementationOnce(async () => {

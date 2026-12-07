@@ -2523,10 +2523,16 @@ type OutboxEntry = {
   daemonMachineId: string | null;
   /**
    * Whether an earlier attempt may have reached a daemon: its answer was
-   * lost after the frame was written. Such a message is only ever sent again
-   * to a daemon whose own hello says it deduplicates.
+   * lost after the frame was written. See [`mayResend`].
    */
   maybeSent: boolean;
+  /**
+   * Whether one of those attempts went to a daemon that does not
+   * deduplicate. Such a daemon may have appended the message under an id of
+   * its own, which no later daemon can recognise, so the message is never
+   * resent under its id again (ADR-093).
+   */
+  maybeSentUnkeyed: boolean;
   /** The composer draft this reply came from, see [`SendOptions.draft`]. */
   draft?: { host: string; revision: DraftRevision } | undefined;
   /** Whether the composer left `draft` in storage for the outbox to clear. */
@@ -2557,6 +2563,15 @@ type SendAttempt =
  *   sends it.
  */
 type UnsentReason = "gaveUp" | "refused" | "uncertain";
+
+/**
+ * The one rule for sending a message again under its id (ADR-093): fine if
+ * no attempt may have arrived; otherwise only to a daemon that deduplicates
+ * now, and only if every attempt that may have arrived went to one too.
+ */
+function mayResend(entry: OutboxEntry, deduplicates: boolean): boolean {
+  return !entry.maybeSent || (deduplicates && !entry.maybeSentUnkeyed);
+}
 
 /** Messages waiting for an answer, oldest first, across threads. */
 const outbox: OutboxEntry[] = [];
@@ -2773,7 +2788,7 @@ async function pumpOutbox(threadId: ThreadId): Promise<void> {
       const left = entry.since + OUTBOX_GIVE_UP_MS - Date.now();
       if (left <= 0) {
         // The host stayed out of reach. The message is kept, never dropped.
-        const uncertain = entry.maybeSent && !getClient().clientMessageIds;
+        const uncertain = !mayResend(entry, getClient().clientMessageIds);
         const host = hostLabel(threadId);
         if (!report(entry, "queued")) {
           pushToast({
@@ -2797,7 +2812,7 @@ async function pumpOutbox(threadId: ThreadId): Promise<void> {
       }
       // The connection is online, so the flag below is this socket's hello.
       const deduplicates = getClient().clientMessageIds;
-      if (entry.maybeSent && !deduplicates) {
+      if (!mayResend(entry, deduplicates)) {
         report(entry, "queued");
         keepUnsent(entry, "uncertain");
         continue;
@@ -2877,7 +2892,10 @@ async function pumpOutbox(threadId: ThreadId): Promise<void> {
           // reconnect, or after a pause when the connection itself is up and
           // only this answer was slow. The rule above decides at that point
           // whether the daemon reached then may receive it again.
-          if (!attempt.neverSent) entry.maybeSent = true;
+          if (!attempt.neverSent) {
+            entry.maybeSent = true;
+            if (!deduplicates) entry.maybeSentUnkeyed = true;
+          }
           report(entry, "queued");
           if (connectionOnline()) await pause(OUTBOX_RETRY_PAUSE_MS);
           break;
@@ -2971,6 +2989,7 @@ export async function sendMessage(
     since: Date.now(),
     daemonMachineId: getState().daemonMachineId,
     maybeSent: false,
+    maybeSentUnkeyed: false,
     draft: options.draft,
     holdsDraft: false,
   };
@@ -3020,6 +3039,7 @@ export function retryUnsentMessage(threadId: ThreadId, localId: string): boolean
     clientMessageId,
     // A new id has never been sent anywhere.
     maybeSent: fresh ? false : entry.maybeSent,
+    maybeSentUnkeyed: fresh ? false : entry.maybeSentUnkeyed,
     steer: false,
     observedTurn: undefined,
     since: Date.now(),
