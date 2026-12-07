@@ -51,6 +51,8 @@ type FakeCore = {
   config: { sessionId?: string; resumeToken?: string; paths?: Array<{ endpoint: string }> };
   callbacks: Record<string, (...args: never[]) => void>;
   calls: Array<[string, ...unknown[]]>;
+  /** Runs inside `path_closed`, like the engine ending the session there. */
+  onPathClosed?: () => void;
 };
 
 const cores = vi.hoisted(() => [] as FakeCore[]);
@@ -73,7 +75,10 @@ vi.mock("@/gen/transport-wasm/rein_transport_wasm", () => ({
       send: record("send"),
       tick: () => undefined,
       path_open: record("path_open"),
-      path_closed: record("path_closed"),
+      path_closed: (...args: unknown[]) => {
+        core.calls.push(["path_closed", ...args]);
+        core.onPathClosed?.();
+      },
       receive: record("receive"),
       redial_now: record("redial_now"),
       remove_path: record("remove_path"),
@@ -1120,6 +1125,57 @@ describe("secure transport when the relay restarts", () => {
       restart(relay as FakeSocket);
       expect(frames).toEqual([]);
       expect(core.calls.some(([name]) => name === "path_restarting")).toBe(true);
+    });
+  });
+});
+
+describe("secure transport and the stored ticket", () => {
+  it("keeps the ticket when a resume attempt's socket just drops", async () => {
+    await withSockets(async () => {
+      const ticket = JSON.stringify({ sessionId: "33".repeat(16), resumeToken: "44".repeat(32) });
+      secrets.store.set("test.drop-keeps", ticket);
+      const options = {
+        remote: remote(
+          [{ kind: "direct" as const, endpoint: "ws://192.168.1.20:47810/secure" }],
+          "test.drop-keeps",
+        ),
+      };
+      const { frames } = start(options);
+      await waitFor(() => FakeSocket.instances.length === 1);
+      (FakeSocket.instances[0] as FakeSocket).onclose?.({ reason: "" });
+      expect(frames[0]?.error?.kind).toBe("allPathsClosed");
+      expect(secrets.store.get("test.drop-keeps")).toBe(ticket);
+
+      start(options);
+      await waitFor(() => cores.length === 2);
+      expect(cores[1]?.config.resumeToken).toBe("44".repeat(32));
+    });
+  });
+
+  it("lets the engine's own close decide when it ends the session inside path_closed", async () => {
+    await withSockets(async () => {
+      secrets.store.set(
+        "test.engine-first",
+        JSON.stringify({ sessionId: "33".repeat(16), resumeToken: "44".repeat(32) }),
+      );
+      const { frames } = start({
+        remote: remote(
+          [{ kind: "direct", endpoint: "ws://192.168.1.20:47810/secure" }],
+          "test.engine-first",
+        ),
+      });
+      await waitFor(() => FakeSocket.instances.length === 1);
+      const core = cores[0] as FakeCore;
+      // The engine counts this close as a silent refusal and ends the session
+      // while `path_closed` is still running.
+      core.onPathClosed = () =>
+        (core.callbacks.closed as (reason: string) => void)("session expired");
+      (FakeSocket.instances[0] as FakeSocket).onclose?.({ reason: "" });
+      await waitFor(() => cores.length === 2);
+      // Not an `allPathsClosed` close: a fresh session in place, no ticket.
+      expect(frames).toEqual([]);
+      expect(cores[1]?.config.resumeToken).toBeUndefined();
+      expect(secrets.store.has("test.engine-first")).toBe(true);
     });
   });
 });

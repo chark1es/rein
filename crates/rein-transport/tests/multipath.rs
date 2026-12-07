@@ -1230,3 +1230,25 @@ fn a_standby_relay_restart_says_nothing_while_another_path_carries_the_session()
     harness.apply(effects, harness.now);
     assert_eq!(harness.state(), TransportSessionState::Online);
 }
+
+#[test]
+fn an_older_daemon_refusing_the_only_path_before_welcome_ends_the_attempt_as_expired() {
+    let (client, daemon) = identities();
+    let mut peer = Peer::new(daemon.clone(), client.public().noise_public);
+    peer.drop_on_open = true;
+    let mut config = config(&client, &daemon, None);
+    config.resume = Some(rein_transport::session::ResumeTicket {
+        session_id: CLIENT_SESSION,
+        token: [0x11; TOKEN_LEN],
+    });
+    let mut harness = Harness::start(config, &[TransportPathKind::Direct], peer);
+    harness.allow_close = true;
+    let path = harness.paths[0];
+    let effects = harness.engine.on_path_open(path, 0).expect("open");
+    harness.apply(effects, 0);
+    assert_eq!(
+        harness.closed.as_deref(),
+        Some(SESSION_EXPIRED_REASON),
+        "otherwise every later attempt presents the same stale ticket"
+    );
+}

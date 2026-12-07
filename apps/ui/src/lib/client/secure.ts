@@ -57,6 +57,12 @@ const OPEN_TIMEOUT_MS = 8_000;
 const SESSION_EXPIRED_REASON = "session expired";
 
 /**
+ * Engine close reasons that refuse the presented ticket for good
+ * (`RejectReason::Revoked`, `RejectReason::Unsupported`).
+ */
+const TICKET_REFUSED_REASONS = new Set(["device was revoked", "unsupported transport version"]);
+
+/**
  * Relay error codes that mean the machine's daemon is not connected. They end
  * the relay path at once (with or without a `conn_id`: an older relay omits
  * it) instead of letting it wait out the handshake deadline.
@@ -282,6 +288,12 @@ export class SecureTransport implements Transport {
   private openedOnce = false;
   /** Set synchronously when the engine ends the session; see `onStatus`. */
   private engineClosed = false;
+  /**
+   * The daemon refused the presented ticket for good (revoked, unsupported
+   * version). Only then is the ticket forgotten when the attempt ends; a
+   * dropped socket or a transport error leaves it for the next attempt.
+   */
+  private ticketRefused = false;
   /** The next start ignores the stored ticket and begins a new session. */
   private freshSession = false;
   /** A refused resume restarted this transport once already. */
@@ -732,6 +744,9 @@ export class SecureTransport implements Transport {
     if (
       !this.established &&
       !this.notifiedClose &&
+      // The engine may have ended the session inside `path_closed` (a
+      // silent refusal); its close callback decides how this attempt ends.
+      !this.engineClosed &&
       live.length > 0 &&
       live.every((other) => this.closedPaths.has(other))
     ) {
@@ -1126,6 +1141,7 @@ export class SecureTransport implements Transport {
   private onEngineClosed(reason: string): void {
     if (this.notifiedClose) return;
     this.engineClosed = true;
+    if (TICKET_REFUSED_REASONS.has(reason)) this.ticketRefused = true;
     if (reason === SESSION_EXPIRED_REASON) {
       // The daemon no longer holds this session (its grace ran out or it
       // restarted). The ticket is useless; never offer it again.
@@ -1188,9 +1204,11 @@ export class SecureTransport implements Transport {
     // A failed resume must not poison every later attempt: drop the ticket so
     // the next transport starts a fresh logical session. A first handshake
     // that never authenticated keeps the pending PSK for a retry or re-pair.
-    // A relay restart is not a refusal: the daemon still holds the session
-    // for its resume grace, so the next attempt should resume it.
-    if (!this.established && this.resumeAttempted && error?.kind !== "relayRestarting") {
+    // Forget the ticket only when the daemon refused it. A dropped socket,
+    // a relay restart or a transport error is not a refusal: the daemon may
+    // still hold the session for its resume grace, so the next attempt should
+    // present it again. (An expired session forgets it in `onEngineClosed`.)
+    if (!this.established && this.resumeAttempted && this.ticketRefused) {
       forgetSecret(this.sessionKey);
     }
 

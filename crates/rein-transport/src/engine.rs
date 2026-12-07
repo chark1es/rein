@@ -470,7 +470,18 @@ impl TransportEngine {
                 .is_some_and(|runtime| runtime.awaiting_welcome && runtime.open_had_ticket);
         if silently_refused {
             self.silent_refusals += 1;
-            if self.silent_refusals >= 2 {
+            // Before any `Welcome`, a refusal on the last path standing is
+            // as good as two: the attempt is over either way, and only an
+            // expiry makes the next one stop presenting the stale ticket.
+            let last_path = !self.established
+                && self.paths.iter().all(|(id, runtime)| {
+                    *id == path
+                        || matches!(
+                            runtime.state,
+                            TransportPathState::Failed | TransportPathState::Disabled
+                        )
+                });
+            if self.silent_refusals >= 2 || last_path {
                 self.end(&mut effects, SESSION_EXPIRED_REASON);
                 return effects;
             }
