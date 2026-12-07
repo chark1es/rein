@@ -49,30 +49,40 @@ export type ComputerSignInPhase =
   /** An older daemon or relay: only `reind login` signs this computer in. */
   | { kind: "unsupported" };
 
-/** What a run came to: `transient` when the daemon could not be asked. */
-export type RunResult = "done" | "transient";
+/**
+ * What a run came to: `transient` when the daemon could not be asked, `stale`
+ * when the session or the daemon connection it began with went away first.
+ */
+export type RunResult = "done" | "transient" | "stale";
 
-/** The account and relay the app is signed in to, when it may sign in its computer. */
-export type SignInTarget = { connectUrl: string; userId: string };
+/**
+ * What one attempt is bound to: the account and relay the app is signed in
+ * to, and the connection to the local daemon it asks.
+ */
+export type SignInTarget = { connectUrl: string; userId: string; client: ReinClient };
 
 export type ComputerSignInDeps = {
   /** The app's own sign-in, when this app is the desktop on its local daemon. */
   target(): SignInTarget | null;
-  relayStatus(): Promise<RelayLinkStatus | null>;
+  relayStatus(client: ReinClient): Promise<RelayLinkStatus | null>;
   /**
    * Whether the daemon offers the sign-in on this connection
    * (`hello.connect_sign_in`). Known once the daemon has answered a request.
    */
-  supported(): boolean;
+  supported(client: ReinClient): boolean;
   provider(connectUrl: string): Promise<string | null>;
-  start(request: {
-    connect_url: string;
-    provider: string;
-    expected_user_id: string;
-    replace: boolean;
-  }): Promise<ConnectSignInOutcome>;
-  cancel(): Promise<void>;
-  approve(grantId: string, userCode: string): Promise<void>;
+  start(
+    client: ReinClient,
+    request: {
+      connect_url: string;
+      provider: string;
+      expected_user_id: string;
+      replace: boolean;
+    },
+  ): Promise<ConnectSignInOutcome>;
+  cancel(client: ReinClient): Promise<void>;
+  /** Approves with the app's session; refuses when it is no longer `target`'s. */
+  approve(target: SignInTarget, grantId: string, userCode: string): Promise<void>;
   delay(ms: number): Promise<void>;
   now(): number;
 };
@@ -97,6 +107,7 @@ export type ComputerSignIn = {
   subscribe(listener: Listener): () => void;
   /** Makes this computer reachable; `replace` moves it from another account or relay. */
   run(options?: { replace?: boolean; auto?: boolean }): Promise<RunResult>;
+  /** Forgets the attempt in progress (a sign-out); it reports nothing more. */
   reset(): void;
 };
 
@@ -113,141 +124,199 @@ function connectCode(error: unknown): { code: string | undefined; status: number
   return { code: value?.code, status: value?.status };
 }
 
+function sameTarget(a: SignInTarget | null, b: SignInTarget | null): boolean {
+  return (
+    a !== null &&
+    b !== null &&
+    a.userId === b.userId &&
+    a.connectUrl === b.connectUrl &&
+    a.client === b.client
+  );
+}
+
+/** A run stopped because its session or connection went away. */
+const STALE = Symbol("stale");
+
 export function createComputerSignIn(deps: ComputerSignInDeps): ComputerSignIn {
   let phase: ComputerSignInPhase = { kind: "idle" };
-  let running: Promise<RunResult> | null = null;
+  // Bumped by every new attempt and by a reset: an attempt whose epoch is
+  // not the current one, or whose session or connection changed, is stale.
+  // It reports nothing and never approves.
+  let epoch = 0;
+  let running: { target: SignInTarget | null; promise: Promise<RunResult> } | null = null;
   const listeners = new Set<Listener>();
   const set = (next: ComputerSignInPhase) => {
     phase = next;
     for (const listener of [...listeners]) listener();
   };
 
-  const waitForLink = async (): Promise<ComputerSignInPhase> => {
-    const deadline = deps.now() + SIGN_IN_WAIT_MS;
-    while (deps.now() < deadline) {
-      await deps.delay(SIGN_IN_POLL_MS);
+  const attempt = async (
+    target: SignInTarget | null,
+    mine: number,
+    replace: boolean,
+    auto: boolean,
+  ): Promise<RunResult> => {
+    const live = () => mine === epoch && sameTarget(deps.target(), target);
+    /** Waits for `work`, then gives up if the attempt went stale meanwhile. */
+    const settle = async <T>(work: Promise<T>): Promise<T> => {
+      const value = await work;
+      if (!live()) throw STALE;
+      return value;
+    };
+    const report = (next: ComputerSignInPhase) => {
+      if (live()) set(next);
+    };
+
+    const waitForLink = async (client: ReinClient): Promise<ComputerSignInPhase> => {
+      const deadline = deps.now() + SIGN_IN_WAIT_MS;
+      while (deps.now() < deadline) {
+        await settle(deps.delay(SIGN_IN_POLL_MS));
+        let status: RelayLinkStatus | null;
+        try {
+          status = await deps.relayStatus(client);
+        } catch {
+          if (!live()) throw STALE;
+          // A daemon that restarts mid-way answers again shortly.
+          continue;
+        }
+        if (!live()) throw STALE;
+        if (!status) continue;
+        if (status.sign_in?.state === "failed") {
+          return { kind: "failed", reason: status.sign_in.error ?? "unreachable" };
+        }
+        if (status.state === "connected" || status.sign_in?.state === "signed_in") {
+          return { kind: "reachable" };
+        }
+      }
+      await deps.cancel(client).catch(() => undefined);
+      return { kind: "failed", reason: "timeout" };
+    };
+
+    const run = async (): Promise<RunResult> => {
+      if (!target) {
+        report({ kind: "idle" });
+        return "done";
+      }
+      const { client } = target;
+      if (!auto) report({ kind: "working" });
+
       let status: RelayLinkStatus | null;
       try {
-        status = await deps.relayStatus();
-      } catch {
-        // A daemon that restarts mid-way answers again shortly.
-        continue;
-      }
-      if (!status) continue;
-      if (status.sign_in?.state === "failed") {
-        return { kind: "failed", reason: status.sign_in.error ?? "unreachable" };
-      }
-      if (status.state === "connected" || status.sign_in?.state === "signed_in") {
-        return { kind: "reachable" };
-      }
-    }
-    await deps.cancel().catch(() => undefined);
-    return { kind: "failed", reason: "timeout" };
-  };
-
-  const attempt = async (replace: boolean, auto: boolean): Promise<RunResult> => {
-    const target = deps.target();
-    if (!target) {
-      set({ kind: "idle" });
-      return "done";
-    }
-    if (!auto) set({ kind: "working" });
-
-    let status: RelayLinkStatus | null;
-    try {
-      status = await deps.relayStatus();
-    } catch (error) {
-      if (isUnsupported(error)) {
-        set({ kind: "unsupported" });
+        status = await settle(deps.relayStatus(client));
+      } catch (error) {
+        if (error === STALE || !live()) return "stale";
+        if (isUnsupported(error)) {
+          report({ kind: "unsupported" });
+          return "done";
+        }
+        if (auto) return "transient";
+        report({ kind: "failed", reason: "unreachable" });
         return "done";
       }
-      if (auto) return "transient";
-      set({ kind: "failed", reason: "unreachable" });
-      return "done";
-    }
-    // A daemon without the secure transport never joins the relay.
-    if (!status || status.state === "off") {
-      set({ kind: "idle" });
-      return "done";
-    }
-    const linked = status.state === "connected" || status.state === "connecting";
-    if (!deps.supported()) {
-      // An older daemon: it would answer the request on a frame the client
-      // cannot match, so it is never asked. The row keeps its `reind login`
-      // hint, and says nothing more about a computer that is already linked.
-      set(linked ? { kind: "idle" } : { kind: "unsupported" });
-      return "done";
-    }
-
-    let provider: string | null;
-    try {
-      provider = await deps.provider(target.connectUrl);
-    } catch {
-      if (auto) return "transient";
-      set({ kind: "failed", reason: "unreachable" });
-      return "done";
-    }
-    if (!provider) {
-      set(linked ? { kind: "idle" } : { kind: "failed", reason: "noProvider" });
-      return "done";
-    }
-
-    let outcome: ConnectSignInOutcome;
-    try {
-      outcome = await deps.start({
-        connect_url: target.connectUrl,
-        provider,
-        expected_user_id: target.userId,
-        replace,
-      });
-    } catch (error) {
-      if (isUnsupported(error) || signInUnsupported(error)) {
-        // A daemon that refused it after all (the connection was replaced by
-        // an older daemon's): as above.
-        set(linked ? { kind: "idle" } : { kind: "unsupported" });
+      // A daemon without the secure transport never joins the relay.
+      if (!status || status.state === "off") {
+        report({ kind: "idle" });
         return "done";
       }
-      if (auto) return "transient";
-      set({ kind: "failed", reason: "unreachable" });
-      return "done";
-    }
-
-    switch (outcome.outcome) {
-      case "already_signed_in":
-        set(auto ? { kind: "idle" } : { kind: "reachable" });
+      const linked = status.state === "connected" || status.state === "connecting";
+      if (!deps.supported(client)) {
+        // An older daemon: it would answer the request on a frame the client
+        // cannot match, so it is never asked. The row keeps its `reind login`
+        // hint, and says nothing more about a computer that is already linked.
+        report(linked ? { kind: "idle" } : { kind: "unsupported" });
         return "done";
-      case "signed_in_elsewhere":
-        set({ kind: "elsewhere", conflict: outcome.conflict, connectUrl: outcome.connect_url });
-        return "done";
-      case "started":
-        break;
-    }
+      }
 
-    set({ kind: "working" });
-    try {
-      await deps.approve(outcome.grant_id, outcome.user_code);
-    } catch (error) {
-      await deps.cancel().catch(() => undefined);
-      const { code, status: httpStatus } = connectCode(error);
-      if (httpStatus === 404 && code !== "grant_not_found") {
-        // A relay older than the approve endpoint.
-        set({ kind: "unsupported" });
-      } else if (code === "device_key_claimed") {
-        // This computer's key belongs to another account on this relay.
-        set({ kind: "elsewhere", conflict: "different_account", connectUrl: target.connectUrl });
-      } else if (code === "device_revoked") {
-        set({ kind: "failed", reason: "revoked" });
-      } else if (code === "grant_expired") {
-        set({ kind: "failed", reason: "expired" });
-      } else if (code === undefined || httpStatus === undefined || httpStatus >= 500) {
-        set({ kind: "failed", reason: "unreachable" });
-      } else {
-        set({ kind: "failed", reason: "refused" });
+      let provider: string | null;
+      try {
+        provider = await settle(deps.provider(target.connectUrl));
+      } catch (error) {
+        if (error === STALE || !live()) return "stale";
+        if (auto) return "transient";
+        report({ kind: "failed", reason: "unreachable" });
+        return "done";
+      }
+      if (!provider) {
+        report(linked ? { kind: "idle" } : { kind: "failed", reason: "noProvider" });
+        return "done";
+      }
+
+      let outcome: ConnectSignInOutcome;
+      try {
+        outcome = await settle(
+          deps.start(client, {
+            connect_url: target.connectUrl,
+            provider,
+            expected_user_id: target.userId,
+            replace,
+          }),
+        );
+      } catch (error) {
+        if (error === STALE || !live()) return "stale";
+        if (isUnsupported(error) || signInUnsupported(error)) {
+          // A daemon that refused it after all: as above.
+          report(linked ? { kind: "idle" } : { kind: "unsupported" });
+          return "done";
+        }
+        if (auto) return "transient";
+        report({ kind: "failed", reason: "unreachable" });
+        return "done";
+      }
+
+      switch (outcome.outcome) {
+        case "already_signed_in":
+          report(auto ? { kind: "idle" } : { kind: "reachable" });
+          return "done";
+        case "signed_in_elsewhere":
+          report({
+            kind: "elsewhere",
+            conflict: outcome.conflict,
+            connectUrl: outcome.connect_url,
+          });
+          return "done";
+        case "started":
+          break;
+      }
+
+      report({ kind: "working" });
+      try {
+        // The last check before the app's session vouches for the grant.
+        if (!live()) throw STALE;
+        await settle(deps.approve(target, outcome.grant_id, outcome.user_code));
+      } catch (error) {
+        if (error === STALE || !live()) return "stale";
+        await deps.cancel(client).catch(() => undefined);
+        const { code, status: httpStatus } = connectCode(error);
+        if (httpStatus === 404 && code !== "grant_not_found") {
+          // A relay older than the approve endpoint.
+          report({ kind: "unsupported" });
+        } else if (code === "device_key_claimed") {
+          // This computer's key belongs to another account on this relay.
+          report({
+            kind: "elsewhere",
+            conflict: "different_account",
+            connectUrl: target.connectUrl,
+          });
+        } else if (code === "device_revoked") {
+          report({ kind: "failed", reason: "revoked" });
+        } else if (code === "grant_expired") {
+          report({ kind: "failed", reason: "expired" });
+        } else if (code === undefined || httpStatus === undefined || httpStatus >= 500) {
+          report({ kind: "failed", reason: "unreachable" });
+        } else {
+          report({ kind: "failed", reason: "refused" });
+        }
+        return "done";
+      }
+      try {
+        report(await waitForLink(client));
+      } catch (error) {
+        if (error === STALE) return "stale";
+        throw error;
       }
       return "done";
-    }
-    set(await waitForLink());
-    return "done";
+    };
+    return run();
   };
 
   return {
@@ -257,13 +326,25 @@ export function createComputerSignIn(deps: ComputerSignInDeps): ComputerSignIn {
       return () => listeners.delete(listener);
     },
     run({ replace = false, auto = false } = {}) {
-      // One run at a time; a press while one runs joins it.
-      running ??= attempt(replace, auto).finally(() => {
-        running = null;
-      });
-      return running;
+      const target = deps.target();
+      // A press while a run for the same session and connection is under
+      // way joins it. Anything else is a new attempt, and the old one is
+      // stale from here on.
+      if (running && sameTarget(running.target, target)) return running.promise;
+      epoch += 1;
+      const mine = epoch;
+      const current = {
+        target,
+        promise: attempt(target, mine, replace, auto).finally(() => {
+          if (running === current) running = null;
+        }),
+      };
+      running = current;
+      return current.promise;
     },
     reset() {
+      epoch += 1;
+      running = null;
       set({ kind: "idle" });
     },
   };
@@ -291,27 +372,35 @@ export const computerSignIn = createComputerSignIn({
     if (!attachedToLocalDaemon()) return null;
     const state = remoteStore.getState();
     if (state.phase !== "signed_in" || !state.user) return null;
-    return { connectUrl: state.connectUrl, userId: state.user.id };
+    return { connectUrl: state.connectUrl, userId: state.user.id, client: getClient() };
   },
   // Called through, so the import cycle with the row is only ever used at
   // run time.
-  relayStatus: () => loadRelayStatus(),
-  supported: () => getClient().connectSignIn,
+  relayStatus: (client) => loadRelayStatus(client),
+  supported: (client) => client.connectSignIn,
   provider: (connectUrl) => deviceGrantProvider(connectUrl),
-  async start(request) {
-    const response = await getClient().request(
+  async start(client, request) {
+    const response = await client.request(
       { type: "start_connect_sign_in", ...request },
       { timeoutMs: DAEMON_REQUEST_TIMEOUT_MS },
     );
     return response.sign_in;
   },
-  async cancel() {
-    await getClient().request({ type: "cancel_connect_sign_in" }, { timeoutMs: 5_000 });
+  async cancel(client) {
+    await client.request({ type: "cancel_connect_sign_in" }, { timeoutMs: 5_000 });
   },
-  async approve(grantId, userCode) {
+  async approve(target, grantId, userCode) {
     const client = currentConnectClient() ?? (await loadConnectClient());
-    // Signed out between the check and the approval: as if the relay said so.
-    if (!client) throw new RemoteFailure({ kind: "connectStatus", params: { status: 401 } });
+    // Signed out, or signed in again as someone else, between the check and
+    // the approval: as if the relay refused. Another account's session must
+    // never vouch for this attempt's grant.
+    if (
+      !client ||
+      client.user.id !== target.userId ||
+      client.connectUrl.replace(/\/+$/, "") !== target.connectUrl.replace(/\/+$/, "")
+    ) {
+      throw new RemoteFailure({ kind: "connectStatus", params: { status: 401 } });
+    }
     await client.approveDeviceGrant(grantId, userCode);
   },
   delay: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
@@ -364,29 +453,34 @@ export function watchComputerSignIn(
   runner: ComputerSignIn = computerSignIn,
   hooks: {
     subscribe: (listener: () => void) => () => void;
-    signedInDevice: () => string | null;
+    /** Who the app is signed in as, and where; `null` when signed out. */
+    signedInSession: () => string | null;
     onClientChange: (listener: (client: ReinClient) => void) => () => void;
     current: () => ReinClient;
   } = {
     subscribe: remoteStore.subscribe,
-    signedInDevice: () => {
+    signedInSession: () => {
       const state = remoteStore.getState();
-      return state.phase === "signed_in" ? (state.device?.id ?? null) : null;
+      if (state.phase !== "signed_in" || !state.user) return null;
+      return [state.user.id, state.connectUrl, state.device?.id ?? ""].join("\n");
     },
     onClientChange,
     current: getClient,
   },
 ): () => void {
-  // Connections already tried for the current sign-in. A new sign-in starts
-  // over; a connection that could not be asked is tried again when it is
-  // next ready.
+  // Connections already tried for the current sign-in. A new sign-in (as
+  // another account, or on another relay) starts over with its own set; a
+  // connection that could not be asked is tried again when it is next ready.
   let tried = new WeakSet<object>();
-  let device: string | null = null;
+  let session: string | null = null;
   const kick = (client: ReinClient) => {
-    if (!device || tried.has(client)) return;
-    tried.add(client);
+    if (!session || tried.has(client)) return;
+    // The set of the sign-in this run belongs to: a run that ends after the
+    // next sign-in never touches that one's record.
+    const forThisSession = tried;
+    forThisSession.add(client);
     void runner.run({ auto: true }).then((result) => {
-      if (result === "transient") tried.delete(client);
+      if (result === "transient") forThisSession.delete(client);
     });
   };
   const hooked = new WeakSet<object>();
@@ -396,9 +490,9 @@ export function watchComputerSignIn(
     client.onReady(() => kick(client));
   };
   const stopStore = hooks.subscribe(() => {
-    const next = hooks.signedInDevice();
-    if (next === device) return;
-    device = next;
+    const next = hooks.signedInSession();
+    if (next === session) return;
+    session = next;
     tried = new WeakSet();
     if (!next) {
       runner.reset();
@@ -409,8 +503,8 @@ export function watchComputerSignIn(
   const stopClient = hooks.onClientChange(hook);
   const first = hooks.current();
   hook(first);
-  device = hooks.signedInDevice();
-  if (device) kick(first);
+  session = hooks.signedInSession();
+  if (session) kick(first);
   return () => {
     stopStore();
     stopClient();

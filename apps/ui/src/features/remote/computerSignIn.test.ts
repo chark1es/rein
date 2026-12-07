@@ -24,7 +24,10 @@ import {
   watchComputerSignIn,
 } from "./computerSignIn";
 
-const TARGET = { connectUrl: "https://connect.example.com", userId: "user-1" };
+/** The local daemon connection an attempt asks. */
+const DAEMON = { name: "local daemon" } as unknown as ReinClient;
+
+const TARGET = { connectUrl: "https://connect.example.com", userId: "user-1", client: DAEMON };
 
 function status(partial: Partial<RelayLinkStatus> & Pick<RelayLinkStatus, "state">) {
   return { attempts: 0, ...partial } as RelayLinkStatus;
@@ -82,13 +85,13 @@ describe("computer sign-in", () => {
 
     await expect(runner.run({ auto: true })).resolves.toBe("done");
 
-    expect(deps.start).toHaveBeenCalledWith({
+    expect(deps.start).toHaveBeenCalledWith(DAEMON, {
       connect_url: TARGET.connectUrl,
       provider: "orbit",
       expected_user_id: "user-1",
       replace: false,
     });
-    expect(deps.approve).toHaveBeenCalledWith("grant-1", "ABCD-1234");
+    expect(deps.approve).toHaveBeenCalledWith(TARGET, "grant-1", "ABCD-1234");
     expect(deps.delay).toHaveBeenCalledWith(SIGN_IN_POLL_MS);
     expect(runner.getPhase()).toEqual({ kind: "reachable" });
   });
@@ -143,7 +146,7 @@ describe("computer sign-in", () => {
         status({ state: "connecting", sign_in: { state: "signed_in", connect_url: "x" } }),
       );
     await runner.run({ replace: true });
-    expect(deps.start).toHaveBeenLastCalledWith(expect.objectContaining({ replace: true }));
+    expect(deps.start).toHaveBeenLastCalledWith(DAEMON, expect.objectContaining({ replace: true }));
     expect(runner.getPhase()).toEqual({ kind: "reachable" });
   });
 
@@ -272,6 +275,106 @@ describe("computer sign-in", () => {
   });
 });
 
+describe("computer sign-in across sessions", () => {
+  /** A promise the test settles by hand. */
+  function deferred<T>() {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>((done) => {
+      resolve = done;
+    });
+    return { promise, resolve };
+  }
+
+  const ACCOUNT_A = TARGET;
+  const otherRelay = {
+    connectUrl: "https://other-connect.example.com",
+    userId: "user-2",
+    client: DAEMON,
+  };
+  const otherAccount = { ...TARGET, userId: "user-3" };
+
+  for (const [name, accountB] of [
+    ["another relay", otherRelay],
+    ["the same relay with another account", otherAccount],
+  ] as const) {
+    it(`a sign-in as B on ${name} never joins A's pending enrolment`, async () => {
+      let signedIn: typeof ACCOUNT_A | null = ACCOUNT_A;
+      const startA = deferred<ConnectSignInOutcome>();
+      const startedB: ConnectSignInOutcome = { ...started, grant_id: "grant-B" };
+      const deps = fakes({ target: vi.fn(() => signedIn) });
+      deps.start.mockImplementationOnce(() => startA.promise).mockResolvedValueOnce(startedB);
+      deps.relayStatus
+        .mockResolvedValueOnce(status({ state: "not_signed_in" }))
+        .mockResolvedValueOnce(status({ state: "not_signed_in" }))
+        .mockResolvedValueOnce(status({ state: "connected" }));
+      const runner = createComputerSignIn(deps);
+
+      // A's automatic run asks the daemon and waits on it.
+      const runA = runner.run({ auto: true });
+      await vi.waitFor(() => expect(deps.start).toHaveBeenCalledTimes(1));
+
+      // A signs out; B signs in. B gets an attempt of its own.
+      signedIn = null;
+      runner.reset();
+      signedIn = accountB;
+      const runB = runner.run({ auto: true });
+      expect(runB).not.toBe(runA);
+      await expect(runB).resolves.toBe("done");
+      expect(deps.start).toHaveBeenLastCalledWith(
+        DAEMON,
+        expect.objectContaining({
+          connect_url: accountB.connectUrl,
+          expected_user_id: accountB.userId,
+        }),
+      );
+      expect(runner.getPhase()).toEqual({ kind: "reachable" });
+
+      // A's daemon answer arrives late: it approves nothing and says nothing.
+      startA.resolve(started);
+      await expect(runA).resolves.toBe("stale");
+      expect(deps.approve).toHaveBeenCalledTimes(1);
+      expect(deps.approve).toHaveBeenCalledWith(accountB, "grant-B", "ABCD-1234");
+      expect(runner.getPhase()).toEqual({ kind: "reachable" });
+    });
+  }
+
+  it("a session change while A waits for its link ends A without a word", async () => {
+    let signedIn: typeof ACCOUNT_A | null = ACCOUNT_A;
+    const link = deferred<RelayLinkStatus>();
+    const deps = fakes({ target: vi.fn(() => signedIn) });
+    deps.relayStatus
+      .mockResolvedValueOnce(status({ state: "not_signed_in" }))
+      .mockImplementationOnce(() => link.promise);
+    const runner = createComputerSignIn(deps);
+    const runA = runner.run({ auto: true });
+    await vi.waitFor(() => expect(deps.relayStatus).toHaveBeenCalledTimes(2));
+    expect(runner.getPhase()).toEqual({ kind: "working" });
+
+    signedIn = otherAccount;
+    link.resolve(status({ state: "connected" }));
+    await expect(runA).resolves.toBe("stale");
+    // A's success is not reported to B.
+    expect(runner.getPhase()).toEqual({ kind: "working" });
+  });
+
+  it("an attempt whose daemon connection was replaced never approves", async () => {
+    let signedIn: typeof ACCOUNT_A | null = ACCOUNT_A;
+    const startA = deferred<ConnectSignInOutcome>();
+    const deps = fakes({ target: vi.fn(() => signedIn) });
+    deps.start.mockImplementationOnce(() => startA.promise);
+    const runner = createComputerSignIn(deps);
+    const runA = runner.run({ auto: true });
+    await vi.waitFor(() => expect(deps.start).toHaveBeenCalledTimes(1));
+
+    // The app moved to a new connection (a remote machine, or a restarted
+    // daemon): the old attempt is over.
+    signedIn = { ...ACCOUNT_A, client: { name: "another daemon" } as unknown as ReinClient };
+    startA.resolve(started);
+    await expect(runA).resolves.toBe("stale");
+    expect(deps.approve).not.toHaveBeenCalled();
+  });
+});
+
 describe("automatic computer sign-in", () => {
   type Ready = () => void;
   function client() {
@@ -302,7 +405,7 @@ describe("automatic computer sign-in", () => {
           storeListener = null;
         };
       },
-      signedInDevice: () => device,
+      signedInSession: () => device,
       onClientChange: (listener) => {
         clientListener = listener;
         return () => {
@@ -364,6 +467,32 @@ describe("automatic computer sign-in", () => {
     expect(runner.reset).toHaveBeenCalled();
     device = "desktop-2";
     storeListener?.();
+    expect(runner.run).toHaveBeenCalledTimes(2);
+  });
+
+  it("a run that ends after the next sign-in never touches that sign-in's record", async () => {
+    let finishA!: (result: "transient") => void;
+    runner.run.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishA = resolve;
+        }),
+    );
+    device = "user-a";
+    stop = watch();
+    expect(runner.run).toHaveBeenCalledTimes(1);
+
+    device = "user-b";
+    storeListener?.();
+    expect(runner.run).toHaveBeenCalledTimes(2);
+    await Promise.resolve();
+
+    // A's run comes back as transient after B's started: B's connection
+    // stays tried, so a ready connection does not start B a second time.
+    finishA("transient");
+    await Promise.resolve();
+    await Promise.resolve();
+    current.fireReady();
     expect(runner.run).toHaveBeenCalledTimes(2);
   });
 

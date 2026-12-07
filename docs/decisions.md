@@ -6122,7 +6122,11 @@ brings it back. A check that fails for any other reason (the network) keeps the 
 
 **The app.** It runs once per app start, sign-in or new connection to the local daemon (a daemon
 that could not be asked is tried again when that connection is next ready), and again only when
-the person presses **Make this computer reachable**. It never loops on its own. It is skipped when
+the person presses **Make this computer reachable**. It never loops on its own. Each attempt is bound
+to the account, the rein-connect URL and the daemon connection it began with; a sign-out, a sign-in
+as anyone else or on another relay, or a new daemon connection makes it stale, and a stale attempt
+reports nothing and never approves. The new session gets an attempt of its own, and the approval
+itself refuses when the app's session is no longer the attempt's. It is skipped when
 the app is attached to a remote machine, on the phone and in the browser. The relay-link row in
 Settings → Hosts says "Making this computer reachable…", then "Reachable from your other devices";
 a failure gets one short reason and the button, with the `reind login` command kept as quieter help.

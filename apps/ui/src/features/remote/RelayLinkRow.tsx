@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 
 import type { RelayLinkStatus } from "@/gen";
-import { outcomeUnknown } from "@/lib/client/client";
+import { outcomeUnknown, type ReinClient } from "@/lib/client/client";
 import { ReinRequestError } from "@/lib/client/errors";
 import { formatDateTime } from "@/lib/i18n";
 import { getClient, onClientChange } from "@/lib/store/appStore";
@@ -25,9 +25,11 @@ const UNSUPPORTED: ReadonlySet<string> = new Set([
   "unsupported",
 ]);
 
-/** Asks the connected daemon for its own relay link. */
-export async function loadRelayStatus(): Promise<RelayLinkStatus | null> {
-  const response = await getClient().request(
+/** Asks the connected daemon (or `client`'s) for its own relay link. */
+export async function loadRelayStatus(
+  client: ReinClient = getClient(),
+): Promise<RelayLinkStatus | null> {
+  const response = await client.request(
     { type: "get_relay_status" },
     { timeoutMs: RELAY_STATUS_TIMEOUT_MS },
   );
