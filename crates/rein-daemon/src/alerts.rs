@@ -2041,4 +2041,192 @@ mod tests {
         service.set_enabled(false).await.expect("disable");
         assert_eq!(service.held().await, 0);
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn alerts_held_for_one_account_never_reach_another() {
+        // A loses the relay, signs out, B signs in within the TTL: A's thread
+        // titles must not go out over B's socket.
+        let relay = FlakyRelay::down();
+        let service = flaky_service(&relay).await;
+        assert!(!service.publish(&named("th_a"), AgentAlertState::Approval, Utc::now()).await);
+        assert_eq!(service.held().await, 1);
+
+        relay.switch_session(None);
+        settle().await;
+        assert_eq!(service.held().await, 0, "a sign-out drops what the session held");
+
+        relay.switch_session(Some(account("b")));
+        relay.reconnect();
+        settle().await;
+        assert!(relay.sent.lock().await.is_empty());
+
+        // Straight from A to B, without a sign-out in between, too.
+        let relay = FlakyRelay::down();
+        let service = flaky_service(&relay).await;
+        service
+            .publish(&named("th_a"), AgentAlertState::Completed, Utc::now())
+            .await;
+        relay.switch_session(Some(account("b")));
+        relay.reconnect();
+        settle().await;
+        assert!(relay.sent.lock().await.is_empty(), "B's socket carries none of A's alerts");
+        assert_eq!(service.held().await, 0);
+        // B's own alerts still flow.
+        assert!(service.publish(&named("th_b"), AgentAlertState::Completed, Utc::now()).await);
+        assert_eq!(relay.sent_on.lock().await.clone(), vec![account("b")]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nothing_is_held_while_nobody_is_signed_in() {
+        let relay = FlakyRelay::down();
+        relay.switch_session(None);
+        let service = flaky_service(&relay).await;
+        service.publish(&named("th_a"), AgentAlertState::Failed, Utc::now()).await;
+        assert_eq!(service.held().await, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_alert_held_on_a_full_queue_goes_out_without_a_reconnect() {
+        let relay = FlakyRelay::down();
+        let service = flaky_service(&relay).await;
+        service.publish(&named("th_a"), AgentAlertState::Input, Utc::now()).await;
+        // The socket was attached all along; only the queue was full.
+        relay.up.store(true, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(OUTBOX_RETRY + Duration::from_millis(1)).await;
+        assert_eq!(relay.sent.lock().await.len(), 1);
+        assert_eq!(service.held().await, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_held_completion_expires_at_two_minutes_and_an_approval_does_not() {
+        let relay = FlakyRelay::down();
+        let service = flaky_service(&relay).await;
+        service
+            .publish(&named("th_done"), AgentAlertState::Completed, Utc::now())
+            .await;
+        service
+            .publish(&named("th_ask"), AgentAlertState::Approval, Utc::now())
+            .await;
+        tokio::time::advance(Duration::from_secs(180)).await;
+        relay.reconnect();
+        settle().await;
+        let sent = relay.sent.lock().await.clone();
+        assert_eq!(sent.len(), 1, "a relay without its own freshness check gets no stale finish");
+        assert_eq!(sent[0].thread_id.as_str(), "th_ask");
+
+        // The window also counts from the alert's own time, as the relay does.
+        let relay = FlakyRelay::down();
+        let service = flaky_service(&relay).await;
+        service
+            .publish(
+                &named("th_old"),
+                AgentAlertState::Failed,
+                Utc::now() - chrono::Duration::minutes(3),
+            )
+            .await;
+        relay.reconnect();
+        settle().await;
+        assert!(relay.sent.lock().await.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hand_answered_during_the_outage_never_rings_the_phone() {
+        let relay = FlakyRelay::down();
+        let thread_id = ThreadId::new("th_test");
+        let mut lookup = Lookup::default();
+        lookup
+            .summaries
+            .insert(thread_id.clone(), summary(&thread_id, None));
+        let service = Arc::new(AgentAlertService::new(
+            Arc::new(AgentAlertSettingsStore::in_memory()),
+            Some(Arc::new(lookup) as Arc<dyn ThreadLookup>),
+            Arc::clone(&relay) as Arc<dyn ActivityPublisher>,
+            None,
+        ));
+        service.set_enabled(true).await.expect("enable");
+        service.start().await;
+
+        // No turn running: the answered approval is simply dropped.
+        observe(&service, approval_requested()).await;
+        assert_eq!(service.held().await, 1);
+        observe(&service, approval_resolved()).await;
+        assert_eq!(service.held().await, 0);
+
+        // A running turn: the phone learns it is working, not that it waits.
+        observe(&service, turn_started("turn_1")).await;
+        observe(&service, approval_requested()).await;
+        observe(&service, approval_resolved()).await;
+        relay.reconnect();
+        settle().await;
+        let states: Vec<_> = relay.sent.lock().await.iter().map(|a| a.state).collect();
+        assert_eq!(states, vec![AgentAlertState::Working]);
+    }
+
+    /// A relay whose sends wait at a gate, to hold a flush mid-send.
+    struct GatedRelay {
+        inner: Arc<FlakyRelay>,
+        gate: Arc<tokio::sync::Notify>,
+        entered: Arc<tokio::sync::Notify>,
+        gated: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl ActivityPublisher for GatedRelay {
+        async fn publish(
+            &self,
+            activity: AgentActivity,
+            session: Option<&SessionIdentity>,
+        ) -> bool {
+            if self.gated.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.gate.notified().await;
+            }
+            self.inner.publish(activity, session).await
+        }
+
+        fn session(&self) -> Option<SessionIdentity> {
+            self.inner.session()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_flush_and_a_fresh_publish_never_send_the_same_state_twice() {
+        let inner = FlakyRelay::down();
+        let relay = Arc::new(GatedRelay {
+            inner: Arc::clone(&inner),
+            gate: Arc::new(tokio::sync::Notify::new()),
+            entered: Arc::new(tokio::sync::Notify::new()),
+            gated: std::sync::atomic::AtomicBool::new(false),
+        });
+        let service = Arc::new(AgentAlertService::new(
+            Arc::new(AgentAlertSettingsStore::in_memory()),
+            None,
+            Arc::clone(&relay) as Arc<dyn ActivityPublisher>,
+            None,
+        ));
+        service.set_enabled(true).await.expect("enable");
+        let thread = named("th_a");
+        service.publish(&thread, AgentAlertState::Approval, Utc::now()).await;
+        inner.up.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        // The flush is mid-send for the held approval...
+        relay.gated.store(true, std::sync::atomic::Ordering::SeqCst);
+        let flushing = tokio::spawn({
+            let service = Arc::clone(&service);
+            async move { service.flush().await }
+        });
+        relay.entered.notified().await;
+        // ...when the same transition is published afresh. It passes the
+        // first check (nothing recorded yet) and waits for the outbox.
+        let publishing = tokio::spawn({
+            let service = Arc::clone(&service);
+            let thread = thread.clone();
+            async move { service.publish(&thread, AgentAlertState::Approval, Utc::now()).await }
+        });
+        settle().await;
+        relay.gate.notify_one();
+        flushing.await.expect("flush");
+        assert!(!publishing.await.expect("publish"), "already sent by the flush");
+        assert_eq!(inner.sent.lock().await.len(), 1);
+    }
 }
