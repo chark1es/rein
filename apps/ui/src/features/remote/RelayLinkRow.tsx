@@ -7,6 +7,7 @@ import { ReinRequestError } from "@/lib/client/errors";
 import { formatDateTime } from "@/lib/i18n";
 import { getClient, onClientChange } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
+import type { ComputerSignInPhase } from "./computerSignIn";
 
 /** How often the open settings page asks the daemon again. */
 export const RELAY_STATUS_POLL_MS = 5_000;
@@ -124,29 +125,55 @@ function loginCommand(url: string | null | undefined): string | null {
 }
 
 /**
+ * What the desktop can do about its own computer's sign-in (ADR-096): present
+ * only when this app is the signed-in desktop on its local daemon.
+ */
+export type RelayLinkSignIn = {
+  phase: ComputerSignInPhase;
+  /** Signs this computer in to the app's account. */
+  onMakeReachable: () => void;
+  /** Moves this computer from another account or rein-connect to the app's. */
+  onSwitch: () => void;
+};
+
+/** A host name for a rein-connect URL, or the URL when it has none. */
+function hostOf(url: string): string {
+  try {
+    return new URL(url).host || url;
+  } catch {
+    return url;
+  }
+}
+
+/**
  * One quiet row: this computer's link to rein-connect (ADR-090).
  *
  * `connectUrl` is this app's own rein-connect, the fallback for the sign-in
- * command when the daemon knows none.
+ * command when the daemon knows none. `signIn` lets the signed-in desktop
+ * make its computer reachable itself; the command stays as quieter help.
  */
 export function RelayLinkView({
   status,
   now,
   connectUrl,
+  signIn: controls,
 }: {
   status: RelayLinkStatus;
   now: number;
   connectUrl?: string | null | undefined;
+  signIn?: RelayLinkSignIn | null | undefined;
 }) {
   const { t } = useTranslation("settings");
   if (status.state === "off") return null;
   const command = loginCommand(status.connect_url ?? connectUrl);
-  const signIn = (key: "notSignedInHint" | "signedOutHint") =>
+  const signIn = (key: "notSignedInHint" | "signedOutHint" | "commandHint") =>
     command ? (
       <Trans t={t} i18nKey={`hosts.relayLink.${key}`} values={{ command }} components={{ code }} />
     ) : (
       <Trans t={t} i18nKey={`hosts.relayLink.${key}NoUrl`} components={{ code }} />
     );
+  const phase = controls?.phase ?? null;
+  const unlinked = status.state === "not_signed_in" || status.state === "signed_out";
 
   let tone: "on" | "off" | "danger" = "off";
   let word: string;
@@ -190,6 +217,57 @@ export function RelayLinkView({
     }
   }
 
+  // The desktop's own sign-in of this computer takes over the words while it
+  // has something to say; an older daemon or relay keeps the command above.
+  let action: { label: string; run: () => void } | null = null;
+  if (controls && phase) {
+    const help = <span className="q-muted"> {signIn("commandHint")}</span>;
+    switch (phase.kind) {
+      case "working":
+        if (status.state !== "connected") {
+          word = t("hosts.relayLink.connectingTitle");
+          detail = t("hosts.relayLink.making");
+        }
+        break;
+      case "reachable":
+        if (status.state === "connected") detail = t("hosts.relayLink.reachable");
+        break;
+      case "failed":
+        if (status.state !== "connected") {
+          detail = (
+            <>
+              {t(`hosts.relayLink.failed.${phase.reason}`, {
+                defaultValue: t("hosts.relayLink.failed.unreachable"),
+              })}
+              {help}
+            </>
+          );
+          action = { label: t("hosts.relayLink.makeReachable"), run: controls.onMakeReachable };
+        }
+        break;
+      case "elsewhere":
+        detail =
+          phase.conflict === "different_account"
+            ? t("hosts.relayLink.elsewhereAccount")
+            : t("hosts.relayLink.elsewhereRelay", { host: hostOf(phase.connectUrl) });
+        action = { label: t("hosts.relayLink.useThisAccount"), run: controls.onSwitch };
+        break;
+      case "idle":
+        if (unlinked) {
+          detail = (
+            <>
+              {t("hosts.relayLink.notReachable")}
+              {help}
+            </>
+          );
+          action = { label: t("hosts.relayLink.makeReachable"), run: controls.onMakeReachable };
+        }
+        break;
+      case "unsupported":
+        break;
+    }
+  }
+
   return (
     <div className="q-field">
       <div className="lab">
@@ -201,6 +279,11 @@ export function RelayLinkView({
           <span className={cn("q-dot", tone === "danger" ? "off bad" : tone)} aria-hidden />
           {word}
         </span>
+        {action ? (
+          <button type="button" className="q-btn secondary sm" onClick={action.run}>
+            {action.label}
+          </button>
+        ) : null}
       </div>
     </div>
   );
@@ -210,10 +293,14 @@ export function RelayLinkView({
 export function RelayLinkRow({
   now,
   connectUrl,
+  signIn,
 }: {
   now: number;
   connectUrl?: string | null | undefined;
+  signIn?: RelayLinkSignIn | null | undefined;
 }) {
   const status = useRelayLinkStatus();
-  return status ? <RelayLinkView status={status} now={now} connectUrl={connectUrl} /> : null;
+  return status ? (
+    <RelayLinkView status={status} now={now} connectUrl={connectUrl} signIn={signIn} />
+  ) : null;
 }

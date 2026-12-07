@@ -45,6 +45,7 @@ import { getClient, navigate, pushToast, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 
 import { ConnectSignIn, SignOutButton } from "./ConnectSignIn";
+import { useComputerSignInControls } from "./computerSignIn";
 import { DeleteAccountButton } from "./DeleteAccount";
 import { UseThisMachineButton } from "./LocalMachineAction";
 import { NetworkAccessSettings } from "./NetworkAccess";
@@ -377,6 +378,7 @@ export function LiveHostsForm({ pairing: pairFirst = false }: { pairing?: boolea
   const phoneApp = isPhoneApp();
   const noComputer = useApp((state) => state.noComputer);
   const now = useNow();
+  const computerSignIn = useComputerSignInControls();
   const rows = useMemo(
     () =>
       Object.values(hosts).sort(
@@ -632,7 +634,9 @@ export function LiveHostsForm({ pairing: pairFirst = false }: { pairing?: boolea
 
       <div className="q-group">
         <h2>{t("hosts.table.connection")}</h2>
-        {noComputer ? null : <RelayLinkRow now={now} connectUrl={connectUrl} />}
+        {noComputer ? null : (
+          <RelayLinkRow now={now} connectUrl={connectUrl} signIn={computerSignIn} />
+        )}
         <div className="q-field">
           <div className="lab">
             <div className="t">{t("hosts.transport")}</div>
@@ -867,7 +871,11 @@ export function DeviceRow({
           }
           description={
             current
-              ? t("devices.confirmDescription.signOut")
+              ? t(
+                  shellKind() === "desktop"
+                    ? "devices.confirmDescription.signOutDesktop"
+                    : "devices.confirmDescription.signOut",
+                )
               : device.kind === "daemon"
                 ? t("devices.confirmDescription.disconnect", { name: device.name })
                 : t("devices.confirmDescription.revoke", { name: device.name })

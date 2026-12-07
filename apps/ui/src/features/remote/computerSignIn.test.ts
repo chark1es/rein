@@ -1,0 +1,363 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { ConnectSignInOutcome, RelayLinkStatus } from "@/gen";
+
+vi.mock("@/lib/store/appStore", () => ({
+  getClient: vi.fn(),
+  onClientChange: () => () => {},
+}));
+vi.mock("./remoteStore", () => ({
+  connectProviders: vi.fn(),
+  remoteStore: { getState: vi.fn(), subscribe: () => () => {} },
+  shellKind: () => "desktop",
+  useRemote: vi.fn(),
+}));
+
+import type { ReinClient } from "@/lib/client/client";
+import { ReinRequestError } from "@/lib/client/errors";
+import {
+  type ComputerSignIn,
+  type ComputerSignInDeps,
+  createComputerSignIn,
+  SIGN_IN_POLL_MS,
+  SIGN_IN_WAIT_MS,
+  watchComputerSignIn,
+} from "./computerSignIn";
+
+const TARGET = { connectUrl: "https://connect.example.com", userId: "user-1" };
+
+function status(partial: Partial<RelayLinkStatus> & Pick<RelayLinkStatus, "state">) {
+  return { attempts: 0, ...partial } as RelayLinkStatus;
+}
+
+const started: ConnectSignInOutcome = {
+  outcome: "started",
+  grant_id: "grant-1",
+  user_code: "ABCD-1234",
+  verification_uri: "https://idp.example.com/device",
+  expires_in: 600,
+};
+
+/** An error as `connect.ts` raises it for a non-2xx answer. */
+function connectError(status: number, code: string): Error {
+  return Object.assign(new Error(code), { code, status, hint: null });
+}
+
+const unknownRequest = () =>
+  new ReinRequestError({ code: "invalid_request", message: "unknown variant", hint: "" });
+
+type Fakes = {
+  [K in keyof ComputerSignInDeps]: ReturnType<typeof vi.fn> & ComputerSignInDeps[K];
+};
+
+function fakes(overrides: Partial<ComputerSignInDeps> = {}): Fakes {
+  let clock = 0;
+  const deps = {
+    target: vi.fn(() => TARGET),
+    relayStatus: vi.fn(async () => status({ state: "not_signed_in" })),
+    provider: vi.fn(async () => "orbit"),
+    start: vi.fn(async () => started),
+    cancel: vi.fn(async () => {}),
+    approve: vi.fn(async () => {}),
+    delay: vi.fn(async (ms: number) => {
+      clock += ms;
+    }),
+    now: vi.fn(() => clock),
+    ...overrides,
+  };
+  return deps as unknown as Fakes;
+}
+
+describe("computer sign-in", () => {
+  it("starts, approves with the app's session, and waits for the link", async () => {
+    const deps = fakes();
+    deps.relayStatus
+      .mockResolvedValueOnce(status({ state: "not_signed_in" }))
+      .mockResolvedValueOnce(
+        status({ state: "not_signed_in", sign_in: { state: "waiting", connect_url: "x" } }),
+      )
+      .mockResolvedValueOnce(status({ state: "connected" }));
+    const runner = createComputerSignIn(deps);
+
+    await expect(runner.run({ auto: true })).resolves.toBe("done");
+
+    expect(deps.start).toHaveBeenCalledWith({
+      connect_url: TARGET.connectUrl,
+      provider: "orbit",
+      expected_user_id: "user-1",
+      replace: false,
+    });
+    expect(deps.approve).toHaveBeenCalledWith("grant-1", "ABCD-1234");
+    expect(deps.delay).toHaveBeenCalledWith(SIGN_IN_POLL_MS);
+    expect(runner.getPhase()).toEqual({ kind: "reachable" });
+  });
+
+  it("does nothing for a remote machine, a phone or a signed-out app", async () => {
+    const deps = fakes({ target: vi.fn(() => null) });
+    const runner = createComputerSignIn(deps);
+    await runner.run({ auto: true });
+    expect(deps.relayStatus).not.toHaveBeenCalled();
+    expect(deps.start).not.toHaveBeenCalled();
+    expect(runner.getPhase()).toEqual({ kind: "idle" });
+  });
+
+  it("leaves a computer that is already signed in to this account alone", async () => {
+    const deps = fakes({
+      relayStatus: vi.fn(async () => status({ state: "connected" })),
+      start: vi.fn(async (): Promise<ConnectSignInOutcome> => ({ outcome: "already_signed_in" })),
+    });
+    const runner = createComputerSignIn(deps);
+    const phases: string[] = [];
+    runner.subscribe(() => phases.push(runner.getPhase().kind));
+    await runner.run({ auto: true });
+    expect(deps.approve).not.toHaveBeenCalled();
+    // Nothing flashes for a computer that needed nothing.
+    expect(phases).toEqual(["idle"]);
+  });
+
+  it("shows another account plainly, and switches only when asked", async () => {
+    const deps = fakes({
+      relayStatus: vi.fn(async () => status({ state: "connected" })),
+      start: vi.fn(
+        async (): Promise<ConnectSignInOutcome> => ({
+          outcome: "signed_in_elsewhere",
+          connect_url: TARGET.connectUrl,
+          conflict: "different_account",
+        }),
+      ),
+    });
+    const runner = createComputerSignIn(deps);
+    await runner.run({ auto: true });
+    expect(runner.getPhase()).toEqual({
+      kind: "elsewhere",
+      conflict: "different_account",
+      connectUrl: TARGET.connectUrl,
+    });
+    expect(deps.approve).not.toHaveBeenCalled();
+
+    deps.start.mockResolvedValueOnce(started);
+    deps.relayStatus
+      .mockResolvedValueOnce(status({ state: "connected" }))
+      .mockResolvedValueOnce(
+        status({ state: "connecting", sign_in: { state: "signed_in", connect_url: "x" } }),
+      );
+    await runner.run({ replace: true });
+    expect(deps.start).toHaveBeenLastCalledWith(expect.objectContaining({ replace: true }));
+    expect(runner.getPhase()).toEqual({ kind: "reachable" });
+  });
+
+  it("falls back to the reind login hint on an older daemon", async () => {
+    const deps = fakes({
+      start: vi.fn(async () => {
+        throw unknownRequest();
+      }),
+    });
+    const runner = createComputerSignIn(deps);
+    await runner.run({ auto: true });
+    expect(runner.getPhase()).toEqual({ kind: "unsupported" });
+    expect(deps.approve).not.toHaveBeenCalled();
+
+    // A daemon that does not even know the status request.
+    const older = fakes({
+      relayStatus: vi.fn(async () => {
+        throw unknownRequest();
+      }),
+    });
+    const olderRunner = createComputerSignIn(older);
+    await olderRunner.run({ auto: true });
+    expect(olderRunner.getPhase()).toEqual({ kind: "unsupported" });
+    expect(older.start).not.toHaveBeenCalled();
+  });
+
+  it("falls back on an older relay and stops the daemon's grant", async () => {
+    const deps = fakes({
+      approve: vi.fn(async () => {
+        throw connectError(404, "connect_error");
+      }),
+    });
+    const runner = createComputerSignIn(deps);
+    await runner.run({ auto: true });
+    expect(runner.getPhase()).toEqual({ kind: "unsupported" });
+    expect(deps.cancel).toHaveBeenCalledTimes(1);
+  });
+
+  it("names why the daemon's sign-in failed, and a key held by another account", async () => {
+    const deps = fakes();
+    deps.relayStatus
+      .mockResolvedValueOnce(status({ state: "not_signed_in" }))
+      .mockResolvedValueOnce(
+        status({
+          state: "not_signed_in",
+          sign_in: { state: "failed", connect_url: "x", error: "denied" },
+        }),
+      );
+    const runner = createComputerSignIn(deps);
+    await runner.run({ auto: true });
+    expect(runner.getPhase()).toEqual({ kind: "failed", reason: "denied" });
+
+    deps.approve.mockRejectedValueOnce(connectError(403, "device_key_claimed"));
+    deps.relayStatus.mockResolvedValueOnce(status({ state: "not_signed_in" }));
+    await runner.run();
+    expect(runner.getPhase()).toMatchObject({ kind: "elsewhere", conflict: "different_account" });
+
+    deps.approve.mockRejectedValueOnce(connectError(403, "grant_code_mismatch"));
+    await runner.run();
+    expect(runner.getPhase()).toEqual({ kind: "failed", reason: "refused" });
+  });
+
+  it("gives up after a bounded wait and stops the grant", async () => {
+    const deps = fakes();
+    const runner = createComputerSignIn(deps);
+    await runner.run({ auto: true });
+    expect(runner.getPhase()).toEqual({ kind: "failed", reason: "timeout" });
+    expect(deps.cancel).toHaveBeenCalled();
+    expect(deps.delay.mock.calls.length).toBe(SIGN_IN_WAIT_MS / SIGN_IN_POLL_MS);
+  });
+
+  it("retries on the button after a failure, and shows progress at once", async () => {
+    const deps = fakes({
+      approve: vi.fn(async () => {
+        throw connectError(503, "unavailable");
+      }),
+    });
+    const runner = createComputerSignIn(deps);
+    await runner.run({ auto: true });
+    expect(runner.getPhase()).toEqual({ kind: "failed", reason: "unreachable" });
+
+    deps.approve.mockResolvedValueOnce(undefined);
+    deps.relayStatus
+      .mockResolvedValueOnce(status({ state: "not_signed_in" }))
+      .mockResolvedValueOnce(status({ state: "connected" }));
+    const pressed = runner.run();
+    expect(runner.getPhase()).toEqual({ kind: "working" });
+    // A second press while it runs joins the same run.
+    expect(runner.run()).toBe(pressed);
+    await pressed;
+    expect(runner.getPhase()).toEqual({ kind: "reachable" });
+    expect(deps.start).toHaveBeenCalledTimes(2);
+  });
+
+  it("reports a daemon it could not ask as transient on an automatic run", async () => {
+    const deps = fakes({
+      relayStatus: vi.fn(async () => {
+        throw new ReinRequestError({
+          code: "internal",
+          message: "timed out",
+          hint: "",
+          client: { kind: "requestTimeout" },
+        } as never);
+      }),
+    });
+    const runner = createComputerSignIn(deps);
+    await expect(runner.run({ auto: true })).resolves.toBe("transient");
+    expect(runner.getPhase()).toEqual({ kind: "idle" });
+  });
+});
+
+describe("automatic computer sign-in", () => {
+  type Ready = () => void;
+  function client() {
+    const ready = new Set<Ready>();
+    return {
+      onReady: vi.fn((listener: Ready) => {
+        ready.add(listener);
+        return () => ready.delete(listener);
+      }),
+      fireReady: () => {
+        for (const listener of ready) listener();
+      },
+    };
+  }
+
+  let device: string | null;
+  let storeListener: (() => void) | null;
+  let clientListener: ((client: ReinClient) => void) | null;
+  let current: ReturnType<typeof client>;
+  let runner: ComputerSignIn & { run: ReturnType<typeof vi.fn> };
+  let stop: () => void;
+
+  const watch = () =>
+    watchComputerSignIn(runner, {
+      subscribe: (listener) => {
+        storeListener = listener;
+        return () => {
+          storeListener = null;
+        };
+      },
+      signedInDevice: () => device,
+      onClientChange: (listener) => {
+        clientListener = listener;
+        return () => {
+          clientListener = null;
+        };
+      },
+      current: () => current as unknown as ReinClient,
+    });
+
+  beforeEach(() => {
+    device = null;
+    storeListener = null;
+    clientListener = null;
+    current = client();
+    runner = {
+      getPhase: () => ({ kind: "idle" }),
+      subscribe: () => () => {},
+      run: vi.fn(async () => "done" as const),
+      reset: vi.fn(),
+    };
+  });
+
+  afterEach(() => stop?.());
+
+  it("runs once after sign-in, not again on a reconnect of the same connection", async () => {
+    stop = watch();
+    expect(runner.run).not.toHaveBeenCalled();
+
+    device = "desktop-1";
+    storeListener?.();
+    expect(runner.run).toHaveBeenCalledTimes(1);
+    expect(runner.run).toHaveBeenCalledWith({ auto: true });
+
+    current.fireReady();
+    current.fireReady();
+    storeListener?.();
+    await Promise.resolve();
+    expect(runner.run).toHaveBeenCalledTimes(1);
+  });
+
+  it("runs at app start when already signed in, and on a new local connection", async () => {
+    device = "desktop-1";
+    stop = watch();
+    expect(runner.run).toHaveBeenCalledTimes(1);
+
+    const next = client();
+    current = next;
+    clientListener?.(next as unknown as ReinClient);
+    expect(runner.run).toHaveBeenCalledTimes(1);
+    next.fireReady();
+    expect(runner.run).toHaveBeenCalledTimes(2);
+  });
+
+  it("starts over on a new sign-in and resets on sign-out", () => {
+    device = "desktop-1";
+    stop = watch();
+    device = null;
+    storeListener?.();
+    expect(runner.reset).toHaveBeenCalled();
+    device = "desktop-2";
+    storeListener?.();
+    expect(runner.run).toHaveBeenCalledTimes(2);
+  });
+
+  it("tries again when the daemon could not be asked", async () => {
+    runner.run.mockResolvedValueOnce("transient");
+    device = "desktop-1";
+    stop = watch();
+    await Promise.resolve();
+    await Promise.resolve();
+    current.fireReady();
+    expect(runner.run).toHaveBeenCalledTimes(2);
+    current.fireReady();
+    expect(runner.run).toHaveBeenCalledTimes(2);
+  });
+});

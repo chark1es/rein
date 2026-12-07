@@ -26,6 +26,7 @@ import {
   type DeviceCodeLogin,
   type RemoteBusy,
   setConnectUrl,
+  shellKind,
   signIn,
   signInWithDeviceCode,
   useRemote,
@@ -353,7 +354,11 @@ export function SignOutButton({ onDone }: { onDone?: () => void }) {
       <ConfirmDialog
         open={confirming}
         title={t("connect.forgetDevice")}
-        description={t("devices.confirmDescription.signOut")}
+        description={t(
+          shellKind() === "desktop"
+            ? "devices.confirmDescription.signOutDesktop"
+            : "devices.confirmDescription.signOut",
+        )}
         confirmLabel={t("devices.signOut")}
         onOpenChange={setConfirming}
         onConfirm={async () => {
