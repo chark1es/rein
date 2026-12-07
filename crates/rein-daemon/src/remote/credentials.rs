@@ -162,11 +162,18 @@ impl Credentials {
     pub fn save_if_current(&self, data_dir: &Path, expected: &Credentials) -> Result<bool> {
         let _lock = CredentialsLock::acquire(data_dir)?;
         let current = Self::load(data_dir)?;
-        let unchanged = current.as_ref().is_some_and(|current| {
-            current.identity() == expected.identity()
-                && current.refresh_token == expected.refresh_token
-        });
-        if !unchanged {
+        let Some(current) = current else {
+            return Ok(false);
+        };
+        if current.identity() != expected.identity() {
+            return Ok(false);
+        }
+        if current.refresh_token == self.refresh_token {
+            // Another process ran the same refresh (connect's grace window
+            // hands both the same successor): the file already holds it.
+            return Ok(true);
+        }
+        if current.refresh_token != expected.refresh_token {
             return Ok(false);
         }
         self.write(data_dir)?;
@@ -279,6 +286,22 @@ mod tests {
         other.save(dir.path()).unwrap();
         assert!(!late.save_if_current(dir.path(), &refreshed).unwrap());
         assert_eq!(Credentials::load(dir.path()).unwrap(), Some(other));
+    }
+
+    #[test]
+    fn a_refresh_another_process_already_saved_counts_as_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let started = credentials();
+        started.save(dir.path()).unwrap();
+        let successor = Credentials {
+            access_token: format!("{}-2", started.access_token),
+            refresh_token: format!("{}-2", started.refresh_token),
+            ..started.clone()
+        };
+        // The other process wrote the same successor first.
+        successor.save(dir.path()).unwrap();
+        assert!(successor.save_if_current(dir.path(), &started).unwrap());
+        assert_eq!(Credentials::load(dir.path()).unwrap(), Some(successor));
     }
 
     #[test]

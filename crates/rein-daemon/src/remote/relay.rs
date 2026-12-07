@@ -1171,6 +1171,12 @@ fn session_failure(client: &ConnectClient, error: &anyhow::Error) -> DialFailure
     {
         return DialFailure::SessionChanged;
     }
+    if error
+        .chain()
+        .any(|cause| cause.downcast_ref::<super::SessionRefused>().is_some())
+    {
+        return DialFailure::SignedOut;
+    }
     let refused = error
         .chain()
         .find_map(|cause| cause.downcast_ref::<super::ConnectStatusError>())
@@ -1303,7 +1309,10 @@ async fn supervise(context: &RelayContext, dial: &dyn RelayDial) {
                 tracing::warn!(
                     "rein-connect refused this computer's session; sign in again with `reind login`"
                 );
-                // A refused or revoked session owns nothing any more.
+                // A refused or revoked session owns nothing any more, and
+                // nothing else in the daemon (usage, presence, peers) keeps
+                // calling connect with it.
+                client.mark_refused();
                 dialer.set_session(None);
                 dialer.set_status(RelayLinkStatus {
                     connect_url: Some(session.identity().connect_url),
@@ -3800,6 +3809,10 @@ mod tests {
         assert!(
             harness.context.dialer.session().is_none(),
             "a revoked session owns nothing, held alerts included"
+        );
+        assert!(
+            harness.context.client.is_refused(),
+            "usage, presence and peer sync stop calling connect with it"
         );
         tokio::time::sleep(Duration::from_secs(600)).await;
         assert_eq!(dial.dials(), 1, "no redial with a revoked session");

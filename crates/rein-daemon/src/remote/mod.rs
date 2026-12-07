@@ -22,6 +22,7 @@ use rein_transport::keys::KEY_LEN;
 pub use audit::{AuditRecord, RemoteAudit};
 pub use connect::{
     ConnectClient, ConnectStatusError, DeviceGrantSummary, LoginOutcome, ProofKey, SessionChanged,
+    SessionRefused,
 };
 pub use credentials::{Credentials, SessionIdentity};
 pub use network::{advertised_addresses, local_ipv4};
