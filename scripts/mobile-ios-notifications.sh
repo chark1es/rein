@@ -24,6 +24,11 @@
 #                           same variable Tauri reads for the app target.
 #                           Defaults to the team in the generated project, if
 #                           any. Simulator builds need none.
+#   REIN_IOS_SIGNING_STYLE  `Manual` makes the release configuration of the app
+#                           and the extension use manual signing, so the App
+#                           Store export takes the profiles named in
+#                           ExportOptions.plist (the release workflow does
+#                           this). Default `Automatic`.
 #
 # Signing material (the App ID, provisioning profiles, the APNs key) is never
 # read or written here; see docs/mobile-notifications.md.
@@ -86,6 +91,11 @@ team_setting=""
 if [[ -n "${team}" ]]; then
   team_setting="        DEVELOPMENT_TEAM: \"${team}\""
 fi
+signing_style="${REIN_IOS_SIGNING_STYLE:-Automatic}"
+case "${signing_style}" in
+  Automatic | Manual) ;;
+  *) die "REIN_IOS_SIGNING_STYLE must be Automatic or Manual, not ${signing_style}" ;;
+esac
 
 cat >"${GEN_DIR}/${FRAGMENT}" <<YAML
 # Written by scripts/mobile-ios-notifications.sh; do not edit. Included from
@@ -97,6 +107,10 @@ targets:
     sources:
       - path: ${PRIVACY_MANIFEST}
         buildPhase: resources
+    settings:
+      configs:
+        release:
+          CODE_SIGN_STYLE: ${signing_style}
   ${TARGET}:
     type: app-extension
     platform: iOS
@@ -122,6 +136,9 @@ targets:
         SKIP_INSTALL: true
         CODE_SIGN_STYLE: Automatic
 ${team_setting}
+      configs:
+        release:
+          CODE_SIGN_STYLE: ${signing_style}
 YAML
 
 if grep -qE '^include:' "${SPEC}"; then
@@ -148,5 +165,9 @@ grep -q "PrivacyInfo.xcprivacy in Resources" "${pbxproj}" ||
   die "${app_target} does not bundle PrivacyInfo.xcprivacy; check ${GEN_DIR}/${FRAGMENT}"
 grep -q 'com.apple.usernotifications.service' "${GEN_DIR}/${TARGET}/Info.plist" ||
   die "${TARGET}/Info.plist does not declare a notification service"
+if [[ "${signing_style}" == "Manual" ]]; then
+  [[ "$(grep -c 'CODE_SIGN_STYLE = Manual;' "${pbxproj}")" -ge 2 ]] ||
+    die "the release configurations did not switch to manual signing; check ${GEN_DIR}/${FRAGMENT}"
+fi
 
 printf 'Added %s (%s.notifications) to %s\n' "${TARGET}" "${bundle_id}" "${app_target}"

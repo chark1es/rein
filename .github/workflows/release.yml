@@ -575,9 +575,10 @@ jobs:
         with:
           bun-version: 1.4.4
       - run: bun install --frozen-lockfile
-      # A signed build needs the Apple Distribution certificate (IOS_*) and an
-      # App Store Connect API key: with the key, xcodebuild creates and fetches
-      # the provisioning profiles for the app and its notification extension.
+      # A signed build needs the Apple Distribution certificate (IOS_*), the
+      # App Store provisioning profiles for the app and its notification
+      # extension (IOS_APP_PROFILE, IOS_NSE_PROFILE) and an App Store Connect
+      # API key for the upload.
       - name: Detect Apple signing credentials
         env:
           IOS_CERTIFICATE: ${{ github.event_name == 'push' && secrets.IOS_CERTIFICATE || '' }}
@@ -586,9 +587,12 @@ jobs:
           ASC_KEY: ${{ github.event_name == 'push' && secrets.APPLE_API_KEY || '' }}
           ASC_KEY_ID: ${{ github.event_name == 'push' && secrets.APPLE_API_KEY_ID || '' }}
           ASC_ISSUER: ${{ github.event_name == 'push' && secrets.APPLE_API_ISSUER || '' }}
+          IOS_APP_PROFILE: ${{ github.event_name == 'push' && secrets.IOS_APP_PROFILE || '' }}
+          IOS_NSE_PROFILE: ${{ github.event_name == 'push' && secrets.IOS_NSE_PROFILE || '' }}
         run: |
           if [[ -n "${IOS_CERTIFICATE}" && -n "${IOS_CERTIFICATE_PASSWORD}" && -n "${APPLE_TEAM_ID}" \
-                && -n "${ASC_KEY}" && -n "${ASC_KEY_ID}" && -n "${ASC_ISSUER}" ]]; then
+                && -n "${ASC_KEY}" && -n "${ASC_KEY_ID}" && -n "${ASC_ISSUER}" \
+                && -n "${IOS_APP_PROFILE}" && -n "${IOS_NSE_PROFILE}" ]]; then
             echo "REIN_HAS_APPLE_SIGNING=true" >>"$GITHUB_ENV"
           else
             echo "REIN_HAS_APPLE_SIGNING=false" >>"$GITHUB_ENV"
@@ -599,6 +603,7 @@ jobs:
       - name: Add the Notification Service Extension
         env:
           APPLE_DEVELOPMENT_TEAM: ${{ github.event_name == 'push' && secrets.APPLE_TEAM_ID || '' }}
+          REIN_IOS_SIGNING_STYLE: ${{ env.REIN_HAS_APPLE_SIGNING == 'true' && 'Manual' || 'Automatic' }}
         run: scripts/mobile-ios-notifications.sh
       - name: Use the rein app icon
         run: scripts/mobile-ios-icons.sh
@@ -622,11 +627,10 @@ jobs:
             echo "APPLE_API_KEY_PATH=${key}"
           } >>"$GITHUB_ENV"
       # The certificate goes into a keychain of its own rather than through
-      # Tauri's IOS_CERTIFICATE: given a certificate, Tauri 2.12 switches the
-      # export to manual signing, which needs a profile per bundle and keeps
-      # only the app's, so the IPA shipped without one. With the certificate in
-      # a keychain and the API key set, Xcode's automatic App Store export
-      # creates and embeds the profiles for the app and its extension.
+      # Tauri's IOS_CERTIFICATE: given a certificate, Tauri 2.12 writes an
+      # export profile map with only the app in it, so the extension would
+      # ship unsigned. Automatic export is no way out either: it needs cloud
+      # signing, which an API key without the Admin role is refused.
       - name: Import the Apple Distribution certificate
         if: env.REIN_HAS_APPLE_SIGNING == 'true'
         env:
@@ -653,6 +657,52 @@ jobs:
           security list-keychains -d user -s "${keychain}" "${existing[@]}"
           security find-identity -v -p codesigning "${keychain}" | grep -q "Apple Distribution" \
             || { echo "no Apple Distribution identity in the imported certificate" >&2; exit 1; }
+      # The release configuration signs manually (see the extension step), so
+      # the export uses exactly these profiles and the Apple Distribution
+      # certificate. Tauri merges ExportOptions.plist with its own keys
+      # (method, signing style, team) and leaves the profile map alone.
+      - name: Install the App Store provisioning profiles
+        if: env.REIN_HAS_APPLE_SIGNING == 'true'
+        env:
+          IOS_APP_PROFILE: ${{ github.event_name == 'push' && secrets.IOS_APP_PROFILE || '' }}
+          IOS_NSE_PROFILE: ${{ github.event_name == 'push' && secrets.IOS_NSE_PROFILE || '' }}
+          APPLE_TEAM_ID: ${{ github.event_name == 'push' && secrets.APPLE_TEAM_ID || '' }}
+        run: |
+          dir="${HOME}/Library/MobileDevice/Provisioning Profiles"
+          mkdir -p "${dir}"
+          map="${RUNNER_TEMP}/rein-profiles.tsv"
+          : >"${map}"
+          for profile in "${IOS_APP_PROFILE}" "${IOS_NSE_PROFILE}"; do
+            file="${RUNNER_TEMP}/rein-profile.mobileprovision"
+            printf '%s' "${profile}" | base64 --decode >"${file}"
+            decoded="${RUNNER_TEMP}/rein-profile.plist"
+            security cms -D -i "${file}" >"${decoded}"
+            uuid="$(plutil -extract UUID raw "${decoded}")"
+            app_id="$(plutil -extract Entitlements.application-identifier raw "${decoded}")"
+            # application-identifier is "<team>.<bundle id>".
+            printf '%s\t%s\n' "${app_id#*.}" "${uuid}" >>"${map}"
+            mv "${file}" "${dir}/${uuid}.mobileprovision"
+            rm -f "${decoded}"
+          done
+          python3 - "${map}" "${APPLE_TEAM_ID}" \
+            apps/mobile/src-tauri/gen/apple/ExportOptions.plist <<'PY'
+          import plistlib, sys
+          rows = [line.rstrip("\n").split("\t") for line in open(sys.argv[1]) if line.strip()]
+          profiles = {bundle: uuid for bundle, uuid in rows}
+          for bundle in ("dev.spwnd.rein", "dev.spwnd.rein.notifications"):
+              if bundle not in profiles:
+                  sys.exit(f"no App Store profile for {bundle}; got {sorted(profiles)}")
+          with open(sys.argv[3], "wb") as out:
+              plistlib.dump({
+                  "method": "app-store-connect",
+                  "signingStyle": "manual",
+                  "signingCertificate": "Apple Distribution",
+                  "teamID": sys.argv[2],
+                  "provisioningProfiles": profiles,
+              }, out)
+          print("profiles:", ", ".join(sorted(profiles)))
+          PY
+          rm -f "${map}"
       - name: Build a signed TestFlight archive
         if: env.REIN_HAS_APPLE_SIGNING == 'true'
         env:
