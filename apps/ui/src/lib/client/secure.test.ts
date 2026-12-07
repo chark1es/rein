@@ -689,7 +689,7 @@ describe("secure transport while every path is down", () => {
         { kind: "direct", endpoint: "ws://192.168.1.77:47810/secure" },
         { kind: "direct", endpoint: "ws://192.168.1.77:47810/secure" },
       ];
-      (cores[0]?.callbacks.closed as (reason: string) => void)("session expired");
+      ((cores[0] as FakeCore).callbacks.closed as (reason: string) => void)("session expired");
       await waitFor(() => cores.length === 2);
       expect(cores[1]?.config.paths).toEqual([
         { kind: "direct", endpoint: "ws://192.168.1.77:47810/secure" },
