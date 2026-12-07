@@ -18,14 +18,12 @@ platform :android do
       changes_not_sent_for_review: false,
     }
 
+    # supply takes the service account as a path (`json_key`) or as the JSON
+    # itself (`json_key_data`), so the secret never has to touch the disk.
     if ENV["PLAY_STORE_JSON_KEY_FILE"] && !ENV["PLAY_STORE_JSON_KEY_FILE"].empty?
-      options[:json_key_file] = ENV["PLAY_STORE_JSON_KEY_FILE"]
+      options[:json_key] = ENV["PLAY_STORE_JSON_KEY_FILE"]
     elsif ENV["PLAY_STORE_JSON_KEY"] && !ENV["PLAY_STORE_JSON_KEY"].empty?
-      require "tempfile"
-      key = Tempfile.new(["play-service-account", ".json"])
-      key.write(ENV["PLAY_STORE_JSON_KEY"])
-      key.close
-      options[:json_key_file] = key.path
+      options[:json_key_data] = ENV["PLAY_STORE_JSON_KEY"]
     else
       UI.user_error!("set PLAY_STORE_JSON_KEY_FILE or PLAY_STORE_JSON_KEY")
     end
