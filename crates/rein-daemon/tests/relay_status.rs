@@ -1,10 +1,10 @@
 //! The relay link status a real daemon reports over `/ws` (ADR-090).
 //!
-//! The connector follows the stored rein-connect session, so a daemon started
-//! signed out reports `not_signed_in`, and a session written afterwards (what
-//! `reind login` does from another process) starts the connector without a
-//! restart. The relay here is a closed local port, so the link settles in
-//! `connecting` with a reason code instead of text.
+//! A daemon started signed out says so on the first request: the status is
+//! set before the connector task runs. A signed-in daemon dials a relay
+//! endpoint this test owns, which refuses the upgrade, and the link settles in
+//! `connecting` with a reason code instead of text. The sign-in-later and
+//! timing paths run on a paused clock in `remote::relay`'s unit tests.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -55,33 +55,41 @@ async fn relay_status(ws: &mut Socket, id: u64) -> RelayLinkStatus {
     }
 }
 
-/// Asks until `done` holds, for at most `within`.
-async fn wait_for(
-    ws: &mut Socket,
-    next_id: &mut u64,
-    within: Duration,
-    done: impl Fn(&RelayLinkStatus) -> bool,
-) -> RelayLinkStatus {
-    let deadline = tokio::time::Instant::now() + within;
-    loop {
-        *next_id += 1;
-        let status = relay_status(ws, *next_id).await;
-        if done(&status) || tokio::time::Instant::now() >= deadline {
-            return status;
+/// A relay endpoint the test owns for the whole run: it answers every
+/// upgrade with `502 Bad Gateway` and reports each one it refused.
+async fn refusing_relay() -> (u16, tokio::sync::mpsc::UnboundedReceiver<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the refusing relay");
+    let port = listener.local_addr().expect("addr").port();
+    let (refused, rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let refused = refused.clone();
+            tokio::spawn(async move {
+                let mut request = [0u8; 4096];
+                let _ = socket.read(&mut request).await;
+                let _ = socket
+                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                    .await;
+                let _ = socket.shutdown().await;
+                let _ = refused.send(());
+            });
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    });
+    (port, rx)
 }
 
-/// A local port with nothing listening.
-fn closed_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    listener.local_addr().expect("addr").port()
+struct Running {
+    ws: Socket,
+    shutdown: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<anyhow::Result<()>>,
+    _dir: tempfile::TempDir,
 }
 
-#[tokio::test]
-async fn a_daemon_reports_its_relay_link_and_follows_a_later_sign_in() {
-    let dir = tempfile::tempdir().expect("tempdir");
+/// Boots a daemon on `dir` and opens its `/ws`.
+async fn boot(dir: tempfile::TempDir) -> Running {
     let config = Config {
         data_dir: dir.path().to_path_buf(),
         bind: "127.0.0.1:0".parse().expect("bind"),
@@ -111,7 +119,6 @@ async fn a_daemon_reports_its_relay_link_and_follows_a_later_sign_in() {
             })
             .await
     });
-
     let (mut ws, _) = connect_async(format!("ws://{addr}/ws?token={token}"))
         .await
         .expect("connect /ws");
@@ -125,18 +132,39 @@ async fn a_daemon_reports_its_relay_link_and_follows_a_later_sign_in() {
         },
     };
     request(&mut ws, 1, hello).await;
-    let mut next_id = 1;
+    Running {
+        ws,
+        shutdown,
+        task,
+        _dir: dir,
+    }
+}
 
-    let status = wait_for(&mut ws, &mut next_id, Duration::from_secs(5), |status| {
-        status.state == RelayLinkState::NotSignedIn
-    })
-    .await;
+impl Running {
+    async fn stop(self) {
+        let _ = self.shutdown.send(());
+        let _ = self.task.await;
+    }
+}
+
+#[tokio::test]
+async fn a_daemon_started_signed_out_says_so_on_the_first_request() {
+    let mut daemon = boot(tempfile::tempdir().expect("tempdir")).await;
+    // The status is set before the connector task runs, so the very first
+    // answer is already the truth: no polling, no waiting.
+    let status = relay_status(&mut daemon.ws, 2).await;
     assert_eq!(status.state, RelayLinkState::NotSignedIn);
+    daemon.stop().await;
+}
 
+#[tokio::test]
+async fn a_refused_upgrade_is_reported_with_its_reason_and_status() {
+    let (port, mut refused) = refusing_relay().await;
+    let dir = tempfile::tempdir().expect("tempdir");
     // What `reind login` leaves behind, built at runtime.
     let secret = |kind: &str| format!("{kind}-{}", uuid::Uuid::now_v7());
     Credentials {
-        connect_url: format!("http://127.0.0.1:{}", closed_port()),
+        connect_url: format!("http://127.0.0.1:{port}"),
         user_id: "user-1".to_owned(),
         device_id: "device-1".to_owned(),
         machine_id: "machine-1".to_owned(),
@@ -147,17 +175,34 @@ async fn a_daemon_reports_its_relay_link_and_follows_a_later_sign_in() {
     }
     .save(dir.path())
     .expect("save session");
+    let mut daemon = boot(dir).await;
 
-    // The connector notices within its poll interval and dials; nothing is
-    // listening, so it backs off with a reason code and a retry time.
-    let status = wait_for(&mut ws, &mut next_id, Duration::from_secs(10), |status| {
-        status.state == RelayLinkState::Connecting && status.next_retry_at.is_some()
+    // The connector dials at start; wait for the endpoint to refuse it.
+    tokio::time::timeout(Duration::from_secs(10), refused.recv())
+        .await
+        .expect("the connector dialled the relay")
+        .expect("endpoint running");
+    // The daemon records the refusal right after reading the answer; each
+    // request is one round trip, so this settles within a few.
+    let mut id = 2;
+    let status = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            id += 1;
+            let status = relay_status(&mut daemon.ws, id).await;
+            if status.last_error.is_some() {
+                return status;
+            }
+        }
     })
-    .await;
+    .await
+    .expect("the refusal is reported");
     assert_eq!(status.state, RelayLinkState::Connecting, "{status:?}");
-    assert_eq!(status.last_error, Some(RelayLinkError::Unreachable));
+    assert_eq!(status.last_error, Some(RelayLinkError::Refused));
+    assert_eq!(status.http_status, Some(502));
     assert!(status.next_retry_at.is_some());
-
-    let _ = shutdown.send(());
-    let _ = task.await;
+    assert_eq!(
+        status.connect_url.as_deref(),
+        Some(format!("http://127.0.0.1:{port}").as_str())
+    );
+    daemon.stop().await;
 }
