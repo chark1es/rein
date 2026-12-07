@@ -3,7 +3,9 @@
  * loaded on demand by `sessionOpener`). The machine in use starts on the
  * version the mock client reported; the others run an older rein that can
  * update itself and has a turn running, so every step of the flow can be
- * seen. Nothing here reaches a daemon.
+ * seen. With `?turnsLater=1` the turn starts only while the machine
+ * downloads, so its commit is refused and it is asked about on its own.
+ * Nothing here reaches a daemon.
  */
 
 import { getRemoteState } from "@/features/remote/remoteStore";
@@ -28,6 +30,12 @@ function stepMs(): number {
   return Number.isFinite(value) && value > 0 ? value : 900;
 }
 
+/** `?turnsLater=1`: work starts on the machine after the first question. */
+function turnsLater(): boolean {
+  if (typeof window === "undefined") return false;
+  return new URLSearchParams(window.location.search).get("turnsLater") === "1";
+}
+
 const versions = new Map<string, string>();
 
 function mockSession(machineId: string): HostSession {
@@ -39,6 +47,7 @@ function mockSession(machineId: string): HostSession {
   const statuses = new Set<(snapshot: ConnectionSnapshot) => void>();
   const timers: Array<ReturnType<typeof setTimeout>> = [];
   let prepared: string | null = null;
+  let turnStarted = false;
   const info = (serverVersion: string): ReadyInfo => ({
     reconnected: false,
     hosts: [],
@@ -92,7 +101,9 @@ function mockSession(machineId: string): HostSession {
         case "list_threads":
           return {
             type: "threads",
-            threads: [{ active_turn_id: "mock-turn" } as unknown as ThreadSummary],
+            threads: turnsLater()
+              ? []
+              : [{ active_turn_id: "mock-turn" } as unknown as ThreadSummary],
           };
         case "prepare_host_update": {
           const target = targetVersion();
@@ -106,6 +117,10 @@ function mockSession(machineId: string): HostSession {
         case "commit_host_update": {
           if (prepared !== body.request_id) {
             return { type: "host_update", refused: { kind: "not_prepared" } };
+          }
+          if (turnsLater() && !turnStarted && !body.stop_running_turns) {
+            turnStarted = true;
+            return { type: "host_update", refused: { kind: "active_turns", count: 1 } };
           }
           const target = targetVersion();
           emit(body.request_id, { stage: "installing", target_version: target }, step / 2);
