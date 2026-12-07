@@ -49,7 +49,6 @@ import {
   applyEvent,
   createThread,
   discardUnsentMessage,
-  draftHeldByOutbox,
   dropThread,
   editQueuedMessage,
   forkThread,
@@ -73,6 +72,7 @@ import {
   requestUnpin,
   resetOutboxForTests,
   restartConnection,
+  restoreHeldReplies,
   retryUnsentMessage,
   rewindThread,
   sendMessage,
@@ -92,6 +92,7 @@ import {
   unsettleThread,
   WORKTREE_START_TIMEOUT_MS,
 } from "./appStore";
+import { setHeldReplyStorageForTests } from "./heldReplies";
 import { createThreadLog } from "./projection";
 
 function hostSummary(hostId: string): HostSummary {
@@ -2190,6 +2191,20 @@ describe("a completed handshake", () => {
   });
 });
 
+/** A `Storage` that lives only for one test, standing in for the device's. */
+function memoryStorage() {
+  const values = new Map<string, string>();
+  return {
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => void values.set(key, value),
+    removeItem: (key: string) => void values.delete(key),
+    key: (index: number) => [...values.keys()][index] ?? null,
+    get length() {
+      return values.size;
+    },
+  };
+}
+
 describe("the send outbox (ADR-093)", () => {
   const threadId = "outbox_thread";
   type SendBody = {
@@ -2218,6 +2233,8 @@ describe("the send outbox (ADR-093)", () => {
     fake.request.mockReset();
     fake.client.clientMessageIds = true;
     resetOutboxForTests();
+    // A fresh device: nothing held from an earlier test.
+    setHeldReplyStorageForTests(memoryStorage());
     store.setState({
       ...getState(),
       threads: { [threadId]: threadSummary({ threadId, host: "outbox_host" }) },
@@ -2441,24 +2458,78 @@ describe("the send outbox (ADR-093)", () => {
     expect(lastToast()?.description).toContain("This one stays here");
   });
 
-  it("leaves a held reply's stored draft until the daemon accepts it", async () => {
-    const revision = drafts.writeThreadDraft("outbox_host", threadId, "draft copy");
-    flushDrafts();
-    if (!revision) throw new Error("draft not written");
-    setConnection("offline");
-    await sendMessage(threadId, "draft copy", [], {
-      draft: { host: "outbox_host", revision },
+  /** A reload: memory is gone, the device's stored copies are not. */
+  const reload = () => {
+    resetOutboxForTests();
+    store.setState({
+      ...getState(),
+      logs: { [threadId]: { ...createThreadLog(), loaded: true } },
     });
+    restoreHeldReplies();
+  };
 
-    expect(draftHeldByOutbox("outbox_host", threadId, revision)).toBe(true);
-    expect(readThreadDraft("outbox_host", threadId)).toBe("draft copy");
+  it("brings a held reply back after a reload and sends it once, under its id", async () => {
+    setConnection("offline");
+    await sendMessage(threadId, "reply A");
+    const id = pending()[0]?.id;
 
+    reload();
+
+    expect(pending().map((message) => message.text)).toEqual(["reply A"]);
+    expect(pending()[0]).toMatchObject({ id, sending: true, waiting: true });
     fake.request.mockResolvedValue(accepted);
     setConnection("online");
     await settle();
 
-    expect(draftHeldByOutbox("outbox_host", threadId, revision)).toBe(false);
-    expect(readThreadDraft("outbox_host", threadId)).toBe("");
+    expect(sends()).toHaveLength(1);
+    expect(`item_client_${sends()[0]?.client_message_id}`).toBe(id);
+    // Accepted: the stored copy is gone, so the next reload brings nothing.
+    reload();
+    expect(pending()).toHaveLength(0);
+  });
+
+  it("keeps two held replies across a reload, in order", async () => {
+    setConnection("offline");
+    await sendMessage(threadId, "first");
+    await sendMessage(threadId, "second");
+
+    reload();
+
+    expect(pending().map((message) => message.text)).toEqual(["first", "second"]);
+    fake.request.mockResolvedValue(accepted);
+    setConnection("online");
+    await settle();
+    await settle();
+    expect(sends().map((body) => body.text)).toEqual(["first", "second"]);
+  });
+
+  it("restores a reply that may have been delivered as that, never resending it", async () => {
+    fake.client.clientMessageIds = false;
+    fake.request.mockImplementationOnce(async () => {
+      setConnection("offline");
+      throw dropped();
+    });
+    await sendMessage(threadId, "maybe in");
+    setConnection("online");
+    await settle();
+
+    reload();
+
+    expect(pending()[0]).toMatchObject({ text: "maybe in", unsent: true, uncertain: true });
+    await settle();
+    expect(sends()).toHaveLength(1);
+  });
+
+  it("forgets a discarded reply's stored copy", async () => {
+    vi.useFakeTimers();
+    setConnection("offline");
+    await sendMessage(threadId, "drop me");
+    await vi.advanceTimersByTimeAsync(OUTBOX_GIVE_UP_MS + 10);
+    discardUnsentMessage(threadId, pending()[0]?.id ?? "");
+
+    reload();
+
+    expect(pending()).toHaveLength(0);
   });
 
   it("gives up after two minutes offline and keeps the text with a Retry under the same id", async () => {

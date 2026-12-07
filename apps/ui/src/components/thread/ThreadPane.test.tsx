@@ -69,7 +69,6 @@ const mock = vi.hoisted(() => {
     openInIde: vi.fn(),
     openThread: vi.fn(),
     sendMessage: vi.fn(),
-    draftHeldByOutbox: () => false,
     visitThread: vi.fn(),
   };
 });
@@ -90,7 +89,6 @@ vi.mock("@/lib/store/appStore", () => ({
   openInIde: mock.openInIde,
   openThread: mock.openThread,
   sendMessage: mock.sendMessage,
-  draftHeldByOutbox: () => false,
   visitThread: mock.visitThread,
   rewindRefusal: () => null,
   filesRewindAvailable: () => false,

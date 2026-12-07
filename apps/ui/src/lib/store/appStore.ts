@@ -32,7 +32,7 @@ import { neverDispatched, outcomeUnknown } from "@/lib/client/client";
 import { createClientFromEnv, readBootConfig } from "@/lib/client/config";
 import { clientSource, toProtoError } from "@/lib/client/errors";
 import type { ConnectionSnapshot, EventEnvelope } from "@/lib/client/types";
-import { type DraftRevision, drafts, moveLocalThreadDraft } from "@/lib/drafts";
+import { drafts, moveLocalThreadDraft } from "@/lib/drafts";
 import { type HostSwitches, onHostSwitchNews, withConnectSwitches } from "@/lib/host-switch";
 import { i18n } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
@@ -67,6 +67,7 @@ import {
   undoLatestThreadAction,
 } from "@/lib/threadUndo";
 import { dismissToast, pushToast, type ToastId } from "@/lib/toast";
+import { type HeldStatus, readAllHeldReplies, removeHeldReply, saveHeldReply } from "./heldReplies";
 import {
   createThreadLog,
   foldEvent,
@@ -1032,6 +1033,9 @@ function activeMachineId(): string | null {
 export function startConnection(): void {
   if (started) return;
   started = true;
+  // Replies a previous run held come back as rows before the first connect
+  // (ADR-093), so the outbox sends them once the computer is reachable.
+  restoreHeldReplies();
   const app = getClient();
   // The machine this client dials. The transport reads the active machine on
   // each attempt, so a handshake counts for it only while it is still active.
@@ -2472,13 +2476,6 @@ export type SendOptions = {
    * store at the call when left out.
    */
   observedTurnId?: string | null;
-  /**
-   * The stored composer draft this reply came from. When the outbox has to
-   * hold the reply (`queued`), the composer leaves that draft in storage and
-   * the outbox clears it once the daemon accepts the reply, so a reload
-   * before then still has the words (ADR-093).
-   */
-  draft?: { host: string; revision: DraftRevision };
 };
 
 /**
@@ -2488,7 +2485,8 @@ export type SendOptions = {
  * turn may hold the text, so the composer keeps the draft instead of clearing
  * it while the person decides. `queued` means the outbox holds the message
  * (its row shows it) and sends it when the host is reachable (ADR-093), so
- * the composer clears its box (the stored draft stays until acceptance).
+ * the composer clears as for a sent message: the outbox keeps the words, on
+ * this device across a reload too (`heldReplies`).
  */
 export type SendResult = "sent" | "queued" | "unclear" | "failed";
 
@@ -2533,10 +2531,16 @@ type OutboxEntry = {
    * resent under its id again (ADR-093).
    */
   maybeSentUnkeyed: boolean;
-  /** The composer draft this reply came from, see [`SendOptions.draft`]. */
-  draft?: { host: string; revision: DraftRevision } | undefined;
-  /** Whether the composer left `draft` in storage for the outbox to clear. */
-  holdsDraft: boolean;
+  /** The thread's host, the key its stored copy is kept under. */
+  host: string;
+  /** When the person sent it, for the row. */
+  at: string;
+  /**
+   * Whether the outbox holds it for the person (the composer cleared): it is
+   * then kept on this device until the daemon accepts it or the person
+   * discards it, so a reload brings it back (`heldReplies`).
+   */
+  held: boolean;
   /**
    * The composer waiting on this send's first answer. A refusal it hears
    * leaves the draft in the composer; one heard later keeps the row instead.
@@ -2591,33 +2595,33 @@ export function clientItemId(clientMessageId: string): string {
   return `item_client_${clientMessageId}`;
 }
 
-/**
- * Whether the outbox still holds the reply written from this stored draft
- * (ADR-093). The composer then shows an empty box: the thread already shows
- * the reply as a row, and the stored copy is only for a reload.
- */
-export function draftHeldByOutbox(
-  host: string,
-  threadId: ThreadId,
-  revision: DraftRevision | null,
-): boolean {
-  if (!revision) return false;
-  const holds = (entry: OutboxEntry) =>
-    entry.holdsDraft &&
-    entry.threadId === threadId &&
-    entry.draft?.host === host &&
-    entry.draft.revision.updatedAt === revision.updatedAt &&
-    entry.draft.revision.nonce === revision.nonce;
-  return outbox.some(holds) || [...unsent.values()].some(holds);
+/** Writes a held reply's stored copy, as it stands now. */
+function persistHeld(entry: OutboxEntry, status: HeldStatus): void {
+  if (!entry.held) return;
+  saveHeldReply(entry.host, entry.threadId, {
+    clientMessageId: entry.clientMessageId,
+    text: entry.text,
+    attachments: entry.attachments,
+    at: entry.at,
+    since: entry.since,
+    daemonMachineId: entry.daemonMachineId,
+    maybeSent: entry.maybeSent,
+    maybeSentUnkeyed: entry.maybeSentUnkeyed,
+    status,
+  });
 }
 
-/** Clears the stored draft a held reply came from, if nothing replaced it. */
-function releaseDraft(entry: OutboxEntry, clear: boolean): void {
-  if (!entry.holdsDraft) return;
-  entry.holdsDraft = false;
-  if (clear && entry.draft) {
-    drafts.clearThreadDraftIfRevision(entry.draft.host, entry.threadId, entry.draft.revision);
-  }
+/** Holds a reply for the person: it is theirs to see until it is answered. */
+function hold(entry: OutboxEntry): void {
+  if (entry.held) return;
+  entry.held = true;
+  persistHeld(entry, "waiting");
+}
+
+/** Forgets a reply's stored copy once nothing more can happen to it. */
+function release(entry: OutboxEntry): void {
+  removeHeldReply(entry.host, entry.threadId, entry.clientMessageId);
+  entry.held = false;
 }
 
 function connectionOnline(): boolean {
@@ -2660,8 +2664,7 @@ function report(entry: OutboxEntry, result: SendResult): boolean {
   const waiting = entry.report;
   if (!waiting) return false;
   entry.report = undefined;
-  // A held reply's stored draft is the outbox's to clear from now on.
-  if (result === "queued") entry.holdsDraft = entry.draft !== undefined;
+  if (result === "queued") hold(entry);
   waiting(result);
   return true;
 }
@@ -2715,6 +2718,8 @@ async function attemptSend(entry: OutboxEntry): Promise<SendAttempt> {
  */
 function keepUnsent(entry: OutboxEntry, reason: UnsentReason): void {
   dequeue(entry);
+  entry.held = true;
+  persistHeld(entry, reason);
   const { report: _waiting, ...kept } = entry;
   unsent.set(entry.localId, { ...kept, reason });
   patchPending(entry.threadId, entry.localId, {
@@ -2851,18 +2856,17 @@ async function pumpOutbox(threadId: ThreadId): Promise<void> {
             entry.localId,
             attempt.queuedId ? null : { sending: false, waiting: false },
           );
-          releaseDraft(entry, true);
+          release(entry);
           report(entry, "sent");
           break;
         }
         case "unclear": {
           // The daemon wrote the steer before the connection failed, so the
           // turn may already hold it. The row stays sent so the transcript
-          // never invites a resend automatically; the stored draft stays as
-          // the person's copy.
+          // never invites a resend automatically.
           dequeue(entry);
           patchPending(threadId, entry.localId, { sending: false, waiting: false });
-          releaseDraft(entry, false);
+          release(entry);
           const composer = report(entry, "unclear");
           pushToast({
             variant: "info",
@@ -2897,6 +2901,7 @@ async function pumpOutbox(threadId: ThreadId): Promise<void> {
             if (!deduplicates) entry.maybeSentUnkeyed = true;
           }
           report(entry, "queued");
+          persistHeld(entry, "waiting");
           if (connectionOnline()) await pause(OUTBOX_RETRY_PAUSE_MS);
           break;
         }
@@ -2909,6 +2914,7 @@ async function pumpOutbox(threadId: ThreadId): Promise<void> {
 
 /** Puts one message in its thread's outbox and starts working through it. */
 function enqueueSend(entry: OutboxEntry): void {
+  persistHeld(entry, "waiting");
   outbox.push(entry);
   void pumpOutbox(entry.threadId);
 }
@@ -2990,11 +2996,12 @@ export async function sendMessage(
     daemonMachineId: getState().daemonMachineId,
     maybeSent: false,
     maybeSentUnkeyed: false,
-    draft: options.draft,
-    holdsDraft: false,
+    host: state.threads[threadId]?.host ?? "",
+    at,
+    held: false,
   };
   if (!online || waitingAhead > 0) {
-    entry.holdsDraft = options.draft !== undefined;
+    hold(entry);
     enqueueSend(entry);
     return "queued";
   }
@@ -3024,6 +3031,8 @@ export function retryUnsentMessage(threadId: ThreadId, localId: string): boolean
   unsent.delete(localId);
   const { reason, ...entry } = kept;
   const fresh = reason !== "gaveUp";
+  // A new id is a new message: the old stored copy goes, the new one is held.
+  if (fresh) release(entry);
   const clientMessageId = fresh ? newStartId() : entry.clientMessageId;
   const nextLocalId = fresh ? clientItemId(clientMessageId) : localId;
   patchPending(threadId, localId, {
@@ -3044,6 +3053,7 @@ export function retryUnsentMessage(threadId: ThreadId, localId: string): boolean
     observedTurn: undefined,
     since: Date.now(),
     daemonMachineId: getState().daemonMachineId ?? entry.daemonMachineId,
+    held: true,
   });
   return true;
 }
@@ -3053,12 +3063,74 @@ export function discardUnsentMessage(threadId: ThreadId, localId: string): void 
   const kept = unsent.get(localId);
   if (kept && kept.threadId !== threadId) return;
   unsent.delete(localId);
-  if (kept) releaseDraft(kept, true);
+  if (kept) release(kept);
   patchPending(threadId, localId, null);
+}
+
+let heldRestored = false;
+
+/**
+ * Brings back the replies a previous run held (ADR-093): waiting ones as
+ * waiting rows the outbox sends again under the same id where the resend
+ * rule allows, and Not sent or May have been delivered ones as those rows.
+ * Runs once per page load, before the first connection.
+ */
+export function restoreHeldReplies(): void {
+  if (heldRestored) return;
+  heldRestored = true;
+  const restored = readAllHeldReplies();
+  if (restored.length === 0) return;
+  const state = getState();
+  const logs = { ...state.logs };
+  const waitingThreads = new Set<ThreadId>();
+  for (const { host, threadId, replies } of restored) {
+    const log = logs[threadId] ?? createThreadLog();
+    const rows: PendingMessage[] = [];
+    for (const reply of replies) {
+      const localId = clientItemId(reply.clientMessageId);
+      if (log.pending.some((message) => message.id === localId)) continue;
+      const entry: OutboxEntry = {
+        threadId,
+        localId,
+        clientMessageId: reply.clientMessageId,
+        text: reply.text,
+        attachments: reply.attachments,
+        steer: false,
+        observedTurn: undefined,
+        since: reply.since,
+        daemonMachineId: reply.daemonMachineId,
+        maybeSent: reply.maybeSent,
+        maybeSentUnkeyed: reply.maybeSentUnkeyed,
+        host,
+        at: reply.at,
+        held: true,
+      };
+      const waiting = reply.status === "waiting";
+      rows.push({
+        id: localId,
+        text: reply.text,
+        attachments: reply.attachments,
+        at: reply.at,
+        sending: waiting,
+        waiting,
+        ...(waiting ? {} : { unsent: true, uncertain: reply.status === "uncertain" }),
+      });
+      if (waiting) {
+        outbox.push(entry);
+        waitingThreads.add(threadId);
+      } else {
+        unsent.set(localId, { ...entry, reason: reply.status as UnsentReason });
+      }
+    }
+    logs[threadId] = { ...log, pending: [...log.pending, ...rows] };
+  }
+  setState({ ...state, logs });
+  for (const threadId of waitingThreads) void pumpOutbox(threadId);
 }
 
 /** Empties the outbox; for tests. */
 export function resetOutboxForTests(): void {
+  heldRestored = false;
   outboxGeneration += 1;
   outbox.length = 0;
   pumping.clear();

@@ -48,7 +48,6 @@ import { chordFromEvent, matchCommand, titleWithShortcut } from "@/lib/keybindin
 import { openPhonePanel } from "@/lib/phonePanels";
 import {
   consumeComposerRestore,
-  draftHeldByOutbox,
   editQueuedMessage,
   getState,
   sendMessage,
@@ -286,10 +285,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   useEffect(() => {
     shownThread.current = { host: summary.host, threadId: summary.thread_id };
     const entry = readThreadDraftEntry(summary.host, summary.thread_id);
-    // A reply the outbox still holds keeps its stored draft as the copy a
-    // reload recovers; the thread shows it as a row, so the box stays empty
-    // instead of inviting a second send.
-    setText(draftHeldByOutbox(summary.host, summary.thread_id, entry.revision) ? "" : entry.text);
+    setText(entry.text);
     revision.current = entry.revision;
     historyIndex.current = -1;
     historyDraft.current = "";
@@ -496,9 +492,6 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     const outcome = await sendMessage(submittedThread, value, submission.attachments, {
       steer,
       ...(steer ? { observedTurnId } : {}),
-      // The outbox clears the stored draft once the daemon accepts a reply it
-      // had to hold; a recalled prompt leaves the stored draft alone.
-      ...(!recalled && submitted ? { draft: { host: submittedHost, revision: submitted } } : {}),
     });
     setSending(false);
     // A send the daemon could not confirm may already be in the turn. Keep the
@@ -518,13 +511,12 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     }
     // Clear only the draft that was sent. If this tab typed again, or another
     // tab saved newer text, that text stays in the box and in storage.
-    // A held reply keeps its stored draft until the daemon accepts it (the
-    // outbox clears it then), so a reload before that still has the words.
+    // A held reply (`queued`) clears like a sent one: the outbox keeps its
+    // words, on this device across a reload too, so the draft is not a
+    // second copy that could be sent again.
     const cleared = recalled
       ? false
-      : outcome === "queued"
-        ? true
-        : clearThreadDraftIfRevision(submittedHost, submittedThread, submitted);
+      : clearThreadDraftIfRevision(submittedHost, submittedThread, submitted);
     // The sent files leave their tray (and storage) whichever thread is on
     // screen now, so a reload cannot offer them as an unsent draft. Files
     // added while the send waited stay.

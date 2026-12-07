@@ -39,8 +39,8 @@ All notable changes to rein are recorded here. The format follows
 
 - **A reply sent while the connection drops is no longer lost or sent twice.** While the app is
   offline or reconnecting you can still write a reply in an open thread; it shows as *Waiting for
-  connection* and is sent when the computer is back, and a reload before then keeps its words in
-  the composer. A reply cut off mid-send is sent again after the reconnect instead of turning into
+  connection* and is sent when the computer is back; a reload or a closed app before then
+  brings it back as the same waiting reply. A reply cut off mid-send is sent again after the reconnect instead of turning into
   "Couldn't send the reply". Each reply carries an id the computer remembers with its answer, so a
   resend (even after the computer restarted) is recognised and never appears twice. Only a real
   refusal fails; a computer out of reach for two minutes leaves the reply as *Not sent* with

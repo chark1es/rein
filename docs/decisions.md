@@ -5372,14 +5372,26 @@ matches only an item the daemon named itself, and only a row actually sent to
 such an older daemon, so a replay never removes a different reply's waiting row
 and another device's same words never take this device's row.
 
-The outbox lives in memory: it survives navigation and reconnects but not a
-reload. A held reply's stored composer draft is therefore left in storage until
-the daemon accepts the reply (the box shows empty while the outbox holds it),
-so a reload or an OS kill before then brings the words back in the composer.
+A reply the outbox holds for the person (the composer cleared) is also kept on
+the device, in its own localStorage entry per host and thread beside the
+drafts (at most 20 per thread, dropped after a week): written when it is held,
+rewritten when its state changes, removed when the daemon accepts it or the
+person discards it. On the next start the outbox takes them back before the
+first connect: waiting ones as waiting rows it sends under the same id where
+the resend rule allows, Not sent and May have been delivered ones as those
+rows. The composer's draft is cleared as for a sent reply, so a reload never
+shows a second copy that could be sent again.
+
+The resend rule tracks every attempt: each attempt that may have arrived
+records whether its daemon deduplicated. A reply is sent again under its id
+only if the daemon reached now deduplicates and every such attempt went to a
+deduplicating daemon; an older daemon may have appended it under an id of its
+own that no later daemon can recognise.
 
 Rejected: a receipts table written after the append (a crash between the two
 would let a resend duplicate the message); deriving the answer from the thread
 alone (a restart answered with a different seq, and a removed queue row let a
 resend append the message again); resending writes without an id (an older
-daemon appends twice); persisting the whole outbox now (attachments and boot
-hydration make it larger than keeping the draft).
+daemon appends twice); keeping the held reply in the composer's draft slot (the
+person's next typing overwrote it, and a reload showed it in the box as well
+as in the outbox).

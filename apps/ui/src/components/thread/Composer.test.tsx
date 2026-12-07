@@ -74,7 +74,6 @@ const mock = vi.hoisted(() => {
   return {
     state,
     restoredAttachments,
-    draftHeld: vi.fn((..._args: unknown[]) => false),
     sendMessage:
       vi.fn<
         (
@@ -141,7 +140,6 @@ vi.mock("@/lib/store/appStore", () => ({
   useApp: (selector: (state: unknown) => unknown) => selector(mock.state),
   getState: () => mock.state,
   sendMessage: mock.sendMessage,
-  draftHeldByOutbox: (...args: unknown[]) => mock.draftHeld(...args),
   editQueuedMessage: mock.editQueuedMessage,
   setUi: () => undefined,
   interruptThread: mock.interruptThread,
@@ -401,8 +399,6 @@ beforeEach(() => {
   mock.state.ui.phone = false;
   mock.state.ui.layout = { terminalOpen: false, view: "thread" };
   mock.sendMessage.mockReset();
-  mock.draftHeld.mockReset();
-  mock.draftHeld.mockReturnValue(false);
   mock.editQueuedMessage.mockReset();
   mock.editQueuedMessage.mockResolvedValue(true);
   setFollowUpBehavior("queue");
@@ -540,26 +536,18 @@ describe("Composer drafts and history", () => {
     await waitFor(() => expect(input.value).toBe(""));
   });
 
-  it("keeps the stored draft of a held reply for a reload, and an empty box while it is held", async () => {
+  it("clears the stored draft once the outbox holds the reply, so a reload has one copy", async () => {
     mock.state.connection.status = "offline";
     mock.sendMessage.mockResolvedValue("queued");
-    const view = renderComposer();
+    renderComposer();
     const input = textarea();
-    fireEvent.change(input, { target: { value: "keep me" } });
+    fireEvent.change(input, { target: { value: "held elsewhere" } });
     flushDrafts();
     fireEvent.click(screen.getByRole("button", { name: "Send reply" }));
+
     await waitFor(() => expect(input.value).toBe(""));
-
-    // The outbox clears it on acceptance; until then a reload still has it.
-    expect(readThreadDraft(HOST, THREAD)).toBe("keep me");
-    const options = mock.sendMessage.mock.calls[0]?.[3] as { draft?: unknown };
-    expect(options.draft).toBeTruthy();
-
-    // Opening the thread again while the outbox holds it shows no second copy.
-    mock.draftHeld.mockReturnValue(true);
-    view.unmount();
-    renderComposer();
-    expect(textarea().value).toBe("");
+    // The outbox keeps the words on this device; the draft is not a second copy.
+    expect(readThreadDraft(HOST, THREAD)).toBe("");
   });
 
   it("clears the draft it loaded, before any typing", async () => {
