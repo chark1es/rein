@@ -100,8 +100,8 @@ export const UNSUPPORTED_CLOSE = 4402;
  * also readable from their `reason` param.
  */
 const RELAY_KINDS = new Set(["relayError", "relayNotJson", "relayBadPayload", "relayBinary"]);
-const SIGNED_OUT_KINDS = new Set(["relaySignedOut", "signedOut"]);
-const RELAY_DOWN_KINDS = new Set(["relayUnreachable", "relayNetwork", "relayUnavailable"]);
+const SIGNED_OUT_KINDS = new Set(["relaySignedOut"]);
+const RELAY_DOWN_KINDS = new Set(["relayUnreachable"]);
 const HOST_OFFLINE_KINDS = new Set(["relayHostOffline"]);
 const AUTH_KINDS = new Set(["unauthorized", "forbidden"]);
 
