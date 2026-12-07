@@ -884,30 +884,91 @@ impl SecureService {
     /// Exactly one of these runs per logical session. A resumed path attaches
     /// to the same session and never starts a second loop, so a direct-to-relay
     /// failover cannot reorder or duplicate the outbound stream.
+    ///
+    /// It also owns the session's end. It stops as soon as the session is
+    /// closed (by the application, a revoke, a full retransmit window, or an
+    /// eviction), and while no path is attached it wakes itself when the
+    /// resume grace runs out, so an abandoned session is reclaimed even if no
+    /// client ever connects again. Losing the last path also applies the
+    /// per-device cap on detached sessions at once. On exit the session leaves
+    /// the registry and drops its endpoint, which ends the application's
+    /// frame stream once the path tasks are gone.
     async fn run_commands(
         &self,
         endpoint: Arc<SessionEndpoint>,
         mut commands: mpsc::UnboundedReceiver<SessionCommand>,
     ) {
-        while let Some(command) = commands.recv().await {
-            match command {
-                SessionCommand::Frame(frame) => {
-                    let now = self.now_ms();
-                    if lock(&endpoint.session).send(frame, now).is_err() {
-                        // The retransmit window is full because the peer is not
-                        // acknowledging. Stop pretending the session is healthy;
-                        // the path tasks send `Close` and detach.
-                        endpoint.closed.store(true, Ordering::SeqCst);
-                    }
-                    endpoint.notify.notify_waiters();
-                }
-                SessionCommand::Close => {
-                    endpoint.closed.store(true, Ordering::SeqCst);
-                    endpoint.notify.notify_waiters();
+        let mut attached = endpoint.liveness.subscribe();
+        // The loop starts with the first path attached; a detach may already
+        // have happened before it first runs, so transitions are seen here
+        // rather than only through `changed`.
+        let mut was_attached = true;
+        loop {
+            // Register for the wake-up before reading the flag, so a close
+            // that lands in between is never missed.
+            let notified = endpoint.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if endpoint.closed.load(Ordering::SeqCst) {
+                break;
+            }
+            let detached = !*attached.borrow_and_update();
+            if detached && was_attached {
+                self.evict_detached();
+                if endpoint.closed.load(Ordering::SeqCst) {
                     break;
                 }
             }
+            was_attached = !detached;
+            let expiry = detached.then(|| {
+                let last_seen = lock(&endpoint.session).last_seen_ms;
+                // One millisecond past the grace, so the eviction that runs
+                // then sees it as expired.
+                self.started + Duration::from_millis(last_seen + self.resume_grace_ms() + 1)
+            });
+            tokio::select! {
+                command = commands.recv() => match command {
+                    Some(SessionCommand::Frame(frame)) => {
+                        let now = self.now_ms();
+                        if lock(&endpoint.session).send(frame, now).is_err() {
+                            // The retransmit window is full because the peer is
+                            // not acknowledging. Stop pretending the session is
+                            // healthy; the path tasks send `Close` and detach.
+                            endpoint.closed.store(true, Ordering::SeqCst);
+                        }
+                        endpoint.notify.notify_waiters();
+                    }
+                    Some(SessionCommand::Close) | None => {
+                        endpoint.closed.store(true, Ordering::SeqCst);
+                        endpoint.notify.notify_waiters();
+                    }
+                },
+                _ = &mut notified => {}
+                changed = attached.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                }
+                _ = tokio::time::sleep_until(expiry.unwrap_or_else(Instant::now)), if expiry.is_some() => {
+                    self.evict_detached();
+                }
+            }
         }
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        sessions.retain(|_, other| !Arc::ptr_eq(other, &endpoint));
+    }
+
+    /// Reclaims expired detached sessions and applies the per-device cap.
+    fn evict_detached(&self) {
+        let now = self.now_ms();
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.evict_stale(&mut sessions, now);
     }
 
     /// Runs the handshake. A device the daemon does not know is answered with
@@ -2040,6 +2101,63 @@ mod tests {
             handle.closed.load(Ordering::SeqCst),
             "an evicted session's application loop is told to stop"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_abandoned_session_ends_its_frame_stream_without_any_reconnect() {
+        let device = DeviceIdentity::generate().unwrap();
+        let service = allowed_service(&device);
+        let session = [34u8; SESSION_ID_LEN];
+        let (client, _channel, outcome, _welcome) = attach(&service, &device, session, None).await;
+        let Ok(AcceptOutcome::New(mut handle)) = outcome else {
+            panic!("new session");
+        };
+        drop(client);
+        settle().await;
+        assert_eq!(service.session_count(), 1);
+
+        // Nobody ever connects again. The grace still runs out on its own and
+        // the daemon's application loop sees its frame stream end.
+        let ended = tokio::time::timeout(Duration::from_secs(125), handle.recv()).await;
+        assert!(
+            matches!(ended, Ok(None)),
+            "the frame stream must end when the grace runs out"
+        );
+        assert_eq!(service.session_count(), 0);
+        assert!(handle.closed.load(Ordering::SeqCst));
+        assert!(
+            handle.send(AppFrame::text("late")).is_err(),
+            "the command loop has exited"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_detached_cap_applies_when_a_path_detaches() {
+        let device = DeviceIdentity::generate().unwrap();
+        let service = allowed_service(&device);
+        let cap = service.options().max_detached_per_device;
+        let mut handles = Vec::new();
+        for index in 0..(cap + 1) {
+            let session = [60 + index as u8; SESSION_ID_LEN];
+            let (client, _channel, outcome, _welcome) =
+                attach(&service, &device, session, None).await;
+            let Ok(AcceptOutcome::New(handle)) = outcome else {
+                panic!("new session");
+            };
+            handles.push(handle);
+            drop(client);
+            settle().await;
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        settle().await;
+        // No further attach: the last detach alone reclaimed the oldest.
+        assert_eq!(service.session_count(), cap);
+        let oldest = tokio::time::timeout(Duration::from_secs(1), handles[0].recv()).await;
+        assert!(
+            matches!(oldest, Ok(None)),
+            "the evicted session's stream ends"
+        );
+        assert!(!handles[cap].closed.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
