@@ -431,6 +431,7 @@
     "savedFrom": "mostrando hilos guardados de las {{time}}",
     "savedFromLine": "Mostrando hilos guardados de las {{time}}",
     "retrying": "reintentando",
+    "lineBreak": ", ",
     "actions": {
       "retry": "Reintentar ahora",
       "signIn": "Iniciar sesión",

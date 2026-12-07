@@ -415,6 +415,7 @@
     "savedFrom": "{{time}} に保存したスレッドを表示中",
     "savedFromLine": "{{time}} に保存したスレッドを表示中",
     "retrying": "再試行中",
+    "lineBreak": "、",
     "actions": {
       "retry": "今すぐ再試行",
       "signIn": "サインイン",

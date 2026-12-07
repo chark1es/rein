@@ -68,6 +68,7 @@ function HomeStatus() {
         <p className="q-home-status">
           <span className="q-home-status-text" role="status">
             {connecting !== null ? <span className="q-home-status-head">{connecting}</span> : null}
+            {connecting !== null && savedAt !== null ? <LineBreak /> : null}
             {savedAt !== null ? (
               <span className="q-home-status-sub">
                 {connecting !== null
@@ -89,7 +90,10 @@ function HomeStatus() {
         <span className="q-home-status-text" role="status">
           <span className="q-home-status-head">{connectionHeadline(problem, name, shell)}</span>
           {secondary.length > 0 ? (
-            <span className="q-home-status-sub">{secondary.join(" · ")}</span>
+            <>
+              <LineBreak />
+              <span className="q-home-status-sub">{secondary.join(" · ")}</span>
+            </>
           ) : null}
         </span>
       </p>
@@ -118,6 +122,16 @@ function HomeStatus() {
       ) : null}
     </div>
   );
+}
+
+/**
+ * The pause between the status line's two lines. They stack visually, so it
+ * is hidden; a screen reader and a copied selection read it as a sentence
+ * break instead of "atlasshowing".
+ */
+function LineBreak() {
+  const { t } = useTranslation("shell");
+  return <span className="sr-only">{t("connection.lineBreak")}</span>;
 }
 
 /**

@@ -415,6 +415,7 @@
     "savedFrom": "正在显示 {{time}} 保存的对话",
     "savedFromLine": "正在显示 {{time}} 保存的对话",
     "retrying": "正在重试",
+    "lineBreak": "，",
     "actions": {
       "retry": "立即重试",
       "signIn": "登录",

@@ -64,7 +64,7 @@ describe("the phone home with no computer (ADR-083)", () => {
       ui: { ...getState().ui, route: { kind: "inbox" } },
     });
     render(<PhoneInbox />);
-    expect(screen.getByRole("status").textContent).toBe("Can't reach atlasretrying");
+    expect(screen.getByRole("status").textContent).toBe("Can't reach atlas, retrying");
     expect(screen.queryByRole("heading", { name: "No computer connected" })).toBeNull();
   });
 
@@ -102,7 +102,7 @@ describe("the phone home with no computer (ADR-083)", () => {
     });
     render(<PhoneInbox />);
     expect(screen.getByRole("status").textContent).toBe(
-      "Connecting to atlasshowing saved threads from 13:58",
+      "Connecting to atlas, showing saved threads from 13:58",
     );
   });
 });
