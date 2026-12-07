@@ -54,6 +54,16 @@ All notable changes to rein are recorded here. The format follows
   cannot stall a running turn; live events wait behind the replay without being dropped or sent
   twice; and a gap over 2,000 events or 8 MiB is answered with "reload" instead of being replayed
   (an older app still gets the full replay) (ADR-094).
+- **The computer's link to rein-connect recovers by itself.** The daemon now notices a dead relay
+  socket within 30 seconds (a laptop that slept, a network that dropped it) and reconnects, with
+  jittered backoff and a quick return after a relay restart. A slow device no longer ends other
+  sessions, and the relay's backpressure errors no longer cut a session. `reind login` and
+  `reind logout` take effect without restarting the daemon, a refused sign-in stops the retries
+  until you sign in again, phone alerts raised while the link was down are sent when it comes back
+  (the latest per thread, finished turns up to 2 minutes old and others up to 10, never to another
+  account), and a network change reaches rein-connect within seconds. Settings → Remote shows the
+  link in one row: connected since when, reconnecting and why, or how to sign in (ADR-090).
+
 - **The relay notices dead connections and keeps sessions through slow moments.** rein-connect
   pings every relay socket every 15 s and drops one that has been silent for 45 s, so a computer
   that went to sleep shows offline within a minute instead of staying "online" forever. A phone or

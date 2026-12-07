@@ -85,6 +85,17 @@ impl ConnectStatusError {
     pub fn status(&self) -> reqwest::StatusCode {
         self.status
     }
+
+    /// An answer as `decode` would build it, for tests elsewhere in the crate.
+    #[cfg(test)]
+    pub(crate) fn for_test(status: u16, code: Option<&str>) -> Self {
+        Self {
+            what: "test".to_owned(),
+            status: reqwest::StatusCode::from_u16(status).expect("a valid status"),
+            code: code.map(str::to_owned),
+            body: String::new(),
+        }
+    }
 }
 
 impl std::fmt::Display for ConnectStatusError {
@@ -98,6 +109,57 @@ impl std::fmt::Display for ConnectStatusError {
 }
 
 impl std::error::Error for ConnectStatusError {}
+
+/// A refresh finished after the stored session changed (a logout or a new
+/// login in another process); its tokens were discarded.
+#[derive(Debug)]
+pub struct SessionChanged;
+
+impl std::fmt::Display for SessionChanged {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the stored rein-connect session changed during a refresh")
+    }
+}
+
+impl std::error::Error for SessionChanged {}
+
+/// Whether `error` is rein-connect refusing a session outright (an invalid
+/// refresh token, a revoked device), as opposed to a failure worth retrying.
+///
+/// Only rein-connect's own refusal codes count. A bare 401 or 403 (a proxy or
+/// CDN error page, or a proof the relay could not check yet, such as
+/// `invalid_proof` after clock skew) is retried: treating it as a refusal
+/// would mark a valid session refused until the next `reind login`.
+pub fn refuses_session(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<ConnectStatusError>())
+        .is_some_and(|status| matches!(status.code(), Some("invalid_grant" | DEVICE_REVOKED)))
+}
+
+/// A call made with a session rein-connect already refused; it was not sent.
+#[derive(Debug)]
+pub struct SessionRefused;
+
+impl std::fmt::Display for SessionRefused {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(
+            "rein-connect refused this computer's session; sign in again with `reind login`",
+        )
+    }
+}
+
+impl std::error::Error for SessionRefused {}
+
+/// Runs a credentials-file operation (a file lock and a write) off the async
+/// runtime.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .context("the credentials file task stopped")?
+}
 
 /// Whether `error` is connect refusing this daemon's proof key as revoked.
 fn is_device_revoked(error: &anyhow::Error) -> bool {
@@ -240,6 +302,13 @@ pub struct ConnectClient {
     http: reqwest::Client,
     credentials: RwLock<Option<Credentials>>,
     connect_url: RwLock<Option<String>>,
+    /// One token refresh at a time: two callers near expiry would otherwise
+    /// spend the same refresh token twice.
+    refreshing: tokio::sync::Mutex<()>,
+    /// The session rein-connect refused (identity and refresh token). Calls
+    /// with it fail at once instead of reaching connect; a new sign-in has a
+    /// new refresh token and clears this by not matching.
+    refused: RwLock<Option<(super::SessionIdentity, String)>>,
 }
 
 impl std::fmt::Debug for ConnectClient {
@@ -278,7 +347,56 @@ impl ConnectClient {
             http,
             credentials: RwLock::new(credentials),
             connect_url: RwLock::new(connect_url),
+            refreshing: tokio::sync::Mutex::new(()),
+            refused: RwLock::new(None),
         })
+    }
+
+    /// Records that rein-connect refused the stored session (an invalid
+    /// refresh token, this computer revoked). Every call with it then fails
+    /// with [`SessionRefused`] without reaching connect, until another
+    /// session is stored.
+    ///
+    /// `refused` is the session connect actually refused, and
+    /// `refresh_token` the token that was sent, when the refusal was of a
+    /// token rather than of the whole device. The mark applies only while the
+    /// stored session is still that one: a `reind login` that landed in the
+    /// meantime is a different session and must not inherit the refusal.
+    pub fn mark_refused(&self, refused: &super::SessionIdentity, refresh_token: Option<&str>) {
+        let Some(current) = self.credentials() else {
+            return;
+        };
+        if current.identity() != *refused
+            || refresh_token.is_some_and(|sent| sent != current.refresh_token)
+        {
+            return;
+        }
+        *self
+            .refused
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some((current.identity(), current.refresh_token));
+    }
+
+    /// Whether the stored session is the one connect refused.
+    pub fn is_refused(&self) -> bool {
+        let Some(credentials) = self.credentials() else {
+            return false;
+        };
+        self.refused
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .is_some_and(|(identity, refresh)| {
+                *identity == credentials.identity() && *refresh == credentials.refresh_token
+            })
+    }
+
+    fn ensure_not_refused(&self) -> Result<()> {
+        if self.is_refused() {
+            return Err(SessionRefused.into());
+        }
+        Ok(())
     }
 
     /// This daemon's transport identity; its Noise key is what connect
@@ -572,7 +690,11 @@ impl ConnectClient {
                         expires_at: Utc::now().timestamp() + tokens.expires_in,
                         token_type: tokens.token_type.clone(),
                     };
-                    credentials.save(&self.data_dir)?;
+                    {
+                        let credentials = credentials.clone();
+                        let dir = self.data_dir.clone();
+                        blocking(move || credentials.save(&dir)).await?;
+                    }
                     *self
                         .credentials
                         .write()
@@ -601,9 +723,27 @@ impl ConnectClient {
 
     /// Refreshes the session tokens, replacing the stored pair.
     pub async fn refresh(&self) -> Result<ConnectSessionTokens> {
+        let started = self
+            .credentials()
+            .ok_or_else(|| anyhow::anyhow!("not signed in"))?;
+        self.ensure_not_refused()?;
+        let _flight = self.refreshing.lock().await;
         let credentials = self
             .credentials()
             .ok_or_else(|| anyhow::anyhow!("not signed in"))?;
+        if credentials.identity() != started.identity() {
+            return Err(SessionChanged.into());
+        }
+        if credentials.refresh_token != started.refresh_token {
+            // Another caller refreshed while this one waited: its tokens are
+            // this caller's answer too.
+            return Ok(ConnectSessionTokens {
+                access_token: credentials.access_token.clone(),
+                refresh_token: credentials.refresh_token.clone(),
+                expires_in: (credentials.expires_at - Utc::now().timestamp()).max(0),
+                token_type: credentials.token_type.clone(),
+            });
+        }
         let base = credentials.connect_url.trim_end_matches('/');
         let response = self
             .http
@@ -614,15 +754,35 @@ impl ConnectClient {
             .send()
             .await
             .context("refresh the connect session")?;
-        let tokens: ConnectSessionTokens = decode(response, "refresh the session").await?;
+        let tokens: ConnectSessionTokens = match decode(response, "refresh the session").await {
+            Ok(tokens) => tokens,
+            Err(error) => {
+                if refuses_session(&error) {
+                    // Exactly the session this refresh sent was refused.
+                    self.mark_refused(&credentials.identity(), Some(&credentials.refresh_token));
+                }
+                return Err(error);
+            }
+        };
         let refreshed = Credentials {
             access_token: tokens.access_token.clone(),
             refresh_token: tokens.refresh_token.clone(),
             expires_at: Utc::now().timestamp() + tokens.expires_in,
             token_type: tokens.token_type.clone(),
-            ..credentials
+            ..credentials.clone()
         };
-        refreshed.save(&self.data_dir)?;
+        // `reind logout` or a new `reind login` may have run while this
+        // refresh was in flight. Their session wins: writing this one would
+        // sign the old session back in.
+        let saved = {
+            let refreshed = refreshed.clone();
+            let dir = self.data_dir.clone();
+            blocking(move || refreshed.save_if_current(&dir, &credentials)).await?
+        };
+        if !saved {
+            self.reload_credentials();
+            return Err(SessionChanged.into());
+        }
         *self
             .credentials
             .write()
@@ -652,7 +812,10 @@ impl ConnectClient {
         let result = self
             .authorized_empty(Method::POST, "/v1/auth/logout", Some(&logout))
             .await;
-        Credentials::remove(&self.data_dir)?;
+        {
+            let dir = self.data_dir.clone();
+            blocking(move || Credentials::remove(&dir)).await?;
+        }
         *self
             .credentials
             .write()
@@ -876,6 +1039,7 @@ impl ConnectClient {
         path: &str,
         body: Option<Vec<u8>>,
     ) -> Result<reqwest::Response> {
+        self.ensure_not_refused()?;
         let mut refreshed = false;
         loop {
             let token = self.fresh_access_token().await?;
@@ -1463,5 +1627,234 @@ mod tests {
                 && request.headers.contains_key("x-h4rn-nonce")
                 && request.method == wiremock::http::Method::PUT
         }));
+    }
+
+    #[tokio::test]
+    async fn a_refresh_that_finishes_after_a_logout_does_not_sign_back_in() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+        /// Answers the refresh, but `reind logout` (another process) removes
+        /// the session while the answer is on its way.
+        struct LogoutMeanwhile(std::path::PathBuf);
+
+        impl Respond for LogoutMeanwhile {
+            fn respond(&self, _request: &Request) -> ResponseTemplate {
+                Credentials::remove(&self.0).expect("logout");
+                ResponseTemplate::new(200).set_body_json(ConnectSessionTokens {
+                    access_token: ["access", "rotated"].join("-"),
+                    refresh_token: ["refresh", "rotated"].join("-"),
+                    expires_in: 600,
+                    token_type: "Bearer".into(),
+                })
+            }
+        }
+
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().expect("dir");
+        let client = signed_in_client(dir.path(), &server.uri());
+        Mock::given(method("POST"))
+            .and(path("/v1/auth/refresh"))
+            .respond_with(LogoutMeanwhile(dir.path().to_path_buf()))
+            .mount(&server)
+            .await;
+
+        let error = client.refresh().await.expect_err("the session changed");
+        assert!(
+            error.downcast_ref::<SessionChanged>().is_some(),
+            "{error:#}"
+        );
+        assert!(
+            Credentials::load(dir.path()).expect("read").is_none(),
+            "the logout stands"
+        );
+        assert!(!client.is_logged_in(), "the client follows the logout");
+    }
+
+    #[tokio::test]
+    async fn concurrent_refreshes_spend_the_refresh_token_once() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/auth/refresh"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(ConnectSessionTokens {
+                    access_token: ["access", "rotated"].join("-"),
+                    refresh_token: ["refresh", "rotated"].join("-"),
+                    expires_in: 600,
+                    token_type: "Bearer".into(),
+                }),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().expect("dir");
+        let client = signed_in_client(dir.path(), &server.uri());
+
+        // The relay connector and peer sync both find the token near expiry
+        // and both read it before either refresh runs: holding the
+        // single-flight lock makes that overlap certain, not a timing hope.
+        let held = client.refreshing.lock().await;
+        let (first, second, ()) = tokio::join!(client.refresh(), client.refresh(), async {
+            // Both refreshes have read the session and wait on the lock.
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            drop(held);
+        });
+        let first = first.expect("first refresh");
+        let second = second.expect("the second shares the first's tokens");
+        assert_eq!(first.refresh_token, second.refresh_token);
+        assert_eq!(
+            Credentials::load(dir.path())
+                .expect("read")
+                .expect("stored")
+                .refresh_token,
+            first.refresh_token
+        );
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_session_stops_every_connect_call_until_a_new_sign_in() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().expect("dir");
+        let client = signed_in_client(dir.path(), &server.uri());
+        let stored = client.credentials().expect("stored");
+        client.mark_refused(&stored.identity(), Some(&stored.refresh_token));
+        assert!(client.is_refused());
+        // Usage, presence and peer sync all go through here; none of them
+        // reaches connect with the dead session.
+        let error = client
+            .update_addresses(vec!["relay:x".into()])
+            .await
+            .expect_err("refused");
+        assert!(
+            error.downcast_ref::<SessionRefused>().is_some(),
+            "{error:#}"
+        );
+        assert!(client.refresh().await.is_err());
+        assert!(
+            server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty()
+        );
+
+        // `reind login` stores a new session: calls flow again.
+        Mock::given(method("PUT"))
+            .and(path_regex("^/v1/machines/.*/addresses$"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut fresh = client.credentials().expect("stored");
+        fresh.refresh_token = ["refresh", "new", "login"].join("-");
+        fresh.save(dir.path()).expect("save");
+        client.reload_credentials();
+        assert!(!client.is_refused());
+        client
+            .update_addresses(vec!["relay:x".into()])
+            .await
+            .expect("flows again");
+        server.verify().await;
+    }
+
+    #[test]
+    fn a_refusal_never_marks_a_session_stored_after_it() {
+        let dir = tempfile::tempdir().expect("dir");
+        let client = signed_in_client(dir.path(), "http://127.0.0.1:9");
+        let refused = client.credentials().expect("stored");
+
+        // `reind login` lands between connect's refusal and the mark.
+        let mut fresh = refused.clone();
+        fresh.refresh_token = ["refresh", "new", "login"].join("-");
+        fresh.save(dir.path()).expect("save");
+        client.reload_credentials();
+        client.mark_refused(&refused.identity(), Some(&refused.refresh_token));
+        assert!(!client.is_refused(), "the new session is not blocked");
+
+        // A revocation names a device: another device's session is untouched.
+        let mut other = fresh.clone();
+        other.device_id = "d-2".into();
+        other.save(dir.path()).expect("save");
+        client.reload_credentials();
+        client.mark_refused(&refused.identity(), None);
+        assert!(!client.is_refused());
+
+        // The refused session itself, still stored, is marked.
+        client.mark_refused(&other.identity(), Some(&other.refresh_token));
+        assert!(client.is_refused());
+    }
+
+    #[tokio::test]
+    async fn a_refused_refresh_marks_only_the_session_it_sent() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+        /// Refuses the refresh while `reind login` stores a new session.
+        struct RefuseWhileSigningIn(std::path::PathBuf);
+
+        impl Respond for RefuseWhileSigningIn {
+            fn respond(&self, _request: &Request) -> ResponseTemplate {
+                let mut fresh = Credentials::load(&self.0).expect("read").expect("stored");
+                fresh.refresh_token = ["refresh", "new", "login"].join("-");
+                fresh.save(&self.0).expect("save");
+                ResponseTemplate::new(401).set_body_string(
+                    r#"{"code":"invalid_grant","message":"refresh token is invalid"}"#,
+                )
+            }
+        }
+
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().expect("dir");
+        let client = signed_in_client(dir.path(), &server.uri());
+        Mock::given(method("POST"))
+            .and(path("/v1/auth/refresh"))
+            .respond_with(RefuseWhileSigningIn(dir.path().to_path_buf()))
+            .mount(&server)
+            .await;
+        assert!(client.refresh().await.is_err());
+        // The old session is refused...
+        assert!(client.is_refused());
+        // ...and the one `reind login` stored meanwhile is not.
+        client.reload_credentials();
+        assert!(!client.is_refused(), "a valid new sign-in is never blocked");
+    }
+
+    #[tokio::test]
+    async fn a_bare_401_or_proof_error_is_retried_not_a_sign_out() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        for response in [
+            // A proxy or CDN error page in front of rein-connect.
+            ResponseTemplate::new(401).set_body_string("<html>Unauthorized</html>"),
+            ResponseTemplate::new(403).set_body_string("forbidden"),
+            // A proof the relay could not check yet (clock skew).
+            ResponseTemplate::new(401)
+                .set_body_string(r#"{"code":"invalid_proof","message":"proof is stale"}"#),
+        ] {
+            let server = MockServer::start().await;
+            let dir = tempfile::tempdir().expect("dir");
+            let client = signed_in_client(dir.path(), &server.uri());
+            Mock::given(method("POST"))
+                .and(path("/v1/auth/refresh"))
+                .respond_with(response)
+                .mount(&server)
+                .await;
+            let error = client.refresh().await.expect_err("the refresh failed");
+            assert!(
+                !refuses_session(&error),
+                "a retryable failure read as a sign-out"
+            );
+            assert!(!client.is_refused(), "a valid session was marked refused");
+        }
     }
 }

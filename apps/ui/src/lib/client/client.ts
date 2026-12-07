@@ -466,12 +466,14 @@ export type ResponseOf<T extends ClientRequest["type"]> = T extends "memory"
                           ? Extract<ResponseBody, { type: "thread_lifecycle_settings" }>
                           : T extends "terminal_shells"
                             ? Extract<ResponseBody, { type: "terminal_shells" }>
-                            : T extends
-                                  | "prepare_host_update"
-                                  | "commit_host_update"
-                                  | "cancel_host_update"
-                              ? Extract<ResponseBody, { type: "host_update" }>
-                              : ResponseOfRest<T>;
+                            : T extends "get_relay_status"
+                              ? Extract<ResponseBody, { type: "relay_status" }>
+                              : T extends
+                                    | "prepare_host_update"
+                                    | "commit_host_update"
+                                    | "cancel_host_update"
+                                ? Extract<ResponseBody, { type: "host_update" }>
+                                : ResponseOfRest<T>;
 
 /**
  * Events that carry no durable position: `seq` is the daemon's current

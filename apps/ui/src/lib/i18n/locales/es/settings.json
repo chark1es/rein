@@ -555,6 +555,33 @@
       "harnesses": "Harnesses",
       "latency": "Latencia",
       "enabled": "Activado"
+    },
+    "relayLink": {
+      "title": "rein-connect",
+      "hint": "Cómo llegan tus otros dispositivos a este ordenador cuando no está en la misma red.",
+      "connected": "Conectado",
+      "connectedSince": "Conectado desde las {{time}}",
+      "reconnecting": "Reconectando",
+      "connectingTitle": "Conectando",
+      "connecting": "Conectando con rein-connect.",
+      "nextTry": "Próximo intento a las {{time}}.",
+      "notSignedIn": "Sin sesión",
+      "notSignedInHint": "Ejecuta <code>{{command}}</code> en este ordenador para que tus otros dispositivos puedan llegar a él.",
+      "notSignedInHintNoUrl": "Ejecuta <code>reind login --connect</code> con la dirección de tu rein-connect en este ordenador para que tus otros dispositivos puedan llegar a él.",
+      "signedOut": "Sesión cerrada",
+      "signedOutHint": "rein-connect ya no acepta la sesión de este ordenador. Vuelve a ejecutar <code>{{command}}</code>.",
+      "signedOutHintNoUrl": "rein-connect ya no acepta la sesión de este ordenador. Vuelve a ejecutar <code>reind login --connect</code> con la dirección de tu rein-connect.",
+      "reason": {
+        "unreachable": "Este ordenador no puede llegar a rein-connect.",
+        "timeout": "rein-connect no respondió a tiempo.",
+        "refused": "rein-connect rechazó la conexión.",
+        "refusedStatus": "rein-connect rechazó la conexión (HTTP {{status}}).",
+        "silent": "La conexión dejó de responder, así que se cortó.",
+        "closed": "rein-connect cerró la conexión.",
+        "restarting": "rein-connect se está reiniciando.",
+        "refresh_failed": "No se pudo renovar la sesión de este ordenador.",
+        "unknown": "El último intento de llegar a rein-connect falló."
+      }
     }
   },
   "network": {

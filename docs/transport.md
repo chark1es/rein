@@ -481,10 +481,29 @@ base URL to `ws(s)` itself.
 The relay speaks JSON `RelayFrame { conn_id, kind, payload }` with base64
 payloads; the transport speaks binary `HR` packets. An `open` starts a
 `serve_secure_link` task for that `conn_id`, `data` is pushed into its inbound
-queue, and the task's packets become `data` frames. A dropped relay socket is
-retried with exponential backoff (1 s to 30 s); logical sessions stay
-resumable in `SecureService` meanwhile. The daemon pings every 30 s to keep
-presence warm.
+queue, and the task's packets become `data` frames. The daemon pings every
+15 s (a WebSocket ping and the relay's JSON ping); a socket that delivers no
+frame at all for 30 s is treated as dead and redialled, and a dial gives up
+after 10 s. Reconnects back off from 1 s to 30 s with half jitter, starting
+over after a connection that lasted 30 s; a close with code 1012 (the relay
+restarting), or a 503 `relay_restarting` answer to the upgrade, reconnects
+within 0–3 s without counting as a failure. A relay error only ends the
+session it names when it says the session is over
+(`peer_offline`, `session_not_found` and the like); `relay_backpressure` and
+unknown codes leave it running, and a session whose queue is full loses that
+packet to the Noise retransmit instead of stalling the socket. Logical
+sessions stay resumable in `SecureService` while the relay is away (ADR-090).
+
+The connector follows the stored session, so `reind login` after `serve`
+started brings it up within 5 s and `reind logout` takes it down. The socket,
+and the phone alerts waiting for it, belong to that one session: another
+account, a sign-out or this computer's own revocation drops them, and a dial
+that finishes after the session changed is never used. A 401 on the
+upgrade refreshes the token and dials once more; connect refusing the refresh
+(`invalid_grant`, a revoked device) stops the loop until the computer signs in
+again. `GetRelayStatus` reports the link (`connected` since when,
+`connecting` with the next try and a reason code, `not_signed_in`,
+`signed_out`), shown in Settings → Remote.
 
 `DevicePaired` registers the device's Noise key as pending and persists it; it is
 not on the allowlist until the host confirms the SAS with `ConfirmPairing`.

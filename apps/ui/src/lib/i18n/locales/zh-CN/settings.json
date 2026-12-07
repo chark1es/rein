@@ -537,6 +537,33 @@
       "harnesses": "Harness",
       "latency": "延迟",
       "enabled": "启用"
+    },
+    "relayLink": {
+      "title": "rein-connect",
+      "hint": "当此电脑不在同一网络时，你的其他设备通过它访问此电脑。",
+      "connected": "已连接",
+      "connectedSince": "自 {{time}} 起已连接",
+      "reconnecting": "正在重新连接",
+      "connectingTitle": "正在连接",
+      "connecting": "正在连接 rein-connect。",
+      "nextTry": "将于 {{time}} 重试。",
+      "notSignedIn": "未登录",
+      "notSignedInHint": "在此电脑上运行 <code>{{command}}</code>，你的其他设备才能访问它。",
+      "notSignedInHintNoUrl": "在此电脑上运行 <code>reind login --connect</code> 并附上你的 rein-connect 地址，你的其他设备才能访问它。",
+      "signedOut": "已退出登录",
+      "signedOutHint": "rein-connect 不再接受此电脑的登录。请重新运行 <code>{{command}}</code>。",
+      "signedOutHintNoUrl": "rein-connect 不再接受此电脑的登录。请附上你的 rein-connect 地址重新运行 <code>reind login --connect</code>。",
+      "reason": {
+        "unreachable": "此电脑无法访问 rein-connect。",
+        "timeout": "rein-connect 未及时响应。",
+        "refused": "rein-connect 拒绝了连接。",
+        "refusedStatus": "rein-connect 拒绝了连接（HTTP {{status}}）。",
+        "silent": "连接长时间没有响应，已断开。",
+        "closed": "rein-connect 关闭了连接。",
+        "restarting": "rein-connect 正在重启。",
+        "refresh_failed": "无法续期此电脑的登录。",
+        "unknown": "上次连接 rein-connect 的尝试失败了。"
+      }
     }
   },
   "network": {

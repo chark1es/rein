@@ -1115,7 +1115,7 @@ device_id: DeviceId,
 /**
  * `true` admits the device, `false` revokes it.
  */
-confirm: boolean, } | { "type": "get_network_access" } | { "type": "set_network_access", 
+confirm: boolean, } | { "type": "get_network_access" } | { "type": "get_relay_status" } | { "type": "set_network_access", 
 /**
  * Whether the listener should be running.
  */

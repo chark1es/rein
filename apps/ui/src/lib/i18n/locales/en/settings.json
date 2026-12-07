@@ -546,6 +546,33 @@
       "harnesses": "Harnesses",
       "latency": "Latency",
       "enabled": "Enabled"
+    },
+    "relayLink": {
+      "title": "rein-connect",
+      "hint": "How your other devices reach this computer when it is not on the same network.",
+      "connected": "Connected",
+      "connectedSince": "Connected since {{time}}",
+      "reconnecting": "Reconnecting",
+      "connectingTitle": "Connecting",
+      "connecting": "Connecting to rein-connect.",
+      "nextTry": "Next try at {{time}}.",
+      "notSignedIn": "Not signed in",
+      "notSignedInHint": "Run <code>{{command}}</code> on this computer so your other devices can reach it.",
+      "notSignedInHintNoUrl": "Run <code>reind login --connect</code> with your rein-connect address on this computer so your other devices can reach it.",
+      "signedOut": "Signed out",
+      "signedOutHint": "rein-connect no longer accepts this computer’s sign-in. Run <code>{{command}}</code> again.",
+      "signedOutHintNoUrl": "rein-connect no longer accepts this computer’s sign-in. Run <code>reind login --connect</code> with your rein-connect address again.",
+      "reason": {
+        "unreachable": "Can’t reach rein-connect from this computer.",
+        "timeout": "rein-connect didn’t answer in time.",
+        "refused": "rein-connect refused the connection.",
+        "refusedStatus": "rein-connect refused the connection (HTTP {{status}}).",
+        "silent": "The connection went quiet, so it was dropped.",
+        "closed": "rein-connect closed the connection.",
+        "restarting": "rein-connect is restarting.",
+        "refresh_failed": "Couldn’t renew this computer’s sign-in.",
+        "unknown": "The last attempt to reach rein-connect failed."
+      }
     }
   },
   "network": {
