@@ -5332,15 +5332,22 @@ written but never read.
   reserves: 64 pending opens (one more is refused with `relay_backpressure` under its `conn_id`;
   the daemon socket and its other sessions stay up) and 256 pending closes and cancels (a second
   close for a `conn_id` that has one waiting coalesces into it; overflowing this reserve means the
-  socket is not reading and it is dropped). A close carries only its `conn_id`; a peer's close
+  socket is not reading and it is dropped). Lifecycle entries are also bounded in bytes
+  (256 KiB), and a `conn_id` longer than 128 bytes is refused at ingress for every frame kind
+  (`conn_id_too_long`). A second close coalesces only into a waiting close of the same session:
+  an open in between starts a new one. A close carries only its `conn_id`; a peer's close
   payload is never forwarded. Because opens and closes share the FIFO lane, a reused `conn_id`
-  gets the old close before the new open. When the hub lets a socket go (every sender dropped)
-  its writer sends a close and stops without draining the backlog, and a guest exchange waiting
-  for room learns at once (`peer_offline`). The writer takes, in order: a restart, a ping that is
+  gets the old close before the new open. When the hub lets a socket go (replaced, account
+  deleted, socket ended) it releases the outbox explicitly: the writer sends a close and stops
+  without draining the backlog, and a guest exchange waiting for room learns at once, even though
+  it still holds a sender (`guest_connection_replaced` or `peer_offline`). The writer takes, in order: a restart, a ping that is
   due, control, then the ordered lane; every write races the restart signal and a 20 s deadline.
-- **The database is never awaited on a read loop.** A connected daemon's `last_seen_at`
-  heartbeat is queued (latest per daemon wins) for one background writer per hub; a blocked pool
-  delays only that writer.
+- **The presence heartbeat is never awaited on a read loop.** A connected daemon's
+  `last_seen_at` heartbeat is queued (latest per daemon wins, at most 10 000 daemons, a retired
+  socket's entry dropped) for one background writer per hub, each write bounded by 5 s; a
+  blocked pool delays only that writer. Frames that need the database to answer (an `open`
+  checks the machine, its pairing and its host switch) still query it on the socket's read loop,
+  bounded by the pool's acquire timeout; only that socket waits, and only for that frame.
 - **Backpressure never ends a session, and never waits.** Routing a data frame happens on the
   sender's read loop, which all of that socket's sessions share (a daemon serving two tabs), so
   it never waits: the frame fits the target's budget now or is dropped silently, and the Noise
