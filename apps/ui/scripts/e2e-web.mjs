@@ -423,6 +423,20 @@ try {
     preview,
   );
 
+  // A ?connect= that is no http(s) relay is ignored, and the app still boots (fix r2).
+  for (const odd of ["mailto%3Arelay%40example.com", "javascript%3Aalert(1)"]) {
+    await page.goto(`${origin}/app/?connect=${odd}`);
+    await page.waitForSelector("#root > *", { timeout: 30_000 });
+    check(
+      await page
+        .getByText("No computer connected")
+        .first()
+        .isVisible({ timeout: 10_000 })
+        .catch(() => false),
+      `/app/?connect=${odd} still boots`,
+    );
+  }
+
   for (const path of ["/app/settings/hosts", "/app/t/thr_e2e"]) {
     await page.goto(`${origin}${path}`);
     await page.waitForSelector("#root > *", { timeout: 30_000 });

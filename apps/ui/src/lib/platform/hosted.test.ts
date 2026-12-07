@@ -104,3 +104,43 @@ describe("what the hosted app can open (ADR-098)", () => {
     }
   });
 });
+
+describe("which relay the hosted app takes (ADR-098)", () => {
+  const ODD = [
+    "mailto:relay@example.com",
+    "javascript:alert(1)",
+    "data:text/html,hi",
+    "rein://pair?c=https://other.example",
+    "ftp://other.example",
+    "not a url",
+    "https://",
+    "",
+  ];
+
+  it("names another http(s) relay's web app and ignores everything else, never throwing", async () => {
+    const { hostedKeepsOwnRelay, otherRelayApp } = await import("./hosted");
+    browserTab();
+    vi.stubEnv("VITE_REIN_WEB_HOSTED", "1");
+    vi.stubEnv("BASE_URL", "/app/");
+    expect(otherRelayApp("https://other.example/x")).toBe("https://other.example/app/");
+    expect(otherRelayApp("http://other.example:8080")).toBe("http://other.example:8080/app/");
+    expect(otherRelayApp("https://relay.example/")).toBeNull();
+    expect(hostedKeepsOwnRelay("https://relay.example/")).toBe(false);
+    expect(hostedKeepsOwnRelay("https://other.example")).toBe(true);
+    for (const raw of [...ODD, null, undefined]) {
+      expect(() => otherRelayApp(raw), String(raw)).not.toThrow();
+      expect(otherRelayApp(raw), String(raw)).toBeNull();
+      expect(hostedKeepsOwnRelay(raw), String(raw)).toBe(true);
+    }
+  });
+
+  it("changes nothing outside the hosted app", async () => {
+    const { hostedKeepsOwnRelay, otherRelayApp } = await import("./hosted");
+    browserTab();
+    for (const raw of ["https://other.example", ...ODD]) {
+      expect(otherRelayApp(raw)).toBeNull();
+      expect(hostedKeepsOwnRelay(raw)).toBe(false);
+    }
+  });
+});
+

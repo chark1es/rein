@@ -44,7 +44,7 @@ import {
 } from "@/lib/host-switch";
 import { i18n } from "@/lib/i18n";
 import { APP_REDIRECT, isAppProtocol } from "@/lib/legacy";
-import { hostedRelayUrl, otherRelayApp } from "@/lib/platform/hosted";
+import { hostedKeepsOwnRelay, hostedRelayUrl, otherRelayApp } from "@/lib/platform/hosted";
 import { parsePairingUrl } from "@/lib/platform/pairingUrl";
 import { takeConnectPair, takeOidcCallback } from "@/lib/platform/pending";
 import {
@@ -651,10 +651,16 @@ export function initializeRemote(): void {
   }
 
   // A `?connect=` link to another relay, in the hosted app: that relay's own
-  // web app is the one that can sign in there (ADR-098).
-  const elsewhere = otherRelayApp(config.connectUrl);
-  if (elsewhere !== null) {
-    patch({ error: { kind: "otherRelayApp", params: { url: elsewhere } } });
+  // web app is the one that can sign in there (ADR-098). Anything that is not
+  // an http(s) relay is ignored. Boot is already marked done, so nothing here
+  // may stop the account from loading.
+  try {
+    const elsewhere = otherRelayApp(config.connectUrl);
+    if (elsewhere !== null) {
+      patch({ error: { kind: "otherRelayApp", params: { url: elsewhere } } });
+    }
+  } catch {
+    // A link the app can't read changes nothing.
   }
 
   // The OIDC provider redirects to /auth/callback with a code; finish it before
@@ -1707,7 +1713,7 @@ export function setConnectUrl(url: string): void {
   const trimmed = url.replace(/\/+$/, "");
   const next = trimmed || DEFAULT_CONNECT_URL;
   // The hosted app has no relay chooser and signs in only to its own.
-  if (otherRelayApp(next) !== null) return;
+  if (hostedKeepsOwnRelay(next)) return;
   // The same relay again (Enter in an unchanged field) changes nothing, and a
   // sign-in that is starting or finishing keeps the relay it started on.
   if (next === now.connectUrl) return;
@@ -2342,6 +2348,11 @@ export async function pairMachine(raw: string): Promise<boolean> {
   if (elsewhere !== null) {
     pendingPairingRaw = null;
     patch({ error: { kind: "otherRelayApp", params: { url: elsewhere } } });
+    return false;
+  }
+  if (hostedKeepsOwnRelay(payload.connectUrl)) {
+    pendingPairingRaw = null;
+    patch({ error: { kind: "notPairingLink" } });
     return false;
   }
   const state = remoteStore.getState();

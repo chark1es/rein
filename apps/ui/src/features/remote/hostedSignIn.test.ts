@@ -246,8 +246,31 @@ describe("hosted web app sign-in", () => {
     expect(store.getRemoteState().connectUrl).toBe("https://relay.example");
   });
 
+  it.each([
+    "mailto%3Arelay%40example.com",
+    "javascript%3Aalert(1)",
+    "data%3Atext%2Fhtml%2Chi",
+    "rein%3A%2F%2Fpair",
+    "%25%25garbage",
+    "https%3A%2F%2F",
+  ])("boots on its own relay when ?connect=%s is no relay", async (value) => {
+    const { readCredentials } = await import("./connect");
+    const { store } = await hostedApp("/app/", `?connect=${value}`);
+    const reads = vi.mocked(readCredentials).mock.calls.length;
+    expect(() => store.initializeRemote()).not.toThrow();
+    expect(store.getRemoteState().error).toBeNull();
+    // The account still loads: boot went on to read the credentials.
+    await vi.waitFor(() => expect(store.getRemoteState().phase).toBe("signed_out"));
+    expect(vi.mocked(readCredentials).mock.calls.length).toBe(reads + 1);
+    expect(store.getRemoteState().connectUrl).toBe("https://relay.example");
+  });
+
   it("offers no other relay", async () => {
     const { store } = await hostedApp("/app/");
+    for (const odd of ["mailto:relay@example.com", "javascript:alert(1)", "rein://x", "nope"]) {
+      store.setConnectUrl(odd);
+      expect(store.getRemoteState().connectUrl).toBe("https://relay.example");
+    }
     store.setConnectUrl("https://other.example");
     expect(store.getRemoteState().connectUrl).toBe("https://relay.example");
     store.setConnectUrl("https://relay.example/");
@@ -263,6 +286,10 @@ describe("hosted web app sign-in", () => {
       kind: "otherRelayApp",
       params: { url: "https://other.example/app/" },
     });
+    expect(store.getRemoteState().connectUrl).toBe("https://relay.example");
+    // A link whose relay can't be read keeps this relay.
+    expect(await store.pairMachine(link("https://"))).toBe(false);
+    expect(store.getRemoteState().error).toEqual({ kind: "notPairingLink" });
     expect(store.getRemoteState().connectUrl).toBe("https://relay.example");
     // Its own relay's link goes on to sign-in as before.
     expect(await store.pairMachine(link("https://relay.example"))).toBe(false);

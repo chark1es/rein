@@ -31,23 +31,48 @@ export function hostedRelayUrl(): string | null {
 }
 
 /**
- * The web app of the relay at `relayUrl`, when the hosted app is asked to use
- * a relay other than the one that served it; null when it is this relay, the
- * value is not a URL, or this is not the hosted app. The hosted app signs in
- * only to its own relay: the identity provider and the other relay list only
- * that relay's own callback, so a sign-in elsewhere could never finish.
+ * `raw` as a relay URL: an `http:` or `https:` URL, or null for anything else
+ * (`mailto:`, `javascript:`, `data:`, `rein:`, garbage). Never throws.
  */
-export function otherRelayApp(relayUrl: string | null | undefined): string | null {
-  const own = hostedRelayUrl();
-  if (own === null || !relayUrl) return null;
-  let url: URL;
+function relayAddress(raw: string | null | undefined): URL | null {
+  if (!raw) return null;
   try {
-    url = new URL(relayUrl);
+    const url = new URL(raw);
+    return url.protocol === "http:" || url.protocol === "https:" ? url : null;
   } catch {
     return null;
   }
-  if (url.origin === own) return null;
-  return new URL(import.meta.env.BASE_URL ?? "/", url.origin).toString();
+}
+
+/**
+ * The web app of the relay at `relayUrl`, when the hosted app is asked to use
+ * a relay other than the one that served it; null when it is this relay, the
+ * value is not an `http:`/`https:` URL, or this is not the hosted app. The
+ * hosted app signs in only to its own relay: the identity provider and the
+ * other relay list only that relay's own callback, so a sign-in elsewhere
+ * could never finish. Never throws.
+ */
+export function otherRelayApp(relayUrl: string | null | undefined): string | null {
+  const own = hostedRelayUrl();
+  if (own === null) return null;
+  const url = relayAddress(relayUrl);
+  if (url === null || url.origin === own) return null;
+  try {
+    return new URL(import.meta.env.BASE_URL ?? "/", url.origin).toString();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether the hosted app keeps its own relay rather than take `relayUrl`:
+ * true for anything but an `http:`/`https:` URL on the relay that served
+ * it. False for every other build, which keeps its relay chooser.
+ */
+export function hostedKeepsOwnRelay(relayUrl: string | null | undefined): boolean {
+  const own = hostedRelayUrl();
+  if (own === null) return false;
+  return relayAddress(relayUrl)?.origin !== own;
 }
 
 /**
