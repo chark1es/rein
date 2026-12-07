@@ -46,6 +46,9 @@ pub struct SendReceipt {
     pub queued_message_id: Option<rein_protocol::QueuedMessageId>,
     /// Whether the text reached the turn without its row being recorded.
     pub unrecorded: bool,
+    /// When the send was accepted, on the daemon's clock. The receipt is
+    /// kept for [`SEND_RECEIPT_TTL`] from here.
+    pub recorded_at: DateTime<Utc>,
 }
 
 /// How long a send receipt is kept. A client gives up resending long before.
@@ -1041,11 +1044,13 @@ pub trait Journal: Send + Sync {
         Ok(())
     }
 
-    /// The receipt kept for a send under `client_message_id`, if any.
+    /// The receipt kept for a send under `client_message_id`, if it is
+    /// still within [`SEND_RECEIPT_TTL`] of `now`.
     async fn send_receipt(
         &self,
         _thread_id: &ThreadId,
         _client_message_id: &str,
+        _now: DateTime<Utc>,
     ) -> Result<Option<SendReceipt>, JournalError> {
         Ok(None)
     }
@@ -2004,9 +2009,9 @@ async fn insert_send_receipt_on(
     thread_id: &ThreadId,
     receipt: &SendReceipt,
 ) -> Result<(), JournalError> {
-    let now = Utc::now();
+    let now = receipt.recorded_at;
     sqlx::query("DELETE FROM daemon_send_receipts WHERE recorded_at < ?")
-        .bind((now - SEND_RECEIPT_TTL).to_rfc3339())
+        .bind(receipt_time(now - SEND_RECEIPT_TTL))
         .execute(&mut *conn)
         .await?;
     sqlx::query(
@@ -2021,10 +2026,16 @@ async fn insert_send_receipt_on(
     .bind(receipt.seq as i64)
     .bind(receipt.queued_message_id.as_ref().map(|id| id.as_str().to_owned()))
     .bind(i64::from(receipt.unrecorded))
-    .bind(now.to_rfc3339())
+    .bind(receipt_time(now))
     .execute(&mut *conn)
     .await?;
     Ok(())
+}
+
+/// A receipt time as stored: fixed-width UTC, so the text comparison the
+/// expiry uses orders the same as the times.
+fn receipt_time(at: DateTime<Utc>) -> String {
+    at.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
 }
 
 /// Marks one transcript row as a steer written into the running turn.
@@ -2457,15 +2468,16 @@ impl Journal for SqliteJournal {
         &self,
         thread_id: &ThreadId,
         client_message_id: &str,
+        now: DateTime<Utc>,
     ) -> Result<Option<SendReceipt>, JournalError> {
         let row = sqlx::query(
-            "SELECT turn_id, seq, queued_message_id, unrecorded
+            "SELECT turn_id, seq, queued_message_id, unrecorded, recorded_at
              FROM daemon_send_receipts
              WHERE thread_id = ? AND client_message_id = ? AND recorded_at >= ?",
         )
         .bind(thread_id.as_str())
         .bind(client_message_id)
-        .bind((Utc::now() - SEND_RECEIPT_TTL).to_rfc3339())
+        .bind(receipt_time(now - SEND_RECEIPT_TTL))
         .fetch_optional(&self.pool)
         .await?;
         let Some(row) = row else {
@@ -2475,12 +2487,17 @@ impl Journal for SqliteJournal {
         let seq: i64 = row.try_get("seq")?;
         let queued: Option<String> = row.try_get("queued_message_id")?;
         let unrecorded: i64 = row.try_get("unrecorded")?;
+        let recorded_at: String = row.try_get("recorded_at")?;
+        let recorded_at = DateTime::parse_from_rfc3339(&recorded_at)
+            .map(|at| at.with_timezone(&Utc))
+            .unwrap_or(now);
         Ok(Some(SendReceipt {
             client_message_id: client_message_id.to_owned(),
             turn_id: TurnId::new(turn_id),
             seq: seq as u64,
             queued_message_id: queued.map(rein_protocol::QueuedMessageId::new),
             unrecorded: unrecorded != 0,
+            recorded_at,
         }))
     }
 
@@ -4191,6 +4208,55 @@ pub fn thread_meta_json(meta: &ThreadMeta) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A send receipt answers for a day on the daemon's clock, then expires
+    /// (ADR-093). The time is the one the caller passes, never the wall clock.
+    #[tokio::test]
+    async fn a_send_receipt_expires_after_its_keep_window() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        let thread = ThreadId::new("th_receipt");
+        let at = chrono::DateTime::parse_from_rfc3339("2026-03-01T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let receipt = SendReceipt {
+            client_message_id: "cm-1".into(),
+            turn_id: TurnId::new("turn_1"),
+            seq: 7,
+            queued_message_id: Some(rein_protocol::QueuedMessageId::new("qm_1")),
+            unrecorded: false,
+            recorded_at: at,
+        };
+        journal
+            .record_send_receipt(&thread, &receipt)
+            .await
+            .unwrap();
+
+        let inside = at + SEND_RECEIPT_TTL - chrono::TimeDelta::minutes(1);
+        assert_eq!(
+            journal.send_receipt(&thread, "cm-1", inside).await.unwrap(),
+            Some(receipt.clone()),
+            "within the window the first answer is kept exactly"
+        );
+        let past = at + SEND_RECEIPT_TTL + chrono::TimeDelta::minutes(1);
+        assert_eq!(
+            journal.send_receipt(&thread, "cm-1", past).await.unwrap(),
+            None,
+            "past the window the receipt no longer answers"
+        );
+
+        // The first receipt for an id wins; a later one never replaces it.
+        let mut later = receipt.clone();
+        later.seq = 99;
+        journal.record_send_receipt(&thread, &later).await.unwrap();
+        assert_eq!(
+            journal
+                .send_receipt(&thread, "cm-1", inside)
+                .await
+                .unwrap()
+                .map(|kept| kept.seq),
+            Some(7)
+        );
+    }
 
     use super::*;
     use rein_protocol::{AgentState, ThreadSummary};

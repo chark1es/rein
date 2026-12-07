@@ -7740,7 +7740,7 @@ impl ThreadManager {
         let kept = self
             .inner
             .journal
-            .send_receipt(thread_id, client_message_id)
+            .send_receipt(thread_id, client_message_id, self.now())
             .await
             .map_err(|error| ManagerError::Internal(error.to_string()))?;
         if let Some(kept) = kept {
@@ -7928,6 +7928,7 @@ impl ThreadManager {
                     seq: 0,
                     queued_message_id: queued.cloned(),
                     unrecorded: false,
+                    recorded_at: self.now(),
                 })
         };
         let source = if automatic {
