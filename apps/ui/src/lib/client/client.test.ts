@@ -2329,3 +2329,40 @@ describe("the shown latency (council r2)", () => {
     }
   });
 });
+
+describe("expiries back to back (council r3)", () => {
+  it("reconnects at once for the first expiry only, then backs off", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, transports } = harness(() => new FakeTransport(), {
+        reconnect: { baseMs: 4_000, jitter: 0, maxAttempts: 4 },
+      });
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      const expire = (transport: FakeTransport | undefined) =>
+        transport?.handlers?.onClose({
+          code: 1011,
+          reason: "session expired",
+          wasClean: false,
+          error: { kind: "sessionExpired" },
+        });
+      expire(transports[0]);
+      expect(client.getSnapshot().nextRetryAt).toBe(Date.now());
+      await vi.advanceTimersByTimeAsync(1);
+      expect(transports.length).toBe(2);
+
+      // Expired again a moment later: a loop, so the normal backoff.
+      await vi.advanceTimersByTimeAsync(1_000);
+      expire(transports[1]);
+      expect(client.getSnapshot()).toMatchObject({ attempt: 1, nextRetryAt: Date.now() + 250 });
+
+      // Well after that, a one-off expiry is immediate again.
+      await vi.advanceTimersByTimeAsync(40_000);
+      expire(transports[2]);
+      expect(client.getSnapshot().nextRetryAt).toBe(Date.now());
+      client.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

@@ -558,6 +558,11 @@ const LIVENESS_DEAD_MS = 15_000;
  * gets it from the liveness probe anyway.
  */
 const LATENCY_REFRESH_MS = 15_000;
+/**
+ * A second `sessionExpired` within this long of the first is a loop, not a
+ * one-off: it reconnects with the normal backoff instead of at once.
+ */
+const SESSION_EXPIRY_WINDOW_MS = 5_000;
 /** How long a wake probe (foreground, network change) waits for an answer. */
 const WAKE_PROBE_MS = 3_000;
 /** A frame this recent proves the link alive; a wake needs no probe then. */
@@ -713,6 +718,8 @@ export class ReinClient {
   private lastInboundAt = 0;
   /** A liveness or wake probe is waiting for its answer. */
   private probing = false;
+  /** When the last `sessionExpired` close came, to tell a one-off from a loop. */
+  private lastExpiryAt: number | null = null;
   /** The latency refresh, running while liveness does. */
   private latencyTimer: ReturnType<typeof setInterval> | null = null;
   /** When the shown latency was last measured (ms). */
@@ -1624,9 +1631,17 @@ export class ReinClient {
       source?.kind === "relayRestarting";
     // The computer dropped a session the app had already opened (P3's
     // `sessionExpired`, ADR-091): a fresh one is all it takes, so dial again
-    // at once, without backoff and without counting a failure.
+    // at once, without backoff and without counting a failure. Only the
+    // first expiry in a row, though: a session that expires again within a
+    // few seconds is a loop, and takes the normal backoff.
     const sessionExpired = source?.kind === "sessionExpired";
-    this.scheduleReconnect({ relayRestart, immediate: sessionExpired });
+    const now = Date.now();
+    const expiredAgain =
+      sessionExpired &&
+      this.lastExpiryAt !== null &&
+      now - this.lastExpiryAt < SESSION_EXPIRY_WINDOW_MS;
+    if (sessionExpired) this.lastExpiryAt = now;
+    this.scheduleReconnect({ relayRestart, immediate: sessionExpired && !expiredAgain });
   }
 
   /**
