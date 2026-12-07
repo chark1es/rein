@@ -6208,6 +6208,14 @@ being sent after a newer one. A phone that signs in after its computer enrolled 
 moments, with no daemon restart. A second account never gets a link: ADR-030's same-user boundary
 stands.
 
+**One commit point per account.** Every transaction that reconciles an account's links, or changes
+who qualifies, first takes a Postgres advisory lock on the account (`account_links:<user id>`,
+transaction-scoped, before any row lock so it cannot deadlock against one). A device's session is
+issued, and its links reconciled, in one transaction under that lock; so is a computer's enrolment
+and a daemon's hello. Two of them for one account therefore run one after the other, and whichever
+commits second sees what the first committed: a phone signing in at the same moment its computer
+says hello is linked either way, where before each could miss the other and leave them unlinked.
+
 **Mixed versions.** A daemon says it admits devices the account vouches for with the
 `account_links` feature on its relay hello. The relay keeps the answer per machine
 (`machines.account_links`), so it holds while the computer is offline, and updates it on every

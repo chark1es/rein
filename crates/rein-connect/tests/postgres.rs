@@ -6463,3 +6463,109 @@ async fn account_links_never_take_admin_or_touch_a_pairings_scopes() {
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
 }
+
+/// Waits until `count` connections are queued on the account's link lock.
+async fn waiting_on_account_lock(state: &AppState, user_id: Uuid, count: i64) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pg_locks
+             WHERE locktype = 'advisory' AND NOT granted
+             AND objid::bigint = (hashtext('account_links:' || $1)::bigint & 4294967295)",
+        )
+        .bind(user_id.to_string())
+        .fetch_one(state.store.pool())
+        .await
+        .unwrap();
+        if waiting >= count {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "only {waiting} of {count} waited on the account's link lock"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_phone_and_its_computer_arriving_at_once_are_linked() {
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let daemon =
+        actor_with_subject(&state, ConnectDeviceKind::Daemon, Some("racer"), &subject).await;
+    let machine_id = daemon.device.machine_id.unwrap();
+    // The phone's device is registered; its session is what links it.
+    let seed = random_bytes(32);
+    let signing = SigningKey::from_bytes(&seed.as_slice().try_into().unwrap());
+    let (user, phone) = state
+        .store
+        .complete_login(
+            "test",
+            "https://idp.test",
+            &subject,
+            Some(&format!("{subject}@example.test")),
+            true,
+            Some("Integration Tester"),
+            None,
+            serde_json::json!({"sub": subject}),
+            rein_connect::store::NewDevice {
+                kind: ConnectDeviceKind::Mobile,
+                name: "racing phone".to_string(),
+                proof_public_key: signing.verifying_key().as_bytes().to_vec(),
+                noise_static_public_key: Some(random_bytes(32)),
+                platform: Some("android".to_string()),
+                machine_name: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Hold the account's link lock so that the phone's session and the
+    // computer's hello are both in flight at the same moment.
+    let mut holder = state.store.pool().acquire().await.unwrap();
+    sqlx::query("SELECT pg_advisory_lock(hashtext('account_links:' || $1)::bigint)")
+        .bind(user.id.to_string())
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let session = {
+        let state = state.clone();
+        tokio::spawn(async move {
+            state
+                .store
+                .issue_session(
+                    &state.keystore,
+                    &state.config,
+                    user.id,
+                    phone.id,
+                    None,
+                    None,
+                )
+                .await
+                .map(|_| ())
+        })
+    };
+    let hello = {
+        let state = state.clone();
+        tokio::spawn(async move {
+            state
+                .store
+                .set_machine_account_links(machine_id, true)
+                .await
+                .map(|_| ())
+        })
+    };
+    waiting_on_account_lock(&state, user.id, 2).await;
+    sqlx::query("SELECT pg_advisory_unlock(hashtext('account_links:' || $1)::bigint)")
+        .bind(user.id.to_string())
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    session.await.unwrap().unwrap();
+    hello.await.unwrap().unwrap();
+
+    // Whichever committed second saw the first.
+    assert_eq!(link_row(&state, machine_id, phone.id).await, account_link());
+}

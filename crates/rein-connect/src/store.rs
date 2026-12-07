@@ -1051,6 +1051,8 @@ impl Store {
     /// titles at once, not at its next sign-out.
     pub async fn revoke_device(&self, user_id: Uuid, device_id: Uuid) -> Result<Vec<Uuid>> {
         let mut tx = self.pool.begin().await?;
+        // The account-link lock comes before any row lock, as everywhere.
+        lock_account_links(&mut tx, user_id).await?;
         let device = sqlx::query_as::<_, DeviceRow>(
             "SELECT id, user_id, machine_id, kind, name, proof_public_key,
              noise_static_public_key, platform, last_seen, revoked_at, created_at
@@ -1490,8 +1492,8 @@ impl Store {
     }
 
     /// Records what a machine's daemon said about account links on its relay
-    /// hello, and links or unlinks the account's devices to match. Returns
-    /// whether the answer changed.
+    /// hello, and links or unlinks the account's devices to match, under the
+    /// account's link lock. Returns whether the answer changed.
     pub async fn set_machine_account_links(&self, machine_id: Uuid, on: bool) -> Result<bool> {
         let mut tx = self.pool.begin().await?;
         let Some(user_id) =
@@ -1502,6 +1504,7 @@ impl Store {
         else {
             return Ok(false);
         };
+        lock_account_links(&mut tx, user_id).await?;
         let changed = sqlx::query(
             "UPDATE machines SET account_links = $2 WHERE id = $1 AND account_links <> $2",
         )
@@ -1523,7 +1526,7 @@ impl Store {
 
     /// Brings an account's links in line with who is signed in, in a
     /// transaction of its own (ADR-097). For changes made outside a
-    /// reconciling transaction: a sign-in, a sign-out, a recorded Noise key.
+    /// reconciling transaction: a sign-out, a recorded Noise key.
     pub async fn reconcile_account_links(&self, user_id: Uuid) -> Result<Vec<Uuid>> {
         let mut tx = self.pool.begin().await?;
         let relinked = reconcile_account_links_in(&mut tx, user_id).await?;
@@ -2207,10 +2210,17 @@ impl Store {
         user_agent: Option<&str>,
         ip: Option<&str>,
     ) -> Result<IssuedSession> {
+        // The session and the account links it makes eligible commit together
+        // under the account's link lock (ADR-097): a computer enrolling or
+        // saying hello at the same moment either commits first and is seen
+        // here, or waits and sees this session.
+        let mut tx = self.pool.begin().await?;
+        lock_account_links(&mut tx, user_id).await?;
         let (row, refresh) =
-            insert_session(&self.pool, config, user_id, device_id, user_agent, ip).await?;
-        // A signed-in device is linked to the account's computers (ADR-097).
-        self.reconcile_account_links(user_id).await?;
+            insert_session(&mut *tx, config, user_id, device_id, user_agent, ip).await?;
+        let relinked = reconcile_account_links_in(&mut tx, user_id).await?;
+        tx.commit().await?;
+        self.relinked.mark(relinked);
         let access_token = issue_access_token(
             keystore,
             &user_id.to_string(),
@@ -3328,7 +3338,7 @@ pub fn revoked_key_error() -> AppError {
 /// daemon, inside `tx`. Shared by every sign-in path.
 ///
 /// A computer's enrolment reconciles the account's links in the same
-/// transaction (ADR-097), and returns the
+/// transaction, under the account's link lock (ADR-097), and returns the
 /// machines whose links changed for the caller to mark once it commits. A
 /// client device is linked when its session is issued: a link needs one.
 async fn register_device_in(
@@ -3336,6 +3346,8 @@ async fn register_device_in(
     user_id: Uuid,
     new_device: &NewDevice,
 ) -> Result<(DeviceRow, Vec<Uuid>)> {
+    // The account-link lock comes before any row lock, as everywhere.
+    lock_account_links(tx, user_id).await?;
     let device = upsert_device_in(tx, user_id, new_device).await?;
     let mut relinked = Vec::new();
     if new_device.kind == ConnectDeviceKind::Daemon {
@@ -3557,8 +3569,24 @@ fn account_link_scopes() -> Vec<String> {
     scope_strings(&PairScope::DEFAULT)
 }
 
-/// Brings one account's links in line with who may be linked (ADR-097): one
-/// source of truth for every path.
+/// Takes the account's link lock for the rest of `tx`.
+///
+/// Every transaction that changes who is linked, or reconciles the links,
+/// holds it, so two of them for one account run one after the other and the
+/// second sees what the first committed: a phone signing in and its computer
+/// enrolling at the same moment cannot both miss each other. It is taken
+/// before any row lock in the transaction, so it cannot deadlock against
+/// one. Taking it again in the same transaction does not wait.
+async fn lock_account_links(tx: &mut Transaction<'_, Postgres>, user_id: Uuid) -> Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('account_links:' || $1)::bigint)")
+        .bind(user_id.to_string())
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// Brings one account's links in line with who may be linked, under its
+/// link lock (ADR-097): one source of truth for every path.
 ///
 /// An account link exists for exactly the eligible pairs
 /// ([`ACCOUNT_LINK_ELIGIBLE`]) that have no pairing link: stale ones are
@@ -3569,6 +3597,7 @@ async fn reconcile_account_links_in(
     tx: &mut Transaction<'_, Postgres>,
     user_id: Uuid,
 ) -> Result<Vec<Uuid>> {
+    lock_account_links(tx, user_id).await?;
     let mut changed: Vec<Uuid> = sqlx::query_scalar(&format!(
         "DELETE FROM machine_devices md USING machines m, devices d
          WHERE md.machine_id = m.id AND md.device_id = d.id AND m.user_id = $1
