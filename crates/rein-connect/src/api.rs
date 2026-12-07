@@ -27,15 +27,15 @@ use rein_protocol::skills::{
 use rein_protocol::{
     ACCOUNT_DELETE_CONFIRMATION, AccountDeleteRequest, AuditEntry, AuditIngestRequest, AuditPage,
     ConnectDevice, ConnectMeResponse, ConnectPushStatus, ConnectSessionTokens,
-    DeviceGrantPollRequest, DeviceGrantPollResponse, DeviceGrantStartRequest,
-    DeviceGrantStartResponse, DeviceGrantStatus, DeviceRegistration, DeviceRenameRequest,
-    GuestHttpRequest, LoginCompleteRequest, LoginCompleteResponse, LoginStartRequest,
-    LoginStartResponse, LogoutRequest, MachineAddressesUpdate, MachineHost,
-    MachineHostEnabledUpdate, MachineHostsUpdate, MachineSummary, PairScope,
-    PairingClaimCodeRequest, PairingClaimRequest, PairingClaimResponse, PairingCreateRequest,
-    PairingCreateResponse, PairingInfo, ProviderInfo, PushDeviceRegistration, RefreshRequest,
-    RelayFrame, RelayFrameKind, RelayServerEvent, UsageBucket, UsageGroupBy, UsageReport,
-    UsageScope, UsageSyncRequest, UsageSyncResponse,
+    DeviceGrantApproveRequest, DeviceGrantApproveResponse, DeviceGrantPollRequest,
+    DeviceGrantPollResponse, DeviceGrantStartRequest, DeviceGrantStartResponse, DeviceGrantStatus,
+    DeviceRegistration, DeviceRenameRequest, GuestHttpRequest, LoginCompleteRequest,
+    LoginCompleteResponse, LoginStartRequest, LoginStartResponse, LogoutRequest,
+    MachineAddressesUpdate, MachineHost, MachineHostEnabledUpdate, MachineHostsUpdate,
+    MachineSummary, PairScope, PairingClaimCodeRequest, PairingClaimRequest, PairingClaimResponse,
+    PairingCreateRequest, PairingCreateResponse, PairingInfo, ProviderInfo, PushDeviceRegistration,
+    RefreshRequest, RelayFrame, RelayFrameKind, RelayServerEvent, UsageBucket, UsageGroupBy,
+    UsageReport, UsageScope, UsageSyncRequest, UsageSyncResponse,
 };
 use rein_skills::SkillBundle;
 use tower_http::cors::{Any, CorsLayer};
@@ -117,13 +117,16 @@ pub async fn build_state(config: Config) -> Result<AppState> {
         Duration::from_millis(config.push_group_window_ms.max(1)),
         Duration::from_secs(config.push_completion_max_age_secs.max(1) as u64),
     ));
+    let relay = Arc::new(RelayHub::new());
+    // Lives as long as the runtime: a relay has one.
+    let _resync = spawn_link_resync(store.clone(), Arc::clone(&relay));
     Ok(AppState {
         config,
         store,
         keystore,
         envelope,
         oidc,
-        relay: Arc::new(RelayHub::new()),
+        relay,
         rate: Arc::new(RateLimiter::new()),
         replay: Arc::new(ReplayCache::default()),
         http,
@@ -144,6 +147,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/auth/{provider}/callback", get(auth_callback))
         .route("/v1/auth/device/start", post(device_start))
         .route("/v1/auth/device/poll", post(device_poll))
+        .route("/v1/auth/device/approve", post(device_approve))
         .route("/v1/auth/refresh", post(refresh))
         .route("/v1/auth/logout", post(logout))
         .route("/v1/me", get(me).delete(delete_account))
@@ -684,6 +688,96 @@ async fn auth_complete(
     Ok(Json(finish_login(&state, &flow, login).await?))
 }
 
+/// Sends each machine whose account links changed (ADR-097) a fresh
+/// snapshot, for as long as the relay runs.
+///
+/// The store marks the machines after every commit that changed who is
+/// linked; this task drains them through [`publish_devices`].
+pub fn spawn_link_resync(store: Store, relay: Arc<RelayHub>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            for machine_id in store.relinked().next().await {
+                resync_machine(&store, &relay, machine_id).await;
+            }
+        }
+    })
+}
+
+/// Sends a machine's online daemon its current paired devices.
+pub async fn resync_machine(store: &Store, relay: &RelayHub, machine_id: Uuid) {
+    publish_devices(store, relay, machine_id, DeviceAudience::Daemon, None).await;
+}
+
+/// Who a machine's device list goes to.
+#[derive(Clone, Copy, Debug)]
+pub enum DeviceAudience {
+    /// The machine's connected daemon, whichever socket that is.
+    Daemon,
+    /// One socket: the daemon connection that just came up.
+    Connection(Uuid),
+}
+
+/// The one way a daemon learns who may reach its machine (ADR-097).
+///
+/// Every change to what a daemon admits (its connect-time snapshot, a
+/// pairing claim, a revocation, an account link added or dropped) ends here,
+/// after its transaction committed. Under the machine's snapshot lock it
+/// reads the machine's devices in one statement and sends them to the daemon
+/// on its control lane, which delivers in order. So the daemon is sent the
+/// lists in the order they were read, and each read sees every change
+/// committed before it: a slower publication can never deliver an older
+/// list after a newer one, whatever the interleaving.
+///
+/// `revoked` names a device revoked by the change being published. Its
+/// `DeviceRevoked` goes first, under the same lock, so a daemon (or an older
+/// daemon that only understands that event) drops the key at once; the
+/// list that follows no longer has it.
+pub async fn publish_devices(
+    store: &Store,
+    relay: &RelayHub,
+    machine_id: Uuid,
+    audience: DeviceAudience,
+    revoked: Option<Uuid>,
+) {
+    let _ordered = relay.snapshot_guard(machine_id).await;
+    let send = |event| async move {
+        match audience {
+            DeviceAudience::Daemon => match relay.daemon_for_machine(machine_id).await {
+                Some(daemon) => relay.send(daemon, event).await,
+                // Offline: it reads the list in the snapshot it gets when it
+                // connects.
+                None => Ok(()),
+            },
+            DeviceAudience::Connection(connection) => relay.send_to(connection, event).await,
+        }
+    };
+    if let Some(device_id) = revoked {
+        let _ = send(rein_protocol::RelayServerEvent::DeviceRevoked {
+            machine_id: machine_id.to_string(),
+            device_id: device_id.to_string(),
+        })
+        .await;
+    }
+    if matches!(audience, DeviceAudience::Daemon)
+        && relay.daemon_for_machine(machine_id).await.is_none()
+    {
+        return;
+    }
+    match store.paired_device_wires(machine_id).await {
+        Ok(devices) => {
+            relay.publication_checkpoint().await;
+            let _ = send(rein_protocol::RelayServerEvent::Snapshot {
+                machine_id: machine_id.to_string(),
+                devices,
+            })
+            .await;
+        }
+        Err(error) => {
+            tracing::warn!(%machine_id, %error, "could not send a daemon its devices")
+        }
+    }
+}
+
 async fn finish_login(
     state: &AppState,
     flow: &AuthFlowRow,
@@ -884,13 +978,11 @@ async fn device_poll(
     if grant.status == "denied" {
         return Ok(Json(poll_response(DeviceGrantStatus::Denied, None)));
     }
-    if grant.status == "expired" || grant.expires_at <= Utc::now() {
-        state
-            .store
-            .set_device_grant_status(grant.id, "expired", None, None)
-            .await
-            .ok();
+    if grant.status == "expired" {
         return Ok(Json(poll_response(DeviceGrantStatus::Expired, None)));
+    }
+    if grant.expires_at <= Utc::now() {
+        return end_grant(&state, &grant, DeviceGrantStatus::Expired).await;
     }
 
     // Respect the provider's poll interval without burning the grant.
@@ -919,20 +1011,8 @@ async fn device_poll(
                 Some(retry_after),
             )))
         }
-        DevicePoll::Denied => {
-            state
-                .store
-                .set_device_grant_status(grant.id, "denied", None, None)
-                .await?;
-            Ok(Json(poll_response(DeviceGrantStatus::Denied, None)))
-        }
-        DevicePoll::Expired => {
-            state
-                .store
-                .set_device_grant_status(grant.id, "expired", None, None)
-                .await?;
-            Ok(Json(poll_response(DeviceGrantStatus::Expired, None)))
-        }
+        DevicePoll::Denied => end_grant(&state, &grant, DeviceGrantStatus::Denied).await,
+        DevicePoll::Expired => end_grant(&state, &grant, DeviceGrantStatus::Expired).await,
         DevicePoll::Retry {
             retry_after,
             reason,
@@ -945,7 +1025,12 @@ async fn device_poll(
             )))
         }
         DevicePoll::Approved { login } => {
-            let complete = finish_grant(&state, &grant, *login).await?;
+            let Some(complete) = finish_grant(&state, &grant, *login).await? else {
+                // Approved by a signed-in desktop meanwhile (ADR-096): hand
+                // out the session that approval stored.
+                let grant = state.store.device_grant(grant.id).await?;
+                return approved_poll(&state, &grant).await;
+            };
             Ok(Json(DeviceGrantPollResponse {
                 status: DeviceGrantStatus::Approved,
                 tokens: Some(complete.tokens),
@@ -957,11 +1042,41 @@ async fn device_poll(
     }
 }
 
+/// Ends a pending grant as denied or expired. When it is no longer pending,
+/// the stored outcome wins: a desktop's approval (ADR-096) that landed while
+/// the provider was asked is handed out, never overwritten.
+async fn end_grant(
+    state: &AppState,
+    grant: &DeviceGrantRow,
+    status: DeviceGrantStatus,
+) -> Result<Json<DeviceGrantPollResponse>> {
+    let stored = match status {
+        DeviceGrantStatus::Denied => "denied",
+        _ => "expired",
+    };
+    if state
+        .store
+        .end_pending_device_grant(grant.id, stored)
+        .await?
+    {
+        return Ok(Json(poll_response(status, None)));
+    }
+    let current = state.store.device_grant(grant.id).await?;
+    match current.status.as_str() {
+        "approved" => approved_poll(state, &current).await,
+        "denied" => Ok(Json(poll_response(DeviceGrantStatus::Denied, None))),
+        _ => Ok(Json(poll_response(DeviceGrantStatus::Expired, None))),
+    }
+}
+
+/// Registers the device for a provider-approved grant and issues its session.
+/// `None` when the grant was approved another way in the meantime; the
+/// session issued here is then revoked unused.
 async fn finish_grant(
     state: &AppState,
     grant: &DeviceGrantRow,
     login: OidcLogin,
-) -> Result<LoginCompleteResponse> {
+) -> Result<Option<LoginCompleteResponse>> {
     let kind = rein_protocol::ConnectDeviceKind::parse(&grant.device_kind)
         .ok_or_else(|| AppError::internal("stored device kind is invalid"))?;
     let new_device = NewDevice {
@@ -1005,10 +1120,17 @@ async fn finish_grant(
         .seal_str(&issued.tokens.refresh_token, aad.as_bytes())?;
     let ciphertext =
         serde_json::to_vec(&sealed).map_err(|_| AppError::internal("seal grant refresh"))?;
-    state
+    if !state
         .store
         .approve_device_grant(grant.id, user.id, device.id, issued.session.id, &ciphertext)
-        .await?;
+        .await?
+    {
+        state
+            .store
+            .revoke_family(issued.session.family_id, "grant_already_approved")
+            .await?;
+        return Ok(None);
+    }
     if let Some(refresh) = login.refresh_token.as_deref() {
         state
             .store
@@ -1034,11 +1156,96 @@ async fn finish_grant(
         )
         .await
         .ok();
-    Ok(LoginCompleteResponse {
+    Ok(Some(LoginCompleteResponse {
         tokens: issued.tokens,
         user: user_to_wire(&user),
         device: device.to_wire(),
-    })
+    }))
+}
+
+/// Approves this computer's pending daemon grant with the caller's own
+/// session (ADR-096).
+///
+/// The desktop app signs in, asks its local daemon to start a device grant,
+/// and approves that grant here, so the computer joins the account without a
+/// second trip through the browser. Only a `desktop` device may approve, only
+/// a pending, unexpired `daemon` grant whose code matches, and the daemon is
+/// registered under the caller's account. The daemon's own `device/poll`
+/// then collects its tokens unchanged.
+async fn device_approve(
+    State(state): State<AppState>,
+    authed: Authed,
+    Json(request): Json<DeviceGrantApproveRequest>,
+) -> Result<Json<DeviceGrantApproveResponse>> {
+    state.rate.check(
+        "device_approve",
+        &authed.user.id.to_string(),
+        state.config.rate_limits.auth_per_minute,
+        Duration::from_secs(60),
+    )?;
+    // Every refusal past the rate limit is audited against the caller, the
+    // checks before the grant is read included. (A rate-limited request is
+    // not: writing a row for each would undo the limit.)
+    let approval = async {
+        if authed.device.kind != rein_protocol::ConnectDeviceKind::Desktop.as_str() {
+            return Err(AppError::forbidden_hint(
+                "desktop_required",
+                "only the desktop app can sign its computer in",
+                "Sign the computer in from the rein desktop app, or run `reind login` on it.",
+            ));
+        }
+        let grant_id = Uuid::parse_str(&request.grant_id)
+            .map_err(|_| AppError::bad_request("grant_invalid", "grant_id is not a UUID"))?;
+        state
+            .store
+            .approve_grant_for_user(
+                &state.config,
+                &state.envelope,
+                grant_id,
+                &request.user_code,
+                authed.user.id,
+            )
+            .await
+    };
+    let device = match approval.await {
+        Ok(device) => device,
+        Err(error) => {
+            // A malformed id is kept only as far as an id could reach.
+            let target: String = request.grant_id.chars().take(64).collect();
+            state
+                .store
+                .audit(
+                    Some(authed.user.id),
+                    Some(authed.device.id),
+                    "auth.device_approve_refused",
+                    Some("grant"),
+                    Some(&target),
+                    serde_json::json!({"code": error.body().code}),
+                )
+                .await
+                .ok();
+            return Err(error);
+        }
+    };
+    let grant_id = request.grant_id.as_str();
+    state
+        .store
+        .audit(
+            Some(authed.user.id),
+            Some(authed.device.id),
+            "auth.device_approved",
+            Some("device"),
+            Some(&device.id.to_string()),
+            serde_json::json!({
+                "grant": grant_id,
+                "machine": device.machine_id.map(|id| id.to_string()),
+            }),
+        )
+        .await
+        .ok();
+    Ok(Json(DeviceGrantApproveResponse {
+        device: device.to_wire(),
+    }))
 }
 
 async fn approved_poll(
@@ -1159,6 +1366,9 @@ async fn logout(
         .store
         .revoke_family(authed.session.family_id, "logout")
         .await?;
+    // Revoking the family reconciles the account's links (ADR-097): when it
+    // was the device's last live session its account links go, and their
+    // daemons get a snapshot without it. Pairing links stay, as before.
     // Signing out on the phone stops its alerts immediately; it must not keep
     // receiving pushes that open a thread the person can no longer reach.
     state
@@ -1333,7 +1543,14 @@ async fn revoke_device(
     }
     let machines = state.store.revoke_device(authed.user.id, device_id).await?;
     for machine_id in machines {
-        state.relay.notify_revoked(machine_id, device_id).await;
+        publish_devices(
+            &state.store,
+            &state.relay,
+            machine_id,
+            DeviceAudience::Daemon,
+            Some(device_id),
+        )
+        .await;
     }
     state
         .store
@@ -1543,17 +1760,31 @@ async fn list_machines(
 ) -> Result<(HeaderMap, Json<Vec<MachineSummary>>)> {
     let online = state.relay.online_machines(authed.user.id).await;
     let mut machines = state.store.machines(authed.user.id, &online).await?;
+    let linked: HashSet<Uuid> = state
+        .store
+        .device_machines(authed.device.id)
+        .await?
+        .into_iter()
+        .collect();
+    let is_linked = |machine: &MachineSummary| {
+        Uuid::parse_str(&machine.id).is_ok_and(|id| linked.contains(&id))
+    };
+    // An account link vouches for the machine's published daemon key
+    // (ADR-097) once its daemon said it admits devices the account vouches
+    // for. An older daemon, and a pairing claimed with a code, keep the code
+    // comparison, and the client keeps asking for one.
+    let vouched = state
+        .store
+        .account_linked_machines(authed.device.id)
+        .await?;
+    for machine in &mut machines {
+        machine.account_trusted =
+            Uuid::parse_str(&machine.id).is_ok_and(|id| vouched.contains(&id));
+    }
     if query.linked {
         // A device may see every machine on the account, but only the ones it
         // is linked to (or runs) are addressable for presence and switching.
-        let linked: HashSet<Uuid> = state
-            .store
-            .device_machines(authed.device.id)
-            .await?
-            .into_iter()
-            .collect();
-        machines
-            .retain(|machine| Uuid::parse_str(&machine.id).is_ok_and(|id| linked.contains(&id)));
+        machines.retain(is_linked);
     }
     Ok((machine_list_headers(query.linked), Json(machines)))
 }

@@ -249,7 +249,12 @@ describe("Add a computer (ADR-083)", () => {
     expect(store.pickMachine).not.toHaveBeenCalled();
     expect(remoteStore.getState().activeMachineId).toBeNull();
     const note = screen.getByRole("status", { name: "Pair with orion first" });
-    expect(note.textContent).toContain("reind pair");
+    // The desktop app's own pairing screen comes first, by its real path;
+    // the command stays for a computer without the app.
+    expect(note.textContent).toContain(
+      "open the rein app and go to Settings → Hosts & devices → Pair through relay",
+    );
+    expect(note.textContent).toContain("Without the app, run reind pair on orion");
 
     // Its QR code goes through the scanner; its code goes in the field.
     scanner.scanQrCode.mockResolvedValueOnce(CONNECT_LINK);
@@ -352,6 +357,7 @@ describe("Add a computer (ADR-083)", () => {
     expect(store.pickMachine).toHaveBeenCalledWith("m-orion", { quiet: true });
     expect(window.location.pathname).toBe("/add");
     const note = screen.getByRole("status", { name: "Couldn't check orion" });
+    expect(note.textContent).toContain("Settings → Hosts & devices → Pair through relay");
     expect(note.textContent).toContain("reind pair");
     expect(within(note).getByRole("button", { name: "Scan QR code" })).toBeTruthy();
 
@@ -552,6 +558,20 @@ describe("a code check left with Back (ADR-083)", () => {
     render(<AddComputerPage />);
     const row = screen.getByRole("button", { name: /orion/ });
     expect(within(row).queryByText("Code not compared yet")).toBeNull();
+  });
+
+  it("calls a computer the account vouches for by its status, with no code to compare", () => {
+    const trusted = { ...machine("m-orion", "orion"), account_trusted: true };
+    signedIn([trusted]);
+    remoteStore.setState({
+      ...remoteStore.getState(),
+      device: { id: "phone" } as never,
+      verified: { deviceId: "phone", machines: {} },
+    });
+    render(<AddComputerPage />);
+    const row = screen.getByRole("button", { name: /orion/ });
+    expect(within(row).queryByText("Code not compared yet")).toBeNull();
+    expect(within(row).getByText("Online")).toBeTruthy();
   });
 
   it("only offers the way back once the code is confirmed and the host is deciding", () => {

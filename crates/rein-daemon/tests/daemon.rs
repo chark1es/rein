@@ -732,9 +732,14 @@ async fn creates_streams_and_moves_between_active_pinned_and_settled() {
             usage_hidden_models,
             usage_model_merges,
             client_message_ids,
+            connect_sign_in,
             ..
         } => {
             assert_eq!(protocol_version, rein_protocol::PROTOCOL_VERSION);
+            assert!(
+                connect_sign_in,
+                "the local socket may sign this computer in (ADR-096)"
+            );
             assert!(
                 client_message_ids,
                 "this daemon deduplicates resent messages"

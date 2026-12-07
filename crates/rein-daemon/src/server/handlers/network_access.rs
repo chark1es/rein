@@ -88,6 +88,7 @@ pub(super) async fn handle(
                         "Refresh the paired devices list and try again",
                     )
                 })?;
+            let before = conn.state.devices.grants_before([bytes]);
             let (removed, persisted) = conn.state.devices.remove_direct(&bytes);
             if !removed {
                 return Err(ProtoError::new(
@@ -98,8 +99,11 @@ pub(super) async fn handle(
             }
             // Drop it from the transport allowlist and end its live sessions
             // even when the registry write failed: the removal is in memory.
+            // A key also signed in through rein-connect keeps that grant: its
+            // sessions stay when that grant allows everything they could do,
+            // and restart with what is left otherwise.
             if let Some(service) = &conn.state.secure {
-                service.revoke(bytes);
+                crate::remote::settle_grants(service, &conn.state.devices, before);
             }
             conn.audit(
                 "pairing.direct_revoked",

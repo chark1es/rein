@@ -110,6 +110,33 @@ impl std::fmt::Display for ConnectStatusError {
 
 impl std::error::Error for ConnectStatusError {}
 
+/// Why a device grant ended without a session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrantFailure {
+    /// The code expired before it was approved.
+    Expired,
+    /// The request was denied.
+    Denied,
+    /// This daemon's key was revoked while the code waited; a new key is
+    /// ready for the next sign-in.
+    Revoked,
+}
+
+impl std::fmt::Display for GrantFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Expired => "the device code expired before it was approved",
+            Self::Denied => "the login request was denied",
+            Self::Revoked => {
+                "this daemon's connect device was revoked while the code was waiting; \
+                 a new sign-in key is ready, run `reind login` again"
+            }
+        })
+    }
+}
+
+impl std::error::Error for GrantFailure {}
+
 /// A refresh finished after the stored session changed (a logout or a new
 /// login in another process); its tokens were discarded.
 #[derive(Debug)]
@@ -150,6 +177,66 @@ impl std::fmt::Display for SessionRefused {
 }
 
 impl std::error::Error for SessionRefused {}
+
+/// Saves an approved session, and with it the candidate key the grant was
+/// registered with, if any. The key lands first, so a reload that sees the new
+/// session reads the key that goes with it; if the session cannot be saved,
+/// the previous key goes back.
+fn save_session_with_key(
+    data_dir: &Path,
+    credentials: &Credentials,
+    key_path: Option<PathBuf>,
+    staged: Option<(DeviceIdentity, DeviceIdentity)>,
+) -> Result<()> {
+    let (Some(path), Some((candidate, previous))) = (key_path, staged) else {
+        return credentials.save(data_dir);
+    };
+    store_atomically(&path, &candidate).context("store the new connect identity")?;
+    if let Err(error) = credentials.save(data_dir) {
+        if let Err(restore) = store_atomically(&path, &previous) {
+            tracing::warn!(error = %restore, "could not put the previous connect identity back");
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// An approved device grant whose session is not saved yet; see
+/// [`ConnectClient::commit_device_grant`].
+#[derive(Clone, Debug)]
+pub struct ApprovedGrant {
+    credentials: Credentials,
+    outcome: LoginOutcome,
+}
+
+#[cfg(test)]
+impl ApprovedGrant {
+    /// An approved grant for `credentials`, as a finished poll returns it.
+    pub(crate) fn for_tests(credentials: Credentials) -> Self {
+        Self {
+            outcome: LoginOutcome {
+                email: None,
+                device_id: credentials.device_id.clone(),
+                machine_id: credentials.machine_id.clone(),
+            },
+            credentials,
+        }
+    }
+}
+
+/// What a person needs to finish a started grant.
+fn grant_summary(start: DeviceGrantStartResponse) -> (String, DeviceGrantSummary) {
+    (
+        start.grant_id,
+        DeviceGrantSummary {
+            verification_uri: start.verification_uri,
+            verification_uri_complete: start.verification_uri_complete,
+            user_code: start.user_code,
+            expires_in: start.expires_in,
+            interval: start.interval,
+        },
+    )
+}
 
 /// Runs a credentials-file operation (a file lock and a write) off the async
 /// runtime.
@@ -278,6 +365,14 @@ impl ProofKey {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = identity;
         Ok(())
     }
+
+    /// Makes `identity` the key in memory.
+    fn adopt(&self, identity: DeviceIdentity) {
+        *self
+            .identity
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = identity;
+    }
 }
 
 /// Writes `identity` beside `path` and renames it over `path`, so a crash
@@ -309,7 +404,14 @@ pub struct ConnectClient {
     /// with it fail at once instead of reaching connect; a new sign-in has a
     /// new refresh token and clears this by not matching.
     refused: RwLock<Option<(super::SessionIdentity, String)>>,
+    /// Told the session this client holds whenever it changes; see
+    /// [`Self::observe_identity`].
+    identity_observer: RwLock<Option<IdentityObserver>>,
 }
+
+/// Told the session a [`ConnectClient`] now holds (`None` when it holds
+/// none, or holds one rein-connect refused).
+pub type IdentityObserver = std::sync::Arc<dyn Fn(Option<super::SessionIdentity>) + Send + Sync>;
 
 impl std::fmt::Debug for ConnectClient {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -349,7 +451,31 @@ impl ConnectClient {
             connect_url: RwLock::new(connect_url),
             refreshing: tokio::sync::Mutex::new(()),
             refused: RwLock::new(None),
+            identity_observer: RwLock::new(None),
         })
+    }
+
+    /// Has `observer` told, at the moment it changes, which session this
+    /// client holds: a sign-in committing, a `reind login` or `reind logout`
+    /// this client picks up, a sign-out, or a session rein-connect refused
+    /// (ADR-097). It runs while the change is being made, so nothing can use
+    /// the new session before the observer has seen it.
+    pub fn observe_identity(&self, observer: IdentityObserver) {
+        *self
+            .identity_observer
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(observer);
+    }
+
+    fn announce(&self, identity: Option<super::SessionIdentity>) {
+        let observer = self
+            .identity_observer
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(observer) = observer {
+            observer(identity);
+        }
     }
 
     /// Records that rein-connect refused the stored session (an invalid
@@ -376,6 +502,8 @@ impl ConnectClient {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) =
             Some((current.identity(), current.refresh_token));
+        // A refused session owns nothing on this computer any more.
+        self.announce(None);
     }
 
     /// Whether the stored session is the one connect refused.
@@ -408,6 +536,14 @@ impl ConnectClient {
     /// The public half of the key that signs connect requests.
     pub fn proof_public_key(&self) -> [u8; 32] {
         self.proof_key.current().public().signing_public
+    }
+
+    /// A new proof key for a sign-in that replaces this computer's session
+    /// (ADR-096). It is held by the caller only: nothing on disk or in this
+    /// client changes until the grant registered with it is approved and
+    /// [`Self::finish_device_grant`] saves it together with the new session.
+    pub fn candidate_proof_key(&self) -> Result<DeviceIdentity> {
+        DeviceIdentity::generate().context("generate a connect identity")
     }
 
     /// The current credentials, if signed in.
@@ -455,7 +591,9 @@ impl ConnectClient {
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) =
                 Some(credentials.connect_url.clone());
         }
+        let identity = stored.as_ref().map(Credentials::identity);
         *current = stored;
+        self.announce(identity);
         true
     }
 
@@ -530,7 +668,7 @@ impl ConnectClient {
         let base = connect_url.trim_end_matches('/');
         self.set_connect_url(base);
         let start = match self
-            .post_device_start(base, provider, kind, machine_name)
+            .post_device_start(base, provider, kind, machine_name, self.proof_public_key())
             .await
         {
             Err(error) if is_device_revoked(&error) => {
@@ -541,21 +679,36 @@ impl ConnectClient {
                 tracing::warn!(
                     "this daemon's connect device was revoked; registering a new sign-in key"
                 );
-                self.post_device_start(base, provider, kind, machine_name)
+                self.post_device_start(base, provider, kind, machine_name, self.proof_public_key())
                     .await?
             }
             other => other?,
         };
-        Ok((
-            start.grant_id,
-            DeviceGrantSummary {
-                verification_uri: start.verification_uri,
-                verification_uri_complete: start.verification_uri_complete,
-                user_code: start.user_code,
-                expires_in: start.expires_in,
-                interval: start.interval,
-            },
-        ))
+        Ok(grant_summary(start))
+    }
+
+    /// Starts a daemon device grant that registers `candidate` rather than
+    /// the current proof key (ADR-096). Neither the key nor the stored
+    /// session changes here, and the unsigned connect URL is left alone: a
+    /// sign-in that never completes leaves this computer as it was.
+    pub async fn start_device_grant_with_key(
+        &self,
+        connect_url: &str,
+        provider: &str,
+        machine_name: Option<&str>,
+        candidate: &DeviceIdentity,
+    ) -> Result<(String, DeviceGrantSummary)> {
+        let base = connect_url.trim_end_matches('/');
+        let start = self
+            .post_device_start(
+                base,
+                provider,
+                ConnectDeviceKind::Daemon,
+                machine_name,
+                candidate.public().signing_public,
+            )
+            .await?;
+        Ok(grant_summary(start))
     }
 
     async fn post_device_start(
@@ -564,6 +717,7 @@ impl ConnectClient {
         provider: &str,
         kind: ConnectDeviceKind,
         machine_name: Option<&str>,
+        proof_public_key: [u8; 32],
     ) -> Result<DeviceGrantStartResponse> {
         let platform = if let Some(distro) = hosts::wsl_distro_name() {
             format!("wsl:{distro}")
@@ -578,7 +732,7 @@ impl ConnectClient {
             device: DeviceRegistration {
                 name: name.clone(),
                 kind,
-                proof_public_key: URL_SAFE_NO_PAD.encode(self.proof_public_key()),
+                proof_public_key: URL_SAFE_NO_PAD.encode(proof_public_key),
                 noise_static_public_key: Some(
                     URL_SAFE_NO_PAD.encode(self.identity.public().noise_public),
                 ),
@@ -599,6 +753,18 @@ impl ConnectClient {
     /// Polls a device grant once.
     pub async fn poll_device_grant(&self, grant_id: &str) -> Result<DeviceGrantPollResponse> {
         let base = self.base_url()?;
+        self.poll_device_grant_at(&base, grant_id).await
+    }
+
+    /// Polls a device grant once on the rein-connect at `base`, which need
+    /// not be the one a stored session names: a sign-in that replaces a
+    /// session on another relay polls the new one.
+    async fn poll_device_grant_at(
+        &self,
+        base: &str,
+        grant_id: &str,
+    ) -> Result<DeviceGrantPollResponse> {
+        let base = base.trim_end_matches('/');
         let response = self
             .http
             .post(format!("{base}/v1/auth/device/poll"))
@@ -642,23 +808,71 @@ impl ConnectClient {
             .start_device_grant_as(connect_url, provider, kind, machine_name)
             .await?;
         on_code(&summary);
+        self.finish_device_grant(connect_url, &grant_id, &summary, kind, None)
+            .await
+    }
+
+    /// Polls a started device grant until it is approved, then saves the
+    /// session exactly as `reind login` does.
+    ///
+    /// A grant that ends without a session fails with a [`GrantFailure`].
+    ///
+    /// `candidate` is the key a replacing sign-in registered the grant with
+    /// ([`Self::start_device_grant_with_key`]). It is written to disk only
+    /// with the approved session, and put back if that session cannot be
+    /// saved: any failure leaves the old key and session as they were.
+    ///
+    /// `reind login` runs this in the foreground, where nothing cancels it;
+    /// the desktop's background sign-in commits under its own lock instead
+    /// (`sign_in.rs`).
+    pub async fn finish_device_grant(
+        &self,
+        connect_url: &str,
+        grant_id: &str,
+        summary: &DeviceGrantSummary,
+        kind: ConnectDeviceKind,
+        candidate: Option<DeviceIdentity>,
+    ) -> Result<LoginOutcome> {
+        let approved = self
+            .await_device_grant(connect_url, grant_id, summary, kind, candidate.is_some())
+            .await?;
+        self.commit_device_grant(approved, candidate)
+    }
+
+    /// Polls a started device grant until it is approved. Nothing is saved:
+    /// the caller commits the answer with [`Self::commit_device_grant`], so
+    /// dropping this future (a cancelled sign-in) leaves no trace on disk.
+    /// The desktop's sign-in of this computer (ADR-096) uses it directly.
+    ///
+    /// `candidate` says the grant registered a key held only in memory: a
+    /// revoked answer then leaves the stored key alone, since the next
+    /// sign-in makes a new candidate anyway.
+    pub async fn await_device_grant(
+        &self,
+        connect_url: &str,
+        grant_id: &str,
+        summary: &DeviceGrantSummary,
+        kind: ConnectDeviceKind,
+        candidate: bool,
+    ) -> Result<ApprovedGrant> {
+        let base = connect_url.trim_end_matches('/');
         let mut interval = Duration::from_secs(summary.interval.max(1) as u64);
         let deadline =
             tokio::time::Instant::now() + Duration::from_secs(summary.expires_in.max(1) as u64);
         loop {
             if tokio::time::Instant::now() >= deadline {
-                bail!("the device code expired before it was approved");
+                return Err(GrantFailure::Expired.into());
             }
-            let poll = match self.poll_device_grant(&grant_id).await {
+            let poll = match self.poll_device_grant_at(base, grant_id).await {
                 Err(error) if is_device_revoked(&error) => {
                     // Revoked after the code was issued: the approval cannot
                     // register this key any more. Replace it so the next login
-                    // works.
-                    self.proof_key.rotate()?;
-                    bail!(
-                        "this daemon's connect device was revoked while the code was waiting; \
-                         a new sign-in key is ready, run `reind login` again"
-                    );
+                    // works; a candidate key is simply dropped, and the next
+                    // sign-in makes a new one.
+                    if !candidate {
+                        self.proof_key.rotate()?;
+                    }
+                    return Err(GrantFailure::Revoked.into());
                 }
                 other => other?,
             };
@@ -678,7 +892,7 @@ impl ConnectClient {
                     }
                     let machine_id = device.machine_id.clone().unwrap_or_default();
                     let credentials = Credentials {
-                        connect_url: connect_url.trim_end_matches('/').to_owned(),
+                        connect_url: base.to_owned(),
                         user_id: user
                             .as_ref()
                             .map(|user| user.id.clone())
@@ -690,19 +904,13 @@ impl ConnectClient {
                         expires_at: Utc::now().timestamp() + tokens.expires_in,
                         token_type: tokens.token_type.clone(),
                     };
-                    {
-                        let credentials = credentials.clone();
-                        let dir = self.data_dir.clone();
-                        blocking(move || credentials.save(&dir)).await?;
-                    }
-                    *self
-                        .credentials
-                        .write()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(credentials);
-                    return Ok(LoginOutcome {
-                        email: user.and_then(|user| user.email),
-                        device_id: device.id,
-                        machine_id,
+                    return Ok(ApprovedGrant {
+                        credentials,
+                        outcome: LoginOutcome {
+                            email: user.and_then(|user| user.email),
+                            device_id: device.id,
+                            machine_id,
+                        },
                     });
                 }
                 DeviceGrantStatus::Pending => {}
@@ -710,11 +918,48 @@ impl ConnectClient {
                     let retry = poll.retry_after.unwrap_or(5).max(1) as u64;
                     interval = Duration::from_secs(retry);
                 }
-                DeviceGrantStatus::Denied => bail!("the login request was denied"),
-                DeviceGrantStatus::Expired => bail!("the device code expired"),
+                DeviceGrantStatus::Denied => return Err(GrantFailure::Denied.into()),
+                DeviceGrantStatus::Expired => return Err(GrantFailure::Expired.into()),
             }
             tokio::time::sleep(interval).await;
         }
+    }
+
+    /// Saves an approved grant: the candidate key (if any), then the session,
+    /// on disk and in memory. It blocks on file I/O, so run it off the async
+    /// runtime; it is synchronous so no cancellation can stop it half way,
+    /// with the key saved and the session not, or the disk updated and the
+    /// running client not.
+    pub fn commit_device_grant(
+        &self,
+        approved: ApprovedGrant,
+        candidate: Option<DeviceIdentity>,
+    ) -> Result<LoginOutcome> {
+        let ApprovedGrant {
+            credentials,
+            outcome,
+        } = approved;
+        let staged = candidate.clone().map(|key| (key, self.proof_key.current()));
+        save_session_with_key(
+            &self.data_dir,
+            &credentials,
+            self.proof_key.path.clone(),
+            staged,
+        )?;
+        if let Some(key) = candidate {
+            self.proof_key.adopt(key);
+        }
+        let mut held = self
+            .credentials
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let identity = credentials.identity();
+        *held = Some(credentials);
+        // The commit point of a sign-in (ADR-096) is also where the previous
+        // session's devices leave (ADR-097).
+        self.announce(Some(identity));
+        drop(held);
+        Ok(outcome)
     }
 
     // ------------------------------------------------------------------
@@ -816,10 +1061,14 @@ impl ConnectClient {
             let dir = self.data_dir.clone();
             blocking(move || Credentials::remove(&dir)).await?;
         }
-        *self
-            .credentials
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        {
+            let mut held = self
+                .credentials
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *held = None;
+            self.announce(None);
+        }
         // A revoked or expired session already means the goal state; only a
         // transport failure is worth reporting.
         match result {

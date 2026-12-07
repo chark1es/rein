@@ -43,8 +43,9 @@ import { isPhoneApp } from "@/lib/platform/phoneStart";
 import { ADD_COMPUTER_ROUTE } from "@/lib/router";
 import { getClient, navigate, pushToast, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
-
+import { vouchedForByAccount } from "./accountTrust";
 import { ConnectSignIn, SignOutButton } from "./ConnectSignIn";
+import { useComputerSignIn, useComputerSignInControls } from "./computerSignIn";
 import { DeleteAccountButton } from "./DeleteAccount";
 import { UseThisMachineButton } from "./LocalMachineAction";
 import { NetworkAccessSettings } from "./NetworkAccess";
@@ -377,6 +378,7 @@ export function LiveHostsForm({ pairing: pairFirst = false }: { pairing?: boolea
   const phoneApp = isPhoneApp();
   const noComputer = useApp((state) => state.noComputer);
   const now = useNow();
+  const computerSignIn = useComputerSignInControls();
   const rows = useMemo(
     () =>
       Object.values(hosts).sort(
@@ -388,9 +390,20 @@ export function LiveHostsForm({ pairing: pairFirst = false }: { pairing?: boolea
     [hosts],
   );
   const isSignedIn = signedIn(user);
+  // Devices signed in to this account reach this computer on their own
+  // (ADR-097), so a phone needs no pairing code from here; an older relay or
+  // daemon does not say so, and the code stays on offer.
+  const daemonMachineId = useApp((state) => state.daemonMachineId);
+  const thisComputerTrusted = vouchedForByAccount(machines, daemonMachineId);
   const hostId = rows[0]?.host_id;
   const [pairOpen, setPairOpen] = useState(pairFirst);
   useEffect(() => setPairOpen(pairFirst), [pairFirst]);
+  const openPairing = () => {
+    setPairOpen(true);
+    requestAnimationFrame(() =>
+      document.getElementById("pair-device")?.scrollIntoView({ block: "nearest" }),
+    );
+  };
 
   return (
     <div className="q-form wide">
@@ -431,10 +444,7 @@ export function LiveHostsForm({ pairing: pairFirst = false }: { pairing?: boolea
               });
               return;
             }
-            setPairOpen(true);
-            requestAnimationFrame(() =>
-              document.getElementById("pair-device")?.scrollIntoView({ block: "nearest" }),
-            );
+            openPairing();
           }}
         >
           <QrCodeIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
@@ -632,7 +642,15 @@ export function LiveHostsForm({ pairing: pairFirst = false }: { pairing?: boolea
 
       <div className="q-group">
         <h2>{t("hosts.table.connection")}</h2>
-        {noComputer ? null : <RelayLinkRow now={now} connectUrl={connectUrl} />}
+        {noComputer ? null : (
+          <RelayLinkRow
+            now={now}
+            connectUrl={connectUrl}
+            signIn={computerSignIn}
+            onPair={isSignedIn && !thisComputerTrusted ? openPairing : undefined}
+            accountTrusted={thisComputerTrusted}
+          />
+        )}
         <div className="q-field">
           <div className="lab">
             <div className="t">{t("hosts.transport")}</div>
@@ -867,7 +885,11 @@ export function DeviceRow({
           }
           description={
             current
-              ? t("devices.confirmDescription.signOut")
+              ? t(
+                  shellKind() === "desktop"
+                    ? "devices.confirmDescription.signOutDesktop"
+                    : "devices.confirmDescription.signOut",
+                )
               : device.kind === "daemon"
                 ? t("devices.confirmDescription.disconnect", { name: device.name })
                 : t("devices.confirmDescription.revoke", { name: device.name })
@@ -1002,14 +1024,26 @@ function PairDeviceGroup({ onClose }: { onClose: () => void }) {
   const now = useNow(1_000);
   const isSignedIn = user !== null;
   const available = machines;
-  const [machineId, setMachineId] = useState(() => activeId ?? available[0]?.id ?? "");
+  // This computer, when the app knows its entry: a sign-in the app just did
+  // names it, and a signed-in daemon says it in its hello.
+  const signIn = useComputerSignIn();
+  const daemonMachineId = useApp((state) => state.daemonMachineId);
+  const local =
+    (signIn.kind === "reachable" ? signIn.machineId : undefined) ?? daemonMachineId ?? null;
+  const [machineId, setMachineId] = useState(
+    () =>
+      activeId ?? available.find((machine) => machine.id === local)?.id ?? available[0]?.id ?? "",
+  );
   const [copied, setCopied] = useState(false);
   const [scopes, setScopes] = useState<PairScope[]>(() => [...DEFAULT_PAIR_SCOPES]);
   const expiring = useRef(false);
 
+  // A computer that joined the list since (this one, just signed in) is
+  // picked as soon as the list has it.
   useEffect(() => {
-    if (!machineId && available[0]) setMachineId(available[0].id);
-  }, [available, machineId]);
+    if (machineId || !available[0]) return;
+    setMachineId(available.find((machine) => machine.id === local)?.id ?? available[0].id);
+  }, [available, machineId, local]);
 
   useEffect(() => {
     if (!isSignedIn || pairing || !machineId) return;

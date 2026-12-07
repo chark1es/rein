@@ -54,4 +54,20 @@ revoked_at: string | null,
  * record without recorded authority, which the daemon reads as `view`
  * only: missing authorisation is never widened.
  */
-scopes: Array<PairScope>, };
+scopes: Array<PairScope>, 
+/**
+ * The link is vouched for by the account (ADR-097): the device is signed
+ * in to the same rein-connect account as the machine, so the daemon
+ * admits it without a code comparison. Absent (false) from relays older
+ * than account links, whose links still wait for the code.
+ */
+account_trusted?: boolean, 
+/**
+ * When the account link stops vouching for the device unless
+ * rein-connect lists it again (ADR-097): the latest expiry among the
+ * device's live sessions. Set only on account links. A daemon treats the
+ * link as void after it, on its own clock, whether or not it hears from
+ * the relay. Absent from older relays and on pairings, which do not
+ * lapse this way.
+ */
+link_expires_at?: string, };

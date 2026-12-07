@@ -46,4 +46,12 @@ hosts: Array<MachineHost>,
  * first. A client probes them in this order after the relay tells it the
  * machine is online.
  */
-addresses: Array<string>, };
+addresses: Array<string>, 
+/**
+ * The asking device reaches this machine through its account (ADR-097):
+ * rein-connect linked them because both are signed in to it, so the
+ * client uses the daemon key rein-connect publishes with no code
+ * comparison. Absent (false) from older relays and for machines the
+ * device is not linked to.
+ */
+account_trusted?: boolean, };

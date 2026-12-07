@@ -1115,7 +1115,31 @@ device_id: DeviceId,
 /**
  * `true` admits the device, `false` revokes it.
  */
-confirm: boolean, } | { "type": "get_network_access" } | { "type": "get_relay_status" } | { "type": "set_network_access", 
+confirm: boolean, } | { "type": "get_network_access" } | { "type": "get_relay_status" } | { "type": "start_connect_sign_in", 
+/**
+ * rein-connect base URL.
+ */
+connect_url: string, 
+/**
+ * OIDC provider id on that rein-connect.
+ */
+provider: string, 
+/**
+ * Machine name to register; the CLI's default (the host name) when
+ * absent.
+ */
+machine_name?: string, 
+/**
+ * The account the desktop is signed in to. A computer signed in to
+ * another account on the same rein-connect is then reported, not
+ * treated as already signed in.
+ */
+expected_user_id?: string, 
+/**
+ * Sign in even when this computer holds another session; the new
+ * session replaces it once approved.
+ */
+replace: boolean, } | { "type": "cancel_connect_sign_in" } | { "type": "set_network_access", 
 /**
  * Whether the listener should be running.
  */

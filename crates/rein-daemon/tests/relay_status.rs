@@ -4,7 +4,10 @@
 //! set before the connector task runs. A signed-in daemon dials a relay
 //! endpoint this test owns, which refuses the upgrade, and the link settles in
 //! `connecting` with a reason code instead of text. The sign-in-later and
-//! timing paths run on a paused clock in `remote::relay`'s unit tests.
+//! timing paths run on a paused clock in `remote::relay`'s unit tests. The
+//! desktop's sign-in of a signed-out computer (ADR-096) runs end to end
+//! against a rein-connect stand-in that accepts the relay socket, until the
+//! link is `connected`.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,8 +19,8 @@ use rein_daemon::daemon::DaemonBuilder;
 use rein_daemon::remote::{Credentials, TailscaleMode};
 use rein_harness::FakeHarness;
 use rein_protocol::{
-    ClientFrame, ClientRequest, DeviceId, DeviceInfo, RelayLinkError, RelayLinkState,
-    RelayLinkStatus, ResponseBody, ServerFrame,
+    ClientFrame, ClientRequest, ConnectSignInOutcome, DeviceId, DeviceInfo, RelayLinkError,
+    RelayLinkState, RelayLinkStatus, RelaySignInState, ResponseBody, ServerFrame,
 };
 use tokio::net::TcpStream;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
@@ -204,5 +207,157 @@ async fn a_refused_upgrade_is_reported_with_its_reason_and_status() {
         status.connect_url.as_deref(),
         Some(format!("http://127.0.0.1:{port}").as_str())
     );
+    daemon.stop().await;
+}
+
+/// A rein-connect stand-in that starts a device grant, approves it on the
+/// first poll, and accepts the relay WebSocket the new session then dials.
+/// Each accepted upgrade is reported on the channel, and the socket is held
+/// open until the daemon closes it.
+async fn approving_connect() -> (String, tokio::sync::mpsc::UnboundedReceiver<()>) {
+    use axum::extract::ws::WebSocketUpgrade;
+    use axum::routing::{get, post};
+    let secret = |kind: &str| format!("{kind}-{}", uuid::Uuid::now_v7());
+    let start = serde_json::json!({
+        "grant_id": uuid::Uuid::now_v7().to_string(),
+        "user_code": "WXYZ-2345",
+        "verification_uri": "https://idp.test/device",
+        "verification_uri_complete": null,
+        "expires_in": 600,
+        "interval": 5,
+    });
+    let approved = serde_json::json!({
+        "status": "approved",
+        "tokens": {
+            "access_token": secret("access"),
+            "refresh_token": secret("refresh"),
+            "expires_in": 3600,
+            "token_type": "Bearer",
+        },
+        "user": {"id": "user-1", "email": null, "display_name": null, "avatar_url": null},
+        "device": {
+            "id": "device-1",
+            "kind": "daemon",
+            "name": "desk",
+            "machine_id": "machine-1",
+            "proof_public_key": "",
+            "noise_static_public_key": null,
+            "platform": "linux",
+            "last_seen": null,
+            "created_at": chrono::Utc::now(),
+            "revoked_at": null,
+        },
+        "retry_after": null,
+    });
+    let (upgraded, rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let app = axum::Router::new()
+        .route(
+            "/v1/auth/device/start",
+            post(move || async move { axum::Json(start) }),
+        )
+        .route(
+            "/v1/auth/device/poll",
+            post(move || async move { axum::Json(approved) }),
+        )
+        .route(
+            "/relay",
+            get(move |upgrade: WebSocketUpgrade| async move {
+                upgrade.on_upgrade(move |mut socket| async move {
+                    let _ = upgraded.send(());
+                    while let Some(Ok(_)) = socket.recv().await {}
+                })
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the rein-connect stand-in");
+    let url = format!("http://{}", listener.local_addr().expect("addr"));
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (url, rx)
+}
+
+#[tokio::test]
+async fn the_desktop_signs_a_signed_out_computer_in_and_the_link_follows() {
+    let (connect, mut upgraded) = approving_connect().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data = dir.path().to_path_buf();
+    let mut daemon = boot(dir).await;
+    assert_eq!(
+        relay_status(&mut daemon.ws, 2).await.state,
+        RelayLinkState::NotSignedIn
+    );
+
+    let started = request(
+        &mut daemon.ws,
+        3,
+        ClientRequest::StartConnectSignIn {
+            connect_url: connect.clone(),
+            provider: "orbit".into(),
+            machine_name: Some("desk".into()),
+            expected_user_id: Some("user-1".into()),
+            replace: false,
+        },
+    )
+    .await;
+    let ResponseBody::ConnectSignIn {
+        sign_in: ConnectSignInOutcome::Started { user_code, .. },
+    } = started
+    else {
+        panic!("expected a started sign-in, got {started:?}");
+    };
+    assert_eq!(user_code, "WXYZ-2345");
+
+    // The background poll saves the session and the connector dials with
+    // it; the relay stand-in says when it accepted the socket.
+    tokio::time::timeout(Duration::from_secs(20), upgraded.recv())
+        .await
+        .expect("the connector dialled the relay")
+        .expect("the stand-in is running");
+    // The daemon marks the link connected right after the upgrade, and the
+    // sign-in reported `signed_in` before it woke the connector, so both hold
+    // within a few round trips.
+    let mut id = 3;
+    let status = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            id += 1;
+            let status = relay_status(&mut daemon.ws, id).await;
+            if status.state == RelayLinkState::Connected {
+                return status;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the link reaches connected");
+    assert_eq!(status.connect_url.as_deref(), Some(connect.as_str()));
+    let sign_in = status.sign_in.expect("the sign-in is reported");
+    assert_eq!(sign_in.state, RelaySignInState::SignedIn);
+    let saved = Credentials::load(&data)
+        .expect("read session")
+        .expect("session saved");
+    assert_eq!(saved.machine_id, "machine-1");
+
+    // Signed in now: a second start changes nothing.
+    id += 1;
+    let again = request(
+        &mut daemon.ws,
+        id,
+        ClientRequest::StartConnectSignIn {
+            connect_url: connect.clone(),
+            provider: "orbit".into(),
+            machine_name: None,
+            expected_user_id: Some("user-1".into()),
+            replace: false,
+        },
+    )
+    .await;
+    assert!(matches!(
+        again,
+        ResponseBody::ConnectSignIn {
+            sign_in: ConnectSignInOutcome::AlreadySignedIn
+        }
+    ));
     daemon.stop().await;
 }

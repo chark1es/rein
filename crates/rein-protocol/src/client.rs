@@ -1157,6 +1157,41 @@ pub enum ClientRequest {
     /// A daemon older than this request answers it as unknown; a client then
     /// shows nothing rather than a guess.
     GetRelayStatus,
+    /// Sign this computer in to rein-connect for the desktop app (ADR-096).
+    ///
+    /// The daemon starts a device grant as a `daemon` device and polls it in
+    /// the background; the desktop's own session approves it through
+    /// `POST /v1/auth/device/approve`. The session is saved exactly as
+    /// `reind login` saves it, and the relay link picks it up. One sign-in at
+    /// a time: a new start replaces the one in progress.
+    ///
+    /// Only the local loopback socket may send this; a paired device is
+    /// refused whatever its scopes. A daemon older than this request answers
+    /// it as unknown, and the client falls back to the `reind login` hint.
+    StartConnectSignIn {
+        /// rein-connect base URL.
+        connect_url: String,
+        /// OIDC provider id on that rein-connect.
+        provider: String,
+        /// Machine name to register; the CLI's default (the host name) when
+        /// absent.
+        #[serde(default)]
+        #[ts(optional)]
+        machine_name: Option<String>,
+        /// The account the desktop is signed in to. A computer signed in to
+        /// another account on the same rein-connect is then reported, not
+        /// treated as already signed in.
+        #[serde(default)]
+        #[ts(optional)]
+        expected_user_id: Option<String>,
+        /// Sign in even when this computer holds another session; the new
+        /// session replaces it once approved.
+        #[serde(default)]
+        replace: bool,
+    },
+    /// Stop a sign-in started with `StartConnectSignIn`. Nothing happens when
+    /// none is in progress.
+    CancelConnectSignIn,
     /// Turn the dedicated network listener on or off.
     ///
     /// Enabling binds `<wildcard>:<network port>` (default `47810`) and serves
@@ -2455,6 +2490,8 @@ impl ClientRequest {
             | Self::PairingConfirmations
             | Self::ConfirmPairing { .. }
             | Self::SetNetworkAccess { .. }
+            | Self::StartConnectSignIn { .. }
+            | Self::CancelConnectSignIn
             | Self::CreateDirectPairing { .. }
             | Self::CancelDirectPairing
             | Self::RevokeDirectDevice { .. }
@@ -3205,6 +3242,17 @@ mod tests {
             (ClientRequest::GetNetworkAccess, View),
             (ClientRequest::GetRelayStatus, View),
             (ClientRequest::SetNetworkAccess { enabled: true }, Admin),
+            (
+                ClientRequest::StartConnectSignIn {
+                    connect_url: "https://rein.test".into(),
+                    provider: "orbit".into(),
+                    machine_name: None,
+                    expected_user_id: None,
+                    replace: false,
+                },
+                Admin,
+            ),
+            (ClientRequest::CancelConnectSignIn, Admin),
             (
                 ClientRequest::CreateDirectPairing {
                     scopes: Vec::new(),

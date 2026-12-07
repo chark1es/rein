@@ -357,8 +357,10 @@ The daemon's identity is persisted as `transport-identity` in its data
 directory. Requests to rein-connect are signed with a separate key,
 `connect-identity`, first copied from `transport-identity` so an existing
 sign-in keeps working. If connect revokes the daemon's device, `reind login`
-replaces only that key; the Noise key paired clients have pinned stays the
-same.
+(or the desktop app's sign-in of this computer) replaces only that key; the
+Noise key paired clients have pinned stays the same. Switching the computer to
+another account on the same rein-connect replaces it too, because there the old
+key belongs to the old account (ADR-096).
 
 A non-loopback bind rejects plaintext `/ws` with `403`; loopback keeps `/ws`
 for local development and the desktop sidecar. An explicit
@@ -470,6 +472,54 @@ identity in place.
 `login` also publishes the machine's hosts (including WSL distributions) and
 its address candidates immediately; `serve` republishes them on every start.
 
+### Signing in from the desktop app (ADR-096)
+
+The desktop app signs in its own computer when it signs in, so nobody has to
+run `reind login`. Over the loopback `/ws` only (any remote session is refused,
+whatever its scopes) it sends `StartConnectSignIn { connect_url, provider,
+machine_name?, expected_user_id?, replace }`. The daemon starts the same device
+grant as `login` and answers `ConnectSignIn { started { grant_id, user_code,
+... } }`, or `already_signed_in`, or `signed_in_elsewhere { connect_url,
+conflict }` when it holds a session on another relay or account and `replace`
+is false. It polls the grant in the background with the CLI's loop; the app
+approves the grant with its own session through `POST /v1/auth/device/approve`,
+and the daemon saves the session exactly as `login` does. One sign-in runs at a
+time (`CancelConnectSignIn` stops it), and `GetRelayStatus` reports its progress
+in `sign_in { state, error }`. Signing the app out leaves the computer signed in.
+
+### Devices of one account (ADR-097)
+
+rein-connect links every signed-in phone, desktop app and browser of an account
+to every computer of that account whose daemon names `account_links` in its
+relay hello, with `view`, `approve`, `terminal` and `files` (never `admin`).
+The relay keeps that answer per machine and sends no account links, and no
+`account_trusted`, to a daemon that has not given it. The daemon learns the
+links from its snapshots, which mark them `account_trusted`, and admits those
+keys at once: there is no code comparison. A pairing claimed with a QR or typed
+code is never marked, so the host still shows its code card; a key the account
+had vouched for goes back to waiting for the host when the relay lists it as a
+pairing.
+
+Every change to a machine's devices (a claim, a revocation, an account link
+added or dropped, a lapse time that moved) reaches its daemon the same way: the
+relay takes the machine's lock, reads the whole list in one statement after the
+change committed, and queues it on the socket's ordered control lane (a
+revocation's `DeviceRevoked` first). A list read earlier can therefore never
+arrive after a newer change. Each account link carries `link_expires_at`, the
+latest expiry of its device's sessions, refreshed when they change; the daemon
+refuses the device after it (with 60 s of clock skew to spare) and a timer ends
+its sessions then. When the computer's own rein-connect session changes
+(another account, a sign-out, a refusal), the daemon drops every connect grant
+at that moment and ignores lists from the old session's socket. A key that loses
+one of two grants (a LAN pairing and an account link) keeps its sessions while
+the other still allows everything they could do. The client uses the daemon key
+rein-connect publishes for a computer marked `account_trusted` in
+`/v1/machines`, pins it, and follows a new one the account publishes. For these
+devices the account and the relay are the trust root: whoever controls either
+can add a device or substitute a computer's key. A record without the flag (an
+older relay) still goes through the code comparison below, and direct
+LAN/Tailscale pairing (`reind pair --direct`) never involves rein-connect.
+
 ### Relay connector
 
 While signed in, `serve` keeps one authenticated WebSocket to
@@ -495,7 +545,10 @@ packet to the Noise retransmit instead of stalling the socket. Logical
 sessions stay resumable in `SecureService` while the relay is away (ADR-090).
 
 The connector follows the stored session, so `reind login` after `serve`
-started brings it up within 5 s and `reind logout` takes it down. The socket,
+started brings it up within 5 s (at once when the daemon saved the session
+itself, for the desktop app) and `reind logout` takes it down. While it idles
+signed out it says so once in the log, and it logs when a session appears and
+when the computer first becomes reachable. The socket,
 and the phone alerts waiting for it, belong to that one session: another
 account, a sign-out or this computer's own revocation drops them, and a dial
 that finishes after the session changed is never used. A 401 on the
@@ -505,7 +558,8 @@ again. `GetRelayStatus` reports the link (`connected` since when,
 `connecting` with the next try and a reason code, `not_signed_in`,
 `signed_out`), shown in Settings → Remote.
 
-`DevicePaired` registers the device's Noise key as pending and persists it; it is
+A relay pairing (a snapshot entry, or `DevicePaired` from relays before
+ADR-097) registers the device's Noise key as pending and persists it; it is
 not on the allowlist until the host confirms the SAS with `ConfirmPairing`.
 `DeviceRevoked` removes the key and drops every matching live session, which
 sends a transport `Close` control so the client learns immediately rather than
@@ -556,7 +610,7 @@ write actions), `terminal`, `files` (browse, read and edit) and `admin`
 (configuration: MCP, skills, proxy, forge accounts, policy). With no `--scope`
 the device gets everything but `admin`. The relay records them on the
 device-machine link, signs them into the device's access token (`scp`), and
-sends them to the daemon in the snapshot and `DevicePaired` event. The daemon
+sends them to the daemon in its device lists. The daemon
 checks every request with `ClientRequest::required_scope()` and answers
 `forbidden` ("this device was paired without the `approve` permission") when the
 device lacks it; re-pairing replaces the scopes. Local sessions are unrestricted.

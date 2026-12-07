@@ -181,6 +181,13 @@ pub struct GuestHttpResponse {
 /// [`RelayFrameKind::GuestHttpAdmit`] before a guest upload body.
 pub const RELAY_FEATURE_GUEST_ADMISSION: &str = "guest_http_admission";
 
+/// The feature name a daemon advertises when it admits a device rein-connect
+/// vouches for through the account (`ConnectDevice::account_trusted`,
+/// ADR-097). A relay links the account's devices to a machine, and marks
+/// them trusted, only once its daemon has said this; a daemon that has not
+/// keeps the pairing and its code comparison.
+pub const RELAY_FEATURE_ACCOUNT_LINKS: &str = "account_links";
+
 /// What a peer understands, sent on its relay hello.
 ///
 /// Features are opt-in names rather than a version number: a relay keeps
@@ -480,6 +487,22 @@ pub struct ConnectDevice {
     /// only: missing authorisation is never widened.
     #[serde(default)]
     pub scopes: Vec<PairScope>,
+    /// The link is vouched for by the account (ADR-097): the device is signed
+    /// in to the same rein-connect account as the machine, so the daemon
+    /// admits it without a code comparison. Absent (false) from relays older
+    /// than account links, whose links still wait for the code.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub account_trusted: bool,
+    /// When the account link stops vouching for the device unless
+    /// rein-connect lists it again (ADR-097): the latest expiry among the
+    /// device's live sessions. Set only on account links. A daemon treats the
+    /// link as void after it, on its own clock, whether or not it hears from
+    /// the relay. Absent from older relays and on pairings, which do not
+    /// lapse this way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub link_expires_at: Option<DateTime<Utc>>,
 }
 
 /// A user account.
@@ -617,6 +640,14 @@ pub struct MachineSummary {
     /// machine is online.
     #[serde(default)]
     pub addresses: Vec<String>,
+    /// The asking device reaches this machine through its account (ADR-097):
+    /// rein-connect linked them because both are signed in to it, so the
+    /// client uses the daemon key rein-connect publishes with no code
+    /// comparison. Absent (false) from older relays and for machines the
+    /// device is not linked to.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub account_trusted: bool,
 }
 
 impl MachineSummary {
@@ -1084,6 +1115,27 @@ pub struct DeviceGrantStartResponse {
     pub interval: i64,
 }
 
+/// Body of `POST /v1/auth/device/approve` (ADR-096).
+///
+/// A signed-in desktop approves the device grant its own computer's daemon
+/// started, so signing in on the desktop also makes the computer reachable
+/// without a second trip through the browser. Only a `desktop` device may
+/// call it, and only for a pending `daemon` grant whose code matches.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct DeviceGrantApproveRequest {
+    /// Connect-side grant id from the daemon's `device/start`.
+    pub grant_id: String,
+    /// The user code the same start returned.
+    pub user_code: String,
+}
+
+/// Response to `POST /v1/auth/device/approve`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct DeviceGrantApproveResponse {
+    /// The daemon device the approval registered, with its machine.
+    pub device: ConnectDevice,
+}
+
 /// State of a device grant poll.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -1287,6 +1339,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn account_trust_is_absent_from_older_relays_and_omitted_when_false() {
+        let device: ConnectDevice = serde_json::from_value(serde_json::json!({
+            "id": "d1",
+            "kind": "mobile",
+            "name": "phone",
+            "machine_id": null,
+            "proof_public_key": "p",
+            "noise_static_public_key": "n",
+            "platform": "android",
+            "created_at": "2026-12-07T00:00:00Z",
+            "last_seen": null,
+            "revoked_at": null,
+        }))
+        .expect("an older device record still parses");
+        assert!(!device.account_trusted);
+        assert_eq!(device.link_expires_at, None, "no expiry: as before");
+        let json = serde_json::to_value(&device).unwrap();
+        assert!(json.get("account_trusted").is_none(), "{json}");
+        assert!(json.get("link_expires_at").is_none(), "{json}");
+
+        let expires = chrono::Utc.with_ymd_and_hms(2027, 1, 6, 0, 0, 0).unwrap();
+        let trusted = ConnectDevice {
+            account_trusted: true,
+            link_expires_at: Some(expires),
+            ..device
+        };
+        let json = serde_json::to_value(&trusted).unwrap();
+        assert_eq!(json["account_trusted"], true);
+        assert_eq!(json["link_expires_at"], "2027-01-06T00:00:00Z");
+        let back: ConnectDevice = serde_json::from_value(json).unwrap();
+        assert_eq!(back.link_expires_at, Some(expires));
+    }
+
+    #[test]
     fn a_host_from_an_older_connect_reads_as_enabled() {
         let host: MachineHost = serde_json::from_value(serde_json::json!({
             "id": "h1",
@@ -1320,6 +1406,7 @@ mod tests {
                 host(MachineHostKind::Wsl, false),
             ],
             addresses: Vec::new(),
+            account_trusted: false,
         };
         assert!(
             machine.main_host_enabled(),

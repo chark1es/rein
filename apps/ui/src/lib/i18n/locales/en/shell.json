@@ -185,6 +185,10 @@
       "message": "This daemon can't merge models.",
       "hint": "Update rein on that machine to merge models on the Usage page."
     },
+    "connectSignInUnsupported": {
+      "message": "This daemon can't sign this computer in.",
+      "hint": "Update rein on this computer, or run `reind login` there."
+    },
     "requestTimeout": {
       "message": "The daemon did not answer `{{request}}` within {{seconds, number}} s.",
       "hint": "The daemon may be busy. Try again, or check the connection in the status bar."

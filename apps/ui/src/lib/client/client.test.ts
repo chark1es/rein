@@ -409,6 +409,62 @@ describe("ReinClient", () => {
     current.client.stop();
   });
 
+  it("never sends a computer sign-in to a daemon that does not offer it", async () => {
+    // What a daemon from before ADR-096 answers an unknown request variant:
+    // the frame does not parse, so the error goes out on id 0, which no
+    // pending request has. Sent, the request would wait for its deadline.
+    const oldDaemonAnswer =
+      '{"kind":"response","id":0,"result":{"Err":{"code":"invalid_request",' +
+      '"message":"frame is not valid client JSON: unknown variant `start_connect_sign_in`",' +
+      '"hint":"Send a ClientFrame with an integer id and a tagged body"}}}';
+    const helloWith = (extra: Partial<Extract<ResponseBody, { type: "hello" }>>) =>
+      harness(
+        () => {
+          const transport: FakeTransport = new FakeTransport((frame, reply) => {
+            if (frame.body.type === "hello") {
+              reply({
+                type: "hello",
+                protocol_version: 1,
+                server_version: "test",
+                device_id: "dev_test",
+                daemon_machine_id: null,
+                local_host: "host_test",
+                hosts: [],
+                daemon_timezone: "Europe/Berlin",
+                ...extra,
+              });
+              return true;
+            }
+            if (frame.body.type !== "cancel_connect_sign_in") return false;
+            if (extra.connect_sign_in) reply({ type: "ack" });
+            else transport.handlers?.onMessage(oldDaemonAnswer);
+            return true;
+          });
+          return transport;
+        },
+        { requestTimeoutMs: 60_000 },
+      );
+
+    const older = helloWith({});
+    older.client.start();
+    expect(older.client.connectSignIn).toBe(false);
+    const error = await older.client
+      .request({ type: "cancel_connect_sign_in" })
+      .catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(ReinRequestError);
+    expect((error as ReinRequestError).proto.code).toBe("unsupported");
+    expect(clientSource((error as ReinRequestError).proto)?.kind).toBe("connectSignInUnsupported");
+    const sent = older.transports[0]?.sent ?? [];
+    expect(sent.map((frame) => frame.body.type)).not.toContain("cancel_connect_sign_in");
+    older.client.stop();
+
+    const current = helloWith({ connect_sign_in: true });
+    current.client.start();
+    expect((await current.client.request({ type: "cancel_connect_sign_in" })).type).toBe("ack");
+    expect(current.client.connectSignIn).toBe(true);
+    current.client.stop();
+  });
+
   it("correlates responses by frame id regardless of arrival order", async () => {
     const pending: Array<{ reply: Reply }> = [];
     const { client, transports } = harness(

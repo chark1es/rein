@@ -93,15 +93,15 @@
       "inUse": "使用中",
       "notPaired": "このスマートフォンとペアリングされていません",
       "pairFirstTitle": "先に {{name}} とペアリングしてください",
-      "pairFirstBody": "{{name}} で <code>{{command}}</code> を実行し、表示された QR コードをスキャンするかコードを入力してください。コードを照合すると、{{name}} がこのスマートフォンを承認します。",
+      "pairFirstBody": "{{name}} で rein アプリを開き、{{path}} に進んで、表示された QR コードをスキャンするかコードを入力してください。コードを照合すると、{{name}} がこのスマートフォンを承認します。アプリがない場合は、{{name}} で <code>{{command}}</code> を実行してください。",
       "pairFirstClose": "閉じる",
       "pairFirstScan": "QR コードをスキャン",
       "pairFirstType": "コードを入力",
       "unconfirmedTitle": "{{name}} を確認できませんでした",
-      "unconfirmedBody": "このスマートフォンが {{name}} とペアリング済みかどうか、rein-connect から応答がありませんでした。もう一度試すか、今すぐペアリングしてください。{{name}} で <code>{{command}}</code> を実行し、表示された QR コードをスキャンするかコードを入力します。",
+      "unconfirmedBody": "このスマートフォンが {{name}} とペアリング済みかどうか、rein-connect から応答がありませんでした。もう一度試すか、今すぐペアリングしてください。{{name}} で rein アプリを開き、{{path}} に進んで、表示された QR コードをスキャンするかコードを入力します。アプリがない場合は、そこで <code>{{command}}</code> を実行してください。",
       "codeNotCompared": "コード未照合",
       "pairAgainTitle": "先に {{name}} とコードを照合してください",
-      "pairAgainBody": "このスマートフォンは {{name}} にリンクされていますが、ここで {{name}} のコードを照合したことがないか、その後 {{name}} の鍵が変わりました。{{name}} で <code>{{command}}</code> を実行し、表示された QR コードをスキャンするかコードを入力して、コードを照合してください。",
+      "pairAgainBody": "このスマートフォンは {{name}} にリンクされていますが、ここで {{name}} のコードを照合したことがないか、その後 {{name}} の鍵が変わりました。{{name}} で rein アプリを開き、{{path}} に進んで、表示された QR コードをスキャンするかコードを入力し、コードを照合してください。アプリがない場合は、そこで <code>{{command}}</code> を実行してください。",
       "pickAs": "{{account}} としてサインイン済みです。このスマートフォンで使うコンピューターをタップしてください。"
     },
     "resume": {

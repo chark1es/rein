@@ -8,6 +8,7 @@ import type { AgentAlertSettings } from "./AgentAlertSettings";
 import type { AgentToolSettings } from "./AgentToolSettings";
 import type { BlobDownload } from "./BlobDownload";
 import type { BlobInfo } from "./BlobInfo";
+import type { ConnectSignInOutcome } from "./ConnectSignInOutcome";
 import type { DeviceId } from "./DeviceId";
 import type { DirectDevice } from "./DirectDevice";
 import type { DirectoryListing } from "./DirectoryListing";
@@ -261,7 +262,16 @@ client_message_ids?: boolean,
  * connection may ask (ADR-095). An older daemon omits it: it cannot
  * be updated from elsewhere.
  */
-self_update?: SelfUpdate, } | { "type": "host_update", 
+self_update?: SelfUpdate, 
+/**
+ * Whether this connection may ask the daemon to sign this computer
+ * in to rein-connect (`StartConnectSignIn`, ADR-096): set on the
+ * local socket of a daemon that answers it, never on a session from
+ * another device. An older daemon omits it (`false`): it cannot parse
+ * the request and answers with an error the client cannot match to
+ * it, so a client checks this before asking.
+ */
+connect_sign_in?: boolean, } | { "type": "host_update", 
 /**
  * Why the request was refused; absent when it was accepted.
  */
@@ -904,7 +914,11 @@ confirmations: Array<PairingConfirmation>, } | { "type": "relay_status",
 /**
  * Where the link stands.
  */
-status: RelayLinkStatus, } | { "type": "network_access", 
+status: RelayLinkStatus, } | { "type": "connect_sign_in", 
+/**
+ * Started, already signed in, or signed in elsewhere.
+ */
+sign_in: ConnectSignInOutcome, } | { "type": "network_access", 
 /**
  * Whether the persisted setting is on. A bind failure leaves this
  * true and reports `error`.

@@ -174,8 +174,9 @@ registry and sync again.
 ### Offline and signed-out
 
 `SkillsSyncNow` always returns a status. Skill sync runs under the **daemon's**
-rein-connect session, which `reind login --connect <url>` creates on that
-computer; signing in to the app does not sign the daemon in. With no session the
+rein-connect session, which signing in on that computer's desktop app creates
+(ADR-096), as `reind login --connect <url>` does; signing in on a phone or in a
+browser does not sign any daemon in. With no session the
 state is `SignedOut`; when connect cannot be reached it is `Offline`. Registry
 and installed copies still work locally either way.
 

@@ -509,7 +509,7 @@
     "remoteAccess": "Remote access",
     "remoteAccessHint": "Sign in to rein-connect to reach machines outside this network, or keep working with the local daemon.",
     "machines": "Machines",
-    "noMachines": "No machine has logged in to this relay yet. Run <code>{{command}}</code> on a host.",
+    "noMachines": "No computer is signed in to this account yet. Sign in to the rein desktop app on your computer with this account and it shows up here. Or run <code>{{command}}</code> on it.",
     "noHosts": "No hosts",
     "reachable": "Reachable",
     "online": "Online",
@@ -572,6 +572,27 @@
         "restarting": "rein-connect is restarting.",
         "refresh_failed": "Couldn’t renew this computer’s sign-in.",
         "unknown": "The last attempt to reach rein-connect failed."
+      },
+      "notReachable": "Your other devices can’t reach this computer yet.",
+      "commandHint": "Or run <code>{{command}}</code> on this computer.",
+      "commandHintNoUrl": "Or run <code>reind login --connect</code> with your rein-connect address on this computer.",
+      "making": "Making this computer reachable…",
+      "reachable": "Reachable from your other devices.",
+      "reachableAccount": "Your devices signed in to this account can reach it.",
+      "makeReachable": "Make this computer reachable",
+      "useThisAccount": "Use this account",
+      "signInHere": "Sign this computer in here",
+      "pairPhone": "Pair a phone",
+      "elsewhereAccount": "This computer is signed in to another account, so your other devices can’t reach it.",
+      "elsewhereRelay": "This computer is signed in to {{host}}, so your other devices can’t reach it.",
+      "failed": {
+        "unreachable": "Couldn’t reach rein-connect.",
+        "expired": "The sign-in expired before it finished.",
+        "denied": "rein-connect turned down this computer’s sign-in.",
+        "revoked": "This computer was removed from your account. Try again to add it back.",
+        "refused": "rein-connect didn’t accept this computer’s sign-in.",
+        "timeout": "This computer didn’t finish signing in.",
+        "noProvider": "This rein-connect has no sign-in a computer can use."
       }
     }
   },
@@ -630,7 +651,8 @@
       "direct": "{{name}} can no longer connect to this computer. Pair it again to use it.",
       "revoke": "{{name}} loses access to your account until it signs in again.",
       "disconnect": "{{name}} leaves your account. Its threads stop showing here until it signs in again.",
-      "signOut": "This device stops reaching your hosts until you sign in again."
+      "signOut": "This device stops reaching your hosts until you sign in again.",
+      "signOutDesktop": "This app stops reaching your hosts until you sign in again. This computer stays reachable from your other devices."
     },
     "signOut": "Sign out",
     "scopes": {

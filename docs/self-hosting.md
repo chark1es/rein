@@ -362,7 +362,21 @@ It describes the hosted service at rein.spwnd.dev, so most self-hosted relays le
 
 ### Daemon login, pairing and addresses
 
-Point a daemon at this deployment and complete the OIDC device grant:
+Signing in on the desktop app signs that computer's daemon in too (ADR-096): the
+daemon starts a device grant and the app approves it with its own session
+through `POST /v1/auth/device/approve` (`{ grant_id, user_code }`, authenticated
+and DPoP-signed like every `/v1` call). The relay accepts it only from a
+`desktop` device, for a pending, unexpired `daemon` grant whose code matches and
+whose key is not revoked, and registers the daemon and its machine under the
+caller's account. It is rate limited per account by
+`REIN_CONNECT_RATE_AUTH_PER_MINUTE` and audited (`auth.device_approved`,
+`auth.device_approve_refused`). The provider-side grant it started is never
+approved there and expires on its own; the daemon collects its tokens from
+`/v1/auth/device/poll` as usual. No migration is needed. An older relay answers
+404 and the app falls back to showing the command below.
+
+On a headless host, or to sign in without the app, point a daemon at this
+deployment and complete the OIDC device grant:
 
 ```bash
 reind login --connect https://connect.example.com --provider orbitid --name workstation
@@ -380,13 +394,33 @@ rate limited per user and per IP (`REIN_CONNECT_RATE_PAIRING_CODE_PER_HOUR`,
 default `10`). Pairings carry scopes (`view`, `approve`, `terminal`, `files`,
 `admin`); only a device holding `admin` *on that machine* can create or revoke its pairings
 or revoke a device linked to it (admin on one machine does not carry to another).
-Every relay-provisioned device is pending until it is confirmed in
-Settings → Devices on the host. A code claimed on the phone must match the
-short code the host shows; the host then confirms the device before it can
-reach any host, and rejecting it revokes the key. A QR pairing still needs the
-host confirmation: the QR pins the daemon key for the phone, while the host
-learns the device key from the relay. Apply migration `0005_pairing_scopes.sql`
-by upgrading the relay: existing device links keep every scope.
+Devices signed in to one account reach that account's computers with no
+pairing at all (ADR-097). The relay links every signed-in phone, desktop app
+and browser to every computer of the account whose daemon says it admits them
+(the `account_links` relay hello feature; `machine_devices.origin = 'account'`,
+scopes `view`, `approve`, `terminal`, `files`, never `admin`), and drops those
+links when the device signs out, is revoked or its last session expires (the
+retention sweep removes them, and an expired session's links are ignored even
+before it runs). Each link the relay sends a daemon says when it lapses (the
+latest expiry of the device's sessions), and the daemon stops admitting the
+device at that time on its own clock, so turning the sweep down or off
+(`REIN_CONNECT_RETENTION_SWEEP_SECS=0`) does not keep a signed-out device in.
+A pairing claimed with a QR or typed code is never vouched for this way: its
+code is compared on both screens. Migration
+`0012_account_links.sql` adds the columns and links nothing by itself: each
+computer's links appear when its upgraded daemon next connects, and a computer
+whose daemon is older keeps the pairing and its code comparison. Daemons admit
+these devices without a code comparison, so
+**whoever controls the relay or an account can reach that account's
+computers**. Run your own relay if that trust must stay with you, or pair over
+LAN/Tailscale with `reind pair --direct`.
+
+A pairing still works and still sets the device's scopes on that computer. On
+a relay older than account links, every relay-provisioned device is pending
+until it is confirmed in Settings → Devices on the host: a code claimed on the
+phone must match the short code the host shows, and rejecting it revokes the
+key. Apply migration `0005_pairing_scopes.sql` by upgrading the relay: existing
+device links keep every scope.
 
 `login` stores connect credentials in the OS keychain, or in an
 encrypted `connect-credentials.json` on headless hosts, and registers the

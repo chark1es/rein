@@ -93,15 +93,15 @@
       "inUse": "使用中",
       "notPaired": "未与这部手机配对",
       "pairFirstTitle": "请先与 {{name}} 配对",
-      "pairFirstBody": "在 {{name}} 上运行 <code>{{command}}</code>，然后扫描它显示的二维码或输入它显示的代码。你核对代码后，{{name}} 会批准这部手机。",
+      "pairFirstBody": "在 {{name}} 上打开 rein 应用，前往 {{path}}，然后扫描它显示的二维码或输入它显示的代码。你核对代码后，{{name}} 会批准这部手机。没有应用时，请在 {{name}} 上运行 <code>{{command}}</code>。",
       "pairFirstClose": "关闭",
       "pairFirstScan": "扫描二维码",
       "pairFirstType": "输入代码",
       "unconfirmedTitle": "无法确认 {{name}}",
-      "unconfirmedBody": "rein-connect 没有返回这部手机是否已与 {{name}} 配对。请重试，或现在配对：在 {{name}} 上运行 <code>{{command}}</code>，然后扫描它显示的二维码或输入它显示的代码。",
+      "unconfirmedBody": "rein-connect 没有返回这部手机是否已与 {{name}} 配对。请重试，或现在配对：在 {{name}} 上打开 rein 应用，前往 {{path}}，然后扫描它显示的二维码或输入它显示的代码。没有应用时，请在那里运行 <code>{{command}}</code>。",
       "codeNotCompared": "尚未核对代码",
       "pairAgainTitle": "请先与 {{name}} 核对代码",
-      "pairAgainBody": "这部手机已与 {{name}} 关联，但从未在此核对过 {{name}} 的代码，或者 {{name}} 之后换了新密钥。在 {{name}} 上运行 <code>{{command}}</code>，然后扫描它显示的二维码或输入它显示的代码，并核对代码。",
+      "pairAgainBody": "这部手机已与 {{name}} 关联，但从未在此核对过 {{name}} 的代码，或者 {{name}} 之后换了新密钥。在 {{name}} 上打开 rein 应用，前往 {{path}}，然后扫描它显示的二维码或输入它显示的代码，并核对代码。没有应用时，请在那里运行 <code>{{command}}</code>。",
       "pickAs": "已用 {{account}} 登录。点按这部手机要使用的电脑。"
     },
     "resume": {

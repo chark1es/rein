@@ -500,7 +500,7 @@
     "remoteAccess": "远程访问",
     "remoteAccessHint": "登录 rein-connect 以访问此网络之外的机器，或继续使用本地守护进程。",
     "machines": "机器",
-    "noMachines": "还没有机器登录到此中继。请在主机上运行 <code>{{command}}</code>。",
+    "noMachines": "这个账号下还没有电脑登录。在电脑上用这个账号登录 rein 桌面应用，它就会出现在这里。也可以在电脑上运行 <code>{{command}}</code>。",
     "noHosts": "无主机",
     "reachable": "可访问",
     "online": "在线",
@@ -563,6 +563,27 @@
         "restarting": "rein-connect 正在重启。",
         "refresh_failed": "无法续期此电脑的登录。",
         "unknown": "上次连接 rein-connect 的尝试失败了。"
+      },
+      "notReachable": "你的其他设备还无法连接这台电脑。",
+      "commandHint": "也可以在这台电脑上运行 <code>{{command}}</code>。",
+      "commandHintNoUrl": "也可以在这台电脑上带上你的 rein-connect 地址运行 <code>reind login --connect</code>。",
+      "making": "正在让其他设备可以连接这台电脑…",
+      "reachable": "你的其他设备可以连接这台电脑。",
+      "reachableAccount": "登录此账号的设备都可以连接这台电脑。",
+      "makeReachable": "让这台电脑可被连接",
+      "useThisAccount": "改用此账号",
+      "signInHere": "让这台电脑登录到这里",
+      "pairPhone": "配对手机",
+      "elsewhereAccount": "这台电脑登录的是另一个账号，你的其他设备无法连接它。",
+      "elsewhereRelay": "这台电脑登录的是 {{host}}，你的其他设备无法连接它。",
+      "failed": {
+        "unreachable": "无法连接 rein-connect。",
+        "expired": "登录在完成前已过期。",
+        "denied": "rein-connect 拒绝了这台电脑的登录。",
+        "revoked": "这台电脑已从你的账号中移除。重试即可重新添加。",
+        "refused": "rein-connect 没有接受这台电脑的登录。",
+        "timeout": "这台电脑没有完成登录。",
+        "noProvider": "此 rein-connect 没有电脑可用的登录方式。"
       }
     }
   },
@@ -621,7 +642,8 @@
       "direct": "{{name}} 将无法再连接到这台电脑。需重新配对才能使用。",
       "revoke": "{{name}} 将失去对你账户的访问权限，直到再次登录。",
       "disconnect": "{{name}} 将离开你的账户。在它再次登录之前，其对话不会显示在这里。",
-      "signOut": "在你再次登录之前，此设备将无法连接你的主机。"
+      "signOut": "在你再次登录之前，此设备将无法连接你的主机。",
+      "signOutDesktop": "在你再次登录之前，此应用将无法连接你的主机。其他设备仍可连接这台电脑。"
     },
     "signOut": "退出登录",
     "scopes": {

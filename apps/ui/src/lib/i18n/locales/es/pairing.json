@@ -95,15 +95,15 @@
       "inUse": "En uso",
       "notPaired": "Sin vincular con este teléfono",
       "pairFirstTitle": "Primero vincula {{name}}",
-      "pairFirstBody": "En {{name}}, ejecuta <code>{{command}}</code> y escanea el código QR o escribe el código que muestra. {{name}} aprueba este teléfono cuando compares un código.",
+      "pairFirstBody": "En {{name}}, abre la app de rein y ve a {{path}}; luego escanea el código QR o escribe el código que muestra. {{name}} aprueba este teléfono cuando compares un código. Sin la app, ejecuta <code>{{command}}</code> en {{name}}.",
       "pairFirstClose": "Cerrar",
       "pairFirstScan": "Escanear código QR",
       "pairFirstType": "Escribir código",
       "unconfirmedTitle": "No se pudo comprobar {{name}}",
-      "unconfirmedBody": "rein-connect no indicó si este teléfono está vinculado con {{name}}. Vuelve a intentarlo o vincúlalo ahora: en {{name}}, ejecuta <code>{{command}}</code> y escanea el código QR o escribe el código que muestra.",
+      "unconfirmedBody": "rein-connect no indicó si este teléfono está vinculado con {{name}}. Vuelve a intentarlo o vincúlalo ahora: en {{name}}, abre la app de rein y ve a {{path}}; luego escanea el código QR o escribe el código que muestra. Sin la app, ejecuta <code>{{command}}</code> allí.",
       "codeNotCompared": "Código sin comparar",
       "pairAgainTitle": "Primero compara el código con {{name}}",
-      "pairAgainBody": "Este teléfono está vinculado a {{name}}, pero nunca comparó aquí el código de {{name}}, o {{name}} tiene una clave nueva desde entonces. En {{name}}, ejecuta <code>{{command}}</code>, escanea el código QR o escribe el código que muestra y compara el código.",
+      "pairAgainBody": "Este teléfono está vinculado a {{name}}, pero nunca comparó aquí el código de {{name}}, o {{name}} tiene una clave nueva desde entonces. En {{name}}, abre la app de rein y ve a {{path}}; escanea el código QR o escribe el código que muestra y compara el código. Sin la app, ejecuta <code>{{command}}</code> allí.",
       "pickAs": "Sesión iniciada como {{account}}. Toca el ordenador que debe usar este teléfono."
     },
     "resume": {

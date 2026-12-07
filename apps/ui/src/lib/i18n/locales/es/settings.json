@@ -518,7 +518,7 @@
     "remoteAccess": "Acceso remoto",
     "remoteAccessHint": "Inicia sesión en rein-connect para acceder a máquinas fuera de esta red, o sigue trabajando con el daemon local.",
     "machines": "Máquinas",
-    "noMachines": "Ninguna máquina ha iniciado sesión en este relay todavía. Ejecuta <code>{{command}}</code> en un host.",
+    "noMachines": "Todavía no hay ningún equipo con la sesión iniciada en esta cuenta. Inicia sesión con esta cuenta en la app de escritorio de rein de tu equipo y aparecerá aquí. O ejecuta <code>{{command}}</code> en él.",
     "noHosts": "Sin hosts",
     "reachable": "Accesible",
     "online": "En línea",
@@ -581,6 +581,27 @@
         "restarting": "rein-connect se está reiniciando.",
         "refresh_failed": "No se pudo renovar la sesión de este ordenador.",
         "unknown": "El último intento de llegar a rein-connect falló."
+      },
+      "notReachable": "Tus otros dispositivos todavía no pueden llegar a este equipo.",
+      "commandHint": "O ejecuta <code>{{command}}</code> en este equipo.",
+      "commandHintNoUrl": "O ejecuta <code>reind login --connect</code> con la dirección de tu rein-connect en este equipo.",
+      "making": "Haciendo que este equipo sea accesible…",
+      "reachable": "Accesible desde tus otros dispositivos.",
+      "reachableAccount": "Tus dispositivos con sesión en esta cuenta pueden acceder a él.",
+      "makeReachable": "Hacer accesible este equipo",
+      "useThisAccount": "Usar esta cuenta",
+      "signInHere": "Iniciar sesión aquí con este equipo",
+      "pairPhone": "Vincular un teléfono",
+      "elsewhereAccount": "Este equipo tiene la sesión iniciada en otra cuenta, así que tus otros dispositivos no pueden llegar a él.",
+      "elsewhereRelay": "Este equipo tiene la sesión iniciada en {{host}}, así que tus otros dispositivos no pueden llegar a él.",
+      "failed": {
+        "unreachable": "No se pudo contactar con rein-connect.",
+        "expired": "El inicio de sesión caducó antes de terminar.",
+        "denied": "rein-connect rechazó el inicio de sesión de este equipo.",
+        "revoked": "Este equipo se quitó de tu cuenta. Vuelve a intentarlo para añadirlo de nuevo.",
+        "refused": "rein-connect no aceptó el inicio de sesión de este equipo.",
+        "timeout": "Este equipo no terminó de iniciar sesión.",
+        "noProvider": "Este rein-connect no tiene un inicio de sesión que pueda usar un equipo."
       }
     }
   },
@@ -639,7 +660,8 @@
       "direct": "{{name}} ya no podrá conectarse a este equipo. Vuelve a emparejarlo para usarlo.",
       "revoke": "{{name}} pierde el acceso a tu cuenta hasta que vuelva a iniciar sesión.",
       "disconnect": "{{name}} sale de tu cuenta. Sus hilos dejan de mostrarse aquí hasta que vuelva a iniciar sesión.",
-      "signOut": "Este dispositivo deja de llegar a tus hosts hasta que vuelvas a iniciar sesión."
+      "signOut": "Este dispositivo deja de llegar a tus hosts hasta que vuelvas a iniciar sesión.",
+      "signOutDesktop": "Esta app deja de llegar a tus hosts hasta que vuelvas a iniciar sesión. Este equipo sigue accesible desde tus otros dispositivos."
     },
     "signOut": "Cerrar sesión",
     "scopes": {

@@ -170,10 +170,7 @@ pub async fn claim(
         None => None,
     };
     if let Some(key) = noise_key {
-        state
-            .store
-            .set_device_noise_key(authed.device.id, &key)
-            .await?;
+        record_noise_key(state, authed, &key).await?;
     }
 
     let (pairing, machine) = state
@@ -225,10 +222,7 @@ pub async fn claim_by_code(
                 "noise_static_public_key is not base64",
             )
         })?;
-        state
-            .store
-            .set_device_noise_key(authed.device.id, &key)
-            .await?;
+        record_noise_key(state, authed, &key).await?;
     }
     let (pairing, machine) = state
         .store
@@ -242,6 +236,18 @@ pub async fn claim_by_code(
         machine,
     )
     .await
+}
+
+/// Records the claimant's Noise key, then reconciles its account's links
+/// (ADR-097), so a key registered (or replaced) at claim time reaches every
+/// computer that admits account devices, not only the one being claimed.
+async fn record_noise_key(state: &AppState, authed: &Authed, key: &[u8]) -> Result<()> {
+    state
+        .store
+        .set_device_noise_key(authed.device.id, key)
+        .await?;
+    state.store.reconcile_account_links(authed.user.id).await?;
+    Ok(())
 }
 
 /// Shared tail of both claims: name the device, audit and tell the daemon.
@@ -260,7 +266,9 @@ async fn finish(
             .await?;
     }
 
-    let device = state.store.device(authed.device.id).await?;
+    // A claimed code is a pairing, not an account link (ADR-097): the phone
+    // compares its code with the one the host shows, as before account
+    // links, on old and new phones and computers alike.
     let summary = machine_summary(state, &machine).await?;
     let daemon_noise_public_key = daemon_noise_key(state, &machine).await?;
 
@@ -280,9 +288,16 @@ async fn finish(
         .await
         .ok();
 
-    let mut wire = device.to_wire();
-    wire.scopes = crate::store::parse_scopes(&pairing.scopes);
-    state.relay.notify_paired(machine_id, wire).await;
+    // The daemon learns of the new link the one ordered way (ADR-097): a
+    // list read after the claim committed, under the machine's lock.
+    crate::api::publish_devices(
+        &state.store,
+        &state.relay,
+        machine_id,
+        crate::api::DeviceAudience::Daemon,
+        None,
+    )
+    .await;
 
     Ok(PairingClaimResponse {
         pairing: pairing.to_wire(Utc::now()),
@@ -342,6 +357,7 @@ pub async fn machine_summary(
         daemon_device_id: machine.daemon_device_id.map(|id| id.to_string()),
         hosts: hosts.iter().map(|host| host.to_wire()).collect(),
         addresses: state.store.addresses(machine.id).await?,
+        account_trusted: false,
     })
 }
 

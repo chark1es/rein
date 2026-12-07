@@ -30,8 +30,8 @@ use axum::response::Response;
 use chrono::{DateTime, Utc};
 use futures::{Sink, SinkExt as _, Stream, StreamExt as _};
 use rein_protocol::{
-    ConnectDevice, ConnectErrorBody, PresenceUpdate, RelayFrame, RelayFrameKind, RelayOpen,
-    RelayServerEvent, RelayService,
+    ConnectErrorBody, PresenceUpdate, RelayFrame, RelayFrameKind, RelayOpen, RelayServerEvent,
+    RelayService,
 };
 use serde::Deserialize;
 use tokio::sync::{Notify, RwLock, oneshot, watch};
@@ -324,6 +324,12 @@ pub struct RelayHub {
     /// path for it; nothing here is inferred from how long a peer takes to
     /// answer.
     features: RwLock<HashMap<Uuid, PeerHello>>,
+    /// One lock per machine around reading and sending its daemon a snapshot,
+    /// so an older read can never be sent after a newer one (ADR-097). An
+    /// entry lives only while a guard holds or waits for it.
+    snapshots: SnapshotLocks,
+    /// A test's hold on the next device-list publication.
+    publication_hold: std::sync::Mutex<Option<PublicationHold>>,
     /// Wakes every guest exchange that is waiting for a peer's hello.
     greeted_now: Notify,
     /// Data frames dropped because their target was too slow.
@@ -339,6 +345,51 @@ pub struct RelayHub {
     /// Holds `/relay` upgrades just after they are counted, for tests.
     #[cfg(test)]
     auth_gate: std::sync::Mutex<Option<AuthGate>>,
+}
+
+/// A test's hold on one publication: `reached` fires once it read its list,
+/// `release` lets it send.
+#[doc(hidden)]
+#[derive(Clone, Debug, Default)]
+pub struct PublicationHold {
+    /// Fires when the publication has read its list and is parked.
+    pub reached: Arc<Notify>,
+    /// Lets the parked publication send.
+    pub release: Arc<Notify>,
+}
+
+/// The per-machine snapshot locks; see [`RelayHub::snapshot_guard`].
+type SnapshotLocks = Arc<std::sync::Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>>;
+
+/// One machine's snapshot lock, held. Dropping it releases the lock and,
+/// when nobody else holds or waits for it, forgets the machine, so the map
+/// does not grow with every machine the relay ever served.
+#[derive(Debug)]
+pub struct SnapshotGuard {
+    held: Option<tokio::sync::OwnedMutexGuard<()>>,
+    lock: Arc<tokio::sync::Mutex<()>>,
+    machine_id: Uuid,
+    locks: SnapshotLocks,
+}
+
+impl Drop for SnapshotGuard {
+    fn drop(&mut self) {
+        drop(self.held.take());
+        let mut locks = self
+            .locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // A waiter clones the lock under this same map lock before it waits,
+        // so two references (the map's and this guard's) mean nobody else
+        // holds or wants it.
+        if Arc::strong_count(&self.lock) == 2
+            && locks
+                .get(&self.machine_id)
+                .is_some_and(|entry| Arc::ptr_eq(entry, &self.lock))
+        {
+            locks.remove(&self.machine_id);
+        }
+    }
 }
 
 /// A test's hold on `/relay` upgrades: `reached` fires when one is parked,
@@ -359,6 +410,8 @@ impl Default for RelayHub {
             presence_locks: std::sync::Mutex::default(),
             guests: RwLock::default(),
             features: RwLock::default(),
+            snapshots: SnapshotLocks::default(),
+            publication_hold: std::sync::Mutex::default(),
             greeted_now: Notify::new(),
             dropped: AtomicU64::new(0),
             heartbeats: AtomicU64::new(0),
@@ -709,28 +762,85 @@ impl RelayHub {
         self.peers.read().await.of_device(device_id).count()
     }
 
+    /// Holds `machine_id`'s snapshot lock: read its devices and send them
+    /// while holding it.
+    pub async fn snapshot_guard(&self, machine_id: Uuid) -> SnapshotGuard {
+        let lock = Arc::clone(
+            self.snapshots
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .entry(machine_id)
+                .or_default(),
+        );
+        let held = Arc::clone(&lock).lock_owned().await;
+        SnapshotGuard {
+            held: Some(held),
+            lock,
+            machine_id,
+            locks: Arc::clone(&self.snapshots),
+        }
+    }
+
+    /// Holds the next device-list publication after it read the list and
+    /// before it sends it, for tests that race a change against it.
+    #[doc(hidden)]
+    pub fn hold_next_publication(&self) -> PublicationHold {
+        let hold = PublicationHold::default();
+        *self
+            .publication_hold
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(hold.clone());
+        hold
+    }
+
+    /// Where a publication parks when a test asked it to.
+    pub(crate) async fn publication_checkpoint(&self) {
+        let hold = self
+            .publication_hold
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(hold) = hold {
+            hold.reached.notify_one();
+            hold.release.notified().await;
+        }
+    }
+
+    /// How many machines have a snapshot lock right now: one per machine
+    /// whose guard is held or awaited, none once they are all released.
+    #[doc(hidden)]
+    pub fn snapshot_locks(&self) -> usize {
+        self.snapshots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+
     /// Records the features a peer announced on its relay hello.
     ///
     /// The hello names the socket that sent it, so a late hello from a socket
     /// that was replaced cannot announce for the live one. Every waiter is
     /// woken, not just one: two guest requests may be waiting on the same
     /// peer.
+    ///
+    /// Returns whether the hello was this device's live socket's.
     pub async fn announce(
         &self,
         device_id: Uuid,
         connection: Uuid,
         hello: rein_protocol::RelayHello,
-    ) {
+    ) -> bool {
         let mut features = self.features.write().await;
         let Some(peer) = features.get_mut(&device_id) else {
-            return;
+            return false;
         };
         if peer.connection != connection {
-            return;
+            return false;
         }
         peer.state = HelloState::Greeted(hello.features);
         drop(features);
         self.greeted_now.notify_waiters();
+        true
     }
 
     /// Whether one connected peer announced a feature.
@@ -1180,44 +1290,13 @@ impl RelayHub {
         }
     }
 
-    /// Tells a daemon that a device was paired with its machine.
-    pub async fn notify_paired(&self, machine_id: Uuid, device: ConnectDevice) {
-        let target = self.daemon_for_machine(machine_id).await;
-        if let Some(device_id) = target {
-            let _ = self
-                .send(
-                    device_id,
-                    RelayServerEvent::DevicePaired {
-                        machine_id: machine_id.to_string(),
-                        device,
-                    },
-                )
-                .await;
-        }
-    }
-
-    /// Tells every daemon paired with a machine that a device was revoked.
-    pub async fn notify_revoked(&self, machine_id: Uuid, device_id: Uuid) {
-        if let Some(daemon) = self.daemon_for_machine(machine_id).await {
-            let _ = self
-                .send(
-                    daemon,
-                    RelayServerEvent::DeviceRevoked {
-                        machine_id: machine_id.to_string(),
-                        device_id: device_id.to_string(),
-                    },
-                )
-                .await;
-        }
-    }
-
     /// Broadcasts presence for a machine to the owner's devices.
     pub async fn broadcast_presence(&self, user_id: Uuid, update: PresenceUpdate) {
         self.broadcast_user(user_id, RelayServerEvent::Presence { presence: update })
             .await;
     }
 
-    async fn daemon_for_machine(&self, machine_id: Uuid) -> Option<Uuid> {
+    pub async fn daemon_for_machine(&self, machine_id: Uuid) -> Option<Uuid> {
         self.peers
             .read()
             .await
@@ -1966,18 +2045,25 @@ where
                 .set_presence(device.id, user_id, machine_id, true, connected_at)
                 .await;
             if let Some(machine_id) = machine_id {
-                if let Ok(devices) = state.store.paired_device_wires(machine_id).await {
-                    let _ = state
-                        .relay
-                        .send_to(
-                            connection,
-                            RelayServerEvent::Snapshot {
-                                machine_id: machine_id.to_string(),
-                                devices,
-                            },
-                        )
-                        .await;
+                // A build that predates hellos cannot say it admits account
+                // devices (ADR-097); a current one says so in its hello, and
+                // a change sends it a fresh snapshot then.
+                if !announces_hello
+                    && let Err(error) = state
+                        .store
+                        .set_machine_account_links(machine_id, false)
+                        .await
+                {
+                    tracing::warn!(%machine_id, %error, "could not record a daemon's account-link support");
                 }
+                crate::api::publish_devices(
+                    &state.store,
+                    &state.relay,
+                    machine_id,
+                    crate::api::DeviceAudience::Connection(connection),
+                    None,
+                )
+                .await;
                 state
                     .relay
                     .broadcast_presence(
@@ -2459,10 +2545,26 @@ async fn dispatch(
                 return Ok(());
             }
             if let Ok(hello) = serde_json::from_slice::<rein_protocol::RelayHello>(&frame.payload) {
-                state
+                let account_links = hello
+                    .features
+                    .iter()
+                    .any(|feature| feature == rein_protocol::RELAY_FEATURE_ACCOUNT_LINKS);
+                let live = state
                     .relay
                     .announce(authed.device.id, connection, hello)
                     .await;
+                // Kept per machine, so it holds while the daemon is offline. A
+                // change links or unlinks the account's devices and sends the
+                // daemon a fresh snapshot (ADR-097).
+                if live && let Some(machine_id) = authed.device.machine_id {
+                    if let Err(error) = state
+                        .store
+                        .set_machine_account_links(machine_id, account_links)
+                        .await
+                    {
+                        tracing::warn!(%machine_id, %error, "could not record a daemon's account-link support");
+                    }
+                }
             }
             Ok(())
         }
@@ -2498,6 +2600,57 @@ mod tests {
     use crate::push::FcmClient;
     use crate::rate_limit::RateLimiter;
     use crate::store::{DeviceRow, SessionRow, Store, UserRow};
+
+    #[tokio::test]
+    async fn snapshot_locks_are_forgotten_once_released() {
+        let hub = RelayHub::default();
+        for _ in 0..50 {
+            drop(hub.snapshot_guard(Uuid::now_v7()).await);
+        }
+        assert_eq!(hub.snapshot_locks(), 0, "released locks are not kept");
+
+        // A lock that someone still waits for stays, and the waiter gets it.
+        let machine = Uuid::now_v7();
+        let first = hub.snapshot_guard(machine).await;
+        let hub = Arc::new(hub);
+        let waiter = tokio::spawn({
+            let hub = Arc::clone(&hub);
+            async move {
+                let _second = hub.snapshot_guard(machine).await;
+            }
+        });
+        while hub
+            .snapshots
+            .lock()
+            .unwrap()
+            .get(&machine)
+            // The map, the first guard (twice: its lock and its hold) and
+            // the waiter (its lock and the one it is waiting with).
+            .is_none_or(|lock| Arc::strong_count(lock) < 5)
+        {
+            tokio::task::yield_now().await;
+        }
+        drop(first);
+        assert_eq!(hub.snapshot_locks(), 1, "kept while the waiter needs it");
+        waiter.await.expect("the waiter got the lock");
+        assert_eq!(hub.snapshot_locks(), 0, "forgotten after the last release");
+
+        // Many guards for one machine, held one after the other, never leave
+        // more than one entry and none at the end.
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let hub = Arc::clone(&hub);
+            tasks.push(tokio::spawn(async move {
+                let _guard = hub.snapshot_guard(machine).await;
+                tokio::task::yield_now().await;
+                assert!(hub.snapshot_locks() <= 1);
+            }));
+        }
+        for task in tasks {
+            task.await.expect("guard task");
+        }
+        assert_eq!(hub.snapshot_locks(), 0);
+    }
 
     /// An `AppState` whose database is never dialled.
     ///

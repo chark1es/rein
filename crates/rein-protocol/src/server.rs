@@ -278,6 +278,15 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(optional)]
         self_update: Option<crate::SelfUpdate>,
+        /// Whether this connection may ask the daemon to sign this computer
+        /// in to rein-connect (`StartConnectSignIn`, ADR-096): set on the
+        /// local socket of a daemon that answers it, never on a session from
+        /// another device. An older daemon omits it (`false`): it cannot parse
+        /// the request and answers with an error the client cannot match to
+        /// it, so a client checks this before asking.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        connect_sign_in: bool,
     },
     /// Answer to `PrepareHostUpdate`, `CommitHostUpdate` and
     /// `CancelHostUpdate`: accepted, or why not.
@@ -970,6 +979,11 @@ pub enum ResponseBody {
     RelayStatus {
         /// Where the link stands.
         status: crate::RelayLinkStatus,
+    },
+    /// What `StartConnectSignIn` did (ADR-096).
+    ConnectSignIn {
+        /// Started, already signed in, or signed in elsewhere.
+        sign_in: crate::ConnectSignInOutcome,
     },
     /// The daemon's dedicated network listener and what a device would dial.
     NetworkAccess {
@@ -1859,9 +1873,12 @@ mod tests {
                 usage_model_merges,
                 client_message_ids,
                 self_update,
+                connect_sign_in,
                 ..
             } => {
                 assert_eq!(daemon_machine_id, None);
+                // ... and cannot sign this computer in for the desktop.
+                assert!(!connect_sign_in);
                 // ... and cannot be updated from another rein.
                 assert_eq!(self_update, None);
                 assert_eq!(daemon_timezone, "");

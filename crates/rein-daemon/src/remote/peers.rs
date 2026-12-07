@@ -167,6 +167,8 @@ mod tests {
             last_seen: None,
             revoked_at: revoked.then(chrono::Utc::now),
             scopes: Vec::new(),
+            account_trusted: false,
+            link_expires_at: None,
         }
     }
 
@@ -184,6 +186,7 @@ mod tests {
                 .iter()
                 .map(|address| address.to_string())
                 .collect(),
+            account_trusted: false,
         }
     }
 

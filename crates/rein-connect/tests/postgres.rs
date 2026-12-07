@@ -702,6 +702,8 @@ async fn short_code_pairing_grants_exactly_the_chosen_scopes() {
     let machine_id = daemon.device.machine_id.expect("daemon machine");
 
     // An unpaired phone holds `view` alone: it can claim, not mint pairings.
+    // Its computer's daemon never said it admits account devices (ADR-097),
+    // so the account links nothing here.
     assert_eq!(
         state.store.token_scopes(phone.device.id).await.unwrap(),
         vec!["view".to_string()]
@@ -1135,7 +1137,9 @@ async fn machine_list_can_be_limited_to_this_devices_links() {
     assert_ne!(linked[0]["id"], two.device.machine_id.unwrap().to_string());
 
     // A desktop device linked to no machine has no addressable machines; the
-    // unflagged list still shows the account's machines for the picker.
+    // unflagged list still shows the account's machines for the picker. No
+    // daemon here said it admits account devices, so the account links
+    // nothing (ADR-097).
     let (status, linked) = send(
         &state,
         request(
@@ -1148,6 +1152,20 @@ async fn machine_list_can_be_limited_to_this_devices_links() {
     .await;
     assert_eq!(status, StatusCode::OK, "{linked}");
     assert!(linked.as_array().unwrap().is_empty());
+    let (status, all) = send(
+        &state,
+        request(Method::GET, "/v1/machines", Some(&desktop), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{all}");
+    assert_eq!(all.as_array().unwrap().len(), 2);
+    assert!(
+        all.as_array()
+            .unwrap()
+            .iter()
+            .all(|machine| machine.get("account_trusted").is_none()),
+        "{all}"
+    );
 }
 
 fn limits_snapshot(identity: &str, used: f64) -> serde_json::Value {
@@ -5438,4 +5456,1625 @@ async fn a_stopping_relay_closes_sockets_with_1012_and_exits() {
         .expect("the relay exited within its drain")
         .unwrap()
         .unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// A desktop approves its own computer's sign-in (ADR-096)
+// ---------------------------------------------------------------------------
+
+/// A user code in the provider's shape, made fresh for each grant.
+fn fresh_user_code() -> String {
+    let raw: String = random_b64(12)
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .flat_map(char::to_uppercase)
+        .take(8)
+        .collect();
+    format!("{}-{}", &raw[..4], &raw[4..])
+}
+
+/// A pending grant as a daemon's `device/start` leaves it, for a fresh key
+/// (or `proof_key`, when given). Returns the grant id and its code.
+async fn pending_grant(
+    state: &AppState,
+    kind: ConnectDeviceKind,
+    proof_key: Option<Vec<u8>>,
+) -> (Uuid, String) {
+    let proof = proof_key.unwrap_or_else(|| {
+        let seed: [u8; 32] = random_bytes(32).as_slice().try_into().unwrap();
+        SigningKey::from_bytes(&seed)
+            .verifying_key()
+            .as_bytes()
+            .to_vec()
+    });
+    let user_code = fresh_user_code();
+    let device_code = random_b64(16);
+    let machine_name = format!("desk-{}", &Uuid::now_v7().simple().to_string()[..8]);
+    let grant = state
+        .store
+        .create_device_grant(rein_connect::store::NewDeviceGrant {
+            provider_id: "test",
+            device_code: &device_code,
+            user_code: &user_code,
+            verification_uri: "https://idp.test/device",
+            verification_uri_complete: None,
+            interval_secs: 5,
+            expires_in: 600,
+            device: &rein_connect::store::NewDevice {
+                kind,
+                name: machine_name.clone(),
+                proof_public_key: proof,
+                noise_static_public_key: Some(random_bytes(32)),
+                platform: Some("windows".to_string()),
+                machine_name: Some(machine_name),
+            },
+        })
+        .await
+        .unwrap();
+    (grant.id, user_code)
+}
+
+fn approve(actor: &Actor, grant_id: Uuid, user_code: &str) -> Request<Body> {
+    request(
+        Method::POST,
+        "/v1/auth/device/approve",
+        Some(actor),
+        Some(serde_json::json!({"grant_id": grant_id.to_string(), "user_code": user_code})),
+    )
+}
+
+fn grant_poll(grant_id: Uuid) -> Request<Body> {
+    request(
+        Method::POST,
+        "/v1/auth/device/poll",
+        None,
+        Some(serde_json::json!({"grant_id": grant_id.to_string()})),
+    )
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_desktop_approves_its_computers_grant_and_the_daemon_collects_tokens() {
+    let state = test_state().await;
+    let desktop = actor(&state, ConnectDeviceKind::Desktop, None).await;
+    let (grant_id, user_code) = pending_grant(&state, ConnectDeviceKind::Daemon, None).await;
+
+    // The code is compared without regard to case or the dash.
+    let typed = user_code.to_lowercase().replace('-', "");
+    let (status, body) = send(&state, approve(&desktop, grant_id, &typed)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["device"]["kind"], "daemon", "{body}");
+    let device_id = body["device"]["id"].as_str().unwrap().to_owned();
+    let machine_id = body["device"]["machine_id"]
+        .as_str()
+        .expect("the daemon has a machine")
+        .to_owned();
+
+    // The daemon's ordinary poll collects tokens, as after a provider
+    // approval, for the desktop's account.
+    let (status, first) = send(&state, grant_poll(grant_id)).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["status"], "approved", "{first}");
+    assert_eq!(first["user"]["id"], desktop.user.id.to_string(), "{first}");
+    assert_eq!(first["device"]["id"], device_id, "{first}");
+    assert_eq!(first["device"]["kind"], "daemon", "{first}");
+    assert!(
+        first["tokens"]["access_token"].as_str().is_some(),
+        "{first}"
+    );
+
+    // A repeated poll is idempotent: the same session, not a second one.
+    let (status, again) = send(&state, grant_poll(grant_id)).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again["status"], "approved", "{again}");
+    assert_eq!(
+        again["tokens"]["refresh_token"],
+        first["tokens"]["refresh_token"]
+    );
+    let sessions: i64 = sqlx::query_scalar("SELECT count(*) FROM sessions WHERE device_id = $1")
+        .bind(Uuid::parse_str(&device_id).unwrap())
+        .fetch_one(state.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(sessions, 1);
+
+    // The machine belongs to the desktop's account and is listed there.
+    let machine = state
+        .store
+        .machine(Uuid::parse_str(&machine_id).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(machine.user_id, desktop.user.id);
+    let (status, machines) = send(
+        &state,
+        request(Method::GET, "/v1/machines", Some(&desktop), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{machines}");
+    assert!(
+        machines
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|machine| machine["id"] == machine_id),
+        "{machines}"
+    );
+
+    // The same account approving again (a retried request) gets the same
+    // device back and registers nothing new.
+    let (status, body) = send(&state, approve(&desktop, grant_id, &user_code)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["device"]["id"], device_id, "{body}");
+
+    // A provider approval that arrives afterwards changes nothing: the grant
+    // keeps the first approval.
+    let raced = state
+        .store
+        .approve_device_grant(
+            grant_id,
+            desktop.user.id,
+            desktop.device.id,
+            Uuid::now_v7(),
+            b"never stored",
+        )
+        .await
+        .unwrap();
+    assert!(!raced);
+
+    let audited: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action = 'auth.device_approved'
+         AND actor_device_id = $1 AND target_id = $2",
+    )
+    .bind(desktop.device.id)
+    .bind(&device_id)
+    .fetch_one(state.store.pool())
+    .await
+    .unwrap();
+    assert!(audited >= 1);
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn approving_a_grant_refuses_every_case_it_must() {
+    let state = test_state().await;
+    let desktop = actor(&state, ConnectDeviceKind::Desktop, None).await;
+
+    // A wrong code, and a grant that does not exist.
+    let (grant_id, user_code) = pending_grant(&state, ConnectDeviceKind::Daemon, None).await;
+    let (status, body) = send(&state, approve(&desktop, grant_id, &fresh_user_code())).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "grant_code_mismatch", "{body}");
+    let (status, body) = send(&state, approve(&desktop, Uuid::now_v7(), &user_code)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["code"], "grant_not_found", "{body}");
+
+    // Only a desktop may approve: not a phone, not a daemon.
+    let phone = actor(&state, ConnectDeviceKind::Mobile, None).await;
+    let (status, body) = send(&state, approve(&phone, grant_id, &user_code)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "desktop_required", "{body}");
+    let daemon = actor(&state, ConnectDeviceKind::Daemon, Some("other")).await;
+    let (status, body) = send(&state, approve(&daemon, grant_id, &user_code)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "desktop_required", "{body}");
+
+    // Only a computer's grant: a viewer's sign-in is never approved this way.
+    let (viewer_grant, viewer_code) = pending_grant(&state, ConnectDeviceKind::Desktop, None).await;
+    let (status, body) = send(&state, approve(&desktop, viewer_grant, &viewer_code)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "grant_not_daemon", "{body}");
+
+    // An expired grant.
+    let (expired, expired_code) = pending_grant(&state, ConnectDeviceKind::Daemon, None).await;
+    sqlx::query(
+        "UPDATE device_authorizations SET expires_at = now() - interval '1 second' WHERE id = $1",
+    )
+    .bind(expired)
+    .execute(state.store.pool())
+    .await
+    .unwrap();
+    let (status, body) = send(&state, approve(&desktop, expired, &expired_code)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "grant_expired", "{body}");
+
+    // A grant another account already approved.
+    let (status, body) = send(&state, approve(&desktop, grant_id, &user_code)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let stranger = actor(&state, ConnectDeviceKind::Desktop, None).await;
+    let (status, body) = send(&state, approve(&stranger, grant_id, &user_code)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "grant_already_approved", "{body}");
+    assert!(
+        !body.to_string().contains(&desktop.user.id.to_string()),
+        "the refusal must not name the other account: {body}"
+    );
+
+    // A key whose device was revoked is never registered again.
+    let revoked = actor(&state, ConnectDeviceKind::Daemon, Some("revoked")).await;
+    state
+        .store
+        .revoke_device(revoked.user.id, revoked.device.id)
+        .await
+        .unwrap();
+    let (grant, code) = pending_grant(
+        &state,
+        ConnectDeviceKind::Daemon,
+        Some(revoked.device.proof_public_key.clone()),
+    )
+    .await;
+    let (status, body) = send(&state, approve(&desktop, grant, &code)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "device_revoked", "{body}");
+    let (status, body) = send(&state, grant_poll(grant)).await;
+    assert_ne!(body["status"], "approved", "{status} {body}");
+
+    // Refusals are audited against the caller.
+    let refused: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action = 'auth.device_approve_refused'
+         AND actor_device_id = $1",
+    )
+    .bind(desktop.device.id)
+    .fetch_one(state.store.pool())
+    .await
+    .unwrap();
+    assert!(refused >= 4, "{refused}");
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn approving_grants_is_rate_limited_per_account() {
+    let state = test_state_with(|config| config.rate_limits.auth_per_minute = 2).await;
+    let desktop = actor(&state, ConnectDeviceKind::Desktop, None).await;
+    let (grant_id, _) = pending_grant(&state, ConnectDeviceKind::Daemon, None).await;
+    for _ in 0..2 {
+        let (status, body) = send(&state, approve(&desktop, grant_id, &fresh_user_code())).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    }
+    let (status, body) = send(&state, approve(&desktop, grant_id, &fresh_user_code())).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+}
+
+/// A provider token endpoint that says it has received a poll, then holds
+/// its answer until the test lets it go.
+struct HeldTokenAnswer {
+    arrived: std::sync::Mutex<std::sync::mpsc::Sender<()>>,
+    release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    answer: serde_json::Value,
+}
+
+impl wiremock::Respond for HeldTokenAnswer {
+    fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+        // wiremock serves from its own thread, so holding here blocks only
+        // the mock provider.
+        let _ = self.arrived.lock().unwrap().send(());
+        let _ = self
+            .release
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(30));
+        ResponseTemplate::new(400).set_body_json(self.answer.clone())
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_provider_answer_never_overwrites_a_desktop_approval() {
+    for answer in ["access_denied", "expired_token"] {
+        let idp = MockServer::start().await;
+        let issuer = idp.uri();
+        Mock::given(method("GET"))
+            .and(path("/.well-known/openid-configuration"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issuer": issuer,
+                "authorization_endpoint": format!("{issuer}/authorize"),
+                "token_endpoint": format!("{issuer}/token"),
+                "jwks_uri": format!("{issuer}/jwks"),
+                "response_types_supported": ["code"],
+                "subject_types_supported": ["public"],
+                "id_token_signing_alg_values_supported": ["RS256"],
+            })))
+            .mount(&idp)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/jwks"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"keys": []})))
+            .mount(&idp)
+            .await;
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(HeldTokenAnswer {
+                arrived: std::sync::Mutex::new(arrived_tx),
+                release: std::sync::Mutex::new(release_rx),
+                answer: serde_json::json!({"error": answer}),
+            })
+            .mount(&idp)
+            .await;
+        let state = test_state_with(|config| {
+            config.providers.push(rein_connect::config::ProviderConfig {
+                id: "test".to_string(),
+                display_name: "Test".to_string(),
+                issuer: issuer.clone(),
+                client_id: "rein-test".to_string(),
+                client_secret: None,
+                scopes: vec!["openid".to_string()],
+                redirect_uris: vec!["rein://callback".to_string()],
+                device_grant: true,
+            });
+        })
+        .await;
+        let desktop = actor(&state, ConnectDeviceKind::Desktop, None).await;
+        let (grant_id, user_code) = pending_grant(&state, ConnectDeviceKind::Daemon, None).await;
+
+        // The daemon's poll reads the grant while it is pending and asks the
+        // provider; the desktop approves while the provider's answer is out.
+        let poll = tokio::spawn({
+            let state = state.clone();
+            async move { send(&state, grant_poll(grant_id)).await }
+        });
+        tokio::task::spawn_blocking(move || arrived_rx.recv_timeout(Duration::from_secs(30)))
+            .await
+            .unwrap()
+            .expect("the poll reached the provider");
+        let (status, body) = send(&state, approve(&desktop, grant_id, &user_code)).await;
+        assert_eq!(status, StatusCode::OK, "{answer}: {body}");
+        release_tx.send(()).unwrap();
+
+        // The provider's answer lost: the poll hands out the approval.
+        let (status, polled) = poll.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{answer}: {polled}");
+        assert_eq!(polled["status"], "approved", "{answer}: {polled}");
+        assert_eq!(
+            polled["user"]["id"],
+            desktop.user.id.to_string(),
+            "{answer}: {polled}"
+        );
+        assert!(polled["tokens"]["access_token"].as_str().is_some());
+        let grant = state.store.device_grant(grant_id).await.unwrap();
+        assert_eq!(grant.status, "approved", "{answer}");
+
+        // And the store refuses the transition outright.
+        assert!(
+            !state
+                .store
+                .end_pending_device_grant(grant_id, "denied")
+                .await
+                .unwrap()
+        );
+        let (status, again) = send(&state, grant_poll(grant_id)).await;
+        assert_eq!(status, StatusCode::OK, "{again}");
+        assert_eq!(again["status"], "approved", "{again}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn every_refused_approval_is_audited() {
+    let state = test_state().await;
+    let phone = actor(&state, ConnectDeviceKind::Mobile, None).await;
+    let desktop = actor(&state, ConnectDeviceKind::Desktop, None).await;
+    let (grant_id, user_code) = pending_grant(&state, ConnectDeviceKind::Daemon, None).await;
+
+    let refusals = |device_id: Uuid, code: &'static str| {
+        let pool = state.store.pool().clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM audit_log WHERE action = 'auth.device_approve_refused'
+                 AND actor_device_id = $1 AND metadata->>'code' = $2",
+            )
+            .bind(device_id)
+            .bind(code)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+
+    // Not a desktop: refused before the grant is read, and still audited.
+    let (status, body) = send(&state, approve(&phone, grant_id, &user_code)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "desktop_required", "{body}");
+    assert_eq!(refusals(phone.device.id, "desktop_required").await, 1);
+
+    // A malformed grant id.
+    let (status, body) = send(
+        &state,
+        request(
+            Method::POST,
+            "/v1/auth/device/approve",
+            Some(&desktop),
+            Some(serde_json::json!({"grant_id": "not-a-grant", "user_code": user_code})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], "grant_invalid", "{body}");
+    assert_eq!(refusals(desktop.device.id, "grant_invalid").await, 1);
+}
+
+// ---------------------------------------------------------------------------
+// Same-account devices reach the account's computers (ADR-097)
+// ---------------------------------------------------------------------------
+
+/// The link between a machine and a device: its scopes and origin, or `None`.
+async fn link_row(
+    state: &AppState,
+    machine_id: Uuid,
+    device_id: Uuid,
+) -> Option<(Vec<String>, String)> {
+    sqlx::query_as(
+        "SELECT scopes, origin FROM machine_devices WHERE machine_id = $1 AND device_id = $2",
+    )
+    .bind(machine_id)
+    .bind(device_id)
+    .fetch_optional(state.store.pool())
+    .await
+    .unwrap()
+}
+
+fn default_scopes() -> Vec<String> {
+    ["view", "approve", "terminal", "files"]
+        .map(ToOwned::to_owned)
+        .to_vec()
+}
+
+fn account_link() -> Option<(Vec<String>, String)> {
+    Some((default_scopes(), "account".to_string()))
+}
+
+/// Signs an existing device in again with its own keys, as a second login
+/// from the same install does: the login, then a new session.
+async fn sign_in_again(state: &AppState, device: &Actor, subject: &str) {
+    let (user, device) = state
+        .store
+        .complete_login(
+            "test",
+            "https://idp.test",
+            subject,
+            Some(&format!("{subject}@example.test")),
+            true,
+            Some("Integration Tester"),
+            None,
+            serde_json::json!({"sub": subject}),
+            rein_connect::store::NewDevice {
+                kind: ConnectDeviceKind::parse(&device.device.kind).unwrap(),
+                name: device.device.name.clone(),
+                proof_public_key: device.device.proof_public_key.clone(),
+                noise_static_public_key: device.device.noise_static_public_key.clone(),
+                platform: device.device.platform.clone(),
+                machine_name: None,
+            },
+        )
+        .await
+        .expect("sign in again");
+    state
+        .store
+        .issue_session(
+            &state.keystore,
+            &state.config,
+            user.id,
+            device.id,
+            None,
+            None,
+        )
+        .await
+        .expect("issue session");
+}
+
+/// What a current daemon's relay hello says for its machine: it admits
+/// devices the account vouches for.
+async fn vouch(state: &AppState, daemon: &Actor) -> Uuid {
+    let machine_id = daemon.device.machine_id.expect("daemon machine");
+    state
+        .store
+        .set_machine_account_links(machine_id, true)
+        .await
+        .unwrap();
+    machine_id
+}
+
+type RelaySocket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// A daemon's relay socket that promises a hello and sends one naming
+/// `features`, as a current daemon does.
+async fn greeting_socket(base: &str, daemon: &Actor, features: &[&str]) -> RelaySocket {
+    let timestamp = Utc::now().timestamp();
+    let nonce = random_b64(16);
+    let proof = SigningKey::from_bytes(&daemon.seed)
+        .sign(canonical_proof("GET", "/relay", timestamp, &nonce).as_bytes())
+        .to_bytes();
+    let url = format!(
+        "{base}/relay?access_token={}&proof={}&timestamp={timestamp}&nonce={nonce}&hello=1",
+        daemon.access,
+        b64(&proof),
+    );
+    let (mut socket, _) = tokio_tungstenite::connect_async(url)
+        .await
+        .expect("relay socket");
+    send_frame(
+        &mut socket,
+        &rein_protocol::RelayFrame {
+            conn_id: String::new(),
+            kind: rein_protocol::RelayFrameKind::Hello,
+            payload: serde_json::to_vec(&rein_protocol::RelayHello {
+                features: features.iter().map(|feature| feature.to_string()).collect(),
+            })
+            .unwrap(),
+        },
+    )
+    .await;
+    socket
+}
+
+const CURRENT_DAEMON: &[&str] = &[
+    rein_protocol::RELAY_FEATURE_GUEST_ADMISSION,
+    rein_protocol::RELAY_FEATURE_ACCOUNT_LINKS,
+];
+const OLDER_DAEMON: &[&str] = &[rein_protocol::RELAY_FEATURE_GUEST_ADMISSION];
+
+/// The next snapshot whose devices `want` accepts.
+async fn snapshot_where(
+    socket: &mut RelaySocket,
+    want: impl Fn(&[rein_protocol::ConnectDevice]) -> bool,
+) -> Vec<rein_protocol::ConnectDevice> {
+    let event = next_event(socket, |event| {
+        matches!(event, rein_protocol::RelayServerEvent::Snapshot { devices, .. } if want(devices))
+    })
+    .await;
+    let rein_protocol::RelayServerEvent::Snapshot { devices, .. } = event else {
+        unreachable!()
+    };
+    devices
+}
+
+fn lists(devices: &[rein_protocol::ConnectDevice], actor: &Actor) -> bool {
+    let id = actor.device.id.to_string();
+    devices.iter().any(|device| device.id == id)
+}
+
+async fn linked_machines(state: &AppState, actor: &Actor) -> Vec<serde_json::Value> {
+    let (status, linked) = send(
+        state,
+        request(Method::GET, "/v1/machines?linked=true", Some(actor), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{linked}");
+    linked.as_array().unwrap().clone()
+}
+
+async fn logout(state: &AppState, actor: &Actor) {
+    let (status, body) = send(
+        state,
+        request(
+            Method::POST,
+            "/v1/auth/logout",
+            Some(actor),
+            Some(serde_json::json!({})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn signed_in_devices_are_linked_once_their_computer_says_it_admits_them() {
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let phone = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+    let desktop = actor_with_subject(&state, ConnectDeviceKind::Desktop, None, &subject).await;
+    let daemon =
+        actor_with_subject(&state, ConnectDeviceKind::Daemon, Some("late-pc"), &subject).await;
+    let machine_id = daemon.device.machine_id.expect("daemon machine");
+
+    // Enrolled, but its daemon has not said it admits account devices: the
+    // account links nothing and vouches for nothing, as before ADR-097.
+    assert_eq!(link_row(&state, machine_id, phone.device.id).await, None);
+    assert!(linked_machines(&state, &phone).await.is_empty());
+
+    // A current daemon connects and says hello: the account's signed-in
+    // clients are linked with the default scopes, never `admin`, and the
+    // daemon gets them, vouched for, in a fresh snapshot.
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let (base, _server) = serve_relay(&state, async {
+        let _ = stopped.await;
+    })
+    .await;
+    let mut socket = greeting_socket(&base, &daemon, CURRENT_DAEMON).await;
+    let devices = snapshot_where(&mut socket, |devices| devices.len() == 2).await;
+    for device in &devices {
+        assert!(device.account_trusted, "{device:?}");
+        assert!(!device.scopes.contains(&rein_protocol::PairScope::Admin));
+    }
+    for client in [&phone, &desktop] {
+        assert!(lists(&devices, client));
+        assert_eq!(
+            link_row(&state, machine_id, client.device.id).await,
+            account_link()
+        );
+        assert!(
+            state
+                .store
+                .device_may_reach(client.user.id, client.device.id, machine_id)
+                .await
+                .unwrap()
+        );
+    }
+    assert_eq!(link_row(&state, machine_id, daemon.device.id).await, None);
+    let linked = linked_machines(&state, &phone).await;
+    assert_eq!(linked.len(), 1, "{linked:?}");
+    assert_eq!(linked[0]["id"], machine_id.to_string());
+    assert_eq!(linked[0]["account_trusted"], true);
+    // The answer is kept while the computer is offline.
+    drop(socket);
+    assert!(state.store.machine_account_links(machine_id).await.unwrap());
+    let _ = stop.send(());
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_phone_signing_in_later_reaches_the_running_daemon_live() {
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let daemon = actor_with_subject(
+        &state,
+        ConnectDeviceKind::Daemon,
+        Some("early-pc"),
+        &subject,
+    )
+    .await;
+    let machine_id = daemon.device.machine_id.expect("daemon machine");
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let (base, _server) = serve_relay(&state, async {
+        let _ = stopped.await;
+    })
+    .await;
+    let mut socket = greeting_socket(&base, &daemon, CURRENT_DAEMON).await;
+    next_event(&mut socket, is_snapshot).await;
+    synced(&mut socket).await;
+    account_links_recorded(&state, machine_id).await;
+
+    // The phone signs in after the computer enrolled (the reported case):
+    // the daemon is sent it within moments, with no restart.
+    let phone = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+    let devices = snapshot_where(&mut socket, |devices| lists(devices, &phone)).await;
+    let phone_id = phone.device.id.to_string();
+    let device = devices.iter().find(|device| device.id == phone_id).unwrap();
+    assert!(device.account_trusted);
+    assert_eq!(device.scopes, rein_protocol::PairScope::DEFAULT.to_vec());
+    assert!(device.noise_static_public_key.is_some());
+    assert_eq!(
+        link_row(&state, machine_id, phone.device.id).await,
+        account_link()
+    );
+
+    // Signing out drops the account link and the daemon's copy of it.
+    logout(&state, &phone).await;
+    assert_eq!(link_row(&state, machine_id, phone.device.id).await, None);
+    snapshot_where(&mut socket, |devices| !lists(devices, &phone)).await;
+
+    // Signing in again links it again.
+    sign_in_again(&state, &phone, &subject).await;
+    snapshot_where(&mut socket, |devices| lists(devices, &phone)).await;
+    assert_eq!(
+        link_row(&state, machine_id, phone.device.id).await,
+        account_link()
+    );
+    let _ = stop.send(());
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn an_older_daemon_keeps_the_pairing_and_its_code_comparison() {
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let daemon =
+        actor_with_subject(&state, ConnectDeviceKind::Daemon, Some("old-pc"), &subject).await;
+    let machine_id = daemon.device.machine_id.unwrap();
+    let phone = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let (base, _server) = serve_relay(&state, async {
+        let _ = stopped.await;
+    })
+    .await;
+
+    // A daemon from before ADR-097 says hello without the feature.
+    let mut socket = greeting_socket(&base, &daemon, OLDER_DAEMON).await;
+    next_event(&mut socket, is_snapshot).await;
+    synced(&mut socket).await;
+    assert!(!state.store.machine_account_links(machine_id).await.unwrap());
+    assert_eq!(link_row(&state, machine_id, phone.device.id).await, None);
+    assert!(
+        !state
+            .store
+            .device_may_reach(phone.user.id, phone.device.id, machine_id)
+            .await
+            .unwrap()
+    );
+    let (status, all) = send(
+        &state,
+        request(Method::GET, "/v1/machines", Some(&phone), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{all}");
+    assert!(all[0].get("account_trusted").is_none(), "{all}");
+
+    // A code claimed for it is not vouched for: the phone shows its code
+    // check and the daemon waits for the host to confirm, as on origin.
+    let (status, created) = send(
+        &state,
+        request(
+            Method::POST,
+            "/v1/pairings",
+            Some(&daemon),
+            Some(serde_json::json!({"machine_id": machine_id.to_string()})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let (status, claimed) = send(
+        &state,
+        request(
+            Method::POST,
+            "/v1/pairings/claim-code",
+            Some(&phone),
+            Some(claim_code_body(
+                created["short_code"].as_str().unwrap(),
+                &phone,
+            )),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{claimed}");
+    assert!(
+        claimed["machine"].get("account_trusted").is_none(),
+        "{claimed}"
+    );
+    let phone_id = phone.device.id.to_string();
+    let devices = snapshot_where(&mut socket, |devices| lists(devices, &phone)).await;
+    let device = devices.iter().find(|device| device.id == phone_id).unwrap();
+    assert!(!device.account_trusted);
+    drop(socket);
+
+    // Upgraded: the same computer says hello with the feature. Its pairing
+    // link stays a pairing, and a pairing is never vouched for: its code
+    // was compared on both screens.
+    let mut socket = greeting_socket(&base, &daemon, CURRENT_DAEMON).await;
+    account_links_recorded(&state, machine_id).await;
+    rein_connect::api::resync_machine(&state.store, &state.relay, machine_id).await;
+    let devices = snapshot_where(&mut socket, |devices| lists(devices, &phone)).await;
+    let device = devices.iter().find(|device| device.id == phone_id).unwrap();
+    assert!(!device.account_trusted, "{device:?}");
+    assert_eq!(
+        link_row(&state, machine_id, phone.device.id)
+            .await
+            .map(|(_, origin)| origin),
+        Some("pairing".to_string())
+    );
+    drop(socket);
+
+    // Downgraded again, to a build that predates hellos: the trust goes with
+    // it, and the account links of a second phone are dropped.
+    let second = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+    assert_eq!(
+        link_row(&state, machine_id, second.device.id).await,
+        account_link()
+    );
+    let mut socket = relay_socket(&base, &daemon).await;
+    let devices = snapshot_where(&mut socket, |_| true).await;
+    assert!(!lists(&devices, &second), "{devices:?}");
+    assert!(devices.iter().all(|device| !device.account_trusted));
+    assert!(!state.store.machine_account_links(machine_id).await.unwrap());
+    assert_eq!(link_row(&state, machine_id, second.device.id).await, None);
+    let _ = stop.send(());
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn account_links_skip_revoked_signed_out_and_other_accounts_devices() {
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let revoked = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+    let signed_out = actor_with_subject(&state, ConnectDeviceKind::Web, None, &subject).await;
+    let stranger = actor(&state, ConnectDeviceKind::Mobile, None).await;
+    let owner = actor_with_subject(&state, ConnectDeviceKind::Desktop, None, &subject).await;
+
+    let (status, body) = send(
+        &state,
+        request(
+            Method::DELETE,
+            &format!("/v1/devices/{}", revoked.device.id),
+            Some(&owner),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    // A signed-out device: its session was revoked, the device was not.
+    sqlx::query("UPDATE sessions SET revoked_at = now() WHERE device_id = $1")
+        .bind(signed_out.device.id)
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+
+    let daemon =
+        actor_with_subject(&state, ConnectDeviceKind::Daemon, Some("guarded"), &subject).await;
+    let machine_id = vouch(&state, &daemon).await;
+    assert_eq!(link_row(&state, machine_id, revoked.device.id).await, None);
+    assert_eq!(
+        link_row(&state, machine_id, signed_out.device.id).await,
+        None
+    );
+    assert_eq!(link_row(&state, machine_id, stranger.device.id).await, None);
+    assert_eq!(
+        link_row(&state, machine_id, owner.device.id).await,
+        account_link()
+    );
+
+    // A second account never reaches the machine, signed in or not.
+    assert!(
+        !state
+            .store
+            .device_may_reach(stranger.user.id, stranger.device.id, machine_id)
+            .await
+            .unwrap()
+    );
+    assert!(linked_machines(&state, &stranger).await.is_empty());
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn account_links_never_take_admin_or_touch_a_pairings_scopes() {
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let first =
+        actor_with_subject(&state, ConnectDeviceKind::Daemon, Some("first"), &subject).await;
+    let first_machine = vouch(&state, &first).await;
+    let phone = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+    let desktop = actor_with_subject(&state, ConnectDeviceKind::Desktop, None, &subject).await;
+
+    // The phone's account link carries the default scopes: it can work on
+    // the computer but not mint pairings or revoke devices.
+    assert_eq!(
+        state.store.token_scopes(phone.device.id).await.unwrap(),
+        default_scopes()
+    );
+    let (status, body) = send(
+        &state,
+        request(
+            Method::POST,
+            "/v1/pairings",
+            Some(&phone),
+            Some(serde_json::json!({"machine_id": first_machine.to_string()})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "scope_required");
+
+    // The owner's desktop keeps `admin`: an account link adds, never lowers.
+    assert!(
+        state
+            .store
+            .machine_scopes(first_machine, desktop.device.id)
+            .await
+            .unwrap()
+            .contains(&rein_protocol::PairScope::Admin)
+    );
+
+    // A pairing chosen as view-only takes the link over.
+    let (status, created) = send(
+        &state,
+        request(
+            Method::POST,
+            "/v1/pairings",
+            Some(&first),
+            Some(serde_json::json!({
+                "machine_id": first_machine.to_string(),
+                "scopes": ["view"],
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let code = created["short_code"].as_str().unwrap();
+    let (status, claimed) = send(
+        &state,
+        request(
+            Method::POST,
+            "/v1/pairings/claim-code",
+            Some(&phone),
+            Some(claim_code_body(code, &phone)),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{claimed}");
+    // A claimed code is a pairing: the phone compares the code with the one
+    // the computer shows, so nothing vouches for it.
+    assert!(
+        claimed["machine"].get("account_trusted").is_none(),
+        "{claimed}"
+    );
+    let view_only = (vec!["view".to_string()], "pairing".to_string());
+    assert_eq!(
+        link_row(&state, first_machine, phone.device.id).await,
+        Some(view_only.clone())
+    );
+
+    // Signing in again and enrolling another computer leave it alone; the
+    // new computer gets an ordinary account link once it says hello.
+    sign_in_again(&state, &phone, &subject).await;
+    let second =
+        actor_with_subject(&state, ConnectDeviceKind::Daemon, Some("second"), &subject).await;
+    let second_machine = vouch(&state, &second).await;
+    assert_eq!(
+        link_row(&state, first_machine, phone.device.id).await,
+        Some(view_only)
+    );
+    assert_eq!(
+        link_row(&state, second_machine, phone.device.id).await,
+        account_link()
+    );
+    assert_eq!(
+        state
+            .store
+            .machine_scopes(first_machine, phone.device.id)
+            .await
+            .unwrap(),
+        vec![rein_protocol::PairScope::View]
+    );
+    // The machine list vouches for the account link only.
+    let linked = linked_machines(&state, &phone).await;
+    let trusted = |machine_id: Uuid| {
+        linked
+            .iter()
+            .find(|machine| machine["id"] == machine_id.to_string())
+            .map(|machine| machine.get("account_trusted").is_some())
+    };
+    assert_eq!(trusted(first_machine), Some(false), "{linked:?}");
+    assert_eq!(trusted(second_machine), Some(true), "{linked:?}");
+
+    // Signing out of every session keeps the pairing link and drops only the
+    // account one.
+    sqlx::query("UPDATE sessions SET revoked_at = now() WHERE device_id = $1")
+        .bind(phone.device.id)
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+    state
+        .store
+        .reconcile_account_links(phone.user.id)
+        .await
+        .unwrap();
+    assert!(
+        link_row(&state, first_machine, phone.device.id)
+            .await
+            .is_some()
+    );
+    assert_eq!(
+        link_row(&state, second_machine, phone.device.id).await,
+        None
+    );
+
+    // The owner's desktop can still revoke the phone.
+    let (status, body) = send(
+        &state,
+        request(
+            Method::DELETE,
+            &format!("/v1/devices/{}", phone.device.id),
+            Some(&desktop),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+}
+
+/// Waits, at most 10 s, until the relay has recorded that `machine_id`'s
+/// daemon admits account devices (its hello is handled on the socket task).
+async fn account_links_recorded(state: &AppState, machine_id: Uuid) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !state.store.machine_account_links(machine_id).await.unwrap() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the relay never recorded the daemon's account_links hello");
+}
+
+/// Waits until `count` connections are queued on the account's link lock.
+async fn waiting_on_account_lock(state: &AppState, user_id: Uuid, count: i64) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pg_locks
+             WHERE locktype = 'advisory' AND NOT granted
+             AND objid::bigint = (hashtext('account_links:' || $1)::bigint & 4294967295)",
+        )
+        .bind(user_id.to_string())
+        .fetch_one(state.store.pool())
+        .await
+        .unwrap();
+        if waiting >= count {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "only {waiting} of {count} waited on the account's link lock"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_phone_and_its_computer_arriving_at_once_are_linked() {
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let daemon =
+        actor_with_subject(&state, ConnectDeviceKind::Daemon, Some("racer"), &subject).await;
+    let machine_id = daemon.device.machine_id.unwrap();
+    // The phone's device is registered; its session is what links it.
+    let seed = random_bytes(32);
+    let signing = SigningKey::from_bytes(&seed.as_slice().try_into().unwrap());
+    let (user, phone) = state
+        .store
+        .complete_login(
+            "test",
+            "https://idp.test",
+            &subject,
+            Some(&format!("{subject}@example.test")),
+            true,
+            Some("Integration Tester"),
+            None,
+            serde_json::json!({"sub": subject}),
+            rein_connect::store::NewDevice {
+                kind: ConnectDeviceKind::Mobile,
+                name: "racing phone".to_string(),
+                proof_public_key: signing.verifying_key().as_bytes().to_vec(),
+                noise_static_public_key: Some(random_bytes(32)),
+                platform: Some("android".to_string()),
+                machine_name: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Hold the account's link lock so that the phone's session and the
+    // computer's hello are both in flight at the same moment.
+    let mut holder = state.store.pool().acquire().await.unwrap();
+    sqlx::query("SELECT pg_advisory_lock(hashtext('account_links:' || $1)::bigint)")
+        .bind(user.id.to_string())
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let session = {
+        let state = state.clone();
+        tokio::spawn(async move {
+            state
+                .store
+                .issue_session(
+                    &state.keystore,
+                    &state.config,
+                    user.id,
+                    phone.id,
+                    None,
+                    None,
+                )
+                .await
+                .map(|_| ())
+        })
+    };
+    let hello = {
+        let state = state.clone();
+        tokio::spawn(async move {
+            state
+                .store
+                .set_machine_account_links(machine_id, true)
+                .await
+                .map(|_| ())
+        })
+    };
+    waiting_on_account_lock(&state, user.id, 2).await;
+    sqlx::query("SELECT pg_advisory_unlock(hashtext('account_links:' || $1)::bigint)")
+        .bind(user.id.to_string())
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    session.await.unwrap().unwrap();
+    hello.await.unwrap().unwrap();
+
+    // Whichever committed second saw the first.
+    assert_eq!(link_row(&state, machine_id, phone.id).await, account_link());
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn an_account_link_ends_with_its_devices_last_live_session() {
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let daemon =
+        actor_with_subject(&state, ConnectDeviceKind::Daemon, Some("keeper"), &subject).await;
+    let machine_id = daemon.device.machine_id.unwrap();
+    let expiring = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+    let reused = actor_with_subject(&state, ConnectDeviceKind::Web, None, &subject).await;
+    let paired = actor_with_subject(&state, ConnectDeviceKind::Desktop, None, &subject).await;
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let (base, _server) = serve_relay(&state, async {
+        let _ = stopped.await;
+    })
+    .await;
+    let mut socket = greeting_socket(&base, &daemon, CURRENT_DAEMON).await;
+    snapshot_where(&mut socket, |devices| devices.len() == 3).await;
+    // The desktop is also paired explicitly: that link is the owner's.
+    sqlx::query(
+        "UPDATE machine_devices SET origin = 'pairing', scopes = '{view}'
+         WHERE machine_id = $1 AND device_id = $2",
+    )
+    .bind(machine_id)
+    .bind(paired.device.id)
+    .execute(state.store.pool())
+    .await
+    .unwrap();
+
+    // Every session runs out. Until the sweep, the links are already left
+    // out of what the relay reports and allows.
+    sqlx::query(
+        "UPDATE sessions SET expires_at = now() - interval '1 minute'
+         WHERE device_id = ANY($1)",
+    )
+    .bind(vec![expiring.device.id, paired.device.id])
+    .execute(state.store.pool())
+    .await
+    .unwrap();
+    let reported = state.store.paired_device_wires(machine_id).await.unwrap();
+    assert!(!lists(&reported, &expiring), "{reported:?}");
+    assert!(lists(&reported, &paired), "a pairing outlives its sessions");
+    assert!(
+        !state
+            .store
+            .device_may_reach(expiring.user.id, expiring.device.id, machine_id)
+            .await
+            .unwrap()
+    );
+    // The sweep drops the stale link and tells the daemon.
+    rein_connect::retention::sweep(&state.store, &state.config, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(link_row(&state, machine_id, expiring.device.id).await, None);
+    assert_eq!(
+        link_row(&state, machine_id, paired.device.id).await,
+        Some((vec!["view".to_string()], "pairing".to_string()))
+    );
+    snapshot_where(&mut socket, |devices| {
+        !lists(devices, &expiring) && lists(devices, &reused) && lists(devices, &paired)
+    })
+    .await;
+
+    // Refresh-token reuse revokes the family: its account links go at once.
+    let (status, _) = send(
+        &state,
+        request(
+            Method::POST,
+            "/v1/auth/refresh",
+            None,
+            Some(serde_json::json!({"refresh_token": reused.refresh})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    sqlx::query(
+        "UPDATE sessions SET rotated_at = now() - interval '1 hour' WHERE refresh_hash = $1",
+    )
+    .bind(rein_connect::crypto::hash_refresh_token(&reused.refresh))
+    .execute(state.store.pool())
+    .await
+    .unwrap();
+    let (status, body) = send(
+        &state,
+        request(
+            Method::POST,
+            "/v1/auth/refresh",
+            None,
+            Some(serde_json::json!({"refresh_token": reused.refresh})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["code"], "refresh_reused");
+    assert_eq!(link_row(&state, machine_id, reused.device.id).await, None);
+    snapshot_where(&mut socket, |devices| !lists(devices, &reused)).await;
+
+    // A device without a live session is never linked in the first place.
+    state
+        .store
+        .reconcile_account_links(daemon.user.id)
+        .await
+        .unwrap();
+    assert_eq!(link_row(&state, machine_id, expiring.device.id).await, None);
+    let _ = stop.send(());
+}
+
+// ---------------------------------------------------------------------------
+// One ordered publication path per machine (ADR-097)
+// ---------------------------------------------------------------------------
+
+/// The device events (`Snapshot`, `DevicePaired`, `DeviceRevoked`) the
+/// daemon receives, in order, up to and including the first that `last`
+/// accepts. Waits at most 10 s.
+async fn device_events_until(
+    socket: &mut RelaySocket,
+    last: impl Fn(&rein_protocol::RelayServerEvent) -> bool,
+) -> Vec<rein_protocol::RelayServerEvent> {
+    use rein_protocol::RelayServerEvent;
+    let mut events = Vec::new();
+    loop {
+        let event = next_event(socket, |event| {
+            matches!(
+                event,
+                RelayServerEvent::Snapshot { .. }
+                    | RelayServerEvent::DevicePaired { .. }
+                    | RelayServerEvent::DeviceRevoked { .. }
+            )
+        })
+        .await;
+        let done = last(&event);
+        events.push(event);
+        if done {
+            return events;
+        }
+    }
+}
+
+/// The scopes a device event gives `actor` (a snapshot listing it, or a
+/// `DevicePaired` for it, as older relays sent on a claim), or `None`.
+fn snapshot_scopes(
+    event: &rein_protocol::RelayServerEvent,
+    actor: &Actor,
+) -> Option<Vec<rein_protocol::PairScope>> {
+    use rein_protocol::RelayServerEvent;
+    let id = actor.device.id.to_string();
+    match event {
+        RelayServerEvent::Snapshot { devices, .. } => devices
+            .iter()
+            .find(|device| device.id == id)
+            .map(|device| device.scopes.clone()),
+        RelayServerEvent::DevicePaired { device, .. } if device.id == id => {
+            Some(device.scopes.clone())
+        }
+        _ => None,
+    }
+}
+
+/// Renames `actor` and publishes its machine's list, so the daemon's next
+/// snapshot carrying `name` marks the end of what came before it.
+async fn publish_marker(state: &AppState, machine_id: Uuid, actor: &Actor, name: &str) {
+    state
+        .store
+        .rename_device(actor.user.id, actor.device.id, name)
+        .await
+        .unwrap();
+    rein_connect::api::resync_machine(&state.store, &state.relay, machine_id).await;
+}
+
+fn names(event: &rein_protocol::RelayServerEvent, actor: &Actor, name: &str) -> bool {
+    let id = actor.device.id.to_string();
+    matches!(event, rein_protocol::RelayServerEvent::Snapshot { devices, .. }
+        if devices.iter().any(|device| device.id == id && device.name == name))
+}
+
+/// Waits, at most 10 s, until `check` holds.
+async fn eventually<F, Fut>(what: &str, check: F)
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !check().await {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what} did not happen within 10 s"));
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_list_read_before_a_narrower_pairing_never_arrives_after_it() {
+    use rein_protocol::PairScope;
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let daemon =
+        actor_with_subject(&state, ConnectDeviceKind::Daemon, Some("ordered"), &subject).await;
+    let machine_id = daemon.device.machine_id.expect("daemon machine");
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let (base, _server) = serve_relay(&state, async {
+        let _ = stopped.await;
+    })
+    .await;
+    let mut socket = greeting_socket(&base, &daemon, CURRENT_DAEMON).await;
+    account_links_recorded(&state, machine_id).await;
+    let phone = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+    let wide = PairScope::DEFAULT.to_vec();
+    snapshot_where(&mut socket, |devices| lists(devices, &phone)).await;
+    let (status, created) = send(
+        &state,
+        request(
+            Method::POST,
+            "/v1/pairings",
+            Some(&daemon),
+            Some(serde_json::json!({
+                "machine_id": machine_id.to_string(),
+                "scopes": ["view"],
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+
+    // A publication reads the list (the account link's default scopes) and
+    // is held before it sends it.
+    let hold = state.relay.hold_next_publication();
+    let stale = tokio::spawn({
+        let state = state.clone();
+        async move { rein_connect::api::resync_machine(&state.store, &state.relay, machine_id).await }
+    });
+    tokio::time::timeout(Duration::from_secs(10), hold.reached.notified())
+        .await
+        .expect("a publication read its list");
+
+    // Meanwhile the phone claims a view-only pairing. It commits, then its
+    // own publication waits for the machine.
+    let claim = request(
+        Method::POST,
+        "/v1/pairings/claim-code",
+        Some(&phone),
+        Some(claim_code_body(
+            created["short_code"].as_str().unwrap(),
+            &phone,
+        )),
+    );
+    let claimed = tokio::spawn({
+        let state = state.clone();
+        async move { send(&state, claim).await }
+    });
+    eventually("the claim's commit", || async {
+        link_row(&state, machine_id, phone.device.id)
+            .await
+            .is_some_and(|(_, origin)| origin == "pairing")
+    })
+    .await;
+    hold.release.notify_one();
+    let (status, body) = claimed.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    stale.await.unwrap();
+    publish_marker(&state, machine_id, &phone, "after the claim").await;
+
+    // The held list arrives first, then the narrower one, and nothing older
+    // after it: the daemon ends where the database is.
+    let events =
+        device_events_until(&mut socket, |event| names(event, &phone, "after the claim")).await;
+    let scopes: Vec<_> = events
+        .iter()
+        .filter_map(|event| snapshot_scopes(event, &phone))
+        .collect();
+    let narrowed = scopes
+        .iter()
+        .position(|scopes| scopes == &vec![PairScope::View])
+        .unwrap_or_else(|| panic!("the narrower pairing never arrived: {scopes:?}"));
+    assert!(scopes[..narrowed].contains(&wide), "{scopes:?}");
+    assert!(
+        scopes[narrowed..]
+            .iter()
+            .all(|scopes| scopes == &vec![PairScope::View]),
+        "a list read before the claim arrived after it: {scopes:?}"
+    );
+    // A claimed code is a pairing: the daemon shows its code card for it.
+    let phone_id = phone.device.id.to_string();
+    let Some(rein_protocol::RelayServerEvent::Snapshot { devices, .. }) = events.last() else {
+        panic!("the marker is a snapshot");
+    };
+    let device = devices.iter().find(|device| device.id == phone_id).unwrap();
+    assert!(!device.account_trusted, "{device:?}");
+    let _ = stop.send(());
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_list_read_before_a_revocation_never_arrives_after_it() {
+    use rein_protocol::RelayServerEvent;
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let daemon = actor_with_subject(
+        &state,
+        ConnectDeviceKind::Daemon,
+        Some("revoking"),
+        &subject,
+    )
+    .await;
+    let machine_id = daemon.device.machine_id.expect("daemon machine");
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let (base, _server) = serve_relay(&state, async {
+        let _ = stopped.await;
+    })
+    .await;
+    let mut socket = greeting_socket(&base, &daemon, CURRENT_DAEMON).await;
+    account_links_recorded(&state, machine_id).await;
+    let phone = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+    let witness = actor_with_subject(&state, ConnectDeviceKind::Web, None, &subject).await;
+    snapshot_where(&mut socket, |devices| {
+        lists(devices, &phone) && lists(devices, &witness)
+    })
+    .await;
+
+    // A publication reads the list (the phone still on it) and is held.
+    let hold = state.relay.hold_next_publication();
+    let stale = tokio::spawn({
+        let state = state.clone();
+        async move { rein_connect::api::resync_machine(&state.store, &state.relay, machine_id).await }
+    });
+    tokio::time::timeout(Duration::from_secs(10), hold.reached.notified())
+        .await
+        .expect("a publication read its list");
+
+    // Meanwhile the phone is revoked. The revocation commits, then waits for
+    // the machine to tell its daemon.
+    let revoke = request(
+        Method::DELETE,
+        &format!("/v1/devices/{}", phone.device.id),
+        Some(&phone),
+        None,
+    );
+    let revoked = tokio::spawn({
+        let state = state.clone();
+        async move { send(&state, revoke).await }
+    });
+    eventually("the revocation's commit", || async {
+        sqlx::query_scalar::<_, bool>("SELECT revoked_at IS NOT NULL FROM devices WHERE id = $1")
+            .bind(phone.device.id)
+            .fetch_one(state.store.pool())
+            .await
+            .unwrap()
+    })
+    .await;
+    hold.release.notify_one();
+    let (status, body) = revoked.await.unwrap();
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    stale.await.unwrap();
+    publish_marker(&state, machine_id, &witness, "after the revocation").await;
+
+    // The held list may still name the phone, but only before the
+    // revocation: nothing after it brings the key back.
+    let phone_id = phone.device.id.to_string();
+    let events = device_events_until(&mut socket, |event| {
+        names(event, &witness, "after the revocation")
+    })
+    .await;
+    let revocation = events
+        .iter()
+        .position(|event| {
+            matches!(event, RelayServerEvent::DeviceRevoked { device_id, .. }
+                if *device_id == phone_id)
+        })
+        .unwrap_or_else(|| panic!("the daemon was never told: {events:?}"));
+    assert!(
+        events[..revocation]
+            .iter()
+            .any(|event| snapshot_scopes(event, &phone).is_some()),
+        "the held list was read before the revocation: {events:?}"
+    );
+    assert!(
+        events[revocation..]
+            .iter()
+            .all(|event| snapshot_scopes(event, &phone).is_none()),
+        "a list read before the revocation arrived after it: {events:?}"
+    );
+    let _ = stop.send(());
+}
+
+// ---------------------------------------------------------------------------
+// An account link says when it lapses (ADR-097)
+// ---------------------------------------------------------------------------
+
+/// The latest expiry among a device's live sessions.
+async fn session_expiry(state: &AppState, device_id: Uuid) -> chrono::DateTime<Utc> {
+    sqlx::query_scalar(
+        "SELECT max(expires_at) FROM sessions
+         WHERE device_id = $1 AND revoked_at IS NULL AND expires_at > now()",
+    )
+    .bind(device_id)
+    .fetch_one(state.store.pool())
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn an_account_link_carries_its_sessions_expiry_and_a_rotation_moves_it() {
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let daemon =
+        actor_with_subject(&state, ConnectDeviceKind::Daemon, Some("lapsing"), &subject).await;
+    let machine_id = daemon.device.machine_id.expect("daemon machine");
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let (base, _server) = serve_relay(&state, async {
+        let _ = stopped.await;
+    })
+    .await;
+    let mut socket = greeting_socket(&base, &daemon, CURRENT_DAEMON).await;
+    account_links_recorded(&state, machine_id).await;
+    let phone = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+    let phone_id = phone.device.id.to_string();
+    let listed = |devices: &[rein_protocol::ConnectDevice]| {
+        devices
+            .iter()
+            .find(|device| device.id == phone_id)
+            .and_then(|device| device.link_expires_at)
+    };
+
+    // The phone's session runs out in an hour: the daemon is told so.
+    sqlx::query("UPDATE sessions SET expires_at = now() + interval '1 hour' WHERE device_id = $1")
+        .bind(phone.device.id)
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+    let soon = session_expiry(&state, phone.device.id).await;
+    rein_connect::api::resync_machine(&state.store, &state.relay, machine_id).await;
+    let devices = snapshot_where(&mut socket, |devices| listed(devices) == Some(soon)).await;
+    let device = devices.iter().find(|device| device.id == phone_id).unwrap();
+    assert!(device.account_trusted);
+
+    // A refresh rotates the session to a later expiry; the relay lists the
+    // device again by itself, with the later time.
+    let (status, body) = send(
+        &state,
+        request(
+            Method::POST,
+            "/v1/auth/refresh",
+            None,
+            Some(serde_json::json!({"refresh_token": phone.refresh})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let later = session_expiry(&state, phone.device.id).await;
+    assert!(later > soon + chrono::TimeDelta::days(1), "{soon} {later}");
+    snapshot_where(&mut socket, |devices| listed(devices) == Some(later)).await;
+
+    // A pairing never lapses this way: no expiry on it.
+    let (status, created) = send(
+        &state,
+        request(
+            Method::POST,
+            "/v1/pairings",
+            Some(&daemon),
+            Some(serde_json::json!({"machine_id": machine_id.to_string()})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let (status, claimed) = send(
+        &state,
+        request(
+            Method::POST,
+            "/v1/pairings/claim-code",
+            Some(&phone),
+            Some(claim_code_body(
+                created["short_code"].as_str().unwrap(),
+                &phone,
+            )),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{claimed}");
+    let devices = snapshot_where(&mut socket, |devices| {
+        devices
+            .iter()
+            .any(|device| device.id == phone_id && !device.account_trusted)
+    })
+    .await;
+    assert_eq!(listed(&devices), None);
+    let _ = stop.send(());
 }

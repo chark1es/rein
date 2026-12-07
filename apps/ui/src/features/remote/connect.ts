@@ -16,6 +16,8 @@ import type {
   ConnectMeResponse,
   ConnectPushStatus,
   ConnectUser,
+  DeviceGrantApproveRequest,
+  DeviceGrantApproveResponse,
   DeviceGrantPollResponse,
   DeviceGrantStartResponse,
   DeviceRegistration,
@@ -588,6 +590,17 @@ export class ConnectClient {
       `/v1/machines/${encodeURIComponent(machineId)}/hosts/${encodeURIComponent(hostId)}/enabled`,
       { enabled },
     );
+  }
+
+  /**
+   * Approves this computer's own sign-in with this desktop's session
+   * (ADR-096): the local daemon started a device grant, and this signed-in
+   * desktop vouches for it, so no second browser trip is needed. A relay
+   * older than this endpoint answers 404.
+   */
+  async approveDeviceGrant(grantId: string, userCode: string): Promise<DeviceGrantApproveResponse> {
+    const body: DeviceGrantApproveRequest = { grant_id: grantId, user_code: userCode };
+    return this.authorizedJson<DeviceGrantApproveResponse>("POST", "/v1/auth/device/approve", body);
   }
 
   async devices(): Promise<ConnectDevice[]> {

@@ -5,6 +5,58 @@ All notable changes to rein are recorded here. The format follows
 
 ## Unreleased
 
+### Added
+
+- **Signing in on the desktop also makes this computer reachable.** Your phone could not reach a
+  computer whose desktop app was signed in: the app signed in only itself, and the computer needed
+  `reind login` in a terminal. Now the desktop app signs its own computer in to the same account
+  with no second browser trip: the daemon starts a sign-in and the app approves it with its own
+  session. Settings → Hosts shows "Making this computer reachable…", then "Your devices signed in
+  to this account can reach it."; if it fails, a short reason and **Make this computer reachable**. A computer
+  signed in to another account or rein-connect is never moved without **Use this account** (or
+  **Sign this computer in here** for another rein-connect), and a switch that fails leaves it
+  where it was. A computer removed under Devices is signed in again. Once it is reachable, a
+  **Pair a phone** link opens the pairing code. Signing the app out leaves the computer reachable. Needs a relay with the new
+  `POST /v1/auth/device/approve` endpoint; with an older relay or daemon the app shows the
+  `reind login` command as before (ADR-096).
+
+- **Devices signed in to the same account connect without a code.** As in T3 Connect, a phone,
+  desktop app or browser signed in to your rein-connect account lists that account's computers and
+  connects with a tap: no QR code, typed code or code comparison. It works whichever signs in
+  first, and a phone that signs in later reaches a running computer within seconds. These links
+  can view, approve, use the terminal and files, but not administer the computer; a pairing you
+  made keeps its own permissions. Signing a device out, or its sign-in expiring, drops its links:
+  the computer stops admitting it when its sign-in runs out by its own clock, even if the relay
+  never tells it. Switching the computer to another account, or signing it out, cuts off the old
+  account's devices at once, over the LAN too; phones paired directly keep working. A QR or typed
+  code still shows the code on both screens, including on an older phone.
+  The trade-off: whoever controls your rein-connect account, or the relay, can now reach your
+  computers; pair over
+  LAN/Tailscale (`reind pair --direct`) to keep the relay out of it. Older relays, and computers
+  running an older daemon, keep the code check. Relay operators: migration
+  `0012_account_links.sql` adds the columns; each computer's links appear when its upgraded daemon
+  connects (ADR-097).
+
+### Changed
+
+- The phone's empty "Add a computer" list now says to sign in to the rein desktop app on your
+  computer with the same account, with `reind login` as the alternative.
+- The phone's "Pair with … first" note, now shown only by relays without account links, points at
+  the desktop app's Settings → Hosts & devices → Pair through relay, with `reind pair` for a
+  computer without the app.
+- The desktop's relay row reads "Your devices signed in to this account can reach it." and no
+  longer offers **Pair a phone** when the relay links the account's devices.
+- A daemon that is not signed in to rein-connect says so once in its log, and logs when it first
+  becomes reachable.
+- A phone that holds both a LAN pairing and an account link keeps its open session when one of the
+  two goes, as long as the other still allows everything it was doing.
+
+### Fixed
+
+- A daemon could be sent an older device list after a newer change and widen a phone's permissions
+  again, or let a revoked phone back in until the next list. rein-connect now sends each computer
+  its devices through one ordered path, so the last list it gets is always current (ADR-097).
+
 ## 2.2.0 — 2026-12-07
 
 The phone apps go to the stores. The iPhone app goes to TestFlight and the Android app to a Google

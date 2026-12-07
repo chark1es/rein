@@ -105,7 +105,39 @@ impl DeviceRow {
             last_seen: self.last_seen,
             revoked_at: self.revoked_at,
             scopes: Vec::new(),
+            account_trusted: false,
+            link_expires_at: None,
         }
+    }
+}
+
+/// A device linked to a machine, with its link, as one consistent read.
+#[derive(Clone, Debug, FromRow)]
+struct LinkedDeviceRow {
+    #[sqlx(flatten)]
+    device: DeviceRow,
+    scopes: Vec<String>,
+    origin: String,
+    account_links: bool,
+    /// The latest expiry among the device's live sessions.
+    session_expires_at: Option<DateTime<Utc>>,
+}
+
+impl LinkedDeviceRow {
+    /// Only an account link is vouched for, and only once the daemon said it
+    /// admits such devices (ADR-097). A pairing claimed with a code or QR is
+    /// confirmed on the host by comparing that code, exactly as before
+    /// account links, so both screens show it.
+    fn into_wire(self) -> ConnectDevice {
+        let mut wire = self.device.to_wire();
+        wire.scopes = parse_scopes(&self.scopes);
+        wire.account_trusted = self.account_links && self.origin == "account";
+        // An account link holds only while a session does: the daemon voids
+        // it after this on its own clock, sweep or not.
+        if wire.account_trusted {
+            wire.link_expires_at = self.session_expires_at;
+        }
+        wire
     }
 }
 
@@ -502,6 +534,53 @@ impl SweepCounts {
 #[derive(Clone, Debug)]
 pub struct Store {
     pool: PgPool,
+    relinked: std::sync::Arc<Relinked>,
+}
+
+/// Machines whose account links changed in a committed transaction, waiting
+/// for their daemon to be sent a fresh snapshot (ADR-097).
+///
+/// Every path that changes who may be linked marks the machines it changed
+/// after its commit: sign-in, sign-out, refresh reuse, revocation, the
+/// retention sweep and a daemon's hello. One relay task drains the set and
+/// resyncs each daemon, so no path has to know about the hub.
+#[derive(Debug, Default)]
+pub struct Relinked {
+    machines: std::sync::Mutex<std::collections::BTreeSet<Uuid>>,
+    wake: tokio::sync::Notify,
+}
+
+impl Relinked {
+    fn mark(&self, machines: impl IntoIterator<Item = Uuid>) {
+        let mut set = self
+            .machines
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let before = set.len();
+        set.extend(machines);
+        if set.len() > before {
+            drop(set);
+            self.wake.notify_one();
+        }
+    }
+
+    /// The machines marked since the last call, waiting until there is one.
+    pub async fn next(&self) -> Vec<Uuid> {
+        loop {
+            let batch: Vec<Uuid> = std::mem::take(
+                &mut *self
+                    .machines
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            )
+            .into_iter()
+            .collect();
+            if !batch.is_empty() {
+                return batch;
+            }
+            self.wake.notified().await;
+        }
+    }
 }
 
 impl Store {
@@ -518,14 +597,22 @@ impl Store {
                     format!("could not connect to Postgres: {error}"),
                 )
             })?;
-        let store = Self { pool };
+        let store = Self::from_pool(pool);
         store.migrate().await?;
         Ok(store)
     }
 
     /// Builds a store from an existing pool (tests).
     pub fn from_pool(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            relinked: std::sync::Arc::default(),
+        }
+    }
+
+    /// Machines whose account links changed; see [`Relinked`].
+    pub fn relinked(&self) -> &Relinked {
+        &self.relinked
     }
 
     /// The underlying pool.
@@ -671,6 +758,19 @@ impl Store {
         if let Some(before) = usage_before {
             counts.usage = delete("DELETE FROM usage_events WHERE ts < $1", before).await?;
         }
+        // An account link lasts only while its device holds a live session
+        // (ADR-097). Sessions that ran out since the last sweep take their
+        // account links with them, and their daemons are told.
+        let stale: Vec<Uuid> = sqlx::query_scalar(&format!(
+            "SELECT DISTINCT m.user_id FROM machine_devices md
+             JOIN machines m ON m.id = md.machine_id
+             WHERE md.origin = 'account' AND NOT {LINK_IN_EFFECT}"
+        ))
+        .fetch_all(&self.pool)
+        .await?;
+        for user_id in stale {
+            self.reconcile_account_links(user_id).await?;
+        }
         Ok(counts)
     }
 
@@ -757,13 +857,135 @@ impl Store {
         };
         let _ = provider_id;
 
-        let device = upsert_device_in(&mut tx, user.id, &new_device).await?;
-        if new_device.kind == ConnectDeviceKind::Daemon {
-            attach_daemon_machine(&mut tx, user.id, &device, &new_device).await?;
-        }
-        let device = self.device_in_tx(&mut tx, device.id).await?;
+        let (device, relinked) = register_device_in(&mut tx, user.id, &new_device).await?;
         tx.commit().await?;
+        self.relinked.mark(relinked);
         Ok((user, device))
+    }
+
+    /// Approves a pending daemon grant for an already signed-in user, with no
+    /// OIDC profile (ADR-096): the desktop's own session vouches for the
+    /// account.
+    ///
+    /// Everything happens in one transaction under a row lock on the grant,
+    /// so two approvals, or an approval racing the provider's, cannot both
+    /// register the device: the second sees the grant approved. The daemon's
+    /// next `device/poll` collects the tokens exactly as after a provider
+    /// approval. An approval repeated by the same account answers with the
+    /// device it already registered.
+    pub async fn approve_grant_for_user(
+        &self,
+        config: &Config,
+        envelope: &Envelope,
+        grant_id: Uuid,
+        user_code: &str,
+        user_id: Uuid,
+    ) -> Result<DeviceRow> {
+        let mut tx = self.pool.begin().await?;
+        let grant = sqlx::query_as::<_, DeviceGrantRow>(
+            "SELECT id, provider_id, device_code, user_code, verification_uri,
+             verification_uri_complete, interval_secs, expires_at, status, device_kind,
+             device_name, proof_public_key, noise_static_public_key, platform, machine_name,
+             user_id, device_id, session_id, refresh_ciphertext, last_polled_at
+             FROM device_authorizations WHERE id = $1 FOR UPDATE",
+        )
+        .bind(grant_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| AppError::not_found("grant_not_found", "device grant does not exist"))?;
+
+        // The code is checked first and in constant time, so a wrong guess
+        // learns nothing about the grant's state.
+        if !user_codes_match(&grant.user_code, user_code) {
+            return Err(AppError::forbidden(
+                "grant_code_mismatch",
+                "the code does not match this device grant",
+            ));
+        }
+        if grant.device_kind != ConnectDeviceKind::Daemon.as_str() {
+            return Err(AppError::forbidden(
+                "grant_not_daemon",
+                "only a computer's sign-in can be approved this way",
+            ));
+        }
+        match grant.status.as_str() {
+            "pending" => {}
+            "approved" => {
+                return match (grant.user_id, grant.device_id) {
+                    (Some(owner), Some(device_id)) if owner == user_id => {
+                        let device = self.device_in_tx(&mut tx, device_id).await?;
+                        tx.commit().await?;
+                        Ok(device)
+                    }
+                    _ => Err(AppError::conflict(
+                        "grant_already_approved",
+                        "this device grant was already approved",
+                    )),
+                };
+            }
+            "denied" => {
+                return Err(AppError::conflict(
+                    "grant_denied",
+                    "this device grant was denied",
+                ));
+            }
+            _ => {
+                return Err(AppError::conflict(
+                    "grant_expired",
+                    "this device grant expired",
+                ));
+            }
+        }
+        if grant.expires_at <= Utc::now() {
+            return Err(AppError::conflict(
+                "grant_expired",
+                "this device grant expired",
+            ));
+        }
+
+        let new_device = NewDevice {
+            kind: ConnectDeviceKind::Daemon,
+            name: grant.device_name.clone(),
+            proof_public_key: grant.proof_public_key.clone(),
+            noise_static_public_key: grant.noise_static_public_key.clone(),
+            platform: grant.platform.clone(),
+            machine_name: grant.machine_name.clone(),
+        };
+        // A revoked key is named as such whoever owned it, so the daemon
+        // replaces its key; a live key held by another account is refused
+        // by the registration below.
+        let revoked: Option<bool> = sqlx::query_scalar(
+            "SELECT revoked_at IS NOT NULL FROM devices WHERE proof_public_key = $1",
+        )
+        .bind(&grant.proof_public_key)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if revoked == Some(true) {
+            return Err(revoked_key_error());
+        }
+        let (device, mut relinked) = register_device_in(&mut tx, user_id, &new_device).await?;
+        let (session, refresh) =
+            insert_session(&mut *tx, config, user_id, device.id, None, None).await?;
+        relinked.extend(reconcile_account_links_in(&mut tx, user_id).await?);
+        let aad = format!("grant:{}", grant.id);
+        let sealed = envelope.seal_str(&refresh, aad.as_bytes())?;
+        let ciphertext =
+            serde_json::to_vec(&sealed).map_err(|_| AppError::internal("seal grant refresh"))?;
+        sqlx::query(
+            "UPDATE device_authorizations SET status = 'approved', user_id = $2,
+             device_id = $3, session_id = $4, refresh_ciphertext = $5, updated_at = now()
+             WHERE id = $1",
+        )
+        .bind(grant.id)
+        .bind(user_id)
+        .bind(device.id)
+        .bind(session.id)
+        .bind(&ciphertext)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        self.relinked.mark(relinked);
+        Ok(device)
     }
 
     async fn user_in_tx(&self, tx: &mut Transaction<'_, Postgres>, id: Uuid) -> Result<UserRow> {
@@ -873,6 +1095,8 @@ impl Store {
     /// titles at once, not at its next sign-out.
     pub async fn revoke_device(&self, user_id: Uuid, device_id: Uuid) -> Result<Vec<Uuid>> {
         let mut tx = self.pool.begin().await?;
+        // The account-link lock comes before any row lock, as everywhere.
+        lock_account_links(&mut tx, user_id).await?;
         let device = sqlx::query_as::<_, DeviceRow>(
             "SELECT id, user_id, machine_id, kind, name, proof_public_key,
              noise_static_public_key, platform, last_seen, revoked_at, created_at
@@ -932,7 +1156,9 @@ impl Store {
         .bind(device.machine_id)
         .execute(&mut *tx)
         .await?;
+        let relinked = reconcile_account_links_in(&mut tx, user_id).await?;
         tx.commit().await?;
+        self.relinked.mark(relinked);
         Ok(machine_ids)
     }
 
@@ -1105,22 +1331,40 @@ impl Store {
 
     /// The scopes a device holds, as typed values.
     ///
-    /// A device paired with machines holds the union of the scopes on its
-    /// links. An unpaired device holds `view` alone when it is a phone (it can
-    /// only claim a pairing) and everything otherwise: the account owner's
-    /// desktop, browser and daemon are not scope-limited until they are paired
-    /// like a remote.
+    /// The device's pairing links decide the base, as before account links:
+    /// a device paired with machines holds the union of the scopes on those
+    /// links. A device with no pairing link holds `view` alone when it is a
+    /// phone (it can only claim a pairing) and everything otherwise: the
+    /// account owner's desktop, browser and daemon are not scope-limited until
+    /// they are paired like a remote. The scopes of its account links
+    /// (ADR-097) are added to that base; they never take anything away.
     pub async fn device_scopes(&self, device_id: Uuid) -> Result<Vec<PairScope>> {
-        let rows: Vec<Vec<String>> =
-            sqlx::query_scalar("SELECT scopes FROM machine_devices WHERE device_id = $1")
+        let rows: Vec<(Vec<String>, String)> =
+            sqlx::query_as("SELECT scopes, origin FROM machine_devices WHERE device_id = $1")
                 .bind(device_id)
                 .fetch_all(&self.pool)
                 .await?;
-        if !rows.is_empty() {
-            return Ok(PairScope::normalize(
-                rows.iter().flat_map(|row| parse_scopes(row)),
-            ));
-        }
+        let paired: Vec<&Vec<String>> = rows
+            .iter()
+            .filter(|(_, origin)| origin != "account")
+            .map(|(scopes, _)| scopes)
+            .collect();
+        let mut scopes = if paired.is_empty() {
+            self.unpaired_default(device_id).await?
+        } else {
+            paired.iter().flat_map(|row| parse_scopes(row)).collect()
+        };
+        scopes.extend(
+            rows.iter()
+                .filter(|(_, origin)| origin == "account")
+                .flat_map(|(row, _)| parse_scopes(row)),
+        );
+        Ok(PairScope::normalize(scopes))
+    }
+
+    /// What a device with no pairing link holds: `view` for a phone, every
+    /// scope for the account owner's desktop, browser and daemon.
+    async fn unpaired_default(&self, device_id: Uuid) -> Result<Vec<PairScope>> {
         let kind: Option<String> = sqlx::query_scalar("SELECT kind FROM devices WHERE id = $1")
             .bind(device_id)
             .fetch_optional(&self.pool)
@@ -1142,26 +1386,32 @@ impl Store {
     /// union [`Self::device_scopes`] returns: admin on machine A must not let a
     /// device mint an admin pairing for machine B.
     ///
-    /// - A linked device holds exactly its link's scopes.
+    /// - A device paired with the machine holds exactly its pairing's scopes.
     /// - A machine's own daemon holds every scope on its machine.
-    /// - A device linked only to *other* machines holds nothing here.
-    /// - A device linked to no machine at all keeps the unpaired default: the
-    ///   account owner's desktop, browser and daemon are not scope-limited until
-    ///   they are paired like a remote, and an unpaired phone holds `view`.
+    /// - Otherwise the base is what the device held before account links: a
+    ///   device paired only with *other* machines holds nothing here, and a
+    ///   device paired with no machine keeps the unpaired default (the account
+    ///   owner's desktop, browser and daemon are not scope-limited; an
+    ///   unpaired phone holds `view`).
+    /// - An account link (ADR-097) adds its scopes to that base. It never
+    ///   lowers it, so the owner's desktop keeps `admin` and can still revoke
+    ///   a lost phone.
     pub async fn machine_scopes(
         &self,
         machine_id: Uuid,
         device_id: Uuid,
     ) -> Result<Vec<PairScope>> {
-        let link: Option<Vec<String>> = sqlx::query_scalar(
-            "SELECT scopes FROM machine_devices WHERE machine_id = $1 AND device_id = $2",
+        let link: Option<(Vec<String>, String)> = sqlx::query_as(
+            "SELECT scopes, origin FROM machine_devices WHERE machine_id = $1 AND device_id = $2",
         )
         .bind(machine_id)
         .bind(device_id)
         .fetch_optional(&self.pool)
         .await?;
-        if let Some(link) = link {
-            return Ok(PairScope::normalize(parse_scopes(&link)));
+        if let Some((scopes, origin)) = &link
+            && origin != "account"
+        {
+            return Ok(PairScope::normalize(parse_scopes(scopes)));
         }
         let own: Option<Option<Uuid>> =
             sqlx::query_scalar("SELECT machine_id FROM devices WHERE id = $1")
@@ -1171,31 +1421,33 @@ impl Store {
         if own.flatten() == Some(machine_id) {
             return Ok(PairScope::ALL.to_vec());
         }
-        let linked_elsewhere: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM machine_devices WHERE device_id = $1")
-                .bind(device_id)
-                .fetch_one(&self.pool)
-                .await?;
-        if linked_elsewhere > 0 {
-            return Ok(Vec::new());
+        let paired_elsewhere: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM machine_devices WHERE device_id = $1 AND origin <> 'account'",
+        )
+        .bind(device_id)
+        .fetch_one(&self.pool)
+        .await?;
+        let mut scopes = if paired_elsewhere > 0 {
+            Vec::new()
+        } else {
+            self.unpaired_default(device_id).await?
+        };
+        if let Some((account, _)) = &link {
+            scopes.extend(parse_scopes(account));
         }
-        let kind: Option<String> = sqlx::query_scalar("SELECT kind FROM devices WHERE id = $1")
-            .bind(device_id)
-            .fetch_optional(&self.pool)
-            .await?;
-        Ok(match kind.as_deref() {
-            Some("mobile") => vec![PairScope::View],
-            _ => PairScope::ALL.to_vec(),
-        })
+        Ok(PairScope::normalize(scopes))
     }
 
-    /// Every machine a device is linked to, or runs.
+    /// Every machine a device is linked to, or runs. An account link counts
+    /// only while the device holds a live session (ADR-097).
     pub async fn device_machines(&self, device_id: Uuid) -> Result<Vec<Uuid>> {
-        let mut machines: Vec<Uuid> =
-            sqlx::query_scalar("SELECT machine_id FROM machine_devices WHERE device_id = $1")
-                .bind(device_id)
-                .fetch_all(&self.pool)
-                .await?;
+        let mut machines: Vec<Uuid> = sqlx::query_scalar(&format!(
+            "SELECT md.machine_id FROM machine_devices md
+             WHERE md.device_id = $1 AND {LINK_IN_EFFECT}"
+        ))
+        .bind(device_id)
+        .fetch_all(&self.pool)
+        .await?;
         let own: Option<Option<Uuid>> =
             sqlx::query_scalar("SELECT machine_id FROM devices WHERE id = $1")
                 .bind(device_id)
@@ -1238,27 +1490,152 @@ impl Store {
     }
 
     /// The paired devices of a machine as wire records carrying link scopes.
+    ///
+    /// Every link is between devices of one account (a claim requires owning
+    /// the machine, an account link is only written within the account). The
+    /// records say the account vouches for them only when the machine's
+    /// daemon said it understands that (ADR-097); an older daemon keeps the
+    /// code comparison.
+    ///
+    /// One statement reads the whole list, so it is one consistent view of
+    /// the database: a change that commits while it runs is either wholly in
+    /// it or wholly in the next one (see [`crate::api::publish_devices`]).
     pub async fn paired_device_wires(&self, machine_id: Uuid) -> Result<Vec<ConnectDevice>> {
-        let devices = self.paired_devices(machine_id).await?;
-        let mut out = Vec::with_capacity(devices.len());
-        for device in devices {
-            let mut wire = device.to_wire();
-            wire.scopes = self.link_scopes(machine_id, device.id).await?;
-            out.push(wire);
+        let rows = sqlx::query_as::<_, LinkedDeviceRow>(&format!(
+            "SELECT d.id, d.user_id, d.machine_id, d.kind, d.name, d.proof_public_key,
+             d.noise_static_public_key, d.platform, d.last_seen, d.revoked_at, d.created_at,
+             md.scopes, md.origin, m.account_links,
+             (SELECT max(s.expires_at) FROM sessions s WHERE s.device_id = d.id
+              AND s.revoked_at IS NULL AND s.expires_at > now()) AS session_expires_at
+             FROM devices d
+             JOIN machine_devices md ON md.device_id = d.id
+             JOIN machines m ON m.id = md.machine_id
+             WHERE md.machine_id = $1 AND d.revoked_at IS NULL AND {LINK_IN_EFFECT}
+             ORDER BY d.created_at ASC"
+        ))
+        .bind(machine_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(LinkedDeviceRow::into_wire).collect())
+    }
+
+    /// Whether this machine's daemon said it admits devices the account
+    /// vouches for (the `account_links` relay hello feature, ADR-097). The
+    /// answer is kept while the machine is offline.
+    pub async fn machine_account_links(&self, machine_id: Uuid) -> Result<bool> {
+        Ok(
+            sqlx::query_scalar("SELECT account_links FROM machines WHERE id = $1")
+                .bind(machine_id)
+                .fetch_optional(&self.pool)
+                .await?
+                .unwrap_or(false),
+        )
+    }
+
+    /// The machines the account vouches for `device_id` on (ADR-097): an
+    /// account link in effect, to a machine whose daemon said it admits
+    /// such devices. A pairing link is not among them: its code is compared.
+    pub async fn account_linked_machines(
+        &self,
+        device_id: Uuid,
+    ) -> Result<std::collections::HashSet<Uuid>> {
+        Ok(sqlx::query_scalar(&format!(
+            "SELECT md.machine_id FROM machine_devices md
+             JOIN machines m ON m.id = md.machine_id
+             WHERE md.device_id = $1 AND md.origin = 'account' AND m.account_links
+             AND {LINK_IN_EFFECT}"
+        ))
+        .bind(device_id)
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .collect())
+    }
+
+    /// Records what a machine's daemon said about account links on its relay
+    /// hello, and links or unlinks the account's devices to match, under the
+    /// account's link lock. Returns whether the answer changed.
+    pub async fn set_machine_account_links(&self, machine_id: Uuid, on: bool) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        let Some(user_id) =
+            sqlx::query_scalar::<_, Uuid>("SELECT user_id FROM machines WHERE id = $1")
+                .bind(machine_id)
+                .fetch_optional(&mut *tx)
+                .await?
+        else {
+            return Ok(false);
+        };
+        lock_account_links(&mut tx, user_id).await?;
+        let changed = sqlx::query(
+            "UPDATE machines SET account_links = $2 WHERE id = $1 AND account_links <> $2",
+        )
+        .bind(machine_id)
+        .bind(on)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            > 0;
+        let mut relinked = reconcile_account_links_in(&mut tx, user_id).await?;
+        tx.commit().await?;
+        if changed {
+            // Its pairing links change trust too, linked devices or not.
+            relinked.push(machine_id);
         }
-        Ok(out)
+        self.relinked.mark(relinked);
+        Ok(changed)
+    }
+
+    /// Brings an account's links in line with who is signed in, in a
+    /// transaction of its own (ADR-097). For changes made outside a
+    /// reconciling transaction: a sign-out, a refresh-reuse revocation, a
+    /// recorded Noise key, the retention sweep.
+    pub async fn reconcile_account_links(&self, user_id: Uuid) -> Result<Vec<Uuid>> {
+        let mut tx = self.pool.begin().await?;
+        let relinked = reconcile_account_links_in(&mut tx, user_id).await?;
+        tx.commit().await?;
+        self.relinked.mark(relinked.iter().copied());
+        Ok(relinked)
+    }
+
+    /// Marks the machines `device_id` is account-linked to for a fresh list,
+    /// after a change to its sessions committed (ADR-097): each list says
+    /// when the link lapses, which a new, rotated or revoked session moves.
+    ///
+    /// Best effort: it runs after the session change committed, so a failed
+    /// read must not turn a sign-in or rotation that succeeded into an error.
+    /// The daemon keeps the expiry it was last told, and the next rotation,
+    /// relist or sweep brings it up to date.
+    async fn relist_account_links_of(&self, device_id: Uuid) {
+        let machines: std::result::Result<Vec<Uuid>, sqlx::Error> = sqlx::query_scalar(
+            "SELECT machine_id FROM machine_devices WHERE device_id = $1 AND origin = 'account'",
+        )
+        .bind(device_id)
+        .fetch_all(&self.pool)
+        .await;
+        match machines {
+            Ok(machines) => self.relinked.mark(machines),
+            Err(error) => tracing::warn!(
+                device = %device_id,
+                %error,
+                "could not list the computers to tell about a session change"
+            ),
+        }
     }
 
     /// Lists the live client devices paired with a machine.
+    ///
+    /// An account link counts only while its device holds a live session
+    /// (ADR-097), so a session that expired before the next sweep is already
+    /// left out of the daemon's snapshot.
     pub async fn paired_devices(&self, machine_id: Uuid) -> Result<Vec<DeviceRow>> {
-        Ok(sqlx::query_as::<_, DeviceRow>(
+        Ok(sqlx::query_as::<_, DeviceRow>(&format!(
             "SELECT d.id, d.user_id, d.machine_id, d.kind, d.name, d.proof_public_key,
              d.noise_static_public_key, d.platform, d.last_seen, d.revoked_at, d.created_at
              FROM devices d
              JOIN machine_devices md ON md.device_id = d.id
-             WHERE md.machine_id = $1 AND d.revoked_at IS NULL
-             ORDER BY d.created_at ASC",
-        )
+             WHERE md.machine_id = $1 AND d.revoked_at IS NULL AND {LINK_IN_EFFECT}
+             ORDER BY d.created_at ASC"
+        ))
         .bind(machine_id)
         .fetch_all(&self.pool)
         .await?)
@@ -1271,13 +1648,13 @@ impl Store {
         device_id: Uuid,
         machine_id: Uuid,
     ) -> Result<bool> {
-        let count: Option<i64> = sqlx::query_scalar(
+        let count: Option<i64> = sqlx::query_scalar(&format!(
             "SELECT COUNT(*) FROM machine_devices md
              JOIN machines m ON m.id = md.machine_id
              JOIN devices d ON d.id = md.device_id
              WHERE md.machine_id = $1 AND md.device_id = $2 AND m.user_id = $3
-             AND d.user_id = $3 AND d.revoked_at IS NULL",
-        )
+             AND d.user_id = $3 AND d.revoked_at IS NULL AND {LINK_IN_EFFECT}"
+        ))
         .bind(machine_id)
         .bind(device_id)
         .bind(user_id)
@@ -1351,6 +1728,7 @@ impl Store {
                 daemon_device_id: row.daemon_device_id.map(|id| id.to_string()),
                 hosts: hosts.iter().map(HostRow::to_wire).collect(),
                 addresses,
+                account_trusted: false,
             });
         }
         Ok(out)
@@ -1679,11 +2057,13 @@ impl Store {
         .ok_or_else(|| AppError::conflict("pairing_used", "pairing was already claimed"))?;
 
         // Re-pairing replaces the scopes: the newest pairing is what the owner
-        // chose last.
+        // chose last. A pairing over an account link (ADR-097) takes the link
+        // over, so the owner's explicit choice is what the device holds.
         sqlx::query(
-            "INSERT INTO machine_devices (machine_id, device_id, scopes) VALUES ($1, $2, $3)
+            "INSERT INTO machine_devices (machine_id, device_id, scopes, origin)
+             VALUES ($1, $2, $3, 'pairing')
              ON CONFLICT (machine_id, device_id) DO UPDATE SET scopes = EXCLUDED.scopes,
-             paired_at = now()",
+             origin = 'pairing', paired_at = now()",
         )
         .bind(machine_id)
         .bind(device_id)
@@ -1831,29 +2211,26 @@ impl Store {
         .map_err(Into::into)
     }
 
-    /// Marks a device grant approved/denied/expired.
-    pub async fn set_device_grant_status(
-        &self,
-        grant_id: Uuid,
-        status: &str,
-        user_id: Option<Uuid>,
-        device_id: Option<Uuid>,
-    ) -> Result<()> {
-        sqlx::query(
-            "UPDATE device_authorizations SET status = $2, user_id = COALESCE($3, user_id),
-             device_id = COALESCE($4, device_id), updated_at = now() WHERE id = $1",
+    /// Ends a still-pending device grant as `denied` or `expired`. Returns
+    /// `false`, changing nothing, when the grant was no longer pending: a
+    /// signed-in desktop may have approved it meanwhile (ADR-096), and a
+    /// provider answer must never overwrite that approval.
+    pub async fn end_pending_device_grant(&self, grant_id: Uuid, status: &str) -> Result<bool> {
+        let updated = sqlx::query(
+            "UPDATE device_authorizations SET status = $2, updated_at = now()
+             WHERE id = $1 AND status = 'pending'",
         )
         .bind(grant_id)
         .bind(status)
-        .bind(user_id)
-        .bind(device_id)
         .execute(&self.pool)
         .await?;
-        Ok(())
+        Ok(updated.rows_affected() == 1)
     }
 
-    /// Marks a device grant approved and records the issued session, so a
-    /// repeated poll can reissue an access token instead of a second session.
+    /// Marks a pending device grant approved and records the issued session,
+    /// so a repeated poll can reissue an access token instead of a second
+    /// session. Returns `false`, changing nothing, when the grant was no
+    /// longer pending.
     pub async fn approve_device_grant(
         &self,
         grant_id: Uuid,
@@ -1861,11 +2238,14 @@ impl Store {
         device_id: Uuid,
         session_id: Uuid,
         refresh_ciphertext: &[u8],
-    ) -> Result<()> {
-        sqlx::query(
+    ) -> Result<bool> {
+        // Only a pending grant is approved: a desktop's approval (ADR-096)
+        // may have landed while the provider's was being exchanged, and the
+        // grant keeps the first.
+        let updated = sqlx::query(
             "UPDATE device_authorizations SET status = 'approved', user_id = $2,
              device_id = $3, session_id = $4, refresh_ciphertext = $5, updated_at = now()
-             WHERE id = $1",
+             WHERE id = $1 AND status = 'pending'",
         )
         .bind(grant_id)
         .bind(user_id)
@@ -1874,7 +2254,7 @@ impl Store {
         .bind(refresh_ciphertext)
         .execute(&self.pool)
         .await?;
-        Ok(())
+        Ok(updated.rows_affected() == 1)
     }
 
     /// Loads a session row by id.
@@ -1921,36 +2301,26 @@ impl Store {
         user_agent: Option<&str>,
         ip: Option<&str>,
     ) -> Result<IssuedSession> {
-        let session_id = Uuid::now_v7();
-        let family_id = Uuid::now_v7();
-        let access_jti = Uuid::now_v7();
-        let refresh = random_b64(32);
-        let expires_at = Utc::now() + config.refresh_ttl();
-        let row = sqlx::query_as::<_, SessionRow>(
-            "INSERT INTO sessions (id, family_id, user_id, device_id, refresh_hash, access_jti,
-             expires_at, user_agent, ip)
-             VALUES ($1,$2,$3,$4,$5,$6, $7, $8, $9)
-             RETURNING id, family_id, user_id, device_id, refresh_hash, access_jti, issued_at,
-             expires_at, rotated_at, replaced_by, successor_secret, revoked_at, revoke_reason",
-        )
-        .bind(session_id)
-        .bind(family_id)
-        .bind(user_id)
-        .bind(device_id)
-        .bind(hash_refresh_token(&refresh))
-        .bind(access_jti)
-        .bind(expires_at)
-        .bind(user_agent)
-        .bind(ip)
-        .fetch_one(&self.pool)
-        .await?;
+        // The session and the account links it makes eligible commit together
+        // under the account's link lock (ADR-097): a computer enrolling or
+        // saying hello at the same moment either commits first and is seen
+        // here, or waits and sees this session.
+        let mut tx = self.pool.begin().await?;
+        lock_account_links(&mut tx, user_id).await?;
+        let (row, refresh) =
+            insert_session(&mut *tx, config, user_id, device_id, user_agent, ip).await?;
+        let relinked = reconcile_account_links_in(&mut tx, user_id).await?;
+        tx.commit().await?;
+        self.relinked.mark(relinked);
+        // A new session can move the expiry the daemons were told.
+        self.relist_account_links_of(device_id).await;
         let access_token = issue_access_token(
             keystore,
             &user_id.to_string(),
             &device_id.to_string(),
-            &session_id.to_string(),
-            &family_id.to_string(),
-            &access_jti.to_string(),
+            &row.id.to_string(),
+            &row.family_id.to_string(),
+            &row.access_jti.to_string(),
             &self.token_scopes(device_id).await?,
             config.session_ttl_secs,
         )?;
@@ -2085,6 +2455,11 @@ impl Store {
                 .execute(&mut *tx)
                 .await?;
                 tx.commit().await?;
+                // The family may have been the device's last live session:
+                // its account links go, and their daemons are told. If
+                // another session keeps them, their expiry may move.
+                self.reconcile_account_links(current.user_id).await?;
+                self.relist_account_links_of(current.device_id).await;
                 return Err(AppError::unauthorized(
                     "refresh_reused",
                     "refresh token reuse revoked the session family",
@@ -2141,6 +2516,9 @@ impl Store {
             config.session_ttl_secs,
         )?;
         tx.commit().await?;
+        // The rotated session lasts longer: the daemons this device reaches
+        // through its account are told the later expiry.
+        self.relist_account_links_of(successor.device_id).await;
         Ok(IssuedSession {
             tokens: ConnectSessionTokens {
                 access_token,
@@ -2152,16 +2530,24 @@ impl Store {
         })
     }
 
-    /// Revokes a whole family.
+    /// Revokes a whole family. When it was the device's last live session,
+    /// the device's account links go and their daemons are told (ADR-097);
+    /// pairing links stay.
     pub async fn revoke_family(&self, family_id: Uuid, reason: &str) -> Result<()> {
-        sqlx::query(
+        let revoked: Vec<(Uuid, Uuid)> = sqlx::query_as(
             "UPDATE sessions SET revoked_at = now(), revoke_reason = $2
-             WHERE family_id = $1 AND revoked_at IS NULL",
+             WHERE family_id = $1 AND revoked_at IS NULL
+             RETURNING user_id, device_id",
         )
         .bind(family_id)
         .bind(reason)
-        .execute(&self.pool)
+        .fetch_all(&self.pool)
         .await?;
+        if let Some((user_id, device_id)) = revoked.first() {
+            self.reconcile_account_links(*user_id).await?;
+            // Another session may keep the links, with an earlier expiry.
+            self.relist_account_links_of(*device_id).await;
+        }
         Ok(())
     }
 
@@ -3057,6 +3443,87 @@ pub fn revoked_key_error() -> AppError {
 }
 
 /// Inserts or reuses a device within a transaction.
+/// Registers (or reuses) a device for `user_id`, and its machine when it is a
+/// daemon, inside `tx`. Shared by every sign-in path.
+///
+/// A computer's enrolment reconciles the account's links in the same
+/// transaction, under the account's link lock (ADR-097), and returns the
+/// machines whose links changed for the caller to mark once it commits. A
+/// client device is linked when its session is issued: a link needs one.
+async fn register_device_in(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: Uuid,
+    new_device: &NewDevice,
+) -> Result<(DeviceRow, Vec<Uuid>)> {
+    // The account-link lock comes before any row lock, as everywhere.
+    lock_account_links(tx, user_id).await?;
+    let device = upsert_device_in(tx, user_id, new_device).await?;
+    let mut relinked = Vec::new();
+    if new_device.kind == ConnectDeviceKind::Daemon {
+        attach_daemon_machine(tx, user_id, &device, new_device).await?;
+        relinked = reconcile_account_links_in(tx, user_id).await?;
+    }
+    let device = sqlx::query_as::<_, DeviceRow>(
+        "SELECT id, user_id, machine_id, kind, name, proof_public_key,
+         noise_static_public_key, platform, last_seen, revoked_at, created_at
+         FROM devices WHERE id = $1",
+    )
+    .bind(device.id)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok((device, relinked))
+}
+
+/// Inserts a new session family and returns it with its refresh token.
+async fn insert_session<'e, E>(
+    executor: E,
+    config: &Config,
+    user_id: Uuid,
+    device_id: Uuid,
+    user_agent: Option<&str>,
+    ip: Option<&str>,
+) -> Result<(SessionRow, String)>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    let refresh = random_b64(32);
+    let expires_at = Utc::now() + config.refresh_ttl();
+    let row = sqlx::query_as::<_, SessionRow>(
+        "INSERT INTO sessions (id, family_id, user_id, device_id, refresh_hash, access_jti,
+         expires_at, user_agent, ip)
+         VALUES ($1,$2,$3,$4,$5,$6, $7, $8, $9)
+         RETURNING id, family_id, user_id, device_id, refresh_hash, access_jti, issued_at,
+         expires_at, rotated_at, replaced_by, successor_secret, revoked_at, revoke_reason",
+    )
+    .bind(Uuid::now_v7())
+    .bind(Uuid::now_v7())
+    .bind(user_id)
+    .bind(device_id)
+    .bind(hash_refresh_token(&refresh))
+    .bind(Uuid::now_v7())
+    .bind(expires_at)
+    .bind(user_agent)
+    .bind(ip)
+    .fetch_one(executor)
+    .await?;
+    Ok((row, refresh))
+}
+
+/// Whether two device-grant user codes are the same, ignoring case, dashes
+/// and spaces, compared in constant time.
+pub fn user_codes_match(stored: &str, given: &str) -> bool {
+    use subtle::ConstantTimeEq as _;
+    let normalize = |code: &str| -> Vec<u8> {
+        code.chars()
+            .filter(|c| !c.is_whitespace() && *c != '-')
+            .flat_map(char::to_uppercase)
+            .collect::<String>()
+            .into_bytes()
+    };
+    let (stored, given) = (normalize(stored), normalize(given));
+    !stored.is_empty() && bool::from(stored.ct_eq(&given))
+}
+
 async fn upsert_device_in(
     tx: &mut Transaction<'_, Postgres>,
     user_id: Uuid,
@@ -3125,7 +3592,7 @@ async fn attach_daemon_machine(
     user_id: Uuid,
     device: &DeviceRow,
     new_device: &NewDevice,
-) -> Result<()> {
+) -> Result<Uuid> {
     let machine_name = new_device
         .machine_name
         .as_deref()
@@ -3192,7 +3659,86 @@ async fn attach_daemon_machine(
     .bind(host_name)
     .execute(&mut **tx)
     .await?;
+    Ok(machine_id)
+}
+
+/// A link in effect, on `machine_devices md`: a pairing, or an account link
+/// whose device holds a live session (neither revoked nor expired). Only a
+/// signed-in device is vouched for by the account (ADR-097).
+const LINK_IN_EFFECT: &str = "(md.origin = 'pairing' OR EXISTS (
+    SELECT 1 FROM sessions s WHERE s.device_id = md.device_id
+    AND s.revoked_at IS NULL AND s.expires_at > now()))";
+
+/// Who an account link is for, on `machines m` and `devices d` of user `$1`
+/// (ADR-097): a computer whose daemon admits account devices, and a client
+/// device (`desktop`, `mobile`, `web`) of the same account that is not
+/// revoked, has a Noise key and holds a live session.
+const ACCOUNT_LINK_ELIGIBLE: &str = "m.user_id = $1 AND m.account_links
+    AND d.user_id = $1 AND d.kind IN ('desktop', 'mobile', 'web')
+    AND d.revoked_at IS NULL AND d.noise_static_public_key IS NOT NULL
+    AND EXISTS (SELECT 1 FROM sessions s WHERE s.device_id = d.id
+                AND s.revoked_at IS NULL AND s.expires_at > now())";
+
+/// The scopes an account link carries (ADR-097): everything a person needs
+/// to work on the computer, never `admin`.
+fn account_link_scopes() -> Vec<String> {
+    scope_strings(&PairScope::DEFAULT)
+}
+
+/// Takes the account's link lock for the rest of `tx`.
+///
+/// Every transaction that changes who is linked, or reconciles the links,
+/// holds it, so two of them for one account run one after the other and the
+/// second sees what the first committed: a phone signing in and its computer
+/// enrolling at the same moment cannot both miss each other. It is taken
+/// before any row lock in the transaction, so it cannot deadlock against
+/// one. Taking it again in the same transaction does not wait.
+async fn lock_account_links(tx: &mut Transaction<'_, Postgres>, user_id: Uuid) -> Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('account_links:' || $1)::bigint)")
+        .bind(user_id.to_string())
+        .execute(&mut **tx)
+        .await?;
     Ok(())
+}
+
+/// Brings one account's links in line with who may be linked, under its
+/// link lock (ADR-097): one source of truth for every path.
+///
+/// An account link exists for exactly the eligible pairs
+/// ([`ACCOUNT_LINK_ELIGIBLE`]) that have no pairing link: stale ones are
+/// deleted, missing ones inserted with the default scopes. A pairing link is
+/// never touched, so the owner's chosen scopes stand. Returns the machines
+/// whose links changed, for the caller to mark once it commits.
+async fn reconcile_account_links_in(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: Uuid,
+) -> Result<Vec<Uuid>> {
+    lock_account_links(tx, user_id).await?;
+    let mut changed: Vec<Uuid> = sqlx::query_scalar(&format!(
+        "DELETE FROM machine_devices md USING machines m, devices d
+         WHERE md.machine_id = m.id AND md.device_id = d.id AND m.user_id = $1
+         AND md.origin = 'account' AND NOT ({ACCOUNT_LINK_ELIGIBLE})
+         RETURNING md.machine_id"
+    ))
+    .bind(user_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    changed.extend(
+        sqlx::query_scalar::<_, Uuid>(&format!(
+            "INSERT INTO machine_devices (machine_id, device_id, scopes, origin)
+             SELECT m.id, d.id, $2, 'account' FROM machines m, devices d
+             WHERE {ACCOUNT_LINK_ELIGIBLE}
+             ON CONFLICT (machine_id, device_id) DO NOTHING
+             RETURNING machine_id"
+        ))
+        .bind(user_id)
+        .bind(account_link_scopes())
+        .fetch_all(&mut **tx)
+        .await?,
+    );
+    changed.sort_unstable();
+    changed.dedup();
+    Ok(changed)
 }
 
 /// Builds a presence update.
@@ -3228,6 +3774,16 @@ pub fn user_to_wire(user: &UserRow) -> ConnectUser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_codes_match_ignoring_case_dashes_and_spaces_only() {
+        assert!(user_codes_match("G795-S6KT", "g795s6kt"));
+        assert!(user_codes_match("G795-S6KT", " G795 - S6KT "));
+        assert!(!user_codes_match("G795-S6KT", "G795-S6KU"));
+        assert!(!user_codes_match("G795-S6KT", "G795-S6K"));
+        assert!(!user_codes_match("", ""));
+        assert!(!user_codes_match("G795-S6KT", ""));
+    }
 
     #[test]
     fn reuse_inside_the_grace_window_replays_the_successor() {

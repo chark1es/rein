@@ -439,9 +439,12 @@ function MachineRow({
   );
   // The same answers the pick asks: an open code check, then the allowlist.
   const codeCheck = useRemote((state) => pendingCodeCheckFor(state, machine.id) !== null);
+  // A computer the account vouches for (ADR-097) has no code to compare.
   const unverified = useRemote(
     (state) =>
-      machineLink(state, machine.id) === "linked" && machineVerified(state, machine.id) === "no",
+      machine.account_trusted !== true &&
+      machineLink(state, machine.id) === "linked" &&
+      machineVerified(state, machine.id) === "no",
   );
   const connection = useApp((state) => state.connection.status);
   const noComputer = useApp((state) => state.noComputer);
@@ -592,10 +595,17 @@ function PairFirst({
   onType: () => void;
   onClose: () => void;
 }) {
-  const { t } = useTranslation(["pairing", "common"]);
+  const { t } = useTranslation(["pairing", "common", "sidebar", "settings"]);
   const titleId = useId();
   const busy = useRemote((state) => state.busy);
   const [retrying, setRetrying] = useState(false);
+  // Where the desktop app makes a pairing code, in the app's own words, so
+  // the path matches what the person sees there.
+  const pairingPath = [
+    t("sidebar:footer.settings"),
+    t("settings:nav.sections.hosts"),
+    t("settings:hosts.pairThroughRelay"),
+  ].join(" → ");
   const retry = async () => {
     setRetrying(true);
     const outcome = await pickMachine(machine.id, { quiet: true });
@@ -629,7 +639,7 @@ function PairFirst({
                 ? "add.connect.pairAgainBody"
                 : "add.connect.pairFirstBody"
           }
-          values={{ name: machine.name, command: PAIR_COMMAND }}
+          values={{ name: machine.name, command: PAIR_COMMAND, path: pairingPath }}
           components={{ code: <span className="q-mono" /> }}
         />
       </p>

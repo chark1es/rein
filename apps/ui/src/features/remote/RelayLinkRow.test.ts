@@ -12,6 +12,7 @@ vi.mock("@/lib/store/appStore", () => ({
 }));
 
 import { ReinRequestError } from "@/lib/client/errors";
+import type { ComputerSignInPhase } from "./computerSignIn";
 import { isUnsupported, loadRelayStatus, RelayLinkView } from "./RelayLinkRow";
 
 const NOW = Date.parse("2026-12-06T14:30:00Z");
@@ -133,5 +134,97 @@ describe("relay link row", () => {
   it("treats an unexpected answer as nothing to show", async () => {
     request.mockResolvedValueOnce({ type: "ack" });
     await expect(loadRelayStatus()).resolves.toBeNull();
+  });
+
+  describe("with the desktop's own sign-in (ADR-096)", () => {
+    const controls = (phase: ComputerSignInPhase) => ({
+      phase,
+      onMakeReachable: () => {},
+      onSwitch: () => {},
+    });
+    const withSignIn = (value: RelayLinkStatus, phase: ComputerSignInPhase) =>
+      renderToStaticMarkup(
+        createElement(RelayLinkView, {
+          status: value,
+          now: NOW,
+          connectUrl: "https://connect.example.com",
+          signIn: controls(phase),
+        }),
+      );
+
+    it("offers to make a signed-out computer reachable, with the command as quieter help", () => {
+      const html = withSignIn(status({ state: "not_signed_in" }), { kind: "idle" });
+      expect(html).toContain("Your other devices can’t reach this computer yet.");
+      expect(html).toContain(">Make this computer reachable</button>");
+      expect(html).toContain(
+        'Or run <span class="q-mono">reind login --connect https://connect.example.com</span>',
+      );
+    });
+
+    it("says it is working, then reachable", () => {
+      const working = withSignIn(status({ state: "not_signed_in" }), { kind: "working" });
+      expect(working).toContain("Making this computer reachable…");
+      expect(working).toContain(">Connecting<");
+      expect(working).not.toContain("<button");
+      const done = withSignIn(status({ state: "connected" }), { kind: "reachable" });
+      // Without rein-connect vouching for the computer, no promise about the
+      // account's devices: they may still need a code.
+      expect(done).toContain("Reachable from your other devices.");
+      expect(done).not.toContain("signed in to this account");
+      const trusted = renderToStaticMarkup(
+        createElement(RelayLinkView, {
+          status: status({ state: "connected" }),
+          now: NOW,
+          signIn: controls({ kind: "reachable" }),
+          accountTrusted: true,
+        }),
+      );
+      expect(trusted).toContain("Your devices signed in to this account can reach it.");
+      // With a way to open pairing, the next step is a quiet link.
+      const withPair = renderToStaticMarkup(
+        createElement(RelayLinkView, {
+          status: status({ state: "connected" }),
+          now: NOW,
+          signIn: controls({ kind: "reachable", machineId: "m-desk" }),
+          onPair: () => {},
+        }),
+      );
+      expect(withPair).toContain('class="q-link">Pair a phone</button>');
+      expect(done).not.toContain("Pair a phone");
+    });
+
+    it("names a failure briefly and offers to try again", () => {
+      const html = withSignIn(status({ state: "not_signed_in" }), {
+        kind: "failed",
+        reason: "expired",
+      });
+      expect(html).toContain("The sign-in expired before it finished.");
+      expect(html).toContain(">Make this computer reachable</button>");
+      expect(html).toContain("reind login --connect");
+    });
+
+    it("says plainly when the computer belongs to another account or relay", () => {
+      const account = withSignIn(status({ state: "connected" }), {
+        kind: "elsewhere",
+        conflict: "different_account",
+        connectUrl: "https://connect.example.com",
+      });
+      expect(account).toContain("This computer is signed in to another account");
+      expect(account).toContain(">Use this account</button>");
+      const relay = withSignIn(status({ state: "connected" }), {
+        kind: "elsewhere",
+        conflict: "different_relay",
+        connectUrl: "https://other.example.net/",
+      });
+      expect(relay).toContain("signed in to other.example.net");
+      expect(relay).toContain(">Sign this computer in here</button>");
+      expect(relay).not.toContain("Use this account");
+    });
+
+    it("keeps today's hint for an older daemon or relay", () => {
+      const html = withSignIn(status({ state: "not_signed_in" }), { kind: "unsupported" });
+      expect(html).toContain("Run <span");
+      expect(html).not.toContain("<button");
+    });
   });
 });

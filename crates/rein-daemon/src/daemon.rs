@@ -665,6 +665,7 @@ impl DaemonBuilder {
         // session, so they run whether or not the daemon was signed in at
         // start (ADR-090).
         let connect_client = Arc::clone(&connect);
+        let owner_client = Arc::clone(&connect);
 
         // The skill registry lives beside the journal and is shared by every
         // client of this daemon. Skills always get the connect client, signed
@@ -682,6 +683,11 @@ impl DaemonBuilder {
             Some(service) => Some(service),
             None => Some(secure_from_env(identity.clone())?),
         };
+
+        // The connect grants belong to the session the daemon holds: a new
+        // one (another account, a sign-out) drops the previous one's devices
+        // the moment it is stored (ADR-097).
+        crate::remote::follow_connect_owner(&owner_client, &devices, secure.clone());
 
         if let Some(service) = &secure {
             // The registry is the only source of authorisation, so the
@@ -1338,6 +1344,10 @@ impl Daemon {
             guest: Arc::clone(&self.guest),
             alerts: Arc::clone(&self.alerts),
             relay: Arc::clone(&self.relay_dialer),
+            connect_sign_in: crate::remote::ConnectSignIn::new(
+                Arc::clone(&self.connect),
+                Arc::clone(&self.relay_dialer),
+            ),
             schedules: Arc::clone(&self.schedules),
             memory: Arc::clone(&self.memory),
         };
@@ -1415,6 +1425,10 @@ impl Daemon {
                 mcp.peers(),
                 Arc::clone(&devices),
                 Arc::clone(&self.hosts),
+            )));
+            remote_tasks.push(tokio::spawn(crate::remote::run_grant_expiry(
+                Arc::clone(service),
+                Arc::clone(&devices),
             )));
             remote_tasks.push(tokio::spawn(crate::remote::run_relay(
                 state.clone(),
