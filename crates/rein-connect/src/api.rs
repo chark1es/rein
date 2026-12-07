@@ -1090,28 +1090,35 @@ async fn device_approve(
         state.config.rate_limits.auth_per_minute,
         Duration::from_secs(60),
     )?;
-    if authed.device.kind != rein_protocol::ConnectDeviceKind::Desktop.as_str() {
-        return Err(AppError::forbidden_hint(
-            "desktop_required",
-            "only the desktop app can sign its computer in",
-            "Sign the computer in from the rein desktop app, or run `reind login` on it.",
-        ));
-    }
-    let grant_id = Uuid::parse_str(&request.grant_id)
-        .map_err(|_| AppError::bad_request("grant_invalid", "grant_id is not a UUID"))?;
-    let result = state
-        .store
-        .approve_grant_for_user(
-            &state.config,
-            &state.envelope,
-            grant_id,
-            &request.user_code,
-            authed.user.id,
-        )
-        .await;
-    let device = match result {
+    // Every refusal past the rate limit is audited against the caller, the
+    // checks before the grant is read included. (A rate-limited request is
+    // not: writing a row for each would undo the limit.)
+    let approval = async {
+        if authed.device.kind != rein_protocol::ConnectDeviceKind::Desktop.as_str() {
+            return Err(AppError::forbidden_hint(
+                "desktop_required",
+                "only the desktop app can sign its computer in",
+                "Sign the computer in from the rein desktop app, or run `reind login` on it.",
+            ));
+        }
+        let grant_id = Uuid::parse_str(&request.grant_id)
+            .map_err(|_| AppError::bad_request("grant_invalid", "grant_id is not a UUID"))?;
+        state
+            .store
+            .approve_grant_for_user(
+                &state.config,
+                &state.envelope,
+                grant_id,
+                &request.user_code,
+                authed.user.id,
+            )
+            .await
+    };
+    let device = match approval.await {
         Ok(device) => device,
         Err(error) => {
+            // A malformed id is kept only as far as an id could reach.
+            let target: String = request.grant_id.chars().take(64).collect();
             state
                 .store
                 .audit(
@@ -1119,7 +1126,7 @@ async fn device_approve(
                     Some(authed.device.id),
                     "auth.device_approve_refused",
                     Some("grant"),
-                    Some(&grant_id.to_string()),
+                    Some(&target),
                     serde_json::json!({"code": error.body().code}),
                 )
                 .await
@@ -1127,6 +1134,7 @@ async fn device_approve(
             return Err(error);
         }
     };
+    let grant_id = request.grant_id.as_str();
     state
         .store
         .audit(
@@ -1136,7 +1144,7 @@ async fn device_approve(
             Some("device"),
             Some(&device.id.to_string()),
             serde_json::json!({
-                "grant": grant_id.to_string(),
+                "grant": grant_id,
                 "machine": device.machine_id.map(|id| id.to_string()),
             }),
         )

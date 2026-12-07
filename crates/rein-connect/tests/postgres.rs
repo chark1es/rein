@@ -5829,3 +5829,48 @@ async fn a_provider_answer_never_overwrites_a_desktop_approval() {
         assert_eq!(again["status"], "approved", "{again}");
     }
 }
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn every_refused_approval_is_audited() {
+    let state = test_state().await;
+    let phone = actor(&state, ConnectDeviceKind::Mobile, None).await;
+    let desktop = actor(&state, ConnectDeviceKind::Desktop, None).await;
+    let (grant_id, user_code) = pending_grant(&state, ConnectDeviceKind::Daemon, None).await;
+
+    let refusals = |device_id: Uuid, code: &'static str| {
+        let pool = state.store.pool().clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM audit_log WHERE action = 'auth.device_approve_refused'
+                 AND actor_device_id = $1 AND metadata->>'code' = $2",
+            )
+            .bind(device_id)
+            .bind(code)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+
+    // Not a desktop: refused before the grant is read, and still audited.
+    let (status, body) = send(&state, approve(&phone, grant_id, &user_code)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "desktop_required", "{body}");
+    assert_eq!(refusals(phone.device.id, "desktop_required").await, 1);
+
+    // A malformed grant id.
+    let (status, body) = send(
+        &state,
+        request(
+            Method::POST,
+            "/v1/auth/device/approve",
+            Some(&desktop),
+            Some(serde_json::json!({"grant_id": "not-a-grant", "user_code": user_code})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], "grant_invalid", "{body}");
+    assert_eq!(refusals(desktop.device.id, "grant_invalid").await, 1);
+}
