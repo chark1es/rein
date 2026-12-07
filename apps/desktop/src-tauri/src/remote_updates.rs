@@ -4,7 +4,8 @@
 //! channel (`control.rs`). Prepare drives this app's own updater (ADR-043)
 //! with the step rules in `remote_update.rs` until the update is downloaded,
 //! and keeps a preparation for five minutes. Commit installs exactly that
-//! download through the same handoff as "Restart to update": the daemon is
+//! download, with no re-check of the feed, through the same reservation and
+//! handoff as "Restart to update": the daemon is
 //! stopped, `reind` verified unlocked, the install recorded, and the app
 //! relaunches. Every stage goes back to the daemon as a report.
 
@@ -255,7 +256,14 @@ async fn commit(app: &AppHandle, request_id: String) {
     // failure returns. The daemon may already be stopped then, so the report
     // can go nowhere; the asking rein sees the machine come back on the old
     // version instead, and this app's record says the update did not apply.
-    let outcome = updates::install_admitted(app, Some(&version)).await;
+    // Exactly the prepared download: no re-check swaps in a newer release
+    // under the consent given for this one.
+    let outcome = updates::install_admitted(
+        app,
+        Some(&version),
+        crate::update_machine::InstallOrigin::Remote,
+    )
+    .await;
     {
         let state = app.state::<RemoteUpdates>();
         let mut inner = state.lock();

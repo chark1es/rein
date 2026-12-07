@@ -161,6 +161,7 @@ export type RunFailure =
   | { kind: "daemon"; failure: HostUpdateFailure; detail: string | null }
   | { kind: "unreachable" }
   | { kind: "didNotComeBack" }
+  /** It came back on another version than the one prepared. */
   | { kind: "stillOld"; version: string }
   | { kind: "cancelled" };
 
@@ -191,11 +192,12 @@ export function runFromStage(stage: HostUpdateStage): HostRun | null {
 }
 
 /**
- * The proof: after the restart the machine answers again. On the target
- * version (or newer) it updated; on its old one the install did not take.
+ * The proof: after the restart the machine answers again, on exactly the
+ * version it prepared and the person agreed to. Any other version (its old
+ * one, or one installed some other way meanwhile) is not this update.
  */
 export function proveRestart(reconnectedVersion: string, target: string): HostRun {
-  return compareVersions(reconnectedVersion, target) >= 0
+  return compareVersions(reconnectedVersion, target) === 0 && parse(reconnectedVersion) !== null
     ? { kind: "updated", version: reconnectedVersion }
     : { kind: "failed", failure: { kind: "stillOld", version: reconnectedVersion } };
 }

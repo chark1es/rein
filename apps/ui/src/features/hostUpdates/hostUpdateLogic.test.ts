@@ -167,7 +167,13 @@ describe("runs", () => {
 
   it("proves an install only by the machine answering on the new version", () => {
     expect(proveRestart("2.2.0", "2.2.0")).toEqual({ kind: "updated", version: "2.2.0" });
-    expect(proveRestart("2.3.0", "2.2.0")).toEqual({ kind: "updated", version: "2.3.0" });
+    // Only the prepared version proves the update the person agreed to.
+    expect(proveRestart("2.3.0", "2.2.0")).toEqual({
+      kind: "failed",
+      failure: { kind: "stillOld", version: "2.3.0" },
+    });
+    expect(proveRestart("v2.2.0", "2.2.0")).toEqual({ kind: "updated", version: "v2.2.0" });
+    expect(proveRestart("nonsense", "2.2.0").kind).toBe("failed");
     expect(proveRestart("2.1.0", "2.2.0")).toEqual({
       kind: "failed",
       failure: { kind: "stillOld", version: "2.1.0" },
