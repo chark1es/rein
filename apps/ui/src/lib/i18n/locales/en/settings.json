@@ -570,7 +570,8 @@
         "silent": "The connection went quiet, so it was dropped.",
         "closed": "rein-connect closed the connection.",
         "restarting": "rein-connect is restarting.",
-        "refresh_failed": "Couldn’t renew this computer’s sign-in."
+        "refresh_failed": "Couldn’t renew this computer’s sign-in.",
+        "unknown": "The last attempt to reach rein-connect failed."
       }
     }
   },

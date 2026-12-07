@@ -561,7 +561,8 @@
         "silent": "接続が応答しなくなったため切断しました。",
         "closed": "rein-connect が接続を閉じました。",
         "restarting": "rein-connect を再起動しています。",
-        "refresh_failed": "このコンピューターのサインインを更新できませんでした。"
+        "refresh_failed": "このコンピューターのサインインを更新できませんでした。",
+        "unknown": "前回の rein-connect への接続に失敗しました。"
       }
     }
   },

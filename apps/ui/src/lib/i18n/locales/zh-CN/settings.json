@@ -561,7 +561,8 @@
         "silent": "连接长时间没有响应，已断开。",
         "closed": "rein-connect 关闭了连接。",
         "restarting": "rein-connect 正在重启。",
-        "refresh_failed": "无法续期此电脑的登录。"
+        "refresh_failed": "无法续期此电脑的登录。",
+        "unknown": "上次连接 rein-connect 的尝试失败了。"
       }
     }
   },

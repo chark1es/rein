@@ -50,6 +50,14 @@ describe("relay link row", () => {
     expect(html).toContain("Next try at");
   });
 
+  it("words a reason this app does not know instead of showing its key", () => {
+    const html = render(
+      status({ state: "connecting", last_error: "brand_new_reason" as never, attempts: 1 }),
+    );
+    expect(html).toContain("The last attempt to reach rein-connect failed.");
+    expect(html).not.toContain("hosts.relayLink");
+  });
+
   it("shows a refused upgrade's status code", () => {
     const html = render(status({ state: "connecting", last_error: "refused", http_status: 502 }));
     expect(html).toContain("HTTP 502");

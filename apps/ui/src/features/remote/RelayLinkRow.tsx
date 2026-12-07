@@ -177,7 +177,10 @@ export function RelayLinkView({
       const reason = status.last_error
         ? status.last_error === "refused" && status.http_status
           ? t("hosts.relayLink.reason.refusedStatus", { status: status.http_status })
-          : t(`hosts.relayLink.reason.${status.last_error}`)
+          : // A newer daemon may name a reason this app does not know yet.
+            t(`hosts.relayLink.reason.${status.last_error}`, {
+              defaultValue: t("hosts.relayLink.reason.unknown"),
+            })
         : t("hosts.relayLink.connecting");
       const next =
         status.next_retry_at && Date.parse(status.next_retry_at) > now
