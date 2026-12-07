@@ -6043,3 +6043,91 @@ the service managers already are; trusting the daemon's "installed" frame as suc
 local process drive the app's updater through a loopback socket or an environment secret instead
 of the pipes only the parent holds; choosing the install mode in the release config, where one file
 serves both installers.
+
+## ADR-096: Signing in on the desktop also signs in this computer
+
+**Status:** Accepted
+
+A person signed in to rein-connect on their Windows desktop app and on their Android phone, and the
+phone still had no computer to open. Signing the desktop app in registers only the app, as a
+`desktop` viewer device. A computer is reachable through the relay only when its daemon holds a
+session of its own (a `daemon` device with a machine), and the only way to get one was `reind login`
+in a terminal. Settings showed that command, but people read "the desktop is signed in" as "this
+computer is reachable", as T3 Code's desktop makes its host available when you sign in. The daemon
+also said nothing while it idled signed out, which made this hard to see.
+
+**The decision.** When the desktop app is signed in and attached to its own local daemon, it signs
+that daemon in to the same account, with no second trip through the browser:
+
+1. The app asks its daemon `StartConnectSignIn { connect_url, provider, machine_name?,
+   expected_user_id?, replace }` over the loopback socket. The daemon starts an ordinary device
+   grant as a `daemon` device (the same registration as `reind login`: the host name as the
+   machine name unless one is given, its Noise key, its connect proof key) and answers
+   `ConnectSignIn { started { grant_id, user_code, verification_uri(_complete), expires_in } }`.
+   It then polls the grant in the background with the CLI's own loop.
+2. The app calls `POST /v1/auth/device/approve { grant_id, user_code }` with its own
+   authenticated, DPoP-signed session. The relay approves the grant for the caller's account.
+3. The daemon's next `device/poll` collects its tokens exactly as after a provider approval, saves
+   them as `reind login` does, and tells its relay connector to read them at once instead of at the
+   next five-second credentials poll. `GetRelayStatus` carries the sign-in's progress
+   (`sign_in { state: waiting | signed_in | failed, error }`), and the app waits for it.
+
+**The relay endpoint.** `POST /v1/auth/device/approve` uses the same authentication extractor as
+every protected route and is rate limited per account (the auth budget). It accepts only when the
+caller is a `desktop` device, the grant exists, its `user_code` matches (compared in constant time,
+ignoring case, dashes and spaces, and checked before anything else so a wrong guess learns nothing),
+it is a `daemon` grant, it is `pending` and unexpired, and its proof key is not revoked. It
+registers the daemon device and its machine under the caller's account with no OIDC profile, using
+the same device registration as every sign-in (`register_device_in`), creates the session and stores
+the sealed refresh token on the grant, all in one transaction under a row lock on the grant. Codes:
+`desktop_required` and `grant_code_mismatch` / `grant_not_daemon` / `device_revoked` (403),
+`grant_not_found` (404), `grant_expired` / `grant_denied` / `grant_already_approved` (409). The same
+account approving again gets the same device back, so a retried request is harmless. Every
+approval and refusal is audited against the caller (`auth.device_approved`,
+`auth.device_approve_refused`).
+
+**The provider's grant.** Starting the daemon's grant still creates the provider-side grant at the
+OIDC provider; it is never approved there and expires on its own. `device_poll` already answers an
+`approved` grant from the stored session before it asks the provider. We kept it, rather than adding
+a "session approval only" start that skips the provider: it keeps `/v1/auth/device/start` exactly as
+older daemons and relays know it, and the browser link stays a valid fallback for the same grant.
+Because a provider approval can now race a desktop's, `approve_device_grant` approves only a grant
+that is still `pending`; a provider approval that loses the race revokes the session it just issued,
+and the poll answers with the stored one.
+
+**Only this computer's own app.** `StartConnectSignIn` and `CancelConnectSignIn` need `admin` and
+are refused on every remote session (direct Noise or relayed) whatever its scopes, before they reach
+the service: a paired device must not be able to move a computer to an account it controls. The
+plain `/ws` socket is loopback-only and token-authenticated, so the local app is the only caller.
+
+**Never a silent move.** One sign-in runs at a time; a new start replaces the one in progress. A
+computer that already holds a session on the same rein-connect for the same account answers
+`already_signed_in`; one signed in to another relay or another account answers
+`signed_in_elsewhere { connect_url, conflict: different_relay | different_account }` and starts
+nothing. Only `replace: true`, from the person's "Use this account" button, signs it in again.
+Switching accounts on the same relay first gives the daemon a new connect proof key, because the old
+key belongs to the old account there and would be refused (`device_key_claimed`). The old account
+keeps a stale computer until someone removes it; we do not sign the old session out first, so a
+failed switch leaves the computer where it was as far as possible.
+
+**The app.** It runs once per app start, sign-in or new connection to the local daemon (a daemon
+that could not be asked is tried again when that connection is next ready), and again only when
+the person presses **Make this computer reachable**. It never loops on its own. It is skipped when
+the app is attached to a remote machine, on the phone and in the browser. The relay-link row in
+Settings → Hosts says "Making this computer reachable…", then "Reachable from your other devices";
+a failure gets one short reason and the button, with the `reind login` command kept as quieter help.
+A daemon or relay older than this answers the request as unknown or the endpoint with 404, and the
+row falls back to today's `reind login` hint; the app cancels the daemon's grant first.
+
+**Signing out.** Signing the desktop app out does not sign the computer out: the phone should still
+reach it. The app's sign-out confirmation says so. `reind logout` (or revoking the computer under
+Devices) is how a computer leaves the account.
+
+**Logs.** The connector logs once at info when it idles because this computer is not signed in, once
+when a session appears, and once when the computer first becomes reachable after start.
+
+Rejected: registering the daemon from the desktop app's own sign-in (the relay would have to trust
+the app to speak for a key it does not hold); a second browser trip for the daemon's code (the
+person already proved who they are on this computer); auto-replacing a session on another account
+or relay; a session-approval-only grant start that skips the provider (a second start shape for
+little gain).

@@ -357,8 +357,10 @@ The daemon's identity is persisted as `transport-identity` in its data
 directory. Requests to rein-connect are signed with a separate key,
 `connect-identity`, first copied from `transport-identity` so an existing
 sign-in keeps working. If connect revokes the daemon's device, `reind login`
-replaces only that key; the Noise key paired clients have pinned stays the
-same.
+(or the desktop app's sign-in of this computer) replaces only that key; the
+Noise key paired clients have pinned stays the same. Switching the computer to
+another account on the same rein-connect replaces it too, because there the old
+key belongs to the old account (ADR-096).
 
 A non-loopback bind rejects plaintext `/ws` with `403`; loopback keeps `/ws`
 for local development and the desktop sidecar. An explicit
@@ -470,6 +472,21 @@ identity in place.
 `login` also publishes the machine's hosts (including WSL distributions) and
 its address candidates immediately; `serve` republishes them on every start.
 
+### Signing in from the desktop app (ADR-096)
+
+The desktop app signs in its own computer when it signs in, so nobody has to
+run `reind login`. Over the loopback `/ws` only (any remote session is refused,
+whatever its scopes) it sends `StartConnectSignIn { connect_url, provider,
+machine_name?, expected_user_id?, replace }`. The daemon starts the same device
+grant as `login` and answers `ConnectSignIn { started { grant_id, user_code,
+... } }`, or `already_signed_in`, or `signed_in_elsewhere { connect_url,
+conflict }` when it holds a session on another relay or account and `replace`
+is false. It polls the grant in the background with the CLI's loop; the app
+approves the grant with its own session through `POST /v1/auth/device/approve`,
+and the daemon saves the session exactly as `login` does. One sign-in runs at a
+time (`CancelConnectSignIn` stops it), and `GetRelayStatus` reports its progress
+in `sign_in { state, error }`. Signing the app out leaves the computer signed in.
+
 ### Relay connector
 
 While signed in, `serve` keeps one authenticated WebSocket to
@@ -495,7 +512,10 @@ packet to the Noise retransmit instead of stalling the socket. Logical
 sessions stay resumable in `SecureService` while the relay is away (ADR-090).
 
 The connector follows the stored session, so `reind login` after `serve`
-started brings it up within 5 s and `reind logout` takes it down. The socket,
+started brings it up within 5 s (at once when the daemon saved the session
+itself, for the desktop app) and `reind logout` takes it down. While it idles
+signed out it says so once in the log, and it logs when a session appears and
+when the computer first becomes reachable. The socket,
 and the phone alerts waiting for it, belong to that one session: another
 account, a sign-out or this computer's own revocation drops them, and a dial
 that finishes after the session changed is never used. A 401 on the

@@ -362,7 +362,21 @@ It describes the hosted service at rein.spwnd.dev, so most self-hosted relays le
 
 ### Daemon login, pairing and addresses
 
-Point a daemon at this deployment and complete the OIDC device grant:
+Signing in on the desktop app signs that computer's daemon in too (ADR-096): the
+daemon starts a device grant and the app approves it with its own session
+through `POST /v1/auth/device/approve` (`{ grant_id, user_code }`, authenticated
+and DPoP-signed like every `/v1` call). The relay accepts it only from a
+`desktop` device, for a pending, unexpired `daemon` grant whose code matches and
+whose key is not revoked, and registers the daemon and its machine under the
+caller's account. It is rate limited per account by
+`REIN_CONNECT_RATE_AUTH_PER_MINUTE` and audited (`auth.device_approved`,
+`auth.device_approve_refused`). The provider-side grant it started is never
+approved there and expires on its own; the daemon collects its tokens from
+`/v1/auth/device/poll` as usual. No migration is needed. An older relay answers
+404 and the app falls back to showing the command below.
+
+On a headless host, or to sign in without the app, point a daemon at this
+deployment and complete the OIDC device grant:
 
 ```bash
 reind login --connect https://connect.example.com --provider orbitid --name workstation
