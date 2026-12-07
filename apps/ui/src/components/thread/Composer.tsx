@@ -48,6 +48,7 @@ import { chordFromEvent, matchCommand, titleWithShortcut } from "@/lib/keybindin
 import { openPhonePanel } from "@/lib/phonePanels";
 import {
   consumeComposerRestore,
+  draftHeldByOutbox,
   editQueuedMessage,
   getState,
   sendMessage,
@@ -261,6 +262,13 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
 
   const online = connection === "online";
   const writable = online && hostOnline;
+  // A text reply to a thread the daemon already has can be written and sent
+  // while its host reconnects: the outbox holds it and sends it when the host
+  // is back (ADR-093). Files, mentions, steering and queue edits still need a
+  // live daemon, so they stay behind `writable`.
+  const typable = writable || !summary.thread_id.startsWith("local-");
+  /** Why files cannot be added or sent right now. */
+  const attachReason = writable ? null : t("disabled.attachOffline", { host: hostName });
   const disabledReason = !online
     ? t("disabled.offline", { host: hostName })
     : !hostOnline
@@ -274,7 +282,10 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   useEffect(() => {
     shownThread.current = { host: summary.host, threadId: summary.thread_id };
     const entry = readThreadDraftEntry(summary.host, summary.thread_id);
-    setText(entry.text);
+    // A reply the outbox still holds keeps its stored draft as the copy a
+    // reload recovers; the thread shows it as a row, so the box stays empty
+    // instead of inviting a second send.
+    setText(draftHeldByOutbox(summary.host, summary.thread_id, entry.revision) ? "" : entry.text);
     revision.current = entry.revision;
     historyIndex.current = -1;
     historyDraft.current = "";
@@ -425,7 +436,9 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   };
 
   const submit = async (opposite = false) => {
-    if (!writable || sending || attachments.blockedReason) return;
+    if (!typable || sending || attachments.blockedReason) return;
+    // Without a live daemon only a plain text reply can wait in the outbox.
+    if (!writable && (editing || attachments.attachments.length > 0)) return;
     if (editing) {
       await saveEdit();
       return;
@@ -456,7 +469,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     // mid-turn input now gets Steer when the client's default says so; the
     // opposite shortcut always means the other action.
     let steer = false;
-    if (running) {
+    if (running && writable) {
       const action = opposite ? (defaultAction === "steer" ? "queue" : "steer") : defaultAction;
       steer = action === "steer" && canSteer;
     }
@@ -479,6 +492,9 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     const outcome = await sendMessage(submittedThread, value, submission.attachments, {
       steer,
       ...(steer ? { observedTurnId } : {}),
+      // The outbox clears the stored draft once the daemon accepts a reply it
+      // had to hold; a recalled prompt leaves the stored draft alone.
+      ...(!recalled && submitted ? { draft: { host: submittedHost, revision: submitted } } : {}),
     });
     setSending(false);
     // A send the daemon could not confirm may already be in the turn. Keep the
@@ -498,9 +514,13 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     }
     // Clear only the draft that was sent. If this tab typed again, or another
     // tab saved newer text, that text stays in the box and in storage.
+    // A held reply keeps its stored draft until the daemon accepts it (the
+    // outbox clears it then), so a reload before that still has the words.
     const cleared = recalled
       ? false
-      : clearThreadDraftIfRevision(submittedHost, submittedThread, submitted);
+      : outcome === "queued"
+        ? true
+        : clearThreadDraftIfRevision(submittedHost, submittedThread, submitted);
     // The sent files leave their tray (and storage) whichever thread is on
     // screen now, so a reload cannot offer them as an unsent draft. Files
     // added while the send waited stay.
@@ -635,10 +655,12 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   }, [queued, editing, endEdit]);
 
   const canSend =
-    writable &&
+    typable &&
     !sending &&
     !attachments.blockedReason &&
-    (text.trim().length > 0 || attachments.attachments.length > 0);
+    (writable
+      ? text.trim().length > 0 || attachments.attachments.length > 0
+      : !editing && attachments.attachments.length === 0 && text.trim().length > 0);
 
   const replyTo = isPhone
     ? t("replyTo", { harness: harnessLabel(summary.harness) })
@@ -759,7 +781,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
         menu && rows.length > 0 ? `${menuListId}-option-${activeIndex}` : undefined
       }
       placeholder={disabledReason ?? replyTo}
-      disabled={!writable}
+      disabled={!typable}
       onChange={(event) => {
         const next = event.target.value;
         update(next);
@@ -948,6 +970,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
         editing
           ? t("send.saveTitle")
           : (attachments.blockedReason ??
+            (attachments.attachments.length > 0 ? attachReason : null) ??
             disabledReason ??
             (defaultAction === "steer" && running && canSteer
               ? t("send.steerTitle")
@@ -1007,7 +1030,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
             disabled={!writable}
             onClick={attachments.openPicker}
             aria-label={t("attach.label")}
-            title={disabledReason ?? t("attach.label")}
+            title={attachReason ?? t("attach.label")}
             className="q-ibtn"
             style={{ width: 40, height: 40, flex: "none" }}
           >
@@ -1115,7 +1138,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
             disabled={!writable}
             onClick={attachments.openPicker}
             aria-label={t("attach.label")}
-            title={disabledReason ?? titleWithShortcut(t("attach.label"), "composer.attach")}
+            title={attachReason ?? titleWithShortcut(t("attach.label"), "composer.attach")}
             className="q-ibtn"
           >
             <PaperclipIcon className="q-icon" strokeWidth={1.5} aria-hidden />
