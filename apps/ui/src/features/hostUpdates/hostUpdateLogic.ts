@@ -27,7 +27,31 @@ export function compareVersions(a: string, b: string): number {
   // A release sorts after its pre-releases.
   if (left.pre === null) return 1;
   if (right.pre === null) return -1;
-  return left.pre < right.pre ? -1 : 1;
+  return comparePrerelease(left.pre, right.pre);
+}
+
+/**
+ * Semver's pre-release order: dot-separated identifiers left to right,
+ * numeric ones by value and below alphanumeric ones, and a shorter list
+ * first when all before it are equal (`rc.9` < `rc.10` < `rc.10.1`).
+ */
+function comparePrerelease(a: string, b: string): number {
+  const left = a.split(".");
+  const right = b.split(".");
+  for (let index = 0; index < Math.max(left.length, right.length); index += 1) {
+    const x = left[index];
+    const y = right[index];
+    if (x === undefined) return -1;
+    if (y === undefined) return 1;
+    if (x === y) continue;
+    const xNumeric = /^\d+$/.test(x);
+    const yNumeric = /^\d+$/.test(y);
+    if (xNumeric && yNumeric) return Math.sign(Number(x) - Number(y));
+    if (xNumeric) return -1;
+    if (yNumeric) return 1;
+    return x < y ? -1 : 1;
+  }
+  return 0;
 }
 
 /** Whether a machine on `hostVersion` runs an older rein than `target`. */
@@ -119,7 +143,7 @@ export function collectUpdateTargets(
     if (version !== null && !isBehind(version, target)) continue;
     const skip = (reason: SkipReason) =>
       skipped.push({ machineId: machine.machineId, name: machine.name, reason });
-    const reason = skipReason(machine);
+    const reason = skipReason(machine, target);
     if (reason !== null) {
       skip(reason);
       continue;
@@ -129,8 +153,11 @@ export function collectUpdateTargets(
   return { targets, skipped };
 }
 
-/** Why one machine cannot be updated from here now, or `null` when it can. */
-export function skipReason(machine: FleetMachine): SkipReason | null {
+/**
+ * Why one machine cannot be updated from here now to `target`, or `null`
+ * when it can.
+ */
+export function skipReason(machine: FleetMachine, target: string): SkipReason | null {
   if (machine.turnedOff) return "turnedOff";
   if (machine.running) return "alreadyUpdating";
   if (!machine.online) return "offline";
@@ -143,6 +170,12 @@ export function skipReason(machine: FleetMachine): SkipReason | null {
   if (!selfUpdate.allowed) return "noPermission";
   if (selfUpdate.busy) return "alreadyUpdating";
   if (selfUpdate.method === "none") return blockedReason(selfUpdate.blocked);
+  // Installing it again would restart the machine without updating it
+  // (T3 Code's `offersNotAppliedVersion`); someone retries it there.
+  const notApplied = selfUpdate.not_applied_version;
+  if (notApplied && parse(notApplied) !== null && compareVersions(notApplied, target) === 0) {
+    return "didNotApply";
+  }
   return null;
 }
 

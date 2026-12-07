@@ -16,21 +16,32 @@ const app = vi.hoisted(() => ({
   },
   restarts: 0,
   order: [] as string[],
+  /** The page's own client is an encrypted one (a saved remote). */
+  secure: false,
+  daemonMachineId: null as string | null,
+  /** The page's own client is connected, to a daemon on this version. */
+  serverVersion: null as string | null,
 }));
 
 vi.mock("@/features/remote/remoteStore", () => ({
   getRemoteState: () => remote,
   machineVerified: () => "unknown",
+  remoteUsesFixtures: () => false,
   shellKind: () => "desktop",
   useRemote: () => null,
 }));
-vi.mock("@/features/remote/active", () => ({ readActiveRemote: () => null }));
+vi.mock("@/lib/client/config", () => ({
+  DEFAULT_WS_URL: "ws://127.0.0.1:47800/ws",
+  readBootConfig: () => ({ secure: app.secure, token: "t", daemonUrl: null }),
+}));
 vi.mock("@/lib/store/appStore", () => ({
   getState: () => ({
-    connection: { status: "offline" },
-    serverVersion: null,
-    selfUpdate: null,
-    daemonMachineId: null,
+    connection: { status: app.serverVersion ? "online" : "offline" },
+    serverVersion: app.serverVersion,
+    selfUpdate: app.serverVersion
+      ? { method: "daemon", blocked: null, allowed: true, busy: false, not_applied_version: null }
+      : null,
+    daemonMachineId: app.daemonMachineId,
   }),
   useApp: () => null,
 }));
@@ -42,12 +53,17 @@ vi.mock("@/features/updates/appUpdateStore", () => ({
   },
 }));
 
-import { type HostSession, setSessionOpenerForTests } from "./hostSessions";
+import { type HostSession, type SessionPurpose, setSessionOpenerForTests } from "./hostSessions";
 import {
   answerConfirmation,
+  fleet,
   getHostUpdates,
+  probeMachines,
+  probeSignature,
+  type RunOptions,
   resetHostUpdatesForTests,
   runOnSession,
+  setLoopbackForTests,
   updateAll,
   updateMachine,
 } from "./hostUpdateStore";
@@ -94,6 +110,8 @@ class FakeMachine implements HostSession {
   sent: ClientRequest[] = [];
   running = 0;
   prepareRefused: unknown = null;
+  /** Refusals the next commits get, in order. */
+  commitRefusals: unknown[] = [];
   closed = false;
   constructor(
     readonly name: string,
@@ -112,8 +130,12 @@ class FakeMachine implements HostSession {
     if (body.type === "prepare_host_update") {
       return { type: "host_update", refused: this.prepareRefused };
     }
-    app.order.push(this.name);
-    return { type: "host_update", refused: null };
+    if (body.type === "cancel_host_update") {
+      return { type: "host_update", refused: null };
+    }
+    const refused = this.commitRefusals.shift() ?? null;
+    if (refused === null) app.order.push(this.name);
+    return { type: "host_update", refused };
   }
   onHostUpdate(listener: (event: HostUpdateEvent) => void) {
     this.updates.add(listener);
@@ -129,6 +151,12 @@ class FakeMachine implements HostSession {
   }
   close() {
     this.closed = true;
+  }
+  commits(): ClientRequest[] {
+    return this.sent.filter((body) => body.type === "commit_host_update");
+  }
+  cancelled(): boolean {
+    return this.sent.some((body) => body.type === "cancel_host_update");
   }
   requestId(): string {
     const prepare = this.sent.find((body) => body.type === "prepare_host_update");
@@ -163,22 +191,31 @@ async function until(check: () => boolean) {
   expect(check()).toBe(true);
 }
 
+const alone: RunOptions = { consented: false, confirmTurns: async () => false };
+
 beforeEach(() => {
   resetHostUpdatesForTests();
+  setLoopbackForTests(async () => null);
   app.update = null;
   app.restarts = 0;
   app.order = [];
+  app.secure = false;
+  app.daemonMachineId = null;
+  app.serverVersion = null;
   remote.machines = [];
   remote.activeMachineId = null;
 });
 
-afterEach(() => setSessionOpenerForTests(null));
+afterEach(() => {
+  setSessionOpenerForTests(null);
+  setLoopbackForTests(null);
+});
 
 describe("runOnSession", () => {
   it("reports each stage, commits when ready and proves the update by the reconnect", async () => {
     const machine = new FakeMachine("orion", "2.1.0");
     const seen: string[] = [];
-    const done = runOnSession(machine, false, (run) => seen.push(run.kind));
+    const done = runOnSession(machine, alone, (run) => seen.push(run.kind));
     await tick();
     machine.emit({ stage: "checking" });
     machine.emit({ stage: "downloading", percent: 50 });
@@ -202,7 +239,7 @@ describe("runOnSession", () => {
 
   it("fails when the machine comes back on its old version", async () => {
     const machine = new FakeMachine("orion", "2.1.0");
-    const done = runOnSession(machine, false, () => {});
+    const done = runOnSession(machine, alone, () => {});
     await tick();
     machine.emit({ stage: "ready_to_install", target_version: "2.2.0" });
     await until(() => machine.sent.some((body) => body.type === "commit_host_update"));
@@ -216,13 +253,13 @@ describe("runOnSession", () => {
   it("ends on a refusal or a failure frame without committing", async () => {
     const refused = new FakeMachine("orion", "2.1.0");
     refused.prepareRefused = { kind: "busy" };
-    expect(await runOnSession(refused, false, () => {})).toEqual({
+    expect(await runOnSession(refused, alone, () => {})).toEqual({
       kind: "failed",
       failure: { kind: "daemon", failure: { kind: "busy" }, detail: null },
     });
 
     const failing = new FakeMachine("orion", "2.1.0");
-    const done = runOnSession(failing, false, () => {});
+    const done = runOnSession(failing, alone, () => {});
     await tick();
     failing.emit({
       stage: "failed",
@@ -235,11 +272,30 @@ describe("runOnSession", () => {
 });
 
 describe("updating machines", () => {
+  const opened: Array<[string, SessionPurpose]> = [];
   function fleetOf(...machines: FakeMachine[]) {
     remote.machines = machines.map((machine) => summary(`m-${machine.name}`, machine.name));
     const byId = new Map(machines.map((machine) => [`m-${machine.name}`, machine]));
-    setSessionOpenerForTests({ open: (id) => byId.get(id) ?? null });
+    opened.length = 0;
+    setSessionOpenerForTests({
+      open: (id, purpose) => {
+        opened.push([id, purpose]);
+        return byId.get(id) ?? null;
+      },
+    });
   }
+
+  function downloaded(version: string) {
+    app.update = {
+      currentVersion: "2.1.0",
+      availableVersion: version,
+      downloadedVersion: version,
+      status: "downloaded",
+    };
+  }
+
+  const prepared = (machine: FakeMachine) =>
+    until(() => machine.sent.some((body) => body.type === "prepare_host_update"));
 
   it("asks before stopping running turns, and a no changes nothing", async () => {
     const machine = new FakeMachine("orion", "2.1.0");
@@ -301,5 +357,158 @@ describe("updating machines", () => {
     expect(app.order.slice(0, 2).sort()).toEqual(["orion", "vega"]);
     expect(app.order[2]).toBe("local");
     expect(current.sent.some((body) => body.type === "prepare_host_update")).toBe(false);
+  });
+
+  it("stops turns only on the machines the person agreed about", async () => {
+    const orion = new FakeMachine("orion", "2.1.0");
+    const vega = new FakeMachine("vega", "2.1.0");
+    orion.running = 1;
+    fleetOf(orion, vega);
+    await probeMachines(true);
+    downloaded("2.2.0");
+    const all = updateAll();
+    await until(() => getHostUpdates().confirm !== null);
+    expect(getHostUpdates().confirm?.machines.map((entry) => entry.machineId)).toEqual(["m-orion"]);
+    answerConfirmation(true);
+    // Work starts on vega while it downloads: its commit is refused, and the
+    // person is asked about vega before its turns stop.
+    vega.commitRefusals.push({ kind: "active_turns", count: 1 });
+    for (const machine of [orion, vega]) {
+      await prepared(machine);
+      machine.emit({ stage: "ready_to_install", target_version: "2.2.0" });
+    }
+    await until(() => orion.commits().length === 1 && vega.commits().length === 1);
+    expect(orion.commits()[0]).toMatchObject({ stop_running_turns: true });
+    expect(vega.commits()[0]).toMatchObject({ stop_running_turns: false });
+    await until(() => getHostUpdates().confirm !== null);
+    expect(getHostUpdates().confirm?.machines).toEqual([
+      { machineId: "m-vega", name: "vega", running: 1 },
+    ]);
+    answerConfirmation(true);
+    await until(() => vega.commits().length === 2);
+    expect(vega.commits()[1]).toMatchObject({ stop_running_turns: true });
+    orion.restart("2.2.0");
+    vega.restart("2.2.0");
+    expect(await all).toBe("done");
+    expect(app.restarts).toBe(1);
+  });
+
+  it("a no about a machine whose turns started meanwhile cancels the rest and this app's restart", async () => {
+    const orion = new FakeMachine("orion", "2.1.0");
+    const vega = new FakeMachine("vega", "2.1.0");
+    fleetOf(orion, vega);
+    await probeMachines(true);
+    downloaded("2.2.0");
+    const all = updateAll();
+    vega.commitRefusals.push({ kind: "active_turns", count: 2 });
+    await prepared(vega);
+    await prepared(orion);
+    vega.emit({ stage: "ready_to_install", target_version: "2.2.0" });
+    await until(() => getHostUpdates().confirm !== null);
+    answerConfirmation(false);
+    // Orion was still downloading: its preparation is cancelled there too.
+    await until(() => vega.cancelled() && orion.cancelled());
+    expect(await all).toBe("cancelled");
+    expect(orion.commits()).toEqual([]);
+    expect(app.restarts).toBe(0);
+    expect(getHostUpdates().runs).toEqual({});
+  });
+
+  it("declining the first question cancels Update all, this app's restart included", async () => {
+    const orion = new FakeMachine("orion", "2.1.0");
+    orion.running = 1;
+    fleetOf(orion);
+    await probeMachines(true);
+    downloaded("2.2.0");
+    const all = updateAll();
+    await until(() => getHostUpdates().confirm !== null);
+    answerConfirmation(false);
+    expect(await all).toBe("cancelled");
+    expect(app.restarts).toBe(0);
+    expect(orion.sent.some((body) => body.type === "prepare_host_update")).toBe(false);
+  });
+
+  it("this app's machine is known from its loopback daemon with a saved remote, and never a target", async () => {
+    const orion = new FakeMachine("orion", "2.1.0");
+    const atlas = new FakeMachine("atlas", "2.1.0");
+    fleetOf(orion, atlas);
+    // The page shows orion through a saved remote; atlas runs this app.
+    app.secure = true;
+    app.daemonMachineId = "m-orion";
+    app.serverVersion = "2.1.0";
+    remote.activeMachineId = "m-orion";
+    setLoopbackForTests(async () => ({ machineId: "m-atlas", version: "2.1.0" }));
+    downloaded("2.2.0");
+    const all = updateAll();
+    await until(() => getHostUpdates().localMachine === "m-atlas");
+    const facts = fleet(remote.machines);
+    expect(facts.find((machine) => machine.machineId === "m-atlas")?.hostedByThisApp).toBe(true);
+    expect(facts.find((machine) => machine.machineId === "m-orion")?.hostedByThisApp).toBe(false);
+    expect(facts.find((machine) => machine.machineId === "m-atlas")?.probe?.version).toBe("2.1.0");
+    await until(() => getHostUpdates().runs["m-orion"] !== undefined || app.restarts > 0);
+    expect(await updateMachine("m-atlas")).toBe("done");
+    expect(opened.some(([id]) => id === "m-atlas")).toBe(false);
+    expect(atlas.sent).toEqual([]);
+    // Orion, the machine on screen, is updated on a session of its own.
+    expect(opened).toContainEqual(["m-orion", "update"]);
+    await prepared(orion);
+    orion.emit({ stage: "ready_to_install", target_version: "2.2.0" });
+    await until(() => orion.commits().length === 1);
+    // Switching machines meanwhile changes nothing for the run.
+    remote.activeMachineId = "m-atlas";
+    orion.restart("2.2.0");
+    expect(await all).toBe("done");
+    expect(getHostUpdates().runs["m-orion"]).toEqual({ kind: "updated", version: "2.2.0" });
+  });
+
+  it("probes a machine when it comes online or changes connection, and keeps its version when it goes away", async () => {
+    const orion = new FakeMachine("orion", "2.1.0");
+    const vega = new FakeMachine("vega", "2.0.0");
+    fleetOf(orion, vega);
+    const vegaSummary = remote.machines[1] as MachineSummary;
+    remote.machines[1] = { ...vegaSummary, online: false };
+    await probeMachines();
+    expect(Object.keys(getHostUpdates().probes)).toEqual(["m-orion"]);
+    const before = probeSignature(remote.machines);
+    remote.machines[1] = { ...vegaSummary, online: true };
+    expect(probeSignature(remote.machines)).not.toBe(before);
+    // Within the minute: only the machine that came online is asked.
+    opened.length = 0;
+    await probeMachines();
+    expect(opened).toEqual([["m-vega", "probe"]]);
+    expect(getHostUpdates().probes["m-vega"]?.version).toBe("2.0.0");
+
+    // Another connection to the same machine is probed again.
+    remote.machines[0] = { ...(remote.machines[0] as MachineSummary), addresses: ["10.0.0.2"] };
+    opened.length = 0;
+    await probeMachines();
+    expect(opened).toEqual([["m-orion", "probe"]]);
+
+    // A probe that fails keeps the last version, and says offline.
+    vega.ready = () => Promise.reject(new Error("timeout"));
+    opened.length = 0;
+    await probeMachines(true);
+    expect(opened.map(([id]) => id).sort()).toEqual(["m-orion", "m-vega"]);
+    expect(getHostUpdates().probes["m-vega"]?.version).toBe("2.0.0");
+    expect(getHostUpdates().unreachable["m-vega"]).toBe(true);
+  });
+
+  it("a finished update leaves the row after a while", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const orion = new FakeMachine("orion", "2.1.0");
+      fleetOf(orion);
+      const run = updateMachine("m-orion");
+      await prepared(orion);
+      orion.emit({ stage: "ready_to_install", target_version: "2.2.0" });
+      await until(() => orion.commits().length === 1);
+      orion.restart("2.2.0");
+      await run;
+      expect(getHostUpdates().runs["m-orion"]?.kind).toBe("updated");
+      vi.advanceTimersByTime(10_000);
+      expect(getHostUpdates().runs["m-orion"]).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

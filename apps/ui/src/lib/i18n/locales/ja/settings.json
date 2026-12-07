@@ -1397,7 +1397,7 @@
       "appUnresponsive": "そのマシンのアプリが応答しませんでした",
       "unreachable": "マシンに接続できませんでした",
       "didNotComeBack": "時間内に復帰しませんでした",
-      "stillOld": "{{version}} のまま復帰しました",
+      "stillOld": "{{version}} で復帰しました",
       "cancelled": "キャンセルされました"
     },
     "confirmTitle": "実行中の作業を停止しますか？",

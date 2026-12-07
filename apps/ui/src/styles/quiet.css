@@ -9748,3 +9748,11 @@ button.q-upd-notes:hover {
   color: var(--fg-2);
   padding-inline-start: 12px;
 }
+/* On a phone the row's Update is a full 44 px target, not just its hit area. */
+@media (pointer: coarse), (max-width: 639px) {
+  .q-btn.q-host-ver-btn {
+    min-height: 44px;
+    padding: 0 14px;
+    font-size: 13px;
+  }
+}

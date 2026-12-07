@@ -1397,7 +1397,7 @@
       "appUnresponsive": "那台机器上的应用没有响应",
       "unreachable": "无法连接那台机器",
       "didNotComeBack": "它没有及时恢复",
-      "stillOld": "它恢复后仍是 {{version}}",
+      "stillOld": "它恢复后运行的是 {{version}}",
       "cancelled": "已取消"
     },
     "confirmTitle": "停止正在运行的工作？",

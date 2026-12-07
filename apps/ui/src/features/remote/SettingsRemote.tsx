@@ -25,6 +25,7 @@ import {
   UpdateAllButton,
   useFleet,
 } from "@/features/hostUpdates/HostUpdates";
+import { probeMachines } from "@/features/hostUpdates/hostUpdateStore";
 import type {
   ConnectDevice,
   HostSummary,
@@ -185,7 +186,14 @@ export function MachineRows({
         <h2>{t("hosts.machines")}</h2>
         <div className="q-harness-head">
           <UpdateAllButton list={fleet} target={target} />
-          <RefreshButton onRefresh={refresh} />
+          <RefreshButton
+            onRefresh={async () => {
+              const ok = await refresh();
+              // A manual refresh asks every machine for its version again.
+              if (ok) await probeMachines(true);
+              return ok;
+            }}
+          />
         </div>
       </div>
       <table className="q-tbl">

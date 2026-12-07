@@ -45,6 +45,14 @@ describe("versions", () => {
     expect(compareVersions("2.2.0-mock", "2.2.0")).toBe(-1);
     expect(compareVersions("v2.3.0", "2.2.9")).toBe(1);
     expect(compareVersions("not a version", "2.2.0")).toBe(0);
+    // Pre-releases by semver: numeric identifiers by value, below words.
+    expect(compareVersions("2.3.0-rc.9", "2.3.0-rc.10")).toBe(-1);
+    expect(compareVersions("2.3.0-rc.10", "2.3.0-rc.9")).toBe(1);
+    expect(compareVersions("2.3.0-rc.10", "2.3.0-rc.10.1")).toBe(-1);
+    expect(compareVersions("2.3.0-1", "2.3.0-alpha")).toBe(-1);
+    expect(compareVersions("2.3.0-alpha", "2.3.0-beta")).toBe(-1);
+    expect(compareVersions("2.3.0-rc.2", "2.3.0-rc.2")).toBe(0);
+    expect(isBehind("2.3.0-rc.9", "2.3.0-rc.10")).toBe(true);
     expect(isBehind("2.1.0", "2.2.0")).toBe(true);
     expect(isBehind("2.2.0", "2.2.0")).toBe(false);
     expect(isBehind(null, "2.2.0")).toBe(false);
@@ -128,9 +136,18 @@ describe("collectUpdateTargets", () => {
         },
         "devBuild",
       ],
+      [
+        {
+          probe: {
+            version: "2.1.0",
+            selfUpdate: { ...updatable, not_applied_version: "2.2.0" },
+          },
+        },
+        "didNotApply",
+      ],
     ];
     for (const [overrides, reason] of cases) {
-      expect(skipReason(machine(overrides)), JSON.stringify(overrides)).toBe(reason);
+      expect(skipReason(machine(overrides), "2.2.0"), JSON.stringify(overrides)).toBe(reason);
       const { targets, skipped } = collectUpdateTargets([machine(overrides)], "2.2.0");
       expect(targets).toEqual([]);
       expect(skipped).toEqual([{ machineId: "m-orion", name: "orion", reason }]);
@@ -138,6 +155,16 @@ describe("collectUpdateTargets", () => {
     expect(
       skipReason(
         machine({ probe: { version: "2.1.0", selfUpdate: { ...updatable, method: "desktop" } } }),
+        "2.2.0",
+      ),
+    ).toBe(null);
+    // A newer release than the one that did not apply is offered again.
+    expect(
+      skipReason(
+        machine({
+          probe: { version: "2.1.0", selfUpdate: { ...updatable, not_applied_version: "2.2.0" } },
+        }),
+        "2.3.0",
       ),
     ).toBe(null);
   });

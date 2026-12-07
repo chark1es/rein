@@ -1,17 +1,18 @@
 /**
  * The mock account's machines for updates (`?mock=1` and demo mode only;
- * loaded on demand by `sessionOpener`). The machine in use answers through
- * the mock client; `orion` runs an older rein that can update itself and has
- * a turn running, so every step of the flow can be seen. Nothing here reaches
- * a daemon.
+ * loaded on demand by `sessionOpener`). The machine in use starts on the
+ * version the mock client reported; the others run an older rein that can
+ * update itself and has a turn running, so every step of the flow can be
+ * seen. Nothing here reaches a daemon.
  */
 
 import { getRemoteState } from "@/features/remote/remoteStore";
 import type { ClientRequest, HostUpdateEvent, HostUpdateStage, ThreadSummary } from "@/gen";
 import { CLIENT_VERSION } from "@/lib/client/client";
 import type { ConnectionSnapshot, ReadyInfo } from "@/lib/client/types";
+import { getState as getAppState } from "@/lib/store/appStore";
 
-import { type HostSession, type HostSessionOpener, liveSessions } from "./hostSessions";
+import type { HostSession, HostSessionOpener } from "./hostSessions";
 import { targetVersion } from "./hostUpdateStore";
 
 /** One release before this app's, so the mock machine is behind. */
@@ -30,7 +31,8 @@ function stepMs(): number {
 const versions = new Map<string, string>();
 
 function mockSession(machineId: string): HostSession {
-  const version = versions.get(machineId) ?? olderVersion(CLIENT_VERSION);
+  const inUse = getRemoteState().activeMachineId === machineId ? getAppState().serverVersion : null;
+  const version = versions.get(machineId) ?? inUse ?? olderVersion(CLIENT_VERSION);
   versions.set(machineId, version);
   const updates = new Set<(event: HostUpdateEvent) => void>();
   const readies = new Set<(info: ReadyInfo) => void>();
@@ -147,9 +149,6 @@ function mockSession(machineId: string): HostSession {
 
 export const mockSessions: HostSessionOpener = {
   open(machineId) {
-    if (getRemoteState().activeMachineId === machineId) {
-      return liveSessions.open(machineId);
-    }
     const machine = getRemoteState().machines.find((candidate) => candidate.id === machineId);
     if (!machine?.online) return null;
     return mockSession(machineId);

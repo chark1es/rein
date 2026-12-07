@@ -4,17 +4,23 @@
  * The store reads each machine's version and update capability from its
  * daemon's `hello` (the machine in use from the app's own handshake, the
  * others through a short probe), runs one machine's update or "Update all",
- * and follows each to its proof: the machine answering again on the new
- * version. This app's own update stays last, because it restarts this app.
+ * and follows each to its proof: the machine answering again on the version
+ * it prepared. This app's own update stays last, because it restarts this
+ * app, and this app's own machine is never updated from here.
  */
 
 import { useSyncExternalStore } from "react";
-import { readActiveRemote } from "@/features/remote/active";
-import { getRemoteState, machineVerified, shellKind } from "@/features/remote/remoteStore";
+import {
+  getRemoteState,
+  machineVerified,
+  remoteUsesFixtures,
+  shellKind,
+} from "@/features/remote/remoteStore";
 import { readyVersion } from "@/features/updates/appUpdateLogic";
 import { getAppUpdateView, requestAppRestart } from "@/features/updates/appUpdateStore";
 import type { MachineSummary, SelfUpdate } from "@/gen";
-import { CLIENT_VERSION } from "@/lib/client/client";
+import { CLIENT_VERSION, ReinClient } from "@/lib/client/client";
+import { DEFAULT_WS_URL, readBootConfig } from "@/lib/client/config";
 import { machineEnabled } from "@/lib/host-switch";
 import { getState as getAppState } from "@/lib/store/appStore";
 import { type HostSession, sessionOpener } from "./hostSessions";
@@ -39,46 +45,59 @@ const PREPARE_TIMEOUT_MS = 20 * 60_000;
 const RETURN_TIMEOUT_MS = 4 * 60_000;
 /** How long the running-turn count may take per machine. */
 const COUNT_TIMEOUT_MS = 4_000;
-/** A probe newer than this is reused. */
+/** How long a cancel of an abandoned preparation may take. */
+const CANCEL_TIMEOUT_MS = 5_000;
+/** A machine's probe newer than this, over the same connection, is reused. */
 const PROBE_FRESH_MS = 60_000;
-
-const LOCAL_MACHINE_KEY = "rein.update.thisMachine";
+/** How long "Updated to …" stays before the row shows Update again. */
+const DISMISS_MS = 6_000;
+/** How long this app's loopback daemon has to say which machine it is. */
+const LOOPBACK_TIMEOUT_MS = 8_000;
 
 type Probe = { version: string; selfUpdate: SelfUpdate | null };
+
+/** When a machine was probed, and over which connection. */
+type Freshness = { at: number; key: string };
 
 export type ConfirmRequest = {
   machines: Array<{ machineId: string; name: string; running: number | null }>;
 };
 
 export type HostUpdatesState = {
-  /** What each machine's daemon said, by machine id. */
+  /** What each machine's daemon last said, by machine id; kept when it goes away. */
   probes: Readonly<Record<string, Probe>>;
-  /** Machines a probe could not reach. */
+  /** Machines the last probe could not reach. */
   unreachable: Readonly<Record<string, true>>;
-  /** When the last probe of all machines finished. */
-  probedAt: number | null;
-  probing: boolean;
-  /** Each machine's run, while it runs and after it ended. */
+  /** Each machine's last probe. */
+  probed: Readonly<Record<string, Freshness>>;
+  /** Machines a probe is asking now. */
+  probing: Readonly<Record<string, true>>;
+  /** Each machine's run, while it runs and shortly after it ended. */
   runs: Readonly<Record<string, HostRun>>;
   /** Running turns the person is asked to stop. */
   confirm: ConfirmRequest | null;
   /** "Update all" runs. */
   batch: boolean;
+  /** This desktop app's own machine, as its loopback daemon said. */
+  localMachine: string | null;
 };
 
 const initial: HostUpdatesState = {
   probes: {},
   unreachable: {},
-  probedAt: null,
-  probing: false,
+  probed: {},
+  probing: {},
   runs: {},
   confirm: null,
   batch: false,
+  localMachine: null,
 };
 
 let state = initial;
 const listeners = new Set<() => void>();
 let answerConfirm: ((agreed: boolean) => void) | null = null;
+/** Questions wait their turn: one dialog at a time. */
+let confirmQueue: Promise<unknown> = Promise.resolve();
 
 function patch(next: Partial<HostUpdatesState>): void {
   state = { ...state, ...next };
@@ -108,6 +127,47 @@ export function useHostUpdates<T>(selector: (value: HostUpdatesState) => T): T {
 // Which machine is this app's own
 // ---------------------------------------------------------------------------
 
+const LOCAL_MACHINE_KEY = "rein.update.thisMachine";
+
+/** What this app's loopback daemon said in its `hello`. */
+export type LoopbackHello = { machineId: string | null; version: string };
+
+/**
+ * Asks the daemon this desktop app started, over the loopback socket and
+ * token the shell gave this page, which machine it is. Independent of the
+ * machine on screen: a saved remote does not change it.
+ */
+async function askLoopback(): Promise<LoopbackHello | null> {
+  const config = readBootConfig();
+  if (!config.token) return null;
+  const client = new ReinClient({
+    url: config.daemonUrl ?? DEFAULT_WS_URL,
+    token: config.token,
+    transportLabel: "direct",
+    requestTimeoutMs: LOOPBACK_TIMEOUT_MS,
+    reconnect: { baseMs: 500, maxMs: 1_000, jitter: 0, maxAttempts: 3 },
+  });
+  try {
+    return await new Promise<LoopbackHello | null>((resolve) => {
+      const timer = setTimeout(() => {
+        stop();
+        resolve(null);
+      }, LOOPBACK_TIMEOUT_MS);
+      const stop = client.onReady((info) => {
+        clearTimeout(timer);
+        stop();
+        resolve({ machineId: info.daemonMachineId, version: info.serverVersion });
+      });
+      client.start();
+    });
+  } finally {
+    client.stop();
+  }
+}
+
+let loopback: () => Promise<LoopbackHello | null> = askLoopback;
+let asking: Promise<string | null> | null = null;
+
 function storedLocalMachine(): string | null {
   try {
     return window.localStorage.getItem(LOCAL_MACHINE_KEY);
@@ -117,22 +177,52 @@ function storedLocalMachine(): string | null {
 }
 
 /**
- * The machine whose daemon this desktop app started: the one it reached over
- * the plain loopback socket. Remembered, so it is known while another machine
- * is on screen. `null` on the phone and the web.
+ * The machine whose daemon this desktop app started, so far as known now:
+ * what its loopback daemon said, or what it said on an earlier launch.
+ * `null` on the phone and the web.
  */
 export function thisAppsMachine(): string | null {
   if (shellKind() !== "desktop") return null;
-  const app = getAppState();
-  if (!readActiveRemote() && app.daemonMachineId) {
-    try {
-      window.localStorage.setItem(LOCAL_MACHINE_KEY, app.daemonMachineId);
-    } catch {
-      // Only a convenience; without it the machine shows as any other.
-    }
-    return app.daemonMachineId;
+  if (state.localMachine) return state.localMachine;
+  // The page's own client is the loopback one: its handshake says it.
+  if (remoteUsesFixtures() || !readBootConfig().secure) {
+    const own = getAppState().daemonMachineId;
+    if (own) return own;
   }
   return storedLocalMachine();
+}
+
+/**
+ * Asks this app's loopback daemon which machine it is, once per page, and
+ * keeps its version as that machine's probe. Resolves with
+ * [`thisAppsMachine`] afterwards.
+ */
+export function resolveThisAppsMachine(): Promise<string | null> {
+  if (shellKind() !== "desktop" || remoteUsesFixtures()) return Promise.resolve(thisAppsMachine());
+  if (state.localMachine) return Promise.resolve(state.localMachine);
+  asking ??= loopback()
+    .catch(() => null)
+    .then((hello) => {
+      if (hello?.machineId) {
+        try {
+          window.localStorage.setItem(LOCAL_MACHINE_KEY, hello.machineId);
+        } catch {
+          // Only a convenience for the next launch.
+        }
+        patch({
+          localMachine: hello.machineId,
+          probes: {
+            ...state.probes,
+            [hello.machineId]: { version: hello.version, selfUpdate: null },
+          },
+        });
+      } else {
+        // Ask again next time; the daemon may be starting.
+        asking = null;
+      }
+      return thisAppsMachine();
+    });
+  return asking;
 }
 
 // ---------------------------------------------------------------------------
@@ -181,52 +271,99 @@ export function fleet(machines: ReadonlyArray<MachineSummary>): FleetMachine[] {
 // ---------------------------------------------------------------------------
 
 /**
- * Asks every other online machine for its version and capability. A recent
- * probe is kept unless `force`.
+ * What a machine's probe depends on besides the machine: the daemon behind
+ * it and the addresses it is reached on. A probe over another is stale.
+ */
+export function connectionKey(machine: MachineSummary): string {
+  return [machine.daemon_device_id ?? "", ...machine.addresses].join("|");
+}
+
+/** Whether a probe asks `machine`: online, on, another machine, paired. */
+function probeable(machine: MachineSummary, local: string | null): boolean {
+  const remote = getRemoteState();
+  return (
+    machine.online &&
+    machineEnabled(machine) &&
+    machine.id !== remote.activeMachineId &&
+    machine.id !== local &&
+    // A machine this device never paired with refuses the session anyway.
+    machineVerified(remote, machine.id) !== "no" &&
+    // A machine being updated is followed by its run.
+    !runActive(state.runs[machine.id])
+  );
+}
+
+/**
+ * The machines a probe would ask now and their connections, as one string:
+ * when it changes, a machine came online, went away or swapped connections.
+ */
+export function probeSignature(machines: ReadonlyArray<MachineSummary>): string {
+  const local = thisAppsMachine();
+  return machines
+    .filter((machine) => probeable(machine, local))
+    .map((machine) => `${machine.id}=${connectionKey(machine)}`)
+    .join(";");
+}
+
+/**
+ * Asks every other online machine for its version and capability. Each
+ * machine's probe is kept for a minute while its connection stays the same;
+ * `force` (a manual refresh) asks them all again.
  */
 export async function probeMachines(force = false): Promise<void> {
-  if (state.probing) return;
-  if (!force && state.probedAt !== null && Date.now() - state.probedAt < PROBE_FRESH_MS) return;
-  const remote = getRemoteState();
-  const candidates = remote.machines.filter(
-    (machine) =>
-      machine.online &&
-      machineEnabled(machine) &&
-      machine.id !== remote.activeMachineId &&
-      // A machine this device never paired with refuses the session anyway.
-      machineVerified(remote, machine.id) !== "no",
-  );
-  patch({ probing: true });
+  const local = await resolveThisAppsMachine();
+  const machines = getRemoteState().machines;
+  const now = Date.now();
+  // A machine that went away is probed again when it comes back.
+  const probed: Record<string, Freshness> = {};
+  for (const machine of machines) {
+    const last = state.probed[machine.id];
+    if (!force && last && probeable(machine, local)) probed[machine.id] = last;
+  }
+  const candidates = machines.filter((machine) => {
+    if (!probeable(machine, local) || state.probing[machine.id]) return false;
+    const last = probed[machine.id];
+    return !last || last.key !== connectionKey(machine) || now - last.at >= PROBE_FRESH_MS;
+  });
+  const probing = { ...state.probing };
+  for (const machine of candidates) probing[machine.id] = true;
+  patch({ probed, probing });
+  if (candidates.length === 0) return;
   const opener = await sessionOpener();
-  const results = await Promise.all(
+  await Promise.all(
     candidates.map(async (machine) => {
-      const session = opener.open(machine.id);
-      if (!session) return { id: machine.id, probe: null };
-      try {
-        const info = await session.ready(PROBE_TIMEOUT_MS);
-        return {
-          id: machine.id,
-          probe: { version: info.serverVersion, selfUpdate: info.selfUpdate },
-        };
-      } catch {
-        return { id: machine.id, probe: null };
-      } finally {
-        session.close();
+      const key = connectionKey(machine);
+      let probe: Probe | null = null;
+      const session = opener.open(machine.id, "probe");
+      if (session) {
+        try {
+          const info = await session.ready(PROBE_TIMEOUT_MS);
+          probe = { version: info.serverVersion, selfUpdate: info.selfUpdate };
+        } catch {
+          probe = null;
+        } finally {
+          session.close();
+        }
       }
+      const probes = { ...state.probes };
+      const unreachable = { ...state.unreachable };
+      if (probe) {
+        probes[machine.id] = probe;
+        delete unreachable[machine.id];
+      } else {
+        // The last version it said stays; "offline" says the rest.
+        unreachable[machine.id] = true;
+      }
+      const stillProbing = { ...state.probing };
+      delete stillProbing[machine.id];
+      patch({
+        probes,
+        unreachable,
+        probing: stillProbing,
+        probed: { ...state.probed, [machine.id]: { at: Date.now(), key } },
+      });
     }),
   );
-  const probes = { ...state.probes };
-  const unreachable = { ...state.unreachable };
-  for (const { id, probe } of results) {
-    if (probe) {
-      probes[id] = probe;
-      delete unreachable[id];
-    } else {
-      delete probes[id];
-      unreachable[id] = true;
-    }
-  }
-  patch({ probes, unreachable, probing: false, probedAt: Date.now() });
 }
 
 // ---------------------------------------------------------------------------
@@ -265,12 +402,21 @@ export function answerConfirmation(agreed: boolean): void {
   answer?.(agreed);
 }
 
-function askToStop(request: ConfirmRequest): Promise<boolean> {
-  answerConfirm?.(false);
-  return new Promise((resolve) => {
-    answerConfirm = resolve;
-    patch({ confirm: request });
-  });
+/**
+ * Asks whether the running turns on `request`'s machines may stop. Questions
+ * wait for the one before them; one for a cancelled batch is never shown.
+ */
+function askToStop(request: ConfirmRequest, batch?: Batch): Promise<boolean> {
+  const asked = confirmQueue.then(() =>
+    batch?.cancelled
+      ? false
+      : new Promise<boolean>((resolve) => {
+          answerConfirm = resolve;
+          patch({ confirm: request });
+        }),
+  );
+  confirmQueue = asked.catch(() => false);
+  return asked;
 }
 
 function newRequestId(): string {
@@ -282,117 +428,234 @@ function fail(failure: RunFailure): HostRun {
   return { kind: "failed", failure };
 }
 
+const CANCELLED: HostRun = { kind: "failed", failure: { kind: "cancelled" } };
+
+/** What one machine's run may do on the person's behalf. */
+export type RunOptions = {
+  /** The person agreed to stop this machine's running turns. */
+  consented: boolean;
+  /**
+   * Asked when the machine refuses the commit for `count` running turns the
+   * person had not agreed to stop; true to stop them.
+   */
+  confirmTurns: (count: number) => Promise<boolean>;
+};
+
+/** A run that is under way. */
+export type RunHandle = {
+  /** The final run. */
+  done: Promise<HostRun>;
+  /**
+   * Stops a run that was not committed: its preparation is cancelled on the
+   * machine and the run ends cancelled. A committed install is followed on.
+   */
+  abandon(): void;
+};
+
 /**
- * One machine's update on an open session: prepare, commit as soon as it is
- * ready, then wait for the machine to come back. Resolves with the final run.
+ * One machine's update on its own session: prepare, commit as soon as it is
+ * ready, then wait for the machine to come back on the prepared version.
  */
+export function startRun(
+  session: HostSession,
+  options: RunOptions,
+  report: (run: HostRun) => void,
+): RunHandle {
+  const requestId = newRequestId();
+  let settled = false;
+  /** The commit was asked for (once, whatever frames repeat). */
+  let commitStarted = false;
+  /** The commit went to the machine and was not refused for turns. */
+  let committed = false;
+  let target: string | null = null;
+  let wentDown = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const stops: Array<() => void> = [];
+  let resolveDone: (run: HostRun) => void = () => {};
+  const done = new Promise<HostRun>((resolve) => {
+    resolveDone = resolve;
+  });
+
+  const finish = (run: HostRun) => {
+    if (settled) return;
+    settled = true;
+    if (timer) clearTimeout(timer);
+    for (const stop of stops) stop();
+    report(run);
+    resolveDone(run);
+  };
+  const arm = (ms: number, onTimeout: () => void) => {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(onTimeout, ms);
+  };
+  /** Cancels the preparation on the machine, then ends with `run`. */
+  const withdraw = (run: HostRun) => {
+    if (settled) return;
+    settled = true;
+    if (timer) clearTimeout(timer);
+    for (const stop of stops) stop();
+    void session
+      .request(
+        { type: "cancel_host_update", request_id: requestId },
+        { timeoutMs: CANCEL_TIMEOUT_MS },
+      )
+      .catch(() => {})
+      .finally(() => {
+        report(run);
+        resolveDone(run);
+      });
+  };
+
+  const commit = async (stopRunningTurns: boolean): Promise<void> => {
+    if (settled) return;
+    committed = true;
+    try {
+      const answer = await session.request({
+        type: "commit_host_update",
+        request_id: requestId,
+        stop_running_turns: stopRunningTurns,
+      });
+      if (answer.type === "host_update" && answer.refused) {
+        const refused = answer.refused;
+        if (refused.kind === "active_turns" && !stopRunningTurns) {
+          // Turns started on a machine the person was not asked about; the
+          // preparation stays while they decide.
+          committed = false;
+          const agreed = await options.confirmTurns(refused.count);
+          if (settled) return;
+          if (!agreed) {
+            withdraw(CANCELLED);
+            return;
+          }
+          await commit(true);
+          return;
+        }
+        finish(fail({ kind: "daemon", failure: refused, detail: null }));
+        return;
+      }
+    } catch {
+      // The daemon may stop before it answers; the reconnect decides.
+      if (!wentDown && !settled) report({ kind: "restarting", version: target ?? "" });
+    }
+    if (!settled) arm(RETURN_TIMEOUT_MS, () => finish(fail({ kind: "didNotComeBack" })));
+  };
+
+  stops.push(
+    session.onHostUpdate((event) => {
+      if (event.request_id !== requestId || settled) return;
+      const stage = event.state;
+      if (stage.stage === "ready_to_install") {
+        target = stage.target_version;
+        report({ kind: "installing", version: target });
+        if (!commitStarted) {
+          commitStarted = true;
+          void commit(options.consented);
+        }
+        return;
+      }
+      const run = runFromStage(stage);
+      if (!run) return;
+      if (run.kind === "installing" || run.kind === "restarting") target = run.version;
+      if (run.kind === "failed" || run.kind === "upToDate") {
+        finish(run);
+        return;
+      }
+      report(run);
+    }),
+  );
+  stops.push(
+    session.onStatus((snapshot) => {
+      if (committed && snapshot.status !== "online") {
+        wentDown = true;
+        if (!settled) report({ kind: "restarting", version: target ?? "" });
+      }
+    }),
+  );
+  stops.push(
+    session.onReady((info) => {
+      if (!committed || !wentDown || !target) return;
+      finish(proveRestart(info.serverVersion, target));
+    }),
+  );
+
+  report({ kind: "checking" });
+  arm(PREPARE_TIMEOUT_MS, () =>
+    committed ? finish(fail({ kind: "unreachable" })) : withdraw(fail({ kind: "unreachable" })),
+  );
+  session
+    .request({ type: "prepare_host_update", request_id: requestId })
+    .then((answer) => {
+      if (answer.type === "host_update" && answer.refused) {
+        finish(fail({ kind: "daemon", failure: answer.refused, detail: null }));
+      }
+    })
+    .catch(() => finish(fail({ kind: "unreachable" })));
+
+  return {
+    done,
+    abandon() {
+      if (!committed) withdraw(CANCELLED);
+    },
+  };
+}
+
+/** [`startRun`] for one machine, resolving with its final run. */
 export function runOnSession(
   session: HostSession,
-  stopRunningTurns: boolean,
+  options: RunOptions,
   report: (run: HostRun) => void,
 ): Promise<HostRun> {
-  const requestId = newRequestId();
-  return new Promise<HostRun>((resolve) => {
-    let settled = false;
-    let committed = false;
-    let target: string | null = null;
-    let wentDown = false;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const stops: Array<() => void> = [];
-    const finish = (run: HostRun) => {
-      if (settled) return;
-      settled = true;
-      if (timer) clearTimeout(timer);
-      for (const stop of stops) stop();
-      report(run);
-      resolve(run);
-    };
-    const arm = (ms: number, run: HostRun) => {
-      if (timer) clearTimeout(timer);
-      timer = setTimeout(() => finish(run), ms);
-    };
-
-    const commit = async () => {
-      if (committed) return;
-      committed = true;
-      try {
-        const answer = await session.request({
-          type: "commit_host_update",
-          request_id: requestId,
-          stop_running_turns: stopRunningTurns,
-        });
-        if (answer.type === "host_update" && answer.refused) {
-          finish(fail({ kind: "daemon", failure: answer.refused, detail: null }));
-          return;
-        }
-      } catch {
-        // The daemon may stop before it answers; the reconnect decides.
-        if (!wentDown) report({ kind: "restarting", version: target ?? "" });
-      }
-      arm(RETURN_TIMEOUT_MS, fail({ kind: "didNotComeBack" }));
-    };
-
-    stops.push(
-      session.onHostUpdate((event) => {
-        if (event.request_id !== requestId) return;
-        const stage = event.state;
-        if (stage.stage === "ready_to_install") {
-          target = stage.target_version;
-          report({ kind: "installing", version: target });
-          void commit();
-          return;
-        }
-        const run = runFromStage(stage);
-        if (!run) return;
-        if (run.kind === "installing" || run.kind === "restarting") target = run.version;
-        if (run.kind === "failed" || run.kind === "upToDate") {
-          finish(run);
-          return;
-        }
-        report(run);
-      }),
-    );
-    stops.push(
-      session.onStatus((snapshot) => {
-        if (committed && snapshot.status !== "online") {
-          wentDown = true;
-          if (!settled) report({ kind: "restarting", version: target ?? "" });
-        }
-      }),
-    );
-    stops.push(
-      session.onReady((info) => {
-        if (!committed || !wentDown || !target) return;
-        finish(proveRestart(info.serverVersion, target));
-      }),
-    );
-
-    report({ kind: "checking" });
-    arm(PREPARE_TIMEOUT_MS, fail({ kind: "unreachable" }));
-    session
-      .request({ type: "prepare_host_update", request_id: requestId })
-      .then((answer) => {
-        if (answer.type === "host_update" && answer.refused) {
-          finish(fail({ kind: "daemon", failure: answer.refused, detail: null }));
-        }
-      })
-      .catch(() => finish(fail({ kind: "unreachable" })));
-  });
+  return startRun(session, options, report).done;
 }
+
+/** One "Update all" or one machine's update. */
+type Batch = { cancelled: boolean; handles: RunHandle[] };
+
+function cancelBatch(batch: Batch): void {
+  batch.cancelled = true;
+  for (const handle of batch.handles) handle.abandon();
+}
+
+/** Clears a run's row after a while, unless something replaced it. */
+function settle(machineId: string, run: HostRun): void {
+  if (run.kind === "updated") {
+    const probe = state.probes[machineId];
+    if (probe)
+      patch({ probes: { ...state.probes, [machineId]: { ...probe, version: run.version } } });
+  }
+  if (run.kind === "failed" && run.failure.kind === "cancelled") {
+    dismissRun(machineId);
+    return;
+  }
+  if (run.kind === "updated" || run.kind === "upToDate") {
+    setTimeout(() => {
+      if (state.runs[machineId] === run) dismissRun(machineId);
+    }, DISMISS_MS);
+  }
+}
+
+/** How a set of updates ended: `cancelled` when the person said no. */
+export type BatchOutcome = "done" | "cancelled";
 
 type Opened = { target: UpdateTarget; session: HostSession; running: number | null };
 
 /**
- * Updates `targets`: counts the turns each would stop, asks once when any
- * run, then updates every machine at the same time. Resolves when all ended.
+ * Updates `targets`: counts the turns each would stop, asks once about the
+ * machines where any run, then updates every machine at the same time. Only
+ * the machines the person agreed about stop their turns; one where turns
+ * started meanwhile is asked about on its own. A "no" cancels them all.
  */
-export async function updateMachines(targets: ReadonlyArray<UpdateTarget>): Promise<void> {
-  const fresh = targets.filter((target) => !runActive(state.runs[target.machineId]));
-  if (fresh.length === 0) return;
+export async function updateMachines(targets: ReadonlyArray<UpdateTarget>): Promise<BatchOutcome> {
+  const local = await resolveThisAppsMachine();
+  // This app's own machine updates with the app, never from here.
+  const fresh = targets.filter(
+    (target) => target.machineId !== local && !runActive(state.runs[target.machineId]),
+  );
+  if (fresh.length === 0) return "done";
   const opener = await sessionOpener();
   const opened: Opened[] = [];
   for (const target of fresh) {
-    const session = opener.open(target.machineId);
+    const session = opener.open(target.machineId, "update");
     if (!session) {
       setRun(target.machineId, fail({ kind: "unreachable" }));
       continue;
@@ -423,42 +686,48 @@ export async function updateMachines(targets: ReadonlyArray<UpdateTarget>): Prom
       running: entry.running,
     })),
   );
-  let agreed = asking.length === 0;
-  if (!agreed) agreed = await askToStop({ machines: asking });
-  if (!agreed) {
+  if (asking.length > 0 && !(await askToStop({ machines: asking }))) {
     const runs = { ...state.runs };
     for (const entry of reachable) {
       delete runs[entry.target.machineId];
       entry.session.close();
     }
     patch({ runs });
-    return;
+    return "cancelled";
   }
+  const consented = new Set(asking.map((entry) => entry.machineId));
+  const batch: Batch = { cancelled: false, handles: [] };
   await Promise.all(
     reachable.map(async (entry) => {
-      const run = await runOnSession(entry.session, asking.length > 0, (next) =>
-        setRun(entry.target.machineId, next),
+      const { machineId, name } = entry.target;
+      const handle = startRun(
+        entry.session,
+        {
+          consented: consented.has(machineId),
+          confirmTurns: async (count) => {
+            const agreed = await askToStop(
+              { machines: [{ machineId, name, running: count }] },
+              batch,
+            );
+            if (!agreed) cancelBatch(batch);
+            return agreed;
+          },
+        },
+        (next) => setRun(machineId, next),
       );
+      batch.handles.push(handle);
+      const run = await handle.done;
       entry.session.close();
-      if (run.kind === "updated" || run.kind === "upToDate") {
-        const probe = state.probes[entry.target.machineId];
-        if (probe && run.kind === "updated") {
-          patch({
-            probes: {
-              ...state.probes,
-              [entry.target.machineId]: { ...probe, version: run.version },
-            },
-          });
-        }
-      }
+      settle(machineId, run);
     }),
   );
+  return batch.cancelled ? "cancelled" : "done";
 }
 
-/** Updates one machine. */
-export function updateMachine(machineId: string): Promise<void> {
+/** Updates one machine; never this app's own. */
+export async function updateMachine(machineId: string): Promise<BatchOutcome> {
   const machine = getRemoteState().machines.find((candidate) => candidate.id === machineId);
-  if (!machine) return Promise.resolve();
+  if (!machine) return "done";
   const version = probeFor(machineId, getRemoteState().activeMachineId)?.version ?? "";
   return updateMachines([{ machineId, name: machine.name, fromVersion: version }]);
 }
@@ -475,18 +744,23 @@ export function updateAllPlan(): {
 
 /**
  * "Update all": every other machine that can be updated from here, together,
- * and then this app's own downloaded update, which restarts it.
+ * and then this app's own downloaded update, which restarts it. A "no" to
+ * stopping running work cancels all of it, this app's restart included.
  */
-export async function updateAll(): Promise<void> {
-  if (state.batch) return;
-  const { targets } = updateAllPlan();
+export async function updateAll(): Promise<BatchOutcome> {
+  if (state.batch) return "done";
   patch({ batch: true });
+  let outcome: BatchOutcome;
   try {
-    await updateMachines(targets);
+    // Known before the targets, so this app's machine is never one.
+    await resolveThisAppsMachine();
+    outcome = await updateMachines(updateAllPlan().targets);
   } finally {
     patch({ batch: false });
   }
+  if (outcome === "cancelled") return outcome;
   if (updateAllPlan().localReady) await requestAppRestart();
+  return outcome;
 }
 
 /** Clears a finished run's row so the machine shows its version again. */
@@ -502,8 +776,16 @@ export function patchHostUpdatesForTests(next: Partial<HostUpdatesState>): void 
   patch(next);
 }
 
+/** Test hook: how this app's loopback daemon answers. */
+export function setLoopbackForTests(next: (() => Promise<LoopbackHello | null>) | null): void {
+  loopback = next ?? askLoopback;
+  asking = null;
+}
+
 export function resetHostUpdatesForTests(): void {
   state = initial;
   answerConfirm = null;
+  confirmQueue = Promise.resolve();
+  asking = null;
   for (const listener of listeners) listener();
 }

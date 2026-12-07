@@ -1,26 +1,21 @@
 /**
- * Sessions to the machines being updated (ADR-089).
+ * Sessions to the machines being probed or updated (ADR-089).
  *
- * The machine in use is reached through the app's own client. Any other
- * machine gets a short-lived client of its own, over the same encrypted
- * transport and relay as switching to it would use, so its daemon can be
- * asked and followed through its restart without leaving the machine on
- * screen.
+ * Every probe and every update gets a short-lived client of its own, the
+ * machine in use included, over the same encrypted transport and relay as
+ * switching to it would use. An update follows its machine through the
+ * restart on that client and closes it when it ends, so switching machines
+ * meanwhile neither stops it nor feeds it another machine's handshake.
  */
 
 import { pathsFor } from "@/features/remote/active";
-import {
-  getRemoteState,
-  remoteDescriptorFor,
-  remoteUsesFixtures,
-} from "@/features/remote/remoteStore";
+import { remoteDescriptorFor, remoteUsesFixtures } from "@/features/remote/remoteStore";
 import { mintRelayUrlFor } from "@/features/remote/session";
 import { machineAdmitted } from "@/features/remote/switchGate";
 import type { ClientRequest, HostUpdateEvent } from "@/gen";
 import { ReinClient, type ResponseOf } from "@/lib/client/client";
 import { remoteSessionKey, SecureTransport } from "@/lib/client/secure";
 import type { ConnectionSnapshot, ReadyInfo } from "@/lib/client/types";
-import { getState as getAppState, getClient } from "@/lib/store/appStore";
 
 /** One machine's daemon, while this app asks it something. */
 export interface HostSession {
@@ -37,18 +32,17 @@ export interface HostSession {
   close(): void;
 }
 
+/** What a session is for; each keeps its own resumable session. */
+export type SessionPurpose = "probe" | "update";
+
 /** Opens sessions; the mock account swaps in its own. */
 export interface HostSessionOpener {
-  open(machineId: string): HostSession | null;
+  open(machineId: string, purpose: SessionPurpose): HostSession | null;
 }
 
-/** A session on a client: the app's own (never stopped) or a new one. */
-export function clientSession(
-  client: ReinClient,
-  owned: boolean,
-  known: ReadyInfo | null,
-): HostSession {
-  let latest = known;
+/** A session on its own client, stopped when the session closes. */
+export function clientSession(client: ReinClient): HostSession {
+  let latest: ReadyInfo | null = null;
   const stopReady = client.onReady((info) => {
     latest = info;
   });
@@ -73,36 +67,22 @@ export function clientSession(
     onStatus: (listener) => client.onStatus(listener),
     close() {
       stopReady();
-      if (owned) client.stop();
+      client.stop();
     },
   };
 }
 
-/** What the app's own client knows from its last handshake. */
-function currentReady(): ReadyInfo | null {
-  const state = getAppState();
-  if (state.connection.status !== "online" || !state.serverVersion || !state.localHostId) {
-    return null;
-  }
-  return {
-    reconnected: true,
-    hosts: [],
-    localHostId: state.localHostId,
-    daemonTimezone: state.daemonTimezone ?? "",
-    threadLifecycle: state.threadLifecycle,
-    serverVersion: state.serverVersion,
-    selfUpdate: state.selfUpdate,
-    deviceId: "",
-    daemonMachineId: state.daemonMachineId,
-  };
+/**
+ * Where a side session keeps its resume ticket: apart from the app's own
+ * session to the same machine, which resuming it would take over.
+ */
+export function sideSessionKey(machineId: string, purpose: SessionPurpose): string {
+  return `${remoteSessionKey(machineId)}.${purpose}`;
 }
 
-/** Real machines: the app's client, or a new encrypted client per machine. */
+/** Real machines: a new encrypted client per session. */
 export const liveSessions: HostSessionOpener = {
-  open(machineId) {
-    if (getRemoteState().activeMachineId === machineId) {
-      return clientSession(getClient(), false, currentReady());
-    }
+  open(machineId, purpose) {
     const remote = remoteDescriptorFor(machineId);
     if (!remote) return null;
     const client = new ReinClient({
@@ -118,7 +98,7 @@ export const liveSessions: HostSessionOpener = {
             daemonPublic: remote.daemonNoiseKey,
             machineId: remote.machineId,
             paths: pathsFor(remote),
-            sessionKey: remoteSessionKey(remote.machineId),
+            sessionKey: sideSessionKey(remote.machineId, purpose),
           },
           admit: () => machineAdmitted(remote.machineId),
           mintRelayUrl: async () => {
@@ -131,7 +111,7 @@ export const liveSessions: HostSessionOpener = {
         }),
     });
     client.start();
-    return clientSession(client, true, null);
+    return clientSession(client);
   },
 };
 

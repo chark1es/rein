@@ -13,13 +13,22 @@ import { useAppUpdate } from "@/features/updates/appUpdateStore";
 import type { MachineSummary } from "@/gen";
 import { useApp } from "@/lib/store/appStore";
 
-import { collectUpdateTargets, type FleetMachine, isBehind, skipReason } from "./hostUpdateLogic";
+import {
+  collectUpdateTargets,
+  type FleetMachine,
+  type HostRun,
+  isBehind,
+  runActive,
+  skipReason,
+} from "./hostUpdateLogic";
 import {
   answerConfirmation,
   dismissRun,
   fleet,
   getHostUpdates,
   probeMachines,
+  probeSignature,
+  resolveThisAppsMachine,
   targetVersion,
   updateAll,
   updateMachine,
@@ -29,12 +38,14 @@ import { confirmText, runText, skipText } from "./hostUpdateText";
 
 /**
  * The machines as the update logic sees them, kept in step with the relay's
- * list, the app's connection and the probes. Probes run once per mount.
+ * list, the app's connection and the probes. A machine is probed when it
+ * becomes reachable or changes connection, and again after a minute.
  */
 export function useFleet(machines: MachineSummary[]): { list: FleetMachine[]; target: string } {
   const probes = useHostUpdates((state) => state.probes);
   const unreachable = useHostUpdates((state) => state.unreachable);
   const runs = useHostUpdates((state) => state.runs);
+  const localMachine = useHostUpdates((state) => state.localMachine);
   const serverVersion = useApp((state) => state.serverVersion);
   const selfUpdate = useApp((state) => state.selfUpdate);
   const status = useApp((state) => state.connection.status);
@@ -43,25 +54,51 @@ export function useFleet(machines: MachineSummary[]): { list: FleetMachine[]; ta
   // biome-ignore lint/correctness/useExhaustiveDependencies: the store reads these; they only say when to read again.
   const list = useMemo(
     () => fleet(machines),
-    [machines, probes, unreachable, runs, serverVersion, selfUpdate, status, activeId],
+    [
+      machines,
+      probes,
+      unreachable,
+      runs,
+      localMachine,
+      serverVersion,
+      selfUpdate,
+      status,
+      activeId,
+    ],
   );
   // biome-ignore lint/correctness/useExhaustiveDependencies: the target follows the app's own update state.
   const target = useMemo(() => targetVersion(), [appUpdate]);
-  const online = machines.filter((machine) => machine.online).length;
   useEffect(() => {
-    if (online > 0) void probeMachines();
-  }, [online]);
+    void resolveThisAppsMachine();
+  }, []);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: these decide which machines a probe asks.
+  const signature = useMemo(
+    () => probeSignature(machines),
+    [machines, activeId, localMachine, runs],
+  );
+  useEffect(() => {
+    if (signature === "") return;
+    void probeMachines();
+    // A probe goes stale after a minute; look again while the list is open.
+    const timer = setInterval(() => void probeMachines(), 60_000);
+    return () => clearInterval(timer);
+  }, [signature]);
   return { list, target };
+}
+
+/** A run that ended without leaving anything to retry. */
+function finishedRun(run: HostRun | undefined): boolean {
+  return run !== undefined && (run.kind === "updated" || run.kind === "upToDate");
 }
 
 /** The Machines table's version cell: version, then an action or a reason. */
 export function HostVersionCell({ machine, target }: { machine: FleetMachine; target: string }) {
   const { t } = useTranslation("settings");
-  const probing = useHostUpdates((state) => state.probing);
+  const probing = useHostUpdates((state) => state.probing[machine.machineId] === true);
   const run = useHostUpdates((state) => state.runs[machine.machineId]);
   const version = machine.probe?.version ?? null;
 
-  if (run) {
+  if (run && (runActive(run) || run.kind === "failed")) {
     return (
       <span className="q-host-ver">
         {version ? <span className="q-mono q-muted">{version}</span> : null}
@@ -88,24 +125,35 @@ export function HostVersionCell({ machine, target }: { machine: FleetMachine; ta
     );
   }
 
+  // A finished run says so beside the version, and never hides a later
+  // Update: the target may have moved on since.
+  const note =
+    run && finishedRun(run) ? (
+      <span className="q-host-ver-st q-muted" role="status" aria-live="polite">
+        {runText(run)}
+      </span>
+    ) : null;
+
   if (version === null) {
-    if (probing && machine.online && !machine.turnedOff && !machine.hostedByThisApp) {
-      return <Skeleton width={44} height={9} />;
-    }
-    return <span className="q-muted">—</span>;
+    if (probing) return <Skeleton width={44} height={9} />;
+    return note ?? <span className="q-muted">—</span>;
   }
 
   const behind = !machine.hostedByThisApp && isBehind(version, target);
-  const reason = behind ? skipReason(machine) : null;
+  const reason = behind ? skipReason(machine, target) : null;
   return (
     <span className="q-host-ver">
       <span className="q-mono q-muted">{version}</span>
+      {note}
       {!behind ? null : reason === null ? (
         <button
           type="button"
           className="q-btn secondary q-host-ver-btn"
           aria-label={t("hostUpdate.updateLabel", { name: machine.name })}
-          onClick={() => void updateMachine(machine.machineId)}
+          onClick={() => {
+            dismissRun(machine.machineId);
+            void updateMachine(machine.machineId);
+          }}
         >
           {t("hostUpdate.update")}
         </button>
@@ -150,7 +198,7 @@ function OtherMachines({ machines, desktop }: { machines: MachineSummary[]; desk
   const { t } = useTranslation("settings");
   const { list, target } = useFleet(machines);
   const runs = useHostUpdates((state) => state.runs);
-  const probing = useHostUpdates((state) => state.probing);
+  const probing = useHostUpdates((state) => Object.keys(state.probing).length > 0);
   const { targets, skipped } = collectUpdateTargets(list, target);
   const behind = list.filter(
     (machine) => !machine.hostedByThisApp && isBehind(machine.probe?.version ?? null, target),

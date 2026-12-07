@@ -13,6 +13,7 @@ vi.mock("@/lib/store/appStore", () => ({
 vi.mock("@/features/remote/remoteStore", () => ({
   getRemoteState: () => ({ machines: [], activeMachineId: null }),
   machineVerified: () => "unknown",
+  remoteUsesFixtures: () => false,
   shellKind: () => "web",
   useRemote: () => null,
 }));
@@ -93,7 +94,6 @@ describe("HostVersionCell", () => {
       [{ runs: { "m-orion": { kind: "downloading", percent: 40 } } }, "Downloading 40%"],
       [{ runs: { "m-orion": { kind: "installing", version: "2.2.0" } } }, "Installing 2.2.0"],
       [{ runs: { "m-orion": { kind: "restarting", version: "2.2.0" } } }, "Restarting"],
-      [{ runs: { "m-orion": { kind: "updated", version: "2.2.0" } } }, "Updated to 2.2.0"],
     ];
     for (const [state, text] of stages) {
       patchHostUpdatesForTests(state);
@@ -110,6 +110,38 @@ describe("HostVersionCell", () => {
     expect(screen.getByRole("status").textContent).toBe("Failed: it came back on 2.1.0");
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(update).toHaveBeenCalledWith("m-orion");
+  });
+
+  it("says a machine updated, and still offers Update once the target moved on", () => {
+    const updated = machine({ probe: { version: "2.2.0", selfUpdate: updatable } });
+    patchHostUpdatesForTests({ runs: { "m-orion": { kind: "updated", version: "2.2.0" } } });
+    const { rerender } = render(<HostVersionCell machine={updated} target="2.2.0" />);
+    expect(screen.getByRole("status").textContent).toBe("Updated to 2.2.0");
+    expect(screen.queryByRole("button")).toBeNull();
+    // This app found 2.3.0 since: the finished run does not hide Update.
+    rerender(<HostVersionCell machine={updated} target="2.3.0" />);
+    expect(screen.getByRole("status").textContent).toBe("Updated to 2.2.0");
+    fireEvent.click(screen.getByRole("button", { name: "Update rein on orion" }));
+    expect(update).toHaveBeenCalledWith("m-orion");
+  });
+
+  it("keeps a machine's last version beside Offline when it went away", () => {
+    render(<HostVersionCell machine={machine({ unreachable: true })} target="2.2.0" />);
+    expect(screen.getByText("2.1.0")).toBeTruthy();
+    expect(screen.getByText("Offline")).toBeTruthy();
+  });
+
+  it("says when the update did not apply there instead of offering it again", () => {
+    render(
+      <HostVersionCell
+        machine={machine({
+          probe: { version: "2.1.0", selfUpdate: { ...updatable, not_applied_version: "2.2.0" } },
+        })}
+        target="2.2.0"
+      />,
+    );
+    expect(screen.getByText("Update did not apply there")).toBeTruthy();
+    expect(screen.queryByRole("button")).toBeNull();
   });
 });
 
