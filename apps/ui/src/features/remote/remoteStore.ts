@@ -1004,6 +1004,7 @@ export async function refresh(): Promise<boolean> {
       noteMachines(machines);
       forgetGoneMachines(machines, linked);
       refreshActiveAddresses(machines);
+      followTrustedKey(client, machines, me.devices);
     }
     patch({
       phase: "signed_in",
@@ -1341,6 +1342,33 @@ export function refreshActiveAddresses(machines: readonly MachineSummary[]): voi
     return;
   }
   writeActiveRemote({ ...active, addresses: [...next] });
+}
+
+/**
+ * Follows a new daemon key for the computer in use when the account vouches
+ * for it (ADR-097). A computer that signed in again (a reinstall, a new key)
+ * publishes a new key through rein-connect; with account trust that is the
+ * key to use, so the pin moves to it and the connection restarts. A computer
+ * reached any other way keeps its pinned key: a change there still needs a
+ * new pairing.
+ */
+function followTrustedKey(
+  client: ConnectClient,
+  machines: readonly MachineSummary[],
+  devices: ConnectDevice[],
+): void {
+  if (mockFixtures) return;
+  const active = readActiveRemote();
+  if (!active || !sameConnectUrl(active.connectUrl, client.connectUrl)) return;
+  const machine = machines.find((candidate) => candidate.id === active.machineId);
+  if (machine?.account_trusted !== true) return;
+  const key = publishedKey(devices, active.machineId);
+  if (!key || key === active.daemonNoiseKey) return;
+  const next = { ...active, daemonNoiseKey: key };
+  addVerified(client.device.id, active.machineId, key);
+  writeActiveRemote(next);
+  patch({ active: next });
+  restartConnection();
 }
 
 let machineSyncStarted = false;
@@ -2059,11 +2087,14 @@ export async function pickMachine(
     return "unpaired";
   }
   patch({ busy: { kind: "connecting", machineId, machineName: machine.name } });
+  // A computer this device reaches through its account needs no code
+  // comparison: rein-connect vouches for its key (ADR-097).
+  const trusted = machine.account_trusted === true;
   const begun = await ensureVerifiedBegun(client).then(
     () => true,
     () => false,
   );
-  if (!begun) {
+  if (!begun && !trusted) {
     patch({ busy: null });
     if (!quiet) {
       pushToast({
@@ -2082,7 +2113,13 @@ export async function pickMachine(
       patch({ busy: null });
       return "codeCheck";
     }
-    if (!isVerified(verifiedMachines(), client.device.id, machineId, active.daemonNoiseKey)) {
+    if (trusted) {
+      // The key rein-connect publishes is pinned for this computer; a later
+      // change of key, through the account, is followed (`followTrustedKey`).
+      if (begun) addVerified(client.device.id, machineId, active.daemonNoiseKey);
+    } else if (
+      !isVerified(verifiedMachines(), client.device.id, machineId, active.daemonNoiseKey)
+    ) {
       // Linked or not (the relay may not have said), this device never
       // compared its code: the way in is a new pairing either way.
       patch({ busy: null });
@@ -2319,6 +2356,11 @@ export async function pairMachine(raw: string): Promise<boolean> {
       online: machine.online,
       relay: true,
     };
+    if (machine.account_trusted === true) {
+      // The account vouches for this computer (ADR-097): its host admits
+      // this device at once, so there is no code to compare.
+      return adoptTrustedClaim(active, attempt, client.device.id);
+    }
     // The relay only announced this device to the host; the host keeps it
     // pending until a person compares the code. Derive it from the key the QR
     // pinned, not from anything connect could have substituted.
@@ -2337,6 +2379,33 @@ export async function pairMachine(raw: string): Promise<boolean> {
   } finally {
     done();
   }
+}
+
+/**
+ * A claim the account vouches for (ADR-097): the host admits this device
+ * without a code comparison, so the computer is pinned and used at once.
+ * Only the newest claim acts; an older one ends without a word. Resolves
+ * true when the computer is now in use.
+ */
+function adoptTrustedClaim(active: ActiveRemote, attempt: number, deviceId: string): boolean {
+  if (!isLatestAttempt(attempt)) return false;
+  addVerified(deviceId, active.machineId, active.daemonNoiseKey);
+  const { [active.machineId]: _done, ...openChecks } = remoteStore.getState().codeChecks;
+  writeActiveRemote(active);
+  patch({
+    active,
+    activeMachineId: active.machineId,
+    sasConfirm: null,
+    codeChecks: openChecks,
+    error: null,
+  });
+  restartConnection();
+  pushToast({
+    variant: "success",
+    title: i18n.t("pairing:toasts.paired", { name: active.machineName }),
+  });
+  void refresh();
+  return true;
 }
 
 let claimsBusy = 0;
@@ -2479,6 +2548,10 @@ export async function pairByCode(code: string): Promise<boolean> {
       online: machine.online,
       relay: true,
     };
+    if (machine.account_trusted === true) {
+      // The account vouches for this computer (ADR-097): no code to compare.
+      return adoptTrustedClaim(active, attempt, client.device.id);
+    }
     const sas = await client.pairingSas(daemonNoiseKey);
     claimed({ active, method: "code", sas, attempt, deviceId: client.device.id });
     return false;

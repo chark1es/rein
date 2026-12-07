@@ -439,9 +439,12 @@ function MachineRow({
   );
   // The same answers the pick asks: an open code check, then the allowlist.
   const codeCheck = useRemote((state) => pendingCodeCheckFor(state, machine.id) !== null);
+  // A computer the account vouches for (ADR-097) has no code to compare.
   const unverified = useRemote(
     (state) =>
-      machineLink(state, machine.id) === "linked" && machineVerified(state, machine.id) === "no",
+      machine.account_trusted !== true &&
+      machineLink(state, machine.id) === "linked" &&
+      machineVerified(state, machine.id) === "no",
   );
   const connection = useApp((state) => state.connection.status);
   const noComputer = useApp((state) => state.noComputer);

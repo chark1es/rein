@@ -167,7 +167,7 @@ describe("relay link row", () => {
       expect(working).toContain(">Connecting<");
       expect(working).not.toContain("<button");
       const done = withSignIn(status({ state: "connected" }), { kind: "reachable" });
-      expect(done).toContain("Reachable from your other devices.");
+      expect(done).toContain("Your devices signed in to this account can reach it.");
       // With a way to open pairing, the next step is a quiet link.
       const withPair = renderToStaticMarkup(
         createElement(RelayLinkView, {

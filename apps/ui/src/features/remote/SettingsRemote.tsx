@@ -390,6 +390,13 @@ export function LiveHostsForm({ pairing: pairFirst = false }: { pairing?: boolea
     [hosts],
   );
   const isSignedIn = signedIn(user);
+  // Devices signed in to this account reach this computer on their own
+  // (ADR-097), so a phone needs no pairing code from here; an older relay
+  // does not say so, and the code stays on offer.
+  const daemonMachineId = useApp((state) => state.daemonMachineId);
+  const thisComputerTrusted = machines.some(
+    (machine) => machine.id === daemonMachineId && machine.account_trusted === true,
+  );
   const hostId = rows[0]?.host_id;
   const [pairOpen, setPairOpen] = useState(pairFirst);
   useEffect(() => setPairOpen(pairFirst), [pairFirst]);
@@ -642,7 +649,7 @@ export function LiveHostsForm({ pairing: pairFirst = false }: { pairing?: boolea
             now={now}
             connectUrl={connectUrl}
             signIn={computerSignIn}
-            onPair={isSignedIn ? openPairing : undefined}
+            onPair={isSignedIn && !thisComputerTrusted ? openPairing : undefined}
           />
         )}
         <div className="q-field">

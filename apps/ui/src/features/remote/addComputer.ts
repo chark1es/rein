@@ -170,18 +170,19 @@ export async function adoptDaemon(daemon: string, token: string): Promise<void> 
 }
 
 /**
- * Acts on a classified value. A rein-connect link or code ends on the code
- * check (`/pairing`) or an error in the remote store; a direct pairing and a
+ * Acts on a classified value. A rein-connect link or code ends on home when
+ * the account vouches for its computer (ADR-097), else on the code check
+ * (`/pairing`) or an error in the remote store; a direct pairing and a
  * daemon URL restart the app on home with that computer. Throws a worded
  * error for a daemon URL that does not parse, or a pairing in demo mode.
  */
 export async function applyAddInput(input: AddInput): Promise<void> {
   switch (input.kind) {
     case "connect":
-      await pairMachine(input.raw);
+      if (await pairMachine(input.raw)) handOffHome();
       return;
     case "code":
-      await pairByCode(input.code);
+      if (await pairByCode(input.code)) handOffHome();
       return;
     case "direct":
       await adoptDirectPairing(input.raw);

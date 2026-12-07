@@ -560,6 +560,20 @@ describe("a code check left with Back (ADR-083)", () => {
     expect(within(row).queryByText("Code not compared yet")).toBeNull();
   });
 
+  it("calls a computer the account vouches for by its status, with no code to compare", () => {
+    const trusted = { ...machine("m-orion", "orion"), account_trusted: true };
+    signedIn([trusted]);
+    remoteStore.setState({
+      ...remoteStore.getState(),
+      device: { id: "phone" } as never,
+      verified: { deviceId: "phone", machines: {} },
+    });
+    render(<AddComputerPage />);
+    const row = screen.getByRole("button", { name: /orion/ });
+    expect(within(row).queryByText("Code not compared yet")).toBeNull();
+    expect(within(row).getByText("Online")).toBeTruthy();
+  });
+
   it("only offers the way back once the code is confirmed and the host is deciding", () => {
     signedIn([machine("m-orion", "orion")]);
     remoteStore.setState({ ...remoteStore.getState(), sasConfirm: { ...PENDING, waiting: true } });
