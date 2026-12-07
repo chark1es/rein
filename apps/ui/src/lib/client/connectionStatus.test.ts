@@ -136,6 +136,18 @@ describe("connection status model (ADR-092)", () => {
     ).toMatchObject({ reason: "relay_restarting" });
   });
 
+  it("reads a relay restart from the transport's close kind or its degraded detail", () => {
+    expect(
+      diagnose({
+        remote: remote(),
+        snapshot: snapshot({ error: clientProto("internal", "relayRestarting") }),
+      }),
+    ).toMatchObject({ reason: "relay_restarting", hop: "relay", severity: "transient" });
+    expect(
+      diagnose({ remote: remote(), snapshot: snapshot({ transportDetail: "relay_restarting" }) }),
+    ).toMatchObject({ reason: "relay_restarting" });
+  });
+
   it("needs the person for sign-in, refused credentials, a switched-off host and old versions", () => {
     expect(diagnose({ remote: remote({ signedIn: false }) })).toMatchObject({
       reason: "signed_out",

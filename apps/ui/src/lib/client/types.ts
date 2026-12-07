@@ -45,6 +45,11 @@ export type ConnectionSnapshot = {
   nextRetryAt?: number | null;
   /** The last socket close, for the connection details (relay 1012 etc.). */
   lastClose?: { code: number; reason: string } | null;
+  /**
+   * Why the transport says it is degraded while it keeps its session
+   * (`transport_status.detail`, e.g. `relay_restarting`); null otherwise.
+   */
+  transportDetail?: string | null;
 };
 
 export type ReadyInfo = {

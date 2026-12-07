@@ -10,6 +10,7 @@ import type {
   TransportStatus,
 } from "@/gen";
 
+import { RELAY_RESTART_CLOSE } from "./connectionStatus";
 import {
   type ClientErrorKind,
   type ClientErrorSource,
@@ -561,6 +562,8 @@ const WAKE_FRESH_MS = 1_000;
  * silence was this device's, not the link's.
  */
 const SLEEP_GAP_MS = 5_000;
+/** A relay restart is retried after a random wait up to this long (ADR-089). */
+const RELAY_RESTART_JITTER_MS = 3_000;
 /** A DOM event the mobile shell dispatches when the app comes to the foreground. */
 export const APP_RESUMED_EVENT = "rein-app-resumed";
 
@@ -1088,6 +1091,7 @@ export class ReinClient {
         downSince: null,
         nextRetryAt: null,
         lastClose: null,
+        transportDetail: null,
       });
 
       try {
@@ -1168,7 +1172,13 @@ export class ReinClient {
     // `degraded` (ADR-091): the link is down even though the socket is not
     // closed, so say so, and come back online when a path returns.
     const degraded = status.state === "degraded";
-    if (degraded === this.transportDegraded) return;
+    // Why the transport is degraded (e.g. `relay_restarting`, ADR-091), for
+    // the status model; it can change while the state stays degraded.
+    const detail = degraded ? (status.detail ?? null) : null;
+    if (degraded === this.transportDegraded) {
+      if (degraded && this.handshaken) this.patchSnapshot({ transportDetail: detail });
+      return;
+    }
     this.transportDegraded = degraded;
     if (!this.handshaken) return;
     if (degraded) {
@@ -1177,10 +1187,17 @@ export class ReinClient {
         latencyMs: null,
         downSince: this.snapshot.downSince ?? Date.now(),
         nextRetryAt: null,
+        transportDetail: detail,
       });
     } else if (status.state === "online") {
       this.lastInboundAt = Date.now();
-      this.setSnapshot({ status: "online", error: null, downSince: null, lastClose: null });
+      this.setSnapshot({
+        status: "online",
+        error: null,
+        downSince: null,
+        lastClose: null,
+        transportDetail: null,
+      });
       this.scheduleLiveness();
     }
   }
@@ -1483,7 +1500,13 @@ export class ReinClient {
     }
 
     if (this.stopped) return;
-    this.scheduleReconnect();
+    // rein-connect restarting (1012, ADR-089) is not this link failing:
+    // come back after 0–3 s of jitter without growing the backoff.
+    const relayRestart =
+      code === RELAY_RESTART_CLOSE ||
+      reason.includes("relay_restarting") ||
+      source?.kind === "relayRestarting";
+    this.scheduleReconnect({ relayRestart });
   }
 
   /**
@@ -1561,10 +1584,11 @@ export class ReinClient {
     }
   }
 
-  private scheduleReconnect(): void {
+  private scheduleReconnect(options: { relayRestart?: boolean } = {}): void {
     if (this.stopped || this.fatal || this.reconnectTimer) return;
 
-    this.attempt += 1;
+    // A relay restart is not a failure of this link: it keeps the count.
+    if (!options.relayRestart) this.attempt += 1;
     const maxAttempts = this.options.reconnect?.maxAttempts ?? 12;
     // An explicit zero is the deterministic "give up" used by the offline
     // visual scenario; ordinary clients keep retrying at the capped interval.
@@ -1579,7 +1603,9 @@ export class ReinClient {
       return;
     }
 
-    const delay = this.retryDelay(maxAttempts);
+    const delay = options.relayRestart
+      ? Math.round(Math.random() * RELAY_RESTART_JITTER_MS)
+      : this.retryDelay(maxAttempts);
     this.setSnapshot({
       status: "degraded",
       attempt: this.attempt,

@@ -1862,3 +1862,76 @@ describe("a failed hello (council r1)", () => {
     }
   });
 });
+
+describe("a relay restart (ADR-089, council r1)", () => {
+  it("comes back after 0–3 s without growing the backoff, on a 1012 or a relayRestarting close", async () => {
+    vi.useFakeTimers();
+    const random = vi.spyOn(Math, "random").mockReturnValue(0.5);
+    try {
+      const { client, transports } = harness(() => new FakeTransport(), {
+        reconnect: { baseMs: 4_000, jitter: 0, maxAttempts: 4 },
+      });
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      transports[0]?.drop(1012, "relay_restarting");
+      expect(client.getSnapshot()).toMatchObject({
+        status: "degraded",
+        attempt: 0,
+        nextRetryAt: Date.now() + 1_500,
+      });
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(transports.length).toBe(2);
+      expect(client.getSnapshot().status).toBe("online");
+
+      // The secure transport's form of the same news (contract with ADR-091).
+      transports[1]?.handlers?.onClose({
+        code: 1012,
+        reason: "relay_restarting",
+        wasClean: false,
+        error: { kind: "relayRestarting" },
+      });
+      expect(client.getSnapshot()).toMatchObject({
+        attempt: 0,
+        error: { client: { kind: "relayRestarting" } },
+      });
+      client.stop();
+    } finally {
+      random.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps a degraded transport re-dialing through a relay restart, and says why", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, transports } = harness(() => new FakeTransport());
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      const first = transports[0];
+      const status = (state: "online" | "degraded", detail: string | null) =>
+        first?.handlers?.onTransportStatus?.({
+          session_id: "00",
+          state,
+          active: null,
+          candidates: [],
+          switched: false,
+          detail,
+          updated_at: "",
+        });
+      status("degraded", null);
+      status("degraded", "relay_restarting");
+      expect(client.getSnapshot()).toMatchObject({
+        status: "degraded",
+        transportDetail: "relay_restarting",
+      });
+      if (first) first.answerAll = false;
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(first?.closed).toBe(false);
+      status("online", null);
+      expect(client.getSnapshot()).toMatchObject({ status: "online", transportDetail: null });
+      client.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
