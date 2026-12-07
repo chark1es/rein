@@ -29,7 +29,7 @@
 //! message being written. When the hub lets a socket go (every sender
 //! dropped), the outbox ends at once instead of draining its backlog.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use rein_protocol::{RelayFrame, RelayFrameKind, RelayServerEvent};
@@ -45,6 +45,14 @@ pub const LIFECYCLE_QUEUE_DEPTH: usize = 256;
 /// How many opens one daemon socket may have waiting. One more is refused
 /// with `relay_backpressure` under its own `conn_id`; the socket stays up.
 pub const OPEN_ALLOWANCE: usize = 64;
+
+/// How many bytes waiting opens, closes and cancels may hold together. With
+/// `conn_id`s capped at [`MAX_CONN_ID_BYTES`] at ingress this is never the
+/// first limit reached in practice; it keeps the reserves byte-bounded anyway.
+pub const LIFECYCLE_QUEUE_BYTES: usize = 256 * 1024;
+
+/// The longest `conn_id` the relay accepts on any frame.
+pub const MAX_CONN_ID_BYTES: usize = 128;
 
 /// The smallest per-socket byte budget the relay accepts, whatever the
 /// configuration says.
@@ -119,9 +127,19 @@ enum Charge {
 #[derive(Debug)]
 enum Held {
     Data(usize),
-    Open,
-    Close(String),
-    Cancel,
+    Open {
+        bytes: usize,
+    },
+    /// A close of one session of a `conn_id`: `epoch` tells it apart from a
+    /// close of a later session that reused the id.
+    Close {
+        conn_id: String,
+        epoch: u64,
+        bytes: usize,
+    },
+    Cancel {
+        bytes: usize,
+    },
 }
 
 /// The room one socket's ordered lane has left.
@@ -134,7 +152,10 @@ pub struct SendBudget {
     bytes_cap: usize,
     events_cap: usize,
     state: Mutex<State>,
+    /// Wakes capacity waiters: room was freed, or the socket is gone.
     freed: Notify,
+    /// Wakes the writer when the socket is let go while senders remain.
+    gone: Notify,
 }
 
 #[derive(Debug, Default)]
@@ -143,9 +164,13 @@ struct State {
     events: usize,
     opens: usize,
     lifecycle: usize,
-    /// `conn_id`s with a close waiting.
-    closing: HashSet<String>,
-    /// The writer's side is gone; nothing will ever free room again.
+    lifecycle_bytes: usize,
+    /// `conn_id`s whose latest session has a close waiting, with that close's
+    /// epoch. An open removes its `conn_id`, so a later close is new.
+    closing: HashMap<String, u64>,
+    next_epoch: u64,
+    /// The socket is gone (its writer ended) or was let go by the hub; nothing
+    /// queued now will be written and nothing will free room again.
     closed: bool,
     /// Callers waiting in [`SendBudget::charge_until`].
     waiting: usize,
@@ -160,6 +185,7 @@ impl SendBudget {
             events_cap: events.max(1),
             state: Mutex::default(),
             freed: Notify::new(),
+            gone: Notify::new(),
         })
     }
 
@@ -238,8 +264,10 @@ impl SendBudget {
                 }
                 state.waiting += 1;
             }
+            // Uncounted however the wait ends, a cancelled caller included.
+            let counted = Waiting(self);
             let woke = tokio::time::timeout_at(deadline, freed).await;
-            self.state().waiting -= 1;
+            drop(counted);
             if woke.is_err() {
                 let state = self.state();
                 if state.closed {
@@ -265,61 +293,110 @@ impl SendBudget {
         self.freed.notify_waiters();
     }
 
-    fn try_hold_open(&self) -> bool {
-        let mut state = self.state();
-        if state.opens >= OPEN_ALLOWANCE {
-            return false;
-        }
-        state.opens += 1;
-        true
+    fn lifecycle_fits(state: &State, bytes: usize) -> bool {
+        state.lifecycle_bytes.saturating_add(bytes) <= LIFECYCLE_QUEUE_BYTES
     }
 
-    /// Holds room for a close, or reports that one is already waiting.
-    fn try_hold_close(&self, conn_id: &str) -> Option<bool> {
+    fn try_hold_open(&self, conn_id: &str, bytes: usize) -> Option<Held> {
         let mut state = self.state();
-        if state.closing.contains(conn_id) {
-            return Some(false);
+        if state.opens >= OPEN_ALLOWANCE || !Self::lifecycle_fits(&state, bytes) {
+            return None;
         }
-        if state.lifecycle >= LIFECYCLE_QUEUE_DEPTH {
+        state.opens += 1;
+        state.lifecycle_bytes += bytes;
+        // A new session of this conn_id: its close, when it comes, is a new
+        // close, not one to merge into the previous session's.
+        state.closing.remove(conn_id);
+        Some(Held::Open { bytes })
+    }
+
+    /// Holds room for a close. `Ok(None)` when a close of the same session is
+    /// already waiting; `Err(())` when the reserve is full.
+    fn try_hold_close(&self, conn_id: &str, bytes: usize) -> Result<Option<Held>, ()> {
+        let mut state = self.state();
+        if state.closing.contains_key(conn_id) {
+            return Ok(None);
+        }
+        if state.lifecycle >= LIFECYCLE_QUEUE_DEPTH || !Self::lifecycle_fits(&state, bytes) {
+            return Err(());
+        }
+        state.lifecycle += 1;
+        state.lifecycle_bytes += bytes;
+        state.next_epoch += 1;
+        let epoch = state.next_epoch;
+        state.closing.insert(conn_id.to_owned(), epoch);
+        Ok(Some(Held::Close {
+            conn_id: conn_id.to_owned(),
+            epoch,
+            bytes,
+        }))
+    }
+
+    fn try_hold_cancel(&self, bytes: usize) -> Option<Held> {
+        let mut state = self.state();
+        if state.lifecycle >= LIFECYCLE_QUEUE_DEPTH || !Self::lifecycle_fits(&state, bytes) {
             return None;
         }
         state.lifecycle += 1;
-        state.closing.insert(conn_id.to_owned());
-        Some(true)
-    }
-
-    fn try_hold_cancel(&self) -> bool {
-        let mut state = self.state();
-        if state.lifecycle >= LIFECYCLE_QUEUE_DEPTH {
-            return false;
-        }
-        state.lifecycle += 1;
-        true
+        state.lifecycle_bytes += bytes;
+        Some(Held::Cancel { bytes })
     }
 
     fn release_held(&self, held: &Held) {
+        if let Held::Data(cost) = held {
+            return self.release(*cost);
+        }
+        let mut state = self.state();
         match held {
-            Held::Data(cost) => self.release(*cost),
-            Held::Open => {
-                let mut state = self.state();
+            Held::Data(_) => {}
+            Held::Open { bytes } => {
                 state.opens = state.opens.saturating_sub(1);
+                state.lifecycle_bytes = state.lifecycle_bytes.saturating_sub(*bytes);
             }
-            Held::Close(conn_id) => {
-                let mut state = self.state();
+            Held::Close {
+                conn_id,
+                epoch,
+                bytes,
+            } => {
                 state.lifecycle = state.lifecycle.saturating_sub(1);
-                state.closing.remove(conn_id);
+                state.lifecycle_bytes = state.lifecycle_bytes.saturating_sub(*bytes);
+                if state.closing.get(conn_id) == Some(epoch) {
+                    state.closing.remove(conn_id);
+                }
             }
-            Held::Cancel => {
-                let mut state = self.state();
+            Held::Cancel { bytes } => {
                 state.lifecycle = state.lifecycle.saturating_sub(1);
+                state.lifecycle_bytes = state.lifecycle_bytes.saturating_sub(*bytes);
             }
         }
     }
 
-    /// Marks the writer's side gone and wakes everyone waiting for room.
+    /// Lifecycle bytes waiting right now.
+    pub fn queued_lifecycle_bytes(&self) -> usize {
+        self.state().lifecycle_bytes
+    }
+
+    /// Whether the socket is gone or was let go.
+    pub fn is_closed(&self) -> bool {
+        self.state().closed
+    }
+
+    /// Marks the socket gone and wakes its writer and everyone waiting for
+    /// room, however many senders are still held.
     fn close(&self) {
         self.state().closed = true;
         self.freed.notify_waiters();
+        self.gone.notify_waiters();
+    }
+}
+
+/// Counts one capacity waiter until dropped.
+struct Waiting<'a>(&'a SendBudget);
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.state();
+        state.waiting = state.waiting.saturating_sub(1);
     }
 }
 
@@ -399,9 +476,16 @@ impl Drop for Reservation<'_> {
 }
 
 impl PeerSender {
-    /// Whether the socket's writer is gone.
+    /// Whether the socket's writer is gone, or the hub let the socket go.
     pub fn is_closed(&self) -> bool {
-        self.control.is_closed()
+        self.control.is_closed() || self.budget.is_closed()
+    }
+
+    /// Lets the socket go: its writer stops without draining, and every
+    /// caller waiting for room fails at once, even while other clones of this
+    /// sender (a parked guest exchange's) are still held.
+    pub fn release(&self) {
+        self.budget.close();
     }
 
     /// This socket's budget.
@@ -436,38 +520,45 @@ impl PeerSender {
                 self.commit(event, Held::Data(cost))
             }
             Lane::Open => {
+                let RelayServerEvent::Frame { frame } = &event else {
+                    unreachable!("an open is a frame")
+                };
                 // Refusing one open is the open's problem, not the socket's.
-                if !self.budget.try_hold_open() {
-                    return Enqueued::Dropped;
+                match self.budget.try_hold_open(&frame.conn_id, frame_cost(frame)) {
+                    Some(held) => self.commit(event, held),
+                    None => Enqueued::Dropped,
                 }
-                self.commit(event, Held::Open)
             }
             Lane::Close => {
                 let RelayServerEvent::Frame { frame } = event else {
                     unreachable!("a close is a frame")
                 };
-                match self.budget.try_hold_close(&frame.conn_id) {
-                    // A close carries nothing but its conn_id, whatever the
-                    // peer put in it.
-                    Some(true) => self.commit(
-                        RelayServerEvent::Frame {
-                            frame: RelayFrame::close(frame.conn_id.clone()),
-                        },
-                        Held::Close(frame.conn_id),
-                    ),
-                    Some(false) => Enqueued::Queued,
-                    None => {
+                // A close carries nothing but its conn_id, whatever the peer
+                // put in it.
+                let close = RelayFrame::close(frame.conn_id);
+                match self
+                    .budget
+                    .try_hold_close(&close.conn_id, frame_cost(&close))
+                {
+                    Ok(Some(held)) => self.commit(RelayServerEvent::Frame { frame: close }, held),
+                    Ok(None) => Enqueued::Queued,
+                    Err(()) => {
                         self.overloaded.notify_one();
                         Enqueued::Dropped
                     }
                 }
             }
             Lane::Cancel => {
-                if !self.budget.try_hold_cancel() {
-                    self.overloaded.notify_one();
-                    return Enqueued::Dropped;
+                let RelayServerEvent::Frame { frame } = &event else {
+                    unreachable!("a cancel is a frame")
+                };
+                match self.budget.try_hold_cancel(frame_cost(frame)) {
+                    Some(held) => self.commit(event, held),
+                    None => {
+                        self.overloaded.notify_one();
+                        Enqueued::Dropped
+                    }
                 }
-                self.commit(event, Held::Cancel)
             }
         }
     }
@@ -517,14 +608,20 @@ impl PeerSender {
 impl Outbox {
     /// The next event to write: control first, then the ordered lane.
     ///
-    /// `None` as soon as every sender is gone, even with events still
-    /// waiting: a socket the hub let go has nothing left to say. Cancel-safe.
+    /// `None` as soon as every sender is gone or the hub let the socket go
+    /// ([`PeerSender::release`]), even with events still waiting: such a
+    /// socket has nothing left to say. Cancel-safe.
     pub async fn recv(&mut self) -> Option<RelayServerEvent> {
+        // Registered before the check, so a release in between still wakes us.
+        let gone = self.budget.gone.notified();
+        tokio::pin!(gone);
+        gone.as_mut().enable();
         if self.is_closed() {
             return None;
         }
         tokio::select! {
             biased;
+            () = gone => None,
             Some(event) = self.control.recv() => Some(event),
             Some(queued) = self.ordered.recv() => Some(self.take(queued)),
             else => None,
@@ -544,9 +641,9 @@ impl Outbox {
         queued.event
     }
 
-    /// Whether every sender is gone.
+    /// Whether every sender is gone or the hub let the socket go.
     pub fn is_closed(&self) -> bool {
-        self.control.is_closed()
+        self.control.is_closed() || self.budget.is_closed()
     }
 
     /// This socket's budget.
@@ -776,7 +873,11 @@ mod tests {
             1,
             "the repeat was coalesced"
         );
-        assert_eq!(drain(&mut rx), ["Close:s:0"], "the close kept its payload");
+        assert_eq!(
+            drain(&mut rx),
+            ["Close:s:0"],
+            "the forwarded close still carried the peer's payload"
+        );
         assert_eq!(tx.budget().queued_lifecycle(), 0);
 
         for n in 0..LIFECYCLE_QUEUE_DEPTH {
@@ -842,5 +943,78 @@ mod tests {
         let (outcome, waited) = waiting.await.unwrap();
         assert_eq!(outcome.unwrap_err(), Enqueued::Gone);
         assert_eq!(waited, std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn open_close_open_close_on_one_conn_id_all_arrive_in_order() {
+        let (tx, mut rx) = outbox(MIN_QUEUE_BYTES, 8);
+        tx.try_send(open("s"));
+        tx.try_send(close("s"));
+        // A repeat close of the same session still merges.
+        tx.try_send(close("s"));
+        tx.try_send(open("s"));
+        tx.try_send(close("s"));
+        assert_eq!(
+            drain(&mut rx),
+            ["Open:s", "Close:s:0", "Open:s", "Close:s:0"],
+            "the second session's close was merged into the first's"
+        );
+        assert_eq!(tx.budget().queued_lifecycle(), 0);
+        assert_eq!(tx.budget().queued_lifecycle_bytes(), 0);
+    }
+
+    #[test]
+    fn lifecycle_reserves_are_bounded_in_bytes_too() {
+        let (tx, _rx) = outbox(MIN_QUEUE_BYTES, 8);
+        let overloaded = tx.overloaded();
+        let long = |n: usize| format!("{n:0>4096}");
+        let mut queued = 0;
+        while tx.try_send(close(&long(queued))) == Enqueued::Queued {
+            queued += 1;
+            assert!(
+                queued < LIFECYCLE_QUEUE_DEPTH,
+                "the byte bound never applied"
+            );
+        }
+        assert!(tx.budget().queued_lifecycle_bytes() <= LIFECYCLE_QUEUE_BYTES);
+        assert!(futures::FutureExt::now_or_never(overloaded.notified()).is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_waiter_is_no_longer_counted() {
+        let (tx, _rx) = outbox(MIN_QUEUE_BYTES, 1);
+        tx.try_send(data("a", 10));
+        let waiter = {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let _ = tx
+                    .reserve_until(
+                        &data("b", 10),
+                        Instant::now() + std::time::Duration::from_secs(30),
+                    )
+                    .await;
+            })
+        };
+        while tx.budget().waiting() == 0 {
+            tokio::task::yield_now().await;
+        }
+        waiter.abort();
+        let _ = waiter.await;
+        assert_eq!(
+            tx.budget().waiting(),
+            0,
+            "a cancelled waiter stayed counted"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_released_socket_ends_its_writer_and_refuses_new_events_while_clones_live() {
+        let (tx, mut rx) = outbox(MIN_QUEUE_BYTES, 8);
+        let clone = tx.clone();
+        tx.try_send(data("s", 4));
+        tx.release();
+        assert!(rx.recv().await.is_none(), "a released socket kept writing");
+        assert_eq!(clone.try_send(data("s", 4)), Enqueued::Gone);
+        assert!(clone.is_closed());
     }
 }

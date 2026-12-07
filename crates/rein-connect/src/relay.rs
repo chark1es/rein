@@ -236,29 +236,48 @@ impl PeerTable {
 /// at most one entry per daemon, so it is bounded by the connected daemons.
 #[derive(Debug, Default)]
 struct HeartbeatQueue {
-    pending: std::sync::Mutex<HashMap<Uuid, DateTime<Utc>>>,
+    /// Device to (the socket that sent it, when it last heard from it).
+    pending: std::sync::Mutex<HashMap<Uuid, (Uuid, DateTime<Utc>)>>,
     wake: Notify,
     started: std::sync::atomic::AtomicBool,
     written: AtomicU64,
 }
 
 impl HeartbeatQueue {
-    fn take(&self) -> Vec<(Uuid, DateTime<Utc>)> {
+    fn pending(&self) -> std::sync::MutexGuard<'_, HashMap<Uuid, (Uuid, DateTime<Utc>)>> {
         self.pending
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn take(&self) -> Vec<(Uuid, DateTime<Utc>)> {
+        self.pending()
             .drain()
+            .map(|(device, (_, at))| (device, at))
             .collect()
     }
 }
+
+/// At most this many daemons' heartbeats wait at once; past it a heartbeat
+/// is skipped (the next one a minute later tries again).
+pub const HEARTBEAT_QUEUE_CAP: usize = 10_000;
+
+/// How long one heartbeat write may take before it is given up.
+pub const HEARTBEAT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Writes queued heartbeats for as long as the process runs.
 async fn write_heartbeats(queue: Arc<HeartbeatQueue>, store: crate::store::Store) {
     loop {
         queue.wake.notified().await;
         for (device_id, at) in queue.take() {
-            if let Err(error) = store.touch_presence(device_id, at).await {
-                tracing::debug!(%device_id, code = %error.body().code, "presence heartbeat not written");
+            match tokio::time::timeout(HEARTBEAT_WRITE_TIMEOUT, store.touch_presence(device_id, at))
+                .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    tracing::debug!(%device_id, code = %error.body().code, "presence heartbeat not written");
+                }
+                Err(_) => tracing::debug!(%device_id, "presence heartbeat timed out"),
             }
             queue.written.fetch_add(1, Ordering::Relaxed);
         }
@@ -459,9 +478,12 @@ impl RelayHub {
                 .insert(device_id, PeerHello { connection, state });
         }
         let evicted = self.peers.write().await.insert(peer);
-        // Dropping the replaced peers drops the hub's senders for their
-        // sockets, which ends their writers.
-        drop(evicted);
+        // A replaced socket is let go explicitly: its writer stops and any
+        // guest exchange parked on its queue fails at once, even though that
+        // exchange still holds a clone of its sender.
+        for old in evicted {
+            old.tx.release();
+        }
         let generation = {
             let mut generations = self.generations.write().await;
             let generation = generations.get(&device_id).copied().unwrap_or(0) + 1;
@@ -525,7 +547,11 @@ impl RelayHub {
     pub async fn unregister(&self, device_id: Uuid, connection: Uuid) -> Unregistered {
         // The check and the removal are one critical section, so a socket that
         // reconnects in this instant cannot be erased by the old one closing.
-        let live = self.peers.write().await.remove(connection).is_some();
+        let removed = self.peers.write().await.remove(connection);
+        if let Some(peer) = &removed {
+            peer.tx.release();
+        }
+        let live = removed.is_some();
         if live {
             let mut features = self.features.write().await;
             // A newer connection may have registered since the peers lock was
@@ -624,6 +650,9 @@ impl RelayHub {
                 .collect();
             ids.into_iter().filter_map(|id| peers.remove(id)).collect()
         };
+        for peer in &dropped {
+            peer.tx.release();
+        }
         {
             let mut features = self.features.write().await;
             for peer in &dropped {
@@ -808,10 +837,11 @@ impl RelayHub {
     /// Registers a session and forwards its open frame to the daemon socket
     /// the session names, without waiting.
     ///
-    /// A daemon socket that is gone answers `daemon_offline`; one whose
-    /// control lane is full answers `relay_backpressure` (and is dropped as
-    /// not reading). Either way the session is not kept, and the caller tells
-    /// the client under the open's `conn_id`.
+    /// A daemon socket that is gone answers `daemon_offline`; one with
+    /// [`outbox::OPEN_ALLOWANCE`] opens already waiting answers
+    /// `relay_backpressure`, and that socket and its other sessions stay up.
+    /// Either way the session is not kept, and the caller tells the client
+    /// under the open's `conn_id`.
     pub async fn open(&self, session: Session, frame: RelayFrame) -> Result<()> {
         let conn_id = session.conn_id.clone();
         {
@@ -928,6 +958,23 @@ impl RelayHub {
         self.heartbeats.load(Ordering::Relaxed)
     }
 
+    /// Drops a socket's waiting heartbeat when that socket ends: its offline
+    /// write is the last word, and a retired socket keeps nothing queued.
+    pub fn forget_heartbeat(&self, device_id: Uuid, connection: Uuid) {
+        let mut pending = self.heartbeat_queue.pending();
+        if pending
+            .get(&device_id)
+            .is_some_and(|(owner, _)| *owner == connection)
+        {
+            pending.remove(&device_id);
+        }
+    }
+
+    /// How many heartbeats are waiting for the background writer.
+    pub fn heartbeats_pending(&self) -> usize {
+        self.heartbeat_queue.pending().len()
+    }
+
     /// How many queued heartbeats the background writer has finished.
     pub fn heartbeats_written(&self) -> u64 {
         self.heartbeat_queue.written.load(Ordering::Relaxed)
@@ -936,17 +983,31 @@ impl RelayHub {
     /// Leaves a daemon's `last_seen_at` refresh for the background writer,
     /// which it starts on first use. Never waits: a later heartbeat for the
     /// same daemon replaces one that is still waiting.
-    pub fn queue_heartbeat(&self, store: &crate::store::Store, device_id: Uuid, at: DateTime<Utc>) {
+    pub fn queue_heartbeat(
+        &self,
+        store: &crate::store::Store,
+        device_id: Uuid,
+        connection: Uuid,
+        at: DateTime<Utc>,
+    ) {
         self.heartbeats.fetch_add(1, Ordering::Relaxed);
         let queue = &self.heartbeat_queue;
         {
-            let mut pending = queue
-                .pending
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let latest = pending.entry(device_id).or_insert(at);
-            if at > *latest {
-                *latest = at;
+            let mut pending = queue.pending();
+            let full = pending.len() >= HEARTBEAT_QUEUE_CAP;
+            match pending.get_mut(&device_id) {
+                Some(latest) => {
+                    if at >= latest.1 {
+                        *latest = (connection, at);
+                    }
+                }
+                None if full => {
+                    tracing::debug!(%device_id, "presence heartbeat skipped: queue full");
+                    return;
+                }
+                None => {
+                    pending.insert(device_id, (connection, at));
+                }
             }
         }
         if !queue.started.swap(true, Ordering::SeqCst) {
@@ -1017,6 +1078,12 @@ impl RelayHub {
         let tx = self.link_sender(link).await?;
         let room = match tx.reserve_until(&event, Instant::now() + wait).await {
             Ok(room) => room,
+            Err(Enqueued::Gone) if !self.is_live(link).await => {
+                return Err(AppError::unavailable(
+                    "guest_connection_replaced",
+                    "the machine reconnected; try again",
+                ));
+            }
             Err(outcome) => return enqueued(outcome),
         };
         // No await between this check and the commit: the replacement either
@@ -1912,9 +1979,12 @@ where
                 // Queued, never awaited: a slow database must not hold up
                 // this socket's sessions.
                 if is_daemon && state.relay.owns_presence(device.id, generation).await {
-                    state
-                        .relay
-                        .queue_heartbeat(&state.store, device.id, reader.last_inbound_at());
+                    state.relay.queue_heartbeat(
+                        &state.store,
+                        device.id,
+                        connection,
+                        reader.last_inbound_at(),
+                    );
                 }
             }
             Inbound::End(end) => break end,
@@ -1950,6 +2020,9 @@ where
     // offline: the new connection is the device's presence now. Its sessions
     // still go, though, so frames stop routing to the replacement under a
     // `conn_id` the replacement never opened.
+    if is_daemon {
+        state.relay.forget_heartbeat(device.id, connection);
+    }
     let closed = state.relay.unregister(device.id, connection).await;
     state
         .relay
@@ -2025,6 +2098,20 @@ async fn handle_text(state: &AppState, authed: &Authed, connection: Uuid, text: 
             .await;
         return;
     };
+    // Every queue that keeps a conn_id (pending closes, opens) is sized for
+    // short ids; a long one is refused here, unechoed, for every frame kind.
+    if frame.conn_id.len() > outbox::MAX_CONN_ID_BYTES {
+        state
+            .relay
+            .send_error_to(
+                connection,
+                None,
+                "conn_id_too_long",
+                "a conn_id may be at most 128 bytes",
+            )
+            .await;
+        return;
+    }
     let scope = (frame.kind == RelayFrameKind::Open).then(|| frame.conn_id.clone());
     if frame.payload.len() > state.config.relay_max_frame_bytes {
         state
@@ -2799,17 +2886,27 @@ mod tests {
         let (replacement, mut replacement_rx) = peer(daemon, user, Some(machine), 8);
         hub.register(replacement).await;
 
-        // Room appears on the old queue: the frame must be refused instead of
-        // committed to a socket the daemon has replaced.
-        match old_rx.recv().await.expect("the old queue") {
-            RelayServerEvent::Frame { frame } => assert_eq!(frame.conn_id, "fill"),
-            other => panic!("unexpected event: {other:?}"),
-        }
+        // The replacement lets the old socket go explicitly. The parked frame
+        // fails at once, though its task still holds a clone of the old
+        // sender and nobody read the old queue, and the old writer stops
+        // instead of draining.
         let error = waiting
             .await
             .expect("the send task")
             .expect_err("a frame waiting on a replaced socket was accepted");
         assert_eq!(error.body().code, "guest_connection_replaced");
+        assert!(old_rx.is_closed());
+        assert!(
+            old_rx.recv().await.is_none(),
+            "the replaced socket's writer kept writing"
+        );
+        match old_rx
+            .try_recv()
+            .expect("the filler is still in the dead queue")
+        {
+            RelayServerEvent::Frame { frame } => assert_eq!(frame.conn_id, "fill"),
+            other => panic!("unexpected event: {other:?}"),
+        }
         assert!(
             old_rx.try_recv().is_err(),
             "the chunk entered the replaced socket's queue"
@@ -4704,7 +4801,7 @@ mod tests {
 
         // Keep the socket alive until its first heartbeat is queued.
         while state.relay.heartbeats() == 0 {
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
             socket
                 .inbound
                 .unbounded_send(Ok(Message::Pong(Default::default())))
@@ -4724,9 +4821,50 @@ mod tests {
             0,
             "the heartbeat was written already, so nothing was blocked"
         );
+        // The writer gives the stuck write up after its own timeout, not the
+        // pool's 10 s, so nothing queued behind it waits that long.
+        tokio::time::sleep(HEARTBEAT_WRITE_TIMEOUT).await;
+        assert_eq!(state.relay.heartbeats_written(), 1);
         drop(socket);
         task.await.unwrap();
         drop(silent);
+    }
+
+    #[tokio::test]
+    async fn the_heartbeat_queue_is_capped_and_forgets_retired_sockets() {
+        let state = inert_state();
+        // No writer: entries stay put so the test can count them.
+        state
+            .relay
+            .heartbeat_queue
+            .started
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let now = Utc::now();
+        for _ in 0..HEARTBEAT_QUEUE_CAP {
+            state
+                .relay
+                .queue_heartbeat(&state.store, Uuid::now_v7(), Uuid::now_v7(), now);
+        }
+        assert_eq!(state.relay.heartbeats_pending(), HEARTBEAT_QUEUE_CAP);
+        state
+            .relay
+            .queue_heartbeat(&state.store, Uuid::now_v7(), Uuid::now_v7(), now);
+        assert_eq!(
+            state.relay.heartbeats_pending(),
+            HEARTBEAT_QUEUE_CAP,
+            "the queue grew past its cap"
+        );
+        let _ = state.relay.heartbeat_queue.take();
+
+        // A socket that ends takes its waiting heartbeat with it, but not one
+        // a newer socket of the same daemon queued.
+        let (device, old, new) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        state.relay.queue_heartbeat(&state.store, device, old, now);
+        state.relay.forget_heartbeat(device, old);
+        assert_eq!(state.relay.heartbeats_pending(), 0);
+        state.relay.queue_heartbeat(&state.store, device, new, now);
+        state.relay.forget_heartbeat(device, old);
+        assert_eq!(state.relay.heartbeats_pending(), 1);
     }
 
     #[tokio::test]
@@ -4741,9 +4879,16 @@ mod tests {
                 .started
                 .store(true, std::sync::atomic::Ordering::SeqCst);
         }
-        state.relay.queue_heartbeat(&state.store, device, at(60));
-        state.relay.queue_heartbeat(&state.store, device, at(30));
-        state.relay.queue_heartbeat(&state.store, device, at(120));
+        let socket = Uuid::now_v7();
+        state
+            .relay
+            .queue_heartbeat(&state.store, device, socket, at(60));
+        state
+            .relay
+            .queue_heartbeat(&state.store, device, socket, at(30));
+        state
+            .relay
+            .queue_heartbeat(&state.store, device, socket, at(120));
         assert_eq!(state.relay.heartbeats(), 3);
         assert_eq!(state.relay.heartbeat_queue.take(), [(device, at(120))]);
     }
@@ -4954,5 +5099,43 @@ mod tests {
             "the restart close was aborted: {written:?}"
         );
         drop(inbound);
+    }
+
+    #[tokio::test]
+    async fn a_conn_id_past_its_limit_is_refused_for_every_frame_kind() {
+        let state = inert_state();
+        let client = authed("desktop");
+        let (client_peer, mut rx) = peer(client.device.id, client.user.id, None, 8);
+        let connection = client_peer.connection_id;
+        state.relay.register(client_peer).await;
+        let long = "c".repeat(outbox::MAX_CONN_ID_BYTES + 1);
+        for kind in [
+            RelayFrameKind::Open,
+            RelayFrameKind::Data,
+            RelayFrameKind::Close,
+            RelayFrameKind::Ping,
+        ] {
+            let frame = RelayFrame {
+                conn_id: long.clone(),
+                kind,
+                payload: Vec::new(),
+            };
+            handle_text(
+                &state,
+                &client,
+                connection,
+                &serde_json::to_string(&frame).unwrap(),
+            )
+            .await;
+            match rx.try_recv().expect("an answer") {
+                RelayServerEvent::Error { conn_id, error } => {
+                    assert_eq!(conn_id, None, "the long conn_id was echoed back");
+                    assert_eq!(error.code, "conn_id_too_long");
+                }
+                other => panic!("unexpected event for {kind:?}: {other:?}"),
+            }
+        }
+        assert!(rx.try_recv().is_err());
+        assert!(state.relay.sessions.read().await.is_empty());
     }
 }
