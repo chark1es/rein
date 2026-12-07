@@ -32,6 +32,7 @@ import {
 import type {
   ClientOptions,
   ConnectionSnapshot,
+  CursorSeed,
   EventEnvelope,
   ReadyInfo,
   Transport,
@@ -681,6 +682,26 @@ export function chunkText(text: string, size: number): Array<[number, string, bo
   return pieces.map((piece, index) => [index, piece, index === pieces.length - 1]);
 }
 
+/** How long a first subscribe waits for a saved cursor before going live. */
+const CURSOR_SEED_WAIT_MS = 250;
+
+/** `promise`'s value, or null when it takes longer than `ms` or fails. */
+function withDeadline<T>(promise: Promise<T | null>, ms: number): Promise<T | null> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(null), ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      () => {
+        clearTimeout(timer);
+        resolve(null);
+      },
+    );
+  });
+}
+
 /** The Network Information API's object, where the browser has one. */
 function networkInformation(): EventTarget | null {
   if (typeof navigator === "undefined") return null;
@@ -734,6 +755,12 @@ export class ReinClient {
   private subscribeId: number | null = null;
   /** `since_seq` of that subscribe; null means it started at the live edge. */
   private subscribeSince: number | null = null;
+  /** The journal the cursors above belong to, from the last `hello`. */
+  private journalId: string | null = null;
+  /** A saved cursor the first subscribe may resume from (ADR-094). */
+  private cursorSeed: Promise<CursorSeed | null> | null = null;
+  /** The daemon skipped the gap this socket's subscribe asked for. */
+  private snapshotRequired = false;
   private attempt = 0;
   /** Mockable wall-clock start of the in-flight connect attempt. */
   private attemptStartedAt = 0;
@@ -845,6 +872,21 @@ export class ReinClient {
       latencyMs: null,
       error: null,
     };
+  }
+
+  /**
+   * Offers a cursor saved with this device's threads (ADR-094). The first
+   * subscribe waits briefly for it and resumes from it when the daemon's
+   * journal is the one it was saved from; a later reconnect uses its own.
+   */
+  seedCursor(seed: Promise<CursorSeed | null>): void {
+    if (this.everReady) return;
+    this.cursorSeed = seed;
+  }
+
+  /** The journal position this client has caught up to, for saving with its threads. */
+  cursor(): { journalId: string | null; seq: number } {
+    return { journalId: this.journalId, seq: Math.max(this.lastSeq, this.ackSeq) };
   }
 
   start(): void {
@@ -1237,6 +1279,22 @@ export class ReinClient {
 
       const reconnected = this.everReady;
       this.everReady = true;
+      // Sequence numbers only mean something inside one journal. A daemon
+      // whose journal changed (a wiped or replaced data directory) starts
+      // over, so this client's cursors are dropped instead of resumed past
+      // the new head (ADR-094).
+      const journalId = hello.journal_id ?? null;
+      let journalChanged = false;
+      if (journalId !== null && this.journalId !== null && journalId !== this.journalId) {
+        this.lastSeq = 0;
+        this.ackSeq = 0;
+        journalChanged = true;
+      }
+      if (journalId !== null) this.journalId = journalId;
+      this.snapshotRequired = false;
+      // The cursor the daemon accepted and replayed from on this socket; null
+      // for a live-edge start, a refused or timed-out subscribe, or a skip.
+      let resumedFrom: number | null = null;
       this.attemptBeforeOnline = this.attempt;
       this.onlineAt = Date.now();
       this.attempt = 0;
@@ -1258,15 +1316,40 @@ export class ReinClient {
         // before going live (ADR-003). The answer names the journal head it
         // served, which is the only honest replay boundary: a live event can
         // arrive before this answer and must not be mistaken for history.
-        const resumeFrom = Math.max(this.lastSeq, this.ackSeq);
-        await this.request(
+        let resumeFrom = Math.max(this.lastSeq, this.ackSeq);
+        // A first connect may resume from a cursor an earlier run saved with
+        // its threads, so only the gap since then is sent (ADR-094). It is
+        // used once, and only on the journal it was saved from.
+        const seed = this.cursorSeed;
+        this.cursorSeed = null;
+        if (resumeFrom === 0 && seed !== null && journalId !== null) {
+          const saved = await withDeadline(seed, CURSOR_SEED_WAIT_MS);
+          if (saved && saved.journalId === journalId && saved.seq > 0) {
+            this.lastSeq = saved.seq;
+            this.ackSeq = saved.seq;
+            resumeFrom = saved.seq;
+          }
+        }
+        const answer = await this.request(
           {
             type: "subscribe",
             topics: ["all"],
             since_seq: resumeFrom > 0 ? resumeFrom : null,
+            accepts_snapshot: true,
           },
           { timeoutMs: 6_000 },
         );
+        // The answer was already read as it arrived (`handleMessage`): a skip
+        // or a reset set `snapshotRequired`. Only a resume the daemon accepted
+        // at or past the cursor confirms it.
+        if (
+          answer.type === "subscribed" &&
+          !this.snapshotRequired &&
+          resumeFrom > 0 &&
+          (answer.replay_through ?? 0) >= resumeFrom
+        ) {
+          resumedFrom = resumeFrom;
+        }
       } catch {
         // The request timed out, but its answer may still arrive. Keep the
         // held frames buffered: `handleMessage` flushes them with the answer's
@@ -1292,6 +1375,9 @@ export class ReinClient {
         // A daemon older than this field answers without it, and a signed-out
         // daemon has no machine to name.
         daemonMachineId: hello.daemon_machine_id ?? null,
+        journalId,
+        snapshotRequired: this.snapshotRequired || journalChanged,
+        resumedFrom: journalChanged ? null : resumedFrom,
       };
       for (const listener of this.readyListeners) listener(ready);
     } catch (error) {
@@ -1444,6 +1530,22 @@ export class ReinClient {
         if ("Ok" in frame.result) {
           const answer = frame.result.Ok;
           if (answer.type === "subscribed") {
+            const head = answer.replay_through ?? 0;
+            // A head below the cursor asked from means this journal never
+            // issued that cursor: it was wiped or replaced. An older daemon
+            // says so only this way (it answers its own head); a newer one
+            // also sets `snapshot_required` for a client that can reload.
+            const behind = this.subscribeSince !== null && head < this.subscribeSince;
+            if (answer.snapshot_required || behind) {
+              // No history was sent: the gap is skipped, and the cursors move
+              // to the head the daemon went live at. Held frames are live.
+              // Anything at or below the head is covered by the reload, so a
+              // frame queued before the answer is not folded over the gap.
+              this.lastSeq = head;
+              this.ackSeq = head;
+              this.subscribeSince = null;
+              this.snapshotRequired = true;
+            }
             this.finishSubscribe(answer.replay_through ?? null, true);
           } else if (answer.type === "ack") {
             // An older daemon acknowledges the subscribe without naming a

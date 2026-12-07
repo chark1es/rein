@@ -152,7 +152,30 @@ Two features are exceptions, and the server can read what they carry:
   decrypt them.
 
 On your phone, sign-in and pairing secrets are kept in the iOS Keychain or the
-Android Keystore. App settings stay in the app's own storage on the phone.
+Android Keystore. App settings stay in the app's own storage on the phone. So the app can open on
+your threads before it reconnects, each device (phone, desktop app or browser) also keeps a copy,
+in its own storage, of what each of your computers last sent it:
+
+- the thread list: each thread's title, status, project and workspace folder, branch, model,
+  usage, flags, any limit it hit (with its message and reset time) and what it waits on (a pull
+  request's repository and number, how many sub-agents, when it wakes up, or the kind of a
+  background task, without its description); the computer's list of hosts (name, platform,
+  agents, whether online, whether you left it switched on, when last seen); and where in the
+  computer's history the copy left off;
+- for up to 50 recently opened threads per computer: the messages, with each attachment's name,
+  type, size and where it is stored on the computer; plans, errors and delegated-task text; for
+  each approval, its kind, choices and your answer, and the question, plan or file change it asked
+  about (with the change's reason and file paths); each tool call's name, status, start and end
+  time and a short result count (lines changed, matches found, tests passed), and for a tool that
+  reads, edits or searches files, the file path or search pattern; and the paths and line counts
+  of files a turn changed.
+
+Message text is kept as written, except that anything in it, or in a path, that looks like a
+password, key or token is replaced with "[redacted]". Tool arguments, tool output, the text of
+command and permission approvals, messages still being sent and guest messages are never saved.
+The copy never leaves the device. It is deleted when you sign out or delete your account, when you
+remove, replace or leave a computer or pairing, when a computer refuses the device, and after 30
+days unused.
 
 ## Retention and deletion
 

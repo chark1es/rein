@@ -38,8 +38,22 @@ All notable changes to rein are recorded here. The format follows
   account limits are not merged. Merges are kept on the computer, so every device connected to it
   sees the same rows; an older daemon offers no merging (ADR-084).
 
+- **Your threads are there before the connection is.** The phone app (and a desktop or browser
+  paired to a computer through rein-connect or a direct pairing) keeps a bounded copy of each
+  computer's thread list and recently opened threads, so it opens on your threads at once, offline
+  too, marked as saved until the computer answers. Opening a saved thread shows the saved copy at
+  once and reloads it whole from the computer as soon as it answers. The
+  copy is kept per computer (never per address), leaves out tool output and anything that looks
+  like a password, key or token, is at most 50 MB, and is deleted on sign-out, account deletion,
+  when a computer or pairing is removed or replaced, and after 30 days (ADR-094).
+
 ### Changed
 
+- **A reconnect after a long gap is cheap and never slows the computer.** The daemon no longer
+  holds its write lock while it sends a reconnecting device the events it missed, so a slow phone
+  cannot stall a running turn; live events wait behind the replay without being dropped or sent
+  twice; and a gap over 2,000 events or 8 MiB is answered with "reload" instead of being replayed
+  (an older app still gets the full replay) (ADR-094).
 - **The computer's link to rein-connect recovers by itself.** The daemon now notices a dead relay
   socket within 30 seconds (a laptop that slept, a network that dropped it) and reconnects, with
   jittered backoff and a quick return after a relay restart. A slow device no longer ends other

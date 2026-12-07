@@ -42,6 +42,7 @@ pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
             // made good by the next; nothing needs a reconnect.
             lag: LagPolicy::Skip,
             full: FullPolicy::Drop,
+            after_replay: false,
         },
         move |(), last: &AtomicU64| {
             Some(ForwardFrame::transient(ServerFrame::Event {

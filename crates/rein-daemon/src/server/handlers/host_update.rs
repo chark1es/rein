@@ -49,6 +49,7 @@ pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
             topic: Some(Topic::Hosts),
             lag: LagPolicy::Skip,
             full: FullPolicy::Drop,
+            after_replay: false,
         },
         |event: rein_protocol::HostUpdateEvent, _last| {
             Some(ForwardFrame::transient(ServerFrame::HostUpdateEvent {

@@ -186,6 +186,7 @@ pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
             topic: Some(Topic::Usage),
             lag: crate::server::forward::LagPolicy::Disconnect,
             full: crate::server::forward::FullPolicy::Disconnect,
+            after_replay: false,
         },
         |event: rein_protocol::UsageStreamEvent, _last| {
             Some(ForwardFrame::transient(ServerFrame::UsageEvent { event }))

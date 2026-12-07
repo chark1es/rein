@@ -188,6 +188,30 @@ export type ThreadLog = {
    * in flight — must not reopen a turn the person already removed.
    */
   cutTurns: TurnId[];
+  /**
+   * Shown from this device's saved threads (ADR-094), not yet caught up.
+   *
+   * Live events are not folded into it: it may stop short of the cursor
+   * they continue from. Opening the thread while connected reads the gap
+   * after `nextSeq` (or the whole log when `truncated`) and clears this.
+   */
+  cached?: boolean;
+  /** The saved copy kept only the newest turns, so it reloads whole. */
+  truncated?: boolean;
+  /**
+   * Read from this device's storage, not from this connection. It is extended
+   * from `nextSeq` only when the daemon confirmed a cursor at or past it on
+   * the same journal; otherwise it is reloaded whole (ADR-094).
+   */
+  saved?: boolean;
+  /**
+   * Live events that arrived while the log was loading, in arrival order.
+   * The load merges them by sequence onto what it read, so an event the
+   * pages did not include is never lost and one they did is never doubled.
+   */
+  held?: Array<{ seq: number; event: Event }>;
+  /** More live events arrived during the load than are held; it reads the gap again. */
+  heldOverflow?: boolean;
 };
 
 export function createThreadLog(): ThreadLog {
@@ -213,6 +237,11 @@ function cloneLog(log: ThreadLog): ThreadLog {
     pending: [...log.pending],
     guestRequests: [...log.guestRequests],
     cutTurns: [...log.cutTurns],
+    ...(log.cached ? { cached: true } : {}),
+    ...(log.truncated ? { truncated: true } : {}),
+    ...(log.saved ? { saved: true } : {}),
+    ...(log.held ? { held: log.held } : {}),
+    ...(log.heldOverflow ? { heldOverflow: true } : {}),
   };
 }
 

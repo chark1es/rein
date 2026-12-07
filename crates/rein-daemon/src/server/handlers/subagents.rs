@@ -80,6 +80,7 @@ pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
             topic: Some(Topic::Threads),
             lag: LagPolicy::Skip,
             full: FullPolicy::Drop,
+            after_replay: false,
         },
         |event: SubagentEvent, last: &AtomicU64| {
             let SubagentEvent::Updated(subagent) = event;

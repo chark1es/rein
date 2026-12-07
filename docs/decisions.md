@@ -58,8 +58,9 @@ cannot retrofit.
 durable, daemon-global, monotonically increasing number shared by every thread. `GetThread`
 returns its events as `SeqEvent { seq, event }` and `Subscribe` accepts an optional `since_seq`;
 a reconnecting client passes the last sequence it applied and the daemon replays every thread's
-gap while holding its append lock, so replay is a prefix with no hole between the journal and
-live frames. The subscribe answer carries `replay_through`, the journal head it served: a client
+gap so that replay is a prefix with no hole between the journal and live frames. (Originally the
+daemon held its append lock for the whole replay; since ADR-094 it fixes the head under the lock,
+streams the gap after releasing it, and caps how much it replays.) The subscribe answer carries `replay_through`, the journal head it served: a client
 tells history from news by sequence instead of by arrival order, because a live frame can land
 before the answer does. Keeping one global order is what lets a single socket resume all threads at
 once; the alternative (per-thread cursors) would multiply resume state by thread count and still
@@ -5791,6 +5792,113 @@ resend append the message again); resending writes without an id (an older
 daemon appends twice); keeping the held reply in the composer's draft slot (the
 person's next typing overwrote it, and a reload showed it in the box as well
 as in the outbox).
+
+## ADR-094: Saved threads per daemon journal, and a bounded replay that never holds the append lock
+
+**Status:** Accepted (provisional number; renumbered at landing)
+
+**Context.** A cold start showed nothing until the daemon answered: offline, the phone said "no
+cached threads". A reconnect after a long gap asked for every event since the client's cursor,
+and the daemon read that whole gap into memory and streamed it while holding the manager's append
+lock, so one slow phone on the relay stalled every turn that wanted to append. T3 Code renders from
+an on-device cache before connecting and resumes from cache-seeded cursors against a bounded
+server replay with a snapshot fallback; this adopts that shape without changing rein's transport.
+
+**Decision.** Two rules hold everywhere.
+
+*Rule A: saved data is bound to a verified identity.*
+- `Hello` carries `journal_id`, a random id stored in the journal database the first time it
+  opens. It changes only with the database, which is also the only time sequence numbers start
+  over. Saved threads are keyed by it (`journal:<id>`; `machine:<id>` for an older daemon signed in
+  to rein-connect; nothing for an older signed-out daemon). The host id (a hostname) and the
+  address are never used.
+- Before any `hello`, the app shows a saved list only for an identity it already trusts: the
+  rein-connect machine in use (`machine:<id>`, whose key the transport pins) or a direct pairing's
+  pinned daemon key (`paired:<key>`, and only when no pairing link is being used and no new
+  pairing is waiting to replace the pin). A daemon reached by address (this computer's,
+  `?daemon=`, a debug URL) gets no saved view until its `hello` names its journal; then its saved
+  list (`journal:<id>`) stands in until its own list arrives.
+- The target is read when the live connection's `hello` names its host and recorded with it; every
+  save of that host goes under that target, never one computed later (a switch writes the new
+  active computer before the old connection's last save runs). A pairing that finishes before its
+  `hello` therefore points its new pin at the host from the first save. A new
+  pairing link, or a handshake writing a different pin, forgets the replaced pin's saved threads.
+  Forgetting a target also forgets the host the live connection reached through it, even if no
+  pointer was saved yet.
+- Any identity change drops the whole in-memory view (threads, sequences, logs, queues, the saved
+  marker, `lastSyncAt`): a restart onto another target, a `hello` naming
+  another journal than the one on screen (or than the last live one, across a restart onto the
+  same target), a daemon that refuses the device. A thread load is bound to the client and view it
+  started on: after a drop it writes nothing, and a load answered on a retired client leaves the
+  log to catch up again. A save writes only a list the live host sent on this connection, and
+  only its own threads' logs, under the host and target that connection named, so it never
+  crosses identities.
+- Forgetting: sign-out and account deletion clear everything; leaving the active machine, and
+  forgetting or replacing a direct pairing, clear that target's daemon; a complete machine list
+  prunes the hosts reached through a `machine:<id>` that left the account (a host's own
+  `machineId` is its daemon's account, which for a pairing can be another one, so it is not used). Every forget starts a new epoch, and each write checks
+  the epoch when it runs, so a save queued before a forget is dropped. A live connection whose
+  computer leaves the account stops saving at once.
+
+*Rule B: a transcript is only extended from a cursor the daemon confirmed on that journal.*
+- The first subscribe waits up to 250 ms for the saved cursor and uses it only when
+  `hello.journal_id` matches. A subscribe answer whose head is below the cursor asked from is a
+  reset (an older daemon reports a wiped or replaced journal only this way): the client moves its
+  cursors to the head, confirms no cursor and reports `snapshotRequired`. `ReadyInfo.resumedFrom` is
+  the cursor the daemon accepted and replayed after; the app no longer uses it to extend
+  transcripts. A saved log
+  is always rebuilt from 0 once connected, even after a confirmed cursor: the saved copy has no
+  attachment ids, tool input or output, so following on from it would leave those missing. The
+  saved copy stays on screen until the rebuilt log replaces it whole, and only that rebuild clears
+  the saved marker. A live log that went stale on this journal (a failed or interrupted read)
+  reads only the gap after its own cursor. Retrying a failed thread follows the same rules.
+- `snapshot_required` stops every open log from taking live events at once and rebuilds each from
+  0, so an event that lands between the answer and the reload cannot move a log past the gap.
+- A saved or stale log never folds live events. A loading log holds them (up to 2,000) and the load
+  merges them by sequence onto the pages it read: one the pages carried is skipped, a later one is
+  applied. Past 2,000 the log reads its gap again from its own cursor. A failed load leaves any log
+  with content marked stale, so it reads its gap before taking events again.
+
+*Saved copy.* IndexedDB (`rein-thread-cache`): 50 logs per daemon, 2 MB per log (newest turns
+kept, marked trimmed), lists of at most 1,000 summaries and 4 MB, 50 MB in all (least recently
+used logs first, then whole least recently used hosts), 30 days. Messages, plans, approval prompts and
+option labels, errors, subagent tasks, attachment names and paths, changed-file paths and a
+summary's title, workspace and project paths and branch go through a redactor ported from `rein-memory`'s
+credential rules (`[redacted]` replaces the value). Tool calls keep their name, status, start and
+end time and result counts, plus the path or pattern of a built-in file tool (matched on the whole
+name); never their arguments, output or a command line. Command and permission approvals keep their
+kind, options and decision but not their prompt. Attachments keep no content id, files no etags,
+hosts no latency or route, and a task wait no label. Sends in flight, in-flight approvals and guest
+messages are not saved.
+
+*Replay.* The daemon takes a per-connection replay gate, reads the head under the append lock,
+releases the lock and streams `(since, head]` in pages of 256. The journal forwarder keeps draining
+the broadcast while the gate is held, into a backlog of up to 4,096 frames and 8 MiB of frame text
+(past either, the connection drops with a resume hint), and flushes it in order once the replay is queued. It skips any durable
+row at or below the sequence the connection already reached and only moves that cursor forward, so
+no row is sent twice. A client that sets `Subscribe.accepts_snapshot` gets
+`Subscribed { snapshot_required: true }` and no history when the gap is over 2,000 events or 8 MiB,
+or when its cursor is past the head; the size check counts at most one row past the cap. A client
+without the flag is replayed in full, and an older daemon never sends the flag.
+
+**Consequences.** A phone opens on its threads offline and a reconnect after hours costs one list
+plus a gap read per open thread, never an unbounded replay. The desktop app and a browser on a
+daemon URL show their saved list only once the first `hello` names the journal (no trusted
+identity before it); they read saved logs as threads open. A saved tool call shows only its name (a file tool also its path) until
+the thread catches up. Saved threads are readable on the device by anyone who can read the app's storage; the
+privacy policy says what is kept. Saves happen at most every 5 s and when the app is put away. The
+list is still reloaded on every connect (one request), because a summary can change without a
+journal event. A restored journal backup that keeps its id and has since grown past the saved
+cursor cannot be told apart from the original; that case is left to the daemon owner.
+
+Rejected: keying the cache by daemon URL, or by one shared target for every daemon reached by
+address or every direct pairing (a relay and a
+LAN path reach the same daemon; a reused address or a re-pair can reach another); folding replayed
+or live events into saved logs (a log saved before the cursor would get a hole); trusting a saved
+cursor the daemon did not accept; holding the append lock while streaming with a smaller cap (any
+slow client still stalls appends); a server-side snapshot response carrying the threads (the
+existing list and `GetThread` paging already bound it).
+
 
 ## ADR-095: Desktop updates install silently, and any rein can update other machines
 

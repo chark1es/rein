@@ -87,7 +87,32 @@ export type ReadyInfo = {
    * `null` for a signed-out daemon or an older daemon that omits the field.
    */
   daemonMachineId: string | null;
+  /**
+   * The daemon's journal id from its `hello` (ADR-094): saved threads are
+   * keyed by it. `null` from an older daemon.
+   */
+  journalId: string | null;
+  /**
+   * The daemon skipped the gap instead of replaying it (too long, or a cursor
+   * from another journal), or this client found the journal changed. Nothing
+   * between the old cursor and now was delivered: the thread list and every
+   * open thread must be reloaded rather than caught up from events.
+   */
+  snapshotRequired: boolean;
+  /**
+   * The cursor this socket's subscribe resumed from, which the daemon
+   * accepted on `journalId` and replayed after; null when it started at the
+   * live edge, skipped the gap or did not answer. A transcript is only
+   * extended from a cursor at or below this one (ADR-094).
+   */
+  resumedFrom: number | null;
 };
+
+/**
+ * A cursor saved by an earlier run (ADR-094): the first subscribe resumes
+ * from `seq` instead of the live edge, but only on the journal it came from.
+ */
+export type CursorSeed = { journalId: string; seq: number };
 
 export type EventEnvelope = {
   seq: number;

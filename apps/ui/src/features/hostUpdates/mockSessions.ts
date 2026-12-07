@@ -64,6 +64,10 @@ function mockSession(machineId: string): HostSession {
     },
     deviceId: "mock-device",
     daemonMachineId: machineId,
+    // A demo session has no journal to resume from (ADR-094).
+    journalId: null,
+    snapshotRequired: false,
+    resumedFrom: null,
   });
   const emit = (requestId: string, state: HostUpdateStage, at: number) => {
     timers.push(

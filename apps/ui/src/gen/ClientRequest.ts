@@ -463,11 +463,21 @@ topics: Array<Topic>,
 /**
  * Replay daemon-global events after this sequence before going live.
  *
- * `None` starts at the live edge. The daemon reads the journal while
- * holding its append lock, so the replay is a gap-free prefix of the
- * stream that follows.
+ * `None` starts at the live edge. The daemon fixes the journal head
+ * under its append lock, then streams the replay without holding it
+ * and holds this connection's live events until the replay is sent,
+ * so the replay is a gap-free prefix of the stream that follows.
  */
-since_seq: number | null, } | { "type": "begin_upload", 
+since_seq: number | null, 
+/**
+ * The client can reload instead of replaying (ADR-094).
+ *
+ * When the gap after `since_seq` is longer than the daemon replays,
+ * it sends no history and answers `Subscribed` with
+ * `snapshot_required`. A client that omits this (an older one) gets
+ * the whole gap replayed, as before.
+ */
+accepts_snapshot?: boolean, } | { "type": "begin_upload", 
 /**
  * Original file name; the daemon sanitizes it before storing.
  */

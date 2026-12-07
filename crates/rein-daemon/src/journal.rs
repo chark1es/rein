@@ -799,6 +799,15 @@ pub struct WireEvent {
     pub event: Event,
 }
 
+/// The size of a stretch of the global journal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GlobalGap {
+    /// Projected events in the stretch.
+    pub events: u64,
+    /// Their stored text, in bytes.
+    pub bytes: u64,
+}
+
 /// At most one bounded page of a thread's projected events.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WirePage {
@@ -981,6 +990,66 @@ pub trait Journal: Send + Sync {
     /// Read while the append lock is held, this is the boundary between the
     /// subscribe replay and live events.
     async fn head(&self) -> Result<u64, JournalError>;
+
+    /// How many projected events lie in `(after, through]`, and their stored
+    /// size in bytes, counting at most `max_events + 1` of them.
+    ///
+    /// A subscribe asks this before replaying, to answer "snapshot required"
+    /// instead of streaming a gap longer than the replay cap (ADR-094). The
+    /// count stops one past the cap, so a gap of millions costs no more than
+    /// one just over it; the byte total covers only the rows counted.
+    async fn global_gap(
+        &self,
+        after: u64,
+        through: u64,
+        max_events: u64,
+    ) -> Result<GlobalGap, JournalError> {
+        let events = self.read_wire_since_global(after).await?;
+        let mut gap = GlobalGap::default();
+        let limit = usize::try_from(max_events.saturating_add(1)).unwrap_or(usize::MAX);
+        for event in events
+            .iter()
+            .filter(|event| event.seq <= through)
+            .take(limit)
+        {
+            gap.events += 1;
+            gap.bytes += serde_json::to_string(&event.event)
+                .map(|text| text.len() as u64)
+                .unwrap_or(0);
+        }
+        Ok(gap)
+    }
+
+    /// At most `limit` projected events across every thread with
+    /// `after < seq <= through`, in order.
+    ///
+    /// The subscribe replay walks the gap in these pages after it released the
+    /// append lock: rows at or below a head read under that lock never change
+    /// order, so the pages need no lock to be a gap-free prefix.
+    async fn read_wire_global_page(
+        &self,
+        after: u64,
+        through: u64,
+        limit: usize,
+    ) -> Result<Vec<WireEvent>, JournalError> {
+        Ok(self
+            .read_wire_since_global(after)
+            .await?
+            .into_iter()
+            .filter(|event| event.seq <= through)
+            .take(limit)
+            .collect())
+    }
+
+    /// A random id fixed when this journal was created (ADR-094).
+    ///
+    /// Sequence numbers only mean something within one journal; a client
+    /// that saved threads keys them by this id so a wiped or replaced
+    /// journal never resumes from a stale cursor. A journal without
+    /// persistent storage (a test double) has none.
+    async fn journal_id(&self) -> Result<Option<String>, JournalError> {
+        Ok(None)
+    }
 
     /// Whether one thread's journal already holds `request_id`'s answer.
     ///
@@ -1474,6 +1543,24 @@ impl SqliteJournal {
                 recorded_at TEXT NOT NULL
             )",
         )
+        .execute(&self.pool)
+        .await?;
+
+        // One random id per journal (ADR-094). `INSERT OR IGNORE` keeps the
+        // first one forever, so it changes only with the database itself,
+        // which is also the only time sequence numbers start over.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS daemon_journal_meta (
+                key   TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )",
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "INSERT OR IGNORE INTO daemon_journal_meta (key, value) VALUES ('journal_id', ?)",
+        )
+        .bind(format!("jrn_{}", uuid::Uuid::now_v7().simple()))
         .execute(&self.pool)
         .await?;
 
@@ -2641,6 +2728,72 @@ impl Journal for SqliteJournal {
             .fetch_one(&self.pool)
             .await?;
         Ok(head.unwrap_or(0) as u64)
+    }
+
+    async fn global_gap(
+        &self,
+        after: u64,
+        through: u64,
+        max_events: u64,
+    ) -> Result<GlobalGap, JournalError> {
+        // The inner LIMIT walks the primary key from `after` and stops one row
+        // past the cap, so the scan is bounded whatever the gap.
+        let row = sqlx::query(
+            "SELECT COUNT(*) AS events, COALESCE(SUM(size), 0) AS bytes
+               FROM (SELECT LENGTH(CAST(event_json AS BLOB)) AS size
+                       FROM daemon_wire_events
+                      WHERE seq > ? AND seq <= ?
+                      ORDER BY seq ASC
+                      LIMIT ?)",
+        )
+        .bind(after as i64)
+        .bind(through as i64)
+        .bind(i64::try_from(max_events.saturating_add(1)).unwrap_or(i64::MAX))
+        .fetch_one(&self.pool)
+        .await?;
+        let events: i64 = row.try_get("events")?;
+        let bytes: i64 = row.try_get("bytes")?;
+        Ok(GlobalGap {
+            events: events.max(0) as u64,
+            bytes: bytes.max(0) as u64,
+        })
+    }
+
+    async fn read_wire_global_page(
+        &self,
+        after: u64,
+        through: u64,
+        limit: usize,
+    ) -> Result<Vec<WireEvent>, JournalError> {
+        let rows = sqlx::query(
+            "SELECT seq, thread_id, event_json FROM daemon_wire_events
+              WHERE seq > ? AND seq <= ? ORDER BY seq ASC LIMIT ?",
+        )
+        .bind(after as i64)
+        .bind(through as i64)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .fetch_all(&self.pool)
+        .await?;
+        let mut events = Vec::with_capacity(rows.len());
+        for row in rows {
+            let seq: i64 = row.try_get("seq")?;
+            let thread_id: String = row.try_get("thread_id")?;
+            let event_json: String = row.try_get("event_json")?;
+            events.push(WireEvent {
+                seq: seq as u64,
+                thread_id: ThreadId::new(thread_id),
+                event: serde_json::from_str(&event_json)?,
+            });
+        }
+        Ok(events)
+    }
+
+    async fn journal_id(&self) -> Result<Option<String>, JournalError> {
+        let id: Option<String> =
+            sqlx::query_scalar("SELECT value FROM daemon_journal_meta WHERE key = 'journal_id'")
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(id)
     }
 
     async fn guest_resolution_exists(
@@ -4356,6 +4509,91 @@ mod tests {
             start_id: None,
             waits: Vec::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn the_journal_id_lasts_as_long_as_the_database() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("journal.sqlite");
+        let journal = SqliteJournal::connect(&path).await.expect("journal");
+        let id = journal.journal_id().await.unwrap().expect("an id");
+        assert!(id.starts_with("jrn_"), "{id}");
+        drop(journal);
+
+        // A restart keeps it: sequences in this file keep their meaning.
+        let reopened = SqliteJournal::connect(&path).await.expect("reopen");
+        assert_eq!(reopened.journal_id().await.unwrap(), Some(id.clone()));
+
+        // A new database is a new journal whose sequences start over.
+        let other = SqliteJournal::connect(dir.path().join("other.sqlite"))
+            .await
+            .expect("other");
+        let other_id = other.journal_id().await.unwrap().expect("an id");
+        assert_ne!(other_id, id);
+    }
+
+    #[tokio::test]
+    async fn a_global_page_and_gap_cover_exactly_the_asked_range() {
+        let journal = SqliteJournal::in_memory().await.expect("journal");
+        let one = ThreadId::new("th_one");
+        let two = ThreadId::new("th_two");
+        let event = |text: &str, thread: &ThreadId| Event::Error {
+            thread_id: Some(thread.clone()),
+            message: text.to_owned(),
+            hint: None,
+            retryable: true,
+        };
+        for index in 0..5 {
+            journal
+                .append_wire(&one, &[event(&format!("one {index}"), &one)])
+                .await
+                .unwrap();
+            journal
+                .append_wire(&two, &[event(&format!("two {index}"), &two)])
+                .await
+                .unwrap();
+        }
+        let head = journal.head().await.unwrap();
+        assert_eq!(head, 10);
+
+        let page = journal.read_wire_global_page(2, 8, 3).await.unwrap();
+        assert_eq!(
+            page.iter().map(|event| event.seq).collect::<Vec<_>>(),
+            [3, 4, 5]
+        );
+        let tail = journal.read_wire_global_page(5, 8, 100).await.unwrap();
+        assert_eq!(
+            tail.iter().map(|event| event.seq).collect::<Vec<_>>(),
+            [6, 7, 8]
+        );
+
+        let gap = journal.global_gap(2, 8, 100).await.unwrap();
+        assert_eq!(gap.events, 6);
+        let stored: u64 = journal
+            .read_wire_since_global(2)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|event| event.seq <= 8)
+            .map(|event| serde_json::to_string(&event.event).unwrap().len() as u64)
+            .sum();
+        assert_eq!(gap.bytes, stored);
+        assert_eq!(
+            journal.global_gap(10, 10, 100).await.unwrap(),
+            GlobalGap::default()
+        );
+        // A cap of 3 counts four rows (one past it) and no more.
+        let capped = journal.global_gap(0, 10, 3).await.unwrap();
+        assert_eq!(capped.events, 4);
+        let first_four: u64 = journal
+            .read_wire_since_global(0)
+            .await
+            .unwrap()
+            .iter()
+            .take(4)
+            .map(|event| serde_json::to_string(&event.event).unwrap().len() as u64)
+            .sum();
+        assert_eq!(capped.bytes, first_four);
     }
 
     #[tokio::test]

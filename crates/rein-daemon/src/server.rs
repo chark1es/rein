@@ -1102,6 +1102,10 @@ struct Connection {
     overflowed: Arc<AtomicBool>,
     /// Wakes the writer loop when a forwarder overflows this connection.
     notify: Arc<Notify>,
+    /// Held for writing while a subscribe replay streams; the journal
+    /// forwarder waits on it, so live events follow the replay on the wire
+    /// without the replay holding the manager's append lock (ADR-094).
+    replay_gate: Arc<tokio::sync::RwLock<()>>,
 }
 
 impl Connection {
@@ -1538,6 +1542,7 @@ where
         chunks: HashMap::new(),
         overflowed: Arc::clone(&overflowed),
         notify: Arc::clone(&notify),
+        replay_gate: Arc::new(tokio::sync::RwLock::new(())),
     };
     let journal_forward = tokio::spawn(forward::forward_loop(
         connection.state.manager.subscribe(),
@@ -1860,6 +1865,7 @@ impl Connection {
                             usage_hidden_models: true,
                             memory: true,
                             usage_model_merges: true,
+                            journal_id: self.state.manager.journal_id().await,
                             self_update: Some(
                                 self.state.host_updates.self_update(
                                     crate::remote::authorize_scope(
@@ -2276,64 +2282,16 @@ impl Connection {
                 }
                 .map(|_| ResponseBody::Ack)
                 .map_err(crate::threads::ManagerError::into_proto),
-                ClientRequest::Subscribe { topics, since_seq } => {
+                ClientRequest::Subscribe {
+                    topics,
+                    since_seq,
+                    accepts_snapshot,
+                } => {
                     *self
                         .topics
                         .write()
                         .unwrap_or_else(|poisoned| poisoned.into_inner()) = topics;
-                    // Hold the manager's append lock across read + enqueue +
-                    // ready so no event falls between replay and live, and so
-                    // the journal head is the exact replay boundary.
-                    let guard = self.state.manager.lock_append().await;
-                    match since_seq {
-                        None => {
-                            let head = self.state.manager.journal_head().await;
-                            match head {
-                                Ok(replay_through) => {
-                                    self.last_seq.store(replay_through, Ordering::Relaxed);
-                                    self.ready.store(true, Ordering::Relaxed);
-                                    drop(guard);
-                                    Ok(ResponseBody::Subscribed { replay_through })
-                                }
-                                Err(error) => {
-                                    drop(guard);
-                                    Err(error.into_proto())
-                                }
-                            }
-                        }
-                        Some(since) => {
-                            let replay = self.state.manager.replay_global_since(since).await;
-                            let head = match replay {
-                                Ok(events) => {
-                                    for event in events {
-                                        let frame = ServerFrame::Event {
-                                            seq: event.seq,
-                                            event: event.event.clone(),
-                                        };
-                                        if let Ok(text) = serde_json::to_string(&frame)
-                                            && self.send(Outbound::Text(text)).await.is_err()
-                                        {
-                                            break;
-                                        }
-                                    }
-                                    self.state.manager.journal_head().await
-                                }
-                                Err(error) => Err(error),
-                            };
-                            match head {
-                                Ok(replay_through) => {
-                                    self.last_seq.store(replay_through, Ordering::Relaxed);
-                                    self.ready.store(true, Ordering::Relaxed);
-                                    drop(guard);
-                                    Ok(ResponseBody::Subscribed { replay_through })
-                                }
-                                Err(error) => {
-                                    drop(guard);
-                                    Err(error.into_proto())
-                                }
-                            }
-                        }
-                    }
+                    self.subscribe(since_seq, accepts_snapshot).await
                 }
                 ClientRequest::TerminalOpen {
                     thread_id,
@@ -3010,6 +2968,159 @@ impl Connection {
     async fn send(&self, message: Outbound) -> Result<(), mpsc::error::SendError<Outbound>> {
         self.tx.send(message).await
     }
+
+    /// Serves `Subscribe`: replays the journal after `since_seq`, then goes
+    /// live (ADR-003, ADR-094).
+    ///
+    /// The head is read under the manager's append lock, which is released
+    /// at once: a long replay never stalls a turn that wants to append. The
+    /// rows at or below that head never change, so they stream in pages
+    /// afterwards. This connection's journal forwarder waits on the replay
+    /// gate meanwhile, so every live event (above the head) still reaches the
+    /// wire after the replay. A gap longer than the replay cap is not sent to
+    /// a client that can reload instead: it hears `snapshot_required`.
+    async fn subscribe(
+        &self,
+        since_seq: Option<u64>,
+        accepts_snapshot: bool,
+    ) -> Result<ResponseBody, ProtoError> {
+        self.subscribe_within(since_seq, accepts_snapshot, ReplayLimits::DEFAULT)
+            .await
+    }
+
+    /// [`Connection::subscribe`] with explicit replay caps.
+    async fn subscribe_within(
+        &self,
+        since_seq: Option<u64>,
+        accepts_snapshot: bool,
+        limits: ReplayLimits,
+    ) -> Result<ResponseBody, ProtoError> {
+        let manager = &self.state.manager;
+        let Some(since) = since_seq else {
+            // The append lock is held until the connection is live: an event
+            // appended after the head is read cannot land before `ready` and
+            // be skipped. This arm reads one row, so the hold is short.
+            let guard = manager.lock_append().await;
+            let head = manager.journal_head().await;
+            let replay_through = match head {
+                Ok(head) => head,
+                Err(error) => {
+                    drop(guard);
+                    return Err(error.into_proto());
+                }
+            };
+            #[cfg(test)]
+            if let Some(pause) = &limits.pause {
+                pause.head_fixed.notify_one();
+                pause.resume.notified().await;
+            }
+            // A live event above the head may already have been forwarded;
+            // the cursor only ever moves forward.
+            self.last_seq.fetch_max(replay_through, Ordering::Relaxed);
+            self.ready.store(true, Ordering::Relaxed);
+            drop(guard);
+            return Ok(ResponseBody::Subscribed {
+                replay_through,
+                snapshot_required: false,
+            });
+        };
+
+        // Taken before the head: a live event above it cannot be forwarded
+        // until the replay below it is queued.
+        let gate = self.replay_gate.write().await;
+        let head = {
+            let _append = manager.lock_append().await;
+            manager.journal_head().await
+        };
+        let head = head.map_err(crate::threads::ManagerError::into_proto)?;
+        #[cfg(test)]
+        if let Some(pause) = &limits.pause {
+            pause.head_fixed.notify_one();
+            pause.resume.notified().await;
+        }
+
+        let mut snapshot_required = false;
+        if since > head {
+            // A cursor past the head belongs to another journal (or one that
+            // was wiped): there is nothing to replay, and the client must not
+            // keep a cursor this journal never issued.
+            snapshot_required = accepts_snapshot;
+        } else if accepts_snapshot && since < head {
+            // The count stops one past the cap: a long gap is never scanned whole.
+            let gap = manager
+                .global_gap(since, head, limits.events)
+                .await
+                .map_err(crate::threads::ManagerError::into_proto)?;
+            snapshot_required = gap.events > limits.events || gap.bytes > limits.bytes;
+        }
+
+        if !snapshot_required {
+            let mut after = since;
+            'pages: while after < head {
+                let page = manager
+                    .replay_global_page(after, head, limits.page)
+                    .await
+                    .map_err(crate::threads::ManagerError::into_proto)?;
+                let Some(last) = page.last() else {
+                    break;
+                };
+                after = last.seq;
+                for event in page {
+                    let frame = ServerFrame::Event {
+                        seq: event.seq,
+                        event: event.event,
+                    };
+                    if let Ok(text) = serde_json::to_string(&frame)
+                        && self.send(Outbound::Text(text)).await.is_err()
+                    {
+                        break 'pages;
+                    }
+                }
+            }
+        }
+
+        self.last_seq.fetch_max(head, Ordering::Relaxed);
+        self.ready.store(true, Ordering::Relaxed);
+        drop(gate);
+        Ok(ResponseBody::Subscribed {
+            replay_through: head,
+            snapshot_required,
+        })
+    }
+}
+
+/// How much of a gap a subscribe replays (ADR-094).
+#[derive(Clone, Debug)]
+struct ReplayLimits {
+    /// The longest gap, in events, replayed to a client that can reload
+    /// instead. Beyond it the client reloads its list and open threads, which
+    /// costs one bounded read each instead of every event since it left.
+    events: u64,
+    /// The most stored event text replayed to such a client.
+    bytes: u64,
+    /// Events read from the journal per replay page.
+    page: usize,
+    /// Stops a replay right after it fixed its head, until resumed (tests).
+    #[cfg(test)]
+    pause: Option<Arc<ReplayPause>>,
+}
+
+/// A replay held between fixing its head and streaming (tests).
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct ReplayPause {
+    head_fixed: Notify,
+    resume: Notify,
+}
+
+impl ReplayLimits {
+    const DEFAULT: Self = Self {
+        events: 2_000,
+        bytes: 8 * 1024 * 1024,
+        page: 256,
+        #[cfg(test)]
+        pause: None,
+    };
 }
 
 async fn writer_loop<S>(
@@ -3910,5 +4021,608 @@ mod tests {
             }
         }
         assert_eq!(frames, [reply, pushed, after]);
+    }
+
+    /// A daemon on a temporary data directory with one thread to append to.
+    async fn replay_fixture() -> (tempfile::TempDir, AppState, rein_protocol::ThreadId) {
+        use rein_protocol::{HarnessKind, HostId, RuntimeMode};
+
+        let data = tempfile::tempdir().expect("daemon dir");
+        let config = crate::config::Config {
+            data_dir: data.path().to_path_buf(),
+            bind: "127.0.0.1:0".parse().expect("bind"),
+            extra_bind: None,
+            log_level: "off".to_owned(),
+            tailscale: crate::remote::TailscaleMode::Off,
+            network_access: None,
+            network_port: 0,
+        };
+        let daemon = crate::daemon::DaemonBuilder::new(config)
+            .with_local_host(HostId::new("host_replay_test"), "replay test")
+            .without_title_agents()
+            .with_catalog(Arc::new(crate::harnesses::StaticHarnessCatalog::with(
+                Arc::new(rein_harness::FakeHarness::new()),
+            )))
+            .build()
+            .await
+            .expect("build daemon");
+        let bound = daemon.bind().await.expect("bind daemon");
+        let state = bound.app_state().clone();
+        let thread = state
+            .manager
+            .create_thread(crate::threads::NewThread {
+                thread_id: None,
+                parent_thread_id: None,
+                subagent_id: None,
+                host: HostId::new("host_replay_test"),
+                harness: HarnessKind::ClaudeCode,
+                agent_id: None,
+                workspace_path: data.path().display().to_string(),
+                model: "fake-model".into(),
+                prompt: "first".into(),
+                attachments: Vec::new(),
+                runtime_mode: RuntimeMode::ApprovalRequired,
+                reasoning_effort: None,
+                fast: false,
+                worktree: None,
+                start_from_origin: false,
+                chat: false,
+                start_id: None,
+            })
+            .await
+            .expect("create thread");
+        (data, state, thread.thread_id)
+    }
+
+    /// A connection whose outbound queue holds `capacity` frames.
+    fn replay_connection(
+        state: &AppState,
+        capacity: usize,
+    ) -> (Connection, mpsc::Receiver<Outbound>) {
+        let (tx, rx) = mpsc::channel::<Outbound>(capacity);
+        let connection = Connection {
+            state: state.clone(),
+            hello_done: true,
+            topics: Arc::new(RwLock::new(vec![Topic::All])),
+            ready: Arc::new(AtomicBool::new(true)),
+            last_seq: Arc::new(AtomicU64::new(0)),
+            device: None,
+            viewer_id: state.terminals.next_viewer_id(),
+            tx,
+            origin: SessionOrigin::local(),
+            watches: HashMap::new(),
+            chunks: HashMap::new(),
+            overflowed: Arc::new(AtomicBool::new(false)),
+            notify: Arc::new(Notify::new()),
+            replay_gate: Arc::default(),
+        };
+        (connection, rx)
+    }
+
+    /// `count` small journal events on `thread_id`, each `size` bytes of text.
+    fn filler(thread_id: &rein_protocol::ThreadId, count: usize, size: usize) -> Vec<Event> {
+        (0..count)
+            .map(|index| Event::Error {
+                thread_id: Some(thread_id.clone()),
+                message: format!("{index}:{}", "x".repeat(size)),
+                hint: None,
+                retryable: true,
+            })
+            .collect()
+    }
+
+    /// Runs a subscribe to its answer while reading what it queues.
+    async fn drain_subscribe(
+        connection: Arc<Connection>,
+        rx: &mut mpsc::Receiver<Outbound>,
+        since: Option<u64>,
+        accepts_snapshot: bool,
+    ) -> (ResponseBody, Vec<u64>) {
+        drain_subscribe_within(
+            connection,
+            rx,
+            since,
+            accepts_snapshot,
+            ReplayLimits::DEFAULT,
+        )
+        .await
+    }
+
+    async fn drain_subscribe_within(
+        connection: Arc<Connection>,
+        rx: &mut mpsc::Receiver<Outbound>,
+        since: Option<u64>,
+        accepts_snapshot: bool,
+        limits: ReplayLimits,
+    ) -> (ResponseBody, Vec<u64>) {
+        let mut replay = tokio::spawn(async move {
+            connection
+                .subscribe_within(since, accepts_snapshot, limits)
+                .await
+        });
+        let mut seqs = Vec::new();
+        let answer = within("the subscribe", async {
+            loop {
+                tokio::select! {
+                    answer = &mut replay => break answer.expect("join").expect("subscribe"),
+                    Some(Outbound::Text(text)) = rx.recv() => {
+                        if let Ok(ServerFrame::Event { seq, .. }) = serde_json::from_str(&text) {
+                            seqs.push(seq);
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+        seqs.extend(queued_seqs(rx));
+        (answer, seqs)
+    }
+
+    /// Every journal sequence at or below `through`, in order.
+    async fn journal_seqs(state: &AppState, through: u64) -> Vec<u64> {
+        state
+            .manager
+            .replay_global_since(0)
+            .await
+            .expect("journal")
+            .into_iter()
+            .map(|event| event.seq)
+            .filter(|seq| *seq <= through)
+            .collect()
+    }
+
+    fn boundary(answer: &ResponseBody) -> (u64, bool) {
+        match answer {
+            ResponseBody::Subscribed {
+                replay_through,
+                snapshot_required,
+            } => (*replay_through, *snapshot_required),
+            other => panic!("expected a subscribe answer: {other:?}"),
+        }
+    }
+
+    /// The sequence of every journal event frame queued so far.
+    fn queued_seqs(rx: &mut mpsc::Receiver<Outbound>) -> Vec<u64> {
+        let mut seqs = Vec::new();
+        while let Ok(message) = rx.try_recv() {
+            if let Outbound::Text(text) = message
+                && let Ok(ServerFrame::Event { seq, .. }) = serde_json::from_str(&text)
+            {
+                seqs.push(seq);
+            }
+        }
+        seqs
+    }
+
+    #[tokio::test]
+    async fn a_replay_streams_without_holding_the_append_lock() {
+        let (_data, state, thread_id) = replay_fixture().await;
+        let manager = Arc::clone(&state.manager);
+        manager
+            .append_wire_only(&thread_id, filler(&thread_id, 40, 8))
+            .await
+            .expect("append");
+        let before = manager.journal_head().await.expect("head");
+
+        // A queue of two frames that nobody reads: the replay stalls on it
+        // part-way, the way a slow phone on a relay does.
+        let (connection, mut rx) = replay_connection(&state, 2);
+        let connection = Arc::new(connection);
+        let pause = Arc::new(ReplayPause::default());
+        let limits = ReplayLimits {
+            pause: Some(Arc::clone(&pause)),
+            ..ReplayLimits::DEFAULT
+        };
+        let mut replay = tokio::spawn({
+            let connection = Arc::clone(&connection);
+            async move { connection.subscribe_within(Some(0), true, limits).await }
+        });
+        within("the replay fixing its head", pause.head_fixed.notified()).await;
+        pause.resume.notify_one();
+
+        // Streaming has begun: its first frame is out, and the rest wait
+        // behind a queue nobody drains. An append now must finish; were the
+        // lock held while streaming, it would wait for a replay that cannot
+        // finish, and the guard fails the test instead of letting it hang.
+        let mut seqs = Vec::new();
+        if let Some(Outbound::Text(text)) = within("the first replay frame", rx.recv()).await
+            && let Ok(ServerFrame::Event { seq, .. }) = serde_json::from_str(&text)
+        {
+            seqs.push(seq);
+        }
+        let appended = within(
+            "an append during the replay",
+            manager.append_wire_only(&thread_id, filler(&thread_id, 1, 8)),
+        )
+        .await
+        .expect("append");
+
+        let answer = within("the replay", async {
+            loop {
+                tokio::select! {
+                    answer = &mut replay => break answer.expect("join").expect("subscribe"),
+                    Some(Outbound::Text(text)) = rx.recv() => {
+                        if let Ok(ServerFrame::Event { seq, .. }) = serde_json::from_str(&text) {
+                            seqs.push(seq);
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+        seqs.extend(queued_seqs(&mut rx));
+        let (head, snapshot) = boundary(&answer);
+        assert!(!snapshot);
+        assert!(
+            head >= before,
+            "the head {head} covers what was there first"
+        );
+        // The append landed after the head was fixed: it is left to the live
+        // stream, and the replay is the whole gap up to that head, in order.
+        assert!(
+            appended > head,
+            "{appended} must be above the replayed head {head}"
+        );
+        assert_eq!(seqs, journal_seqs(&state, head).await);
+        assert_eq!(connection.last_seq.load(Ordering::Relaxed), head);
+    }
+
+    #[tokio::test]
+    async fn a_gap_longer_than_the_replay_cap_asks_a_new_client_for_a_snapshot() {
+        let (_data, state, thread_id) = replay_fixture().await;
+        let manager = Arc::clone(&state.manager);
+        // The same rule as the 2,000-event default, at a size a test can build.
+        let limits = ReplayLimits {
+            events: 30,
+            page: 7,
+            ..ReplayLimits::DEFAULT
+        };
+        let count = 31;
+        manager
+            .append_wire_only(&thread_id, filler(&thread_id, count, 4))
+            .await
+            .expect("append");
+
+        let (connection, mut rx) = replay_connection(&state, 8);
+        let connection = Arc::new(connection);
+        let (answer, seqs) = drain_subscribe_within(
+            Arc::clone(&connection),
+            &mut rx,
+            Some(0),
+            true,
+            limits.clone(),
+        )
+        .await;
+        let (head, snapshot) = boundary(&answer);
+        assert!(snapshot, "a gap over the cap is not replayed");
+        assert!(seqs.is_empty(), "a snapshot answer sends no history");
+        // The connection goes live above the head, as after a replay.
+        assert_eq!(connection.last_seq.load(Ordering::Relaxed), head);
+
+        // A client that never said it can reload still gets the whole gap.
+        let (connection, mut rx) = replay_connection(&state, 8);
+        let (answer, seqs) =
+            drain_subscribe_within(Arc::new(connection), &mut rx, Some(0), false, limits).await;
+        let (head, snapshot) = boundary(&answer);
+        assert!(!snapshot);
+        assert!(seqs.len() > count);
+        assert_eq!(seqs, journal_seqs(&state, head).await);
+    }
+
+    #[tokio::test]
+    async fn a_gap_heavier_than_the_byte_cap_asks_for_a_snapshot() {
+        let (_data, state, thread_id) = replay_fixture().await;
+        let size = 1024 * 1024;
+        let count = usize::try_from(ReplayLimits::DEFAULT.bytes).expect("cap") / size + 1;
+        state
+            .manager
+            .append_wire_only(&thread_id, filler(&thread_id, count, size))
+            .await
+            .expect("append");
+
+        let (connection, mut rx) = replay_connection(&state, 8);
+        let (answer, seqs) = drain_subscribe(Arc::new(connection), &mut rx, Some(0), true).await;
+        assert!(
+            boundary(&answer).1,
+            "a gap over the byte cap is not replayed"
+        );
+        assert!(seqs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_cursor_past_the_head_is_never_resumed_from() {
+        let (_data, state, _thread_id) = replay_fixture().await;
+        let head = state.manager.journal_head().await.expect("head");
+
+        // A cursor from another (or a wiped) journal.
+        let (connection, mut rx) = replay_connection(&state, 8);
+        let (answer, seqs) =
+            drain_subscribe(Arc::new(connection), &mut rx, Some(head + 500), true).await;
+        let (served, snapshot) = boundary(&answer);
+        assert!(snapshot, "a cursor past the head asks for a reload");
+        assert!(served >= head && served < head + 500);
+        assert!(seqs.is_empty());
+
+        // An older client hears only the head, as before.
+        let (connection, mut rx) = replay_connection(&state, 8);
+        let (answer, _) =
+            drain_subscribe(Arc::new(connection), &mut rx, Some(head + 500), false).await;
+        assert!(!boundary(&answer).1);
+    }
+
+    /// The durable journal forwarder a real connection runs.
+    fn journal_forwarder(
+        subscription: tokio::sync::broadcast::Receiver<crate::journal::WireEvent>,
+        connection: &Connection,
+    ) -> JoinHandle<()> {
+        tokio::spawn(forward::forward_loop(
+            subscription,
+            forward::ForwardContext::for_connection(connection),
+            forward::ForwardConfig::JOURNAL,
+            |event: crate::journal::WireEvent, _last| {
+                Some(forward::ForwardFrame::durable(
+                    ServerFrame::Event {
+                        seq: event.seq,
+                        event: event.event,
+                    },
+                    event.seq,
+                ))
+            },
+        ))
+    }
+
+    /// A deadline only a regression reaches, so a broken test fails instead
+    /// of hanging. It is real time, far above any passing run: the clock
+    /// cannot be paused here, because the journal is SQLite on sqlx's own
+    /// worker thread and a paused clock auto-advances while the runtime waits
+    /// on it (checked: a 3 s virtual deadline fires during the fixture).
+    const HANG_GUARD: Duration = Duration::from_secs(30);
+
+    async fn within<T>(what: &str, future: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(HANG_GUARD, future)
+            .await
+            .unwrap_or_else(|_| panic!("{what} never finished"))
+    }
+
+    /// Reads event frames until one carries `seq`.
+    async fn frames_through(rx: &mut mpsc::Receiver<Outbound>, seq: u64) -> Vec<u64> {
+        within("the expected frame", async {
+            let mut seqs = Vec::new();
+            while let Some(message) = rx.recv().await {
+                if let Outbound::Text(text) = message
+                    && let Ok(ServerFrame::Event { seq: sent, .. }) = serde_json::from_str(&text)
+                {
+                    seqs.push(sent);
+                    if sent == seq {
+                        return seqs;
+                    }
+                }
+            }
+            panic!("the connection closed before frame {seq}");
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_replay_and_the_live_forwarder_send_each_row_once_in_order() {
+        let (_data, state, thread_id) = replay_fixture().await;
+        let (connection, mut rx) = replay_connection(&state, 256);
+        let connection = Arc::new(connection);
+        // The forwarder's receiver exists before these rows, so it holds them
+        // as well as the replay: the same rows reach both paths.
+        let subscription = state.manager.subscribe();
+        state
+            .manager
+            .append_wire_only(&thread_id, filler(&thread_id, 5, 8))
+            .await
+            .expect("append");
+
+        let pause = Arc::new(ReplayPause::default());
+        let limits = ReplayLimits {
+            pause: Some(Arc::clone(&pause)),
+            ..ReplayLimits::DEFAULT
+        };
+        let replay = tokio::spawn({
+            let connection = Arc::clone(&connection);
+            async move {
+                connection
+                    .subscribe_within(Some(0), true, limits)
+                    .await
+                    .expect("subscribe")
+            }
+        });
+        // The replay has fixed its head and holds the gate.
+        within("the replay fixing its head", pause.head_fixed.notified()).await;
+        let forwarder = journal_forwarder(subscription, &connection);
+        let live = state
+            .manager
+            .append_wire_only(&thread_id, filler(&thread_id, 1, 8))
+            .await
+            .expect("append");
+        pause.resume.notify_one();
+
+        let seqs = frames_through(&mut rx, live).await;
+        let (head, snapshot) = boundary(&replay.await.expect("join"));
+        assert!(!snapshot);
+        assert!(live > head);
+        // Every row through the live one exactly once and in order: the
+        // replay up to its head, then whatever was appended after it (the
+        // fake harness may add rows of its own). Nothing the replay sent comes
+        // twice through the forwarder.
+        assert_eq!(seqs, journal_seqs(&state, live).await);
+        // The cursor never went back below the head or the live row.
+        assert!(connection.last_seq.load(Ordering::Relaxed) >= live);
+        forwarder.abort();
+    }
+
+    #[tokio::test]
+    async fn the_forwarder_keeps_draining_while_a_replay_holds_the_wire() {
+        let (_data, state, thread_id) = replay_fixture().await;
+        let (connection, mut rx) = replay_connection(&state, 256);
+        // A broadcast far smaller than the live traffic during the replay.
+        let (sender, subscription) = tokio::sync::broadcast::channel(8);
+        let taken = Arc::new(tokio::sync::Semaphore::new(0));
+        let mut context = forward::ForwardContext::for_connection(&connection);
+        context.backlog_taken = Some(Arc::clone(&taken));
+        let forwarder = tokio::spawn(forward::forward_loop(
+            subscription,
+            context,
+            forward::ForwardConfig::JOURNAL,
+            |event: crate::journal::WireEvent, _last| {
+                Some(forward::ForwardFrame::durable(
+                    ServerFrame::Event {
+                        seq: event.seq,
+                        event: event.event,
+                    },
+                    event.seq,
+                ))
+            },
+        ));
+
+        let gate = connection.replay_gate.write().await;
+        let base = state.manager.journal_head().await.expect("head");
+        let event = filler(&thread_id, 1, 8).remove(0);
+        for batch in 0..5_u64 {
+            for index in 0..6_u64 {
+                sender
+                    .send(crate::journal::WireEvent {
+                        seq: base + batch * 6 + index + 1,
+                        thread_id: thread_id.clone(),
+                        event: event.clone(),
+                    })
+                    .expect("send");
+            }
+            // The forwarder takes all six off the channel into its backlog,
+            // although it may not send them yet: the channel never fills.
+            within("the forwarder taking a batch", taken.acquire_many(6))
+                .await
+                .expect("permits")
+                .forget();
+        }
+        assert!(rx.try_recv().is_err(), "a live row overtook the replay");
+
+        drop(gate);
+        let mut seqs = Vec::new();
+        while seqs.len() < 30 {
+            match within("a held frame", rx.recv()).await.expect("frame") {
+                Outbound::Text(text) => {
+                    if let Ok(ServerFrame::Event { seq, .. }) = serde_json::from_str(&text) {
+                        seqs.push(seq);
+                    }
+                }
+                Outbound::Binary(_) => {}
+            }
+        }
+        assert_eq!(seqs, ((base + 1)..=base + 30).collect::<Vec<_>>());
+        assert!(!connection.overflowed.load(Ordering::Relaxed));
+        forwarder.abort();
+    }
+
+    #[tokio::test]
+    async fn a_live_edge_subscribe_keeps_an_append_in_its_window() {
+        let (_data, state, thread_id) = replay_fixture().await;
+        let (connection, mut rx) = replay_connection(&state, 64);
+        // Not live yet, as before this connection's first subscribe.
+        connection.ready.store(false, Ordering::Relaxed);
+        let connection = Arc::new(connection);
+        let forwarder = journal_forwarder(state.manager.subscribe(), &connection);
+
+        let pause = Arc::new(ReplayPause::default());
+        let limits = ReplayLimits {
+            pause: Some(Arc::clone(&pause)),
+            ..ReplayLimits::DEFAULT
+        };
+        let subscribe = tokio::spawn({
+            let connection = Arc::clone(&connection);
+            async move { connection.subscribe_within(None, true, limits).await }
+        });
+        // The head is read; the connection is not live yet.
+        within(
+            "the subscribe reading its head",
+            pause.head_fixed.notified(),
+        )
+        .await;
+        let append = tokio::spawn({
+            let manager = Arc::clone(&state.manager);
+            let thread_id = thread_id.clone();
+            async move {
+                manager
+                    .append_wire_only(&thread_id, filler(&thread_id, 1, 8))
+                    .await
+                    .expect("append")
+            }
+        });
+        tokio::task::yield_now().await;
+        // It waits for the append lock the subscribe still holds.
+        assert!(!append.is_finished());
+        pause.resume.notify_one();
+
+        let (head, _) = boundary(
+            &within("the subscribe", subscribe)
+                .await
+                .expect("join")
+                .expect("subscribe"),
+        );
+        let seq = within("the append", append).await.expect("join");
+        assert!(seq > head);
+        // Appended after the head, it reaches the client live, not skipped.
+        assert_eq!(frames_through(&mut rx, seq).await.last(), Some(&seq));
+        forwarder.abort();
+    }
+
+    #[tokio::test]
+    async fn a_replay_backlog_over_its_byte_budget_drops_the_connection() {
+        let (_data, state, thread_id) = replay_fixture().await;
+        let (connection, _rx) = replay_connection(&state, 64);
+        let (sender, subscription) = tokio::sync::broadcast::channel(16);
+        let taken = Arc::new(tokio::sync::Semaphore::new(0));
+        let mut context = forward::ForwardContext::for_connection(&connection);
+        context.backlog_taken = Some(Arc::clone(&taken));
+        let forwarder = tokio::spawn(forward::forward_loop(
+            subscription,
+            context,
+            forward::ForwardConfig::JOURNAL,
+            |event: crate::journal::WireEvent, _last| {
+                Some(forward::ForwardFrame::durable(
+                    ServerFrame::Event {
+                        seq: event.seq,
+                        event: event.event,
+                    },
+                    event.seq,
+                ))
+            },
+        ));
+
+        let _gate = connection.replay_gate.write().await;
+        let event = filler(&thread_id, 1, 1024 * 1024).remove(0);
+        // Seven 1 MiB rows fit the 8 MiB budget, far under the count cap.
+        for seq in 1..=7_u64 {
+            sender
+                .send(crate::journal::WireEvent {
+                    seq,
+                    thread_id: thread_id.clone(),
+                    event: event.clone(),
+                })
+                .expect("send");
+        }
+        within("the forwarder taking seven rows", taken.acquire_many(7))
+            .await
+            .expect("permits")
+            .forget();
+        assert!(!connection.overflowed.load(Ordering::Relaxed));
+        // Two more pass the budget: the forwarder gives up with a resume hint.
+        for seq in 8..=9_u64 {
+            sender
+                .send(crate::journal::WireEvent {
+                    seq,
+                    thread_id: thread_id.clone(),
+                    event: event.clone(),
+                })
+                .expect("send");
+        }
+        within("the forwarder giving up", forwarder)
+            .await
+            .expect("the forwarder ends");
+        assert!(connection.overflowed.load(Ordering::Relaxed));
     }
 }

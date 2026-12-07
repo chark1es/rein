@@ -1,0 +1,64 @@
+// @vitest-environment jsdom
+import { cleanup, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import type { Attachment, AttachmentId } from "@/gen";
+
+const fetched = vi.hoisted(() => [] as string[]);
+
+vi.mock("@/lib/store/appStore", () => ({
+  useApp: (selector: (state: unknown) => unknown) => selector({ connection: { status: "online" } }),
+  getClient: () => ({ request: vi.fn() }),
+  pushToast: vi.fn(),
+}));
+
+vi.mock("./use-blob", () => ({
+  useBlobUrl: (id: string) => {
+    fetched.push(id);
+    return { url: null, loading: true, error: null };
+  },
+}));
+
+import { MessageAttachments } from "./MessageAttachments";
+
+afterEach(() => {
+  cleanup();
+  fetched.length = 0;
+});
+
+/** An attachment as the saved copy keeps it: no content id (ADR-094). */
+function saved(name: string, mime: string): Attachment {
+  return { id: "" as AttachmentId, name, mime, size: 2048, local_path: "/tmp/x" };
+}
+
+describe("attachments shown from the saved copy", () => {
+  it("asks the computer for nothing and offers no download", () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    render(
+      <MessageAttachments
+        attachments={[
+          saved("shot.png", "image/png"),
+          saved("shot.png", "image/png"),
+          saved("notes.txt", "text/plain"),
+          saved("notes.txt", "text/plain"),
+        ]}
+      />,
+    );
+
+    expect(fetched).toEqual([]);
+    expect(screen.queryAllByRole("button")).toEqual([]);
+    expect(screen.getAllByText(/Not saved offline/)).toHaveLength(4);
+    // Same names and no ids still give each row its own key.
+    expect(errors.mock.calls.flat().join(" ")).not.toMatch(/same key/);
+    errors.mockRestore();
+  });
+
+  it("still fetches an attachment that has an id", () => {
+    render(
+      <MessageAttachments
+        attachments={[{ ...saved("shot.png", "image/png"), id: "att_1" as AttachmentId }]}
+      />,
+    );
+    expect(fetched).toContain("att_1");
+  });
+});

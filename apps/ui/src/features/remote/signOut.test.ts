@@ -2,6 +2,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const host = vi.hoisted(() => ({
   restarts: 0,
+  forgotten: [] as string[],
+}));
+
+// Saved threads (ADR-094): what each path asks to forget.
+vi.mock("@/lib/store/cache/instance", () => ({
+  forgetSavedThreads: async () => {
+    host.forgotten.push("all");
+  },
+  forgetSavedTarget: async (target: string) => {
+    host.forgotten.push(target);
+  },
+  forgetRemovedMachines: () => undefined,
 }));
 
 vi.mock("@/lib/store/appStore", () => ({
@@ -56,6 +68,7 @@ beforeEach(() => {
   });
   writeActiveRemote(ACTIVE);
   host.restarts = 0;
+  host.forgotten = [];
 });
 
 afterEach(() => {
@@ -135,6 +148,8 @@ describe("deleteAccount", () => {
     expect(readActiveRemote()).toBeNull();
     expect(getRemoteState().phase).toBe("signed_out");
     expect(host.restarts).toBe(1);
+    // Nothing saved from the deleted account stays on this device.
+    expect(host.forgotten).toEqual(["all"]);
   });
 
   it("keeps the session and returns the reason when Connect refuses", async () => {
@@ -152,5 +167,20 @@ describe("deleteAccount", () => {
     });
     expect(readActiveRemote()).toEqual(ACTIVE);
     expect(host.restarts).toBe(0);
+  });
+});
+
+describe("saved threads", () => {
+  it("are all forgotten on sign-out", async () => {
+    setConnectClient({ revokeSession: async () => undefined } as never);
+    await signOut();
+    expect(host.forgotten).toEqual(["all"]);
+  });
+
+  it("of the computer in use are forgotten when it is left", async () => {
+    const { forgetMachine } = await import("./remoteStore");
+    forgetMachine();
+    expect(host.forgotten).toEqual(["machine:mac_1"]);
+    expect(readActiveRemote()).toBeNull();
   });
 });

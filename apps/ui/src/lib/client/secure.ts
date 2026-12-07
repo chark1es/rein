@@ -13,6 +13,7 @@ import {
   setSecret,
 } from "@/lib/platform/secrets";
 
+import { forgetSavedTarget } from "@/lib/store/cache/instance";
 import { type ClientErrorSource, clientProto, clientSource, ReinRequestError } from "./errors";
 import { emitRelayPresence } from "./relayPresence";
 import type { Transport, TransportContext, TransportFactory, TransportHandlers } from "./types";
@@ -248,12 +249,46 @@ export function hasStoredSecurity(): boolean {
 }
 
 /**
+ * The public key of the direct daemon this device pinned, when no new pairing
+ * is waiting to replace it: the identity saved threads for a direct pairing
+ * are kept under (ADR-094). Null while a pairing is pending or there is none.
+ */
+export function pinnedDaemonKey(): string | null {
+  if (peekSecret(PENDING_KEY) !== null || peekSecret(PAIRING_URI_KEY) !== null) return null;
+  return storedPinKey();
+}
+
+/**
+ * Forgets the saved threads of the pinned daemon when `next` replaces it: a
+ * new pairing starting, or its handshake writing a new pin (ADR-094).
+ */
+export function notePinReplaced(next: string): void {
+  const previous = storedPinKey();
+  if (previous !== null && previous !== next) void forgetSavedTarget(`paired:${previous}`);
+}
+
+/** The pinned daemon key as stored, pending pairing or not. */
+function storedPinKey(): string | null {
+  const raw = peekSecret(PIN_KEY);
+  if (!raw) return null;
+  try {
+    const pin = JSON.parse(raw) as Partial<PairingPin>;
+    return typeof pin.daemonPublic === "string" && pin.daemonPublic ? pin.daemonPublic : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Forgets the direct daemon this device paired with: its pinned key, a
  * pairing still waiting for its first handshake, the resume token and the
  * pairing URI. Boot then stops choosing Noise for it. The device's own
  * identity key stays, so a later pairing reuses it.
  */
 export async function forgetDirectPairing(): Promise<void> {
+  // What was saved from that daemon goes with it (ADR-094).
+  const pinned = storedPinKey();
+  if (pinned !== null) await forgetSavedTarget(`paired:${pinned}`);
   for (const key of [PIN_KEY, PENDING_KEY, SESSION_KEY, PAIRING_URI_KEY]) {
     await deleteSecret(key);
   }
@@ -478,6 +513,7 @@ export class SecureTransport implements Transport {
           label: parsed.label ?? null,
           relay: this.options.relay ?? pin?.relay ?? null,
         };
+        notePinReplaced(fresh.daemonPublic);
         await writeJson(PENDING_KEY, fresh);
         // The pairing URI carries the one-time PSK; consume it so a reload
         // does not replay a secret that the daemon has already burned.
@@ -1143,6 +1179,7 @@ export class SecureTransport implements Transport {
     // The PSK is single-use. Once the handshake succeeded the daemon has
     // allowlisted this device, so drop the one-time secret and keep the pin.
     if (this.pinned) {
+      notePinReplaced(this.pinned.daemonPublic);
       void writeJson(PIN_KEY, this.pinned);
       forgetSecret(PENDING_KEY);
     }

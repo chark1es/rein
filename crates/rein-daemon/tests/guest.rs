@@ -261,6 +261,7 @@ impl Client {
             .request(ClientRequest::Subscribe {
                 topics: vec![Topic::All],
                 since_seq: None,
+                accepts_snapshot: false,
             })
             .await;
         client

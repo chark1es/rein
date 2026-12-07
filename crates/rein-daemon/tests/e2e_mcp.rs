@@ -188,6 +188,7 @@ impl Client {
         self.request(ClientRequest::Subscribe {
             topics: vec![Topic::Mcp, Topic::Threads],
             since_seq: None,
+            accepts_snapshot: false,
         })
         .await;
     }

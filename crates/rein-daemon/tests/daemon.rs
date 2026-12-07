@@ -1068,6 +1068,7 @@ async fn a_host_switch_pushes_the_new_host_list_to_connected_clients() {
         .request(ClientRequest::Subscribe {
             topics: vec![Topic::Hosts],
             since_seq: None,
+            accepts_snapshot: false,
         })
         .await
         .expect("subscribe");
@@ -1106,6 +1107,28 @@ async fn a_host_switch_pushes_the_new_host_list_to_connected_clients() {
 }
 
 #[tokio::test]
+async fn hello_names_the_journal_every_connection_resumes_against() {
+    let daemon = boot().await;
+    let journal_of = |hello: ResponseBody| match hello {
+        ResponseBody::Hello { journal_id, .. } => journal_id,
+        other => panic!("unexpected hello: {other:?}"),
+    };
+
+    let mut first = Client::connect(&daemon).await;
+    let id = journal_of(first.hello().await).expect("a journal id");
+    assert!(id.starts_with("jrn_"), "{id}");
+    // Another connection to the same daemon names the same journal, so a
+    // cursor saved from one is valid on the other.
+    let mut second = Client::connect(&daemon).await;
+    assert_eq!(
+        journal_of(second.hello().await).as_deref(),
+        Some(id.as_str())
+    );
+
+    daemon.stop().await;
+}
+
+#[tokio::test]
 async fn subscribe_answers_with_the_journal_head_it_served() {
     let daemon = boot().await;
     let host = host_id_for(&daemon).await;
@@ -1116,10 +1139,11 @@ async fn subscribe_answers_with_the_journal_head_it_served() {
         .request(ClientRequest::Subscribe {
             topics: vec![Topic::All],
             since_seq: None,
+            accepts_snapshot: false,
         })
         .await
         .expect("subscribe");
-    let ResponseBody::Subscribed { replay_through } = first else {
+    let ResponseBody::Subscribed { replay_through, .. } = first else {
         panic!("subscribe must name its replay boundary: {first:?}");
     };
 
@@ -1144,10 +1168,11 @@ async fn subscribe_answers_with_the_journal_head_it_served() {
         .request(ClientRequest::Subscribe {
             topics: vec![Topic::All],
             since_seq: Some(last_seq),
+            accepts_snapshot: false,
         })
         .await
         .expect("resubscribe");
-    let ResponseBody::Subscribed { replay_through } = replay else {
+    let ResponseBody::Subscribed { replay_through, .. } = replay else {
         panic!("resubscribe must name its replay boundary: {replay:?}");
     };
     assert!(
@@ -1639,6 +1664,7 @@ async fn subscribe_without_threads_suppresses_thread_events() {
         .request(ClientRequest::Subscribe {
             topics: vec![Topic::Usage],
             since_seq: None,
+            accepts_snapshot: false,
         })
         .await
         .expect("subscribe");
@@ -5402,6 +5428,7 @@ async fn a_fixture_coding_agent_writes_the_generated_thread_title() {
         .request(ClientRequest::Subscribe {
             topics: vec![Topic::All],
             since_seq: None,
+            accepts_snapshot: false,
         })
         .await
         .expect("subscribe");

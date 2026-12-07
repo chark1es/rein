@@ -1,0 +1,630 @@
+/**
+ * Saved threads: what this device last saw of each daemon (ADR-094).
+ *
+ * The app renders from here before it has a connection, then reconciles once
+ * the daemon answers. A host is keyed by the daemon's own identity (its
+ * journal id, or the rein-connect machine an older daemon reports), never by
+ * the address that reached it. A *target* (the active rein-connect machine,
+ * a direct pairing, this computer's daemon) only points at the host it last
+ * reached, so boot knows which saved host to show; the daemon's `hello`
+ * confirms or replaces that guess.
+ *
+ * Everything is bounded: the newest {@link CACHE_LIMITS.logsPerHost} opened
+ * threads per host, each log trimmed to its most recent turns within
+ * {@link CACHE_LIMITS.logBytes}, {@link CACHE_LIMITS.totalBytes} across the
+ * whole cache, and nothing older than {@link CACHE_LIMITS.maxAgeMs}. The least
+ * recently used log goes first. Only what the daemon already sends to this
+ * device is kept; no token, key or secret is ever written here.
+ */
+
+import type { HostSummary, ThreadId, ThreadSummary } from "@/gen";
+
+import type { StreamTurn, ThreadLog, TurnItem } from "../projection";
+import type { CacheBackend, CacheRow } from "./backend";
+import { redactSecrets } from "./redact";
+
+export const CACHE_LIMITS = {
+  /** Opened threads whose log is kept, per host. */
+  logsPerHost: 50,
+  /** The most of one thread's log kept (its newest turns). */
+  logBytes: 2 * 1024 * 1024,
+  /** Every saved log and list together. */
+  totalBytes: 50 * 1024 * 1024,
+  /** Thread summaries kept per host, most recently active first. */
+  listThreads: 1_000,
+  /** The most one host's saved list may take; the least active summaries go first. */
+  listBytes: 4 * 1024 * 1024,
+  /** A host or a log not saved or opened for this long is dropped. */
+  maxAgeMs: 30 * 24 * 60 * 60 * 1000,
+} as const;
+
+export type CacheLimits = { readonly [K in keyof typeof CACHE_LIMITS]: number };
+
+/** A thread's log as saved: the transcript, without anything in flight. */
+export type SavedLog = Pick<
+  ThreadLog,
+  "turns" | "nextSeq" | "approvals" | "guestRequests" | "cutTurns"
+> & {
+  /** Older turns were left out to fit the budget; a reconnect reloads it whole. */
+  truncated: boolean;
+};
+
+/** One host as boot shows it. */
+export type SavedHost = {
+  hostKey: string;
+  /** The daemon's journal id, when it reported one. */
+  journalId: string | null;
+  /** The rein-connect machine this daemon owns, when known. */
+  machineId: string | null;
+  /** When the list was last saved from a live connection. */
+  savedAt: number;
+  /** The journal position the list and cursor were saved at. */
+  cursor: number;
+  threads: ThreadSummary[];
+  threadSeqs: Record<ThreadId, number>;
+  hosts: HostSummary[];
+  localHostId: string | null;
+  /** Threads with a saved log. */
+  logIds: ThreadId[];
+};
+
+/** What a live connection hands the cache to save for its host. */
+export type HostSnapshot = {
+  hostKey: string;
+  journalId: string | null;
+  machineId: string | null;
+  cursor: number;
+  threads: ThreadSummary[];
+  threadSeqs: Record<ThreadId, number>;
+  hosts: HostSummary[];
+  localHostId: string | null;
+};
+
+type LogEntry = { bytes: number; usedAt: number; savedAt: number };
+
+type HostRow = CacheRow & {
+  journalId: string | null;
+  machineId: string | null;
+  savedAt: number;
+  usedAt: number;
+  cursor: number;
+  listBytes: number;
+  logs: Record<ThreadId, LogEntry>;
+};
+
+type ListRow = CacheRow & {
+  threads: ThreadSummary[];
+  threadSeqs: Record<ThreadId, number>;
+  hosts: HostSummary[];
+  localHostId: string | null;
+};
+
+type LogRow = CacheRow & { hostKey: string; threadId: ThreadId; log: SavedLog };
+
+type TargetRow = CacheRow & { hostKey: string };
+
+/** The id a host's daemon gives itself, from its `hello`; null when it has none. */
+export function hostKeyFor(
+  journalId: string | null,
+  daemonMachineId: string | null,
+): string | null {
+  if (journalId) return `journal:${journalId}`;
+  // An older daemon reports no journal id. A rein-connect machine id is still
+  // the daemon's own identity, and a cursor past its head is refused
+  // (`snapshot_required`), so a wiped journal cannot replay from a stale one.
+  if (daemonMachineId) return `machine:${daemonMachineId}`;
+  return null;
+}
+
+const logKey = (hostKey: string, threadId: ThreadId) => `${hostKey}\u0000${threadId}`;
+
+const encoder = new TextEncoder();
+
+/** The UTF-8 size of a value as JSON: what the budget counts. */
+export function jsonBytes(value: unknown): number {
+  return encoder.encode(JSON.stringify(value)).length;
+}
+
+/**
+ * Built-in tools whose one-line summary is a file path or a search pattern,
+ * matched on the whole name (`Read`, `grep`). A tool that only ends in one of
+ * these (`mcp__notes__read`) is another tool: the daemon summarises it from
+ * any field of its input, such as a query. Every other tool's summary can be
+ * a command line (`bash`, `shell`, `powershell`), a URL, a query or any input
+ * field, so it is not saved.
+ */
+const PATH_SUMMARY_TOOLS = new Set([
+  "read",
+  "write",
+  "edit",
+  "multiedit",
+  "notebookedit",
+  "grep",
+  "glob",
+  "ls",
+]);
+
+function keepsPathSummary(name: string): boolean {
+  return PATH_SUMMARY_TOOLS.has(name.toLowerCase());
+}
+
+/**
+ * One transcript item as it is saved: credential-shaped text redacted, and a
+ * tool call reduced to its name and status, plus the (redacted) path or
+ * pattern of a file tool. Raw tool arguments, output and command lines are
+ * never written to the device; the live transcript brings them back.
+ */
+function savedItem(item: TurnItem): TurnItem {
+  switch (item.kind) {
+    case "message":
+      return {
+        ...item,
+        text: redactSecrets(item.text),
+        streaming: false,
+        // The saved copy shows an attachment; it never fetches one, so the
+        // content id is not kept.
+        attachments: item.attachments.map((attachment) => ({
+          ...attachment,
+          id: "",
+          name: redactSecrets(attachment.name),
+          local_path: redactSecrets(attachment.local_path),
+        })),
+      };
+    case "tool":
+      return {
+        ...item,
+        toolCall: {
+          ...item.toolCall,
+          summary: keepsPathSummary(item.toolCall.name) ? redactSecrets(item.toolCall.summary) : "",
+          input: null,
+          output: null,
+        },
+      };
+    case "approval":
+      return {
+        ...item,
+        // A command approval's prompt is the command line (Codex, OpenCode's
+        // shell, an ACP execute); a permission's can be any tool input. Both
+        // keep only their kind, options and decision.
+        prompt:
+          item.approvalKind === "command" || item.approvalKind === "permission"
+            ? ""
+            : redactSecrets(item.prompt),
+        options: item.options.map((option) => ({ ...option, label: redactSecrets(option.label) })),
+      };
+    case "error":
+      return {
+        ...item,
+        message: redactSecrets(item.message),
+        hint: item.hint === null ? null : redactSecrets(item.hint),
+      };
+    case "delegated":
+      return { ...item, task: redactSecrets(item.task) };
+    case "plan":
+      return {
+        ...item,
+        entries: item.entries.map((entry) => ({ ...entry, content: redactSecrets(entry.content) })),
+      };
+    default:
+      return item;
+  }
+}
+
+function savedTurn(turn: StreamTurn): StreamTurn {
+  const changes = turn.changes && {
+    ...turn.changes,
+    note: turn.changes.note === null ? null : redactSecrets(turn.changes.note),
+    files: turn.changes.files.map((file) => ({
+      ...file,
+      path: redactSecrets(file.path),
+      before_etag: null,
+      after_etag: null,
+    })),
+  };
+  return { ...turn, items: turn.items.map(savedItem), changes };
+}
+
+/** A summary as it is saved: its title can be the first words of a prompt. */
+export function savedSummary(summary: ThreadSummary): ThreadSummary {
+  return {
+    ...summary,
+    title: redactSecrets(summary.title),
+    workspace_path: redactSecrets(summary.workspace_path),
+    ...(summary.project_path === undefined
+      ? {}
+      : { project_path: redactSecrets(summary.project_path) }),
+    ...(summary.branch === undefined ? {} : { branch: redactSecrets(summary.branch) }),
+    // A task wait's label is the agent's own words; only what it waits on stays.
+    ...(summary.waits === undefined
+      ? {}
+      : {
+          waits: summary.waits.map((wait) =>
+            wait.kind === "task" ? { ...wait, label: null } : wait,
+          ),
+        }),
+    limit: summary.limit && {
+      ...summary.limit,
+      message: summary.limit.message === null ? null : redactSecrets(summary.limit.message),
+    },
+  };
+}
+
+/**
+ * The part of a log worth saving, within `budget` bytes.
+ *
+ * Optimistic sends, approvals still in flight and waiting guest messages
+ * belong to this session, so they are not saved, and every item goes through
+ * {@link savedItem}. When the transcript is too big, the oldest turns go
+ * first; a log whose newest turn alone does not fit is not saved.
+ */
+export function savedLogFrom(
+  log: ThreadLog,
+  budget = CACHE_LIMITS.logBytes,
+): { log: SavedLog; bytes: number } | null {
+  const approvals: SavedLog["approvals"] = {};
+  for (const [id, approval] of Object.entries(log.approvals)) {
+    approvals[id] = approval.status === "resolved" ? approval : { status: "pending" };
+  }
+  const base = {
+    nextSeq: log.nextSeq,
+    approvals,
+    guestRequests: [],
+    cutTurns: log.cutTurns,
+  };
+  let turns = log.turns.map(savedTurn);
+  let saved: SavedLog = { ...base, turns, truncated: false };
+  let bytes = jsonBytes(saved);
+  if (bytes <= budget) return { log: saved, bytes };
+
+  // Keep the newest turns that fit. Sizing each turn once keeps this linear.
+  const fixed = jsonBytes({ ...base, turns: [], truncated: true });
+  let total = fixed;
+  let first = turns.length;
+  while (first > 0) {
+    const size = jsonBytes(turns[first - 1]) + 1;
+    if (total + size > budget) break;
+    total += size;
+    first -= 1;
+  }
+  if (first === turns.length) return null;
+  turns = turns.slice(first);
+  saved = { ...base, turns, truncated: true };
+  bytes = jsonBytes(saved);
+  return { log: saved, bytes };
+}
+
+/** The newest `limit` summaries, most recently active first. */
+function newestThreads(threads: ThreadSummary[], limit: number): ThreadSummary[] {
+  return [...threads]
+    .sort((left, right) => (right.last_activity ?? "").localeCompare(left.last_activity ?? ""))
+    .slice(0, limit);
+}
+
+export class ThreadCache {
+  /** Writes run one at a time, so an eviction never races the save it follows. */
+  private queue: Promise<unknown> = Promise.resolve();
+
+  constructor(
+    private readonly backend: CacheBackend,
+    private readonly now: () => number = Date.now,
+    private readonly limits: CacheLimits = CACHE_LIMITS,
+  ) {}
+
+  private serial<T>(work: () => Promise<T>): Promise<T> {
+    const next = this.queue.then(work, work);
+    this.queue = next.catch(() => undefined);
+    return next;
+  }
+
+  /**
+   * The host `target` last reached, ready to render, or null when nothing
+   * usable is saved. A host past its age limit is dropped here.
+   */
+  loadTarget(target: string): Promise<SavedHost | null> {
+    return this.serial(async () => {
+      const pointer = await this.backend.get<TargetRow>("targets", target);
+      if (!pointer) return null;
+      return this.readHost(pointer.hostKey);
+    });
+  }
+
+  /** A host by its own key, or null. */
+  loadHost(hostKey: string): Promise<SavedHost | null> {
+    return this.serial(() => this.readHost(hostKey));
+  }
+
+  private async readHost(hostKey: string): Promise<SavedHost | null> {
+    const row = await this.backend.get<HostRow>("hosts", hostKey);
+    if (!row) return null;
+    if (this.now() - Math.max(row.savedAt, row.usedAt) > this.limits.maxAgeMs) {
+      await this.dropHost(row);
+      return null;
+    }
+    const list = await this.backend.get<ListRow>("lists", hostKey);
+    if (!list) return null;
+    return {
+      hostKey,
+      journalId: row.journalId,
+      machineId: row.machineId,
+      savedAt: row.savedAt,
+      cursor: row.cursor,
+      threads: list.threads,
+      threadSeqs: list.threadSeqs,
+      hosts: list.hosts,
+      localHostId: list.localHostId,
+      logIds: Object.keys(row.logs),
+    };
+  }
+
+  /** One thread's saved log, or null. Reading it counts as a use. */
+  loadLog(hostKey: string, threadId: ThreadId): Promise<SavedLog | null> {
+    return this.serial(async () => {
+      const row = await this.backend.get<HostRow>("hosts", hostKey);
+      const entry = row?.logs[threadId];
+      if (!row || !entry) return null;
+      if (this.now() - Math.max(entry.savedAt, entry.usedAt) > this.limits.maxAgeMs) {
+        await this.backend.delete("logs", logKey(hostKey, threadId));
+        const { [threadId]: _gone, ...logs } = row.logs;
+        await this.backend.put("hosts", { ...row, logs } satisfies HostRow);
+        return null;
+      }
+      const saved = await this.backend.get<LogRow>("logs", logKey(hostKey, threadId));
+      if (!saved) return null;
+      await this.backend.put("hosts", {
+        ...row,
+        logs: { ...row.logs, [threadId]: { ...entry, usedAt: this.now() } },
+      } satisfies HostRow);
+      return saved.log;
+    });
+  }
+
+  /** Saves a host's thread list and cursor, and points `target` at it. */
+  saveHost(
+    target: string | null,
+    snapshot: HostSnapshot,
+    stillWanted: () => boolean = () => true,
+  ): Promise<void> {
+    return this.serial(async () => {
+      // Checked when the write runs, not when it was asked for: a forget
+      // queued in between wins.
+      if (!stillWanted()) return;
+      const list = this.listWithin(snapshot);
+      const existing = await this.backend.get<HostRow>("hosts", snapshot.hostKey);
+      const now = this.now();
+      await this.backend.put("lists", list);
+      await this.backend.put("hosts", {
+        key: snapshot.hostKey,
+        journalId: snapshot.journalId,
+        machineId: snapshot.machineId ?? existing?.machineId ?? null,
+        savedAt: now,
+        usedAt: now,
+        cursor: snapshot.cursor,
+        listBytes: jsonBytes(list),
+        logs: existing?.logs ?? {},
+      } satisfies HostRow);
+      if (target) {
+        await this.backend.put("targets", {
+          key: target,
+          hostKey: snapshot.hostKey,
+        } satisfies TargetRow);
+      }
+      await this.evict();
+    });
+  }
+
+  /**
+   * Saves opened threads' logs for a host already saved with {@link saveHost}.
+   * A log that no longer fits its budget is removed rather than kept stale.
+   */
+  saveLogs(
+    hostKey: string,
+    logs: ReadonlyArray<{ threadId: ThreadId; log: ThreadLog }>,
+    stillWanted: () => boolean = () => true,
+  ) {
+    return this.serial(async () => {
+      if (!stillWanted()) return;
+      const row = await this.backend.get<HostRow>("hosts", hostKey);
+      if (!row) return;
+      const now = this.now();
+      const entries = { ...row.logs };
+      for (const { threadId, log } of logs) {
+        const saved = savedLogFrom(log, this.limits.logBytes);
+        if (!saved) {
+          delete entries[threadId];
+          await this.backend.delete("logs", logKey(hostKey, threadId));
+          continue;
+        }
+        await this.backend.put("logs", {
+          key: logKey(hostKey, threadId),
+          hostKey,
+          threadId,
+          log: saved.log,
+        } satisfies LogRow);
+        entries[threadId] = { bytes: saved.bytes, savedAt: now, usedAt: now };
+      }
+      await this.backend.put("hosts", { ...row, logs: entries } satisfies HostRow);
+      await this.evict();
+    });
+  }
+
+  /**
+   * The list as saved: the most recently active summaries, at most
+   * `listThreads` of them and within `listBytes`, with their sequences.
+   */
+  private listWithin(snapshot: HostSnapshot): ListRow {
+    let threads = newestThreads(snapshot.threads, this.limits.listThreads).map(savedSummary);
+    const build = (kept: ThreadSummary[]): ListRow => {
+      const ids = new Set(kept.map((thread) => thread.thread_id));
+      const threadSeqs: Record<ThreadId, number> = {};
+      for (const [id, seq] of Object.entries(snapshot.threadSeqs)) {
+        if (ids.has(id)) threadSeqs[id] = seq;
+      }
+      return {
+        key: snapshot.hostKey,
+        threads: kept,
+        threadSeqs,
+        // How each host was reached and how fast says nothing offline.
+        hosts: snapshot.hosts.map((host) => ({ ...host, latency_ms: null, path: null })),
+        localHostId: snapshot.localHostId,
+      };
+    };
+    let list = build(threads);
+    let bytes = jsonBytes(list);
+    while (bytes > this.limits.listBytes && threads.length > 0) {
+      // Shrink in proportion to the overshoot, at least one summary a pass.
+      const keep = Math.min(
+        threads.length - 1,
+        Math.floor((threads.length * this.limits.listBytes) / bytes),
+      );
+      threads = threads.slice(0, Math.max(0, keep));
+      list = build(threads);
+      bytes = jsonBytes(list);
+    }
+    return list;
+  }
+
+  /** Forgets one host and every target that points at it. */
+  clearHost(hostKey: string): Promise<void> {
+    return this.serial(async () => {
+      const row = await this.backend.get<HostRow>("hosts", hostKey);
+      if (row) await this.dropHost(row);
+      await this.dropTargets((pointer) => pointer.hostKey === hostKey);
+    });
+  }
+
+  /** Forgets whatever `target` points at, and the pointer. */
+  clearTarget(target: string): Promise<void> {
+    return this.serial(async () => {
+      const pointer = await this.backend.get<TargetRow>("targets", target);
+      await this.backend.delete("targets", target);
+      if (!pointer) return;
+      const row = await this.backend.get<HostRow>("hosts", pointer.hostKey);
+      if (row) await this.dropHost(row);
+      await this.dropTargets((other) => other.hostKey === pointer.hostKey);
+    });
+  }
+
+  /**
+   * Forgets what was reached through a rein-connect machine (`machine:<id>`)
+   * that is not in `keep`: a machine that left the account takes its saved
+   * threads with it. Only those targets count. A host's own `machineId` is the
+   * account its daemon is signed in to, which for a direct pairing or a daemon
+   * reached by address can be another account entirely; such hosts keep their
+   * own forget paths and the age and size limits. A host another target still
+   * points at stays.
+   */
+  keepMachines(
+    keep: ReadonlySet<string>,
+    onGone: (hostKeys: ReadonlySet<string>) => void = () => undefined,
+  ): Promise<void> {
+    return this.serial(async () => {
+      const pointers = await this.backend.getAll<TargetRow>("targets");
+      const leaving = pointers.filter(
+        (pointer) =>
+          pointer.key.startsWith("machine:") && !keep.has(pointer.key.slice("machine:".length)),
+      );
+      const leavingKeys = new Set(leaving.map((pointer) => pointer.key));
+      const stillPointed = new Set(
+        pointers
+          .filter((pointer) => !leavingKeys.has(pointer.key))
+          .map((pointer) => pointer.hostKey),
+      );
+      const gone = new Set(
+        leaving.map((pointer) => pointer.hostKey).filter((hostKey) => !stillPointed.has(hostKey)),
+      );
+      // Told before anything is deleted, inside this write: a save queued
+      // behind it already sees the fence.
+      onGone(gone);
+      for (const hostKey of gone) {
+        const row = await this.backend.get<HostRow>("hosts", hostKey);
+        if (row) await this.dropHost(row);
+      }
+      await this.dropTargets((pointer) => leavingKeys.has(pointer.key));
+    });
+  }
+
+  /** Forgets everything saved. */
+  clearAll(): Promise<void> {
+    return this.serial(async () => {
+      for (const row of await this.backend.getAll<HostRow>("hosts")) await this.dropHost(row);
+      await this.dropTargets(() => true);
+    });
+  }
+
+  private async dropHost(row: HostRow): Promise<void> {
+    for (const threadId of Object.keys(row.logs)) {
+      await this.backend.delete("logs", logKey(row.key, threadId));
+    }
+    await this.backend.delete("lists", row.key);
+    await this.backend.delete("hosts", row.key);
+  }
+
+  private async dropTargets(match: (pointer: TargetRow) => boolean): Promise<void> {
+    for (const pointer of await this.backend.getAll<TargetRow>("targets")) {
+      if (match(pointer)) await this.backend.delete("targets", pointer.key);
+    }
+  }
+
+  /**
+   * Applies the limits: expired hosts and logs, the per-host log count, then
+   * the total size, least recently used log first.
+   */
+  private async evict(): Promise<void> {
+    const now = this.now();
+    const rows = await this.backend.getAll<HostRow>("hosts");
+    const live: HostRow[] = [];
+    for (const row of rows) {
+      if (now - Math.max(row.savedAt, row.usedAt) > this.limits.maxAgeMs) {
+        await this.dropHost(row);
+        await this.dropTargets((pointer) => pointer.hostKey === row.key);
+      } else {
+        live.push(row);
+      }
+    }
+
+    const candidates: Array<{ row: HostRow; threadId: ThreadId; entry: LogEntry }> = [];
+    for (const row of live) {
+      const kept = Object.entries(row.logs)
+        .filter(([, entry]) => now - Math.max(entry.savedAt, entry.usedAt) <= this.limits.maxAgeMs)
+        .sort(([, left], [, right]) => right.usedAt - left.usedAt);
+      const keep = kept.slice(0, this.limits.logsPerHost);
+      const keepIds = new Set(keep.map(([threadId]) => threadId));
+      const dropped = Object.keys(row.logs).filter((threadId) => !keepIds.has(threadId));
+      if (dropped.length > 0) {
+        for (const threadId of dropped) {
+          await this.backend.delete("logs", logKey(row.key, threadId));
+          delete row.logs[threadId];
+        }
+        await this.backend.put("hosts", row);
+      }
+      for (const [threadId, entry] of keep) candidates.push({ row, threadId, entry });
+    }
+
+    let total =
+      live.reduce((sum, row) => sum + row.listBytes, 0) +
+      candidates.reduce((sum, candidate) => sum + candidate.entry.bytes, 0);
+    if (total <= this.limits.totalBytes) return;
+    candidates.sort((left, right) => left.entry.usedAt - right.entry.usedAt);
+    const touched = new Set<HostRow>();
+    for (const candidate of candidates) {
+      if (total <= this.limits.totalBytes) break;
+      await this.backend.delete("logs", logKey(candidate.row.key, candidate.threadId));
+      delete candidate.row.logs[candidate.threadId];
+      touched.add(candidate.row);
+      total -= candidate.entry.bytes;
+    }
+    for (const row of touched) await this.backend.put("hosts", row);
+    if (total <= this.limits.totalBytes) return;
+
+    // Lists alone are still over: whole hosts go, least recently used first.
+    // The most recently used one stays; its list is already within listBytes.
+    const hosts = [...live].sort((left, right) => left.usedAt - right.usedAt);
+    for (const row of hosts.slice(0, -1)) {
+      if (total <= this.limits.totalBytes) break;
+      const logBytes = Object.values(row.logs).reduce((sum, entry) => sum + entry.bytes, 0);
+      await this.dropHost(row);
+      await this.dropTargets((pointer) => pointer.hostKey === row.key);
+      total -= row.listBytes + logBytes;
+    }
+  }
+}

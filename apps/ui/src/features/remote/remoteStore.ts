@@ -60,6 +60,11 @@ import {
   restartConnection,
 } from "@/lib/store/appStore";
 import {
+  forgetRemovedMachines,
+  forgetSavedTarget,
+  forgetSavedThreads,
+} from "@/lib/store/cache/instance";
+import {
   type ActiveRemote,
   clearActiveRemote,
   onActiveRemoteChange,
@@ -997,6 +1002,7 @@ export async function refresh(): Promise<boolean> {
     const fresh = machineReadIsFresh(read);
     if (fresh) {
       noteMachines(machines);
+      forgetGoneMachines(machines, linked);
       refreshActiveAddresses(machines);
     }
     patch({
@@ -1113,6 +1119,16 @@ function machineReadIsFresh(read: MachineRead): boolean {
 }
 
 /**
+ * A computer that left the account takes its saved threads with it
+ * (ADR-094). Only a complete answer prunes: without the linked list a
+ * machine this device reaches through a link could look removed.
+ */
+function forgetGoneMachines(machines: MachineSummary[], linked: LinkedMachines | null): void {
+  if (linked === null || !linked.supported) return;
+  forgetRemovedMachines([...machines, ...linked.machines].map((machine) => machine.id));
+}
+
+/**
  * The machine fields of a fresh read, with this device's pending switches
  * kept and any presence pushed since the read started laid over it.
  */
@@ -1221,6 +1237,7 @@ export async function refreshMachines(): Promise<boolean> {
     // says more; this answer would only take it back.
     if (!machineReadIsFresh(read)) return true;
     noteMachines(machines);
+    forgetGoneMachines(machines, linked);
     refreshActiveAddresses(machines);
     patch({
       ...machinesPatch(machines, linked, read),
@@ -1694,6 +1711,9 @@ export async function signOut(): Promise<void> {
  * tickets (the app's own and the side sessions'), and returns to local.
  */
 function endLocalSession(): void {
+  // Saved threads belong to the account: none stay readable after leaving it,
+  // whether by signing out or by deleting the account (ADR-094).
+  void forgetSavedThreads();
   forgetMachineSessions(knownMachineIds());
   resetConnectSession();
   clearActiveRemote();
@@ -2107,6 +2127,9 @@ export async function activateMachine(machineId: string): Promise<boolean> {
 
 /** Stops using the remote machine and returns to whatever local session exists. */
 export function forgetMachine(): void {
+  // A computer the person leaves takes its saved threads with it (ADR-094).
+  const machineId = readActiveRemote()?.machineId;
+  if (machineId) void forgetSavedTarget(`machine:${machineId}`);
   clearActiveRemote();
   patch({ active: null, activeMachineId: null });
   restartConnection();

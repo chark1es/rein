@@ -111,6 +111,9 @@ function ready(version: string): ReadyInfo {
     selfUpdate: updatable,
     deviceId: "d",
     daemonMachineId: null,
+    journalId: null,
+    snapshotRequired: false,
+    resumedFrom: null,
   };
 }
 

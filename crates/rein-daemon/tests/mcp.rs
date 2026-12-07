@@ -1257,6 +1257,7 @@ async fn owner_ui(daemon: &TestDaemon) -> Client {
         .request(ClientRequest::Subscribe {
             topics: vec![Topic::Mcp],
             since_seq: None,
+            accepts_snapshot: false,
         })
         .await
         .expect("subscribe to MCP events");

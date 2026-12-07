@@ -199,7 +199,8 @@
     "previewFailed": "{{message}} Check the connection, or download the original.",
     "loadFailed": "The file could not be loaded.",
     "cancelled": "The download was cancelled.",
-    "stalled": "The daemon stopped sending the file."
+    "stalled": "The daemon stopped sending the file.",
+    "notSavedOffline": "Not saved offline"
   },
   "fork": {
     "open": "Open {{title}}",

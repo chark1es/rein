@@ -253,6 +253,16 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         usage_model_merges: bool,
+        /// A random id this daemon's journal was created with (ADR-094).
+        ///
+        /// It changes only when the journal does (a new data directory, a
+        /// wiped database), which is exactly when sequence numbers start over.
+        /// A client keys its saved threads by it, so a cache is never applied
+        /// to a different daemon or to a journal whose sequences restarted,
+        /// whatever address reached it. Omitted by an older daemon.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(as = "Option<String>", optional)]
+        journal_id: Option<String>,
         /// Whether the daemon makes `SendMessage` idempotent by its
         /// `client_message_id` (ADR-093).
         ///
@@ -1216,6 +1226,15 @@ pub enum ResponseBody {
         /// Journal head at the moment the subscription was served.
         #[ts(type = "number")]
         replay_through: u64,
+        /// The gap after `since_seq` was too long to replay (ADR-094).
+        ///
+        /// Sent only to a client that set `Subscribe::accepts_snapshot`. No
+        /// history was sent: the client reloads its thread list and any open
+        /// threads, then continues live above `replay_through`. Absent
+        /// (`false`) from an older daemon, which always replays.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        snapshot_required: bool,
     },
     /// Cached model lists, one per harness (and one per configured ACP
     /// agent), in stable order.
@@ -1858,6 +1877,49 @@ mod tests {
                 assert!(!usage_model_merges);
                 // ... and would append a resent message twice.
                 assert!(!client_message_ids);
+            }
+            other => panic!("unexpected body: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn subscribe_answers_and_journal_ids_stay_compatible_both_ways() {
+        // An older daemon's answer has neither field: the client replays.
+        let older = serde_json::json!({"type": "subscribed", "replay_through": 7});
+        assert_eq!(
+            serde_json::from_value::<ResponseBody>(older.clone()).unwrap(),
+            ResponseBody::Subscribed {
+                replay_through: 7,
+                snapshot_required: false,
+            }
+        );
+        // A replayed answer is written exactly as an older daemon wrote it.
+        let replayed = ResponseBody::Subscribed {
+            replay_through: 7,
+            snapshot_required: false,
+        };
+        assert_eq!(serde_json::to_value(&replayed).unwrap(), older);
+        let skipped = ResponseBody::Subscribed {
+            replay_through: 9,
+            snapshot_required: true,
+        };
+        assert_eq!(
+            serde_json::to_value(&skipped).unwrap()["snapshot_required"],
+            serde_json::json!(true)
+        );
+
+        let hello = serde_json::json!({
+            "type": "hello",
+            "protocol_version": 1,
+            "server_version": "2.2.0",
+            "device_id": "dev_1",
+            "local_host": "host_atlas",
+            "hosts": [],
+            "journal_id": "jrn_1",
+        });
+        match serde_json::from_value::<ResponseBody>(hello).unwrap() {
+            ResponseBody::Hello { journal_id, .. } => {
+                assert_eq!(journal_id.as_deref(), Some("jrn_1"));
             }
             other => panic!("unexpected body: {other:?}"),
         }
