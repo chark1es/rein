@@ -979,12 +979,18 @@ export class SecureTransport implements Transport {
         this.pathLost(index, id, "host offline");
         return;
       }
-      // Anything else (backpressure, a rate limit) is informational: the
-      // session layer retransmits whatever the relay dropped.
       this.reportPathError(index, {
         kind: "relayError",
         message: event.error?.hint ?? event.error?.message ?? undefined,
       });
+      // The relay names a `conn_id` only when it refused this path's `open`
+      // (ADR-089: busy, conn_id in use, not allowed); it keeps no session, so
+      // fail the path now and let the engine re-dial it. Without one the error
+      // is informational (backpressure on a live session, a rate limit): the
+      // session layer retransmits whatever the relay dropped.
+      if (event.conn_id && event.conn_id === connId) {
+        this.pathLost(index, id, "relay refused the open");
+      }
       return;
     }
     if (event.type !== "frame" || !event.frame) return;

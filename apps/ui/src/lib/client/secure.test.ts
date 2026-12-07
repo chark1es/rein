@@ -874,6 +874,36 @@ describe("secure transport and the relay", () => {
     });
   }
 
+  it("fails the relay path at once when the relay refuses its open under its conn_id", async () => {
+    await withSockets(async () => {
+      start({
+        remote: remote(
+          [
+            { kind: "direct", endpoint: "ws://192.168.1.20:47810/secure" },
+            { kind: "relay", endpoint: "relay" },
+          ],
+          "test.open-refused",
+        ),
+        mintRelayUrl: async () => "wss://relay.invalid/relay",
+      });
+      await waitFor(() => FakeSocket.instances.length === 2);
+      const relay = FakeSocket.instances.find((socket) => socket.url.startsWith("wss:"));
+      relay?.accept();
+      const connId = (JSON.parse(String(relay?.sent[0])) as { conn_id: string }).conn_id;
+      relay?.onmessage?.({
+        data: JSON.stringify({
+          type: "error",
+          conn_id: connId,
+          error: { code: "relay_backpressure", message: "busy" },
+        }),
+      });
+      const core = cores[0] as FakeCore;
+      expect(core.calls.filter(([name]) => name === "path_closed")).toEqual([
+        ["path_closed", 1, "relay refused the open", expect.any(Number)],
+      ]);
+    });
+  });
+
   it("keeps a session through a non-fatal relay error such as backpressure", async () => {
     await withSockets(async () => {
       const { frames } = start({
