@@ -5314,49 +5314,72 @@ lock, so one slow phone on the relay stalled every turn that wanted to append. T
 an on-device cache before connecting and resumes from cache-seeded cursors against a bounded
 server replay with a snapshot fallback; this adopts that shape without changing rein's transport.
 
-**Decision.**
-- *Daemon identity.* `Hello` carries `journal_id`, a random id stored in the journal database the
-  first time it opens. It changes only with the database, which is also the only time sequence
-  numbers start over, so it is exactly the identity a saved cursor needs. The host id is not used
-  (it is the hostname) and neither is the address.
-- *Saved threads.* The UI saves, per daemon (`journal:<id>`, or `machine:<id>` for an older daemon
-  signed in to rein-connect; nothing for an older signed-out daemon), the thread list with the
-  global cursor it was saved at, and the logs of threads opened recently, in IndexedDB
-  (`rein-thread-cache`). Limits: 50 logs per daemon, 2 MB per log (newest turns kept, marked
-  trimmed), 1,000 summaries, 50 MB in all, 30 days, least recently used first. Pending sends and
-  in-flight approvals are not saved; no token or key is. A *target* (the active rein-connect
-  machine, `paired`, or `local`) only points at the daemon it last reached, so boot knows which
-  saved list to show; the `hello` that follows confirms it or the saved logs are dropped.
-- *Boot.* The saved list renders at once with `AppState.savedData` set (status copy reads it) and
-  `lastSyncAt` = when it was saved. The first subscribe waits up to 250 ms for the saved cursor
-  and uses it only when `hello.journal_id` matches. The daemon's own list replaces the saved one
-  as soon as it answers.
-- *Saved logs are never extended by live events.* A saved log may stop short of the cursor live
-  events continue from, so it is marked `cached` and folds nothing until its thread is opened
-  while connected; then it reads only the events after its `nextSeq` (the whole log when it was
-  trimmed, swapped in when complete).
-- *Replay.* The daemon takes a per-connection replay gate, reads the head under the append lock,
-  releases the lock and streams `(since, head]` in pages of 256. The connection's journal forwarder
-  waits on the gate, so live events still reach the wire after the replay. A client that sets
-  `Subscribe.accepts_snapshot` gets `Subscribed { snapshot_required: true }` and no history when
-  the gap is over 2,000 events or 8 MiB, or when its cursor is past the head (another journal);
-  it moves its cursor to the head and reloads its list and open threads. A client without the flag
-  is replayed in full, as before, and an older daemon never sends the flag.
-- *Forgetting.* Signing out (and so a revoked rein-connect device) clears every saved thread; a
-  complete machine list prunes machines no longer in the account; a daemon that refuses this
-  device (`unauthorized`/`forbidden`) takes its saved threads with it. A forget starts a new epoch,
-  so a save queued by the connection being torn down cannot write the old daemon back.
+**Decision.** Two rules hold everywhere.
+
+*Rule A: saved data is bound to a verified identity.*
+- `Hello` carries `journal_id`, a random id stored in the journal database the first time it
+  opens. It changes only with the database, which is also the only time sequence numbers start
+  over. Saved threads are keyed by it (`journal:<id>`; `machine:<id>` for an older daemon signed in
+  to rein-connect; nothing for an older signed-out daemon). The host id (a hostname) and the
+  address are never used.
+- Before any `hello`, the app shows a saved list only for an identity it already trusts: the
+  rein-connect machine in use (`machine:<id>`, whose key the transport pins) or a direct pairing's
+  pinned daemon key (`paired:<key>`, and only when no new pairing is waiting to replace the pin).
+  A daemon reached by address (this computer's, `?daemon=`, a debug URL) gets no saved view until
+  its `hello` names its journal.
+- Any identity change drops the whole in-memory view (threads, sequences, logs, queues, the saved
+  marker, `lastSyncAt`) and fences pending saves: a restart onto another target, a `hello` naming
+  another journal than the one on screen, a daemon that refuses the device. A save writes only a
+  list the live host sent on this connection, and only its own threads' logs.
+- Forgetting: sign-out and account deletion clear everything; leaving the active machine, and
+  forgetting or replacing a direct pairing, clear that target's daemon; a complete machine list
+  prunes machines no longer in the account. Every forget starts a new epoch, so a save queued by a
+  retired session is dropped.
+
+*Rule B: a transcript is only extended from a cursor the daemon confirmed on that journal.*
+- The first subscribe waits up to 250 ms for the saved cursor and uses it only when
+  `hello.journal_id` matches. `ReadyInfo.resumedFrom` is the cursor the daemon accepted and replayed
+  after. A saved log follows on from its `nextSeq` only when that is at or below `resumedFrom`;
+  otherwise (no confirmed cursor, a `machine:` host, a trimmed copy, `snapshot_required`, or a
+  daemon answering `get_thread` with `next_seq` below the cursor asked from) it is rebuilt from 0
+  and swapped in whole.
+- `snapshot_required` stops every open log from taking live events at once and rebuilds each from
+  0, so an event that lands between the answer and the reload cannot move a log past the gap.
+- A saved or stale log never folds live events. A loading log holds them (up to 2,000) and the load
+  merges them by sequence onto the pages it read: one the pages carried is skipped, a later one is
+  applied. Past 2,000 the log reads its gap again from its own cursor. A failed load leaves a log
+  that had held events marked stale, so it reads its gap before taking events again.
+
+*Saved copy.* IndexedDB (`rein-thread-cache`): 50 logs per daemon, 2 MB per log (newest turns
+kept, marked trimmed), lists of at most 1,000 summaries and 4 MB, 50 MB in all (least recently
+used logs first, then whole least recently used hosts), 30 days. Messages, plans, approval prompts,
+errors, subagent tasks and thread titles go through a redactor ported from `rein-memory`'s
+credential rules (`[redacted]` replaces the value); tool calls keep only name, status and summary,
+never input or output; sends in flight, in-flight approvals and guest messages are not saved.
+
+*Replay.* The daemon takes a per-connection replay gate, reads the head under the append lock,
+releases the lock and streams `(since, head]` in pages of 256. The journal forwarder keeps draining
+the broadcast while the gate is held, into a backlog of up to 4,096 items (past that the connection
+drops with a resume hint), and flushes it in order once the replay is queued. It skips any durable
+row at or below the sequence the connection already reached and only moves that cursor forward, so
+no row is sent twice. A client that sets `Subscribe.accepts_snapshot` gets
+`Subscribed { snapshot_required: true }` and no history when the gap is over 2,000 events or 8 MiB,
+or when its cursor is past the head; the size check counts at most one row past the cap. A client
+without the flag is replayed in full, and an older daemon never sends the flag.
 
 **Consequences.** A phone opens on its threads offline and a reconnect after hours costs one list
-plus a gap read per open thread, never an unbounded replay. Saved threads are readable on the
-device by anyone who can read the app's storage, the same exposure as the screen itself; the
-privacy policy says so. Saves happen at most every 5 s and when the app is put away, so the last
-few seconds before a crash may be missing; the reconnect reads them. The list is still reloaded
-on every connect (one request) rather than trusted from the replay, because a summary can change
-without a journal event.
+plus a gap read per open thread, never an unbounded replay. The desktop app and a browser on a
+daemon URL no longer show a saved list before the first `hello` (no trusted identity yet); they
+still read saved logs as threads open. A saved tool call shows only its summary until the thread
+catches up. Saved threads are readable on the device by anyone who can read the app's storage; the
+privacy policy says what is kept. Saves happen at most every 5 s and when the app is put away. The
+list is still reloaded on every connect (one request), because a summary can change without a
+journal event. A restored journal backup that keeps its id and has since grown past the saved
+cursor cannot be told apart from the original; that case is left to the daemon owner.
 
-Rejected: keying the cache by daemon URL (a relay and a LAN path reach the same daemon; a reused
-address can reach another); folding replayed events into saved logs (a log saved before the cursor
-would get a hole); holding the append lock while streaming with a smaller cap (any slow client still
-stalls appends); a server-side snapshot response carrying the threads (the existing list and
-`GetThread` paging already bound it).
+Rejected: keying the cache by daemon URL, or by a shared `local`/`paired` target (a relay and a
+LAN path reach the same daemon; a reused address or a re-pair can reach another); folding replayed
+or live events into saved logs (a log saved before the cursor would get a hole); trusting a saved
+cursor the daemon did not accept; holding the append lock while streaming with a smaller cap (any
+slow client still stalls appends); a server-side snapshot response carrying the threads (the
+existing list and `GetThread` paging already bound it).

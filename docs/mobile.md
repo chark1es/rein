@@ -31,11 +31,15 @@ setup screen in front of it:
   computer**. No socket is opened, and nothing calls it offline or an error.
 
 Home shows the threads this phone saved from that computer at once, before the connection is up
-and with no network at all, marked as saved (`AppState.savedData`) until the computer answers. Opening a saved thread shows
-its saved copy, then reads only what happened since when the computer answers. Saved threads are
-kept per computer (by its journal id, never its address), bounded to the 50 most recently opened
-threads, 2 MB each and 50 MB in all, and forgotten after 30 days, on sign-out and when the computer
-is removed (ADR-094).
+and with no network at all, marked as saved (`AppState.savedData`) until the computer answers.
+Saved threads are bound to the computer's identity: the rein-connect machine in use, or a direct
+pairing's pinned key, and then the daemon's journal id from its `hello`; a computer reached only by
+address shows nothing saved until it answers. Opening a saved thread shows its saved copy (tool
+calls as one-line summaries, credentials redacted), then reads only what happened since when the
+computer confirms where the copy left off, and reloads it whole otherwise. The copy is bounded to
+the 50 most recently opened threads per computer, 2 MB each and 50 MB in all, and forgotten after
+30 days, on sign-out or account deletion, and when the computer or pairing is removed or replaced
+(ADR-094).
 
 `apps/ui/src/lib/platform/phoneStart.ts` makes that decision from the boot configuration, and
 `apps/ui/src/lib/platform/mobile.ts` runs before React to consume deep links and load the secret
