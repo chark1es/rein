@@ -6391,7 +6391,9 @@ internals. Then:
   sends the top-level page to the relay's sandboxed `/demo/` and writes nothing. It first asks
   for `/demo/index.html` (a same-origin `HEAD`, allowed by `connect-src 'self'`); a relay that
   serves only `app/` answers 404, and the app stays put and says this relay doesn't host the
-  demo. A demo record an
+  demo. That check runs beside the app's normal start, never in place of it: the saved account
+  is still read and refreshed and its computers synced, so a signed-in person stays signed in
+  on a relay without `/demo/`. A demo record an
   earlier build left in the app's storage is removed at start-up, with its snapshot, without
   running it. Nothing else changes: storage isn't cleared and the snapshot isn't put back, since
   it is older than whatever the real app saved since. A restart

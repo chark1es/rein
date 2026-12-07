@@ -304,8 +304,8 @@ either: it drops a `?token=` or `?daemon=` link unread. To enable it:
 
 The app's demo switch (`demo.example.com` as the server, ADR-069) opens the website's sandboxed
 demo at `<relay URL>/demo/`, which only the website build (`apps/site`, the `site` image) has. The
-app asks for `/demo/index.html` first; on a relay that serves only `app/` it stays where it is and
-says this relay doesn't host the demo.
+app asks for `/demo/index.html` first; on a relay that serves only `app/` it stays where it is,
+signed in as before, and says this relay doesn't host the demo.
 
 Every response from the web directory carries a Content-Security-Policy and
 `X-Content-Type-Options: nosniff`, picked by the path the relay resolves (percent-decoded, `.` and

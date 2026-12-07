@@ -44,7 +44,12 @@ import {
 } from "@/lib/host-switch";
 import { i18n } from "@/lib/i18n";
 import { APP_REDIRECT, isAppProtocol } from "@/lib/legacy";
-import { hostedKeepsOwnRelay, hostedRelayUrl, otherRelayApp } from "@/lib/platform/hosted";
+import {
+  hostedKeepsOwnRelay,
+  hostedRelayUrl,
+  isHostedWeb,
+  otherRelayApp,
+} from "@/lib/platform/hosted";
 import { parsePairingUrl } from "@/lib/platform/pairingUrl";
 import { takeConnectPair, takeOidcCallback } from "@/lib/platform/pending";
 import {
@@ -645,20 +650,27 @@ export function initializeRemote(): void {
   }
   // A `?connect=demo.example.com` link is the demo switch too; never probe it.
   if (isDemoConnectUrl(config.connectUrl)) {
-    patch({ phase: "signed_out" });
+    if (!isHostedWeb()) {
+      patch({ phase: "signed_out" });
+      enterDemoMode(null);
+      return;
+    }
+    // The hosted app (ADR-098) sends the page to the relay's sandboxed
+    // `/demo/` once the relay says it has one, and the account boots below
+    // meanwhile: a relay without `/demo/` leaves the person signed in, with
+    // a toast. Boot is already marked done, so nothing here may return early.
     enterDemoMode(null);
-    return;
-  }
-
-  // A `?connect=` link to another relay, in the hosted app: that relay's own
-  // web app is the one that can sign in there (ADR-098). Anything that is not
-  // an http(s) relay is ignored. Boot is already marked done, so nothing here
-  // may stop the account from loading.
-  try {
-    const elsewhere = otherRelayApp(config.connectUrl);
-    if (elsewhere !== null) sayOtherRelayApp(elsewhere);
-  } catch {
-    // A link the app can't read changes nothing.
+  } else {
+    // A `?connect=` link to another relay, in the hosted app: that relay's own
+    // web app is the one that can sign in there (ADR-098). Anything that is
+    // not an http(s) relay is ignored. Boot is already marked done, so nothing
+    // here may stop the account from loading.
+    try {
+      const elsewhere = otherRelayApp(config.connectUrl);
+      if (elsewhere !== null) sayOtherRelayApp(elsewhere);
+    } catch {
+      // A link the app can't read changes nothing.
+    }
   }
 
   // The OIDC provider redirects to /auth/callback with a code; finish it before
