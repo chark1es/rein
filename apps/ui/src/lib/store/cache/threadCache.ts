@@ -32,6 +32,8 @@ export const CACHE_LIMITS = {
   totalBytes: 50 * 1024 * 1024,
   /** Thread summaries kept per host, most recently active first. */
   listThreads: 1_000,
+  /** The most one host's saved list may take; the least active summaries go first. */
+  listBytes: 4 * 1024 * 1024,
   /** A host or a log not saved or opened for this long is dropped. */
   maxAgeMs: 30 * 24 * 60 * 60 * 1000,
 } as const;
@@ -216,9 +218,8 @@ export function savedLogFrom(
   return { log: saved, bytes };
 }
 
-/** The newest `limit` summaries, by last activity. */
+/** The newest `limit` summaries, most recently active first. */
 function newestThreads(threads: ThreadSummary[], limit: number): ThreadSummary[] {
-  if (threads.length <= limit) return threads;
   return [...threads]
     .sort((left, right) => (right.last_activity ?? "").localeCompare(left.last_activity ?? ""))
     .slice(0, limit);
@@ -305,19 +306,7 @@ export class ThreadCache {
   /** Saves a host's thread list and cursor, and points `target` at it. */
   saveHost(target: string | null, snapshot: HostSnapshot): Promise<void> {
     return this.serial(async () => {
-      const threads = newestThreads(snapshot.threads, this.limits.listThreads).map(savedSummary);
-      const kept = new Set(threads.map((thread) => thread.thread_id));
-      const threadSeqs: Record<ThreadId, number> = {};
-      for (const [id, seq] of Object.entries(snapshot.threadSeqs)) {
-        if (kept.has(id)) threadSeqs[id] = seq;
-      }
-      const list: ListRow = {
-        key: snapshot.hostKey,
-        threads,
-        threadSeqs,
-        hosts: snapshot.hosts,
-        localHostId: snapshot.localHostId,
-      };
+      const list = this.listWithin(snapshot);
       const existing = await this.backend.get<HostRow>("hosts", snapshot.hostKey);
       const now = this.now();
       await this.backend.put("lists", list);
@@ -369,6 +358,41 @@ export class ThreadCache {
       await this.backend.put("hosts", { ...row, logs: entries } satisfies HostRow);
       await this.evict();
     });
+  }
+
+  /**
+   * The list as saved: the most recently active summaries, at most
+   * `listThreads` of them and within `listBytes`, with their sequences.
+   */
+  private listWithin(snapshot: HostSnapshot): ListRow {
+    let threads = newestThreads(snapshot.threads, this.limits.listThreads).map(savedSummary);
+    const build = (kept: ThreadSummary[]): ListRow => {
+      const ids = new Set(kept.map((thread) => thread.thread_id));
+      const threadSeqs: Record<ThreadId, number> = {};
+      for (const [id, seq] of Object.entries(snapshot.threadSeqs)) {
+        if (ids.has(id)) threadSeqs[id] = seq;
+      }
+      return {
+        key: snapshot.hostKey,
+        threads: kept,
+        threadSeqs,
+        hosts: snapshot.hosts,
+        localHostId: snapshot.localHostId,
+      };
+    };
+    let list = build(threads);
+    let bytes = jsonBytes(list);
+    while (bytes > this.limits.listBytes && threads.length > 0) {
+      // Shrink in proportion to the overshoot, at least one summary a pass.
+      const keep = Math.min(
+        threads.length - 1,
+        Math.floor((threads.length * this.limits.listBytes) / bytes),
+      );
+      threads = threads.slice(0, Math.max(0, keep));
+      list = build(threads);
+      bytes = jsonBytes(list);
+    }
+    return list;
   }
 
   /** Forgets one host and every target that points at it. */
@@ -500,5 +524,17 @@ export class ThreadCache {
       total -= candidate.entry.bytes;
     }
     for (const row of touched) await this.backend.put("hosts", row);
+    if (total <= this.limits.totalBytes) return;
+
+    // Lists alone are still over: whole hosts go, least recently used first.
+    // The most recently used one stays; its list is already within listBytes.
+    const hosts = [...live].sort((left, right) => left.usedAt - right.usedAt);
+    for (const row of hosts.slice(0, -1)) {
+      if (total <= this.limits.totalBytes) break;
+      const logBytes = Object.values(row.logs).reduce((sum, entry) => sum + entry.bytes, 0);
+      await this.dropHost(row);
+      await this.dropTargets((pointer) => pointer.hostKey === row.key);
+      total -= row.listBytes + logBytes;
+    }
   }
 }

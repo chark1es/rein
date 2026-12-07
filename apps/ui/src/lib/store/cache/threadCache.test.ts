@@ -259,6 +259,56 @@ describe("ThreadCache", () => {
     expect(await cache.loadLog("journal:jrn_a", "newest")).not.toBeNull();
   });
 
+  it("keeps a host's list within its byte budget, most recently active first", async () => {
+    const threads = Array.from({ length: 200 }, (_, index) =>
+      summary(
+        `t${index}`,
+        `2026-12-01T00:00:${String(index % 60).padStart(2, "0")}.${String(index).padStart(3, "0")}Z`,
+      ),
+    );
+    const one = jsonBytes(threads[0]);
+    const cache = new ThreadCache(memoryBackend(), Date.now, {
+      ...CACHE_LIMITS,
+      listBytes: one * 50,
+    });
+    await cache.saveHost("local", snapshot("journal:jrn_a", { threads, threadSeqs: {} }));
+    const saved = await cache.loadHost("journal:jrn_a");
+    const kept = saved?.threads ?? [];
+    expect(kept.length).toBeGreaterThan(0);
+    expect(kept.length).toBeLessThan(50);
+    expect(jsonBytes({ threads: kept })).toBeLessThanOrEqual(one * 50);
+    // What stays is the most recently active.
+    const newest = [...threads]
+      .sort((left, right) => right.last_activity.localeCompare(left.last_activity))
+      .slice(0, kept.length)
+      .map((thread) => thread.thread_id);
+    expect(kept.map((thread) => thread.thread_id)).toEqual(newest);
+  });
+
+  it("drops the least recently used hosts when lists alone pass the total budget", async () => {
+    const time = clock();
+    const list = snapshot("journal:jrn_a");
+    const listBytes = jsonBytes({
+      key: "journal:jrn_a",
+      threads: list.threads,
+      threadSeqs: list.threadSeqs,
+      hosts: [],
+      localHostId: "host_a",
+    });
+    const cache = new ThreadCache(memoryBackend(), time.now, {
+      ...CACHE_LIMITS,
+      totalBytes: listBytes * 2 + 10,
+    });
+    for (const name of ["a", "b", "c"]) {
+      time.advance(1_000);
+      await cache.saveHost(`machine:${name}`, snapshot(`journal:jrn_${name}`));
+    }
+    expect(await cache.loadHost("journal:jrn_a")).toBeNull();
+    expect(await cache.loadTarget("machine:a")).toBeNull();
+    expect(await cache.loadHost("journal:jrn_b")).not.toBeNull();
+    expect(await cache.loadHost("journal:jrn_c")).not.toBeNull();
+  });
+
   it("drops hosts and logs older than the age limit", async () => {
     const time = clock();
     const cache = new ThreadCache(memoryBackend(), time.now);
