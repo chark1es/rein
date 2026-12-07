@@ -195,7 +195,8 @@ const alone: RunOptions = { consented: false, confirmTurns: async () => false };
 
 beforeEach(() => {
   resetHostUpdatesForTests();
-  setLoopbackForTests(async () => null);
+  // This app's own machine is none of the fleet's, unless a test says so.
+  setLoopbackForTests(async () => ({ machineId: "m-here", version: "2.2.0" }));
   app.update = null;
   app.restarts = 0;
   app.order = [];
@@ -461,6 +462,36 @@ describe("updating machines", () => {
     expect(getHostUpdates().runs["m-orion"]).toEqual({ kind: "updated", version: "2.2.0" });
   });
 
+  it("updates no machine while this app's loopback daemon has not said which machine it is", async () => {
+    const orion = new FakeMachine("orion", "2.1.0");
+    const atlas = new FakeMachine("atlas", "2.1.0");
+    fleetOf(orion, atlas);
+    // atlas runs this app, but its daemon is still starting; the page's own
+    // handshake does not stand in for it.
+    let answer: { machineId: string; version: string } | null = null;
+    setLoopbackForTests(async () => answer);
+    app.daemonMachineId = "m-atlas";
+    await probeMachines(true);
+    downloaded("2.2.0");
+    const facts = fleet(remote.machines);
+    expect(facts.every((machine) => machine.thisAppUnknown && !machine.hostedByThisApp)).toBe(true);
+    expect(await updateMachine("m-atlas")).toBe("done");
+    expect(await updateAll()).toBe("done");
+    expect(opened.filter(([, purpose]) => purpose === "update")).toEqual([]);
+    expect(atlas.sent).toEqual([]);
+    expect(getHostUpdates().runs).toEqual({});
+
+    // Once it answers, the other machines are updated and atlas never is.
+    answer = { machineId: "m-atlas", version: "2.1.0" };
+    const all = updateAll();
+    await prepared(orion);
+    orion.emit({ stage: "ready_to_install", target_version: "2.2.0" });
+    await until(() => orion.commits().length === 1);
+    orion.restart("2.2.0");
+    expect(await all).toBe("done");
+    expect(opened.filter(([, purpose]) => purpose === "update")).toEqual([["m-orion", "update"]]);
+  });
+
   it("probes a machine when it comes online or changes connection, and keeps its version when it goes away", async () => {
     const orion = new FakeMachine("orion", "2.1.0");
     const vega = new FakeMachine("vega", "2.0.0");
@@ -468,7 +499,9 @@ describe("updating machines", () => {
     const vegaSummary = remote.machines[1] as MachineSummary;
     remote.machines[1] = { ...vegaSummary, online: false };
     await probeMachines();
-    expect(Object.keys(getHostUpdates().probes)).toEqual(["m-orion"]);
+    expect(Object.keys(getHostUpdates().probes).filter((id) => id !== "m-here")).toEqual([
+      "m-orion",
+    ]);
     const before = probeSignature(remote.machines);
     remote.machines[1] = { ...vegaSummary, online: true };
     expect(probeSignature(remote.machines)).not.toBe(before);

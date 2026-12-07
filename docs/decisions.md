@@ -5417,7 +5417,10 @@ Every update runs on a client of its own, the machine in use included, which fol
 through its restart and closes when the run ends: switching machines meanwhile neither stops it
 nor hands it another machine's handshake. This desktop app's own machine is the one its loopback
 daemon names (asked over the socket and token the shell gave the page, whatever machine is on
-screen); it is never a target from here, because its update is this app's update.
+screen); it is never a target from here, because its update is this app's update. Until that
+daemon has answered in this page, the desktop app updates no machine at all: every row says "not
+checked yet" and Update all has no targets, because any machine on the list might be its own. No
+id saved on an earlier launch, and no handshake over a saved remote, stands in for the answer.
 
 **Update all** (in the Machines heading and Settings → About) updates every other machine at once
 and this app's own downloaded update last, because it restarts the app. Consent is per machine:

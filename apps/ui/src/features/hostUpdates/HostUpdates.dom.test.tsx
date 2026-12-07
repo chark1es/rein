@@ -43,6 +43,7 @@ function machine(overrides: Partial<FleetMachine> = {}): FleetMachine {
     turnedOff: false,
     paired: true,
     hostedByThisApp: false,
+    thisAppUnknown: false,
     probe: { version: "2.1.0", selfUpdate: updatable },
     unreachable: false,
     running: false,
@@ -63,6 +64,12 @@ describe("HostVersionCell", () => {
     expect(screen.getByText("2.1.0")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Update rein on orion" }));
     expect(update).toHaveBeenCalledWith("m-orion");
+  });
+
+  it("offers no Update while this app does not know which machine is its own", () => {
+    render(<HostVersionCell machine={machine({ thisAppUnknown: true })} target="2.2.0" />);
+    expect(screen.getByText("Not checked yet")).toBeTruthy();
+    expect(screen.queryByRole("button")).toBeNull();
   });
 
   it("shows only the version of a current machine", () => {

@@ -31,6 +31,7 @@ function machine(overrides: Partial<FleetMachine> = {}): FleetMachine {
     turnedOff: false,
     paired: true,
     hostedByThisApp: false,
+    thisAppUnknown: false,
     probe: { version: "2.1.0", selfUpdate: updatable },
     unreachable: false,
     running: false,
@@ -83,10 +84,33 @@ describe("collectUpdateTargets", () => {
     expect(skipped).toEqual([]);
   });
 
+  it("updates nothing while this desktop app does not know which machine is its own", () => {
+    const unknown = { thisAppUnknown: true };
+    const { targets, skipped } = collectUpdateTargets(
+      [
+        machine(unknown),
+        machine({ ...unknown, machineId: "m-vega", name: "vega", probe: null }),
+        machine({
+          ...unknown,
+          machineId: "m-atlas",
+          name: "atlas",
+          probe: { version: "2.2.0", selfUpdate: updatable },
+        }),
+      ],
+      "2.2.0",
+    );
+    expect(targets).toEqual([]);
+    expect(skipped.map((entry) => [entry.machineId, entry.reason])).toEqual([
+      ["m-orion", "loading"],
+      ["m-vega", "loading"],
+    ]);
+  });
+
   it("names why a machine behind the target is skipped, like T3 Code", () => {
     const cases: Array<[Partial<FleetMachine>, string]> = [
       [{ turnedOff: true }, "turnedOff"],
       [{ online: false }, "offline"],
+      [{ thisAppUnknown: true }, "loading"],
       [{ paired: false }, "noPermission"],
       [{ unreachable: true }, "offline"],
       [{ running: true }, "alreadyUpdating"],

@@ -127,8 +127,6 @@ export function useHostUpdates<T>(selector: (value: HostUpdatesState) => T): T {
 // Which machine is this app's own
 // ---------------------------------------------------------------------------
 
-const LOCAL_MACHINE_KEY = "rein.update.thisMachine";
-
 /** What this app's loopback daemon said in its `hello`. */
 export type LoopbackHello = { machineId: string | null; version: string };
 
@@ -168,34 +166,32 @@ async function askLoopback(): Promise<LoopbackHello | null> {
 let loopback: () => Promise<LoopbackHello | null> = askLoopback;
 let asking: Promise<string | null> | null = null;
 
-function storedLocalMachine(): string | null {
-  try {
-    return window.localStorage.getItem(LOCAL_MACHINE_KEY);
-  } catch {
-    return null;
-  }
-}
-
 /**
- * The machine whose daemon this desktop app started, so far as known now:
- * what its loopback daemon said, or what it said on an earlier launch.
- * `null` on the phone and the web.
+ * The machine whose daemon this desktop app started, as its loopback daemon
+ * said in this page. `null` while it has not answered, and on the phone and
+ * the web. Nothing else stands in for it: an id saved on an earlier launch
+ * or a handshake over a saved remote may name another machine.
  */
 export function thisAppsMachine(): string | null {
   if (shellKind() !== "desktop") return null;
   if (state.localMachine) return state.localMachine;
-  // The page's own client is the loopback one: its handshake says it.
-  if (remoteUsesFixtures() || !readBootConfig().secure) {
-    const own = getAppState().daemonMachineId;
-    if (own) return own;
-  }
-  return storedLocalMachine();
+  // The mock's own handshake is the loopback one.
+  if (remoteUsesFixtures()) return getAppState().daemonMachineId ?? null;
+  return null;
+}
+
+/**
+ * This desktop app has not yet learnt which machine is its own. Until it
+ * does, any machine on the list may be it, so none is updated from here.
+ */
+export function thisAppUnknown(): boolean {
+  return shellKind() === "desktop" && thisAppsMachine() === null;
 }
 
 /**
  * Asks this app's loopback daemon which machine it is, once per page, and
- * keeps its version as that machine's probe. Resolves with
- * [`thisAppsMachine`] afterwards.
+ * keeps its version as that machine's probe. Asks again on the next call
+ * while it has not answered. Resolves with [`thisAppsMachine`] afterwards.
  */
 export function resolveThisAppsMachine(): Promise<string | null> {
   if (shellKind() !== "desktop" || remoteUsesFixtures()) return Promise.resolve(thisAppsMachine());
@@ -204,11 +200,6 @@ export function resolveThisAppsMachine(): Promise<string | null> {
     .catch(() => null)
     .then((hello) => {
       if (hello?.machineId) {
-        try {
-          window.localStorage.setItem(LOCAL_MACHINE_KEY, hello.machineId);
-        } catch {
-          // Only a convenience for the next launch.
-        }
         patch({
           localMachine: hello.machineId,
           probes: {
@@ -253,6 +244,7 @@ function probeFor(machineId: string, active: string | null): Probe | null {
 export function fleet(machines: ReadonlyArray<MachineSummary>): FleetMachine[] {
   const active = getRemoteState().activeMachineId;
   const local = thisAppsMachine();
+  const unknown = thisAppUnknown();
   return machines.map((machine) => ({
     machineId: machine.id,
     name: machine.name,
@@ -260,6 +252,7 @@ export function fleet(machines: ReadonlyArray<MachineSummary>): FleetMachine[] {
     turnedOff: !machineEnabled(machine),
     paired: machine.id === active || machineVerified(getRemoteState(), machine.id) !== "no",
     hostedByThisApp: local !== null && machine.id === local,
+    thisAppUnknown: unknown,
     probe: probeFor(machine.id, active),
     unreachable: state.unreachable[machine.id] === true,
     running: runActive(state.runs[machine.id]),
@@ -647,6 +640,8 @@ type Opened = { target: UpdateTarget; session: HostSession; running: number | nu
  */
 export async function updateMachines(targets: ReadonlyArray<UpdateTarget>): Promise<BatchOutcome> {
   const local = await resolveThisAppsMachine();
+  // Until this app knows its own machine, any target may be it.
+  if (thisAppUnknown()) return "done";
   // This app's own machine updates with the app, never from here.
   const fresh = targets.filter(
     (target) => target.machineId !== local && !runActive(state.runs[target.machineId]),

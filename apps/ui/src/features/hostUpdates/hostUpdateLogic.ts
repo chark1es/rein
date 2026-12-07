@@ -91,6 +91,12 @@ export type FleetMachine = {
   paired: boolean;
   /** This app's own machine: its update is this app's update. */
   hostedByThisApp: boolean;
+  /**
+   * This desktop app's daemon has not said in this page which machine it
+   * is, so any machine may be its own: none is updated from here until it
+   * does.
+   */
+  thisAppUnknown: boolean;
   /** What its daemon said in `hello`; `null` until a probe answered. */
   probe: { version: string; selfUpdate: SelfUpdate | null } | null;
   /** A probe was tried and could not connect. */
@@ -161,6 +167,7 @@ export function skipReason(machine: FleetMachine, target: string): SkipReason | 
   if (machine.turnedOff) return "turnedOff";
   if (machine.running) return "alreadyUpdating";
   if (!machine.online) return "offline";
+  if (machine.thisAppUnknown) return "loading";
   if (!machine.paired) return "noPermission";
   if (machine.unreachable) return "offline";
   const probe = machine.probe;
