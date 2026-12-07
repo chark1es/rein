@@ -289,20 +289,37 @@ REIN_CONNECT_WEB_DIR=/srv/rein/web
 
 The web app (ADR-098) is the desktop app in a browser tab at `<relay URL>/app/`. It signs in
 to the relay that serves it with the same OIDC flow as the apps and lists the account's
-computers; a tap connects one through the relay. To enable it:
+computers; a tap connects one through the relay. It signs in only to that relay: it has no
+relay chooser, and a link for another relay tells the person to open that relay's own `/app/`.
+Each relay that should offer the web app serves its own. It can't use a `reind pair --direct`
+link that offers only a `ws://` address, which a page on `https:` may not open; computers
+reach it through rein-connect. To enable it:
 
 1. Serve it as above (the `site` image below already includes it at `/app/`).
 2. Register `<relay URL>/app/auth/callback` with the identity provider, once for
    `REIN_CONNECT_PUBLIC_BASE_URL` and once for each alias people open it on. The relay accepts
    those redirects without a `redirect_uris` entry; listing them there too is harmless.
 
-Every response under `/app/` carries a strict Content-Security-Policy (scripts only from the
-relay, `'wasm-unsafe-eval'` for the transport, `connect-src 'self' https: wss:`,
-`frame-ancestors 'none'`), `Referrer-Policy: no-referrer` and `X-Content-Type-Options: nosniff`.
-`/app/preview-frame.html`, which renders HTML previews, gets the preview's own policy inside a
-CSP sandbox instead. If a reverse proxy adds its own CSP to these paths, it must not be looser,
-and it must keep `'wasm-unsafe-eval'`. Another static host can serve `app/` too, but then it
-must send those headers itself, and it must be the relay's own origin for the redirect above.
+Every response from the web directory carries a Content-Security-Policy and
+`X-Content-Type-Options: nosniff`, picked by the path the relay resolves (percent-decoded, `.` and
+empty segments dropped, case ignored, so no spelling of a path escapes its policy):
+
+- `/app/`: scripts only from the relay, `'wasm-unsafe-eval'` for the transport,
+  `connect-src 'self' wss:`, `frame-ancestors 'none'`, plus `Referrer-Policy: no-referrer`.
+  `/app/preview-frame.html`, which renders HTML previews, gets the preview's own policy inside a
+  CSP sandbox instead.
+- `/demo/`: a CSP sandbox without `allow-same-origin`, so the demo runs on an opaque origin and
+  can't reach the web app's storage, plus `Access-Control-Allow-Origin: *` for its own files and
+  a policy like the app's.
+- Everything else (the website, its 404 page, any other file you put there):
+  `script-src 'self'`, `object-src 'none'`, `base-uri 'self'`, `frame-ancestors 'none'`,
+  `connect-src 'self' https://api.github.com`. Pages with inline scripts need them moved into
+  files.
+
+If a reverse proxy adds its own CSP to these paths, it must not be looser, it must keep
+`'wasm-unsafe-eval'` for `/app/`, and it must keep the sandbox on `/demo/`. Another static host
+can serve `app/` too, but then it must send those headers itself, and it must be the relay's own
+origin for the redirect above.
 
 A path with no file gets the `index.html` of its nearest directory below the root that has
 one, so an app built for a sub-path can route by path. Other paths get the root `index.html`

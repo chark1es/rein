@@ -6360,9 +6360,6 @@ browser target existed (`shellKind() === "web"`, the wasm transport, ADR-041's I
 store) but nothing deployed it, and it assumed a daemon on loopback. Now a relay that serves a web
 directory with `app/` in it is also a web app: `https://rein.spwnd.dev/app/` in production.
 
-(ADR-097 is left to the same-account auto-link work this branch is stacked on, which was still in
-progress when this was written.)
-
 **The build.** `apps/web` builds `apps/ui` with `--base /app/` and `VITE_REIN_WEB_HOSTED=1`, never
 with `VITE_REIN_MOCK`. It adds a web app manifest (`start_url`, `scope` and `id` `/app/`, the
 brand icons, `standalone`), light and dark `theme-color` and `<meta name="referrer"
@@ -6376,20 +6373,38 @@ The relay's nearest-`index.html` fallback (ADR-071) already serves `/app/t/<id>`
 **What "hosted" means in the app** (`lib/platform/hosted.ts`): the build flag and no Tauri
 internals. Then:
 
-- The relay is `window.location.origin`. The sign-in form still offers another relay, as the
-  desktop's does; `?connect=` still works.
+- **One relay.** The relay is `window.location.origin`, and it is the only one the app signs in
+  to. The other relay's allowlist and its identity provider list only that relay's own callback,
+  so a sign-in started from here could never finish. The sign-in form and Add a computer show the
+  relay without a chooser, `setConnectUrl` refuses another one, and a `?connect=` link or a
+  pairing link for another relay says to open that relay's own `/app/` instead
+  (`otherRelayApp`). The desktop and phone keep the relay chooser.
 - There is no local daemon, as on the phone (`hasLocalDaemon()`). With no computer picked the app
   parks on **No computer connected** instead of dialing `127.0.0.1`, which the CSP and mixed
   content rules would refuse anyway. That state says to install rein on a computer and sign in with
   this account, links to the website's downloads (`/#download`), and keeps **Add a computer** for a
-  code (ADR-083). With ADR-096's amendment for same-account devices, a signed-in browser lists the
-  account's computers and a tap connects one.
+  code (ADR-083). With ADR-097, a signed-in browser lists the account's computers and a tap
+  connects one.
+- **No direct pairing a page can't open.** A stock `reind pair --direct` link is a bare host and
+  port, which the transport dials as `ws://`. From `https:` that is mixed content, blocked before
+  it dials, and a direct pairing has no relay to fall back on. The one gate for direct links
+  (`readDirectLink`) refuses a `ws://` endpoint to a host other than loopback there, before any
+  state changes (the stored pairing and the computer in use stay as they were), and says to sign
+  that computer in to rein-connect instead. `wss://`, loopback and a hosted page on plain `http:`
+  still go through. The hosted app never shows `reind pair --direct`.
+- **Copy that speaks to a browser.** Add a computer offers no scanning, calls the device "this
+  browser", and its empty list says computers signed in to this account appear by themselves,
+  with a link to the downloads, instead of `reind login`.
 
 **Sign-in under a base.** The router already honoured Vite's `BASE_URL`. The redirect URI is now
-`<origin><base>/auth/callback`, the callback route matches only under the base, the post-callback
-`replaceState` goes to the base root, and `returnTo` must be a path inside the base
-(`safeReturnTo`): never another origin, `//host`, a backslash path, the callback itself or another
-build on the same origin such as `/demo/`. A build at `/` is unchanged.
+`<origin><base>/auth/callback` and the callback route matches only under the base. `returnTo` is
+parsed with `new URL(value, location.origin)` (`safeReturnTo`): it must be the same origin, its
+normalised path must sit inside the base and must not be the callback, so `/app/../demo/`,
+`/app/%2e%2e/demo/`, `//host` and backslash paths land on the base root. A successful callback
+always `location.replace()`s the return path, the base root included, because the router read the
+callback path at boot; a failed one stays on the page to keep its error and tells the router the
+address changed. Copy link builds `<origin><base>/t/<id>` (`threadUrl`). A build at `/` is
+unchanged.
 
 **The relay accepts the hosted callback.** The relay accepts `<relay URL>/app/auth/callback` as a
 redirect, compared exactly against its public URL and each alias, and only while its web directory
@@ -6399,33 +6414,74 @@ on; prod's OrbitID client gets `https://rein.spwnd.dev/app/auth/callback`. Rejec
 `redirect_uris` entry per domain (easy to forget, and the relay already knows its own URLs); any
 pattern or prefix match.
 
-**One origin, two builds.** `/demo/` (mock daemon) and `/app/` (real credentials) share an origin,
-so they share `localStorage`, `sessionStorage`, IndexedDB and `BroadcastChannel`. Renaming keys
-module by module would miss the next one, so storage is namespaced in one place, before any other
-module runs (`lib/platform/storageBoot.ts`, the first import in `main.tsx`; a test keeps it first):
-a build under a base wraps `window.localStorage`/`sessionStorage` so every key is prefixed with the
-base (`/app/rein.theme`) and `length`, `key()` and `clear()` see only its own keys, forwards other
+**One origin, two builds: the boundary.** `/demo/` (the real app on mock data) and `/app/` (real
+credentials) share an origin, and a browser grants `localStorage`, `sessionStorage`, IndexedDB,
+cookies and `BroadcastChannel` by origin. Wrapping those APIs inside each page can't stop another
+page on the origin from reaching the real ones, so the boundary is structural:
+
+- The relay serves every `/demo/` response with `Content-Security-Policy: sandbox allow-scripts
+  allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads` and no
+  `allow-same-origin`. The demo document runs on an opaque origin (`self.origin` is `"null"`),
+  framed by the landing page or opened on its own, and the browser refuses it this origin's
+  storage. Its own module scripts, fonts and wasm are then cross-origin fetches, so `/demo/`
+  responses carry `Access-Control-Allow-Origin: *` (public files, no credentials).
+- On an opaque origin every storage access throws a SecurityError, so the boot shim
+  (`lib/platform/storageBoot.ts`, the first import in `main.tsx`; a test keeps it first) makes the
+  stores memory-backed for that document: in-memory `localStorage` and `sessionStorage`, no
+  `indexedDB` (the secret store and the thread cache already run without it), and a
+  `BroadcastChannel` that reaches only the same document. Elsewhere, a storage area whose access
+  throws gets a memory one too.
+- Both builds run only their own scripts (policies below), and so does the website.
+
+The storage namespaces stay, for what they are: a guard against collisions, not a boundary. A
+build under a base prefixes every `localStorage`/`sessionStorage` key with the base
+(`/app/rein.theme`), sees only its own keys in `length`, `key()` and `clear()`, forwards other
 tabs' `storage` events with the prefix removed and drops other builds', suffixes IndexedDB names
 (`rein-secrets@/app/`) and filters `indexedDB.databases()`, and prefixes `BroadcastChannel` names.
 A build at `/` (desktop, phone, `vite dev`) installs nothing, so nobody's existing data moves. The
 app sets no cookies and registers no service worker; anything that adds one must scope it to the
-base. The demo's snapshot-and-restore (ADR-069) now sees only `/demo/` keys.
+base.
 
 **Browser hardening.** XSS on `/app/` is device compromise: the page holds the device's Noise
-identity and its rein-connect session. The relay sends, for every response under `/app`:
+identity and its rein-connect session. Every response from the web directory carries a
+Content-Security-Policy and `X-Content-Type-Options: nosniff`, chosen by the area the path reaches
+(`web::area`). The area comes from the path the file service resolves: percent-decoded, empty and
+`.` segments dropped, ASCII case ignored (a case-insensitive file system serves `/APP/` from
+`app/`), so `/%61pp/`, `//app/`, `/./app/`, `/app%2Findex.html` and `/app/preview-frame%2Ehtml`
+all get their area's policy; erring towards the app or the demo is safe, since their policies are
+stricter than the site's. The app's policy, with `Referrer-Policy: no-referrer`:
 
 ```
 default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline';
 img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data:;
-connect-src 'self' https: wss:; frame-src 'self'; worker-src 'self'; manifest-src 'self';
+connect-src 'self' wss:; frame-src 'self'; worker-src 'self'; manifest-src 'self';
 object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'
 ```
 
-plus `Referrer-Policy: no-referrer` and `X-Content-Type-Options: nosniff`. Inline styles stay
-allowed because xterm, CodeMirror and the toaster insert `<style>`; scripts never are.
-`connect-src` keeps `https:`/`wss:` because the sign-in form may name another relay and a computer
-may advertise `wss://` direct paths; `ws:` is useless from an `https:` page. Images match the
-desktop shell's policy. `/` and `/demo/` keep their headers.
+Inline styles stay allowed because xterm, CodeMirror and the toaster insert `<style>`; scripts
+never are. The app talks only to the relay that served it, so `connect-src` is `'self'`, plus
+`wss:` for the relay socket connect mints and `wss://` direct paths a computer advertises (`ws:`
+is useless from an `https:` page). Images match the desktop shell's policy.
+
+The demo's policy is the sandbox above plus the app's, with `connect-src 'self'` (it talks to
+nothing) and `frame-ancestors 'self'` (the landing page frames it). The website's (`/`,
+`/privacy/`, `/terms/`, the 404 page, its images) is `script-src 'self'`, `object-src 'none'`,
+`base-uri 'self'`, `form-action 'self'`, `frame-ancestors 'none'`, `frame-src 'self'` for the
+demo and `connect-src 'self' https://api.github.com` for the latest release; its theme boot
+script moved out of an inline `<script>` into `theme-boot.js` for it. A self-hoster's own files
+in the web directory get the website's policy too.
+
+Every other HTML response on the relay's origin:
+
+| Path | What it is | Policy |
+| --- | --- | --- |
+| `/guest/{machine}/{token}` | Connect's fixed guest page (ADR-044) | Hash-based CSP for its one script and style, `nosniff`, `no-referrer`, `no-store` |
+| `/guest/{machine}/{token}/state`, `/messages`, `/blob/{id}` | A daemon's answers, proxied | `sandbox; default-src 'none'` whatever the daemon says; types allow-listed; PDFs and opaque files as `attachment` |
+| `/v1/auth/{provider}/callback` | The OIDC callback | A redirect with no body to the stored `redirect_uri` |
+| `/v1/...`, `/healthz`, `/readyz` | The API | JSON or plain text, never HTML; API misses are a plain 404 even with a web directory |
+| `/relay` | The relay socket | A WebSocket upgrade |
+
+The relay serves no device-code verification page (the identity provider does) and no other HTML.
 
 A `srcdoc` frame inherits its parent's CSP, so HTML previews would lose their scripts on `/app/`.
 The packaged shells serve previews from their own `rein-preview` origin; the hosted app has
@@ -6437,30 +6493,61 @@ panel answers only that frame's window with the same prepared document it would 
 `srcdoc` (`rein:preview-document`). The loader writes it over itself, and `document.open()` drops
 its listener. The link bridge, its token and the ready timeout are unchanged.
 
+**Shortcuts.** Only the hosted build changes them; builds at `/` (`vite dev`, a daemon-served
+page) stand in for the desktop and keep its bindings. The binding table was audited against
+Chrome, Edge, Firefox and Safari on Windows, Linux and macOS (`mod` is Ctrl, or ⌘ on macOS), in
+two groups:
+
+- **The page can't have them** (`BROWSER_RESERVED`): the chords Chrome reserves (new window
+  `mod+n`, new tab `mod+t`, close tab and window `mod+w`/`mod+shift+w`, reopen tab
+  `mod+shift+t`, incognito `mod+shift+n`, next and previous tab `mod+tab`,
+  `mod+pageup/pagedown`, quit `mod+q`/`mod+shift+q`) and Firefox's and Safari's equivalents
+  (private window `mod+shift+p`), tab selection `mod+1`…`mod+9`, devtools (`mod+shift+i/j/c`, ⌘⌥I/J/C, the Browser Toolbox ⌘⌥⇧I), and
+  macOS's own hide `mod+h`, minimize `mod+m`, window cycling ⌘\` and ⌘⇧\`, screenshots ⌘⇧3/4/5
+  and Spotlight. Plus, because people rely on the browser's action (`BROWSER_CONFLICTS`): the
+  address bar `mod+l`, reload `mod+r`/`mod+shift+r`/Ctrl+F5, find `mod+f`/`mod+g`/`mod+shift+g`,
+  zoom, history `mod+y`, downloads `mod+j`/⌘⌥L, view source `mod+u`/⌘⌥U, the bookmark managers
+  Ctrl+Shift+O and ⌘⌥B, the bookmarks bar `mod+shift+b`, clearing browsing data, and macOS tab
+  switching ⌘⇧[ ] and ⌘⌥← →. None is a hosted default, and Settings refuses them there.
+- **The page may cancel them** (`BROWSER_PREVENTABLE`): search `mod+k`/`mod+e`, print `mod+p`,
+  save, open, bookmark, Firefox's bookmarks sidebar `mod+b`, macOS preferences `mod+,`, stop
+  `mod+.`, Back and Forward ⌘[ ⌘], tab search `mod+shift+a`, bookmark all tabs `mod+shift+d`,
+  history sidebar `mod+shift+h`, Safari's sidebar ⌘⇧L, profiles `mod+shift+m`, screenshots
+  `mod+shift+s`, read aloud `mod+shift+u`. The hosted app cancels these whenever they reach one of
+  its commands, even when the command has nothing to do then, so the browser's action never runs
+  instead.
+
+Eight commands move in the hosted app: New thread `mod+shift+alt+n`, Pull requests
+`mod+shift+alt+p`, Issues `mod+shift+alt+x`, Reply `mod+'`, Attach `mod+shift+'`, Subagents
+`mod+\`, Terminal `mod+shift+.` and the right panel `mod+shift+alt+b`. Each collides with nothing in
+either group or the rest of the table. They avoid two-key Ctrl+Alt+letter chords, which AltGr
+layouts on Windows type lower-case letters with (Polish ń and ś), and the US-labelled
+punctuation keys are matched by position, like the desktop's `mod+/` and `mod+[`. T3 Code's web
+build keeps `mod+shift+o`, `mod+j` and `mod+u`; rein moves off them because of the conflicts above.
+Every display (palette, menus, Settings → Shortcuts, `aria-keyshortcuts`) reads `bindingFor`, so
+it shows the moved chord. Only Chromium was run here; the Firefox and Safari entries come from
+their published shortcut lists.
+
 **What the browser can't do, and what it does instead:**
 
 - Hidden, never shown disabled: tray, autostart, Quit, the desktop's own updater, "this computer"
-  (its daemon, network access, signing it in, **Use this machine**), QR scanning (no scanner
-  plugin; same-account computers need none, and a computer on another relay takes a link or
-  code), phone push (needs a service worker; system notifications work while the tab is open).
+  (its daemon, network access, signing it in, **Use this machine**), the relay chooser, QR
+  scanning (no scanner plugin; same-account computers need none), phone push (needs a service
+  worker; system notifications work while the tab is open).
 - Browser equivalents: attachments through the file input, drag-drop and paste, which were
   already browser code; system notifications through the Web Notifications API behind the same
   switches, with permission asked when one is turned on; an unread count in the tab title
   (`(3) rein`); links and PRs open in a new tab with `noopener,noreferrer`.
-- Shortcuts the browser keeps for itself (`BROWSER_RESERVED`: new and closed windows and tabs,
-  quit, Firefox's private window `mod+shift+p`, devtools `mod+shift+i/j/c`, macOS hide and
-  minimize) are never a browser tab's default. New thread moves to `mod+shift+o` (T3 Code's web
-  binding), Pull requests to `mod+shift+g`, Issues to `mod+shift+x`. Every display (palette, menus,
-  Settings → Shortcuts, `aria-keyshortcuts`) reads `bindingFor`, so it shows the browser chord.
-  Settings refuses a reserved chord in a browser. The shells keep their bindings.
 - Everything that runs through the daemon (threads, composer, terminal, IDE and files, diffs,
   source control, PRs and issues, usage, memory, skills, schedules, MCP, settings, host switching,
   updating other machines) is the same code on the same protocol.
 
 The landing page links **Open in browser** beside the platform list and as a row in the downloads.
 
-Rejected: a separate web origin (`app.rein.spwnd.dev`) for isolation (another domain, certificate
-and OIDC client for what a namespace and a CSP already give); a CSP `<meta>` in the build (cannot
-carry `frame-ancestors`, and the relay already knows the path); a service worker for offline
-(nothing safe to cache); a camera QR decoder (a new dependency for a flow same-account computers no
-longer need).
+Rejected: a separate web origin (`app.rein.spwnd.dev`) for the app (the user asked for `/app/`,
+and the demo's CSP sandbox gives it an opaque origin, which is the same storage boundary without
+another domain, certificate and OIDC client); per-page storage wrappers as the boundary (another
+page on the origin reaches the real APIs); a CSP `<meta>` in the build (cannot carry
+`frame-ancestors` or `sandbox`, and the relay already knows the path); a service worker for
+offline (nothing safe to cache); a camera QR decoder (a new dependency for a flow same-account
+computers no longer need).

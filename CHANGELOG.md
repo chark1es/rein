@@ -11,15 +11,21 @@ All notable changes to rein are recorded here. The format follows
   sign in with your rein-connect account and your computers are listed; tap one to use it, with
   the desktop's layout, threads, terminal, files, diffs, source control, usage, memory, skills, MCP
   and settings. It can be installed like T3 Code's web app. Things a browser has no use for (tray,
-  autostart, Quit, the app updater, "this computer") are hidden, and with no computer it points at
-  the downloads. Notifications use the browser's, the tab title counts unread threads, and the
-  shortcuts a browser keeps for itself move: New thread is `Ctrl/⌘+Shift+O`, Pull requests
-  `Ctrl/⌘+Shift+G`, Issues `Ctrl/⌘+Shift+X`. The website links **Open in browser** beside the
-  downloads. Self-hosters: put `apps/web`'s build at `app/` in `REIN_CONNECT_WEB_DIR` and register
-  `<relay URL>/app/auth/callback` with the identity provider; the relay accepts it on its own URLs
-  and sends a strict Content-Security-Policy for `/app/` (ADR-098).
-- The website's demo at `/demo/` and the web app at `/app/` keep their browser storage apart, so
-  the demo can never read or clear the web app's sign-in, keys or settings (ADR-098).
+  autostart, Quit, the app updater, "this computer", the relay chooser) are hidden, and with no
+  computer it points at the downloads. It signs in only to the relay that serves it; a link for
+  another relay says to open that relay's own `/app/`. Notifications use the browser's, the tab
+  title counts unread threads, and shortcuts that a browser keeps or uses for itself move: New
+  thread is `Ctrl/⌘+Alt/⌥+Shift+N`, Pull requests `Ctrl/⌘+Alt/⌥+Shift+P`, Issues
+  `Ctrl/⌘+Alt/⌥+Shift+X`, Reply `Ctrl/⌘+'`, Attach `Ctrl/⌘+Shift+'`, Subagents `Ctrl/⌘+\`,
+  Terminal `Ctrl/⌘+Shift+.` and the right panel `Ctrl/⌘+Alt/⌥+Shift+B`. The website links
+  **Open in browser** beside the downloads. Self-hosters: put `apps/web`'s build at `app/` in
+  `REIN_CONNECT_WEB_DIR` and register `<relay URL>/app/auth/callback` with the identity
+  provider; the relay accepts it on its own URLs (ADR-098).
+- The relay sends a Content-Security-Policy with everything it serves from its web directory:
+  a strict one for `/app/`, a sandbox for the website's demo at `/demo/`, so it runs on an opaque
+  origin and can't reach the web app's sign-in, keys or settings, and `script-src 'self'` for the
+  website. The policy follows the path the relay resolves, so an encoded spelling such as
+  `/%61pp/` gets it too (ADR-098).
 
 - **Signing in on the desktop also makes this computer reachable.** Your phone could not reach a
   computer whose desktop app was signed in: the app signed in only itself, and the computer needed
