@@ -13,6 +13,7 @@ import {
   setSecret,
 } from "@/lib/platform/secrets";
 
+import { forgetSavedTarget } from "@/lib/store/cache/instance";
 import { type ClientErrorSource, clientProto, clientSource, ReinRequestError } from "./errors";
 import type { Transport, TransportContext, TransportFactory, TransportHandlers } from "./types";
 import { loadTransportWasm } from "./wasm";
@@ -183,12 +184,37 @@ export function hasStoredSecurity(): boolean {
 }
 
 /**
+ * The public key of the direct daemon this device pinned, when no new pairing
+ * is waiting to replace it: the identity saved threads for a direct pairing
+ * are kept under (ADR-094). Null while a pairing is pending or there is none.
+ */
+export function pinnedDaemonKey(): string | null {
+  if (peekSecret(PENDING_KEY) !== null || peekSecret(PAIRING_URI_KEY) !== null) return null;
+  return storedPinKey();
+}
+
+/** The pinned daemon key as stored, pending pairing or not. */
+function storedPinKey(): string | null {
+  const raw = peekSecret(PIN_KEY);
+  if (!raw) return null;
+  try {
+    const pin = JSON.parse(raw) as Partial<PairingPin>;
+    return typeof pin.daemonPublic === "string" && pin.daemonPublic ? pin.daemonPublic : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Forgets the direct daemon this device paired with: its pinned key, a
  * pairing still waiting for its first handshake, the resume token and the
  * pairing URI. Boot then stops choosing Noise for it. The device's own
  * identity key stays, so a later pairing reuses it.
  */
 export async function forgetDirectPairing(): Promise<void> {
+  // What was saved from that daemon goes with it (ADR-094).
+  const pinned = storedPinKey();
+  if (pinned !== null) await forgetSavedTarget(`paired:${pinned}`);
   for (const key of [PIN_KEY, PENDING_KEY, SESSION_KEY, PAIRING_URI_KEY]) {
     await deleteSecret(key);
   }

@@ -50,6 +50,30 @@ export async function forgetSavedThreads(): Promise<void> {
 }
 
 /**
+ * Stops every save that began before now: a connection whose identity was
+ * just replaced or forgotten must not write what it showed back.
+ */
+export function fenceSavedThreads(): void {
+  epoch += 1;
+}
+
+/**
+ * Forgets what one target (`machine:<id>`, `paired:<daemon key>`) last
+ * reached, and that daemon's saved threads, when the person removes or
+ * replaces it.
+ */
+export async function forgetSavedTarget(target: string): Promise<void> {
+  epoch += 1;
+  const cache = savedThreads();
+  if (!cache) return;
+  try {
+    await cache.clearTarget(target);
+  } catch {
+    // Storage that refuses the delete refused the writes too.
+  }
+}
+
+/**
  * Forgets saved threads of rein-connect machines no longer in the account,
  * after a complete machine list: a removed computer takes its threads with it.
  */

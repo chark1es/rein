@@ -1,15 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ClientRequest, ResponseBody, ThreadSummary } from "@/gen";
-import type { CursorSeed, ReadyInfo } from "@/lib/client/types";
+import type { ClientRequest, Event, ResponseBody, ThreadSummary } from "@/gen";
+import type { CursorSeed, EventEnvelope, ReadyInfo } from "@/lib/client/types";
 
 import { memoryBackend } from "./cache/backend";
-import { ThreadCache } from "./cache/threadCache";
+import { CACHE_LIMITS, ThreadCache } from "./cache/threadCache";
 import { createThreadLog, type StreamTurn, type ThreadLog } from "./projection";
 
 /**
  * Boot from saved threads and catch up after a gap (ADR-094), against a fake
  * client: what the app shows before the daemon answers, what it asks for once
- * it does, and what it writes back.
+ * it does, and what it writes back. Two rules run through it: saved data is
+ * bound to an identity the device trusts (rule A), and a transcript only
+ * follows on from a cursor the daemon confirmed on the same journal (rule B).
  */
 
 const fake = vi.hoisted(() => {
@@ -25,6 +27,9 @@ const fake = vi.hoisted(() => {
   });
   const seeds: Array<Promise<unknown>> = [];
   const cursor = { journalId: "jrn_a" as string | null, seq: 0 };
+  const config = { remote: true, secure: false, mock: false };
+  const active: { current: { machineId: string } | null } = { current: { machineId: "m_1" } };
+  const pinned: { current: string | null } = { current: null };
   const client = {
     request,
     onStatus: (listener: (snapshot: unknown) => void) => {
@@ -41,12 +46,22 @@ const fake = vi.hoisted(() => {
     seedCursor: (seed: Promise<unknown>) => seeds.push(seed),
     cursor: () => ({ ...cursor }),
   };
-  return { handlers, answers, request, seeds, cursor, client };
+  return { handlers, answers, request, seeds, cursor, config, active, pinned, client };
 });
 
 vi.mock("@/lib/client/config", () => ({
   createClientFromEnv: () => fake.client,
-  readBootConfig: () => ({ remote: false, secure: false, mock: false }),
+  readBootConfig: () => ({ ...fake.config }),
+}));
+
+vi.mock("@/features/remote/active", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/features/remote/active")>()),
+  readActiveRemote: () => fake.active.current,
+}));
+
+vi.mock("@/lib/client/secure", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/client/secure")>()),
+  pinnedDaemonKey: () => fake.pinned.current,
 }));
 
 type AppStore = typeof import("./appStore");
@@ -76,6 +91,15 @@ function savedLog(turns: StreamTurn[], nextSeq: number): ThreadLog {
   return { ...createThreadLog(), turns, nextSeq, loaded: true };
 }
 
+function started(threadId: string, turnId: string): Event {
+  return {
+    type: "turn_started",
+    thread_id: threadId,
+    turn_id: turnId,
+    started_at: "2026-12-02T00:00:00.000Z",
+  } as Event;
+}
+
 function ready(overrides: Partial<ReadyInfo> = {}): ReadyInfo {
   return {
     reconnected: false,
@@ -88,6 +112,8 @@ function ready(overrides: Partial<ReadyInfo> = {}): ReadyInfo {
     daemonMachineId: null,
     journalId: "jrn_a",
     snapshotRequired: false,
+    // The daemon accepted the saved cursor (40) and replayed after it.
+    resumedFrom: 40,
     ...overrides,
   };
 }
@@ -116,19 +142,36 @@ async function flush(): Promise<void> {
   for (let index = 0; index < 30; index += 1) await Promise.resolve();
 }
 
-/** A cache holding one saved host (`local` → journal jrn_a) and a log for t1. */
-async function savedCache(): Promise<ThreadCache> {
-  const cache = new ThreadCache(memoryBackend());
-  await cache.saveHost("local", {
-    hostKey: "journal:jrn_a",
-    journalId: "jrn_a",
-    machineId: null,
-    cursor: 40,
-    threads: [summary("t1", "Saved one"), summary("t2", "Saved two")],
-    threadSeqs: { t1: 38, t2: 40 },
-    hosts: [],
-    localHostId: "host_a",
-  });
+/** A page of `get_thread` for `threadId` carrying `events`. */
+function page(
+  threadId: string,
+  events: Array<{ seq: number; event: Event }>,
+  nextSeq: number,
+): ResponseBody {
+  return {
+    type: "thread",
+    summary: summary(threadId, "Live one"),
+    events,
+    next_seq: nextSeq,
+    more: false,
+  } as ResponseBody;
+}
+
+const SAVED_HOST = {
+  hostKey: "journal:jrn_a",
+  journalId: "jrn_a",
+  machineId: "m_1",
+  cursor: 40,
+  threads: [summary("t1", "Saved one"), summary("t2", "Saved two")],
+  threadSeqs: { t1: 38, t2: 40 },
+  hosts: [],
+  localHostId: "host_a",
+};
+
+/** A cache where `target` points at journal jrn_a, with a saved log for t1. */
+async function savedCache(target = "machine:m_1", limits = CACHE_LIMITS): Promise<ThreadCache> {
+  const cache = new ThreadCache(memoryBackend(), Date.now, limits);
+  await cache.saveHost(target, SAVED_HOST);
   await cache.saveLogs("journal:jrn_a", [{ threadId: "t1", log: savedLog([turn("u1")], 38) }]);
   return cache;
 }
@@ -147,37 +190,30 @@ async function boot(cache: ThreadCache, route?: string): Promise<AppStore> {
   return app;
 }
 
+/** Delivers one live journal event the way the event queue applies it. */
+function live(app: AppStore, envelope: EventEnvelope): void {
+  app.store.setState(app.applyEvent(app.getState(), envelope));
+}
+
 beforeEach(() => {
   vi.resetModules();
   fake.request.mockClear();
   fake.answers.clear();
   fake.seeds.length = 0;
   fake.handlers.ready = null;
+  fake.handlers.status = null;
   fake.cursor.journalId = "jrn_a";
   fake.cursor.seq = 0;
+  fake.config.remote = true;
+  fake.config.secure = false;
+  fake.active.current = { machineId: "m_1" };
+  fake.pinned.current = null;
   fake.answers.set("list_threads", () => ({
     type: "threads",
     threads: [summary("t1", "Live one"), summary("t3", "Live three")],
   }));
-  fake.answers.set(
-    "get_thread",
-    (body): ResponseBody => ({
-      type: "thread",
-      summary: summary(String(body.thread_id), "Live one"),
-      events: [
-        {
-          seq: 41,
-          event: {
-            type: "turn_started",
-            thread_id: String(body.thread_id),
-            turn_id: "u2",
-            started_at: "2026-12-02T00:00:00.000Z",
-          },
-        },
-      ],
-      next_seq: 41,
-      more: false,
-    }),
+  fake.answers.set("get_thread", (body) =>
+    page(String(body.thread_id), [{ seq: 41, event: started(String(body.thread_id), "u2") }], 41),
   );
 });
 
@@ -197,13 +233,11 @@ describe("boot from saved threads", () => {
     expect(state.loadingThreads).toBe(false);
     expect(state.savedData).toMatchObject({ hostKey: "journal:jrn_a" });
     expect(state.lastSyncAt).toBe(state.savedData?.savedAt);
-    // Nothing was asked of a daemon yet.
     expect(fake.request).not.toHaveBeenCalled();
   });
 
   it("hands the first subscribe the cursor the list was saved at", async () => {
     await boot(await savedCache());
-    expect(fake.seeds).toHaveLength(1);
     await expect(fake.seeds[0] as Promise<CursorSeed | null>).resolves.toEqual({
       journalId: "jrn_a",
       seq: 40,
@@ -219,15 +253,59 @@ describe("boot from saved threads", () => {
 
   it("shows the open thread's saved log at once, even offline", async () => {
     const app = await boot(await savedCache(), "t1");
-    const log = app.getState().logs.t1;
-    expect(log?.turns.map((kept) => kept.id)).toEqual(["u1"]);
-    expect(log).toMatchObject({ loaded: true, cached: true, nextSeq: 38 });
+    expect(app.getState().logs.t1).toMatchObject({
+      loaded: true,
+      cached: true,
+      saved: true,
+      nextSeq: 38,
+    });
     expect(sent("get_thread")).toEqual([]);
+  });
+
+  it("shows nothing saved for a daemon reached by address, which has no identity yet", async () => {
+    // Saved data exists, but `local`, a `?daemon=` URL or a debug address
+    // could be any computer: nothing is shown until its hello names it.
+    fake.config.remote = false;
+    fake.active.current = null;
+    const app = await boot(await savedCache());
+    expect(app.getState().savedData).toBeNull();
+    expect(app.getState().threads).toEqual({});
+    await expect(fake.seeds[0]).resolves.toBeNull();
+  });
+
+  it("binds a direct pairing's saved threads to its pinned daemon key", async () => {
+    fake.config.remote = false;
+    fake.config.secure = true;
+    fake.active.current = null;
+    fake.pinned.current = "key_a";
+    const shown = await boot(await savedCache("paired:key_a"));
+    expect(shown.getState().savedData).toMatchObject({ hostKey: "journal:jrn_a" });
+
+    // Re-paired to another computer: its key is not the saved one.
+    vi.resetModules();
+    fake.pinned.current = "key_b";
+    const other = await boot(await savedCache("paired:key_a"));
+    expect(other.getState().savedData).toBeNull();
+    expect(other.getState().threads).toEqual({});
+  });
+
+  it("drops the saved view when the person switches to another computer", async () => {
+    const app = await boot(await savedCache(), "t1");
+    expect(app.getState().savedData).not.toBeNull();
+    fake.active.current = { machineId: "m_2" };
+    app.restartConnection();
+    await flush();
+
+    const state = app.getState();
+    expect(state.savedData).toBeNull();
+    expect(state.threads).toEqual({});
+    expect(state.logs).toEqual({});
+    expect(state.lastSyncAt).toBeNull();
   });
 });
 
 describe("catching up once connected", () => {
-  it("replaces the saved list and reads only the open thread's gap", async () => {
+  it("replaces the saved list and reads only the gap after a confirmed cursor", async () => {
     const app = await boot(await savedCache(), "t1");
     connect(ready());
     await flush();
@@ -243,36 +321,47 @@ describe("catching up once connected", () => {
     ]);
     const log = state.logs.t1;
     expect(log?.cached).toBeUndefined();
+    expect(log?.saved).toBeUndefined();
     expect(log?.nextSeq).toBe(41);
     expect(log?.turns.map((kept) => kept.id)).toEqual(["u1", "u2"]);
   });
 
+  it("rebuilds a saved log whole when the daemon confirmed no cursor", async () => {
+    const app = await boot(await savedCache(), "t1");
+    // The subscribe went live without the saved cursor (it came too late).
+    connect(ready({ resumedFrom: null }));
+    await flush();
+    expect(sent("get_thread")).toEqual([
+      expect.objectContaining({ thread_id: "t1", since_seq: 0 }),
+    ]);
+    expect(app.getState().logs.t1?.turns.map((kept) => kept.id)).toEqual(["u2"]);
+  });
+
+  it("rebuilds a saved log whole on a daemon known only by its machine", async () => {
+    const cache = new ThreadCache(memoryBackend());
+    await cache.saveHost("machine:m_1", { ...SAVED_HOST, hostKey: "machine:m_1", journalId: null });
+    await cache.saveLogs("machine:m_1", [{ threadId: "t1", log: savedLog([turn("u1")], 38) }]);
+    const app = await boot(cache, "t1");
+    expect(app.getState().logs.t1?.saved).toBe(true);
+
+    // An older daemon: no journal, so a wiped one cannot be told apart.
+    connect(ready({ journalId: null, daemonMachineId: "m_1", resumedFrom: null }));
+    await flush();
+    expect(sent("get_thread")).toEqual([
+      expect.objectContaining({ thread_id: "t1", since_seq: 0 }),
+    ]);
+  });
+
   it("reloads a trimmed saved log whole instead of extending it", async () => {
-    // Two turns, a budget that keeps one.
     const big = { ...turn("old"), items: [{ text: "x".repeat(3_000) }] } as unknown as StreamTurn;
     const recent = {
       ...turn("new"),
       items: [{ text: "y".repeat(3_000) }],
     } as unknown as StreamTurn;
-    const trimmed = new ThreadCache(memoryBackend(), Date.now, {
-      logsPerHost: 50,
-      logBytes: 4_000,
-      totalBytes: 50 * 1024 * 1024,
-      listThreads: 1_000,
-      maxAgeMs: 30 * 24 * 60 * 60 * 1000,
-    });
-    await trimmed.saveHost("local", {
-      hostKey: "journal:jrn_a",
-      journalId: "jrn_a",
-      machineId: null,
-      cursor: 40,
-      threads: [summary("t1")],
-      threadSeqs: {},
-      hosts: [],
-      localHostId: "host_a",
-    });
-    await trimmed.saveLogs("journal:jrn_a", [{ threadId: "t1", log: savedLog([big, recent], 30) }]);
-    const app = await boot(trimmed, "t1");
+    const cache = new ThreadCache(memoryBackend(), Date.now, { ...CACHE_LIMITS, logBytes: 4_000 });
+    await cache.saveHost("machine:m_1", SAVED_HOST);
+    await cache.saveLogs("journal:jrn_a", [{ threadId: "t1", log: savedLog([big, recent], 30) }]);
+    const app = await boot(cache, "t1");
     expect(app.getState().logs.t1).toMatchObject({ cached: true, truncated: true });
 
     connect(ready());
@@ -280,56 +369,101 @@ describe("catching up once connected", () => {
     expect(sent("get_thread")).toEqual([
       expect.objectContaining({ thread_id: "t1", since_seq: 0 }),
     ]);
-    // The reload built the log from the daemon's events alone.
     expect(app.getState().logs.t1?.turns.map((kept) => kept.id)).toEqual(["u2"]);
     expect(app.getState().logs.t1?.truncated).toBeUndefined();
   });
 
-  it("drops saved logs that belong to another daemon", async () => {
+  it("drops everything shown from another daemon when the hello names a different journal", async () => {
     const app = await boot(await savedCache(), "t1");
-    expect(app.getState().logs.t1?.cached).toBe(true);
+    fake.answers.set("list_threads", () => new Promise(() => undefined));
     connect(ready({ journalId: "jrn_other" }));
     await flush();
 
-    // The saved log was never caught up from a cursor of another journal.
-    expect(sent("get_thread")).toEqual([
-      expect.objectContaining({ thread_id: "t1", since_seq: 0 }),
-    ]);
-    expect(app.getState().logs.t1?.turns.map((kept) => kept.id)).toEqual(["u2"]);
+    // Before the other daemon's list arrives, nothing of the saved one stays.
+    const state = app.getState();
+    expect(state.savedData).toBeNull();
+    expect(state.threads).toEqual({});
+    expect(state.threadSeqs).toEqual({});
+    expect(state.lastSyncAt).toBeNull();
+    expect(state.logs.t1?.saved).toBeUndefined();
   });
 
-  it("reloads every open thread when the daemon skipped the gap", async () => {
+  it("rebuilds every open log when the daemon skipped the gap, whatever arrived since", async () => {
     const app = await boot(new ThreadCache(memoryBackend()));
     connect(ready());
     await flush();
-    app.store.setState({
-      ...app.getState(),
-      logs: { t1: savedLog([turn("u1")], 38) },
-    });
+    app.store.setState({ ...app.getState(), logs: { t1: savedLog([turn("u1")], 38) } });
     fake.request.mockClear();
+    let answerList: ((value: unknown) => void) | null = null;
+    fake.answers.set("list_threads", () => new Promise((resolve) => (answerList = resolve)));
 
-    // The daemon came back on the same journal but answered snapshot_required.
-    connect(ready({ snapshotRequired: true }));
+    // Reconnected; the gap after 38 was too long and was not replayed.
+    connect(ready({ reconnected: true, snapshotRequired: true, resumedFrom: null }));
+    // A live event above the head reaches the open thread before the list.
+    live(app, { seq: 5_001, event: started("t1", "u9") });
+    expect(app.getState().logs.t1?.nextSeq).toBe(38);
+
+    (answerList as ((value: unknown) => void) | null)?.({
+      type: "threads",
+      threads: [summary("t1")],
+    });
     await flush();
-    expect(sent("list_threads")).toHaveLength(1);
+    // Rebuilt from 0, never "since 5001": no hole between 38 and the head.
     expect(sent("get_thread")).toEqual([
-      expect.objectContaining({ thread_id: "t1", since_seq: 38 }),
+      expect.objectContaining({ thread_id: "t1", since_seq: 0 }),
     ]);
   });
 
-  it("does not fold live events into a saved log it has not caught up", async () => {
+  it("rebuilds a log whole when the daemon answers behind the cursor it was read to", async () => {
+    const app = await boot(await savedCache(), "t1");
+    fake.answers.set("get_thread", (body) =>
+      Number(body.since_seq) > 0
+        ? page("t1", [], 5)
+        : page("t1", [{ seq: 3, event: started("t1", "r1") }], 3),
+    );
+    connect(ready());
+    await flush();
+    expect(sent("get_thread").map((request) => request.since_seq)).toEqual([38, 0]);
+    expect(app.getState().logs.t1?.turns.map((kept) => kept.id)).toEqual(["r1"]);
+  });
+
+  it("merges a live event that arrives during the load instead of losing it", async () => {
+    const app = await boot(new ThreadCache(memoryBackend()));
+    connect(ready());
+    await flush();
+    app.store.setState({ ...app.getState(), logs: { t1: savedLog([turn("u1")], 38) } });
+    fake.answers.set("get_thread", () => {
+      // Delivered after the daemon read the page, before its answer arrives:
+      // one the page already has (41) and one it does not (42).
+      live(app, { seq: 41, event: started("t1", "u2") });
+      live(app, { seq: 42, event: started("t1", "u3") });
+      return page("t1", [{ seq: 41, event: started("t1", "u2") }], 41);
+    });
+    await app.loadThread("t1", 38);
+
+    const log = app.getState().logs.t1;
+    expect(log?.turns.map((kept) => kept.id)).toEqual(["u1", "u2", "u3"]);
+    expect(log?.nextSeq).toBe(42);
+    expect(log?.held).toBeUndefined();
+  });
+
+  it("never folds a live event into a saved log it has not caught up", async () => {
     const app = await boot(await savedCache(), "t1");
     const before = app.getState().logs.t1;
-    const next = app.applyEvent(app.getState(), {
-      seq: 45,
-      event: {
-        type: "turn_started",
-        thread_id: "t1",
-        turn_id: "u9",
-        started_at: "2026-12-02T00:00:00.000Z",
-      },
+    live(app, { seq: 45, event: started("t1", "u9") });
+    expect(app.getState().logs.t1).toBe(before);
+  });
+
+  it("drops a saved thread the daemon no longer has", async () => {
+    const app = await boot(await savedCache(), "t1");
+    // The store's own module graph (reset per test) owns the error class.
+    const { ReinRequestError } = await import("@/lib/client/errors");
+    fake.answers.set("get_thread", () => {
+      throw new ReinRequestError({ code: "not_found", message: "gone", hint: null });
     });
-    expect(next.logs.t1).toBe(before);
+    connect(ready());
+    await flush();
+    expect(app.getState().logs.t1?.saved).toBeUndefined();
   });
 });
 
@@ -352,7 +486,7 @@ describe("saving a live view", () => {
 
     await vi.advanceTimersByTimeAsync(5_000);
     await flush();
-    const saved = await cache.loadTarget("local");
+    const saved = await cache.loadTarget("machine:m_1");
     expect(saved?.cursor).toBe(52);
     expect(saved?.threads.map((thread) => thread.title)).toEqual(["Live one", "Live three"]);
     expect((await cache.loadLog("journal:jrn_a", "t1"))?.nextSeq).toBe(52);
@@ -367,7 +501,37 @@ describe("saving a live view", () => {
     await flush();
     await vi.advanceTimersByTimeAsync(5_000);
     await flush();
-    expect(await cache.loadTarget("local")).toBeNull();
+    expect(await cache.loadTarget("machine:m_1")).toBeNull();
+  });
+
+  it("never writes one journal's rows under another before the new list arrives", async () => {
+    vi.useFakeTimers();
+    const cache = new ThreadCache(memoryBackend());
+    const app = await boot(cache);
+    connect(ready());
+    await flush();
+    app.store.setState({ ...app.getState(), logs: { t1: savedLog([turn("u1")], 38) } });
+
+    // The same connection now reaches another journal, whose list is slow.
+    let answerList: ((value: unknown) => void) | null = null;
+    fake.answers.set("list_threads", () => new Promise((resolve) => (answerList = resolve)));
+    fake.cursor.journalId = "jrn_b";
+    connect(ready({ reconnected: true, journalId: "jrn_b", resumedFrom: null }));
+    await flush();
+    await vi.advanceTimersByTimeAsync(5_000);
+    await flush();
+    expect(await cache.loadHost("journal:jrn_b")).toBeNull();
+
+    (answerList as ((value: unknown) => void) | null)?.({
+      type: "threads",
+      threads: [summary("b1", "Other one")],
+    });
+    await flush();
+    await vi.advanceTimersByTimeAsync(5_000);
+    await flush();
+    const saved = await cache.loadHost("journal:jrn_b");
+    expect(saved?.threads.map((thread) => thread.thread_id)).toEqual(["b1"]);
+    expect(await cache.loadLog("journal:jrn_b", "t1")).toBeNull();
   });
 
   it("never writes back what it showed after the saved threads were forgotten", async () => {
@@ -380,7 +544,7 @@ describe("saving a live view", () => {
     await forgetSavedThreads();
     await vi.advanceTimersByTimeAsync(5_000);
     await flush();
-    expect(await cache.loadTarget("local")).toBeNull();
+    expect(await cache.loadTarget("machine:m_1")).toBeNull();
   });
 
   it("forgets a daemon that refused this device", async () => {
@@ -399,7 +563,7 @@ describe("saving a live view", () => {
     await flush();
     expect(app.getState().savedData).toBeNull();
     expect(app.getState().threads).toEqual({});
-    expect(await cache.loadTarget("local")).toBeNull();
+    expect(await cache.loadTarget("machine:m_1")).toBeNull();
     expect(await cache.loadHost("journal:jrn_a")).toBeNull();
   });
 });

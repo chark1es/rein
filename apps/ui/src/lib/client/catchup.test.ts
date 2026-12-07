@@ -119,18 +119,24 @@ describe("saved cursor", () => {
     expect(daemon.subscribes[0]).toMatchObject({ since_seq: 40, accepts_snapshot: true });
     // The gap arrives as history, not news.
     expect(events).toEqual([expect.objectContaining({ seq: 45, replayed: true })]);
-    expect(ready[0]).toMatchObject({ journalId: "jrn_a", snapshotRequired: false });
+    // The daemon accepted the saved cursor: transcripts may follow on from it.
+    expect(ready[0]).toMatchObject({
+      journalId: "jrn_a",
+      snapshotRequired: false,
+      resumedFrom: 40,
+    });
     expect(client.cursor()).toEqual({ journalId: "jrn_a", seq: 50 });
   });
 
   it("starts at the live edge when the saved cursor is from another journal", async () => {
     const daemon = new Daemon("jrn_b", () => replayed(7));
-    const { client } = boot([daemon]);
+    const { client, ready } = boot([daemon]);
     client.seedCursor(Promise.resolve<CursorSeed>({ journalId: "jrn_a", seq: 40 }));
     client.start();
     await settle();
 
     expect(daemon.subscribes[0]).toMatchObject({ since_seq: null });
+    expect(ready[0]?.resumedFrom).toBeNull();
   });
 
   it("never seeds a daemon that reports no journal", async () => {
@@ -176,6 +182,8 @@ describe("snapshot required", () => {
     await settle();
 
     expect(ready[0]?.snapshotRequired).toBe(true);
+    // A skipped gap confirms no cursor.
+    expect(ready[0]?.resumedFrom).toBeNull();
     expect(events).toEqual([]);
     expect(client.cursor().seq).toBe(5_000);
 
@@ -192,19 +200,29 @@ describe("snapshot required", () => {
       (socket) => socket.emit(90),
     );
     const second = new Daemon("jrn_b", () => replayed(3));
-    const { client, events, ready } = boot([first, second]);
-    client.start();
-    await settle();
-    expect(client.cursor().seq).toBe(90);
+    vi.useFakeTimers();
+    try {
+      const { client, events, ready } = boot([first, second]);
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(client.cursor().seq).toBe(90);
 
-    first.drop();
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    await settle();
+      first.drop();
+      // The reconnect backoff is 1 ms in this harness.
+      await vi.advanceTimersByTimeAsync(20);
 
-    // A new journal's sequences start over: no resume past its head.
-    expect(second.subscribes[0]).toMatchObject({ since_seq: null });
-    expect(ready[1]).toMatchObject({ journalId: "jrn_b", snapshotRequired: true });
-    second.emit(4);
-    expect(events.at(-1)).toMatchObject({ seq: 4 });
+      // A new journal's sequences start over: no resume past its head, and no
+      // cursor of the old one is offered as confirmed.
+      expect(second.subscribes[0]).toMatchObject({ since_seq: null });
+      expect(ready[1]).toMatchObject({
+        journalId: "jrn_b",
+        snapshotRequired: true,
+        resumedFrom: null,
+      });
+      second.emit(4);
+      expect(events.at(-1)).toMatchObject({ seq: 4 });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

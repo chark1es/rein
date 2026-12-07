@@ -78,6 +78,13 @@ export type ReadyInfo = {
    * open thread must be reloaded rather than caught up from events.
    */
   snapshotRequired: boolean;
+  /**
+   * The cursor this socket's subscribe resumed from, which the daemon
+   * accepted on `journalId` and replayed after; null when it started at the
+   * live edge, skipped the gap or did not answer. A transcript is only
+   * extended from a cursor at or below this one (ADR-094).
+   */
+  resumedFrom: number | null;
 };
 
 /**

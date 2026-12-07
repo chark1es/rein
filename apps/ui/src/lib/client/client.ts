@@ -1068,6 +1068,9 @@ export class ReinClient {
       }
       if (journalId !== null) this.journalId = journalId;
       this.snapshotRequired = false;
+      // The cursor the daemon accepted and replayed from on this socket; null
+      // for a live-edge start, a refused or timed-out subscribe, or a skip.
+      let resumedFrom: number | null = null;
       this.attempt = 0;
       this.stopPing();
       this.setSnapshot({
@@ -1109,6 +1112,8 @@ export class ReinClient {
         );
         if (answer.type === "subscribed" && answer.snapshot_required) {
           this.snapshotRequired = true;
+        } else if (answer.type === "subscribed" && resumeFrom > 0) {
+          resumedFrom = resumeFrom;
         }
       } catch {
         // The request timed out, but its answer may still arrive. Keep the
@@ -1134,6 +1139,7 @@ export class ReinClient {
         daemonMachineId: hello.daemon_machine_id ?? null,
         journalId,
         snapshotRequired: this.snapshotRequired || journalChanged,
+        resumedFrom: journalChanged ? null : resumedFrom,
       };
       for (const listener of this.readyListeners) listener(ready);
     } catch (error) {
