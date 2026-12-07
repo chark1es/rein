@@ -218,10 +218,20 @@ pub struct Config {
     /// Trust `X-Forwarded-For` for rate limiting. Enable only behind a proxy
     /// that overwrites the header.
     pub trust_forwarded_for: bool,
-    /// Maximum relay frame payload accepted from a peer.
+    /// Maximum relay frame payload accepted from a peer
+    /// (`REIN_CONNECT_RELAY_MAX_FRAME_BYTES`). The WebSocket refuses a
+    /// message larger than this payload's JSON encoding, and the relay refuses
+    /// a decoded payload above it.
     pub relay_max_frame_bytes: usize,
-    /// Per-connection relay queue depth (backpressure).
+    /// How many events one relay socket may have queued
+    /// (`REIN_CONNECT_RELAY_QUEUE_DEPTH`).
     pub relay_queue_depth: usize,
+    /// How many bytes of routed data one relay socket may have queued but not
+    /// yet written (`REIN_CONNECT_RELAY_QUEUE_BYTES`, ADR-089). A session data
+    /// frame that does not fit is dropped at once, never answered with a
+    /// session-ending error; the Noise session layer retransmits it. Only a
+    /// guest exchange's own request task may wait for room, and it then fails.
+    pub relay_queue_bytes: usize,
     /// Firebase service-account JSON, inline or a path to a file
     /// (`REIN_CONNECT_FCM_SERVICE_ACCOUNT`). Missing disables push without
     /// pretending to send.
@@ -295,7 +305,8 @@ impl Default for Config {
             allow_insecure: false,
             trust_forwarded_for: false,
             relay_max_frame_bytes: 8 * 1024 * 1024,
-            relay_queue_depth: 64,
+            relay_queue_depth: 1024,
+            relay_queue_bytes: 4 * 1024 * 1024,
             fcm_service_account: None,
             fcm_token_url: "https://oauth2.googleapis.com/token".to_string(),
             fcm_url: "https://fcm.googleapis.com".to_string(),
@@ -348,6 +359,9 @@ impl fmt::Debug for Config {
             .field("apns_topic", &self.apns_topic)
             .field("apns_topics", &self.apns_topics)
             .field("apns_url", &self.apns_url)
+            .field("relay_max_frame_bytes", &self.relay_max_frame_bytes)
+            .field("relay_queue_depth", &self.relay_queue_depth)
+            .field("relay_queue_bytes", &self.relay_queue_bytes)
             .field("guest_answer_timeout_secs", &self.guest_answer_timeout_secs)
             .field("retention_sweep_secs", &self.retention_sweep_secs)
             .field("audit_retention_days", &self.audit_retention_days)
@@ -557,6 +571,15 @@ impl Config {
         if let Some(value) = env("REIN_CONNECT_GUEST_ANSWER_TIMEOUT_SECS") {
             self.guest_answer_timeout_secs =
                 parse_u64("REIN_CONNECT_GUEST_ANSWER_TIMEOUT_SECS", &value)?;
+        }
+        if let Some(value) = env("REIN_CONNECT_RELAY_MAX_FRAME_BYTES") {
+            self.relay_max_frame_bytes = parse_usize("REIN_CONNECT_RELAY_MAX_FRAME_BYTES", &value)?;
+        }
+        if let Some(value) = env("REIN_CONNECT_RELAY_QUEUE_DEPTH") {
+            self.relay_queue_depth = parse_usize("REIN_CONNECT_RELAY_QUEUE_DEPTH", &value)?;
+        }
+        if let Some(value) = env("REIN_CONNECT_RELAY_QUEUE_BYTES") {
+            self.relay_queue_bytes = parse_usize("REIN_CONNECT_RELAY_QUEUE_BYTES", &value)?;
         }
         if let Some(value) = env("REIN_CONNECT_RETENTION_SWEEP_SECS") {
             self.retention_sweep_secs = parse_u64("REIN_CONNECT_RETENTION_SWEEP_SECS", &value)?;
@@ -826,6 +849,16 @@ fn parse_i64(name: &str, value: &str) -> Result<i64> {
         .map_err(|_| AppError::config("invalid_number", format!("{name} is not a number"), None))
 }
 
+fn parse_usize(name: &str, value: &str) -> Result<usize> {
+    value.parse().map_err(|_| {
+        AppError::config(
+            "invalid_number",
+            format!("{name} is not a non-negative integer"),
+            None,
+        )
+    })
+}
+
 fn parse_u64(name: &str, value: &str) -> Result<u64> {
     value.parse().map_err(|_| {
         AppError::config(
@@ -897,6 +930,30 @@ mod tests {
         assert_eq!(config.retention_sweep_secs, 0);
         assert_eq!(config.audit_retention_days, 90);
         assert_eq!(config.usage_retention_days, 400);
+    }
+
+    #[test]
+    fn relay_queue_and_frame_limits_come_from_the_environment() {
+        let defaults = Config::default();
+        assert_eq!(defaults.relay_queue_bytes, 4 * 1024 * 1024);
+        assert_eq!(defaults.relay_queue_depth, 1024);
+        // SAFETY: this is the only test that touches these variables.
+        unsafe {
+            std::env::set_var("REIN_CONNECT_RELAY_QUEUE_BYTES", "131072");
+            std::env::set_var("REIN_CONNECT_RELAY_QUEUE_DEPTH", "32");
+            std::env::set_var("REIN_CONNECT_RELAY_MAX_FRAME_BYTES", "65536");
+        }
+        let mut config = base();
+        let applied = config.apply_env();
+        unsafe {
+            std::env::remove_var("REIN_CONNECT_RELAY_QUEUE_BYTES");
+            std::env::remove_var("REIN_CONNECT_RELAY_QUEUE_DEPTH");
+            std::env::remove_var("REIN_CONNECT_RELAY_MAX_FRAME_BYTES");
+        }
+        applied.expect("apply env");
+        assert_eq!(config.relay_queue_bytes, 131_072);
+        assert_eq!(config.relay_queue_depth, 32);
+        assert_eq!(config.relay_max_frame_bytes, 65_536);
     }
 
     #[test]

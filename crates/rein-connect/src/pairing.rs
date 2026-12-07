@@ -319,20 +319,26 @@ pub async fn machine_summary(
     machine: &crate::store::MachineRow,
 ) -> Result<MachineSummary> {
     let hosts = state.store.hosts(machine.id).await?;
-    let last_seen = match machine.daemon_device_id {
-        Some(device_id) => state
-            .store
-            .device(device_id)
-            .await
-            .ok()
-            .and_then(|device| device.last_seen),
-        None => None,
+    let (last_seen, last_seen_at) = match machine.daemon_device_id {
+        Some(device_id) => (
+            state
+                .store
+                .device(device_id)
+                .await
+                .ok()
+                .and_then(|device| device.last_seen),
+            state.store.presence_last_seen(device_id).await?,
+        ),
+        None => (None, None),
     };
+    let online_since = state.relay.machine_online_since(machine.id).await;
     Ok(MachineSummary {
         id: machine.id.to_string(),
         name: machine.name.clone(),
-        online: state.relay.machine_online(machine.id).await,
+        online: online_since.is_some(),
         last_seen,
+        last_seen_at,
+        online_since,
         daemon_device_id: machine.daemon_device_id.map(|id| id.to_string()),
         hosts: hosts.iter().map(|host| host.to_wire()).collect(),
         addresses: state.store.addresses(machine.id).await?,
