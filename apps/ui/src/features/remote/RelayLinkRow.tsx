@@ -1,60 +1,105 @@
 import { useEffect, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 
-import type { RelayLinkStatus, ResponseBody } from "@/gen";
+import type { RelayLinkStatus } from "@/gen";
+import { outcomeUnknown } from "@/lib/client/client";
+import { ReinRequestError } from "@/lib/client/errors";
 import { formatDateTime } from "@/lib/i18n";
-import { getClient } from "@/lib/store/appStore";
+import { getClient, onClientChange } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 
 /** How often the open settings page asks the daemon again. */
 export const RELAY_STATUS_POLL_MS = 5_000;
 
-/** An older daemon answers an unknown request with no reply; give up quickly. */
+/** The longest wait between attempts after the daemon did not answer. */
+export const RELAY_STATUS_RETRY_MAX_MS = 60_000;
+
+/** How long one request may wait for its answer. */
 const RELAY_STATUS_TIMEOUT_MS = 5_000;
 
-/**
- * Asks the connected daemon for its own relay link. `null` means there is no
- * answer to show: an older daemon that predates the request, or no daemon.
- */
+/** Daemon answers that mean it does not know the request: an older daemon. */
+const UNSUPPORTED: ReadonlySet<string> = new Set([
+  "invalid_request",
+  "not_implemented",
+  "unsupported",
+]);
+
+/** Asks the connected daemon for its own relay link. */
 export async function loadRelayStatus(): Promise<RelayLinkStatus | null> {
-  // The client's request-to-answer map has no entry for this request yet, so
-  // read the answer as any response and narrow it here.
-  const response = (await getClient().request(
+  const response = await getClient().request(
     { type: "get_relay_status" },
     { timeoutMs: RELAY_STATUS_TIMEOUT_MS },
-  )) as ResponseBody;
+  );
   return response.type === "relay_status" ? response.status : null;
 }
 
 /**
- * Follows the daemon's relay link while the page is open. The first failure
- * hides the row for good (an older daemon); a later one keeps the last answer,
- * since the page already says when this device lost its daemon.
+ * Whether a failure is the daemon itself saying it does not know the request,
+ * as opposed to a timeout or a dropped connection, which are worth retrying.
+ */
+export function isUnsupported(error: unknown): boolean {
+  if (!(error instanceof ReinRequestError)) return false;
+  if (outcomeUnknown(error)) return false;
+  const fromClient = (error.proto as { client?: unknown }).client !== undefined;
+  return !fromClient && UNSUPPORTED.has(error.proto.code);
+}
+
+/**
+ * Follows the daemon's relay link while the page is open.
+ *
+ * A timeout or a dropped connection is retried, waiting longer each time up
+ * to a minute, and keeps the last answer. Only the daemon saying it does not
+ * know the request (an older daemon) hides the row for this client; a new
+ * client (another machine, a reconnect) starts over.
  */
 export function useRelayLinkStatus(): RelayLinkStatus | null {
   const [status, setStatus] = useState<RelayLinkStatus | null>(null);
   useEffect(() => {
     let alive = true;
-    let answered = false;
-    let timer: ReturnType<typeof setInterval> | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let failures = 0;
+    let unsupported = false;
+    let round = 0;
+    const schedule = (ms: number) => {
+      if (timer) clearTimeout(timer);
+      timer = alive && !unsupported ? setTimeout(() => void ask(), ms) : null;
+    };
     const ask = async () => {
-      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      const mine = ++round;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        schedule(RELAY_STATUS_POLL_MS);
+        return;
+      }
       try {
         const next = await loadRelayStatus();
-        if (!alive) return;
-        answered = true;
+        if (!alive || mine !== round) return;
+        failures = 0;
         setStatus(next);
-      } catch {
-        if (!alive || answered) return;
-        if (timer) clearInterval(timer);
-        timer = null;
+        schedule(RELAY_STATUS_POLL_MS);
+      } catch (error) {
+        if (!alive || mine !== round) return;
+        if (isUnsupported(error)) {
+          unsupported = true;
+          setStatus(null);
+          schedule(0);
+          return;
+        }
+        failures += 1;
+        schedule(Math.min(RELAY_STATUS_POLL_MS * 2 ** (failures - 1), RELAY_STATUS_RETRY_MAX_MS));
       }
     };
+    const stop = onClientChange(() => {
+      // Another daemon, or the same one again: nothing learnt so far holds.
+      failures = 0;
+      unsupported = false;
+      setStatus(null);
+      schedule(0);
+    });
     void ask();
-    timer = setInterval(() => void ask(), RELAY_STATUS_POLL_MS);
     return () => {
       alive = false;
-      if (timer) clearInterval(timer);
+      stop();
+      if (timer) clearTimeout(timer);
     };
   }, []);
   return status;
@@ -72,10 +117,36 @@ function clock(iso: string, now: number): string {
 
 const code = <span className="q-mono" />;
 
-/** One quiet row: this computer's link to rein-connect (ADR-090). */
-export function RelayLinkView({ status, now }: { status: RelayLinkStatus; now: number }) {
+/** The sign-in command, with the rein-connect URL when one is known. */
+function loginCommand(url: string | null | undefined): string | null {
+  const trimmed = url?.trim().replace(/\/+$/, "");
+  return trimmed ? `reind login --connect ${trimmed}` : null;
+}
+
+/**
+ * One quiet row: this computer's link to rein-connect (ADR-090).
+ *
+ * `connectUrl` is this app's own rein-connect, the fallback for the sign-in
+ * command when the daemon knows none.
+ */
+export function RelayLinkView({
+  status,
+  now,
+  connectUrl,
+}: {
+  status: RelayLinkStatus;
+  now: number;
+  connectUrl?: string | null | undefined;
+}) {
   const { t } = useTranslation("settings");
   if (status.state === "off") return null;
+  const command = loginCommand(status.connect_url ?? connectUrl);
+  const signIn = (key: "notSignedInHint" | "signedOutHint") =>
+    command ? (
+      <Trans t={t} i18nKey={`hosts.relayLink.${key}`} values={{ command }} components={{ code }} />
+    ) : (
+      <Trans t={t} i18nKey={`hosts.relayLink.${key}NoUrl`} components={{ code }} />
+    );
 
   let tone: "on" | "off" | "danger" = "off";
   let word: string;
@@ -90,15 +161,19 @@ export function RelayLinkView({ status, now }: { status: RelayLinkStatus; now: n
       break;
     case "not_signed_in":
       word = t("hosts.relayLink.notSignedIn");
-      detail = <Trans t={t} i18nKey="hosts.relayLink.notSignedInHint" components={{ code }} />;
+      detail = signIn("notSignedInHint");
       break;
     case "signed_out":
       tone = "danger";
       word = t("hosts.relayLink.signedOut");
-      detail = <Trans t={t} i18nKey="hosts.relayLink.signedOutHint" components={{ code }} />;
+      detail = signIn("signedOutHint");
       break;
     default: {
-      word = t("hosts.relayLink.reconnecting");
+      // A first dial has nothing to recover from yet.
+      word =
+        status.last_error || status.attempts > 0
+          ? t("hosts.relayLink.reconnecting")
+          : t("hosts.relayLink.connectingTitle");
       const reason = status.last_error
         ? status.last_error === "refused" && status.http_status
           ? t("hosts.relayLink.reason.refusedStatus", { status: status.http_status })
@@ -129,7 +204,13 @@ export function RelayLinkView({ status, now }: { status: RelayLinkStatus; now: n
 }
 
 /** The live row for Settings → Remote; renders nothing until the daemon answers. */
-export function RelayLinkRow({ now }: { now: number }) {
+export function RelayLinkRow({
+  now,
+  connectUrl,
+}: {
+  now: number;
+  connectUrl?: string | null | undefined;
+}) {
   const status = useRelayLinkStatus();
-  return status ? <RelayLinkView status={status} now={now} /> : null;
+  return status ? <RelayLinkView status={status} now={now} connectUrl={connectUrl} /> : null;
 }

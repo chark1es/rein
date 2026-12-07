@@ -30,4 +30,9 @@ http_status?: number,
  * Failed attempts since the link was last up for long enough to count as
  * stable.
  */
-attempts: number, };
+attempts: number, 
+/**
+ * The rein-connect base URL this computer is, or would be, signed in to,
+ * when the daemon knows one: what `reind login --connect` needs.
+ */
+connect_url?: string, };

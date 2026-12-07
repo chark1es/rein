@@ -8,9 +8,11 @@ const { request } = vi.hoisted(() => ({ request: vi.fn() }));
 
 vi.mock("@/lib/store/appStore", () => ({
   getClient: () => ({ request }),
+  onClientChange: () => () => {},
 }));
 
-import { loadRelayStatus, RelayLinkView } from "./RelayLinkRow";
+import { ReinRequestError } from "@/lib/client/errors";
+import { isUnsupported, loadRelayStatus, RelayLinkView } from "./RelayLinkRow";
 
 const NOW = Date.parse("2026-12-06T14:30:00Z");
 
@@ -53,10 +55,35 @@ describe("relay link row", () => {
     expect(html).toContain("HTTP 502");
   });
 
-  it("tells a signed-out computer how to sign in", () => {
-    const html = render(status({ state: "not_signed_in" }));
+  it("tells a signed-out computer the whole sign-in command", () => {
+    const html = render(
+      status({ state: "not_signed_in", connect_url: "https://connect.example.com" }),
+    );
     expect(html).toContain("Not signed in");
-    expect(html).toContain('<span class="q-mono">reind login</span>');
+    expect(html).toContain(
+      '<span class="q-mono">reind login --connect https://connect.example.com</span>',
+    );
+  });
+
+  it("falls back to this app's rein-connect, then to saying what to add", () => {
+    const fallback = renderToStaticMarkup(
+      createElement(RelayLinkView, {
+        status: status({ state: "not_signed_in" }),
+        now: NOW,
+        connectUrl: "https://relay.example.org/",
+      }),
+    );
+    expect(fallback).toContain("reind login --connect https://relay.example.org</span>");
+    const none = render(status({ state: "not_signed_in" }));
+    expect(none).toContain('<span class="q-mono">reind login --connect</span>');
+    expect(none).toContain("rein-connect address");
+  });
+
+  it("says Connecting on a first dial and Reconnecting after a failure", () => {
+    expect(render(status({ state: "connecting" }))).toContain(">Connecting<");
+    expect(render(status({ state: "connecting", last_error: "closed", attempts: 1 }))).toContain(
+      "Reconnecting",
+    );
   });
 
   it("marks a refused session as needing the person", () => {
@@ -76,6 +103,23 @@ describe("relay link row", () => {
     });
     await expect(loadRelayStatus()).resolves.toMatchObject({ state: "connected" });
     expect(request).toHaveBeenCalledWith({ type: "get_relay_status" }, { timeoutMs: 5_000 });
+  });
+
+  it("tells an unknown request from a timeout", () => {
+    expect(
+      isUnsupported(new ReinRequestError({ code: "invalid_request", message: "x", hint: "" })),
+    ).toBe(true);
+    expect(
+      isUnsupported(
+        new ReinRequestError({
+          code: "internal",
+          message: "timed out",
+          hint: "",
+          client: { kind: "requestTimeout" },
+        } as never),
+      ),
+    ).toBe(false);
+    expect(isUnsupported(new Error("boom"))).toBe(false);
   });
 
   it("treats an unexpected answer as nothing to show", async () => {
