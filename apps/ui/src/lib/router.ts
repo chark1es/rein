@@ -82,20 +82,32 @@ export function isAuthCallbackPath(pathname: string): boolean {
 }
 
 /**
- * Where a finished sign-in may send the page: a path and query inside this
- * build's base, never the callback itself, another base on the same origin
- * (the website's `/demo/` beside `/app/`) or another origin. Anything else
- * lands on the base's root.
+ * Where a finished sign-in may send the page: a path inside this build's
+ * base on this origin, never the callback itself, another base on the same
+ * origin (the website's `/demo/` beside `/app/`) or another origin. The value
+ * is parsed as a URL against the page's origin first, so dot segments
+ * (`/app/../demo/`, `/app/%2e%2e/demo/`) and backslashes are judged by where
+ * they lead, and the normalised path, query and fragment are returned.
+ * Anything else lands on the base's root.
  */
 export function safeReturnTo(value: string | null | undefined): string {
   const root = withBase("/");
-  if (!value?.startsWith("/") || value.startsWith("//") || value.includes("\\")) {
+  if (!value) return root;
+  const origin =
+    typeof window !== "undefined" && window.location?.origin && window.location.origin !== "null"
+      ? window.location.origin
+      : "http://localhost";
+  let url: URL;
+  try {
+    url = new URL(value, origin);
+  } catch {
     return root;
   }
-  const pathname = value.split(/[?#]/, 1)[0] ?? "";
+  if (url.origin !== origin) return root;
+  const pathname = url.pathname;
   if (BASE && pathname !== BASE && !pathname.startsWith(`${BASE}/`)) return root;
   if (isAuthCallbackPath(pathname)) return root;
-  return value;
+  return `${pathname}${url.search}${url.hash}`;
 }
 
 export function readRoute(): Route {

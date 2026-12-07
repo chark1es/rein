@@ -9,6 +9,7 @@ async function routerAt(base: string) {
 
 afterEach(() => {
   vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
   vi.resetModules();
 });
 
@@ -52,5 +53,41 @@ describe("sign-in callback under /app/", () => {
     ]) {
       expect(router.safeReturnTo(outside)).toBe("/app/");
     }
+  });
+
+  it("judges a path by where its dot segments lead, on the page's own origin", async () => {
+    vi.stubGlobal("window", { location: { origin: "https://relay.example" } });
+    const router = await routerAt("/app/");
+    for (const outside of [
+      "/app/../demo/",
+      "/app/./../demo/t/x",
+      "/app/%2e%2e/demo/",
+      "/app/%2E%2E/demo/",
+      "/app/.%2e/demo/",
+      "/app/t/../../v1/machines",
+      "/app\\..\\demo/",
+      "/app/../app/auth/callback",
+      "/app/./auth/callback",
+      "/app/%2e/auth/callback/",
+      "https://evil.example/app/",
+      "https://relay.example.evil.example/app/",
+      "http://relay.example/app/",
+      "javascript:alert(1)",
+    ]) {
+      expect(router.safeReturnTo(outside), outside).toBe("/app/");
+    }
+    expect(router.safeReturnTo("/app/./t/thr_1")).toBe("/app/t/thr_1");
+    expect(router.safeReturnTo("/app/settings/../t/thr_1?x=1#y")).toBe("/app/t/thr_1?x=1#y");
+    expect(router.safeReturnTo("/app/%2e/settings/hosts")).toBe("/app/settings/hosts");
+    expect(router.safeReturnTo("https://relay.example/app/t/thr_1")).toBe("/app/t/thr_1");
+  });
+
+  it("at the root base, keeps the origin and refuses the callback however it is spelled", async () => {
+    vi.stubGlobal("window", { location: { origin: "http://localhost:1420" } });
+    const router = await routerAt("/");
+    expect(router.safeReturnTo("/t/../settings/hosts")).toBe("/settings/hosts");
+    expect(router.safeReturnTo("/x/../auth/callback")).toBe("/");
+    expect(router.safeReturnTo("/%2e/auth/callback")).toBe("/");
+    expect(router.safeReturnTo("//evil.example/")).toBe("/");
   });
 });
