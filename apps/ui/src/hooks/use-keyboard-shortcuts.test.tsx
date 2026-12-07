@@ -124,22 +124,32 @@ describe("mod+b", () => {
   });
 });
 
-describe("mod+shift+n", () => {
+describe("New thread shortcut", () => {
   afterEach(() => {
     const state = getState();
     store.setState({ ...state, ui: { ...state.ui, newThreadChooserOpen: false } });
+    delete (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
   });
 
-  it("opens the New thread project chooser, even from the composer", () => {
+  const press = (target: Element, key: string) =>
+    fireEvent.keyDown(target, { key, code: `Key${key}`, ctrlKey: true, shiftKey: true });
+
+  it("is mod+shift+n in the desktop shell, and opens the chooser even from the composer", () => {
+    (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {
+      invoke: () => Promise.resolve(null),
+    };
     const { getByLabelText } = render(<Shortcuts />);
-    fireEvent.keyDown(getByLabelText("composer"), {
-      key: "N",
-      code: "KeyN",
-      ctrlKey: true,
-      shiftKey: true,
-    });
+    press(getByLabelText("composer"), "N");
     expect(getState().ui.newThreadChooserOpen).toBe(true);
     expect(getState().ui.newThreadOpen).toBe(false);
+  });
+
+  it("is mod+shift+o in a browser tab, which keeps mod+shift+n for a private window", () => {
+    const { getByLabelText } = render(<Shortcuts />);
+    press(getByLabelText("composer"), "N");
+    expect(getState().ui.newThreadChooserOpen).toBe(false);
+    press(getByLabelText("composer"), "O");
+    expect(getState().ui.newThreadChooserOpen).toBe(true);
   });
 });
 
