@@ -286,9 +286,12 @@ impl Backend for DesktopChannel {
             request_id: request_id.to_owned(),
         })?;
         // Success stops this daemon, so only a failure comes back. A daemon
-        // still here when the time runs out reports that.
+        // still here when the time runs out reports that; the app installs
+        // only after it stopped this daemon, so nothing is left half-done.
+        let deadline = tokio::time::Instant::now() + COMMIT_TIMEOUT;
         loop {
-            match next_report(&mut reports, request_id, COMMIT_TIMEOUT).await? {
+            let wait = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match next_report(&mut reports, request_id, wait).await? {
                 HostUpdateStage::Failed { failure, detail } => return Err((failure, detail)),
                 // The service already said "installing".
                 HostUpdateStage::Installing { .. } => {}

@@ -841,7 +841,9 @@ pub enum Supervision {
     },
 }
 
-/// The command that reports the unit's main process and restart policy.
+/// The command that reports the unit's main process and its effective
+/// restart policy: `Restart=` and every exit-status list that changes what it
+/// does with [`RESTART_EXIT_CODE`], drop-ins included.
 pub fn systemd_supervision_command() -> CommandSpec {
     CommandSpec::new(
         "systemctl",
@@ -849,32 +851,60 @@ pub fn systemd_supervision_command() -> CommandSpec {
             "--user",
             "show",
             systemd_unit_name(),
-            "--property=MainPID,Restart",
+            "--property=MainPID,Restart,RestartPreventExitStatus,RestartForceExitStatus,SuccessExitStatus",
             "--no-pager",
         ],
     )
 }
 
-/// Reads `systemctl show -p MainPID -p Restart` for the process `pid`.
+/// Whether a `systemctl show` exit-status list (`75 SIGKILL`, or empty)
+/// names [`RESTART_EXIT_CODE`].
+fn lists_restart_code(list: &str) -> bool {
+    let code = RESTART_EXIT_CODE.to_string();
+    list.split_whitespace().any(|status| status == code)
+}
+
+/// Reads `systemctl show` ([`systemd_supervision_command`]) for the process
+/// `pid`.
 ///
-/// Only the unit's main process is its daemon; `on-failure` and `always`
-/// restart after an exit with a failure code (`on-abnormal` and `on-abort`
-/// only after a signal or a timeout).
+/// Only the unit's main process is its daemon. Whether systemd starts it
+/// again after it exits with [`RESTART_EXIT_CODE`] is the effective policy:
+/// `RestartPreventExitStatus=` listing it never restarts;
+/// `RestartForceExitStatus=` listing it always does; otherwise `always`
+/// restarts, `on-failure` restarts unless `SuccessExitStatus=` makes the code
+/// a clean exit, and `on-success` only when it does. `on-abnormal`,
+/// `on-watchdog` and `on-abort` ignore exit codes.
 pub fn parse_systemd_supervision(output: &str, pid: u32) -> Supervision {
     let mut main_pid = None;
     let mut restart = "";
+    let mut prevent = false;
+    let mut force = false;
+    let mut success = false;
     for line in output.lines() {
-        if let Some(value) = line.trim().strip_prefix("MainPID=") {
-            main_pid = value.trim().parse::<u32>().ok();
-        } else if let Some(value) = line.trim().strip_prefix("Restart=") {
-            restart = value.trim();
+        let Some((key, value)) = line.trim().split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        match key {
+            "MainPID" => main_pid = value.parse::<u32>().ok(),
+            "Restart" => restart = value,
+            "RestartPreventExitStatus" => prevent = lists_restart_code(value),
+            "RestartForceExitStatus" => force = lists_restart_code(value),
+            "SuccessExitStatus" => success = lists_restart_code(value),
+            _ => {}
         }
     }
     if main_pid != Some(pid) || pid == 0 {
         return Supervision::NotStarted;
     }
+    let by_policy = match restart {
+        "always" => true,
+        "on-failure" => !success,
+        "on-success" => success,
+        _ => false,
+    };
     Supervision::Started {
-        restarts: matches!(restart, "on-failure" | "always"),
+        restarts: !prevent && (force || by_policy),
     }
 }
 
@@ -4180,6 +4210,72 @@ mod tests {
             Supervision::NotStarted
         );
         assert_eq!(parse_systemd_supervision("", 4242), Supervision::NotStarted);
+    }
+
+    #[test]
+    fn systemd_exit_status_lists_decide_whether_the_update_exit_restarts() {
+        let show = |extra: &str| format!("MainPID=4242\nRestart=on-failure\n{extra}");
+        assert_eq!(
+            parse_systemd_supervision(
+                &show("RestartPreventExitStatus=\nSuccessExitStatus=\nRestartForceExitStatus=\n"),
+                4242
+            ),
+            Supervision::Started { restarts: true },
+            "empty lists change nothing"
+        );
+        assert_eq!(
+            parse_systemd_supervision(&show("RestartPreventExitStatus=75\n"), 4242),
+            Supervision::Started { restarts: false },
+            "a drop-in that prevents the restart wins"
+        );
+        assert_eq!(
+            parse_systemd_supervision(&show("RestartPreventExitStatus=1 75 SIGKILL\n"), 4242),
+            Supervision::Started { restarts: false }
+        );
+        assert_eq!(
+            parse_systemd_supervision(&show("RestartPreventExitStatus=175 7\n"), 4242),
+            Supervision::Started { restarts: true },
+            "only the exact code counts"
+        );
+        assert_eq!(
+            parse_systemd_supervision(&show("SuccessExitStatus=75\n"), 4242),
+            Supervision::Started { restarts: false },
+            "a clean exit is not a failure"
+        );
+        assert_eq!(
+            parse_systemd_supervision(
+                "MainPID=4242\nRestart=always\nSuccessExitStatus=75 SIGHUP\n",
+                4242
+            ),
+            Supervision::Started { restarts: true },
+            "always restarts a clean exit too"
+        );
+        assert_eq!(
+            parse_systemd_supervision(
+                "MainPID=4242\nRestart=always\nRestartPreventExitStatus=75\n",
+                4242
+            ),
+            Supervision::Started { restarts: false }
+        );
+        assert_eq!(
+            parse_systemd_supervision(
+                "MainPID=4242\nRestart=no\nRestartForceExitStatus=75\n",
+                4242
+            ),
+            Supervision::Started { restarts: true },
+            "a forced restart"
+        );
+        assert_eq!(
+            parse_systemd_supervision(
+                "MainPID=4242\nRestart=on-success\nSuccessExitStatus=75\n",
+                4242
+            ),
+            Supervision::Started { restarts: true }
+        );
+        assert_eq!(
+            parse_systemd_supervision("MainPID=4242\nRestart=on-success\n", 4242),
+            Supervision::Started { restarts: false }
+        );
     }
 
     #[test]

@@ -41,7 +41,7 @@ pub const PREPARE_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 /// How long a ready preparation can be committed.
 pub const PREPARED_TTL: Duration = Duration::from_secs(5 * 60);
 
-/// How long a commit may go without the install starting or failing.
+/// How long a commit may wait before the install starts changing anything.
 pub const COMMIT_TIMEOUT: Duration = Duration::from_secs(2 * 60);
 
 /// What a backend reports while it works; each call becomes one frame.
@@ -84,6 +84,10 @@ pub trait Backend: Send + Sync {
 
     /// Installs what `prepare` made ready under `request_id`. `Ok` means the
     /// install has started and this process is about to stop.
+    ///
+    /// The backend bounds its own waits ([`COMMIT_TIMEOUT`]), but only until
+    /// it starts changing the installation: from then on it runs to success
+    /// or failure, so the service never gives up on a half-done install.
     async fn commit(&self, request_id: &str, progress: Progress) -> Result<String, Failure>;
 
     /// Drops a preparation, or stops one under way.
@@ -381,23 +385,13 @@ impl HostUpdateService {
                 target_version: target,
             },
         );
+        // The commit runs on its own task, and the machine stays busy until
+        // it ends: the backend bounds the wait before anything changes, and
+        // an install that started is never abandoned halfway.
         let service = Arc::clone(self);
         tokio::spawn(async move {
             let progress = service.progress(&request_id);
-            let result = tokio::time::timeout(
-                COMMIT_TIMEOUT,
-                service.backend.commit(&request_id, progress),
-            )
-            .await
-            .unwrap_or_else(|_| {
-                Err((
-                    match service.backend.capability().method {
-                        SelfUpdateMethod::Desktop => HostUpdateFailure::AppUnresponsive,
-                        _ => HostUpdateFailure::InstallFailed,
-                    },
-                    Some("the install did not start in time".to_owned()),
-                ))
-            });
+            let result = service.backend.commit(&request_id, progress).await;
             match result {
                 // The process is about to stop; the client proves the rest
                 // by reconnecting.
@@ -529,6 +523,8 @@ mod tests {
         prepare_gate: Notify,
         gated: bool,
         commit: Mutex<Option<Result<String, Failure>>>,
+        commit_gate: Mutex<bool>,
+        commit_release: Notify,
         cancels: AtomicUsize,
     }
 
@@ -546,6 +542,8 @@ mod tests {
                 prepare_gate: Notify::new(),
                 gated: false,
                 commit: Mutex::new(Some(Ok("9.9.9".into()))),
+                commit_gate: Mutex::new(false),
+                commit_release: Notify::new(),
                 cancels: AtomicUsize::new(0),
             })
         }
@@ -572,6 +570,10 @@ mod tests {
         }
 
         async fn commit(&self, _request_id: &str, progress: Progress) -> Result<String, Failure> {
+            let gated = *self.commit_gate.lock().unwrap();
+            if gated {
+                self.commit_release.notified().await;
+            }
             let result = self.commit.lock().unwrap().clone().expect("scripted");
             if let Ok(version) = &result {
                 progress(HostUpdateStage::Restarting {
@@ -764,6 +766,31 @@ mod tests {
         );
         assert!(!service.self_update(true).busy);
         assert_eq!(service.prepare("r2".into()), None, "free again");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_commit_that_outlasts_the_bound_keeps_the_machine_busy_until_it_ends() {
+        let fake = Fake::new(SelfUpdateMethod::Daemon);
+        *fake.commit_gate.lock().unwrap() = true;
+        let service = service(Arc::clone(&fake), 0);
+        prepared(&service, "r1").await;
+        let mut events = service.subscribe();
+        assert_eq!(service.commit("r1".into(), false).await, None);
+        assert!(matches!(
+            next(&mut events).await.state,
+            HostUpdateStage::Installing { .. }
+        ));
+        tokio::time::sleep(COMMIT_TIMEOUT * 2).await;
+        assert!(service.self_update(true).busy, "still installing");
+        assert_eq!(service.prepare("r2".into()), Some(HostUpdateFailure::Busy));
+        fake.commit_release.notify_one();
+        assert_eq!(
+            next(&mut events).await.state,
+            HostUpdateStage::Restarting {
+                target_version: "9.9.9".into()
+            },
+            "the service did not give up on it"
+        );
     }
 
     #[tokio::test]
