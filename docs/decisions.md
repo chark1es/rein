@@ -6387,18 +6387,16 @@ internals. Then:
   relay chooser.
 - **No demo in the app's own document.** The desktop's demo switch (`demo.example.com` as the
   relay, ADR-069) snapshots this origin's storage and runs mock data in the same document. The
-  hosted app holds real credentials, so there the switch, from `?connect=` or a pairing link,
-  sends the top-level page to the relay's sandboxed `/demo/` and writes nothing. It first asks
-  for `/demo/index.html` (a same-origin `HEAD`, allowed by `connect-src 'self'`); a relay that
-  serves only `app/` answers 404, and the app stays put and says this relay doesn't host the
-  demo. That check runs beside the app's normal start, never in place of it: the saved account
-  is still read and refreshed and its computers synced, so a signed-in person stays signed in
-  on a relay without `/demo/`. A demo record an
-  earlier build left in the app's storage is removed at start-up, with its snapshot, without
-  running it. Nothing else changes: storage isn't cleared and the snapshot isn't put back, since
-  it is older than whatever the real app saved since. A restart
-  into or out of the demo stays inside the build's base (`withBase("/")`), so `/demo/` restarts
-  into itself.
+  hosted app holds real credentials, so there the switch, from `?connect=` or a pairing link, sends
+  the top-level page to the relay's sandboxed `/demo/` and writes nothing. It first asks for
+  `/demo/index.html` (a same-origin `HEAD`, allowed by `connect-src 'self'`); a relay that serves
+  only `app/` answers 404, and the app stays put and says this relay doesn't host the demo. That
+  check runs beside the app's normal start, never in place of it: the saved account is still read
+  and refreshed and its computers synced, so a signed-in person stays signed in on a relay without
+  `/demo/`. A demo record an earlier build left in the app's storage is removed at start-up, with
+  its snapshot, without running it. Nothing else changes: storage isn't cleared and the snapshot
+  isn't put back, since it is older than whatever the real app saved since. A restart into or out
+  of the demo stays inside the build's base (`withBase("/")`), so `/demo/` restarts into itself.
 - There is no local daemon, as on the phone (`hasLocalDaemon()`). With no computer picked the app
   parks on **No computer connected** instead of dialing `127.0.0.1`, which the CSP and mixed
   content rules would refuse anyway. That state says to install rein on a computer and sign in with
