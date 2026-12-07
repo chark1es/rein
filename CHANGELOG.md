@@ -22,7 +22,8 @@ All notable changes to rein are recorded here. The format follows
   and a machine behind this app has an **Update** button; one that can't be updated from here says
   why (offline, no permission, update on that machine, and so on). **Update all**, in the Machines
   heading and in Settings → About, updates every other machine at once and this app last, because it
-  restarts. If turns are running on a machine, rein asks before stopping them. Each machine shows
+  restarts. If turns are running on a machine, rein asks before stopping them, and a no cancels
+  all of it, this app's restart included. Each machine shows
   Downloading, Installing, Restarting and **Updated to** the new version once it is back, or why it
   failed with **Retry**. Works from the phone too. A desktop app is updated through the daemon it
   started; a standalone `reind` needs its service (`reind service install`) so it comes back after

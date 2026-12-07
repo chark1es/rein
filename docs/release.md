@@ -193,9 +193,12 @@ the release overlay sets `plugins.updater.windows.installMode` (ADR-089).
 Another rein (a desktop app or the phone, with the admin scope on that
 machine) can update this app from Settings → Hosts: its bundled daemon asks
 the app over the control channel the app opened when it started it, the app
-downloads the release and installs it the same way as **Restart to update**,
-and the asking rein sees the machine come back on the new version (ADR-089).
-A version that did not apply here is not installed again from elsewhere.
+downloads the release and installs exactly that download through the same
+handoff as **Restart to update** (without its re-check of the feed, so a
+release published in between is never installed under the consent given for
+the prepared one), and the asking rein sees the machine come back on that
+version (ADR-089). A version that did not apply here is not installed again
+from elsewhere.
 
 - **No placeholder key in releases.** The committed `__REIN_UPDATER_PUBKEY__` is
   deliberately invalid: a development build fails its check quietly (it is
@@ -363,10 +366,14 @@ its service started it and starts it again after a failure exit: the systemd
 unit with `Restart=on-failure` (the shipped one), the launch agent with
 `KeepAlive { SuccessfulExit = false }` (the shipped one), or the Windows task
 written by this release's `reind service install`, whose launcher runs the
-daemon again when it exits with code 75. It downloads and verifies the release
-exactly like `reind update`, keeps it for five minutes, and on the commit
-replaces its binary under the same lock, writes `host-update.json` in the data
-directory, and exits with 75 so the service starts the new binary. A task from
+daemon again when it exits with code 75. On Linux the effective policy counts,
+drop-ins included: a `RestartPreventExitStatus=` or `SuccessExitStatus=` that
+lists 75 turns it off. It downloads and verifies the release exactly like
+`reind update`, keeps it for five minutes, and on the commit asks the service
+again whether it still restarts the daemon (refusing without touching
+anything if not), takes the same lock, then replaces its binary, writes
+`host-update.json` in the data directory, and exits with 75 so the service
+starts the new binary. A task from
 an older release reports that its service must be reinstalled, a daemon started
 by hand says to update it on that machine, and a build without
 `REIN_UPDATER_PUBKEY` never offers it. A release that started on the old
