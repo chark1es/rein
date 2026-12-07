@@ -57,6 +57,7 @@
     "signInToScan": "Inicia sesión en rein-connect primero y vuelve a escanear el código de vinculación.",
     "signInToType": "Inicia sesión en rein-connect primero y vuelve a escribir el código.",
     "otherConnect": "Este código pertenece a {{url}}. Cierra sesión e inicia sesión allí primero.",
+    "otherRelayApp": "Ese enlace es de otro relay de rein-connect. Esta aplicación web solo inicia sesión en el relay que la sirve, así que abre {{url}}.",
     "claimFailed": "No se pudo completar la vinculación.",
     "notApproved": "{{name}} aún no ha aprobado este dispositivo. Abre Ajustes → Dispositivos en {{name}}, confirma el mismo código y vuelve a intentarlo.",
     "codesDiffer": "Los códigos no coincidían, así que se revocó este dispositivo. Vuelve a vincularlo desde una red de confianza.",

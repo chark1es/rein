@@ -162,4 +162,56 @@ describe("hosted web app sign-in", () => {
     expect(relay.completions).toEqual([]);
     expect(page.history.replaceState).not.toHaveBeenCalled();
   });
+
+  it("signs in only to its own relay, whatever ?connect= names", async () => {
+    const { store } = await hostedApp("/app/", "?connect=https%3A%2F%2Fother.example");
+    expect(store.getRemoteState().connectUrl).toBe("https://relay.example");
+    store.initializeRemote();
+    expect(store.getRemoteState().error).toEqual({
+      kind: "otherRelayApp",
+      params: { url: "https://other.example/app/" },
+    });
+    await Promise.resolve();
+    expect(store.getRemoteState().connectUrl).toBe("https://relay.example");
+  });
+
+  it("offers no other relay", async () => {
+    const { store } = await hostedApp("/app/");
+    store.setConnectUrl("https://other.example");
+    expect(store.getRemoteState().connectUrl).toBe("https://relay.example");
+    store.setConnectUrl("https://relay.example/");
+    expect(store.getRemoteState().connectUrl).toBe("https://relay.example");
+  });
+
+  it("sends a pairing link for another relay to that relay's web app", async () => {
+    const { store } = await hostedApp("/app/add");
+    const link = (relayUrl: string) =>
+      `rein://pair?c=${encodeURIComponent(relayUrl)}&m=m-orion&k=bW9jay1ub2lzZS1rZXktZm9yLWRlbW8tcGFpcmluZyE&e=1999999999`;
+    expect(await store.pairMachine(link("https://other.example"))).toBe(false);
+    expect(store.getRemoteState().error).toEqual({
+      kind: "otherRelayApp",
+      params: { url: "https://other.example/app/" },
+    });
+    expect(store.getRemoteState().connectUrl).toBe("https://relay.example");
+    // Its own relay's link goes on to sign-in as before.
+    expect(await store.pairMachine(link("https://relay.example"))).toBe(false);
+    expect(store.getRemoteState().error).toEqual({ kind: "signInToScan" });
+  });
+});
+
+describe("the relay chooser outside the hosted app", () => {
+  it("still takes another relay on desktop and phone builds", async () => {
+    vi.stubGlobal("window", {
+      localStorage: memoryStorage(),
+      sessionStorage: memoryStorage(),
+      navigator: { userAgent: "Mozilla/5.0 (X11; Linux x86_64) Chrome/140.0" },
+      location: { origin: "http://localhost:1420", pathname: "/", search: "" },
+      history: { replaceState: vi.fn() },
+      addEventListener: vi.fn(),
+    });
+    vi.resetModules();
+    const store = await import("./remoteStore");
+    store.setConnectUrl("https://other.example");
+    expect(store.getRemoteState().connectUrl).toBe("https://other.example");
+  });
 });

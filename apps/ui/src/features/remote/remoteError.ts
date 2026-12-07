@@ -25,6 +25,8 @@ export type RemoteError =
   | { kind: "signInToScan" }
   | { kind: "signInToType" }
   | { kind: "otherConnect"; params: { url: string } }
+  /** The hosted web app was asked to use another relay; `url` is that relay's app. */
+  | { kind: "otherRelayApp"; params: { url: string } }
   | { kind: "notApproved"; params: { name: string } }
   | { kind: "codesDiffer" }
   /** Account deletion started with no signed-in session on this device. */
@@ -65,6 +67,8 @@ export function remoteErrorText(error: RemoteError): string {
       return i18n.t("pairing:errors.signInToType");
     case "otherConnect":
       return i18n.t("pairing:errors.otherConnect", { url: error.params.url });
+    case "otherRelayApp":
+      return i18n.t("pairing:errors.otherRelayApp", { url: error.params.url });
     case "notApproved":
       return i18n.t("pairing:errors.notApproved", { name: error.params.name });
     case "codesDiffer":

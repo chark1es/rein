@@ -84,3 +84,28 @@ describe("Sign out", () => {
     expect(screen.getByRole("button", { name: "Sign out" }).hasAttribute("disabled")).toBe(false);
   });
 });
+
+describe("Relay field", () => {
+  it("chooses a relay on desktop and phone, and only shows its own in the hosted app", () => {
+    remoteStore.setState({
+      ...remoteStore.getState(),
+      phase: "signed_out",
+      login: null,
+      busy: null,
+      connectUrl: "https://relay.test",
+    });
+    const { unmount } = render(<ConnectSignIn />);
+    expect(screen.getByRole("textbox", { name: "rein-connect URL" })).toBeTruthy();
+    unmount();
+
+    vi.stubEnv("VITE_REIN_WEB_HOSTED", "1");
+    try {
+      render(<ConnectSignIn />);
+      expect(screen.queryByRole("textbox")).toBeNull();
+      expect(screen.queryByRole("button", { name: "Use" })).toBeNull();
+      expect(screen.getByText("relay.test")).toBeTruthy();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+});

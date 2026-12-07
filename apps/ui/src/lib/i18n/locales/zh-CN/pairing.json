@@ -55,6 +55,7 @@
     "signInToScan": "请先登录 rein-connect，然后重新扫描配对码。",
     "signInToType": "请先登录 rein-connect，然后重新输入代码。",
     "otherConnect": "此代码属于 {{url}}。请先退出登录，再在那里登录。",
+    "otherRelayApp": "该链接属于另一个 rein-connect 中继。此网页应用只登录提供它的中继，请改为打开 {{url}}。",
     "claimFailed": "无法完成该配对。",
     "notApproved": "{{name}} 尚未批准此设备。请在 {{name}} 上打开“设置 → 设备”，确认相同的代码，然后重试。",
     "codesDiffer": "代码不一致，因此此设备已被撤销。请在你信任的网络中重新配对。",

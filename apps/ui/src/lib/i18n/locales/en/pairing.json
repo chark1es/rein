@@ -56,6 +56,7 @@
     "signInToScan": "Sign in to rein-connect first, then scan the pairing code again.",
     "signInToType": "Sign in to rein-connect first, then enter the code again.",
     "otherConnect": "This code belongs to {{url}}. Sign out and sign in there first.",
+    "otherRelayApp": "That link is for another rein-connect relay. This web app signs in only to the relay that serves it, so open {{url}} instead.",
     "claimFailed": "Could not complete that pairing.",
     "notApproved": "{{name}} has not approved this device yet. Open Settings → Devices on {{name}}, confirm the same code, then try again.",
     "codesDiffer": "The codes did not match, so this device was revoked. Pair again from a network you trust.",

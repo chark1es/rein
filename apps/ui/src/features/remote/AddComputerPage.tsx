@@ -237,14 +237,17 @@ function ServerRow() {
       <div className="q-ph-li q-ac-server">
         <span className="grow">{t("add.connect.server")}</span>
         <span className="q-ac-server-url">{relayHost(connectUrl)}</span>
-        <button
-          type="button"
-          className="q-btn ghost q-inline-end q-ac-link"
-          disabled={busy !== null}
-          onClick={() => setEditing(true)}
-        >
-          {t("add.connect.change")}
-        </button>
+        {/* The hosted app signs in only to the relay that serves it (ADR-098). */}
+        {isHostedWeb() ? null : (
+          <button
+            type="button"
+            className="q-btn ghost q-inline-end q-ac-link"
+            disabled={busy !== null}
+            onClick={() => setEditing(true)}
+          >
+            {t("add.connect.change")}
+          </button>
+        )}
       </div>
     );
   }

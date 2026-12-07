@@ -46,13 +46,14 @@ pub const APP_PREVIEW_LOADER: &str = "/app/preview-frame.html";
 
 /// The hosted app's policy. Scripts and styles come from the relay's own
 /// origin (plus inline styles, which xterm, CodeMirror and toasts insert);
-/// `'wasm-unsafe-eval'` runs the Noise transport's WebAssembly. A browser
-/// reaches daemons only through relays, over `https:`/`wss:` (an `https:`
-/// page may not open `ws:`), and the sign-in form may name another relay.
+/// `'wasm-unsafe-eval'` runs the Noise transport's WebAssembly. The app signs
+/// in only to the relay that serves it, so its requests go to `'self'`; it
+/// reaches daemons through this relay or a direct `wss:` path (an `https:`
+/// page may not open `ws:`).
 /// Images match the desktop shell's policy: the app's own, `data:` and `blob:`.
 pub const APP_CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; \
 style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; \
-font-src 'self' data:; connect-src 'self' https: wss:; frame-src 'self'; worker-src 'self'; \
+font-src 'self' data:; connect-src 'self' wss:; frame-src 'self'; worker-src 'self'; \
 manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; \
 frame-ancestors 'none'";
 
@@ -450,9 +451,11 @@ mod tests {
             "frame-ancestors 'none'",
             "object-src 'none'",
             "base-uri 'self'",
+            "connect-src 'self' wss:;",
         ] {
             assert!(APP_CSP.contains(directive), "{directive}");
         }
+        assert!(!APP_CSP.contains("https:"));
         assert!(!APP_CSP.contains("'unsafe-eval'"));
         assert!(!APP_CSP.contains("script-src 'self' 'unsafe-inline'"));
     }

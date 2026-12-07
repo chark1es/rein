@@ -7,7 +7,9 @@
  * a Tauri shell that somehow loaded this bundle is still a shell.
  *
  * What "hosted" changes:
- * - the relay is the page's own origin, the one that served it;
+ * - the relay is the page's own origin, the one that served it, and the only
+ *   one it signs in to: a link to another relay sends the person to that
+ *   relay's own web app;
  * - there is no daemon on this computer to start, update or sign in;
  * - the browser's own shortcuts win, so a few bindings move (keybindings);
  * - a page on https can't open a plain `ws://` socket to another computer,
@@ -24,6 +26,26 @@ export function isHostedWeb(): boolean {
 export function hostedRelayUrl(): string | null {
   if (typeof window === "undefined" || !isHostedWeb()) return null;
   return window.location.origin;
+}
+
+/**
+ * The web app of the relay at `relayUrl`, when the hosted app is asked to use
+ * a relay other than the one that served it; null when it is this relay, the
+ * value is not a URL, or this is not the hosted app. The hosted app signs in
+ * only to its own relay: the identity provider and the other relay list only
+ * that relay's own callback, so a sign-in elsewhere could never finish.
+ */
+export function otherRelayApp(relayUrl: string | null | undefined): string | null {
+  const own = hostedRelayUrl();
+  if (own === null || !relayUrl) return null;
+  let url: URL;
+  try {
+    url = new URL(relayUrl);
+  } catch {
+    return null;
+  }
+  if (url.origin === own) return null;
+  return new URL(import.meta.env.BASE_URL ?? "/", url.origin).toString();
 }
 
 /** Whether `hostname` (as `URL.hostname` gives it) is this computer. */
