@@ -1070,17 +1070,14 @@ function startMachineRead(): MachineRead {
 function withPresence(machine: MachineSummary, presence: RelayPresence): MachineSummary {
   const lastSeen =
     presence.lastSeenAt !== null ? new Date(presence.lastSeenAt).toISOString() : null;
-  const extra = machine as MachineSummary & { last_seen_at?: string | null };
   return {
     ...machine,
     online: presence.online,
     last_seen: lastSeen ?? machine.last_seen,
     // The newer relay's field (ADR-089) is what diagnosis reads first, so a
     // push must move it too or an older read's value would win.
-    ...(lastSeen !== null || "last_seen_at" in extra
-      ? { last_seen_at: lastSeen ?? extra.last_seen_at ?? null }
-      : {}),
-  } as MachineSummary;
+    ...(lastSeen !== null ? { last_seen_at: lastSeen } : {}),
+  };
 }
 
 /** Rows from a read, with the pushes that arrived after it started laid over them. */

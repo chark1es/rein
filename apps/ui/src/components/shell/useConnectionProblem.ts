@@ -64,7 +64,6 @@ function useRemoteFacts(): { facts: RemoteConnectionFacts | null; name: string |
   );
   return useMemo(() => {
     if (!active) return { facts: null, name: null };
-    const extra = machine as (typeof machine & { last_seen_at?: string | null }) | null;
     return {
       name: machine?.name ?? active.machineName,
       facts: {
@@ -74,7 +73,7 @@ function useRemoteFacts(): { facts: RemoteConnectionFacts | null; name: string |
         hostOnline: machine ? machine.online : null,
         hostLastSeenAt:
           machine && !machine.online
-            ? (timeOf(extra?.last_seen_at) ?? timeOf(machine.last_seen))
+            ? (timeOf(machine.last_seen_at) ?? timeOf(machine.last_seen))
             : null,
         relayReachable,
         approvalPending,
