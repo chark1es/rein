@@ -31,6 +31,8 @@
  *   relay says where to go, on whatever screen it opened;
  * - a fresh tab opened with a `?pair=` whose only path is a plain `ws://`
  *   socket refuses it once, strips it, stores no pairing, and reloads clean;
+ *   one with a truncated secret is refused the same way, and a
+ *   `?token=&daemon=` link is dropped unread;
  * - the website's pages run under `script-src 'self'` with no violation;
  * - sign-in leaves for the provider with `<origin>/app/auth/callback`, which
  *   the relay accepts without it being listed in `redirect_uris`.
@@ -543,6 +545,38 @@ try {
       pairingKeys(reloadedKeys).length === 0 && !again,
       "a reload after a refused ?pair= is clean",
       JSON.stringify({ reloadedKeys, again }),
+    );
+
+    // A wss:// pairing with a truncated secret fails the same decoder Add a
+    // computer uses, so boot refuses it before anything is stored.
+    const truncated = `rein://pair?e=${encodeURIComponent("wss://atlas.example.ts.net")}&d=${hex()}&p=${hex().slice(0, 40)}`;
+    await tab.goto(`${origin}/app/t/thr_e2e?pair=${encodeURIComponent(truncated)}`);
+    await tab.waitForSelector("#root > *", { timeout: 30_000 });
+    check(
+      await tab
+        .getByText("This pairing link is incomplete or damaged")
+        .first()
+        .isVisible({ timeout: 10_000 })
+        .catch(() => false),
+      "a wss:// ?pair= with a truncated secret is refused with a message",
+    );
+    const truncatedKeys = await savedKeys();
+    check(
+      !tab.url().includes("pair=") && pairingKeys(truncatedKeys).length === 0,
+      "a truncated ?pair= is stripped and stores no pairing",
+      JSON.stringify({ url: tab.url(), truncatedKeys }),
+    );
+
+    // The plaintext local-daemon bootstrap has no meaning here: dropped unread.
+    await tab.goto(
+      `${origin}/app/?token=${hex()}&daemon=${encodeURIComponent("wss://atlas.example/ws")}`,
+    );
+    await tab.waitForSelector("#root > *", { timeout: 30_000 });
+    const daemonKeys = await savedKeys();
+    check(
+      !/token=|daemon=/.test(tab.url()) && !daemonKeys.includes("rein.token"),
+      "a ?token=&daemon= link is stripped and its token never stored",
+      JSON.stringify({ url: tab.url(), daemonKeys }),
     );
     await fresh.close();
   }
