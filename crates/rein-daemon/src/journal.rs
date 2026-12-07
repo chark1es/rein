@@ -28,6 +28,29 @@ use sqlx::{Row, SqlitePool};
 use crate::issue_links::IssueLinkRecord;
 use crate::pr_links::{PrLinkEnd, PrLinkOutcome, PrLinkRecord, StoredPrWatch};
 
+/// The answer a send under a client message id got, kept with the append
+/// that accepted it (ADR-093).
+///
+/// A resend of the same id is answered with exactly this, across a daemon
+/// restart and after the message left the queue, so it is never appended
+/// twice and never gets a different answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SendReceipt {
+    /// The id the client chose.
+    pub client_message_id: String,
+    /// The turn the answer named.
+    pub turn_id: TurnId,
+    /// The answer's sequence: the last event of the accepting append.
+    pub seq: u64,
+    /// The queue row the send created, when it waited.
+    pub queued_message_id: Option<rein_protocol::QueuedMessageId>,
+    /// Whether the text reached the turn without its row being recorded.
+    pub unrecorded: bool,
+}
+
+/// How long a send receipt is kept. A client gives up resending long before.
+pub const SEND_RECEIPT_TTL: chrono::TimeDelta = chrono::TimeDelta::hours(24);
+
 /// Where a thread's current title came from.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TitleSource {
@@ -979,6 +1002,54 @@ pub trait Journal: Send + Sync {
             }))
     }
 
+    /// Appends a send's accepting events and its receipt in one commit
+    /// (ADR-093).
+    ///
+    /// `pending_item` and `steer_item` mark the append as
+    /// [`Self::append_sent`] and [`Self::append_steer`] do. The receipt's
+    /// `seq` is ignored: it becomes the last sequence this append writes, the
+    /// one the send answers with. A journal without SQL writes the receipt
+    /// after the append.
+    async fn append_receipted(
+        &self,
+        meta: &ThreadMeta,
+        domain: &[ThreadEvent],
+        wire: &[Event],
+        pending_item: Option<&str>,
+        steer_item: Option<&str>,
+        receipt: &SendReceipt,
+    ) -> Result<Vec<u64>, JournalError> {
+        let seqs = match (pending_item, steer_item) {
+            (Some(item_id), _) => self.append_sent(meta, domain, wire, item_id).await?,
+            (None, Some(item_id)) => self.append_steer(meta, domain, wire, item_id).await?,
+            (None, None) => self.append(meta, domain, wire).await?,
+        };
+        let mut receipt = receipt.clone();
+        receipt.seq = seqs.last().copied().unwrap_or(0);
+        self.record_send_receipt(&meta.thread_id, &receipt).await?;
+        Ok(seqs)
+    }
+
+    /// Records a send's receipt on its own, for a send whose answer has no
+    /// append of its own (a steer whose row could not be written). The first
+    /// receipt for an id wins.
+    async fn record_send_receipt(
+        &self,
+        _thread_id: &ThreadId,
+        _receipt: &SendReceipt,
+    ) -> Result<(), JournalError> {
+        Ok(())
+    }
+
+    /// The receipt kept for a send under `client_message_id`, if any.
+    async fn send_receipt(
+        &self,
+        _thread_id: &ThreadId,
+        _client_message_id: &str,
+    ) -> Result<Option<SendReceipt>, JournalError> {
+        Ok(None)
+    }
+
     /// The sequence and turn of the transcript message journaled as
     /// `item_id`, if the thread has one.
     ///
@@ -1460,6 +1531,25 @@ impl SqliteJournal {
         .execute(&self.pool)
         .await?;
 
+        // What a send under a client message id was answered (ADR-093),
+        // written in the commit that accepted it and kept for a day, so a
+        // resend gets the same answer after a restart or after the message
+        // left the queue.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS daemon_send_receipts (
+                thread_id         TEXT NOT NULL,
+                client_message_id TEXT NOT NULL,
+                turn_id           TEXT NOT NULL,
+                seq               INTEGER NOT NULL,
+                queued_message_id TEXT,
+                unrecorded        INTEGER NOT NULL,
+                recorded_at       TEXT NOT NULL,
+                PRIMARY KEY (thread_id, client_message_id)
+            )",
+        )
+        .execute(&self.pool)
+        .await?;
+
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS daemon_steer_items (
                 thread_id TEXT NOT NULL,
@@ -1908,6 +1998,35 @@ async fn mark_item_pending_on(
     Ok(())
 }
 
+/// Records one send's receipt and drops receipts past their keep window.
+async fn insert_send_receipt_on(
+    conn: &mut sqlx::SqliteConnection,
+    thread_id: &ThreadId,
+    receipt: &SendReceipt,
+) -> Result<(), JournalError> {
+    let now = Utc::now();
+    sqlx::query("DELETE FROM daemon_send_receipts WHERE recorded_at < ?")
+        .bind((now - SEND_RECEIPT_TTL).to_rfc3339())
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query(
+        "INSERT INTO daemon_send_receipts
+             (thread_id, client_message_id, turn_id, seq, queued_message_id, unrecorded, recorded_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(thread_id, client_message_id) DO NOTHING",
+    )
+    .bind(thread_id.as_str())
+    .bind(&receipt.client_message_id)
+    .bind(receipt.turn_id.as_str())
+    .bind(receipt.seq as i64)
+    .bind(receipt.queued_message_id.as_ref().map(|id| id.as_str().to_owned()))
+    .bind(i64::from(receipt.unrecorded))
+    .bind(now.to_rfc3339())
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 /// Marks one transcript row as a steer written into the running turn.
 async fn mark_steer_item_on(
     conn: &mut sqlx::SqliteConnection,
@@ -2305,7 +2424,64 @@ impl Journal for SqliteJournal {
         domain: &[ThreadEvent],
         wire: &[Event],
     ) -> Result<Vec<u64>, JournalError> {
-        self.append_with_marks(meta, domain, wire, None, &[]).await
+        self.append_with_marks(meta, domain, wire, None, &[], None)
+            .await
+    }
+
+    async fn append_receipted(
+        &self,
+        meta: &ThreadMeta,
+        domain: &[ThreadEvent],
+        wire: &[Event],
+        pending_item: Option<&str>,
+        steer_item: Option<&str>,
+        receipt: &SendReceipt,
+    ) -> Result<Vec<u64>, JournalError> {
+        let steer: Vec<&str> = steer_item.into_iter().collect();
+        self.append_with_marks(meta, domain, wire, pending_item, &steer, Some(receipt))
+            .await
+    }
+
+    async fn record_send_receipt(
+        &self,
+        thread_id: &ThreadId,
+        receipt: &SendReceipt,
+    ) -> Result<(), JournalError> {
+        let mut tx = self.pool.begin().await?;
+        insert_send_receipt_on(&mut tx, thread_id, receipt).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn send_receipt(
+        &self,
+        thread_id: &ThreadId,
+        client_message_id: &str,
+    ) -> Result<Option<SendReceipt>, JournalError> {
+        let row = sqlx::query(
+            "SELECT turn_id, seq, queued_message_id, unrecorded
+             FROM daemon_send_receipts
+             WHERE thread_id = ? AND client_message_id = ? AND recorded_at >= ?",
+        )
+        .bind(thread_id.as_str())
+        .bind(client_message_id)
+        .bind((Utc::now() - SEND_RECEIPT_TTL).to_rfc3339())
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let turn_id: String = row.try_get("turn_id")?;
+        let seq: i64 = row.try_get("seq")?;
+        let queued: Option<String> = row.try_get("queued_message_id")?;
+        let unrecorded: i64 = row.try_get("unrecorded")?;
+        Ok(Some(SendReceipt {
+            client_message_id: client_message_id.to_owned(),
+            turn_id: TurnId::new(turn_id),
+            seq: seq as u64,
+            queued_message_id: queued.map(rein_protocol::QueuedMessageId::new),
+            unrecorded: unrecorded != 0,
+        }))
     }
 
     async fn append_sent(
@@ -2315,7 +2491,7 @@ impl Journal for SqliteJournal {
         wire: &[Event],
         item_id: &str,
     ) -> Result<Vec<u64>, JournalError> {
-        self.append_with_marks(meta, domain, wire, Some(item_id), &[])
+        self.append_with_marks(meta, domain, wire, Some(item_id), &[], None)
             .await
     }
 
@@ -2326,7 +2502,7 @@ impl Journal for SqliteJournal {
         wire: &[Event],
         steer_item: &str,
     ) -> Result<Vec<u64>, JournalError> {
-        self.append_with_marks(meta, domain, wire, None, &[steer_item])
+        self.append_with_marks(meta, domain, wire, None, &[steer_item], None)
             .await
     }
 
@@ -2337,7 +2513,7 @@ impl Journal for SqliteJournal {
         wire: &[Event],
         steer_items: &[&str],
     ) -> Result<Vec<u64>, JournalError> {
-        self.append_with_marks(meta, domain, wire, None, steer_items)
+        self.append_with_marks(meta, domain, wire, None, steer_items, None)
             .await
     }
 
@@ -3517,6 +3693,7 @@ impl SqliteJournal {
         wire: &[Event],
         pending_item: Option<&str>,
         steer_items: &[&str],
+        receipt: Option<&SendReceipt>,
     ) -> Result<Vec<u64>, JournalError> {
         // One transaction: the thread row, the domain log and the wire log
         // commit together or not at all, so a crash or a failed insert cannot
@@ -3538,6 +3715,13 @@ impl SqliteJournal {
         } else {
             append_wire_on(&mut tx, &meta.thread_id, wire).await?
         };
+        // A send's answer commits with the events that accepted it (ADR-093),
+        // so a resend after a crash finds both or neither.
+        if let Some(receipt) = receipt {
+            let mut receipt = receipt.clone();
+            receipt.seq = seqs.last().copied().unwrap_or(0);
+            insert_send_receipt_on(&mut tx, &meta.thread_id, &receipt).await?;
+        }
         tx.commit().await?;
         Ok(seqs)
     }

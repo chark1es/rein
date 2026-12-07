@@ -7605,9 +7605,10 @@ async fn a_resent_message_is_not_appended_again_after_a_restart() {
         .request(send_with_id(&thread_id, "survives", "cm-restart"))
         .await
         .expect("send");
-    let ResponseBody::MessageAccepted { turn_id, .. } = accepted else {
-        panic!("{accepted:?}");
-    };
+    assert!(
+        matches!(accepted, ResponseBody::MessageAccepted { .. }),
+        "{accepted:?}"
+    );
     client.wait_for_turn_completed().await;
     drop(client);
     first.stop().await;
@@ -7619,19 +7620,10 @@ async fn a_resent_message_is_not_appended_again_after_a_restart() {
         .request(send_with_id(&thread_id, "survives", "cm-restart"))
         .await
         .expect("resend after restart");
-    match again {
-        ResponseBody::MessageAccepted {
-            turn_id: again_turn,
-            queued_message_id,
-            unrecorded,
-            ..
-        } => {
-            assert_eq!(again_turn, turn_id, "answered with the turn it ran in");
-            assert_eq!(queued_message_id, None);
-            assert!(!unrecorded);
-        }
-        other => panic!("unexpected resend answer: {other:?}"),
-    }
+    assert_eq!(
+        again, accepted,
+        "a resend after a restart gets exactly the first answer"
+    );
     assert_eq!(
         user_items_named(&mut client, &thread_id, "item_client_cm-restart").await,
         1,
