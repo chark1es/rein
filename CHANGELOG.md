@@ -5,6 +5,18 @@ All notable changes to rein are recorded here. The format follows
 
 ## Unreleased
 
+## 2.2.0 — 2026-12-07
+
+The phone apps go to the stores. The iPhone app goes to TestFlight and the Android app to a Google
+Play closed track, both under the new id `dev.spwnd.rein`, with a privacy policy, in-app account
+deletion and a demo mode for reviewers. The phone now opens on your threads and adds a computer
+through rein-connect or a QR code. Connections recover on their own: the relay, the daemon and the
+apps notice a dead link, reconnect and pick up where they left off, and threads open at once from a
+saved copy. Any rein can update your other machines, and Windows updates install silently.
+Computers signed in to the hosted relay come online again, the Mac app is signed and notarised,
+and Android release builds can receive alerts. The daemon protocol version is still 1, so 2.0 and
+2.1 apps and daemons keep working with 2.2 ones; account deletion needs a 2.2 relay.
+
 ### Added
 
 - **Cross-harness memory (Labs).** Settings → Labs → Memory, off by default. rein keeps short
@@ -46,6 +58,15 @@ All notable changes to rein are recorded here. The format follows
   copy is kept per computer (never per address), leaves out tool output and anything that looks
   like a password, key or token, is at most 50 MB, and is deleted on sign-out, account deletion,
   when a computer or pairing is removed or replaced, and after 30 days (ADR-094).
+
+- **Delete your rein account.** Settings → Account & relay → Delete account removes the account
+  and everything rein-connect keeps for it (devices, pairings, alert registrations, usage, synced
+  skills and the security log) once you type `DELETE`, and signs out every device. Your computers'
+  own data and your OrbitID login are kept (ADR-068).
+- **Demo mode.** Set the rein-connect server to `demo.example.com` (on a phone: Connect this phone
+  → Use a rein-connect server) and the app runs on sample data, entirely on the device. Exit demo,
+  Sign out or Delete account leaves it without a trace (ADR-069).
+- **A privacy policy** at `PRIVACY.md`, written from what the code stores and sends.
 
 ### Changed
 
@@ -107,6 +128,16 @@ All notable changes to rein are recorded here. The format follows
   or typed code. The daemon URL form is now in debug builds only, under **Connect by URL**
   (ADR-083). Demo mode starts from Add a computer → Server → `demo.example.com`.
 
+- **The phone app is `dev.spwnd.rein`.** It used to be `dev.rein.app`, which never shipped to a
+  store. If you sideloaded a 2.0 or 2.1 Android APK, install the new app and pair again: Android
+  treats a new id as a different app (ADR-067).
+- **Releases publish the phone apps to the stores.** Repository variables decide where each build
+  goes: a Google Play track (`REIN_PLAY_TRACK`), and the TestFlight groups plus whether to submit
+  to Beta App Review (`REIN_TESTFLIGHT_GROUPS`, `REIN_TESTFLIGHT_EXTERNAL`). See
+  `docs/release.md`.
+- **The iPhone app asks for the camera and local network with a reason**, and ships a privacy
+  manifest.
+
 ### Fixed
 
 - **Windows updates no longer show the installer.** The usual install (`rein_…_x64-setup.exe`)
@@ -133,40 +164,6 @@ All notable changes to rein are recorded here. The format follows
 - **A tool call's row never shows raw JSON.** Tools rein has no rule for, such as `ScheduleWakeup`
   or an MCP tool, read as their most telling field (a prompt, description, query or path) instead
   of `Schedule{"delaySeconds":1200,…`, and their names are no longer cut at nine letters.
-
-## 2.2.0 — 2026-12-04
-
-The phone apps go to the stores. The iPhone app goes to TestFlight and the Android app to a Google
-Play closed track, both under the new id `dev.spwnd.rein`, with a privacy policy, in-app account
-deletion and a demo mode for reviewers. Computers signed in to the hosted relay come online again,
-the Mac app is signed and notarised, and Android release builds can receive alerts. The daemon
-protocol version is still 1, so 2.0 and 2.1 apps and daemons keep working with 2.2 ones; account
-deletion needs a 2.2 relay.
-
-### Added
-
-- **Delete your rein account.** Settings → Account & relay → Delete account removes the account
-  and everything rein-connect keeps for it (devices, pairings, alert registrations, usage, synced
-  skills and the security log) once you type `DELETE`, and signs out every device. Your computers'
-  own data and your OrbitID login are kept (ADR-068).
-- **Demo mode.** Set the rein-connect server to `demo.example.com` (on a phone: Connect this phone
-  → Use a rein-connect server) and the app runs on sample data, entirely on the device. Exit demo,
-  Sign out or Delete account leaves it without a trace (ADR-069).
-- **A privacy policy** at `PRIVACY.md`, written from what the code stores and sends.
-
-### Changed
-
-- **The phone app is `dev.spwnd.rein`.** It used to be `dev.rein.app`, which never shipped to a
-  store. If you sideloaded a 2.0 or 2.1 Android APK, install the new app and pair again: Android
-  treats a new id as a different app (ADR-067).
-- **Releases publish the phone apps to the stores.** Repository variables decide where each build
-  goes: a Google Play track (`REIN_PLAY_TRACK`), and the TestFlight groups plus whether to submit
-  to Beta App Review (`REIN_TESTFLIGHT_GROUPS`, `REIN_TESTFLIGHT_EXTERNAL`). See
-  `docs/release.md`.
-- **The iPhone app asks for the camera and local network with a reason**, and ships a privacy
-  manifest.
-
-### Fixed
 
 - **Computers signed in to an `https` relay come online.** `reind` linked two TLS crypto providers
   and rustls refused to choose, so the relay connection panicked seconds after start and the
