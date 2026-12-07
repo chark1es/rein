@@ -767,7 +767,15 @@ export class ReinClient {
     this.fatal = false;
     this.suspended = false;
     this.installWakeListeners();
-    this.setSnapshot({ status: "connecting", attempt: 0, error: null });
+    // A fresh start is a first connect: nothing has failed yet.
+    this.setSnapshot({
+      status: "connecting",
+      attempt: 0,
+      error: null,
+      downSince: null,
+      lastClose: null,
+      transportDetail: null,
+    });
     this.openSocket();
   }
 
@@ -802,7 +810,10 @@ export class ReinClient {
       this.probeLink(WAKE_PROBE_MS, true);
       return;
     }
-    this.setSnapshot({ status: "connecting", attempt: 0, error: null, nextRetryAt: null });
+    // The link is still down until a hello says otherwise: keep the reason
+    // and the time it went down, so the banner goes on saying what is wrong
+    // ("retrying") instead of vanishing while this attempt runs.
+    this.setSnapshot({ status: "connecting", attempt: 0, nextRetryAt: null });
     if (this.socketOpen) {
       void this.performHello();
       return;
@@ -1583,7 +1594,8 @@ export class ReinClient {
     }
     this.attempt = 0;
     // Stay in the cached `degraded` phase rather than flashing the skeleton.
-    this.setSnapshot({ status: "degraded", attempt: 0, error: null });
+    // Keep the last reason until a hello clears it (see `reconnectNow`).
+    this.setSnapshot({ status: "degraded", attempt: 0 });
     this.openSocket();
   }
 

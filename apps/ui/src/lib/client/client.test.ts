@@ -12,6 +12,7 @@ import type {
 
 import { setLocalePreference } from "@/lib/i18n";
 import { APP_RESUMED_EVENT, CREDENTIALS_CHANGED_EVENT, chunkText, ReinClient } from "./client";
+import { diagnoseConnection } from "./connectionStatus";
 import { clientSource, errorWords, ReinRequestError } from "./errors";
 import type { EventEnvelope, ReadyInfo, Transport, TransportHandlers } from "./types";
 import { isProtocolToken } from "./ws";
@@ -1972,6 +1973,44 @@ describe("a sign-out with no other path (council r1)", () => {
       client.stop();
     } finally {
       Reflect.deleteProperty(globalThis, "window");
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("Retry now (council r1)", () => {
+  it("keeps saying what is wrong while the manual attempt runs", async () => {
+    vi.useFakeTimers();
+    try {
+      let opened = 0;
+      const { client, transports } = harness(
+        () => (opened++ === 0 ? new FakeTransport() : new PendingTransport()),
+        { reconnect: { baseMs: 60_000, jitter: 0, maxAttempts: 4 } },
+      );
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      const droppedAt = Date.now();
+      transports[0]?.handlers?.onClose({
+        code: 1011,
+        reason: "",
+        wasClean: false,
+        error: { kind: "noAnswer" },
+      });
+      await vi.advanceTimersByTimeAsync(2_000);
+
+      client.reconnectNow();
+      const snapshot = client.getSnapshot();
+      expect(snapshot).toMatchObject({
+        status: "connecting",
+        downSince: droppedAt,
+        error: { client: { kind: "noAnswer" } },
+      });
+      const problem = diagnoseConnection({ snapshot, deviceOnline: true, remote: null });
+      expect(problem).toMatchObject({ reason: "host_unreachable", retrying: true });
+      // Down since the drop, so no fresh grace second either.
+      expect(problem?.downSince).toBe(droppedAt);
+      client.stop();
+    } finally {
       vi.useRealTimers();
     }
   });

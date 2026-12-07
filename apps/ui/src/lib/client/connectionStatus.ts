@@ -172,7 +172,13 @@ function locate(input: ConnectionInput): { reason: ConnectionReason; hop: Connec
 
   // The first handshake is shown by the skeleton screens until something
   // actually fails.
-  if (snapshot.status === "connecting" && snapshot.attempt === 0 && snapshot.error === null) {
+  // A connect after a drop (a manual Retry) is not one: the link has been
+  // down since `downSince`, and the last reason stands while it retries.
+  if (
+    snapshot.status === "connecting" &&
+    (snapshot.downSince ?? null) === null &&
+    snapshot.error === null
+  ) {
     return null;
   }
 
