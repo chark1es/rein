@@ -52,7 +52,7 @@ pub const OPEN_ALLOWANCE: usize = 64;
 pub const LIFECYCLE_QUEUE_BYTES: usize = 256 * 1024;
 
 /// The longest `conn_id` the relay accepts on any frame.
-pub const MAX_CONN_ID_BYTES: usize = 128;
+pub const MAX_CONN_ID_BYTES: usize = rein_protocol::RELAY_MAX_CONN_ID_BYTES;
 
 /// The smallest per-socket byte budget the relay accepts, whatever the
 /// configuration says.

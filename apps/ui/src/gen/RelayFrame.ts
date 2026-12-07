@@ -4,9 +4,10 @@ import type { RelayFrameKind } from "./RelayFrameKind";
 /**
  * A single relay frame.
  *
- * `conn_id` is chosen by the client and must be unique among the device's
- * live sessions. The relay uses it as the routing key and writes no payload
- * to disk or logs (ADR-010).
+ * `conn_id` is chosen by the client, must be unique among the device's live
+ * sessions and at most [`RELAY_MAX_CONN_ID_BYTES`] long (a longer one is
+ * refused with `conn_id_too_long`). The relay uses it as the routing key and
+ * writes no payload to disk or logs (ADR-010).
  */
 export type RelayFrame = { 
 /**

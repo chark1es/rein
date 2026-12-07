@@ -221,9 +221,10 @@ pub struct GuestHttpChunk {
 
 /// A single relay frame.
 ///
-/// `conn_id` is chosen by the client and must be unique among the device's
-/// live sessions. The relay uses it as the routing key and writes no payload
-/// to disk or logs (ADR-010).
+/// `conn_id` is chosen by the client, must be unique among the device's live
+/// sessions and at most [`RELAY_MAX_CONN_ID_BYTES`] long (a longer one is
+/// refused with `conn_id_too_long`). The relay uses it as the routing key and
+/// writes no payload to disk or logs (ADR-010).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct RelayFrame {
     /// Routing key for one client/daemon session.
@@ -289,6 +290,9 @@ pub const RELAY_RESTART_CLOSE_CODE: u16 = 1012;
 
 /// Close reason that goes with [`RELAY_RESTART_CLOSE_CODE`].
 pub const RELAY_RESTART_CLOSE_REASON: &str = "relay_restarting";
+
+/// The longest `conn_id` a relay accepts on any frame.
+pub const RELAY_MAX_CONN_ID_BYTES: usize = 128;
 
 /// How often the relay pings each socket.
 pub const RELAY_PING_INTERVAL_SECS: u64 = 15;
