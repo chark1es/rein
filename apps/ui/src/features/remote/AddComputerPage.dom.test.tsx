@@ -583,3 +583,50 @@ describe("a code check left with Back (ADR-083)", () => {
     expect(screen.queryByRole("button", { name: "Not now" })).toBeNull();
   });
 });
+
+describe("Add a computer in the hosted web app (ADR-098)", () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  it("says computers on the account appear by themselves, and links to the downloads", () => {
+    vi.stubEnv("VITE_REIN_WEB_HOSTED", "1");
+    signedIn([]);
+    render(<AddComputerPage />);
+    const page = document.body.textContent ?? "";
+    expect(page).toContain("Computers signed in to this account appear here by themselves.");
+    const download = screen.getByRole("link", { name: "Download rein" });
+    expect(download.getAttribute("href")).toBe("/#download");
+    expect(page).toContain("Choose the computer this browser should use.");
+    for (const phrase of ["reind login", "reind pair --direct", "this phone", "scan", "Scan"]) {
+      expect(page, phrase).not.toContain(phrase);
+    }
+    // One relay: no server to change.
+    expect(screen.queryByRole("button", { name: "Change" })).toBeNull();
+  });
+
+  it("asks to pair a computer without a scanner or a phone", async () => {
+    vi.stubEnv("VITE_REIN_WEB_HOSTED", "1");
+    signedIn(
+      [machine("m-atlas", "atlas"), machine("m-orion", "orion")],
+      [machine("m-atlas", "atlas")],
+    );
+    render(<AddComputerPage />);
+    const row = screen.getByRole("button", { name: /orion/ });
+    expect(within(row).getByText("Not paired with this browser")).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(row);
+    });
+    const note = screen.getByRole("status", { name: "Pair with orion first" });
+    expect(note.textContent).toContain("type the code it shows here");
+    expect(note.textContent).toContain("approves this browser");
+    expect(note.textContent).not.toMatch(/scan|phone/i);
+    expect(within(note).queryByRole("button", { name: "Scan QR code" })).toBeNull();
+    expect(document.body.textContent).not.toMatch(/this phone|scan/i);
+  });
+
+  it("keeps the desktop and phone copy elsewhere", () => {
+    signedIn([]);
+    render(<AddComputerPage />);
+    expect(document.body.textContent).toContain("reind login --connect");
+    expect(document.body.textContent).toContain("Tap the computer this phone should use.");
+  });
+});

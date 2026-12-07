@@ -276,7 +276,7 @@
     "title": "No computer connected",
     "footer": "No computer",
     "body": "Add a computer to see its threads here and start new ones from this phone.",
-    "bodyWeb": "Install rein on a computer and sign in with this account, and it shows up here. A computer on another relay can be added with a code.",
+    "bodyWeb": "Install rein on a computer and sign in with this account, and it shows up here. You can also add one with a code from that computer.",
     "add": "Add a computer",
     "download": "Download rein"
   },

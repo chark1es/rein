@@ -285,7 +285,7 @@
     "title": "Ningún ordenador conectado",
     "footer": "Sin ordenador",
     "body": "Añade un ordenador para ver aquí sus hilos y empezar otros nuevos desde este teléfono.",
-    "bodyWeb": "Instala rein en un ordenador e inicia sesión con esta cuenta, y aparecerá aquí. Un ordenador de otro relay se puede añadir con un código.",
+    "bodyWeb": "Instala rein en un ordenador e inicia sesión con esta cuenta, y aparecerá aquí. También puedes añadirlo con un código de ese ordenador.",
     "add": "Añadir un ordenador",
     "download": "Descargar rein"
   },

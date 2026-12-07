@@ -391,7 +391,10 @@ function machineStatus(
   if ((state.codeCheck || state.unverified) && !state.active) {
     return { tone: "wait", text: i18n.t("pairing:add.connect.codeNotCompared") };
   }
-  if (!state.paired) return { tone: "off", text: i18n.t("pairing:add.connect.notPaired") };
+  if (!state.paired) {
+    const key = isHostedWeb() ? "notPairedWeb" : "notPaired";
+    return { tone: "off", text: i18n.t(`pairing:add.connect.${key}`) };
+  }
   // `degraded` is still reaching it, the way the relay fallback does.
   const dialing =
     state.active && (state.connection === "connecting" || state.connection === "degraded");
@@ -551,12 +554,25 @@ function MachinePicker({
       ) : (
         <div className="q-ph-group">
           <p className="q-ac-empty">
-            <Trans
-              t={t}
-              i18nKey="settings:hosts.noMachines"
-              values={{ command: `reind login --connect ${connectUrl}` }}
-              components={{ code: <span className="q-mono" /> }}
-            />
+            {isHostedWeb() ? (
+              // Computers signed in to this account appear by themselves
+              // (ADR-097); the downloads are the website's, at `/` (ADR-098).
+              <Trans
+                t={t}
+                i18nKey="add.connect.noMachinesWeb"
+                components={{
+                  // biome-ignore lint/a11y/useAnchorContent: Trans fills in the link text
+                  a: <a href="/#download" target="_blank" rel="noopener noreferrer" />,
+                }}
+              />
+            ) : (
+              <Trans
+                t={t}
+                i18nKey="settings:hosts.noMachines"
+                values={{ command: `reind login --connect ${connectUrl}` }}
+                components={{ code: <span className="q-mono" /> }}
+              />
+            )}
           </p>
         </div>
       )}
@@ -574,7 +590,9 @@ function MachinePicker({
           {remoteErrorText(error)}
         </p>
       ) : null}
-      <p className="q-pair-note">{t("add.connect.pickAs", { account })}</p>
+      <p className="q-pair-note">
+        {t(isHostedWeb() ? "add.connect.pickAsWeb" : "add.connect.pickAs", { account })}
+      </p>
     </>
   );
 }
@@ -640,13 +658,14 @@ function PairFirst({
       <p className="q-ac-note-body">
         <Trans
           t={t}
-          i18nKey={
+          i18nKey={`${
             reason === "unconfirmed"
               ? "add.connect.unconfirmedBody"
               : reason === "pairAgain"
                 ? "add.connect.pairAgainBody"
                 : "add.connect.pairFirstBody"
-          }
+            // A browser has no scanner and is not a phone (ADR-098).
+          }${isHostedWeb() ? "Web" : ""}`}
           values={{ name: machine.name, command: PAIR_COMMAND, path: pairingPath }}
           components={{ code: <span className="q-mono" /> }}
         />
@@ -750,7 +769,9 @@ function CodeCheckNote({ pending }: { pending: SasConfirm }) {
         </h3>
       </div>
       <p className="q-ac-note-body">
-        {pending.waiting ? t("add.check.waitingBody", { name }) : t("add.check.body", { name })}
+        {pending.waiting
+          ? t(isHostedWeb() ? "add.check.waitingBodyWeb" : "add.check.waitingBody", { name })
+          : t("add.check.body", { name })}
       </p>
       <div className="q-ac-note-acts">
         <button
