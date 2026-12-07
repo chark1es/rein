@@ -133,6 +133,9 @@ pub struct ConnectEntry {
     pub key: [u8; KEY_LEN],
     /// Granted scopes; an empty list is read as `view` only.
     pub scopes: Vec<PairScope>,
+    /// rein-connect vouches for the device through the account (ADR-097):
+    /// it is admitted at once, with no code comparison.
+    pub account_trusted: bool,
 }
 
 /// The persisted registry.
@@ -722,9 +725,14 @@ impl DeviceRegistry {
         }
         for device in devices {
             // A snapshot may refresh scopes, but it must never promote a
-            // device the host has not confirmed.
-            if let Err(error) =
+            // device the host has not confirmed, unless rein-connect vouches
+            // for it through the account (ADR-097).
+            let written = if device.account_trusted {
+                self.insert_scoped(device.device_id.clone(), device.key, device.scopes.clone())
+            } else {
                 self.provision_scoped(device.device_id.clone(), device.key, device.scopes.clone())
+            };
+            if let Err(error) = written
                 && persisted.is_ok()
             {
                 persisted = Err(error);
@@ -926,6 +934,42 @@ mod tests {
     }
 
     #[test]
+    fn account_devices_are_admitted_in_bulk_persisted_and_rechecked_after_a_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("devices.json");
+        let account = |count: u8| -> Vec<ConnectEntry> {
+            (1..=count)
+                .map(|n| ConnectEntry {
+                    device_id: format!("device-{n}"),
+                    key: [n; KEY_LEN],
+                    scopes: PairScope::DEFAULT.to_vec(),
+                    account_trusted: true,
+                })
+                .collect()
+        };
+        {
+            let devices = open_registry(&path);
+            let (removed, persisted) = devices.reconcile_connect(&account(20));
+            persisted.expect("persist");
+            assert!(removed.is_empty());
+            for n in 1..=20u8 {
+                assert!(devices.is_admitted(&[n; KEY_LEN]), "device {n}");
+            }
+        }
+        // After a restart the keys are known but not trusted until rein-connect
+        // confirms them again, so a sign-out missed while offline is honoured.
+        let devices = open_registry(&path);
+        assert_eq!(devices.len(), 20);
+        assert!(!devices.is_admitted(&[1u8; KEY_LEN]));
+        let (removed, persisted) = devices.reconcile_connect(&account(15));
+        persisted.expect("persist");
+        assert_eq!(removed.len(), 5);
+        assert!(devices.is_admitted(&[15u8; KEY_LEN]));
+        assert!(!devices.is_admitted(&[16u8; KEY_LEN]));
+        assert_eq!(open_registry(&path).len(), 15);
+    }
+
+    #[test]
     fn a_restart_snapshot_including_a_client_admits_it_again() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("devices.json");
@@ -941,6 +985,7 @@ mod tests {
             device_id: "kept".into(),
             key: [1u8; KEY_LEN],
             scopes: vec![PairScope::View, PairScope::Approve],
+            account_trusted: false,
         }]);
         persisted.expect("persist");
         assert!(removed.is_empty());

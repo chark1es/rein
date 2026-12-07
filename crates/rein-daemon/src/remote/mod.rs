@@ -446,6 +446,7 @@ mod tests {
             device_id: "kept".into(),
             key: [2u8; KEY_LEN],
             scopes: vec![PairScope::View, PairScope::Approve],
+            account_trusted: false,
         }]);
         persisted.expect("persist");
         assert_eq!(removed, vec![[1u8; KEY_LEN]]);

@@ -1965,19 +1965,35 @@ fn connect_entry(device: &ConnectDevice) -> Option<ConnectEntry> {
         device_id: device.id.clone(),
         key,
         scopes: device.scopes.clone(),
+        account_trusted: device.account_trusted,
     })
 }
 
 /// Records a newly paired device from the relay.
 ///
-/// The key is stored but *not* admitted: a relay that substituted a device key
-/// must not receive the scopes before a person compares the short
+/// A device rein-connect vouches for through the account (ADR-097: it is
+/// signed in to the same account as this computer) is admitted at once. The
+/// account, and the relay that holds it, are the trust root for it.
+///
+/// Any other key is stored but *not* admitted: a relay that substituted a
+/// device key must not receive the scopes before a person compares the short
 /// authentication string and confirms the pairing on the host. Only
 /// [`DeviceRegistry::decide_pending`] may promote it.
 fn register_device(service: &SecureService, registry: &DeviceRegistry, device: &ConnectDevice) {
     let Some(entry) = connect_entry(device) else {
         return;
     };
+    if entry.account_trusted {
+        if let Err(error) = registry.insert_scoped(entry.device_id.clone(), entry.key, entry.scopes)
+        {
+            // Not admitted, so not allowed; the next snapshot retries.
+            tracing::warn!(device = %device.name, %error, "could not record a device of this account");
+            return;
+        }
+        service.allow(entry.key);
+        tracing::info!(device = %device.name, "a device signed in to this account can reach this computer");
+        return;
+    }
     if let Err(error) = registry.provision_scoped(entry.device_id.clone(), entry.key, entry.scopes)
     {
         // The key was not recorded, so it cannot be confirmed or admitted. A
@@ -2908,6 +2924,86 @@ mod tests {
             "direct pairing was dropped"
         );
         assert!(registry.authorization(&[3u8; KEY_LEN]).is_some());
+    }
+
+    fn trusted(id: &str, key: u8) -> ConnectDevice {
+        ConnectDevice {
+            account_trusted: true,
+            ..device(id, key, PairScope::DEFAULT.to_vec())
+        }
+    }
+
+    #[test]
+    fn a_device_of_this_account_is_admitted_at_once_and_leaves_with_its_link() {
+        let service = SecureService::new(rein_transport::server::SecureOptions::new(
+            rein_transport::keys::DeviceIdentity::generate().unwrap(),
+        ));
+        let registry = DeviceRegistry::in_memory();
+
+        // A phone that signs in after the computer enrolled arrives live.
+        register_device(&service, &registry, &trusted("phone", 7));
+        assert!(service.is_allowed(&[7u8; KEY_LEN]));
+        assert!(!registry.is_pending(&[7u8; KEY_LEN]));
+        assert_eq!(
+            registry.scopes_for_key(&[7u8; KEY_LEN]),
+            Some(PairScope::DEFAULT.to_vec())
+        );
+        assert!(registry.pending_confirmations().is_empty());
+
+        // A reconnect snapshot admits every device of the account in bulk,
+        // promotes a key that was waiting for a code comparison, and keeps
+        // an untrusted newcomer waiting.
+        register_device(
+            &service,
+            &registry,
+            &device("waiting", 8, vec![PairScope::View]),
+        );
+        assert!(registry.is_pending(&[8u8; KEY_LEN]));
+        let mut promoted = trusted("waiting", 8);
+        promoted.scopes = vec![PairScope::View];
+        apply_snapshot(
+            &service,
+            &registry,
+            &[
+                trusted("phone", 7),
+                promoted,
+                trusted("laptop", 9),
+                trusted("browser", 10),
+                device("untrusted", 11, vec![PairScope::View]),
+            ],
+        );
+        for key in [7u8, 8, 9, 10] {
+            assert!(service.is_allowed(&[key; KEY_LEN]), "key {key}");
+            assert!(
+                registry.authorization(&[key; KEY_LEN]).is_some(),
+                "key {key}"
+            );
+        }
+        assert_eq!(
+            registry.scopes_for_key(&[8u8; KEY_LEN]),
+            Some(vec![PairScope::View]),
+            "the link's own scopes are kept"
+        );
+        assert!(
+            registry
+                .pending_confirmations()
+                .iter()
+                .all(|entry| entry.device_id != "waiting")
+        );
+        assert!(registry.is_pending(&[11u8; KEY_LEN]));
+        assert!(!service.is_allowed(&[11u8; KEY_LEN]));
+
+        // Signing out or revocation drops the link: the next snapshot no
+        // longer lists it, and its key is refused.
+        apply_snapshot(&service, &registry, &[trusted("phone", 7)]);
+        for key in [8u8, 9, 10, 11] {
+            assert!(!service.is_allowed(&[key; KEY_LEN]), "key {key}");
+            assert!(
+                registry.authorization(&[key; KEY_LEN]).is_none(),
+                "key {key}"
+            );
+        }
+        assert!(service.is_allowed(&[7u8; KEY_LEN]));
     }
 
     #[test]
