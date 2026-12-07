@@ -1630,7 +1630,8 @@ thread list, a blocked reason shows in the banner and the sidebar's generic noti
 threads on screen come from this device's cache and no live daemon has reconciled them (ADR-094),
 the same line says so quietly: "Showing saved threads from 13:58" on its own during a first
 connect, or "· showing saved threads from 13:58" after a problem's headline, in place of the last
-sync time.
+sync time. Pages that show no threads (Settings, Usage, Pull requests) leave threads out of
+the line.
 
 ---
 

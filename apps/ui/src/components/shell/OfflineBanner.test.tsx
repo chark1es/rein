@@ -151,7 +151,9 @@ describe("connection banner (ADR-092)", () => {
     onLine = false;
     connection({ downSince: Date.now() });
     mock.state.lastSyncAt = new Date(2026, 11, 6, 9, 41).getTime();
-    render(<OfflineBanner />);
+    // Beside the thread list (the sidebar hidden, so the banner speaks).
+    mock.state.ui.layout.sidebarOpen = false;
+    render(<OfflineBanner beside="threads" />);
     expect(text()).toBe("This device is offline · showing threads from 09:41");
     expect(screen.queryByRole("button", { name: "Retry now" })).toBeNull();
   });
@@ -168,10 +170,11 @@ describe("connection banner (ADR-092)", () => {
 
   it("says quietly that saved threads are on screen until a daemon reconciles them", () => {
     const savedAt = new Date(2026, 11, 6, 13, 58).getTime();
+    mock.state.ui.layout.sidebarOpen = false;
     mock.state.savedData = { savedAt, hostKey: "host" };
     // A first connect: nothing is wrong yet, but the list is the saved copy.
     connection({ status: "connecting", attempt: 0, downSince: null });
-    const { rerender } = render(<OfflineBanner />);
+    const { rerender } = render(<OfflineBanner beside="threads" />);
     expect(text()).toBe("Showing saved threads from 13:58");
     expect(screen.queryByRole("button")).toBeNull();
 
@@ -179,14 +182,26 @@ describe("connection banner (ADR-092)", () => {
     onLine = false;
     mock.state.lastSyncAt = new Date(2026, 11, 6, 9, 41).getTime();
     connection({ downSince: Date.now() });
-    rerender(<OfflineBanner />);
+    rerender(<OfflineBanner beside="threads" />);
     expect(text()).toBe("This device is offline · showing saved threads from 13:58");
 
     // Online, the reconcile is a moment away: no line.
     onLine = true;
     connection({ status: "online", downSince: null });
-    rerender(<OfflineBanner />);
+    rerender(<OfflineBanner beside="threads" />);
     expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  it("leaves saved threads unmentioned above pages that show no threads", () => {
+    mock.state.savedData = { savedAt: new Date(2026, 11, 6, 13, 58).getTime(), hostKey: "host" };
+    connection({ status: "connecting", attempt: 0, downSince: null });
+    const { rerender } = render(<OfflineBanner beside="surface" />);
+    expect(screen.queryByRole("status")).toBeNull();
+    onLine = false;
+    mock.state.lastSyncAt = new Date(2026, 11, 6, 9, 41).getTime();
+    connection({ downSince: Date.now() });
+    rerender(<OfflineBanner beside="surface" />);
+    expect(text()).toBe("This device is offline");
   });
 
   it("says the computer is offline, and since when, from rein-connect's presence", () => {

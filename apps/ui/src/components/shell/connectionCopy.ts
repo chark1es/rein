@@ -65,6 +65,8 @@ export function connectionSecondary(
   t: Copy,
   /** When the cached threads on screen were saved (`AppState.savedData`, ADR-094). */
   savedAt: number | null = null,
+  /** Whether threads are on screen here; pages without them say nothing about threads. */
+  threadsOnScreen = true,
 ): string[] {
   const parts: string[] = [];
   if (problem.offlineSince !== null) {
@@ -75,6 +77,7 @@ export function connectionSecondary(
   }
   // Threads from this device's cache say when they were saved, which is
   // more exact than the last sync and replaces it.
+  if (!threadsOnScreen) return parts;
   if (savedAt !== null) {
     parts.push(savedThreadsPart(savedAt, t));
   } else if (problem.reason === "network") {

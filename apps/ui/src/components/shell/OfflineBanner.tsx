@@ -32,7 +32,10 @@ export function OfflineBanner({
   beside?: "surface" | "threads";
 }) {
   const { problem, name } = useConnectionProblem();
-  const savedAt = useSavedAt();
+  // Saved threads are worth a word only where threads are on screen, not
+  // above Settings, Usage or Pull requests.
+  const cachedAt = useSavedAt();
+  const savedAt = beside === "threads" ? cachedAt : null;
   const lastSyncAt = useApp((state) => state.lastSyncAt);
   const status = useApp((state) => state.connection.status);
   const sidebarOpen = useApp((state) => state.ui.layout.sidebarOpen);
@@ -61,7 +64,7 @@ export function OfflineBanner({
     );
   }
 
-  const secondary = connectionSecondary(problem, lastSyncAt, t, savedAt);
+  const secondary = connectionSecondary(problem, lastSyncAt, t, savedAt, beside === "threads");
   const action = problemAction(problem);
   const label = actionLabel(action, t);
 
