@@ -503,6 +503,53 @@ impl SweepCounts {
 #[derive(Clone, Debug)]
 pub struct Store {
     pool: PgPool,
+    relinked: std::sync::Arc<Relinked>,
+}
+
+/// Machines whose account links changed in a committed transaction, waiting
+/// for their daemon to be sent a fresh snapshot (ADR-097).
+///
+/// Every path that changes who may be linked marks the machines it changed
+/// after its commit: sign-in, sign-out, refresh reuse, revocation, the
+/// retention sweep and a daemon's hello. One relay task drains the set and
+/// resyncs each daemon, so no path has to know about the hub.
+#[derive(Debug, Default)]
+pub struct Relinked {
+    machines: std::sync::Mutex<std::collections::BTreeSet<Uuid>>,
+    wake: tokio::sync::Notify,
+}
+
+impl Relinked {
+    fn mark(&self, machines: impl IntoIterator<Item = Uuid>) {
+        let mut set = self
+            .machines
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let before = set.len();
+        set.extend(machines);
+        if set.len() > before {
+            drop(set);
+            self.wake.notify_one();
+        }
+    }
+
+    /// The machines marked since the last call, waiting until there is one.
+    pub async fn next(&self) -> Vec<Uuid> {
+        loop {
+            let batch: Vec<Uuid> = std::mem::take(
+                &mut *self
+                    .machines
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            )
+            .into_iter()
+            .collect();
+            if !batch.is_empty() {
+                return batch;
+            }
+            self.wake.notified().await;
+        }
+    }
 }
 
 impl Store {
@@ -519,14 +566,22 @@ impl Store {
                     format!("could not connect to Postgres: {error}"),
                 )
             })?;
-        let store = Self { pool };
+        let store = Self::from_pool(pool);
         store.migrate().await?;
         Ok(store)
     }
 
     /// Builds a store from an existing pool (tests).
     pub fn from_pool(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            relinked: std::sync::Arc::default(),
+        }
+    }
+
+    /// Machines whose account links changed; see [`Relinked`].
+    pub fn relinked(&self) -> &Relinked {
+        &self.relinked
     }
 
     /// The underlying pool.
@@ -758,8 +813,9 @@ impl Store {
         };
         let _ = provider_id;
 
-        let device = register_device_in(&mut tx, user.id, &new_device).await?;
+        let (device, relinked) = register_device_in(&mut tx, user.id, &new_device).await?;
         tx.commit().await?;
+        self.relinked.mark(relinked);
         Ok((user, device))
     }
 
@@ -863,9 +919,10 @@ impl Store {
         if revoked == Some(true) {
             return Err(revoked_key_error());
         }
-        let device = register_device_in(&mut tx, user_id, &new_device).await?;
+        let (device, mut relinked) = register_device_in(&mut tx, user_id, &new_device).await?;
         let (session, refresh) =
             insert_session(&mut *tx, config, user_id, device.id, None, None).await?;
+        relinked.extend(reconcile_account_links_in(&mut tx, user_id).await?);
         let aad = format!("grant:{}", grant.id);
         let sealed = envelope.seal_str(&refresh, aad.as_bytes())?;
         let ciphertext =
@@ -883,6 +940,7 @@ impl Store {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
+        self.relinked.mark(relinked);
         Ok(device)
     }
 
@@ -1052,7 +1110,9 @@ impl Store {
         .bind(device.machine_id)
         .execute(&mut *tx)
         .await?;
+        let relinked = reconcile_account_links_in(&mut tx, user_id).await?;
         tx.commit().await?;
+        self.relinked.mark(relinked);
         Ok(machine_ids)
     }
 
@@ -1383,51 +1443,93 @@ impl Store {
     /// The paired devices of a machine as wire records carrying link scopes.
     ///
     /// Every link is between devices of one account (a claim requires owning
-    /// the machine, an account link is only written within the account), so
-    /// every record says the account vouches for it (ADR-097).
+    /// the machine, an account link is only written within the account). The
+    /// records say the account vouches for them only when the machine's
+    /// daemon said it understands that (ADR-097); an older daemon keeps the
+    /// code comparison.
     pub async fn paired_device_wires(&self, machine_id: Uuid) -> Result<Vec<ConnectDevice>> {
+        let trusted = self.machine_account_links(machine_id).await?;
         let devices = self.paired_devices(machine_id).await?;
         let mut out = Vec::with_capacity(devices.len());
         for device in devices {
-            out.push(self.link_wire(machine_id, &device).await?);
+            let mut wire = device.to_wire();
+            wire.scopes = self.link_scopes(machine_id, device.id).await?;
+            wire.account_trusted = trusted;
+            out.push(wire);
         }
         Ok(out)
     }
 
-    /// One device as the daemon of `machine_id` should see it: its link's
-    /// scopes, vouched for by the account (ADR-097).
-    pub async fn link_wire(&self, machine_id: Uuid, device: &DeviceRow) -> Result<ConnectDevice> {
-        let mut wire = device.to_wire();
-        wire.scopes = self.link_scopes(machine_id, device.id).await?;
-        wire.account_trusted = true;
-        Ok(wire)
-    }
-
-    /// Drops a device's account links once it has no live session left
-    /// (ADR-097): the account vouches for signed-in devices only. Pairing
-    /// links stay, as before. Returns the machines whose daemons must be told.
-    pub async fn drop_account_links_if_signed_out(&self, device_id: Uuid) -> Result<Vec<Uuid>> {
-        Ok(sqlx::query_scalar(
-            "DELETE FROM machine_devices md
-             WHERE md.device_id = $1 AND md.origin = 'account'
-             AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.device_id = $1
-                             AND s.revoked_at IS NULL AND s.expires_at > now())
-             RETURNING md.machine_id",
+    /// Whether this machine's daemon said it admits devices the account
+    /// vouches for (the `account_links` relay hello feature, ADR-097). The
+    /// answer is kept while the machine is offline.
+    pub async fn machine_account_links(&self, machine_id: Uuid) -> Result<bool> {
+        Ok(
+            sqlx::query_scalar("SELECT account_links FROM machines WHERE id = $1")
+                .bind(machine_id)
+                .fetch_optional(&self.pool)
+                .await?
+                .unwrap_or(false),
         )
-        .bind(device_id)
-        .fetch_all(&self.pool)
-        .await?)
     }
 
-    /// Links a signed-in client device to every computer of its account
-    /// (ADR-097), for a device that registered its Noise key after signing
-    /// in. Returns the machines newly linked.
-    pub async fn link_device_to_account(&self, device_id: Uuid) -> Result<Vec<Uuid>> {
+    /// The account's machines whose daemons said they admit devices the
+    /// account vouches for.
+    pub async fn account_link_machines(
+        &self,
+        user_id: Uuid,
+    ) -> Result<std::collections::HashSet<Uuid>> {
+        Ok(
+            sqlx::query_scalar("SELECT id FROM machines WHERE user_id = $1 AND account_links")
+                .bind(user_id)
+                .fetch_all(&self.pool)
+                .await?
+                .into_iter()
+                .collect(),
+        )
+    }
+
+    /// Records what a machine's daemon said about account links on its relay
+    /// hello, and links or unlinks the account's devices to match. Returns
+    /// whether the answer changed.
+    pub async fn set_machine_account_links(&self, machine_id: Uuid, on: bool) -> Result<bool> {
         let mut tx = self.pool.begin().await?;
-        let device = self.device_in_tx(&mut tx, device_id).await?;
-        let linked = link_device_to_account_in(&mut tx, &device).await?;
+        let Some(user_id) =
+            sqlx::query_scalar::<_, Uuid>("SELECT user_id FROM machines WHERE id = $1")
+                .bind(machine_id)
+                .fetch_optional(&mut *tx)
+                .await?
+        else {
+            return Ok(false);
+        };
+        let changed = sqlx::query(
+            "UPDATE machines SET account_links = $2 WHERE id = $1 AND account_links <> $2",
+        )
+        .bind(machine_id)
+        .bind(on)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            > 0;
+        let mut relinked = reconcile_account_links_in(&mut tx, user_id).await?;
         tx.commit().await?;
-        Ok(linked)
+        if changed {
+            // Its pairing links change trust too, linked devices or not.
+            relinked.push(machine_id);
+        }
+        self.relinked.mark(relinked);
+        Ok(changed)
+    }
+
+    /// Brings an account's links in line with who is signed in, in a
+    /// transaction of its own (ADR-097). For changes made outside a
+    /// reconciling transaction: a sign-in, a sign-out, a recorded Noise key.
+    pub async fn reconcile_account_links(&self, user_id: Uuid) -> Result<Vec<Uuid>> {
+        let mut tx = self.pool.begin().await?;
+        let relinked = reconcile_account_links_in(&mut tx, user_id).await?;
+        tx.commit().await?;
+        self.relinked.mark(relinked.iter().copied());
+        Ok(relinked)
     }
 
     /// Lists the live client devices paired with a machine.
@@ -2107,6 +2209,8 @@ impl Store {
     ) -> Result<IssuedSession> {
         let (row, refresh) =
             insert_session(&self.pool, config, user_id, device_id, user_agent, ip).await?;
+        // A signed-in device is linked to the account's computers (ADR-097).
+        self.reconcile_account_links(user_id).await?;
         let access_token = issue_access_token(
             keystore,
             &user_id.to_string(),
@@ -3222,27 +3326,31 @@ pub fn revoked_key_error() -> AppError {
 /// Inserts or reuses a device within a transaction.
 /// Registers (or reuses) a device for `user_id`, and its machine when it is a
 /// daemon, inside `tx`. Shared by every sign-in path.
+///
+/// A computer's enrolment reconciles the account's links in the same
+/// transaction (ADR-097), and returns the
+/// machines whose links changed for the caller to mark once it commits. A
+/// client device is linked when its session is issued: a link needs one.
 async fn register_device_in(
     tx: &mut Transaction<'_, Postgres>,
     user_id: Uuid,
     new_device: &NewDevice,
-) -> Result<DeviceRow> {
+) -> Result<(DeviceRow, Vec<Uuid>)> {
     let device = upsert_device_in(tx, user_id, new_device).await?;
+    let mut relinked = Vec::new();
     if new_device.kind == ConnectDeviceKind::Daemon {
-        let machine_id = attach_daemon_machine(tx, user_id, &device, new_device).await?;
-        link_machine_to_account_in(tx, user_id, machine_id).await?;
-    } else {
-        link_device_to_account_in(tx, &device).await?;
+        attach_daemon_machine(tx, user_id, &device, new_device).await?;
+        relinked = reconcile_account_links_in(tx, user_id).await?;
     }
-    sqlx::query_as::<_, DeviceRow>(
+    let device = sqlx::query_as::<_, DeviceRow>(
         "SELECT id, user_id, machine_id, kind, name, proof_public_key,
          noise_static_public_key, platform, last_seen, revoked_at, created_at
          FROM devices WHERE id = $1",
     )
     .bind(device.id)
     .fetch_one(&mut **tx)
-    .await
-    .map_err(Into::into)
+    .await?;
+    Ok((device, relinked))
 }
 
 /// Inserts a new session family and returns it with its refresh token.
@@ -3433,9 +3541,15 @@ async fn attach_daemon_machine(
     Ok(machine_id)
 }
 
-/// Device kinds that are linked to their account's computers (ADR-097). A
-/// daemon is a computer, not a client of one.
-const ACCOUNT_LINK_KINDS: &str = "('desktop', 'mobile', 'web')";
+/// Who an account link is for, on `machines m` and `devices d` of user `$1`
+/// (ADR-097): a computer whose daemon admits account devices, and a client
+/// device (`desktop`, `mobile`, `web`) of the same account that is not
+/// revoked, has a Noise key and holds a live session.
+const ACCOUNT_LINK_ELIGIBLE: &str = "m.user_id = $1 AND m.account_links
+    AND d.user_id = $1 AND d.kind IN ('desktop', 'mobile', 'web')
+    AND d.revoked_at IS NULL AND d.noise_static_public_key IS NOT NULL
+    AND EXISTS (SELECT 1 FROM sessions s WHERE s.device_id = d.id
+                AND s.revoked_at IS NULL AND s.expires_at > now())";
 
 /// The scopes an account link carries (ADR-097): everything a person needs
 /// to work on the computer, never `admin`.
@@ -3443,58 +3557,43 @@ fn account_link_scopes() -> Vec<String> {
     scope_strings(&PairScope::DEFAULT)
 }
 
-/// Links a client device that is signing in to every computer of its account
-/// (ADR-097). An existing link, made by a pairing or earlier by the account,
-/// is left as it is: auto-linking never raises or lowers stored scopes.
-/// Returns the machines that were newly linked.
-async fn link_device_to_account_in(
-    tx: &mut Transaction<'_, Postgres>,
-    device: &DeviceRow,
-) -> Result<Vec<Uuid>> {
-    let client = ConnectDeviceKind::parse(&device.kind)
-        .is_some_and(|kind| kind != ConnectDeviceKind::Daemon);
-    if !client || device.revoked_at.is_some() || device.noise_static_public_key.is_none() {
-        return Ok(Vec::new());
-    }
-    Ok(sqlx::query_scalar(
-        "INSERT INTO machine_devices (machine_id, device_id, scopes, origin)
-         SELECT m.id, $1, $3, 'account' FROM machines m WHERE m.user_id = $2
-         ON CONFLICT (machine_id, device_id) DO NOTHING
-         RETURNING machine_id",
-    )
-    .bind(device.id)
-    .bind(device.user_id)
-    .bind(account_link_scopes())
-    .fetch_all(&mut **tx)
-    .await?)
-}
-
-/// Links every signed-in client device of the account to a computer that is
-/// enrolling (ADR-097). "Signed in" is a live session, so the keys of
-/// signed-out or long-gone devices are not handed to the daemon. Existing
-/// links are left as they are. The daemon learns them from the snapshot it
-/// receives when it connects.
-async fn link_machine_to_account_in(
+/// Brings one account's links in line with who may be linked (ADR-097): one
+/// source of truth for every path.
+///
+/// An account link exists for exactly the eligible pairs
+/// ([`ACCOUNT_LINK_ELIGIBLE`]) that have no pairing link: stale ones are
+/// deleted, missing ones inserted with the default scopes. A pairing link is
+/// never touched, so the owner's chosen scopes stand. Returns the machines
+/// whose links changed, for the caller to mark once it commits.
+async fn reconcile_account_links_in(
     tx: &mut Transaction<'_, Postgres>,
     user_id: Uuid,
-    machine_id: Uuid,
-) -> Result<u64> {
-    let sql = format!(
-        "INSERT INTO machine_devices (machine_id, device_id, scopes, origin)
-         SELECT $1, d.id, $3, 'account' FROM devices d
-         WHERE d.user_id = $2 AND d.kind IN {ACCOUNT_LINK_KINDS}
-         AND d.revoked_at IS NULL AND d.noise_static_public_key IS NOT NULL
-         AND EXISTS (SELECT 1 FROM sessions s WHERE s.device_id = d.id
-                     AND s.revoked_at IS NULL AND s.expires_at > now())
-         ON CONFLICT (machine_id, device_id) DO NOTHING"
-    );
-    Ok(sqlx::query(&sql)
-        .bind(machine_id)
+) -> Result<Vec<Uuid>> {
+    let mut changed: Vec<Uuid> = sqlx::query_scalar(&format!(
+        "DELETE FROM machine_devices md USING machines m, devices d
+         WHERE md.machine_id = m.id AND md.device_id = d.id AND m.user_id = $1
+         AND md.origin = 'account' AND NOT ({ACCOUNT_LINK_ELIGIBLE})
+         RETURNING md.machine_id"
+    ))
+    .bind(user_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    changed.extend(
+        sqlx::query_scalar::<_, Uuid>(&format!(
+            "INSERT INTO machine_devices (machine_id, device_id, scopes, origin)
+             SELECT m.id, d.id, $2, 'account' FROM machines m, devices d
+             WHERE {ACCOUNT_LINK_ELIGIBLE}
+             ON CONFLICT (machine_id, device_id) DO NOTHING
+             RETURNING machine_id"
+        ))
         .bind(user_id)
         .bind(account_link_scopes())
-        .execute(&mut **tx)
-        .await?
-        .rows_affected())
+        .fetch_all(&mut **tx)
+        .await?,
+    );
+    changed.sort_unstable();
+    changed.dedup();
+    Ok(changed)
 }
 
 /// Builds a presence update.

@@ -27,9 +27,10 @@ All notable changes to rein are recorded here. The format follows
   can view, approve, use the terminal and files, but not administer the computer; a pairing you
   made keeps its own permissions. Signing a device out drops its links. The trade-off: whoever
   controls your rein-connect account, or the relay, can now reach your computers; pair over
-  LAN/Tailscale (`reind pair --direct`) to keep the relay out of it. Older relays keep the code
-  check. Relay operators: migration `0012_account_links.sql` links existing signed-in devices
-  (ADR-097).
+  LAN/Tailscale (`reind pair --direct`) to keep the relay out of it. Older relays, and computers
+  running an older daemon, keep the code check. Relay operators: migration
+  `0012_account_links.sql` adds the columns; each computer's links appear when its upgraded daemon
+  connects (ADR-097).
 
 ### Changed
 

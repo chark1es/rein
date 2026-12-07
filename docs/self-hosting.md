@@ -396,12 +396,14 @@ default `10`). Pairings carry scopes (`view`, `approve`, `terminal`, `files`,
 or revoke a device linked to it (admin on one machine does not carry to another).
 Devices signed in to one account reach that account's computers with no
 pairing at all (ADR-097). The relay links every signed-in phone, desktop app
-and browser to every computer of the account (`machine_devices.origin =
-'account'`, scopes `view`, `approve`, `terminal`, `files`, never `admin`) when
-the device signs in and when a computer enrols, and drops those links when the
-device signs out or is revoked. Migration `0012_account_links.sql` adds the
-column and links existing devices that hold a live session; it runs when you
-upgrade the relay. Daemons admit these devices without a code comparison, so
+and browser to every computer of the account whose daemon says it admits them
+(the `account_links` relay hello feature; `machine_devices.origin = 'account'`,
+scopes `view`, `approve`, `terminal`, `files`, never `admin`), and drops those
+links when the device signs out or is revoked. Migration
+`0012_account_links.sql` adds the columns and links nothing by itself: each
+computer's links appear when its upgraded daemon next connects, and a computer
+whose daemon is older keeps the pairing and its code comparison. Daemons admit
+these devices without a code comparison, so
 **whoever controls the relay or an account can reach that account's
 computers**. Run your own relay if that trust must stay with you, or pair over
 LAN/Tailscale with `reind pair --direct`.

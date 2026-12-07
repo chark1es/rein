@@ -43,7 +43,7 @@ import { isPhoneApp } from "@/lib/platform/phoneStart";
 import { ADD_COMPUTER_ROUTE } from "@/lib/router";
 import { getClient, navigate, pushToast, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
-
+import { vouchedForByAccount } from "./accountTrust";
 import { ConnectSignIn, SignOutButton } from "./ConnectSignIn";
 import { useComputerSignIn, useComputerSignInControls } from "./computerSignIn";
 import { DeleteAccountButton } from "./DeleteAccount";
@@ -391,12 +391,10 @@ export function LiveHostsForm({ pairing: pairFirst = false }: { pairing?: boolea
   );
   const isSignedIn = signedIn(user);
   // Devices signed in to this account reach this computer on their own
-  // (ADR-097), so a phone needs no pairing code from here; an older relay
-  // does not say so, and the code stays on offer.
+  // (ADR-097), so a phone needs no pairing code from here; an older relay or
+  // daemon does not say so, and the code stays on offer.
   const daemonMachineId = useApp((state) => state.daemonMachineId);
-  const thisComputerTrusted = machines.some(
-    (machine) => machine.id === daemonMachineId && machine.account_trusted === true,
-  );
+  const thisComputerTrusted = vouchedForByAccount(machines, daemonMachineId);
   const hostId = rows[0]?.host_id;
   const [pairOpen, setPairOpen] = useState(pairFirst);
   useEffect(() => setPairOpen(pairFirst), [pairFirst]);

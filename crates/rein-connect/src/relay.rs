@@ -324,6 +324,9 @@ pub struct RelayHub {
     /// path for it; nothing here is inferred from how long a peer takes to
     /// answer.
     features: RwLock<HashMap<Uuid, PeerHello>>,
+    /// One lock per machine around reading and sending its daemon a snapshot,
+    /// so an older read can never be sent after a newer one (ADR-097).
+    snapshots: tokio::sync::Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
     /// Wakes every guest exchange that is waiting for a peer's hello.
     greeted_now: Notify,
     /// Data frames dropped because their target was too slow.
@@ -359,6 +362,7 @@ impl Default for RelayHub {
             presence_locks: std::sync::Mutex::default(),
             guests: RwLock::default(),
             features: RwLock::default(),
+            snapshots: tokio::sync::Mutex::default(),
             greeted_now: Notify::new(),
             dropped: AtomicU64::new(0),
             heartbeats: AtomicU64::new(0),
@@ -709,28 +713,38 @@ impl RelayHub {
         self.peers.read().await.of_device(device_id).count()
     }
 
+    /// Holds `machine_id`'s snapshot lock: read its devices and send them
+    /// while holding it.
+    pub async fn snapshot_guard(&self, machine_id: Uuid) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = Arc::clone(self.snapshots.lock().await.entry(machine_id).or_default());
+        lock.lock_owned().await
+    }
+
     /// Records the features a peer announced on its relay hello.
     ///
     /// The hello names the socket that sent it, so a late hello from a socket
     /// that was replaced cannot announce for the live one. Every waiter is
     /// woken, not just one: two guest requests may be waiting on the same
     /// peer.
+    ///
+    /// Returns whether the hello was this device's live socket's.
     pub async fn announce(
         &self,
         device_id: Uuid,
         connection: Uuid,
         hello: rein_protocol::RelayHello,
-    ) {
+    ) -> bool {
         let mut features = self.features.write().await;
         let Some(peer) = features.get_mut(&device_id) else {
-            return;
+            return false;
         };
         if peer.connection != connection {
-            return;
+            return false;
         }
         peer.state = HelloState::Greeted(hello.features);
         drop(features);
         self.greeted_now.notify_waiters();
+        true
     }
 
     /// Whether one connected peer announced a feature.
@@ -1217,7 +1231,7 @@ impl RelayHub {
             .await;
     }
 
-    async fn daemon_for_machine(&self, machine_id: Uuid) -> Option<Uuid> {
+    pub async fn daemon_for_machine(&self, machine_id: Uuid) -> Option<Uuid> {
         self.peers
             .read()
             .await
@@ -1966,6 +1980,18 @@ where
                 .set_presence(device.id, user_id, machine_id, true, connected_at)
                 .await;
             if let Some(machine_id) = machine_id {
+                // A build that predates hellos cannot say it admits account
+                // devices (ADR-097); a current one says so in its hello, and
+                // a change sends it a fresh snapshot then.
+                if !announces_hello
+                    && let Err(error) = state
+                        .store
+                        .set_machine_account_links(machine_id, false)
+                        .await
+                {
+                    tracing::warn!(%machine_id, %error, "could not record a daemon's account-link support");
+                }
+                let ordered = state.relay.snapshot_guard(machine_id).await;
                 if let Ok(devices) = state.store.paired_device_wires(machine_id).await {
                     let _ = state
                         .relay
@@ -1978,6 +2004,7 @@ where
                         )
                         .await;
                 }
+                drop(ordered);
                 state
                     .relay
                     .broadcast_presence(
@@ -2459,10 +2486,26 @@ async fn dispatch(
                 return Ok(());
             }
             if let Ok(hello) = serde_json::from_slice::<rein_protocol::RelayHello>(&frame.payload) {
-                state
+                let account_links = hello
+                    .features
+                    .iter()
+                    .any(|feature| feature == rein_protocol::RELAY_FEATURE_ACCOUNT_LINKS);
+                let live = state
                     .relay
                     .announce(authed.device.id, connection, hello)
                     .await;
+                // Kept per machine, so it holds while the daemon is offline. A
+                // change links or unlinks the account's devices and sends the
+                // daemon a fresh snapshot (ADR-097).
+                if live && let Some(machine_id) = authed.device.machine_id {
+                    if let Err(error) = state
+                        .store
+                        .set_machine_account_links(machine_id, account_links)
+                        .await
+                    {
+                        tracing::warn!(%machine_id, %error, "could not record a daemon's account-link support");
+                    }
+                }
             }
             Ok(())
         }

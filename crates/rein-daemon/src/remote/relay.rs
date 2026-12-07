@@ -1564,10 +1564,7 @@ async fn serve_socket(
     let hello = RelayFrame {
         conn_id: String::new(),
         kind: RelayFrameKind::Hello,
-        payload: serde_json::to_vec(&rein_protocol::RelayHello {
-            features: vec![rein_protocol::RELAY_FEATURE_GUEST_ADMISSION.to_owned()],
-        })
-        .unwrap_or_default(),
+        payload: serde_json::to_vec(&relay_hello()).unwrap_or_default(),
     };
     let Ok(hello) = serde_json::to_string(&hello) else {
         return LinkEnd::Failed(RelayLinkError::Closed, None);
@@ -1951,6 +1948,20 @@ fn apply_snapshot(service: &SecureService, registry: &DeviceRegistry, devices: &
     for key in removed {
         super::settle_dropped_grant(service, registry, key);
         tracing::info!(key = %hex::encode(key), "revoked a device missing from the connect snapshot");
+    }
+}
+
+/// What this daemon tells the relay it understands.
+///
+/// `account_links`: it admits a device the relay marks `account_trusted`
+/// without a code (ADR-097). A relay vouches for the account's devices to a
+/// machine only after its daemon said so.
+fn relay_hello() -> rein_protocol::RelayHello {
+    rein_protocol::RelayHello {
+        features: vec![
+            rein_protocol::RELAY_FEATURE_GUEST_ADMISSION.to_owned(),
+            rein_protocol::RELAY_FEATURE_ACCOUNT_LINKS.to_owned(),
+        ],
     }
 }
 
@@ -3009,6 +3020,40 @@ mod tests {
             );
         }
         assert!(service.is_allowed(&[7u8; KEY_LEN]));
+    }
+
+    #[test]
+    fn the_hello_says_this_daemon_admits_account_devices() {
+        let hello = relay_hello();
+        assert!(
+            hello
+                .features
+                .iter()
+                .any(|feature| feature == rein_protocol::RELAY_FEATURE_ACCOUNT_LINKS)
+        );
+        assert!(
+            hello
+                .features
+                .iter()
+                .any(|feature| feature == rein_protocol::RELAY_FEATURE_GUEST_ADMISSION)
+        );
+    }
+
+    /// An older phone (before ADR-097) still claims a QR or typed code and
+    /// then shows its code check. That check waits only for its Noise
+    /// handshake with this computer to complete, not for a card on the host:
+    /// the account vouches for the claim, the key is admitted at once, and
+    /// the phone's "They match" finishes.
+    #[test]
+    fn an_older_phones_claim_is_admitted_so_its_code_check_completes() {
+        let service = SecureService::new(rein_transport::server::SecureOptions::new(
+            rein_transport::keys::DeviceIdentity::generate().unwrap(),
+        ));
+        let registry = DeviceRegistry::in_memory();
+        register_device(&service, &registry, &trusted("old-phone", 13));
+        assert!(service.is_allowed(&[13u8; KEY_LEN]));
+        assert!(registry.authorization(&[13u8; KEY_LEN]).is_some());
+        assert!(registry.pending_confirmations().is_empty());
     }
 
     #[test]

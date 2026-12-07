@@ -181,6 +181,13 @@ pub struct GuestHttpResponse {
 /// [`RelayFrameKind::GuestHttpAdmit`] before a guest upload body.
 pub const RELAY_FEATURE_GUEST_ADMISSION: &str = "guest_http_admission";
 
+/// The feature name a daemon advertises when it admits a device rein-connect
+/// vouches for through the account (`ConnectDevice::account_trusted`,
+/// ADR-097). A relay links the account's devices to a machine, and marks
+/// them trusted, only once its daemon has said this; a daemon that has not
+/// keeps the pairing and its code comparison.
+pub const RELAY_FEATURE_ACCOUNT_LINKS: &str = "account_links";
+
 /// What a peer understands, sent on its relay hello.
 ///
 /// Features are opt-in names rather than a version number: a relay keeps

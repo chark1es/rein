@@ -117,13 +117,16 @@ pub async fn build_state(config: Config) -> Result<AppState> {
         Duration::from_millis(config.push_group_window_ms.max(1)),
         Duration::from_secs(config.push_completion_max_age_secs.max(1) as u64),
     ));
+    let relay = Arc::new(RelayHub::new());
+    // Lives as long as the runtime: a relay has one.
+    let _resync = spawn_link_resync(store.clone(), Arc::clone(&relay));
     Ok(AppState {
         config,
         store,
         keystore,
         envelope,
         oidc,
-        relay: Arc::new(RelayHub::new()),
+        relay,
         rate: Arc::new(RateLimiter::new()),
         replay: Arc::new(ReplayCache::default()),
         http,
@@ -685,26 +688,44 @@ async fn auth_complete(
     Ok(Json(finish_login(&state, &flow, login).await?))
 }
 
-/// Tells the daemons of every computer a client device is now linked to
-/// about it (ADR-097), so a phone that signs in after its computer enrolled
-/// is admitted within seconds, without a daemon restart. Repeating it for a
-/// link the daemon already knows is harmless: it refreshes the same entry.
-/// A daemon that is offline learns the link from its next snapshot.
-pub async fn announce_account_links(state: &AppState, device: &crate::store::DeviceRow) {
-    if device.kind == rein_protocol::ConnectDeviceKind::Daemon.as_str()
-        || device.noise_static_public_key.is_none()
-    {
-        return;
-    }
-    let Ok(machines) = state.store.device_machines(device.id).await else {
+/// Sends each machine whose account links changed (ADR-097) a fresh
+/// snapshot, for as long as the relay runs.
+///
+/// The store marks the machines after every commit that changed who is
+/// linked; this task drains them. A snapshot is authoritative, so it carries
+/// additions and removals alike, and the per-machine snapshot lock keeps an
+/// older read from overtaking a newer one.
+pub fn spawn_link_resync(store: Store, relay: Arc<RelayHub>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            for machine_id in store.relinked().next().await {
+                resync_machine(&store, &relay, machine_id).await;
+            }
+        }
+    })
+}
+
+/// Sends a machine's online daemon its current paired devices.
+pub async fn resync_machine(store: &Store, relay: &RelayHub, machine_id: Uuid) {
+    let _ordered = relay.snapshot_guard(machine_id).await;
+    let Some(daemon) = relay.daemon_for_machine(machine_id).await else {
+        // Offline: it reads them in the snapshot it gets when it connects.
         return;
     };
-    for machine_id in machines {
-        if device.machine_id == Some(machine_id) {
-            continue;
+    match store.paired_device_wires(machine_id).await {
+        Ok(devices) => {
+            let _ = relay
+                .send(
+                    daemon,
+                    rein_protocol::RelayServerEvent::Snapshot {
+                        machine_id: machine_id.to_string(),
+                        devices,
+                    },
+                )
+                .await;
         }
-        if let Ok(wire) = state.store.link_wire(machine_id, device).await {
-            state.relay.notify_paired(machine_id, wire).await;
+        Err(error) => {
+            tracing::warn!(%machine_id, %error, "could not resync a daemon's devices")
         }
     }
 }
@@ -743,7 +764,6 @@ async fn finish_login(
             new_device,
         )
         .await?;
-    announce_account_links(state, &device).await;
 
     if let Some(refresh) = login.refresh_token.as_deref() {
         state
@@ -1034,7 +1054,6 @@ async fn finish_grant(
             new_device,
         )
         .await?;
-    announce_account_links(state, &device).await;
     let issued = state
         .store
         .issue_session(
@@ -1300,18 +1319,9 @@ async fn logout(
         .revoke_family(authed.session.family_id, "logout")
         .await?;
     // A signed-out device is no longer vouched for by the account (ADR-097):
-    // its account links go, and their daemons drop its key. Pairing links
-    // stay, as before.
-    for machine_id in state
-        .store
-        .drop_account_links_if_signed_out(authed.device.id)
-        .await?
-    {
-        state
-            .relay
-            .notify_revoked(machine_id, authed.device.id)
-            .await;
-    }
+    // once it has no live session left its account links go, and their
+    // daemons get a snapshot without it. Pairing links stay, as before.
+    state.store.reconcile_account_links(authed.user.id).await?;
     // Signing out on the phone stops its alerts immediately; it must not keep
     // receiving pushes that open a thread the person can no longer reach.
     state
@@ -1706,9 +1716,13 @@ async fn list_machines(
         Uuid::parse_str(&machine.id).is_ok_and(|id| linked.contains(&id))
     };
     // Every link is within this account, so the account vouches for the
-    // machine's published daemon key (ADR-097).
+    // machine's published daemon key (ADR-097), once its daemon said it
+    // admits devices the account vouches for. An older daemon keeps the code
+    // comparison, and the client keeps asking for one.
+    let vouched = state.store.account_link_machines(authed.user.id).await?;
     for machine in &mut machines {
-        machine.account_trusted = is_linked(machine);
+        machine.account_trusted = is_linked(machine)
+            && Uuid::parse_str(&machine.id).is_ok_and(|id| vouched.contains(&id));
     }
     if query.linked {
         // A device may see every machine on the account, but only the ones it

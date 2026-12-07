@@ -238,17 +238,15 @@ pub async fn claim_by_code(
     .await
 }
 
-/// Records the claimant's Noise key, then links it to its account's computers
-/// and tells their daemons (ADR-097), so a key registered (or replaced) at
-/// claim time reaches every computer, not only the one being claimed.
+/// Records the claimant's Noise key, then reconciles its account's links
+/// (ADR-097), so a key registered (or replaced) at claim time reaches every
+/// computer that admits account devices, not only the one being claimed.
 async fn record_noise_key(state: &AppState, authed: &Authed, key: &[u8]) -> Result<()> {
     state
         .store
         .set_device_noise_key(authed.device.id, key)
         .await?;
-    state.store.link_device_to_account(authed.device.id).await?;
-    let device = state.store.device(authed.device.id).await?;
-    crate::api::announce_account_links(state, &device).await;
+    state.store.reconcile_account_links(authed.user.id).await?;
     Ok(())
 }
 
@@ -271,8 +269,10 @@ async fn finish(
     let device = state.store.device(authed.device.id).await?;
     let mut summary = machine_summary(state, &machine).await?;
     // The claimant owns the machine, so the account vouches for the link
-    // (ADR-097): a current client skips the code comparison.
-    summary.account_trusted = true;
+    // (ADR-097) once the machine's daemon admits such devices: a current
+    // client then skips the code comparison. An older daemon keeps it.
+    let vouched = state.store.machine_account_links(machine_id).await?;
+    summary.account_trusted = vouched;
     let daemon_noise_public_key = daemon_noise_key(state, &machine).await?;
 
     state
@@ -293,7 +293,7 @@ async fn finish(
 
     let mut wire = device.to_wire();
     wire.scopes = crate::store::parse_scopes(&pairing.scopes);
-    wire.account_trusted = true;
+    wire.account_trusted = vouched;
     state.relay.notify_paired(machine_id, wire).await;
 
     Ok(PairingClaimResponse {

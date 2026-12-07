@@ -490,8 +490,11 @@ in `sign_in { state, error }`. Signing the app out leaves the computer signed in
 ### Devices of one account (ADR-097)
 
 rein-connect links every signed-in phone, desktop app and browser of an account
-to every computer of that account, with `view`, `approve`, `terminal` and
-`files` (never `admin`). The daemon learns the links from its snapshot and from
+to every computer of that account whose daemon names `account_links` in its
+relay hello, with `view`, `approve`, `terminal` and `files` (never `admin`).
+The relay keeps that answer per machine and sends no account links, and no
+`account_trusted`, to a daemon that has not given it. The daemon learns the
+links from its snapshots (a fresh one follows every change) and from
 `DevicePaired` events, both of which mark them `account_trusted`, and admits
 those keys at once: there is no code comparison. The client uses the daemon key
 rein-connect publishes for a computer marked `account_trusted` in
