@@ -444,21 +444,38 @@ describe("ThreadCache", () => {
     }
   });
 
-  it("forgets a removed machine and keeps the others", async () => {
+  it("forgets a machine that left the account and keeps the others", async () => {
     const cache = new ThreadCache(memoryBackend());
     await cache.saveHost("machine:m_1", snapshot("journal:jrn_a", { machineId: "m_1" }));
     await cache.saveHost("machine:m_2", snapshot("journal:jrn_b", { machineId: "m_2" }));
-    await cache.saveHost("local", snapshot("journal:jrn_c"));
+    await cache.saveHost(null, snapshot("journal:jrn_c"));
 
     await cache.keepMachines(new Set(["m_2"]));
     expect(await cache.loadTarget("machine:m_1")).toBeNull();
     expect(await cache.loadHost("journal:jrn_a")).toBeNull();
     expect(await cache.loadTarget("machine:m_2")).not.toBeNull();
     // A daemon reached without rein-connect is not an account's machine.
-    expect(await cache.loadTarget("local")).not.toBeNull();
+    expect(await cache.loadHost("journal:jrn_c")).not.toBeNull();
+  });
 
-    await cache.clearMachine("m_2");
-    expect(await cache.loadTarget("machine:m_2")).toBeNull();
+  it("keeps a paired daemon signed in to another account through every machine-list refresh", async () => {
+    const cache = new ThreadCache(memoryBackend());
+    // The daemon reports its own account's machine id, which this account
+    // never lists.
+    await cache.saveHost("paired:key_a", snapshot("journal:jrn_p", { machineId: "m_elsewhere" }));
+    for (let refresh = 0; refresh < 3; refresh += 1) {
+      await cache.keepMachines(new Set(["m_mine"]));
+    }
+    expect((await cache.loadTarget("paired:key_a"))?.hostKey).toBe("journal:jrn_p");
+  });
+
+  it("keeps a host another target still points at when its machine leaves", async () => {
+    const cache = new ThreadCache(memoryBackend());
+    await cache.saveHost("machine:m_1", snapshot("journal:jrn_a", { machineId: "m_1" }));
+    await cache.saveHost("paired:key_a", snapshot("journal:jrn_a", { machineId: "m_1" }));
+    await cache.keepMachines(new Set());
+    expect(await cache.loadTarget("machine:m_1")).toBeNull();
+    expect((await cache.loadTarget("paired:key_a"))?.hostKey).toBe("journal:jrn_a");
   });
 
   it("forgets the host a refused target pointed at", async () => {

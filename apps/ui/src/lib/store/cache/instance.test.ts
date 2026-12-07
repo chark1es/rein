@@ -66,17 +66,18 @@ describe("forgetRemovedMachines", () => {
     expect(await cache.loadTarget("machine:m_1")).toBeNull();
   });
 
-  it("fences a host reached another way whose machine left the account", async () => {
+  it("never touches a paired daemon whose own account machine is not listed", async () => {
     await cache.saveHost("paired:key_a", { ...host, hostKey: "journal:jrn_a", machineId: "m_1" });
     noteLiveIdentity({ target: "paired:key_a", hostKey: "journal:jrn_a" });
     const epoch = savedThreadsEpoch();
     forgetRemovedMachines([]);
     await cache.saveHost(
       "paired:key_a",
-      { ...host, hostKey: "journal:jrn_a", machineId: "m_1" },
+      { ...host, hostKey: "journal:jrn_a", machineId: "m_1", cursor: 9 },
       () => epoch === savedThreadsEpoch(),
     );
-    expect(await cache.loadHost("journal:jrn_a")).toBeNull();
+    expect(savedThreadsEpoch()).toBe(epoch);
+    expect((await cache.loadHost("journal:jrn_a"))?.cursor).toBe(9);
   });
 
   it("keeps saving for a machine still in the account", async () => {

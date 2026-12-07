@@ -488,48 +488,42 @@ export class ThreadCache {
     });
   }
 
-  /** Forgets every host that belongs to one rein-connect machine. */
-  clearMachine(machineId: string): Promise<void> {
-    return this.serial(async () => {
-      const rows = await this.backend.getAll<HostRow>("hosts");
-      const gone = new Set<string>();
-      for (const row of rows) {
-        if (row.machineId !== machineId) continue;
-        gone.add(row.key);
-        await this.dropHost(row);
-      }
-      await this.dropTargets(
-        (pointer) => gone.has(pointer.hostKey) || pointer.key === `machine:${machineId}`,
-      );
-    });
-  }
-
   /**
-   * Forgets every rein-connect machine except `keep`: a machine that left the
-   * account takes its saved threads with it.
+   * Forgets what was reached through a rein-connect machine (`machine:<id>`)
+   * that is not in `keep`: a machine that left the account takes its saved
+   * threads with it. Only those targets count. A host's own `machineId` is the
+   * account its daemon is signed in to, which for a direct pairing or a daemon
+   * reached by address can be another account entirely; such hosts keep their
+   * own forget paths and the age and size limits. A host another target still
+   * points at stays.
    */
   keepMachines(
     keep: ReadonlySet<string>,
     onGone: (hostKeys: ReadonlySet<string>) => void = () => undefined,
   ): Promise<void> {
     return this.serial(async () => {
-      const rows = await this.backend.getAll<HostRow>("hosts");
-      const gone = new Set<string>();
-      for (const row of rows) {
-        if (row.machineId === null || keep.has(row.machineId)) continue;
-        gone.add(row.key);
-      }
+      const pointers = await this.backend.getAll<TargetRow>("targets");
+      const leaving = pointers.filter(
+        (pointer) =>
+          pointer.key.startsWith("machine:") && !keep.has(pointer.key.slice("machine:".length)),
+      );
+      const leavingKeys = new Set(leaving.map((pointer) => pointer.key));
+      const stillPointed = new Set(
+        pointers
+          .filter((pointer) => !leavingKeys.has(pointer.key))
+          .map((pointer) => pointer.hostKey),
+      );
+      const gone = new Set(
+        leaving.map((pointer) => pointer.hostKey).filter((hostKey) => !stillPointed.has(hostKey)),
+      );
       // Told before anything is deleted, inside this write: a save queued
       // behind it already sees the fence.
       onGone(gone);
-      for (const row of rows) {
-        if (gone.has(row.key)) await this.dropHost(row);
+      for (const hostKey of gone) {
+        const row = await this.backend.get<HostRow>("hosts", hostKey);
+        if (row) await this.dropHost(row);
       }
-      await this.dropTargets(
-        (pointer) =>
-          gone.has(pointer.hostKey) ||
-          (pointer.key.startsWith("machine:") && !keep.has(pointer.key.slice("machine:".length))),
-      );
+      await this.dropTargets((pointer) => leavingKeys.has(pointer.key));
     });
   }
 
