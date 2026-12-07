@@ -65,7 +65,8 @@ describe("redactSecrets", () => {
       "Run tests with TOKEN=$GITHUB_TOKEN set",
       "password: <your password here>",
       "The token: string field is optional",
-      "api_key=${API_KEY}",
+      // A shell expansion, built from parts so it is not read as a template.
+      ["api_key=", "$", "{API_KEY}"].join(""),
     ]) {
       expect(redactSecrets(text), text).toBe(text);
     }

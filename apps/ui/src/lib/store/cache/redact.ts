@@ -68,11 +68,11 @@ const SECRET_NAMES = [
   "credential",
 ];
 
-const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const regexEscape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 const PEM = /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g;
 const PREFIXED = new RegExp(
-  `(^|[^A-Za-z0-9])((?:${PREFIXES.map(escape).join("|")})[A-Za-z0-9_-]{${PREFIX_MIN_TAIL},})`,
+  `(^|[^A-Za-z0-9])((?:${PREFIXES.map(regexEscape).join("|")})[A-Za-z0-9_-]{${PREFIX_MIN_TAIL},})`,
   "g",
 );
 const AUTHORIZATION = /\b(bearer|basic)\s+([A-Za-z0-9_\-./+=]{16,})/gi;
@@ -80,7 +80,7 @@ const TOKEN_HEADER = /(:\s*token\s+)([A-Za-z0-9_\-./+=]{16,})/gi;
 const JWT = /\beyJ[A-Za-z0-9_=-]{5,}\.eyJ[A-Za-z0-9_=-]{5,}\.[A-Za-z0-9_=-]{8,}/g;
 const URL_PASSWORD = /([a-z][a-z0-9+.-]*:\/\/[^\s/?#:@]+:)([^\s/?#@]+)(@)/gi;
 const ASSIGNMENT = new RegExp(
-  `((?:${SECRET_NAMES.map(escape).join("|")})[A-Za-z0-9_"']*\\s*[=:]\\s*["']?)([^\\s"',;\`]+)`,
+  `((?:${SECRET_NAMES.map(regexEscape).join("|")})[A-Za-z0-9_"']*\\s*[=:]\\s*["']?)([^\\s"',;\`]+)`,
   "gi",
 );
 const RANDOM = /[A-Za-z0-9_-]{32,}/g;
