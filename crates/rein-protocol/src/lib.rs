@@ -39,6 +39,7 @@ mod fs;
 mod git_actions;
 mod guest;
 mod harness;
+mod host_update;
 mod ids;
 pub mod import;
 pub mod issues;
@@ -103,6 +104,10 @@ pub use guest::{
 pub use harness::{
     HarnessModel, HarnessModelCatalog, HarnessModelSource, HarnessModelStatus, HarnessOutputStream,
     HarnessUpdateEvent, HarnessUpdateMethod, HarnessVersionInfo,
+};
+pub use host_update::{
+    HostUpdateEvent, HostUpdateFailure, HostUpdateStage, SelfUpdate, SelfUpdateBlock,
+    SelfUpdateMethod,
 };
 pub use ids::{
     AttachmentId, AttachmentIdError, DeviceId, HostId, QueuedMessageId, ScheduleTaskId, SubagentId,

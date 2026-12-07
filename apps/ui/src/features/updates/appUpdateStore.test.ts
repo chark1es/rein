@@ -52,6 +52,8 @@ import {
   checkForAppUpdates,
   connectAppUpdateBridgeForTests,
   getAppUpdateView,
+  holdAppRestart,
+  installAppUpdate,
   localRunningTurnCount,
   requestAppRestart,
   resetAppUpdateStoreForTests,
@@ -152,6 +154,30 @@ describe("app update store", () => {
       }),
       { timeoutMs: 2_000 },
     );
+  });
+
+  it("does not restart while Update all holds it, and closes an open question", async () => {
+    const active = bridge();
+    connectAppUpdateBridgeForTests(active);
+    applyUpdateState(downloaded);
+    setRestartConfirming(true);
+    const release = holdAppRestart();
+    const second = holdAppRestart();
+    expect(getAppUpdateView()).toMatchObject({ restartHeld: true, confirming: false });
+    // The pill, About, the toast and the question's own confirm all wait.
+    await requestAppRestart();
+    await installAppUpdate();
+    setRestartConfirming(true);
+    expect(getAppUpdateView().confirming).toBe(false);
+    expect(active.install).not.toHaveBeenCalled();
+    expect(daemon.request).not.toHaveBeenCalled();
+    release();
+    release();
+    expect(getAppUpdateView().restartHeld).toBe(true);
+    second();
+    expect(getAppUpdateView().restartHeld).toBe(false);
+    await requestAppRestart();
+    expect(active.install).toHaveBeenCalledWith("1.1.0");
   });
 
   it("asks first while a turn is running", async () => {

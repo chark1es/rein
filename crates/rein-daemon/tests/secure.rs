@@ -1895,6 +1895,52 @@ async fn a_direct_pairing_grants_exactly_the_requested_scopes() {
     daemon.stop().await;
 }
 
+#[tokio::test]
+async fn updating_the_machine_needs_the_admin_scope() {
+    // A device paired for viewing and files learns it may not update this
+    // machine, and the daemon refuses every step of it (ADR-095).
+    let client_identity = device_identity();
+    let service = Arc::new(secure(SecureOptions::new(device_identity())));
+    let daemon = boot_with(Arc::clone(&service), Arc::new(DeviceRegistry::in_memory())).await;
+    let psk = [0x43u8; TOKEN_LEN];
+    write_pairing(
+        daemon.dir.as_ref().unwrap().path(),
+        psk,
+        120,
+        vec![PairScope::View, PairScope::Files],
+    );
+    wait_for_secret(&service, psk).await;
+
+    let mut client = SecureClient::connect(&daemon, client_identity, Some(psk)).await;
+    match client.hello().await {
+        ResponseBody::Hello { self_update, .. } => {
+            let self_update = self_update.expect("this daemon reports it");
+            assert!(!self_update.allowed, "no admin scope");
+        }
+        other => panic!("unexpected hello: {other:?}"),
+    }
+    for request in [
+        ClientRequest::PrepareHostUpdate {
+            request_id: "r1".into(),
+        },
+        ClientRequest::CommitHostUpdate {
+            request_id: "r1".into(),
+            stop_running_turns: true,
+        },
+        ClientRequest::CancelHostUpdate {
+            request_id: "r1".into(),
+        },
+    ] {
+        let denied = client
+            .request(request)
+            .await
+            .expect_err("admin was not granted");
+        assert_eq!(denied.code, rein_protocol::ProtoErrorCode::Forbidden);
+    }
+    client.close().await;
+    daemon.stop().await;
+}
+
 /// Writes a direct pairing file into `dir`, as `reind pair --direct` does.
 fn write_pairing(
     dir: &std::path::Path,

@@ -415,6 +415,22 @@ pub fn admit_install(
     }
 }
 
+/// Who asked for an install.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstallOrigin {
+    /// The person's "Restart to update" in this app.
+    Local,
+    /// Another rein committed a preparation of this app's update (ADR-095).
+    Remote,
+}
+
+/// Whether an install re-checks the feed under its reservation and installs a
+/// release newer than the admitted one. Only a local one does: a remote
+/// commit's consent covers exactly the version it prepared.
+pub fn rechecks_before_install(origin: InstallOrigin) -> bool {
+    origin == InstallOrigin::Local
+}
+
 /// Whether `candidate` is a newer version than `current`, by semver; two
 /// versions that do not parse are newer when they differ.
 pub fn is_newer(candidate: &str, current: &str) -> bool {
@@ -451,6 +467,12 @@ mod tests {
     fn downloaded(version: &str) -> UpdateStatus {
         let available = on_update_available(&base(), version, Some("notes".to_owned()), 1);
         on_download_complete(&on_download_start(&available), version)
+    }
+
+    #[test]
+    fn only_a_local_install_swaps_in_a_newer_release() {
+        assert!(rechecks_before_install(InstallOrigin::Local));
+        assert!(!rechecks_before_install(InstallOrigin::Remote));
     }
 
     #[test]

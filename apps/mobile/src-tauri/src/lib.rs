@@ -28,6 +28,11 @@ tauri::ios_plugin_binding!(init_plugin_rein_secret_store);
 #[cfg(target_os = "ios")]
 tauri::ios_plugin_binding!(init_plugin_rein_push);
 
+/// The DOM event the UI's client treats as a wake (`APP_RESUMED_EVENT` in
+/// `apps/ui/src/lib/client/client.ts`).
+#[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
+const APP_RESUMED_SCRIPT: &str = "window.dispatchEvent(new Event('rein-app-resumed'));";
+
 /// Upper bound for a logical secret key.
 const MAX_SECRET_KEY: usize = 256;
 /// Upper bound for one secret, matching the desktop keychain command.
@@ -514,6 +519,19 @@ pub fn run() {
 
     #[cfg(any(target_os = "android", target_os = "ios"))]
     let builder = builder.plugin(tauri_plugin_barcode_scanner::init());
+
+    // The app came back to the foreground: tell the UI, whose client checks
+    // its connection at once (a cheap request with a 3 s deadline, then a
+    // reconnect) instead of trusting a socket that died while the phone
+    // slept (ADR-092). A DOM event needs no Tauri JS package in the UI.
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let builder = builder.on_window_event(|window, event| {
+        if matches!(event, tauri::WindowEvent::Resumed)
+            && let Some(webview) = window.app_handle().get_webview_window(window.label())
+        {
+            let _ = webview.eval(APP_RESUMED_SCRIPT);
+        }
+    });
 
     builder
         .run(tauri::generate_context!())

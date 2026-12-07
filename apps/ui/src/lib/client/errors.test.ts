@@ -55,3 +55,26 @@ describe("client-written errors", () => {
     expect(errorWords(unreadable).message).toBe("守护进程返回了客户端无法读取的内容。");
   });
 });
+
+describe("the transport's typed relay failures (ADR-091/092)", () => {
+  it("are worded from their kind in the active language", async () => {
+    const error = clientProto("internal", "relaySignedOut", { params: { reason: "signed_out" } });
+    expect(errorWords(error)).toEqual({
+      message: "This device is signed out of rein-connect.",
+      hint: "Sign in again to reach this machine through the relay.",
+    });
+    await setLocalePreference("es");
+    expect(errorWords(error).message).toBe("Este dispositivo cerró sesión en rein-connect.");
+  });
+});
+
+describe("the transport's session and restart closes (ADR-091)", () => {
+  it("are worded with the transport's own text", () => {
+    expect(errorWords(clientProto("internal", "sessionExpired")).message).toBe(
+      "This computer no longer has the session.",
+    );
+    expect(errorWords(clientProto("internal", "relayRestarting")).hint).toBe(
+      "rein reconnects in a few seconds.",
+    );
+  });
+});

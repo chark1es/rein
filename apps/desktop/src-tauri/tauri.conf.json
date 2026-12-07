@@ -60,10 +60,7 @@
       "endpoints": [
         "https://github.com/chark1es/rein/releases/latest/download/latest.json"
       ],
-      "pubkey": "__REIN_UPDATER_PUBKEY__",
-      "windows": {
-        "installMode": "passive"
-      }
+      "pubkey": "__REIN_UPDATER_PUBKEY__"
     }
   }
 }

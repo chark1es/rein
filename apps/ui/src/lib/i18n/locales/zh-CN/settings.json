@@ -1378,5 +1378,60 @@
       "outsideOnFailed": "无法开启外部智能体。",
       "outsideOffFailed": "无法关闭外部智能体。"
     }
+  },
+  "hostUpdate": {
+    "version": "版本",
+    "update": "更新",
+    "updateLabel": "更新 {{name}} 上的 rein",
+    "updateAll": "全部更新",
+    "otherMachines": "其他机器",
+    "behind_other": "有 {{count, number}} 台机器运行的 rein 早于 {{version}}。",
+    "current": "从这里能连接的机器都运行 {{version}} 或更新版本。",
+    "none": "你的 rein-connect 账户中的机器会显示在这里。",
+    "thisAppLast": "此应用最后更新，因为它需要重启。",
+    "checkingMachines": "正在检查你的机器",
+    "skip": {
+      "offline": "离线",
+      "turnedOff": "已关闭",
+      "noPermission": "无权限",
+      "alreadyUpdating": "正在更新",
+      "onThatMachine": "请在那台机器上更新",
+      "reinstallService": "请在那台机器上运行 reind service install",
+      "devBuild": "开发版本",
+      "loading": "尚未检查",
+      "didNotApply": "更新未在那台机器上生效"
+    },
+    "run": {
+      "checking": "正在检查",
+      "downloading": "正在下载",
+      "downloadingPercent": "正在下载 {{percent}}",
+      "installing": "正在安装 {{version}}",
+      "restarting": "正在重启",
+      "updated": "已更新到 {{version}}",
+      "upToDate": "已是最新",
+      "failed": "失败：{{reason}}",
+      "retry": "重试",
+      "dismiss": "关闭"
+    },
+    "failure": {
+      "unavailable": "无法从这里更新",
+      "busy": "那台机器上已有更新在进行",
+      "notApplied": "{{version}} 之前在那台机器上未生效",
+      "checkFailed": "无法连接发布服务器",
+      "downloadFailed": "更新未能下载",
+      "installFailed": "更新未能安装",
+      "notPrepared": "下载已过期",
+      "activeTurns": "期间那台机器上开始了新的工作",
+      "appUnresponsive": "那台机器上的应用没有响应",
+      "unreachable": "无法连接那台机器",
+      "didNotComeBack": "它没有及时恢复",
+      "stillOld": "它恢复后运行的是 {{version}}",
+      "cancelled": "已取消"
+    },
+    "confirmTitle": "停止正在运行的工作？",
+    "confirmBody": "更新会重启 {{machines}} 上的 rein，那里正在运行的轮次会停止。",
+    "confirmMachine_other": "{{name}}（{{count, number}} 个正在运行）",
+    "confirmMachineUnknown": "{{name}}",
+    "confirmAction": "更新并重启"
   }
 }

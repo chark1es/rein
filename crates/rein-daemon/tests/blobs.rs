@@ -261,6 +261,7 @@ impl Client {
                 | ServerFrame::AccountLimitsChanged { .. }
                 | ServerFrame::HarnessEvent { .. }
                 | ServerFrame::HarnessModelsEvent { .. }
+                | ServerFrame::HostUpdateEvent { .. }
                 | ServerFrame::ScheduleEvent { .. }
                 | ServerFrame::ImportEvent { .. }
                 | ServerFrame::ProjectCloneEvent { .. } => {}

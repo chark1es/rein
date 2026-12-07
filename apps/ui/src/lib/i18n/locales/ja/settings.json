@@ -1378,5 +1378,60 @@
       "outsideOnFailed": "外部エージェントをオンにできませんでした。",
       "outsideOffFailed": "外部エージェントをオフにできませんでした。"
     }
+  },
+  "hostUpdate": {
+    "version": "バージョン",
+    "update": "アップデート",
+    "updateLabel": "{{name}} の rein をアップデート",
+    "updateAll": "すべてアップデート",
+    "otherMachines": "ほかのマシン",
+    "behind_other": "{{count, number}} 台のマシンが {{version}} より古い rein を実行しています。",
+    "current": "ここから接続できるマシンはすべて {{version}} 以降を実行しています。",
+    "none": "rein-connect アカウントのマシンがここに表示されます。",
+    "thisAppLast": "このアプリは再起動するため、最後にアップデートされます。",
+    "checkingMachines": "マシンを確認しています",
+    "skip": {
+      "offline": "オフライン",
+      "turnedOff": "オフ",
+      "noPermission": "権限がありません",
+      "alreadyUpdating": "アップデート中",
+      "onThatMachine": "そのマシンでアップデートしてください",
+      "reinstallService": "そのマシンで reind service install を実行してください",
+      "devBuild": "開発ビルド",
+      "loading": "未確認",
+      "didNotApply": "そのマシンでアップデートが適用されませんでした"
+    },
+    "run": {
+      "checking": "確認中",
+      "downloading": "ダウンロード中",
+      "downloadingPercent": "ダウンロード中 {{percent}}",
+      "installing": "{{version}} をインストール中",
+      "restarting": "再起動中",
+      "updated": "{{version}} にアップデートしました",
+      "upToDate": "最新です",
+      "failed": "失敗: {{reason}}",
+      "retry": "再試行",
+      "dismiss": "閉じる"
+    },
+    "failure": {
+      "unavailable": "ここからはアップデートできません",
+      "busy": "そのマシンでは別のアップデートが実行中です",
+      "notApplied": "{{version}} は以前そのマシンで適用されませんでした",
+      "checkFailed": "リリースサーバーに接続できませんでした",
+      "downloadFailed": "アップデートをダウンロードできませんでした",
+      "installFailed": "アップデートをインストールできませんでした",
+      "notPrepared": "ダウンロードの有効期限が切れました",
+      "activeTurns": "その間にそのマシンで作業が始まりました",
+      "appUnresponsive": "そのマシンのアプリが応答しませんでした",
+      "unreachable": "マシンに接続できませんでした",
+      "didNotComeBack": "時間内に復帰しませんでした",
+      "stillOld": "{{version}} で復帰しました",
+      "cancelled": "キャンセルされました"
+    },
+    "confirmTitle": "実行中の作業を停止しますか？",
+    "confirmBody": "アップデートすると {{machines}} の rein が再起動し、実行中のターンは停止します。",
+    "confirmMachine_other": "{{name}}（{{count, number}} 件実行中）",
+    "confirmMachineUnknown": "{{name}}",
+    "confirmAction": "アップデートして再起動"
   }
 }

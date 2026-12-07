@@ -1,0 +1,839 @@
+//! Updating this machine from another rein (ADR-095).
+//!
+//! A client with the admin scope asks in two steps, as T3 Code's remote
+//! updates do. `PrepareHostUpdate` checks and downloads; it ends ready to
+//! install, up to date or failed. `CommitHostUpdate`, within
+//! [`PREPARED_TTL`] of a ready preparation, installs it and the daemon goes
+//! away; the client proves the update by reconnecting to the new version.
+//!
+//! Two backends do the work:
+//!
+//! - [`standalone::StandaloneBackend`]: a `reind` its service started
+//!   downloads and verifies the signed release like `reind update`, then
+//!   replaces its binary and exits with
+//!   [`crate::service::RESTART_EXIT_CODE`] so the service starts the new one;
+//! - [`desktop::DesktopChannel`]: the bundled daemon of a desktop app forwards
+//!   the request over its stdin/stdout to the app that started it, which runs
+//!   its own updater (ADR-043) and stops this daemon to install.
+//!
+//! This module owns what both share: one update at a time, the preparation's
+//! lifetime, the refusals, every bound on waiting, and the progress frames.
+
+pub mod desktop;
+pub mod standalone;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use rein_protocol::{
+    HostUpdateEvent, HostUpdateFailure, HostUpdateStage, SelfUpdate, SelfUpdateBlock,
+    SelfUpdateMethod,
+};
+use tokio::sync::{Notify, broadcast};
+use tokio::task::AbortHandle;
+use tokio::time::Instant;
+
+/// How long a preparation may take, download included.
+pub const PREPARE_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+
+/// How long a ready preparation can be committed.
+pub const PREPARED_TTL: Duration = Duration::from_secs(5 * 60);
+
+/// How long a commit may wait before the install starts changing anything.
+pub const COMMIT_TIMEOUT: Duration = Duration::from_secs(2 * 60);
+
+/// What a backend reports while it works; each call becomes one frame.
+pub type Progress = Arc<dyn Fn(HostUpdateStage) + Send + Sync>;
+
+/// A failure with the underlying error, for the frame's `detail`.
+pub type Failure = (HostUpdateFailure, Option<String>);
+
+/// How this machine updates right now.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Capability {
+    /// The method.
+    pub method: SelfUpdateMethod,
+    /// Why not, when the method is `none`.
+    pub blocked: Option<SelfUpdateBlock>,
+    /// A version whose install did not take here.
+    pub not_applied_version: Option<String>,
+}
+
+impl Capability {
+    /// No remote updates, for `reason`.
+    pub fn blocked(reason: SelfUpdateBlock) -> Self {
+        Self {
+            method: SelfUpdateMethod::None,
+            blocked: Some(reason),
+            not_applied_version: None,
+        }
+    }
+}
+
+/// The side that checks, downloads and installs.
+#[async_trait]
+pub trait Backend: Send + Sync {
+    /// How this machine updates now (a desktop app can attach or go away).
+    fn capability(&self) -> Capability;
+
+    /// Checks and downloads. Returns the terminal stage: ready to install, up
+    /// to date or failed. `progress` gets the stages before it.
+    async fn prepare(&self, request_id: &str, progress: Progress) -> HostUpdateStage;
+
+    /// Installs what `prepare` made ready under `request_id`. `Ok` means the
+    /// install has started and this process is about to stop.
+    ///
+    /// The backend bounds its own waits ([`COMMIT_TIMEOUT`]), but only until
+    /// it starts changing the installation: from then on it runs to success
+    /// or failure, so the service never gives up on a half-done install.
+    async fn commit(&self, request_id: &str, progress: Progress) -> Result<String, Failure>;
+
+    /// Drops a preparation, or stops one under way.
+    async fn cancel(&self, request_id: &str);
+}
+
+/// Counts the turns a restart would stop.
+#[async_trait]
+pub trait ActiveTurns: Send + Sync {
+    /// Turns running now.
+    async fn active_turns(&self) -> usize;
+}
+
+#[async_trait]
+impl ActiveTurns for crate::threads::ThreadManager {
+    async fn active_turns(&self) -> usize {
+        self.active_turn_count().await
+    }
+}
+
+/// Asks `serve` to stop and exit with the restart code.
+#[derive(Default)]
+pub struct RestartSignal {
+    requested: AtomicBool,
+    notify: Notify,
+}
+
+impl RestartSignal {
+    /// Asks for the restart. The permit is kept, so a `wait` that starts
+    /// later still returns.
+    pub fn request(&self) {
+        self.requested.store(true, Ordering::SeqCst);
+        self.notify.notify_one();
+    }
+
+    /// Whether a restart was asked for.
+    pub fn requested(&self) -> bool {
+        self.requested.load(Ordering::SeqCst)
+    }
+
+    /// Returns once a restart is asked for.
+    pub async fn wait(&self) {
+        if self.requested() {
+            return;
+        }
+        self.notify.notified().await;
+    }
+}
+
+/// Where the one update of this machine is.
+enum Flight {
+    Idle,
+    Preparing {
+        request_id: String,
+        generation: u64,
+        task: Option<AbortHandle>,
+    },
+    Prepared {
+        request_id: String,
+        target_version: String,
+        expires: Instant,
+    },
+    Committing {
+        request_id: String,
+    },
+}
+
+struct Inner {
+    flight: Flight,
+    generation: u64,
+}
+
+/// One machine's remote updates.
+pub struct HostUpdateService {
+    backend: Arc<dyn Backend>,
+    turns: Arc<dyn ActiveTurns>,
+    events: broadcast::Sender<HostUpdateEvent>,
+    inner: Mutex<Inner>,
+    restart: Arc<RestartSignal>,
+}
+
+impl HostUpdateService {
+    /// A service over `backend`.
+    pub fn new(
+        backend: Arc<dyn Backend>,
+        turns: Arc<dyn ActiveTurns>,
+        restart: Arc<RestartSignal>,
+    ) -> Arc<Self> {
+        let (events, _) = broadcast::channel(64);
+        Arc::new(Self {
+            backend,
+            turns,
+            events,
+            inner: Mutex::new(Inner {
+                flight: Flight::Idle,
+                generation: 0,
+            }),
+            restart,
+        })
+    }
+
+    /// The service this process runs: the desktop app's channel when the app
+    /// started it with one, otherwise the standalone updater.
+    pub async fn production(data_dir: &std::path::Path, turns: Arc<dyn ActiveTurns>) -> Arc<Self> {
+        let restart = Arc::new(RestartSignal::default());
+        let launch = launch_env();
+        let backend: Arc<dyn Backend> = if launch.desktop_control {
+            desktop::DesktopChannel::spawn_stdio()
+        } else {
+            standalone::StandaloneBackend::production(data_dir, &launch, Arc::clone(&restart)).await
+        };
+        Self::new(backend, turns, restart)
+    }
+
+    /// The restart a standalone commit asks for.
+    pub fn restart_signal(&self) -> Arc<RestartSignal> {
+        Arc::clone(&self.restart)
+    }
+
+    /// Progress frames for every request.
+    pub fn subscribe(&self) -> broadcast::Receiver<HostUpdateEvent> {
+        self.events.subscribe()
+    }
+
+    /// What `Hello` reports. `allowed` is whether the connection holds the
+    /// admin scope.
+    pub fn self_update(&self, allowed: bool) -> SelfUpdate {
+        let capability = self.backend.capability();
+        let busy = matches!(
+            self.lock().flight,
+            Flight::Preparing { .. } | Flight::Committing { .. }
+        );
+        SelfUpdate {
+            method: capability.method,
+            blocked: capability.blocked,
+            allowed,
+            busy,
+            not_applied_version: capability.not_applied_version,
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn emit(&self, request_id: &str, state: HostUpdateStage) {
+        let _ = self.events.send(HostUpdateEvent {
+            request_id: request_id.to_owned(),
+            from_version: crate::version().to_owned(),
+            state,
+        });
+    }
+
+    fn progress(self: &Arc<Self>, request_id: &str) -> Progress {
+        let service = Arc::downgrade(self);
+        let request_id = request_id.to_owned();
+        Arc::new(move |state| {
+            if let Some(service) = service.upgrade() {
+                service.emit(&request_id, state);
+            }
+        })
+    }
+
+    /// Starts a preparation. `None` when it was accepted; its frames follow.
+    pub fn prepare(self: &Arc<Self>, request_id: String) -> Option<HostUpdateFailure> {
+        let capability = self.backend.capability();
+        if capability.method == SelfUpdateMethod::None {
+            return Some(HostUpdateFailure::Unavailable {
+                blocked: capability.blocked,
+            });
+        }
+        let generation = {
+            let mut inner = self.lock();
+            match &inner.flight {
+                Flight::Preparing { .. } | Flight::Committing { .. } => {
+                    return Some(HostUpdateFailure::Busy);
+                }
+                // A new preparation replaces one nobody committed; that one's
+                // commit is refused from now on.
+                Flight::Prepared { .. } | Flight::Idle => {}
+            }
+            inner.generation += 1;
+            let generation = inner.generation;
+            inner.flight = Flight::Preparing {
+                request_id: request_id.clone(),
+                generation,
+                task: None,
+            };
+            generation
+        };
+
+        let service = Arc::clone(self);
+        let id = request_id.clone();
+        let task = tokio::spawn(async move {
+            let progress = service.progress(&id);
+            let terminal =
+                match tokio::time::timeout(PREPARE_TIMEOUT, service.backend.prepare(&id, progress))
+                    .await
+                {
+                    Ok(stage) if stage.is_terminal() => stage,
+                    Ok(other) => HostUpdateStage::Failed {
+                        failure: HostUpdateFailure::DownloadFailed,
+                        detail: Some(format!("the preparation ended at {other:?}")),
+                    },
+                    Err(_) => {
+                        service.backend.cancel(&id).await;
+                        timed_out(service.backend.capability().method)
+                    }
+                };
+            service.finish_prepare(&id, generation, terminal);
+        });
+
+        let mut inner = self.lock();
+        if let Flight::Preparing {
+            generation: current,
+            task: slot,
+            ..
+        } = &mut inner.flight
+            && *current == generation
+        {
+            *slot = Some(task.abort_handle());
+        }
+        None
+    }
+
+    fn finish_prepare(&self, request_id: &str, generation: u64, terminal: HostUpdateStage) {
+        {
+            let mut inner = self.lock();
+            let current = matches!(
+                &inner.flight,
+                Flight::Preparing { generation: g, .. } if *g == generation
+            );
+            if !current {
+                // Cancelled or replaced meanwhile; its own frame went out.
+                return;
+            }
+            inner.flight = match &terminal {
+                HostUpdateStage::ReadyToInstall { target_version } => Flight::Prepared {
+                    request_id: request_id.to_owned(),
+                    target_version: target_version.clone(),
+                    expires: Instant::now() + PREPARED_TTL,
+                },
+                _ => Flight::Idle,
+            };
+        }
+        self.emit(request_id, terminal);
+    }
+
+    /// Installs a ready preparation. `None` when the install is starting.
+    pub async fn commit(
+        self: &Arc<Self>,
+        request_id: String,
+        stop_running_turns: bool,
+    ) -> Option<HostUpdateFailure> {
+        // Checked first so a refusal leaves the preparation in place.
+        let target = match self.prepared_target(&request_id) {
+            Ok(target) => target,
+            Err(refusal) => return Some(refusal),
+        };
+        if !stop_running_turns {
+            let count = self.turns.active_turns().await;
+            if count > 0 {
+                return Some(HostUpdateFailure::ActiveTurns {
+                    count: u32::try_from(count).unwrap_or(u32::MAX),
+                });
+            }
+        }
+        {
+            let mut inner = self.lock();
+            // Claimed under the lock: a cancel or a second commit meanwhile
+            // wins or loses here, never both.
+            match &inner.flight {
+                Flight::Prepared {
+                    request_id: prepared,
+                    target_version,
+                    expires,
+                } if *prepared == request_id
+                    && *target_version == target
+                    && *expires > Instant::now() => {}
+                Flight::Committing { .. } | Flight::Preparing { .. } => {
+                    return Some(HostUpdateFailure::Busy);
+                }
+                _ => return Some(HostUpdateFailure::NotPrepared),
+            }
+            inner.flight = Flight::Committing {
+                request_id: request_id.clone(),
+            };
+        }
+
+        self.emit(
+            &request_id,
+            HostUpdateStage::Installing {
+                target_version: target,
+            },
+        );
+        // The commit runs on its own task, and the machine stays busy until
+        // it ends: the backend bounds the wait before anything changes, and
+        // an install that started is never abandoned halfway.
+        let service = Arc::clone(self);
+        tokio::spawn(async move {
+            let progress = service.progress(&request_id);
+            let result = service.backend.commit(&request_id, progress).await;
+            match result {
+                // The process is about to stop; the client proves the rest
+                // by reconnecting.
+                Ok(_) => {}
+                Err((failure, detail)) => {
+                    {
+                        let mut inner = service.lock();
+                        if matches!(
+                            &inner.flight,
+                            Flight::Committing { request_id: id } if *id == request_id
+                        ) {
+                            inner.flight = Flight::Idle;
+                        }
+                    }
+                    service.emit(&request_id, HostUpdateStage::Failed { failure, detail });
+                }
+            }
+        });
+        None
+    }
+
+    fn prepared_target(&self, request_id: &str) -> Result<String, HostUpdateFailure> {
+        let inner = self.lock();
+        match &inner.flight {
+            Flight::Prepared {
+                request_id: prepared,
+                target_version,
+                expires,
+            } if prepared == request_id && *expires > Instant::now() => Ok(target_version.clone()),
+            Flight::Committing { .. } => Err(HostUpdateFailure::Busy),
+            _ => Err(HostUpdateFailure::NotPrepared),
+        }
+    }
+
+    /// Cancels a preparation that was not committed. Unknown ids are fine.
+    pub async fn cancel(&self, request_id: String) {
+        let cancelled = {
+            let mut inner = self.lock();
+            let matches = match &inner.flight {
+                Flight::Preparing { request_id: id, .. }
+                | Flight::Prepared { request_id: id, .. } => *id == request_id,
+                _ => false,
+            };
+            if matches {
+                if let Flight::Preparing {
+                    task: Some(task), ..
+                } = &inner.flight
+                {
+                    task.abort();
+                }
+                inner.flight = Flight::Idle;
+            }
+            matches
+        };
+        if cancelled {
+            self.backend.cancel(&request_id).await;
+            self.emit(&request_id, HostUpdateStage::Cancelled);
+        }
+    }
+}
+
+fn timed_out(method: SelfUpdateMethod) -> HostUpdateStage {
+    HostUpdateStage::Failed {
+        failure: match method {
+            SelfUpdateMethod::Desktop => HostUpdateFailure::AppUnresponsive,
+            _ => HostUpdateFailure::DownloadFailed,
+        },
+        detail: Some("the update did not finish preparing in time".to_owned()),
+    }
+}
+
+/// What the process's environment said at startup.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LaunchEnv {
+    /// The desktop app started this daemon with a control channel on its
+    /// stdin and stdout.
+    pub desktop_control: bool,
+    /// [`crate::service::WINDOWS_LAUNCHER_ENV`].
+    pub windows_launcher: Option<String>,
+    /// `XPC_SERVICE_NAME`: the launchd job that started this process.
+    pub launchd_job: Option<String>,
+}
+
+/// The variable the desktop app sets when it holds the daemon's stdin and
+/// stdout as a control channel; its value is [`DESKTOP_CONTROL_STDIO`].
+pub const DESKTOP_CONTROL_ENV: &str = "REIN_DESKTOP_CONTROL";
+
+/// The one value of [`DESKTOP_CONTROL_ENV`].
+pub const DESKTOP_CONTROL_STDIO: &str = "stdio";
+
+static LAUNCH: OnceLock<LaunchEnv> = OnceLock::new();
+
+/// Reads the launch variables once and removes the two rein sets, so the
+/// harnesses this daemon starts do not inherit them.
+///
+/// # Safety
+///
+/// Changes the environment: call it before any other thread exists.
+pub unsafe fn capture_launch_env() {
+    let read = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+    let env = LaunchEnv {
+        desktop_control: read(DESKTOP_CONTROL_ENV).as_deref() == Some(DESKTOP_CONTROL_STDIO),
+        windows_launcher: read(crate::service::WINDOWS_LAUNCHER_ENV),
+        launchd_job: read("XPC_SERVICE_NAME"),
+    };
+    // SAFETY: the caller guarantees no other thread reads the environment.
+    unsafe {
+        std::env::remove_var(DESKTOP_CONTROL_ENV);
+        std::env::remove_var(crate::service::WINDOWS_LAUNCHER_ENV);
+    }
+    let _ = LAUNCH.set(env);
+}
+
+/// The launch variables, or none when they were not captured (tests and
+/// embedders).
+pub fn launch_env() -> LaunchEnv {
+    LAUNCH.get().cloned().unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    /// A backend that answers from a script.
+    struct Fake {
+        capability: Mutex<Capability>,
+        prepare: Mutex<Option<HostUpdateStage>>,
+        prepare_gate: Notify,
+        gated: bool,
+        commit: Mutex<Option<Result<String, Failure>>>,
+        commit_gate: Mutex<bool>,
+        commit_release: Notify,
+        cancels: AtomicUsize,
+    }
+
+    impl Fake {
+        fn new(method: SelfUpdateMethod) -> Arc<Self> {
+            Arc::new(Self {
+                capability: Mutex::new(Capability {
+                    method,
+                    blocked: None,
+                    not_applied_version: None,
+                }),
+                prepare: Mutex::new(Some(HostUpdateStage::ReadyToInstall {
+                    target_version: "9.9.9".into(),
+                })),
+                prepare_gate: Notify::new(),
+                gated: false,
+                commit: Mutex::new(Some(Ok("9.9.9".into()))),
+                commit_gate: Mutex::new(false),
+                commit_release: Notify::new(),
+                cancels: AtomicUsize::new(0),
+            })
+        }
+
+        fn gated(method: SelfUpdateMethod) -> Arc<Self> {
+            let mut fake = Arc::try_unwrap(Self::new(method)).ok().expect("fresh");
+            fake.gated = true;
+            Arc::new(fake)
+        }
+    }
+
+    #[async_trait]
+    impl Backend for Fake {
+        fn capability(&self) -> Capability {
+            self.capability.lock().unwrap().clone()
+        }
+
+        async fn prepare(&self, _request_id: &str, progress: Progress) -> HostUpdateStage {
+            progress(HostUpdateStage::Checking);
+            if self.gated {
+                self.prepare_gate.notified().await;
+            }
+            self.prepare.lock().unwrap().clone().expect("scripted")
+        }
+
+        async fn commit(&self, _request_id: &str, progress: Progress) -> Result<String, Failure> {
+            let gated = *self.commit_gate.lock().unwrap();
+            if gated {
+                self.commit_release.notified().await;
+            }
+            let result = self.commit.lock().unwrap().clone().expect("scripted");
+            if let Ok(version) = &result {
+                progress(HostUpdateStage::Restarting {
+                    target_version: version.clone(),
+                });
+            }
+            result
+        }
+
+        async fn cancel(&self, _request_id: &str) {
+            self.cancels.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct Turns(usize);
+
+    #[async_trait]
+    impl ActiveTurns for Turns {
+        async fn active_turns(&self) -> usize {
+            self.0
+        }
+    }
+
+    fn service(backend: Arc<Fake>, turns: usize) -> Arc<HostUpdateService> {
+        HostUpdateService::new(
+            backend,
+            Arc::new(Turns(turns)),
+            Arc::new(RestartSignal::default()),
+        )
+    }
+
+    async fn next(events: &mut broadcast::Receiver<HostUpdateEvent>) -> HostUpdateEvent {
+        tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("a frame")
+            .expect("open")
+    }
+
+    async fn prepared(service: &Arc<HostUpdateService>, id: &str) {
+        let mut events = service.subscribe();
+        assert_eq!(service.prepare(id.into()), None);
+        loop {
+            let event = next(&mut events).await;
+            if event.state.is_terminal() {
+                assert!(matches!(
+                    event.state,
+                    HostUpdateStage::ReadyToInstall { .. }
+                ));
+                return;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_machine_that_cannot_update_refuses_with_its_reason() {
+        let fake = Fake::new(SelfUpdateMethod::None);
+        fake.capability.lock().unwrap().blocked = Some(SelfUpdateBlock::NoService);
+        let service = service(fake, 0);
+        assert_eq!(
+            service.prepare("r1".into()),
+            Some(HostUpdateFailure::Unavailable {
+                blocked: Some(SelfUpdateBlock::NoService)
+            })
+        );
+        let hello = service.self_update(false);
+        assert_eq!(hello.method, SelfUpdateMethod::None);
+        assert_eq!(hello.blocked, Some(SelfUpdateBlock::NoService));
+        assert!(!hello.allowed);
+    }
+
+    #[tokio::test]
+    async fn prepare_reports_each_stage_and_ends_ready() {
+        let service = service(Fake::new(SelfUpdateMethod::Daemon), 0);
+        let mut events = service.subscribe();
+        assert_eq!(service.prepare("r1".into()), None);
+        let first = next(&mut events).await;
+        assert_eq!(first.request_id, "r1");
+        assert_eq!(first.from_version, crate::version());
+        assert_eq!(first.state, HostUpdateStage::Checking);
+        assert_eq!(
+            next(&mut events).await.state,
+            HostUpdateStage::ReadyToInstall {
+                target_version: "9.9.9".into()
+            }
+        );
+        assert!(!service.self_update(true).busy, "ready is not busy");
+    }
+
+    #[tokio::test]
+    async fn one_update_at_a_time() {
+        let fake = Fake::gated(SelfUpdateMethod::Daemon);
+        let service = service(Arc::clone(&fake), 0);
+        assert_eq!(service.prepare("r1".into()), None);
+        assert!(service.self_update(true).busy);
+        assert_eq!(service.prepare("r2".into()), Some(HostUpdateFailure::Busy));
+        fake.prepare_gate.notify_one();
+    }
+
+    #[tokio::test]
+    async fn commit_installs_only_the_ready_preparation() {
+        let service = service(Fake::new(SelfUpdateMethod::Daemon), 0);
+        assert_eq!(
+            service.commit("r1".into(), false).await,
+            Some(HostUpdateFailure::NotPrepared),
+            "nothing prepared"
+        );
+        prepared(&service, "r1").await;
+        assert_eq!(
+            service.commit("other".into(), false).await,
+            Some(HostUpdateFailure::NotPrepared)
+        );
+        let mut events = service.subscribe();
+        assert_eq!(service.commit("r1".into(), false).await, None);
+        assert_eq!(
+            next(&mut events).await.state,
+            HostUpdateStage::Installing {
+                target_version: "9.9.9".into()
+            }
+        );
+        assert_eq!(
+            next(&mut events).await.state,
+            HostUpdateStage::Restarting {
+                target_version: "9.9.9".into()
+            }
+        );
+        assert_eq!(
+            service.commit("r1".into(), false).await,
+            Some(HostUpdateFailure::Busy),
+            "a second commit"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_preparation_replaces_one_nobody_committed() {
+        let service = service(Fake::new(SelfUpdateMethod::Daemon), 0);
+        prepared(&service, "r1").await;
+        prepared(&service, "r2").await;
+        assert_eq!(
+            service.commit("r1".into(), false).await,
+            Some(HostUpdateFailure::NotPrepared),
+            "replaced"
+        );
+        assert_eq!(service.commit("r2".into(), false).await, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stale_preparation_is_refused() {
+        let service = service(Fake::new(SelfUpdateMethod::Daemon), 0);
+        prepared(&service, "r1").await;
+        tokio::time::advance(PREPARED_TTL + Duration::from_secs(1)).await;
+        assert_eq!(
+            service.commit("r1".into(), false).await,
+            Some(HostUpdateFailure::NotPrepared)
+        );
+    }
+
+    #[tokio::test]
+    async fn running_turns_stop_a_commit_unless_the_person_agreed() {
+        let service = service(Fake::new(SelfUpdateMethod::Daemon), 2);
+        prepared(&service, "r1").await;
+        assert_eq!(
+            service.commit("r1".into(), false).await,
+            Some(HostUpdateFailure::ActiveTurns { count: 2 })
+        );
+        // The refusal kept the preparation.
+        assert_eq!(service.commit("r1".into(), true).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_failed_install_reports_and_frees_the_machine() {
+        let fake = Fake::new(SelfUpdateMethod::Desktop);
+        *fake.commit.lock().unwrap() = Some(Err((
+            HostUpdateFailure::InstallFailed,
+            Some("installer did not start".into()),
+        )));
+        let service = service(fake, 0);
+        prepared(&service, "r1").await;
+        let mut events = service.subscribe();
+        assert_eq!(service.commit("r1".into(), false).await, None);
+        assert!(matches!(
+            next(&mut events).await.state,
+            HostUpdateStage::Installing { .. }
+        ));
+        assert_eq!(
+            next(&mut events).await.state,
+            HostUpdateStage::Failed {
+                failure: HostUpdateFailure::InstallFailed,
+                detail: Some("installer did not start".into())
+            }
+        );
+        assert!(!service.self_update(true).busy);
+        assert_eq!(service.prepare("r2".into()), None, "free again");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_commit_that_outlasts_the_bound_keeps_the_machine_busy_until_it_ends() {
+        let fake = Fake::new(SelfUpdateMethod::Daemon);
+        *fake.commit_gate.lock().unwrap() = true;
+        let service = service(Arc::clone(&fake), 0);
+        prepared(&service, "r1").await;
+        let mut events = service.subscribe();
+        assert_eq!(service.commit("r1".into(), false).await, None);
+        assert!(matches!(
+            next(&mut events).await.state,
+            HostUpdateStage::Installing { .. }
+        ));
+        tokio::time::sleep(COMMIT_TIMEOUT * 2).await;
+        assert!(service.self_update(true).busy, "still installing");
+        assert_eq!(service.prepare("r2".into()), Some(HostUpdateFailure::Busy));
+        fake.commit_release.notify_one();
+        assert_eq!(
+            next(&mut events).await.state,
+            HostUpdateStage::Restarting {
+                target_version: "9.9.9".into()
+            },
+            "the service did not give up on it"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_stops_a_preparation_and_drops_a_ready_one() {
+        let fake = Fake::gated(SelfUpdateMethod::Desktop);
+        let service = service(Arc::clone(&fake), 0);
+        let mut events = service.subscribe();
+        assert_eq!(service.prepare("r1".into()), None);
+        assert_eq!(next(&mut events).await.state, HostUpdateStage::Checking);
+        service.cancel("r1".into()).await;
+        assert_eq!(next(&mut events).await.state, HostUpdateStage::Cancelled);
+        assert_eq!(fake.cancels.load(Ordering::SeqCst), 1);
+        assert!(!service.self_update(true).busy);
+
+        service.cancel("unknown".into()).await;
+        assert_eq!(
+            fake.cancels.load(Ordering::SeqCst),
+            1,
+            "unknown ids are no-ops"
+        );
+
+        let ready = service_ready().await;
+        ready.cancel("r1".into()).await;
+        assert_eq!(
+            ready.commit("r1".into(), false).await,
+            Some(HostUpdateFailure::NotPrepared)
+        );
+    }
+
+    async fn service_ready() -> Arc<HostUpdateService> {
+        let service = service(Fake::new(SelfUpdateMethod::Daemon), 0);
+        prepared(&service, "r1").await;
+        service
+    }
+
+    #[tokio::test]
+    async fn the_restart_signal_keeps_its_permit() {
+        let signal = RestartSignal::default();
+        assert!(!signal.requested());
+        signal.request();
+        tokio::time::timeout(Duration::from_secs(1), signal.wait())
+            .await
+            .expect("returns at once");
+        assert!(signal.requested());
+    }
+}

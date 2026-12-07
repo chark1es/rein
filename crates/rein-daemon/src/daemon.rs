@@ -908,6 +908,13 @@ impl DaemonBuilder {
             }),
         );
 
+        // Updating this machine from another rein (ADR-095).
+        let host_updates = crate::host_update::HostUpdateService::production(
+            &self.config.data_dir,
+            Arc::clone(&manager) as Arc<dyn crate::host_update::ActiveTurns>,
+        )
+        .await;
+
         let relay_dialer = Arc::new(crate::remote::RelayDialer::new());
         let alert_settings = Arc::new(crate::alerts::AgentAlertSettingsStore::open(
             &self.config.data_dir,
@@ -933,6 +940,7 @@ impl DaemonBuilder {
             harness_versions,
             harness_models,
             account_limits,
+            host_updates,
             projects,
             import,
             manager,
@@ -1013,6 +1021,8 @@ pub struct Daemon {
     harness_versions: Arc<crate::harness_versions::HarnessVersionService>,
     harness_models: Arc<crate::harness_models::HarnessModelService>,
     account_limits: Arc<crate::account_limits::AccountLimitService>,
+    /// Updates of this machine asked for from another rein (ADR-095).
+    host_updates: Arc<crate::host_update::HostUpdateService>,
     acp_agents: Arc<crate::acp_agents::AcpAgentService>,
     projects: Arc<crate::projects::ProjectService>,
     import: Arc<crate::import::ImportService>,
@@ -1107,6 +1117,11 @@ impl Daemon {
     /// Harness model detection and cache (tests and diagnostics).
     pub fn harness_models(&self) -> Arc<crate::harness_models::HarnessModelService> {
         Arc::clone(&self.harness_models)
+    }
+
+    /// Remote updates of this machine (ADR-095).
+    pub fn host_updates(&self) -> Arc<crate::host_update::HostUpdateService> {
+        Arc::clone(&self.host_updates)
     }
 
     /// Bound configuration.
@@ -1315,6 +1330,7 @@ impl Daemon {
             harness_versions: Arc::clone(&self.harness_versions),
             harness_models: Arc::clone(&self.harness_models),
             account_limits: Arc::clone(&self.account_limits),
+            host_updates: Arc::clone(&self.host_updates),
             acp_agents: Arc::clone(&self.acp_agents),
             projects: Arc::clone(&self.projects),
             import: Arc::clone(&self.import),
@@ -2040,13 +2056,30 @@ async fn watch_direct_pairing(
 pub async fn serve(config: Config) -> anyhow::Result<()> {
     let daemon = DaemonBuilder::new(config).build().await?;
     let models = daemon.harness_models();
+    let restart = daemon.host_updates().restart_signal();
     let bound = daemon.bind().await?;
     // Detect every harness's models as soon as the daemon is up, so the
     // first picker opens on a fresh list. Reads are answered from the cache
     // meanwhile.
     models.start();
+    // Listening for SIGTERM before saying it is ready: from that line on, a
+    // stop is graceful (a signal before the listener would kill it outright).
+    let shutdown = crate::supervisor::ShutdownSignal::install();
     tracing::info!(addr = %bound.local_addr(), "reind ready");
-    bound.serve(crate::supervisor::shutdown_signal()).await
+    let stop = Arc::clone(&restart);
+    bound
+        .serve(async move {
+            tokio::select! {
+                () = shutdown.recv() => {}
+                () = stop.wait() => tracing::info!("stopping to start the updated reind"),
+            }
+        })
+        .await?;
+    if restart.requested() {
+        // A failure code, so the service starts the new binary (ADR-095).
+        std::process::exit(crate::service::RESTART_EXIT_CODE);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
