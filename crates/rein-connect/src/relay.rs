@@ -325,8 +325,9 @@ pub struct RelayHub {
     /// answer.
     features: RwLock<HashMap<Uuid, PeerHello>>,
     /// One lock per machine around reading and sending its daemon a snapshot,
-    /// so an older read can never be sent after a newer one (ADR-097).
-    snapshots: tokio::sync::Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
+    /// so an older read can never be sent after a newer one (ADR-097). An
+    /// entry lives only while a guard holds or waits for it.
+    snapshots: SnapshotLocks,
     /// Wakes every guest exchange that is waiting for a peer's hello.
     greeted_now: Notify,
     /// Data frames dropped because their target was too slow.
@@ -342,6 +343,40 @@ pub struct RelayHub {
     /// Holds `/relay` upgrades just after they are counted, for tests.
     #[cfg(test)]
     auth_gate: std::sync::Mutex<Option<AuthGate>>,
+}
+
+/// The per-machine snapshot locks; see [`RelayHub::snapshot_guard`].
+type SnapshotLocks = Arc<std::sync::Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>>;
+
+/// One machine's snapshot lock, held. Dropping it releases the lock and,
+/// when nobody else holds or waits for it, forgets the machine, so the map
+/// does not grow with every machine the relay ever served.
+#[derive(Debug)]
+pub struct SnapshotGuard {
+    held: Option<tokio::sync::OwnedMutexGuard<()>>,
+    lock: Arc<tokio::sync::Mutex<()>>,
+    machine_id: Uuid,
+    locks: SnapshotLocks,
+}
+
+impl Drop for SnapshotGuard {
+    fn drop(&mut self) {
+        drop(self.held.take());
+        let mut locks = self
+            .locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // A waiter clones the lock under this same map lock before it waits,
+        // so two references (the map's and this guard's) mean nobody else
+        // holds or wants it.
+        if Arc::strong_count(&self.lock) == 2
+            && locks
+                .get(&self.machine_id)
+                .is_some_and(|entry| Arc::ptr_eq(entry, &self.lock))
+        {
+            locks.remove(&self.machine_id);
+        }
+    }
 }
 
 /// A test's hold on `/relay` upgrades: `reached` fires when one is parked,
@@ -362,7 +397,7 @@ impl Default for RelayHub {
             presence_locks: std::sync::Mutex::default(),
             guests: RwLock::default(),
             features: RwLock::default(),
-            snapshots: tokio::sync::Mutex::default(),
+            snapshots: SnapshotLocks::default(),
             greeted_now: Notify::new(),
             dropped: AtomicU64::new(0),
             heartbeats: AtomicU64::new(0),
@@ -715,9 +750,31 @@ impl RelayHub {
 
     /// Holds `machine_id`'s snapshot lock: read its devices and send them
     /// while holding it.
-    pub async fn snapshot_guard(&self, machine_id: Uuid) -> tokio::sync::OwnedMutexGuard<()> {
-        let lock = Arc::clone(self.snapshots.lock().await.entry(machine_id).or_default());
-        lock.lock_owned().await
+    pub async fn snapshot_guard(&self, machine_id: Uuid) -> SnapshotGuard {
+        let lock = Arc::clone(
+            self.snapshots
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .entry(machine_id)
+                .or_default(),
+        );
+        let held = Arc::clone(&lock).lock_owned().await;
+        SnapshotGuard {
+            held: Some(held),
+            lock,
+            machine_id,
+            locks: Arc::clone(&self.snapshots),
+        }
+    }
+
+    /// How many machines have a snapshot lock right now: one per machine
+    /// whose guard is held or awaited, none once they are all released.
+    #[doc(hidden)]
+    pub fn snapshot_locks(&self) -> usize {
+        self.snapshots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
     }
 
     /// Records the features a peer announced on its relay hello.
@@ -2541,6 +2598,57 @@ mod tests {
     use crate::push::FcmClient;
     use crate::rate_limit::RateLimiter;
     use crate::store::{DeviceRow, SessionRow, Store, UserRow};
+
+    #[tokio::test]
+    async fn snapshot_locks_are_forgotten_once_released() {
+        let hub = RelayHub::default();
+        for _ in 0..50 {
+            drop(hub.snapshot_guard(Uuid::now_v7()).await);
+        }
+        assert_eq!(hub.snapshot_locks(), 0, "released locks are not kept");
+
+        // A lock that someone still waits for stays, and the waiter gets it.
+        let machine = Uuid::now_v7();
+        let first = hub.snapshot_guard(machine).await;
+        let hub = Arc::new(hub);
+        let waiter = tokio::spawn({
+            let hub = Arc::clone(&hub);
+            async move {
+                let _second = hub.snapshot_guard(machine).await;
+            }
+        });
+        while hub
+            .snapshots
+            .lock()
+            .unwrap()
+            .get(&machine)
+            // The map, the first guard (twice: its lock and its hold) and
+            // the waiter (its lock and the one it is waiting with).
+            .is_none_or(|lock| Arc::strong_count(lock) < 5)
+        {
+            tokio::task::yield_now().await;
+        }
+        drop(first);
+        assert_eq!(hub.snapshot_locks(), 1, "kept while the waiter needs it");
+        waiter.await.expect("the waiter got the lock");
+        assert_eq!(hub.snapshot_locks(), 0, "forgotten after the last release");
+
+        // Many guards for one machine, held one after the other, never leave
+        // more than one entry and none at the end.
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let hub = Arc::clone(&hub);
+            tasks.push(tokio::spawn(async move {
+                let _guard = hub.snapshot_guard(machine).await;
+                tokio::task::yield_now().await;
+                assert!(hub.snapshot_locks() <= 1);
+            }));
+        }
+        for task in tasks {
+            task.await.expect("guard task");
+        }
+        assert_eq!(hub.snapshot_locks(), 0);
+    }
 
     /// An `AppState` whose database is never dialled.
     ///
