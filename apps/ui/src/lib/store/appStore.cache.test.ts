@@ -4,7 +4,7 @@ import type { CursorSeed, EventEnvelope, ReadyInfo } from "@/lib/client/types";
 
 import { memoryBackend } from "./cache/backend";
 import { CACHE_LIMITS, ThreadCache } from "./cache/threadCache";
-import { createThreadLog, type StreamTurn, type ThreadLog } from "./projection";
+import { createThreadLog, foldEvent, type StreamTurn, type ThreadLog } from "./projection";
 
 /**
  * Boot from saved threads and catch up after a gap (ADR-094), against a fake
@@ -307,25 +307,81 @@ describe("boot from saved threads", () => {
 });
 
 describe("catching up once connected", () => {
-  it("replaces the saved list and reads only the gap after a confirmed cursor", async () => {
-    const app = await boot(await savedCache(), "t1");
-    connect(ready());
+  it("rebuilds a saved log from 0 even after a confirmed cursor, keeping the saved copy on screen until then", async () => {
+    // A thread with an attachment and a finished tool call, as the daemon
+    // sends it. The saved copy keeps neither the attachment id nor the output.
+    const events: Array<{ seq: number; event: Event }> = [
+      {
+        seq: 1,
+        event: {
+          type: "item_completed",
+          thread_id: "t1",
+          turn_id: "turn_1",
+          item: {
+            kind: "message",
+            item_id: "item_user_1",
+            role: "user",
+            text: "see attached",
+            attachments: [
+              { id: "att_1", name: "notes.txt", mime: "text/plain", size: 4, local_path: "/tmp/n" },
+            ],
+          },
+        } as Event,
+      },
+      {
+        seq: 2,
+        event: {
+          type: "tool_call",
+          thread_id: "t1",
+          turn_id: "turn_1",
+          tool_call: {
+            tool_call_id: "call_1",
+            name: "Bash",
+            status: "completed",
+            summary: "ls",
+            input: { command: "ls" },
+            output: "README.md",
+            started_at: "2026-12-01T00:00:00.000Z",
+            completed_at: "2026-12-01T00:00:01.000Z",
+          },
+        } as Event,
+      },
+    ];
+    let full = createThreadLog();
+    for (const { seq, event } of events) full = { ...foldEvent(full, event), nextSeq: seq };
+    const cache = new ThreadCache(memoryBackend());
+    await cache.saveHost("machine:m_1", { ...SAVED_HOST, cursor: 2 });
+    await cache.saveLogs("journal:jrn_a", [{ threadId: "t1", log: { ...full, loaded: true } }]);
+    const app = await boot(cache, "t1");
+    const saved = app.getState().logs.t1;
+    expect(saved).toMatchObject({ saved: true, cached: true });
+
+    let onScreenDuringLoad: unknown = null;
+    fake.answers.set("get_thread", (body) => {
+      onScreenDuringLoad = app.getState().logs.t1;
+      return page(
+        "t1",
+        events.filter((row) => row.seq > Number(body.since_seq)),
+        2,
+      );
+    });
+    // The daemon accepted the saved cursor (2): the log is still rebuilt.
+    connect(ready({ resumedFrom: 2 }));
     await flush();
 
-    const state = app.getState();
-    expect(state.savedData).toBeNull();
-    expect(Object.values(state.threads).map((thread) => thread.title)).toEqual([
-      "Live one",
-      "Live three",
-    ]);
     expect(sent("get_thread")).toEqual([
-      expect.objectContaining({ thread_id: "t1", since_seq: 38 }),
+      expect.objectContaining({ thread_id: "t1", since_seq: 0 }),
     ]);
-    const log = state.logs.t1;
-    expect(log?.cached).toBeUndefined();
-    expect(log?.saved).toBeUndefined();
-    expect(log?.nextSeq).toBe(41);
-    expect(log?.turns.map((kept) => kept.id)).toEqual(["u1", "u2"]);
+    // The saved copy stayed on screen while the rebuild was read.
+    expect(onScreenDuringLoad).toMatchObject({ saved: true, turns: saved?.turns });
+    const rebuilt = app.getState().logs.t1;
+    expect(rebuilt?.saved).toBeUndefined();
+    expect(rebuilt?.cached).toBeUndefined();
+    const items = rebuilt?.turns.flatMap((turn) => turn.items) ?? [];
+    const message = items.find((item) => item.kind === "message");
+    const tool = items.find((item) => item.kind === "tool");
+    expect(message?.kind === "message" && message.attachments[0]?.id).toBe("att_1");
+    expect(tool?.kind === "tool" && tool.toolCall.output).toBe("README.md");
   });
 
   it("rebuilds a saved log whole when the daemon confirmed no cursor", async () => {

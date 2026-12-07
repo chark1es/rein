@@ -5845,10 +5845,12 @@ server replay with a snapshot fallback; this adopts that shape without changing 
   `hello.journal_id` matches. A subscribe answer whose head is below the cursor asked from is a
   reset (an older daemon reports a wiped or replaced journal only this way): the client moves its
   cursors to the head, confirms no cursor and reports `snapshotRequired`. `ReadyInfo.resumedFrom` is
-  the cursor the daemon accepted and replayed after. A saved log follows on from its `nextSeq` only
-  when that is at or below `resumedFrom`; otherwise (no confirmed cursor, a `machine:` host, a
-  trimmed copy, `snapshot_required` or a reset) it is rebuilt from 0 and swapped in whole. Retrying
-  a failed thread follows the same rule.
+  the cursor the daemon accepted and replayed after; it seeds only the global stream. A saved log
+  is always rebuilt from 0 once connected, even after a confirmed cursor: the saved copy has no
+  attachment ids, tool input or output, so following on from it would leave those missing. The
+  saved copy stays on screen until the rebuilt log replaces it whole, and only that rebuild clears
+  the saved marker. A live log that went stale on this journal (a failed or interrupted read)
+  reads only the gap after its own cursor. Retrying a failed thread follows the same rules.
 - `snapshot_required` stops every open log from taking live events at once and rebuilds each from
   0, so an event that lands between the answer and the reload cannot move a log past the gap.
 - A saved or stale log never folds live events. A loading log holds them (up to 2,000) and the load

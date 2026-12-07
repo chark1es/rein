@@ -1230,12 +1230,6 @@ let lastLiveHostKey: string | null = null;
  * generation writes nothing: its log belongs to a view that is gone.
  */
 let viewGeneration = 0;
-/**
- * The cursor the daemon accepted and replayed from on the live journal
- * (`ReadyInfo.resumedFrom`). A saved transcript is extended only from a
- * `nextSeq` at or below it; anything else is reloaded whole (ADR-094).
- */
-let confirmedCursor: number | null = null;
 /** Threads whose saved log this connection already looked for. */
 const savedLogLookups = new Set<ThreadId>();
 /** What was last written, by identity: unchanged state is never rewritten. */
@@ -1264,7 +1258,6 @@ function resetCacheSession(): void {
   liveMachineId = null;
   liveEpoch = -1;
   listedHostKey = null;
-  confirmedCursor = null;
   savedLogLookups.clear();
   savedThreadsRef = null;
   savedCursor = -1;
@@ -1422,14 +1415,15 @@ async function showSavedLog(threadId: ThreadId): Promise<void> {
 }
 
 /**
- * Reads what a log that is not live is missing. Only a transcript whose
- * cursor the daemon confirmed on this journal reads just the gap after it;
- * a trimmed one, or a saved one with no confirmed cursor at or past it, is
- * rebuilt from the start and swapped in whole (ADR-094).
+ * Reads what a log that is not live is missing. A saved copy is always
+ * rebuilt from the start: it was saved without attachment ids, tool input and
+ * output, so following on from its cursor would leave those missing for good.
+ * It stays on screen until the rebuilt log replaces it whole. A live log that
+ * went stale (a failed or interrupted read on this journal) reads only the gap
+ * after its own cursor (ADR-094).
  */
 function catchUpLog(threadId: ThreadId, log: ThreadLog): Promise<void> {
-  const confirmed = !log.saved || (confirmedCursor !== null && log.nextSeq <= confirmedCursor);
-  return log.truncated || !confirmed
+  return log.saved || log.truncated
     ? loadThread(threadId, 0, { fresh: true })
     : loadThread(threadId, log.nextSeq);
 }
@@ -1457,8 +1451,6 @@ function adoptLiveHost(info: ReadyInfo): void {
   liveEpoch = savedThreadsEpoch();
   // The list on screen is this connection's only once it sends one.
   listedHostKey = null;
-  confirmedCursor =
-    hostKey?.startsWith("journal:") && !info.snapshotRequired ? (info.resumedFrom ?? null) : null;
   if (info.snapshotRequired) {
     const state = getState();
     const logs: Record<ThreadId, ThreadLog> = {};

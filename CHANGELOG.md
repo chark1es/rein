@@ -41,8 +41,8 @@ All notable changes to rein are recorded here. The format follows
 - **Your threads are there before the connection is.** The phone app (and a desktop or browser
   paired to a computer through rein-connect or a direct pairing) keeps a bounded copy of each
   computer's thread list and recently opened threads, so it opens on your threads at once, offline
-  too, marked as saved until the computer answers. Opening a saved thread reads only what happened
-  since, when the computer confirms where the copy left off, and reloads it whole otherwise. The
+  too, marked as saved until the computer answers. Opening a saved thread shows the saved copy at
+  once and reloads it whole from the computer as soon as it answers. The
   copy is kept per computer (never per address), leaves out tool output and anything that looks
   like a password, key or token, is at most 50 MB, and is deleted on sign-out, account deletion,
   when a computer or pairing is removed or replaced, and after 30 days (ADR-094).
