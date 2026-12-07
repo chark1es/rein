@@ -780,10 +780,6 @@ struct DialerState {
     session: SessionIdentity,
 }
 
-/// How long a published alert may wait for its frame to be written before
-/// it is kept for the next attempt instead.
-const ALERT_WRITE_WAIT: Duration = Duration::from_secs(5);
-
 impl RelayDialer {
     /// Creates a dialer with no socket yet.
     pub fn new() -> Self {
@@ -875,46 +871,56 @@ impl RelayDialer {
             .is_some()
     }
 
-    /// Publishes one agent-activity transition over the shared relay socket.
+    /// Hands one agent-activity transition to the shared relay socket,
+    /// without waiting.
     ///
-    /// Connect reads only this fixed payload (ADR-051). It goes out only on a
-    /// socket that `session` authenticated, and counts as delivered only once
-    /// the writer has written its frame: a socket that is not attached,
-    /// belongs to another session, or dies first reports false, and the
-    /// caller keeps the alert.
-    pub async fn publish_activity(
+    /// Connect reads only this fixed payload (ADR-051). It is queued only on a
+    /// socket that `session` authenticated; the receipt fires once the writer
+    /// has written its frame, and is dropped unfired if the socket dies
+    /// first. `None` means it could not be queued: not attached, another
+    /// session's socket, or a full queue.
+    pub fn send_activity(
+        &self,
+        activity: rein_protocol::AgentActivity,
+        session: Option<&SessionIdentity>,
+    ) -> Option<oneshot::Receiver<()>> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()?;
+        if session != Some(&state.session) {
+            return None;
+        }
+        let payload = match serde_json::to_vec(&activity) {
+            Ok(payload) => payload,
+            Err(error) => {
+                tracing::warn!(%error, "could not serialise an agent activity");
+                return None;
+            }
+        };
+        let frame = RelayFrame {
+            conn_id: String::new(),
+            kind: RelayFrameKind::Activity,
+            payload,
+        };
+        let (written, receipt) = oneshot::channel();
+        state.alerts.try_send((frame, written)).ok()?;
+        Some(receipt)
+    }
+
+    /// [`Self::send_activity`], then waits for the receipt.
+    #[cfg(test)]
+    async fn publish_activity(
         &self,
         activity: rein_protocol::AgentActivity,
         session: Option<&SessionIdentity>,
     ) -> bool {
-        let Some(state) = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-        else {
+        let Some(receipt) = self.send_activity(activity, session) else {
             return false;
         };
-        if session != Some(&state.session) {
-            return false;
-        }
-        let frame = match serde_json::to_vec(&activity) {
-            Ok(payload) => RelayFrame {
-                conn_id: String::new(),
-                kind: RelayFrameKind::Activity,
-                payload,
-            },
-            Err(error) => {
-                tracing::warn!(%error, "could not serialise an agent activity");
-                return false;
-            }
-        };
-        let (written, receipt) = oneshot::channel();
-        if state.alerts.try_send((frame, written)).is_err() {
-            return false;
-        }
         matches!(
-            tokio::time::timeout(ALERT_WRITE_WAIT, receipt).await,
+            tokio::time::timeout(crate::alerts::ALERT_WRITE_WAIT, receipt).await,
             Ok(Ok(()))
         )
     }
