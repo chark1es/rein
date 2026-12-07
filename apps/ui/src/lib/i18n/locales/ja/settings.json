@@ -180,6 +180,7 @@
     "holdCtrl": "Ctrl を押しながらキーを押してください。",
     "needsModifier": "ショートカットには Cmd または Ctrl とキーの組み合わせが必要です。",
     "alreadyUsed": "「{{command}}」で使用されています。",
+    "browserReserved": "このショートカットはブラウザーが使用しています。別のものを選んでください。",
     "defaultTaken": "{{shortcut}} は「{{command}}」で使用中",
     "notSet": "未設定",
     "pressNew": "新しいショートカットを押してください。Esc でキャンセルします。",

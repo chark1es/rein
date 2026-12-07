@@ -182,6 +182,7 @@
     "holdCtrl": "Hold Ctrl with the key.",
     "needsModifier": "Shortcuts need Cmd or Ctrl plus a key.",
     "alreadyUsed": "Already used by “{{command}}”.",
+    "browserReserved": "Your browser keeps this shortcut for itself. Pick another.",
     "defaultTaken": "{{shortcut}} is used by {{command}}",
     "notSet": "Not set",
     "pressNew": "Press the new shortcut. Esc cancels.",

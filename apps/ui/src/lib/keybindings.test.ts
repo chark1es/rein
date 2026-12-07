@@ -186,3 +186,64 @@ describe("a saved binding on a chord that became another command's default", () 
     expect(new Set(all).size).toBe(all.length);
   });
 });
+
+describe("shortcuts in a browser tab (ADR-098)", () => {
+  const tauri = { __TAURI_INTERNALS__: { invoke: () => Promise.resolve(null) } };
+  function storage(saved: string | null = null) {
+    return { localStorage: { getItem: () => saved, setItem: () => undefined } };
+  }
+
+  async function keybindingsIn(window: object) {
+    vi.stubGlobal("window", window);
+    vi.resetModules();
+    return import("./keybindings");
+  }
+
+  it("gives every default the browser keeps for itself a browser chord", async () => {
+    const keys = await keybindingsIn(storage());
+    const used = new Set<string>();
+    for (const command of keys.COMMANDS) {
+      const binding = keys.defaultBinding(command);
+      expect(keys.BROWSER_RESERVED.has(binding), `${command.id}: ${binding}`).toBe(false);
+      expect(used.has(binding), `${command.id}: ${binding} is taken`).toBe(false);
+      used.add(binding);
+    }
+    expect(keys.bindingFor("thread.new")).toBe("mod+shift+o");
+    expect(keys.bindingFor("nav.pulls")).toBe("mod+shift+g");
+    expect(keys.bindingFor("nav.issues")).toBe("mod+shift+x");
+    vi.unstubAllGlobals();
+  });
+
+  it("keeps the desktop's defaults in the desktop shell", async () => {
+    const keys = await keybindingsIn({ ...storage(), ...tauri });
+    expect(keys.bindingFor("thread.new")).toBe("mod+shift+n");
+    expect(keys.bindingFor("nav.issues")).toBe("mod+shift+i");
+    vi.unstubAllGlobals();
+  });
+
+  it("matches the browser chord, which the palette and menus show", async () => {
+    const keys = await keybindingsIn(storage());
+    const chord = keys.chordFromEvent(press("KeyO", "O", { shiftKey: true }));
+    expect(chord ? keys.matchCommand(chord) : null).toBe("thread.new");
+    expect(keys.chordText(keys.bindingFor("thread.new"), false)).toBe("Ctrl+Shift+O");
+    vi.unstubAllGlobals();
+  });
+
+  it("refuses a reserved chord in Settings, only in a browser", async () => {
+    const browser = await keybindingsIn(storage());
+    expect(browser.rebind("nav.usage", "mod+t")).toMatchObject({ ok: false });
+    const desktop = await keybindingsIn({ ...storage(), ...tauri });
+    expect(desktop.rebind("nav.usage", "mod+t")).toEqual({ ok: true });
+    vi.unstubAllGlobals();
+  });
+
+  it("resets a browser default to the browser chord", async () => {
+    const keys = await keybindingsIn(storage(JSON.stringify({ "thread.new": "mod+shift+y" })));
+    expect(keys.isCustomized("thread.new")).toBe(true);
+    keys.resetBinding("thread.new");
+    expect(keys.bindingFor("thread.new")).toBe("mod+shift+o");
+    expect(keys.rebind("thread.new", "mod+shift+o")).toEqual({ ok: true });
+    expect(keys.isCustomized("thread.new")).toBe(false);
+    vi.unstubAllGlobals();
+  });
+});

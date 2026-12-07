@@ -79,7 +79,53 @@ export type CommandSpec = {
    * command's default.
    */
   fallbacks?: readonly string[];
+  /**
+   * The default in a browser tab, when `binding` is a chord the browser keeps
+   * for itself (`BROWSER_RESERVED`): a new window, devtools and the like never
+   * reach the page. Like T3 Code's web build, the command moves instead of
+   * silently doing nothing (ADR-098).
+   */
+  webBinding?: string;
 };
+
+/**
+ * Chords a browser handles before the page can stop them, in at least one of
+ * Chrome, Firefox, Safari and Edge on some platform: new and closed windows
+ * and tabs, quitting, private windows (Firefox's is `mod+shift+p`), devtools
+ * (`mod+shift+i`/`j`/`c` outside macOS) and macOS's hide and minimize. A
+ * browser tab never gets one as a default, and Settings refuses them there.
+ */
+export const BROWSER_RESERVED: ReadonlySet<string> = new Set([
+  "mod+n",
+  "mod+shift+n",
+  "mod+t",
+  "mod+shift+t",
+  "mod+w",
+  "mod+shift+w",
+  "mod+q",
+  "mod+shift+q",
+  "mod+tab",
+  "mod+shift+tab",
+  "mod+shift+p",
+  "mod+shift+i",
+  "mod+shift+j",
+  "mod+shift+c",
+  "mod+m",
+  "mod+h",
+]);
+
+/** A browser tab, not the desktop or phone shell. */
+export function inBrowserTab(): boolean {
+  if (typeof window === "undefined") return false;
+  const internals = (window as unknown as { __TAURI_INTERNALS__?: { invoke?: unknown } })
+    .__TAURI_INTERNALS__;
+  return typeof internals?.invoke !== "function";
+}
+
+/** A command's default here: its browser chord in a tab, else its own. */
+export function defaultBinding(spec: CommandSpec): string {
+  return inBrowserTab() && spec.webBinding ? spec.webBinding : spec.binding;
+}
 
 export const COMMANDS: readonly CommandSpec[] = [
   {
@@ -98,6 +144,7 @@ export const COMMANDS: readonly CommandSpec[] = [
     id: "thread.new",
     group: "General",
     binding: "mod+shift+n",
+    webBinding: "mod+shift+o",
     inInputs: true,
   },
   { id: "settings.open", group: "General", binding: "mod+,", inInputs: true },
@@ -117,12 +164,14 @@ export const COMMANDS: readonly CommandSpec[] = [
     id: "nav.pulls",
     group: "Navigate",
     binding: "mod+shift+p",
+    webBinding: "mod+shift+g",
     inInputs: true,
   },
   {
     id: "nav.issues",
     group: "Navigate",
     binding: "mod+shift+i",
+    webBinding: "mod+shift+x",
     inInputs: true,
   },
   {
@@ -475,7 +524,7 @@ export function bindingFor(id: CommandId): string {
  */
 export function bindingAfterReset(id: CommandId): string {
   const spec = commandSpec(id);
-  for (const candidate of [spec.binding, ...(spec.fallbacks ?? [])]) {
+  for (const candidate of [defaultBinding(spec), ...(spec.fallbacks ?? [])]) {
     if (!savedOnOther(candidate, id)) return candidate;
   }
   return "";
@@ -487,13 +536,13 @@ export function bindingAfterReset(id: CommandId): string {
  */
 export function defaultTakenBy(id: CommandId): { binding: string; by: CommandId } | null {
   if (overrides[id] !== undefined) return null;
-  const binding = commandSpec(id).binding;
+  const binding = defaultBinding(commandSpec(id));
   const by = savedOnOther(binding, id);
   return by ? { binding, by } : null;
 }
 
 export function isCustomized(id: CommandId): boolean {
-  return overrides[id] !== undefined && overrides[id] !== commandSpec(id).binding;
+  return overrides[id] !== undefined && overrides[id] !== defaultBinding(commandSpec(id));
 }
 
 /** The command a chord already runs, other than `except`. */
@@ -516,6 +565,9 @@ export function rebind(id: CommandId, binding: string): RebindResult {
     return { ok: false, reason: i18n.t("settings:shortcuts.needsModifier") };
   }
   const normalized = formatChord(chord);
+  if (inBrowserTab() && BROWSER_RESERVED.has(normalized)) {
+    return { ok: false, reason: i18n.t("settings:shortcuts.browserReserved") };
+  }
   const taken = commandForBinding(normalized, id);
   if (taken) {
     return {
@@ -524,7 +576,7 @@ export function rebind(id: CommandId, binding: string): RebindResult {
     };
   }
   const next = { ...overrides };
-  if (normalized === commandSpec(id).binding) delete next[id];
+  if (normalized === defaultBinding(commandSpec(id))) delete next[id];
   else next[id] = normalized;
   commit(next);
   return { ok: true };
