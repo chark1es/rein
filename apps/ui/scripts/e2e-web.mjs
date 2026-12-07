@@ -437,6 +437,19 @@ try {
     );
   }
 
+  // A ?connect= for another relay says, on whatever screen it opens, to open
+  // that relay's own web app (fix r2).
+  await page.goto(`${origin}/app/settings/hosts?connect=https%3A%2F%2Fother.example`);
+  await page.waitForSelector("#root > *", { timeout: 30_000 });
+  check(
+    await page
+      .getByText("https://other.example/app/")
+      .first()
+      .isVisible({ timeout: 10_000 })
+      .catch(() => false),
+    "another relay's ?connect= shows where to go instead, on any screen",
+  );
+
   for (const path of ["/app/settings/hosts", "/app/t/thr_e2e"]) {
     await page.goto(`${origin}${path}`);
     await page.waitForSelector("#root > *", { timeout: 30_000 });

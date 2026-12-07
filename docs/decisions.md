@@ -6378,7 +6378,9 @@ internals. Then:
   so a sign-in started from here could never finish. The sign-in form and Add a computer show the
   relay without a chooser, `setConnectUrl` refuses another one, and a `?connect=` link or a
   pairing link for another relay says to open that relay's own `/app/` instead
-  (`otherRelayApp`). Only an `http:` or `https:` URL counts as a relay there: a `?connect=`
+  (`otherRelayApp`). It says so in a toast, once, on whatever screen the link opened, signed in
+  or out, so an account refresh can't clear it; it names the address and offers no button, so a
+  crafted link can't get the app to send the person to another site. Only an `http:` or `https:` URL counts as a relay there: a `?connect=`
   naming anything else (`mailto:`, `javascript:`, `data:`, `rein:`, garbage) is ignored, the
   app keeps its own relay and boots as usual, and such a pairing link is refused as not a
   pairing link. The desktop and phone keep the relay chooser.

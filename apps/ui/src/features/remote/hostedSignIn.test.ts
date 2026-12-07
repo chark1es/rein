@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { i18n } from "@/lib/i18n";
 
 /**
  * The hosted web app (ADR-098) is served by a relay at `/app/`. It signs in to
@@ -51,7 +52,26 @@ vi.mock("./connect", async (original) => ({
   ),
   writeCredentials: vi.fn(async () => {}),
   ConnectClient: class {
+    device: { id: string };
+    constructor(credentials: { device: { id: string } }) {
+      this.device = credentials.device;
+    }
     async listMachines() {
+      return [];
+    }
+    async me() {
+      return {
+        user: { id: "u1", email: "u@example.com", display_name: "U", avatar_url: null },
+        devices: [],
+      };
+    }
+    async machines() {
+      return [];
+    }
+    async linkedMachines() {
+      return null;
+    }
+    async listPairings() {
       return [];
     }
   },
@@ -108,6 +128,21 @@ async function hostedApp(pathname: string, search = "", session = memoryStorage(
   vi.resetModules();
   const store = await import("./remoteStore");
   return { store, window: window as unknown as FakeWindow };
+}
+
+/** The other-relay notice as the shell's toaster gets it. */
+function otherRelayNotice(url: string) {
+  return {
+    variant: "info",
+    title: i18n.t("pairing:errors.otherRelayApp", { url }),
+    ttlMs: 20_000,
+  };
+}
+
+function otherRelayToasts(pushToast: unknown) {
+  return (pushToast as ReturnType<typeof vi.fn>).mock.calls
+    .map(([toast]) => toast as { title: string })
+    .filter((toast) => toast.title.includes("another rein-connect relay"));
 }
 
 afterEach(() => {
@@ -234,16 +269,40 @@ describe("hosted web app sign-in", () => {
     expect(page.history.replaceState).not.toHaveBeenCalled();
   });
 
-  it("signs in only to its own relay, whatever ?connect= names", async () => {
+  it("signs in only to its own relay, whatever ?connect= names, and says so once", async () => {
     const { store } = await hostedApp("/app/", "?connect=https%3A%2F%2Fother.example");
+    const { pushToast } = await import("@/lib/store/appStore");
+    vi.mocked(pushToast).mockClear();
     expect(store.getRemoteState().connectUrl).toBe("https://relay.example");
     store.initializeRemote();
-    expect(store.getRemoteState().error).toEqual({
-      kind: "otherRelayApp",
-      params: { url: "https://other.example/app/" },
-    });
-    await Promise.resolve();
+    store.initializeRemote();
+    expect(otherRelayToasts(pushToast)).toEqual([otherRelayNotice("https://other.example/app/")]);
+    await vi.waitFor(() => expect(store.getRemoteState().phase).toBe("signed_out"));
     expect(store.getRemoteState().connectUrl).toBe("https://relay.example");
+    expect(store.getRemoteState().error).toBeNull();
+  });
+
+  it("says so signed in too, on any screen, and a refresh doesn't take it back", async () => {
+    const { store } = await hostedApp("/app/settings/hosts", "?connect=https%3A%2F%2Fother.example");
+    const connect = await import("./connect");
+    const { pushToast } = await import("@/lib/store/appStore");
+    vi.mocked(pushToast).mockClear();
+    vi.mocked(connect.readCredentials).mockResolvedValueOnce({
+      connectUrl: "https://relay.example",
+      tokens: {
+        access_token: ["access", "e2e"].join("-"),
+        refresh_token: ["refresh", "e2e"].join("-"),
+        expires_in: 3600,
+        token_type: "Bearer",
+      },
+      user: { id: "u1", email: "u@example.com", display_name: "U", avatar_url: null },
+      device: { id: "d1", name: "web", kind: "web", platform: "web" },
+    } as unknown as Awaited<ReturnType<typeof connect.readCredentials>>);
+    store.initializeRemote();
+    await vi.waitFor(() => expect(store.getRemoteState().lastSyncAt).not.toBeNull());
+    expect(store.getRemoteState().phase).toBe("signed_in");
+    await store.refresh();
+    expect(otherRelayToasts(pushToast)).toEqual([otherRelayNotice("https://other.example/app/")]);
   });
 
   it.each([
@@ -281,11 +340,10 @@ describe("hosted web app sign-in", () => {
     const { store } = await hostedApp("/app/add");
     const link = (relayUrl: string) =>
       `rein://pair?c=${encodeURIComponent(relayUrl)}&m=m-orion&k=bW9jay1ub2lzZS1rZXktZm9yLWRlbW8tcGFpcmluZyE&e=1999999999`;
+    const { pushToast } = await import("@/lib/store/appStore");
+    vi.mocked(pushToast).mockClear();
     expect(await store.pairMachine(link("https://other.example"))).toBe(false);
-    expect(store.getRemoteState().error).toEqual({
-      kind: "otherRelayApp",
-      params: { url: "https://other.example/app/" },
-    });
+    expect(otherRelayToasts(pushToast)).toEqual([otherRelayNotice("https://other.example/app/")]);
     expect(store.getRemoteState().connectUrl).toBe("https://relay.example");
     // A link whose relay can't be read keeps this relay.
     expect(await store.pairMachine(link("https://"))).toBe(false);

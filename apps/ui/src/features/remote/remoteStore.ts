@@ -656,9 +656,7 @@ export function initializeRemote(): void {
   // may stop the account from loading.
   try {
     const elsewhere = otherRelayApp(config.connectUrl);
-    if (elsewhere !== null) {
-      patch({ error: { kind: "otherRelayApp", params: { url: elsewhere } } });
-    }
+    if (elsewhere !== null) sayOtherRelayApp(elsewhere);
   } catch {
     // A link the app can't read changes nothing.
   }
@@ -2305,6 +2303,24 @@ export function parseConnectPairing(raw: string): ConnectPairingPayload | null {
 }
 
 /**
+ * Says that a link for another relay belongs in that relay's own web app
+ * (ADR-098). A toast, so it shows once on whatever screen the person is on,
+ * signed in or out, and nothing that refreshes the account clears it. It
+ * names the address but offers no button: a crafted link must not get the
+ * app to send the person to another site.
+ */
+function sayOtherRelayApp(url: string): void {
+  pushToast({
+    variant: "info",
+    title: i18n.t("pairing:errors.otherRelayApp", { url }),
+    ttlMs: OTHER_RELAY_NOTICE_MS,
+  });
+}
+
+/** Long enough to read the address. */
+const OTHER_RELAY_NOTICE_MS = 20_000;
+
+/**
  * Claims a pairing QR and connects to its machine.
  *
  * If the QR points at a different connect deployment the account is not signed
@@ -2347,7 +2363,7 @@ export async function pairMachine(raw: string): Promise<boolean> {
   const elsewhere = otherRelayApp(payload.connectUrl);
   if (elsewhere !== null) {
     pendingPairingRaw = null;
-    patch({ error: { kind: "otherRelayApp", params: { url: elsewhere } } });
+    sayOtherRelayApp(elsewhere);
     return false;
   }
   if (hostedKeepsOwnRelay(payload.connectUrl)) {
