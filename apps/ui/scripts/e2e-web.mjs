@@ -682,6 +682,9 @@ try {
     switched.url(),
   );
   await switched.unroute("**/demo/index.html");
+  // Back to the plain app, so the reload below can't be the demo switch.
+  await switched.goto(`${origin}/app/`);
+  await switched.waitForSelector("#root > *", { timeout: 30_000 });
 
   // A demo record an earlier build left in the app's storage is removed,
   // and its older snapshot never overwrites what the app saved since (fix r3).
@@ -699,6 +702,11 @@ try {
   });
   await switched.reload();
   await switched.waitForSelector("#root > *", { timeout: 30_000 });
+  check(
+    new URL(switched.url()).pathname === "/app/",
+    "a stale demo record's reload stays in the app",
+    switched.url(),
+  );
   const stale = await switched.evaluate(() => [
     window.localStorage.getItem("rein.demo"),
     window.localStorage.getItem("rein.e2e"),
