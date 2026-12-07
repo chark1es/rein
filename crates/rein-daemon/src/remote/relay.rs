@@ -1993,42 +1993,36 @@ fn connect_entry(device: &ConnectDevice) -> Option<ConnectEntry> {
 /// signed in to the same account as this computer) is admitted at once. The
 /// account, and the relay that holds it, are the trust root for it.
 ///
-/// Any other key is stored but *not* admitted: a relay that substituted a
-/// device key must not receive the scopes before a person compares the short
-/// authentication string and confirms the pairing on the host. Only
-/// [`DeviceRegistry::decide_pending`] may promote it.
+/// Any other key is a pairing: it is stored but *not* admitted. A relay that
+/// substituted a device key must not receive the scopes before a person
+/// compares the short authentication string and confirms the pairing on the
+/// host, and the phone shows the same code. Only
+/// [`DeviceRegistry::decide_pending`] may promote it. That holds for a key
+/// the account had already vouched for, too: a claimed code is confirmed on
+/// both screens. A key the host confirmed before stays admitted.
 fn register_device(service: &SecureService, registry: &DeviceRegistry, device: &ConnectDevice) {
     let Some(entry) = connect_entry(device) else {
         return;
     };
+    let before = registry.grants_before([entry.key]);
+    let written = if entry.account_trusted {
+        registry.insert_account(entry.device_id.clone(), entry.key, entry.scopes)
+    } else {
+        registry.provision_scoped(entry.device_id.clone(), entry.key, entry.scopes)
+    };
+    if let Err(error) = written {
+        // Not recorded, so neither confirmed nor admitted; the next snapshot
+        // retries the write.
+        tracing::warn!(device = %device.name, %error, "could not record a relay device");
+        return;
+    }
+    super::settle_grants(service, registry, before);
     if entry.account_trusted {
-        if let Err(error) = registry.insert_scoped(entry.device_id.clone(), entry.key, entry.scopes)
-        {
-            // Not admitted, so not allowed; the next snapshot retries.
-            tracing::warn!(device = %device.name, %error, "could not record a device of this account");
-            return;
-        }
-        service.allow(entry.key);
         tracing::info!(device = %device.name, "a device signed in to this account can reach this computer");
         return;
     }
-    if let Err(error) = registry.provision_scoped(entry.device_id.clone(), entry.key, entry.scopes)
-    {
-        // The key was not recorded, so it cannot be confirmed or admitted. A
-        // later snapshot retries the write.
-        tracing::warn!(device = %device.name, %error, "could not record a relay pairing");
-        return;
-    }
     if !registry.is_pending(&entry.key) {
-        // An already-confirmed device reappearing (a re-pair event) is admitted
-        // as before; only a pending one waits. A key admitted only through a
-        // direct pairing still waits for the code before its connect scopes
-        // apply.
-        service.allow(entry.key);
         return;
-    }
-    if registry.is_admitted(&entry.key) {
-        service.allow(entry.key);
     }
     let daemon_key = service.public_identity().noise_public;
     registry.note_confirmation(&entry.device_id, &device.name, &entry.key, &daemon_key);
@@ -3046,20 +3040,60 @@ mod tests {
         );
     }
 
-    /// An older phone (before ADR-097) still claims a QR or typed code and
-    /// then shows its code check. That check waits only for its Noise
-    /// handshake with this computer to complete, not for a card on the host:
-    /// the account vouches for the claim, the key is admitted at once, and
-    /// the phone's "They match" finishes.
+    /// A phone claims a QR or typed code for this computer, as an older
+    /// phone always does, even when the account had already linked it. The
+    /// phone then shows a code and asks the person to compare it with the
+    /// computer's. The computer shows the same code on a card, computed from
+    /// the same two keys, and admits the pairing only once it is confirmed,
+    /// as before account links. Only account links skip the card.
     #[test]
-    fn an_older_phones_claim_is_admitted_so_its_code_check_completes() {
-        let service = SecureService::new(rein_transport::server::SecureOptions::new(
-            rein_transport::keys::DeviceIdentity::generate().unwrap(),
-        ));
+    fn a_claimed_code_shows_the_same_code_on_both_screens() {
+        let identity = rein_transport::keys::DeviceIdentity::generate().unwrap();
+        let daemon_key = identity.public().noise_public;
+        let service = SecureService::new(rein_transport::server::SecureOptions::new(identity));
         let registry = DeviceRegistry::in_memory();
-        register_device(&service, &registry, &trusted("old-phone", 13));
-        assert!(service.is_allowed(&[13u8; KEY_LEN]));
-        assert!(registry.authorization(&[13u8; KEY_LEN]).is_some());
+        let key = [13u8; KEY_LEN];
+
+        // Linked through the account: admitted, no card.
+        apply_snapshot(&service, &registry, &[trusted("phone", 13)]);
+        assert!(service.is_allowed(&key));
+        assert!(registry.pending_confirmations().is_empty());
+
+        // The phone claims a view-only code. The relay now lists the link as
+        // a pairing, which nothing vouches for: the host shows the code the
+        // phone shows, and the key waits.
+        let claimed = device("phone", 13, vec![PairScope::View]);
+        apply_snapshot(&service, &registry, std::slice::from_ref(&claimed));
+        let cards = registry.pending_confirmations();
+        assert_eq!(cards.len(), 1, "{cards:?}");
+        assert_eq!(
+            cards[0].sas,
+            rein_transport::pairing::short_auth_string(&key, &daemon_key),
+            "the phone computes its code from the same two keys"
+        );
+        assert!(
+            !service.is_allowed(&key),
+            "not admitted before the host confirms"
+        );
+        assert!(registry.authorization(&key).is_none());
+
+        // The same through the older relays' pairing event.
+        let registry = DeviceRegistry::in_memory();
+        register_device(&service, &registry, &trusted("phone", 13));
+        assert!(service.is_allowed(&key));
+        register_device(&service, &registry, &claimed);
+        assert_eq!(registry.pending_confirmations().len(), 1);
+        assert!(!service.is_allowed(&key));
+
+        // The person confirms on the host: admitted with the pairing's
+        // scopes, and a later list keeps it confirmed with no new card.
+        let (decided, persisted) = registry.decide_pending("phone", true);
+        persisted.expect("persist");
+        assert_eq!(decided, Some((key, true)));
+        service.allow(key);
+        apply_snapshot(&service, &registry, std::slice::from_ref(&claimed));
+        assert!(service.is_allowed(&key));
+        assert_eq!(registry.scopes_for_key(&key), Some(vec![PairScope::View]));
         assert!(registry.pending_confirmations().is_empty());
     }
 

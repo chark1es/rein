@@ -1769,14 +1769,17 @@ async fn list_machines(
     let is_linked = |machine: &MachineSummary| {
         Uuid::parse_str(&machine.id).is_ok_and(|id| linked.contains(&id))
     };
-    // Every link is within this account, so the account vouches for the
-    // machine's published daemon key (ADR-097), once its daemon said it
-    // admits devices the account vouches for. An older daemon keeps the code
+    // An account link vouches for the machine's published daemon key
+    // (ADR-097) once its daemon said it admits devices the account vouches
+    // for. An older daemon, and a pairing claimed with a code, keep the code
     // comparison, and the client keeps asking for one.
-    let vouched = state.store.account_link_machines(authed.user.id).await?;
+    let vouched = state
+        .store
+        .account_linked_machines(authed.device.id)
+        .await?;
     for machine in &mut machines {
-        machine.account_trusted = is_linked(machine)
-            && Uuid::parse_str(&machine.id).is_ok_and(|id| vouched.contains(&id));
+        machine.account_trusted =
+            Uuid::parse_str(&machine.id).is_ok_and(|id| vouched.contains(&id));
     }
     if query.linked {
         // A device may see every machine on the account, but only the ones it

@@ -116,16 +116,19 @@ struct LinkedDeviceRow {
     #[sqlx(flatten)]
     device: DeviceRow,
     scopes: Vec<String>,
-    #[allow(dead_code)]
     origin: String,
     account_links: bool,
 }
 
 impl LinkedDeviceRow {
+    /// Only an account link is vouched for, and only once the daemon said it
+    /// admits such devices (ADR-097). A pairing claimed with a code or QR is
+    /// confirmed on the host by comparing that code, exactly as before
+    /// account links, so both screens show it.
     fn into_wire(self) -> ConnectDevice {
         let mut wire = self.device.to_wire();
         wire.scopes = parse_scopes(&self.scopes);
-        wire.account_trusted = self.account_links;
+        wire.account_trusted = self.account_links && self.origin == "account";
         wire
     }
 }
@@ -1519,20 +1522,24 @@ impl Store {
         )
     }
 
-    /// The account's machines whose daemons said they admit devices the
-    /// account vouches for.
-    pub async fn account_link_machines(
+    /// The machines the account vouches for `device_id` on (ADR-097): an
+    /// account link in effect, to a machine whose daemon said it admits
+    /// such devices. A pairing link is not among them: its code is compared.
+    pub async fn account_linked_machines(
         &self,
-        user_id: Uuid,
+        device_id: Uuid,
     ) -> Result<std::collections::HashSet<Uuid>> {
-        Ok(
-            sqlx::query_scalar("SELECT id FROM machines WHERE user_id = $1 AND account_links")
-                .bind(user_id)
-                .fetch_all(&self.pool)
-                .await?
-                .into_iter()
-                .collect(),
-        )
+        Ok(sqlx::query_scalar(&format!(
+            "SELECT md.machine_id FROM machine_devices md
+             JOIN machines m ON m.id = md.machine_id
+             WHERE md.device_id = $1 AND md.origin = 'account' AND m.account_links
+             AND {LINK_IN_EFFECT}"
+        ))
+        .bind(device_id)
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .collect())
     }
 
     /// Records what a machine's daemon said about account links on its relay

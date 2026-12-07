@@ -6239,13 +6239,14 @@ async fn an_older_daemon_keeps_the_pairing_and_its_code_comparison() {
     drop(socket);
 
     // Upgraded: the same computer says hello with the feature. Its pairing
-    // link is vouched for now, and stays a pairing.
+    // link stays a pairing, and a pairing is never vouched for: its code
+    // was compared on both screens.
     let mut socket = greeting_socket(&base, &daemon, CURRENT_DAEMON).await;
-    let devices = snapshot_where(&mut socket, |devices| {
-        devices.iter().any(|device| device.account_trusted)
-    })
-    .await;
-    assert!(lists(&devices, &phone));
+    account_links_recorded(&state, machine_id).await;
+    rein_connect::api::resync_machine(&state.store, &state.relay, machine_id).await;
+    let devices = snapshot_where(&mut socket, |devices| lists(devices, &phone)).await;
+    let device = devices.iter().find(|device| device.id == phone_id).unwrap();
+    assert!(!device.account_trusted, "{device:?}");
     assert_eq!(
         link_row(&state, machine_id, phone.device.id)
             .await
@@ -6390,7 +6391,12 @@ async fn account_links_never_take_admin_or_touch_a_pairings_scopes() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{claimed}");
-    assert_eq!(claimed["machine"]["account_trusted"], true);
+    // A claimed code is a pairing: the phone compares the code with the one
+    // the computer shows, so nothing vouches for it.
+    assert!(
+        claimed["machine"].get("account_trusted").is_none(),
+        "{claimed}"
+    );
     let view_only = (vec!["view".to_string()], "pairing".to_string());
     assert_eq!(
         link_row(&state, first_machine, phone.device.id).await,
@@ -6419,6 +6425,16 @@ async fn account_links_never_take_admin_or_touch_a_pairings_scopes() {
             .unwrap(),
         vec![rein_protocol::PairScope::View]
     );
+    // The machine list vouches for the account link only.
+    let linked = linked_machines(&state, &phone).await;
+    let trusted = |machine_id: Uuid| {
+        linked
+            .iter()
+            .find(|machine| machine["id"] == machine_id.to_string())
+            .map(|machine| machine.get("account_trusted").is_some())
+    };
+    assert_eq!(trusted(first_machine), Some(false), "{linked:?}");
+    assert_eq!(trusted(second_machine), Some(true), "{linked:?}");
 
     // Signing out of every session keeps the pairing link and drops only the
     // account one.
@@ -6855,6 +6871,13 @@ async fn a_list_read_before_a_narrower_pairing_never_arrives_after_it() {
             .all(|scopes| scopes == &vec![PairScope::View]),
         "a list read before the claim arrived after it: {scopes:?}"
     );
+    // A claimed code is a pairing: the daemon shows its code card for it.
+    let phone_id = phone.device.id.to_string();
+    let Some(rein_protocol::RelayServerEvent::Snapshot { devices, .. }) = events.last() else {
+        panic!("the marker is a snapshot");
+    };
+    let device = devices.iter().find(|device| device.id == phone_id).unwrap();
+    assert!(!device.account_trusted, "{device:?}");
     let _ = stop.send(());
 }
 

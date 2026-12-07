@@ -88,6 +88,12 @@ pub struct Entry {
     /// whatever the connect grant's state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direct: Option<DirectGrant>,
+    /// The connect grant is in effect because rein-connect vouches for the
+    /// device through the account (ADR-097), not because the host confirmed
+    /// a code. If the relay later lists it as a pairing (a code was claimed),
+    /// the grant waits for the host's confirmation like any new pairing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub account: bool,
 }
 
 /// A direct pairing held next to a connect grant; see [`Entry::direct`].
@@ -157,6 +163,7 @@ impl Entry {
                 paired_at: direct.paired_at,
                 verified: true,
                 direct: None,
+                account: false,
             },
             None => self.clone(),
         }
@@ -179,6 +186,7 @@ impl Entry {
                     paired_at: direct.paired_at,
                     verified: true,
                     direct: None,
+                    account: false,
                 };
                 true
             }
@@ -235,6 +243,18 @@ pub struct ConnectEntry {
     /// rein-connect vouches for the device through the account (ADR-097):
     /// it is admitted at once, with no code comparison.
     pub account_trusted: bool,
+}
+
+/// How a connect grant being written stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConnectGrant {
+    /// Admitted: the host confirmed it, or the caller decided.
+    Confirmed,
+    /// Admitted because rein-connect vouches for it through the account.
+    Account,
+    /// Announced by the relay as a pairing: waits for the host unless it
+    /// was already confirmed.
+    Announced,
 }
 
 /// The persisted registry.
@@ -439,7 +459,19 @@ impl DeviceRegistry {
         key: [u8; KEY_LEN],
         scopes: Vec<PairScope>,
     ) -> Result<(), PersistError> {
-        self.upsert_connect(device_id.into(), key, scopes, Some(false))
+        self.upsert_connect(device_id.into(), key, scopes, ConnectGrant::Confirmed)
+    }
+
+    /// Registers a device rein-connect vouches for through the account
+    /// (ADR-097): admitted at once, with no code comparison, and marked as
+    /// held through the account rather than confirmed on the host.
+    pub fn insert_account(
+        &self,
+        device_id: impl Into<String>,
+        key: [u8; KEY_LEN],
+        scopes: Vec<PairScope>,
+    ) -> Result<(), PersistError> {
+        self.upsert_connect(device_id.into(), key, scopes, ConnectGrant::Account)
     }
 
     /// Registers a relay-announced device that is not admitted yet.
@@ -447,13 +479,17 @@ impl DeviceRegistry {
     /// A key connect announced but nobody compared a code for has no scopes
     /// and stays off the transport allowlist. A snapshot that still lists it
     /// must never promote it: only [`Self::decide_pending`] may.
+    ///
+    /// A key that was admitted only because the account vouched for it, and
+    /// is now announced as a pairing (its code was claimed), waits for the
+    /// host again: the person compares the same code on both screens.
     pub fn provision_scoped(
         &self,
         device_id: impl Into<String>,
         key: [u8; KEY_LEN],
         scopes: Vec<PairScope>,
     ) -> Result<(), PersistError> {
-        self.upsert_connect(device_id.into(), key, scopes, None)
+        self.upsert_connect(device_id.into(), key, scopes, ConnectGrant::Announced)
     }
 
     /// Registers a connect-paired client with `view` only.
@@ -466,15 +502,21 @@ impl DeviceRegistry {
     }
 
     /// Inserts or updates a connect-managed client without ever re-rolling a
-    /// peer daemon key. `pending` is `Some` for an explicit decision and
-    /// `None` to keep an existing decision (new entries stay pending).
+    /// peer daemon key; `grant` says how the connect grant stands.
     fn upsert_connect(
         &self,
         device_id: String,
         key: [u8; KEY_LEN],
         scopes: Vec<PairScope>,
-        pending: Option<bool>,
+        grant: ConnectGrant,
     ) -> Result<(), PersistError> {
+        let account = grant == ConnectGrant::Account;
+        // `Some` for an explicit decision; `None` keeps an existing one (a
+        // new entry stays pending).
+        let pending = match grant {
+            ConnectGrant::Confirmed | ConnectGrant::Account => Some(false),
+            ConnectGrant::Announced => None,
+        };
         let scopes = PairScope::normalize(scopes);
         let entry = Entry {
             key: hex::encode(key),
@@ -487,6 +529,7 @@ impl DeviceRegistry {
             paired_at: None,
             verified: true,
             direct: None,
+            account,
         };
         let ((), persisted) = self.mutate(true, |entries| {
             // A peer daemon key is never silently re-roled into a client: MCP
@@ -526,17 +569,22 @@ impl DeviceRegistry {
                     existing.machine = None;
                     existing.pending = pending.unwrap_or(true);
                     existing.verified = true;
+                    existing.account = account;
                 }
                 Some(existing) => {
                     // A snapshot refreshes the requested scopes but keeps a
                     // pending device pending and a confirmed one confirmed.
-                    // A direct pairing the key also holds is kept.
+                    // A grant held only through the account is not a
+                    // confirmation: announced as a pairing, it waits for the
+                    // host. A direct pairing the key also holds is kept.
+                    let unconfirmed = existing.account && !account;
                     existing.device_id = Some(device_id);
                     existing.scopes = scopes;
                     existing.provenance = Provenance::Connect;
                     existing.machine = None;
-                    existing.pending = pending.unwrap_or(existing.pending);
+                    existing.pending = pending.unwrap_or(existing.pending || unconfirmed);
                     existing.verified = true;
+                    existing.account = account;
                 }
                 None => {
                     entries.insert(key, entry);
@@ -568,6 +616,7 @@ impl DeviceRegistry {
             paired_at,
             verified: true,
             direct: None,
+            account: false,
         };
         let ((), persisted) = self.mutate(true, |entries| match entries.get_mut(&key) {
             Some(existing)
@@ -601,6 +650,7 @@ impl DeviceRegistry {
             paired_at: None,
             verified: true,
             direct: None,
+            account: false,
         };
         let ((), persisted) = self.mutate(true, |entries| {
             entries.insert(key, entry);
@@ -900,7 +950,7 @@ impl DeviceRegistry {
             // device the host has not confirmed, unless rein-connect vouches
             // for it through the account (ADR-097).
             let written = if device.account_trusted {
-                self.insert_scoped(device.device_id.clone(), device.key, device.scopes.clone())
+                self.insert_account(device.device_id.clone(), device.key, device.scopes.clone())
             } else {
                 self.provision_scoped(device.device_id.clone(), device.key, device.scopes.clone())
             };

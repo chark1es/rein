@@ -266,12 +266,10 @@ async fn finish(
             .await?;
     }
 
-    let mut summary = machine_summary(state, &machine).await?;
-    // The claimant owns the machine, so the account vouches for the link
-    // (ADR-097) once the machine's daemon admits such devices: a current
-    // client then skips the code comparison. An older daemon keeps it.
-    let vouched = state.store.machine_account_links(machine_id).await?;
-    summary.account_trusted = vouched;
+    // A claimed code is a pairing, not an account link (ADR-097): the phone
+    // compares its code with the one the host shows, as before account
+    // links, on old and new phones and computers alike.
+    let summary = machine_summary(state, &machine).await?;
     let daemon_noise_public_key = daemon_noise_key(state, &machine).await?;
 
     state
