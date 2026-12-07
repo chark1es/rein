@@ -399,7 +399,9 @@ pairing at all (ADR-097). The relay links every signed-in phone, desktop app
 and browser to every computer of the account whose daemon says it admits them
 (the `account_links` relay hello feature; `machine_devices.origin = 'account'`,
 scopes `view`, `approve`, `terminal`, `files`, never `admin`), and drops those
-links when the device signs out or is revoked. Migration
+links when the device signs out, is revoked or its last session expires (the
+retention sweep removes them, and an expired session's links are ignored even
+before it runs). Migration
 `0012_account_links.sql` adds the columns and links nothing by itself: each
 computer's links appear when its upgraded daemon next connects, and a computer
 whose daemon is older keeps the pairing and its code comparison. Daemons admit

@@ -6201,7 +6201,7 @@ account's account links in line with that rule: it deletes the ones that no long
 inserts the missing ones, and leaves pairing links alone. It runs in the transaction that issues a
 device's session (every sign-in), in a computer's enrolment, when a device records a Noise key
 while claiming a pairing, when a device is revoked, when a daemon's hello changes what it supports,
-and after a sign-out. After each commit the store marks the computers whose links changed, and one
+when a session family is revoked, and in the retention sweep. After each commit the store marks the computers whose links changed, and one
 relay task sends each of their daemons, when online, a fresh snapshot. A snapshot is authoritative,
 so it carries additions and removals alike, and a per-machine lock keeps an older snapshot from
 being sent after a newer one. A phone that signs in after its computer enrolled is admitted within
@@ -6215,6 +6215,16 @@ issued, and its links reconciled, in one transaction under that lock; so is a co
 and a daemon's hello. Two of them for one account therefore run one after the other, and whichever
 commits second sees what the first committed: a phone signing in at the same moment its computer
 says hello is linked either way, where before each could miss the other and leave them unlinked.
+
+**Only while signed in.** An account link stands for a signed-in device, so it lasts only while the
+device holds a live session. That is enforced twice. When links are reported, the daemon's snapshot,
+`/v1/machines?linked=true` and the relay-session check `device_may_reach` count an account link only
+while its device has a session that is neither revoked nor expired, so a session that ran out is
+left out at once. And the rows follow: revoking a session family (sign-out, or the reuse of a
+rotated refresh token) reconciles the account in the same step, and the retention sweep reconciles
+every account that still has an account link without a live session behind it. Each sends the
+affected daemons a fresh snapshot, so they drop the key. Pairing links do not depend on sessions
+and stay, as before; revoking a device removes all its links.
 
 **Mixed versions.** A daemon says it admits devices the account vouches for with the
 `account_links` feature on its relay hello. The relay keeps the answer per machine

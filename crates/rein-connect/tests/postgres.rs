@@ -6569,3 +6569,110 @@ async fn a_phone_and_its_computer_arriving_at_once_are_linked() {
     // Whichever committed second saw the first.
     assert_eq!(link_row(&state, machine_id, phone.id).await, account_link());
 }
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn an_account_link_ends_with_its_devices_last_live_session() {
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let daemon =
+        actor_with_subject(&state, ConnectDeviceKind::Daemon, Some("keeper"), &subject).await;
+    let machine_id = daemon.device.machine_id.unwrap();
+    let expiring = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+    let reused = actor_with_subject(&state, ConnectDeviceKind::Web, None, &subject).await;
+    let paired = actor_with_subject(&state, ConnectDeviceKind::Desktop, None, &subject).await;
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let (base, _server) = serve_relay(&state, async {
+        let _ = stopped.await;
+    })
+    .await;
+    let mut socket = greeting_socket(&base, &daemon, CURRENT_DAEMON).await;
+    snapshot_where(&mut socket, |devices| devices.len() == 3).await;
+    // The desktop is also paired explicitly: that link is the owner's.
+    sqlx::query(
+        "UPDATE machine_devices SET origin = 'pairing', scopes = '{view}'
+         WHERE machine_id = $1 AND device_id = $2",
+    )
+    .bind(machine_id)
+    .bind(paired.device.id)
+    .execute(state.store.pool())
+    .await
+    .unwrap();
+
+    // Every session runs out. Until the sweep, the links are already left
+    // out of what the relay reports and allows.
+    sqlx::query(
+        "UPDATE sessions SET expires_at = now() - interval '1 minute'
+         WHERE device_id = ANY($1)",
+    )
+    .bind(vec![expiring.device.id, paired.device.id])
+    .execute(state.store.pool())
+    .await
+    .unwrap();
+    let reported = state.store.paired_device_wires(machine_id).await.unwrap();
+    assert!(!lists(&reported, &expiring), "{reported:?}");
+    assert!(lists(&reported, &paired), "a pairing outlives its sessions");
+    assert!(
+        !state
+            .store
+            .device_may_reach(expiring.user.id, expiring.device.id, machine_id)
+            .await
+            .unwrap()
+    );
+    // The sweep drops the stale link and tells the daemon.
+    rein_connect::retention::sweep(&state.store, &state.config, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(link_row(&state, machine_id, expiring.device.id).await, None);
+    assert_eq!(
+        link_row(&state, machine_id, paired.device.id).await,
+        Some((vec!["view".to_string()], "pairing".to_string()))
+    );
+    snapshot_where(&mut socket, |devices| {
+        !lists(devices, &expiring) && lists(devices, &reused) && lists(devices, &paired)
+    })
+    .await;
+
+    // Refresh-token reuse revokes the family: its account links go at once.
+    let (status, _) = send(
+        &state,
+        request(
+            Method::POST,
+            "/v1/auth/refresh",
+            None,
+            Some(serde_json::json!({"refresh_token": reused.refresh})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    sqlx::query(
+        "UPDATE sessions SET rotated_at = now() - interval '1 hour' WHERE refresh_hash = $1",
+    )
+    .bind(rein_connect::crypto::hash_refresh_token(&reused.refresh))
+    .execute(state.store.pool())
+    .await
+    .unwrap();
+    let (status, body) = send(
+        &state,
+        request(
+            Method::POST,
+            "/v1/auth/refresh",
+            None,
+            Some(serde_json::json!({"refresh_token": reused.refresh})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["code"], "refresh_reused");
+    assert_eq!(link_row(&state, machine_id, reused.device.id).await, None);
+    snapshot_where(&mut socket, |devices| !lists(devices, &reused)).await;
+
+    // A device without a live session is never linked in the first place.
+    state
+        .store
+        .reconcile_account_links(daemon.user.id)
+        .await
+        .unwrap();
+    assert_eq!(link_row(&state, machine_id, expiring.device.id).await, None);
+    let _ = stop.send(());
+}

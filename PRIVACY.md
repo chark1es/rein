@@ -43,8 +43,8 @@ If you sign in to the rein service, the relay keeps the following:
   copy of the one-time pairing code. We never keep the code itself. Devices
   signed in to the same account are also linked to that account's computers
   automatically, so your phone can reach your computer without a code; we keep
-  a record of each such link and remove it when the device signs out or is
-  removed.
+  a record of each such link and remove it when the device signs out, its
+  sign-in expires or it is removed.
 - **Sign-in sessions.** For each signed-in device we keep its session records.
   When a device renews its session we record the IP address the request came
   from and its user agent. We use these to keep your account secure and to spot

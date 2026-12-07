@@ -727,6 +727,19 @@ impl Store {
         if let Some(before) = usage_before {
             counts.usage = delete("DELETE FROM usage_events WHERE ts < $1", before).await?;
         }
+        // An account link lasts only while its device holds a live session
+        // (ADR-097). Sessions that ran out since the last sweep take their
+        // account links with them, and their daemons are told.
+        let stale: Vec<Uuid> = sqlx::query_scalar(&format!(
+            "SELECT DISTINCT m.user_id FROM machine_devices md
+             JOIN machines m ON m.id = md.machine_id
+             WHERE md.origin = 'account' AND NOT {LINK_IN_EFFECT}"
+        ))
+        .fetch_all(&self.pool)
+        .await?;
+        for user_id in stale {
+            self.reconcile_account_links(user_id).await?;
+        }
         Ok(counts)
     }
 
@@ -1394,13 +1407,16 @@ impl Store {
         Ok(PairScope::normalize(scopes))
     }
 
-    /// Every machine a device is linked to, or runs.
+    /// Every machine a device is linked to, or runs. An account link counts
+    /// only while the device holds a live session (ADR-097).
     pub async fn device_machines(&self, device_id: Uuid) -> Result<Vec<Uuid>> {
-        let mut machines: Vec<Uuid> =
-            sqlx::query_scalar("SELECT machine_id FROM machine_devices WHERE device_id = $1")
-                .bind(device_id)
-                .fetch_all(&self.pool)
-                .await?;
+        let mut machines: Vec<Uuid> = sqlx::query_scalar(&format!(
+            "SELECT md.machine_id FROM machine_devices md
+             WHERE md.device_id = $1 AND {LINK_IN_EFFECT}"
+        ))
+        .bind(device_id)
+        .fetch_all(&self.pool)
+        .await?;
         let own: Option<Option<Uuid>> =
             sqlx::query_scalar("SELECT machine_id FROM devices WHERE id = $1")
                 .bind(device_id)
@@ -1526,7 +1542,8 @@ impl Store {
 
     /// Brings an account's links in line with who is signed in, in a
     /// transaction of its own (ADR-097). For changes made outside a
-    /// reconciling transaction: a sign-out, a recorded Noise key.
+    /// reconciling transaction: a sign-out, a refresh-reuse revocation, a
+    /// recorded Noise key, the retention sweep.
     pub async fn reconcile_account_links(&self, user_id: Uuid) -> Result<Vec<Uuid>> {
         let mut tx = self.pool.begin().await?;
         let relinked = reconcile_account_links_in(&mut tx, user_id).await?;
@@ -1536,15 +1553,19 @@ impl Store {
     }
 
     /// Lists the live client devices paired with a machine.
+    ///
+    /// An account link counts only while its device holds a live session
+    /// (ADR-097), so a session that expired before the next sweep is already
+    /// left out of the daemon's snapshot.
     pub async fn paired_devices(&self, machine_id: Uuid) -> Result<Vec<DeviceRow>> {
-        Ok(sqlx::query_as::<_, DeviceRow>(
+        Ok(sqlx::query_as::<_, DeviceRow>(&format!(
             "SELECT d.id, d.user_id, d.machine_id, d.kind, d.name, d.proof_public_key,
              d.noise_static_public_key, d.platform, d.last_seen, d.revoked_at, d.created_at
              FROM devices d
              JOIN machine_devices md ON md.device_id = d.id
-             WHERE md.machine_id = $1 AND d.revoked_at IS NULL
-             ORDER BY d.created_at ASC",
-        )
+             WHERE md.machine_id = $1 AND d.revoked_at IS NULL AND {LINK_IN_EFFECT}
+             ORDER BY d.created_at ASC"
+        ))
         .bind(machine_id)
         .fetch_all(&self.pool)
         .await?)
@@ -1557,13 +1578,13 @@ impl Store {
         device_id: Uuid,
         machine_id: Uuid,
     ) -> Result<bool> {
-        let count: Option<i64> = sqlx::query_scalar(
+        let count: Option<i64> = sqlx::query_scalar(&format!(
             "SELECT COUNT(*) FROM machine_devices md
              JOIN machines m ON m.id = md.machine_id
              JOIN devices d ON d.id = md.device_id
              WHERE md.machine_id = $1 AND md.device_id = $2 AND m.user_id = $3
-             AND d.user_id = $3 AND d.revoked_at IS NULL",
-        )
+             AND d.user_id = $3 AND d.revoked_at IS NULL AND {LINK_IN_EFFECT}"
+        ))
         .bind(machine_id)
         .bind(device_id)
         .bind(user_id)
@@ -2362,6 +2383,9 @@ impl Store {
                 .execute(&mut *tx)
                 .await?;
                 tx.commit().await?;
+                // The family may have been the device's last live session:
+                // its account links go, and their daemons are told.
+                self.reconcile_account_links(current.user_id).await?;
                 return Err(AppError::unauthorized(
                     "refresh_reused",
                     "refresh token reuse revoked the session family",
@@ -2429,16 +2453,22 @@ impl Store {
         })
     }
 
-    /// Revokes a whole family.
+    /// Revokes a whole family. When it was the device's last live session,
+    /// the device's account links go and their daemons are told (ADR-097);
+    /// pairing links stay.
     pub async fn revoke_family(&self, family_id: Uuid, reason: &str) -> Result<()> {
-        sqlx::query(
+        let users: Vec<Uuid> = sqlx::query_scalar(
             "UPDATE sessions SET revoked_at = now(), revoke_reason = $2
-             WHERE family_id = $1 AND revoked_at IS NULL",
+             WHERE family_id = $1 AND revoked_at IS NULL
+             RETURNING user_id",
         )
         .bind(family_id)
         .bind(reason)
-        .execute(&self.pool)
+        .fetch_all(&self.pool)
         .await?;
+        if let Some(user_id) = users.first() {
+            self.reconcile_account_links(*user_id).await?;
+        }
         Ok(())
     }
 
@@ -3552,6 +3582,13 @@ async fn attach_daemon_machine(
     .await?;
     Ok(machine_id)
 }
+
+/// A link in effect, on `machine_devices md`: a pairing, or an account link
+/// whose device holds a live session (neither revoked nor expired). Only a
+/// signed-in device is vouched for by the account (ADR-097).
+const LINK_IN_EFFECT: &str = "(md.origin = 'pairing' OR EXISTS (
+    SELECT 1 FROM sessions s WHERE s.device_id = md.device_id
+    AND s.revoked_at IS NULL AND s.expires_at > now()))";
 
 /// Who an account link is for, on `machines m` and `devices d` of user `$1`
 /// (ADR-097): a computer whose daemon admits account devices, and a client

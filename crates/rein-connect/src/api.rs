@@ -1318,10 +1318,9 @@ async fn logout(
         .store
         .revoke_family(authed.session.family_id, "logout")
         .await?;
-    // A signed-out device is no longer vouched for by the account (ADR-097):
-    // once it has no live session left its account links go, and their
+    // Revoking the family reconciles the account's links (ADR-097): when it
+    // was the device's last live session its account links go, and their
     // daemons get a snapshot without it. Pairing links stay, as before.
-    state.store.reconcile_account_links(authed.user.id).await?;
     // Signing out on the phone stops its alerts immediately; it must not keep
     // receiving pushes that open a thread the person can no longer reach.
     state
