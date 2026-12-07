@@ -141,12 +141,23 @@ impl ForwardFrame {
 /// drops the connection with a resume hint.
 pub(super) const REPLAY_BACKLOG: usize = 4_096;
 
+/// The most serialized frame text a forwarder holds behind a replay. Past it
+/// (or past [`REPLAY_BACKLOG`] items) the connection drops with a resume hint.
+pub(super) const REPLAY_BACKLOG_BYTES: usize = 8 * 1024 * 1024;
+
 /// What one item did to the connection.
 enum Step {
     /// Sent or skipped; keep going.
     Continue,
     /// The connection is done (closed, or dropped with a resume hint).
     Stop,
+}
+
+/// A frame mapped and serialized, waiting to be sent.
+struct Prepared {
+    text: String,
+    /// The durable sequence it carries, if any.
+    advance_to: Option<u64>,
 }
 
 /// Forwards one broadcast channel into a client's outbound queue.
@@ -157,10 +168,11 @@ enum Step {
 /// drops the item, which services use for internal events the UI never sees.
 ///
 /// A forwarder with `after_replay` never sends while a subscribe replay holds
-/// the connection's replay gate: items received meanwhile wait, in order, in a
-/// bounded backlog, and go out once the gate opens. A durable row at or below
-/// the sequence the connection already reached (the replay sent it) is
-/// skipped, so no row is sent twice and the cursor never moves backward.
+/// the connection's replay gate: items received meanwhile are mapped and wait,
+/// in order, in a backlog bounded by count and by bytes, and go out once the
+/// gate opens. A durable row at or below the sequence the connection already
+/// reached (the replay sent it) is skipped, so no row is sent twice and the
+/// cursor never moves backward.
 pub(super) async fn forward_loop<T, F>(
     mut subscription: broadcast::Receiver<T>,
     context: ForwardContext,
@@ -170,17 +182,19 @@ pub(super) async fn forward_loop<T, F>(
     T: Clone + Send + 'static,
     F: Fn(T, &AtomicU64) -> Option<ForwardFrame> + Send + 'static,
 {
-    let mut backlog: std::collections::VecDeque<T> = std::collections::VecDeque::new();
+    let mut backlog: std::collections::VecDeque<Prepared> = std::collections::VecDeque::new();
+    let mut backlog_bytes = 0_usize;
     loop {
-        // Held items go first, in order, as soon as no replay owns the wire.
+        // Held frames go first, in order, as soon as no replay owns the wire.
         if !backlog.is_empty()
             && let Ok(_gate) = context.replay_gate.try_read()
         {
-            while let Some(item) = backlog.pop_front() {
-                if let Step::Stop = forward_one(item, &context, &config, &map) {
+            while let Some(prepared) = backlog.pop_front() {
+                if let Step::Stop = deliver(prepared, &context, &config) {
                     return;
                 }
             }
+            backlog_bytes = 0;
             continue;
         }
 
@@ -208,28 +222,40 @@ pub(super) async fn forward_loop<T, F>(
         };
 
         if !config.after_replay {
-            if let Step::Stop = forward_one(item, &context, &config, &map) {
+            if accepts(&context, &config)
+                && let Some(prepared) = prepare(item, &context, &map)
+                && let Step::Stop = deliver(prepared, &context, &config)
+            {
                 return;
             }
             continue;
         }
         // The read side is held through the send, so a replay cannot start
-        // between the checks in `forward_one` and the queue.
+        // between the checks in `deliver` and the queue.
         match context.replay_gate.try_read() {
             Ok(_gate) if backlog.is_empty() => {
-                if let Step::Stop = forward_one(item, &context, &config, &map) {
+                if accepts(&context, &config)
+                    && let Some(prepared) = prepare(item, &context, &map)
+                    && let Step::Stop = deliver(prepared, &context, &config)
+                {
                     return;
                 }
             }
             _ => {
-                if backlog.len() >= REPLAY_BACKLOG {
+                let Some(prepared) = prepare(item, &context, &map) else {
+                    continue;
+                };
+                if backlog.len() >= REPLAY_BACKLOG
+                    || backlog_bytes + prepared.text.len() > REPLAY_BACKLOG_BYTES
+                {
                     tracing::warn!(
                         "client backlog behind a replay is full; dropping the connection"
                     );
                     overflow(&context);
                     return;
                 }
-                backlog.push_back(item);
+                backlog_bytes += prepared.text.len();
+                backlog.push_back(prepared);
                 #[cfg(test)]
                 if let Some(taken) = &context.backlog_taken {
                     taken.add_permits(1);
@@ -244,43 +270,50 @@ fn overflow(context: &ForwardContext) {
     context.notify.notify_waiters();
 }
 
-/// Filters, maps and queues one item.
-fn forward_one<T, F>(item: T, context: &ForwardContext, config: &ForwardConfig, map: &F) -> Step
+/// Maps and serializes one item; `None` drops it.
+fn prepare<T, F>(item: T, context: &ForwardContext, map: &F) -> Option<Prepared>
 where
     F: Fn(T, &AtomicU64) -> Option<ForwardFrame>,
 {
-    if !context.ready.load(Ordering::Relaxed) {
-        return Step::Continue;
-    }
-    if let Some(required) = config.topic {
-        let subscribed = {
-            let topics = context
-                .topics
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            topics
-                .iter()
-                .any(|topic| matches!(topic, Topic::All) || *topic == required)
-        };
-        if !subscribed {
-            return Step::Continue;
-        }
-    }
+    let forwarded = map(item, &context.last_seq)?;
+    let text = serde_json::to_string(&forwarded.frame).ok()?;
+    Some(Prepared {
+        text,
+        advance_to: forwarded.advance_to,
+    })
+}
 
-    let Some(forwarded) = map(item, &context.last_seq) else {
-        return Step::Continue;
+/// Whether the connection takes this forwarder's frames now: it finished
+/// `Hello` and subscribed to the topic.
+fn accepts(context: &ForwardContext, config: &ForwardConfig) -> bool {
+    if !context.ready.load(Ordering::Relaxed) {
+        return false;
+    }
+    let Some(required) = config.topic else {
+        return true;
     };
-    if let Some(seq) = forwarded.advance_to {
+    let topics = context
+        .topics
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    topics
+        .iter()
+        .any(|topic| matches!(topic, Topic::All) || *topic == required)
+}
+
+/// Filters and queues one prepared frame.
+fn deliver(prepared: Prepared, context: &ForwardContext, config: &ForwardConfig) -> Step {
+    if !accepts(context, config) {
+        return Step::Continue;
+    }
+    if let Some(seq) = prepared.advance_to {
         // The replay (or an earlier frame) already carried this row.
         if seq <= context.last_seq.load(Ordering::Relaxed) {
             return Step::Continue;
         }
         context.last_seq.fetch_max(seq, Ordering::Relaxed);
     }
-    let Ok(text) = serde_json::to_string(&forwarded.frame) else {
-        return Step::Continue;
-    };
-    match context.tx.try_send(Outbound::Text(text)) {
+    match context.tx.try_send(Outbound::Text(prepared.text)) {
         Ok(()) => Step::Continue,
         Err(mpsc::error::TrySendError::Full(_)) => match config.full {
             FullPolicy::Disconnect => {
