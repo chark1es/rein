@@ -1435,11 +1435,12 @@ function catchUpLog(threadId: ThreadId, log: ThreadLog): Promise<void> {
 }
 
 /**
- * Records which saved host the live connection reached. Anything on screen
- * from another identity (a saved list of another daemon, or a journal that
- * changed under this connection) is dropped whole, and saves from it are
- * fenced. A daemon that skipped the gap leaves every open log unable to
- * follow on: they stop taking live events until they are reloaded.
+ * Records which saved host the live connection reached, and the target it was
+ * reached through. Anything on screen from another identity (a saved list of
+ * another daemon, or a journal that changed under this connection) is dropped
+ * whole; saves need no fence for that, since each is keyed by the identity
+ * its own connection named. A daemon that skipped the gap leaves every open
+ * log unable to follow on: they stop taking live events until reloaded.
  */
 function adoptLiveHost(info: ReadyInfo): void {
   const hostKey = hostKeyFor(info.journalId ?? null, info.daemonMachineId);

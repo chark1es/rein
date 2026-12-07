@@ -5742,7 +5742,8 @@ server replay with a snapshot fallback; this adopts that shape without changing 
   crosses identities.
 - Forgetting: sign-out and account deletion clear everything; leaving the active machine, and
   forgetting or replacing a direct pairing, clear that target's daemon; a complete machine list
-  prunes machines no longer in the account. Every forget starts a new epoch, and each write checks
+  prunes the hosts reached through a `machine:<id>` that left the account (a host's own
+  `machineId` is its daemon's account, which for a pairing can be another one, so it is not used). Every forget starts a new epoch, and each write checks
   the epoch when it runs, so a save queued before a forget is dropped. A live connection whose
   computer leaves the account stops saving at once.
 
@@ -5773,8 +5774,8 @@ keep their kind, options and decision but not their prompt; sends in flight, in-
 
 *Replay.* The daemon takes a per-connection replay gate, reads the head under the append lock,
 releases the lock and streams `(since, head]` in pages of 256. The journal forwarder keeps draining
-the broadcast while the gate is held, into a backlog of up to 4,096 items (past that the connection
-drops with a resume hint), and flushes it in order once the replay is queued. It skips any durable
+the broadcast while the gate is held, into a backlog of up to 4,096 frames and 8 MiB of frame text
+(past either, the connection drops with a resume hint), and flushes it in order once the replay is queued. It skips any durable
 row at or below the sequence the connection already reached and only moves that cursor forward, so
 no row is sent twice. A client that sets `Subscribe.accepts_snapshot` gets
 `Subscribed { snapshot_required: true }` and no history when the gap is over 2,000 events or 8 MiB,
@@ -5791,7 +5792,8 @@ list is still reloaded on every connect (one request), because a summary can cha
 journal event. A restored journal backup that keeps its id and has since grown past the saved
 cursor cannot be told apart from the original; that case is left to the daemon owner.
 
-Rejected: keying the cache by daemon URL, or by a shared `local`/`paired` target (a relay and a
+Rejected: keying the cache by daemon URL, or by one shared target for every daemon reached by
+address or every direct pairing (a relay and a
 LAN path reach the same daemon; a reused address or a re-pair can reach another); folding replayed
 or live events into saved logs (a log saved before the cursor would get a hole); trusting a saved
 cursor the daemon did not accept; holding the append lock while streaming with a smaller cap (any
