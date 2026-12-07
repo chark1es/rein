@@ -35,6 +35,8 @@ struct Peer {
     received: Vec<AppFrame>,
     /// Whether the daemon acknowledges data records immediately.
     ack_data: bool,
+    /// Completes the Noise handshake but never answers `Open`.
+    withhold_welcome: bool,
 }
 
 impl Peer {
@@ -47,6 +49,7 @@ impl Peer {
             paths: HashMap::new(),
             received: Vec::new(),
             ack_data: true,
+            withhold_welcome: false,
         }
     }
 
@@ -130,6 +133,7 @@ impl Peer {
                     }
                     RecordKind::Control => match Control::decode(&record.payload).expect("control")
                     {
+                        Control::Open { .. } if self.withhold_welcome => {}
                         Control::Open {
                             recv_next,
                             send_next,
@@ -904,4 +908,61 @@ fn a_full_overflow_queue_refuses_the_send_with_backpressure() {
         accepted,
         rein_transport::session::DEFAULT_WINDOW_RECORDS + 10
     );
+}
+
+#[test]
+fn a_resume_the_daemon_has_not_confirmed_never_looks_online() {
+    let (mut harness, path) = single_path_harness(TransportPathKind::Relay);
+    harness.allow_close = true;
+    harness.down.insert(path);
+    let effects = harness.engine.on_path_closed(path, harness.now);
+    harness.apply(effects, harness.now);
+    let lost_at = harness.now;
+    harness.advance(lost_at + 119_800);
+
+    // The network returns just before the grace ends; Noise completes, but
+    // the daemon never confirms the resume.
+    harness.down.remove(&path);
+    harness.peer.withhold_welcome = true;
+    let effects = harness.engine.redial_now(harness.now);
+    harness.apply(effects, harness.now);
+    harness.advance(lost_at + 119_950);
+    assert_eq!(harness.engine.active_path(), None);
+    assert_eq!(harness.state(), TransportSessionState::Degraded);
+    assert_ne!(
+        harness.engine.path_state(path),
+        Some(TransportPathState::Ready),
+        "a path is usable only after its Welcome"
+    );
+
+    harness.advance(lost_at + 121_000);
+    assert_eq!(harness.closed.as_deref(), Some(RESUME_GRACE_EXPIRED_REASON));
+    assert_eq!(harness.state(), TransportSessionState::Offline);
+}
+
+#[test]
+fn traffic_stays_on_a_working_path_while_another_resumes_unconfirmed() {
+    let (client, daemon) = identities();
+    let peer = Peer::new(daemon.clone(), client.public().noise_public);
+    let mut harness = Harness::start(
+        config(&client, &daemon, None),
+        &[TransportPathKind::Direct, TransportPathKind::Relay],
+        peer,
+    );
+    harness.establish();
+    harness.advance(harness.now + 300);
+    let direct = harness.paths[0];
+    let relay = harness.paths[1];
+    assert_eq!(harness.active(), direct);
+
+    // Direct drops; the relay carries the session.
+    let effects = harness.engine.on_path_closed(direct, harness.now);
+    harness.apply(effects, harness.now);
+    assert_eq!(harness.active(), relay);
+    // Direct is re-dialed and its Noise handshake completes, but the daemon
+    // never confirms it: the session must stay on the relay.
+    harness.peer.withhold_welcome = true;
+    harness.advance(harness.now + 2_000);
+    assert!(harness.redials.iter().any(|(_, id)| *id == direct));
+    assert_eq!(harness.active(), relay);
 }

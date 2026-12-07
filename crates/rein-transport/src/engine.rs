@@ -760,7 +760,12 @@ impl TransportEngine {
         let channel = handshake.into_channel(self.config.rekey)?;
         runtime.channel = Some(channel);
         runtime.confirmed = false;
-        runtime.state = TransportPathState::Ready;
+        // The channel is up but the daemon has not taken the session yet: a
+        // path is usable (Ready, so it can become Active and carry frames)
+        // only once its own authenticated `Welcome` arrives. A resume the
+        // daemon has not confirmed must never look online or pull traffic
+        // off a working standby.
+        runtime.state = TransportPathState::Probing;
         let token = self.ticket.map(|ticket| ticket.token);
         let (recv_next, send_next) = self.session.resume_state();
         self.send_control(
