@@ -225,4 +225,34 @@ describe("snapshot required", () => {
       vi.useRealTimers();
     }
   });
+
+  it("treats a head below its cursor as a reset, as an older daemon answers it", async () => {
+    // An older daemon (no journal id, no `snapshot_required`) whose journal
+    // was wiped answers a cursor of 500 with its own head, 3, and nothing else.
+    const first = new Daemon(
+      null,
+      () => replayed(500),
+      (socket) => socket.emit(500),
+    );
+    const second = new Daemon(null, () => replayed(3));
+    vi.useFakeTimers();
+    try {
+      const { client, events, ready } = boot([first, second]);
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(client.cursor().seq).toBe(500);
+
+      first.drop();
+      await vi.advanceTimersByTimeAsync(20);
+
+      expect(second.subscribes[0]).toMatchObject({ since_seq: 500 });
+      expect(ready[1]).toMatchObject({ snapshotRequired: true, resumedFrom: null });
+      expect(client.cursor().seq).toBe(3);
+      // The new journal's events are delivered, not dropped as "already seen".
+      second.emit(4);
+      expect(events.at(-1)).toMatchObject({ seq: 4 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

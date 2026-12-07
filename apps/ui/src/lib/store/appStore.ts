@@ -1595,8 +1595,9 @@ function liveLog(log: ThreadLog): ThreadLog {
  * folded (`applyEvent`), and merged here by sequence onto what the pages
  * returned: one the pages already carried is skipped, one after them is
  * applied, so nothing that arrived during the load is lost or doubled. A
- * daemon that answers behind the cursor asked from has no such history; the
- * log is rebuilt from the start instead (ADR-094).
+ * journal that was wiped or replaced is caught at subscribe (its head is
+ * below the client's cursor), and every open log is then rebuilt with
+ * `fresh` (ADR-094).
  */
 export async function loadThread(
   threadId: ThreadId,
@@ -1615,8 +1616,8 @@ export async function loadThread(
   try {
     // A fresh load builds the log from nothing while the copy on screen stays,
     // then replaces it whole.
-    let fresh = options.fresh === true;
-    let since = fresh ? 0 : sinceSeq;
+    const fresh = options.fresh === true;
+    const since = fresh ? 0 : sinceSeq;
     let log = fresh ? createThreadLog() : liveLog(existing);
     let pages = 0;
     // A paired session receives a long replay in pages that each fit one
@@ -1628,14 +1629,6 @@ export async function loadThread(
         thread_id: threadId,
         since_seq: pages === 0 ? since : log.nextSeq,
       });
-      if (pages === 0 && since > 0 && page.next_seq < since) {
-        // The daemon is behind the cursor this log was read to (a restored
-        // or replaced journal): nothing can follow on from it.
-        fresh = true;
-        since = 0;
-        log = createThreadLog();
-        continue;
-      }
       for (const { seq, event } of page.events) {
         if (seq <= log.nextSeq) continue;
         log = foldEvent(log, event);

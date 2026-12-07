@@ -414,19 +414,6 @@ describe("catching up once connected", () => {
     ]);
   });
 
-  it("rebuilds a log whole when the daemon answers behind the cursor it was read to", async () => {
-    const app = await boot(await savedCache(), "t1");
-    fake.answers.set("get_thread", (body) =>
-      Number(body.since_seq) > 0
-        ? page("t1", [], 5)
-        : page("t1", [{ seq: 3, event: started("t1", "r1") }], 3),
-    );
-    connect(ready());
-    await flush();
-    expect(sent("get_thread").map((request) => request.since_seq)).toEqual([38, 0]);
-    expect(app.getState().logs.t1?.turns.map((kept) => kept.id)).toEqual(["r1"]);
-  });
-
   it("merges a live event that arrives during the load instead of losing it", async () => {
     const app = await boot(new ThreadCache(memoryBackend()));
     connect(ready());

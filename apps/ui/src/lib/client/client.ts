@@ -1110,9 +1110,15 @@ export class ReinClient {
           },
           { timeoutMs: 6_000 },
         );
-        if (answer.type === "subscribed" && answer.snapshot_required) {
-          this.snapshotRequired = true;
-        } else if (answer.type === "subscribed" && resumeFrom > 0) {
+        // The answer was already read as it arrived (`handleMessage`): a skip
+        // or a reset set `snapshotRequired`. Only a resume the daemon accepted
+        // at or past the cursor confirms it.
+        if (
+          answer.type === "subscribed" &&
+          !this.snapshotRequired &&
+          resumeFrom > 0 &&
+          (answer.replay_through ?? 0) >= resumeFrom
+        ) {
           resumedFrom = resumeFrom;
         }
       } catch {
@@ -1240,15 +1246,21 @@ export class ReinClient {
         if ("Ok" in frame.result) {
           const answer = frame.result.Ok;
           if (answer.type === "subscribed") {
-            if (answer.snapshot_required) {
+            const head = answer.replay_through ?? 0;
+            // A head below the cursor asked from means this journal never
+            // issued that cursor: it was wiped or replaced. An older daemon
+            // says so only this way (it answers its own head); a newer one
+            // also sets `snapshot_required` for a client that can reload.
+            const behind = this.subscribeSince !== null && head < this.subscribeSince;
+            if (answer.snapshot_required || behind) {
               // No history was sent: the gap is skipped, and the cursors move
               // to the head the daemon went live at. Held frames are live.
               // Anything at or below the head is covered by the reload, so a
               // frame queued before the answer is not folded over the gap.
-              const head = answer.replay_through ?? 0;
               this.lastSeq = head;
               this.ackSeq = head;
               this.subscribeSince = null;
+              this.snapshotRequired = true;
             }
             this.finishSubscribe(answer.replay_through ?? null, true);
           } else if (answer.type === "ack") {
