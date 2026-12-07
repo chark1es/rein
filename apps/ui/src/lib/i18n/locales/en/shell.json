@@ -416,6 +416,8 @@
     "offlineSince": "since {{time}}",
     "savedThreads": "showing saved threads",
     "savedThreadsAt": "showing threads from {{time}}",
+    "savedFrom": "showing saved threads from {{time}}",
+    "savedFromLine": "Showing saved threads from {{time}}",
     "retrying": "retrying",
     "actions": {
       "retry": "Retry now",

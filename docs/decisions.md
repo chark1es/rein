@@ -5379,6 +5379,9 @@ computer going offline showed up only at the next 30 s poll.
   `unsupported` hello opens a new socket and a hello timeout schedules a reconnect.
 - A Network Information API `change` (a Wi-Fi to cellular handoff that fires no `online`) is the
   same wake as `online`.
+- *Saved threads say so.* While `AppState.savedData` (ADR-094) is set and the connection is not
+  online, the banner and the phone line say "Showing saved threads from 13:58", alone or after a
+  problem's headline, replacing the last-sync wording. The field is read defensively.
 
 **Consequences.** The banner can blame the wrong hop when rein-connect has not been asked yet; it
 then says "Can't reach atlas" with the relay hop marked "not checked" rather than guessing. An

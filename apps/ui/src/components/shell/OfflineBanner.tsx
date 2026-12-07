@@ -1,4 +1,4 @@
-import { ChevronDownIcon } from "lucide-react";
+import { ChevronDownIcon, HistoryIcon } from "lucide-react";
 import { useId, useState } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -11,8 +11,8 @@ import {
   ConnectionIcon,
   runConnectionAction,
 } from "./ConnectionDetails";
-import { connectionHeadline, connectionSecondary } from "./connectionCopy";
-import { sidebarSpeaksFor, useConnectionProblem } from "./useConnectionProblem";
+import { connectionHeadline, connectionSecondary, savedThreadsLine } from "./connectionCopy";
+import { sidebarSpeaksFor, useConnectionProblem, useSavedAt } from "./useConnectionProblem";
 
 /**
  * The desktop connection banner (ADR-092): what is wrong in one plain
@@ -32,6 +32,7 @@ export function OfflineBanner({
   beside?: "surface" | "threads";
 }) {
   const { problem, name } = useConnectionProblem();
+  const savedAt = useSavedAt();
   const lastSyncAt = useApp((state) => state.lastSyncAt);
   const status = useApp((state) => state.connection.status);
   const sidebarOpen = useApp((state) => state.ui.layout.sidebarOpen);
@@ -39,10 +40,28 @@ export function OfflineBanner({
   const [open, setOpen] = useState(false);
   const detailsId = useId();
 
-  if (!problem) return null;
   if (beside === "threads" && sidebarOpen && sidebarSpeaksFor(problem, status)) return null;
+  if (!problem) {
+    // Nothing wrong (yet), but the threads on screen are this device's saved
+    // copy: say so, quietly, until a live daemon has reconciled them.
+    if (savedAt === null || status === "online") return null;
+    return (
+      <div
+        className="q-banner q-conn"
+        style={inline ? { flex: "none", margin: "0 12px 8px" } : { flex: "none", marginTop: 8 }}
+        data-reason="saved"
+      >
+        <span className="ic">
+          <HistoryIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+        </span>
+        <span className="grow" role="status">
+          {savedThreadsLine(savedAt, t)}
+        </span>
+      </div>
+    );
+  }
 
-  const secondary = connectionSecondary(problem, lastSyncAt, t);
+  const secondary = connectionSecondary(problem, lastSyncAt, t, savedAt);
   const action = problemAction(problem);
   const label = actionLabel(action, t);
 

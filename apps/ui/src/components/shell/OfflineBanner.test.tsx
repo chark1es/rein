@@ -14,6 +14,7 @@ const mock = vi.hoisted(() => ({
     localHostId: "host_atlas" as string | null,
     hosts: { host_atlas: { host_id: "host_atlas", name: "atlas" } } as Record<string, unknown>,
     lastSyncAt: null as number | null,
+    savedData: null as { savedAt: number; hostKey: string } | null,
     ui: { layout: { sidebarOpen: true } },
   },
   reconnectNow: vi.fn(),
@@ -98,6 +99,7 @@ beforeEach(() => {
   connection({});
   mock.state.noComputer = false;
   mock.state.lastSyncAt = null;
+  mock.state.savedData = null;
   mock.state.ui.layout.sidebarOpen = true;
   mock.reconnectNow.mockClear();
   mock.navigate.mockClear();
@@ -162,6 +164,29 @@ describe("connection banner (ADR-092)", () => {
     const details = screen.getByRole("region", { name: "Connection details" }).textContent;
     expect(details).toContain("Reasonnetwork");
     expect(details).not.toContain("Last error");
+  });
+
+  it("says quietly that saved threads are on screen until a daemon reconciles them", () => {
+    const savedAt = new Date(2026, 11, 6, 13, 58).getTime();
+    mock.state.savedData = { savedAt, hostKey: "host" };
+    // A first connect: nothing is wrong yet, but the list is the saved copy.
+    connection({ status: "connecting", attempt: 0, downSince: null });
+    const { rerender } = render(<OfflineBanner />);
+    expect(text()).toBe("Showing saved threads from 13:58");
+    expect(screen.queryByRole("button")).toBeNull();
+
+    // A problem says it after its headline, instead of the last sync time.
+    onLine = false;
+    mock.state.lastSyncAt = new Date(2026, 11, 6, 9, 41).getTime();
+    connection({ downSince: Date.now() });
+    rerender(<OfflineBanner />);
+    expect(text()).toBe("This device is offline · showing saved threads from 13:58");
+
+    // Online, the reconcile is a moment away: no line.
+    onLine = true;
+    connection({ status: "online", downSince: null });
+    rerender(<OfflineBanner />);
+    expect(screen.queryByRole("status")).toBeNull();
   });
 
   it("says the computer is offline, and since when, from rein-connect's presence", () => {

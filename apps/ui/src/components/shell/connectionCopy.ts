@@ -63,6 +63,8 @@ export function connectionSecondary(
   problem: ConnectionProblem,
   lastSyncAt: number | null,
   t: Copy,
+  /** When the cached threads on screen were saved (`AppState.savedData`, ADR-094). */
+  savedAt: number | null = null,
 ): string[] {
   const parts: string[] = [];
   if (problem.offlineSince !== null) {
@@ -71,7 +73,11 @@ export function connectionSecondary(
   if (problem.retrying && problem.severity === "transient" && problem.reason !== "network") {
     parts.push(t("connection.retrying"));
   }
-  if (problem.reason === "network") {
+  // Threads from this device's cache say when they were saved, which is
+  // more exact than the last sync and replaces it.
+  if (savedAt !== null) {
+    parts.push(savedThreadsPart(savedAt, t));
+  } else if (problem.reason === "network") {
     parts.push(
       lastSyncAt !== null
         ? t("connection.savedThreadsAt", { time: clock(lastSyncAt) })
@@ -162,4 +168,14 @@ export function connectionReport(problem: ConnectionProblem, name: string | null
       .join(" → ")}`,
     ...connectionFacts(problem, t).map((fact) => `${fact.label}: ${fact.value}`),
   ].join("\n");
+}
+
+/** "showing saved threads from 13:58", to follow another part after " · ". */
+export function savedThreadsPart(savedAt: number, t: Copy): string {
+  return t("connection.savedFrom", { time: clock(savedAt) });
+}
+
+/** The quiet line for saved threads on screen while nothing is wrong yet. */
+export function savedThreadsLine(savedAt: number, t: Copy): string {
+  return t("connection.savedFromLine", { time: clock(savedAt) });
 }

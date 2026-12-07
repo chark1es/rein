@@ -408,6 +408,8 @@
     "offlineSince": "自 {{time}} 起",
     "savedThreads": "正在显示已保存的对话",
     "savedThreadsAt": "正在显示 {{time}} 的对话",
+    "savedFrom": "正在显示 {{time}} 保存的对话",
+    "savedFromLine": "正在显示 {{time}} 保存的对话",
     "retrying": "正在重试",
     "actions": {
       "retry": "立即重试",

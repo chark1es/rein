@@ -408,6 +408,8 @@
     "offlineSince": "{{time}} から",
     "savedThreads": "保存済みのスレッドを表示中",
     "savedThreadsAt": "{{time}} 時点のスレッドを表示中",
+    "savedFrom": "{{time}} に保存したスレッドを表示中",
+    "savedFromLine": "{{time}} に保存したスレッドを表示中",
     "retrying": "再試行中",
     "actions": {
       "retry": "今すぐ再試行",

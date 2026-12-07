@@ -168,3 +168,15 @@ export function sidebarSpeaksFor(
 ): boolean {
   return status === "offline" && problem?.severity !== "blocked";
 }
+
+/**
+ * When the threads on screen were saved, while they come from this device's
+ * cache and no live daemon has reconciled them yet (`AppState.savedData`,
+ * ADR-094). Read defensively: an app store without the field has none.
+ */
+export function useSavedAt(): number | null {
+  return useApp((state) => {
+    const saved = (state as { savedData?: { savedAt?: unknown } | null }).savedData;
+    return typeof saved?.savedAt === "number" ? saved.savedAt : null;
+  });
+}

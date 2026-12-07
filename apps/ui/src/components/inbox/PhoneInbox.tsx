@@ -13,9 +13,14 @@ import {
   ConnectionDetails,
   runConnectionAction,
 } from "@/components/shell/ConnectionDetails";
-import { connectionHeadline, connectionSecondary } from "@/components/shell/connectionCopy";
+import {
+  connectionHeadline,
+  connectionSecondary,
+  savedThreadsLine,
+  savedThreadsPart,
+} from "@/components/shell/connectionCopy";
 import { PhoneLargeTitle } from "@/components/shell/PhoneNav";
-import { useConnectionProblem } from "@/components/shell/useConnectionProblem";
+import { useConnectionProblem, useSavedAt } from "@/components/shell/useConnectionProblem";
 import { LoadingState } from "@/components/ui/skeleton";
 import {
   loadProjects,
@@ -44,21 +49,38 @@ function HomeStatus() {
   const status = useApp((state) => state.connection.status);
   const lastSyncAt = useApp((state) => state.lastSyncAt);
   const { problem, name } = useConnectionProblem();
+  const savedAt = useSavedAt();
   const [open, setOpen] = useState(false);
   const detailsId = useId();
   if (status === "online") return null;
   if (!problem) {
-    // The first handshake, or a blip still inside its grace second.
-    if (status !== "connecting") return null;
+    // The first handshake, or a blip still inside its grace second. Saved
+    // threads on screen say when they were saved (ADR-094).
+    const connecting =
+      status === "connecting"
+        ? name
+          ? t("homeStatus.connecting", { name })
+          : t("homeStatus.connectingUnnamed")
+        : null;
+    if (connecting === null && savedAt === null) return null;
     return (
-      <p className="q-ph-sub q-home-status" role="status">
-        <span className="q-home-status-text">
-          {name ? t("homeStatus.connecting", { name }) : t("homeStatus.connectingUnnamed")}
-        </span>
-      </p>
+      <div className="q-ph-sub q-home-conn">
+        <p className="q-home-status">
+          <span className="q-home-status-text" role="status">
+            {connecting !== null ? <span className="q-home-status-head">{connecting}</span> : null}
+            {savedAt !== null ? (
+              <span className="q-home-status-sub">
+                {connecting !== null
+                  ? savedThreadsPart(savedAt, shell)
+                  : savedThreadsLine(savedAt, shell)}
+              </span>
+            ) : null}
+          </span>
+        </p>
+      </div>
     );
   }
-  const secondary = connectionSecondary(problem, lastSyncAt, shell);
+  const secondary = connectionSecondary(problem, lastSyncAt, shell, savedAt);
   const action = problemAction(problem);
   const label = actionLabel(action, shell);
   return (

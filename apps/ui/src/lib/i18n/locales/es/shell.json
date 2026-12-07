@@ -424,6 +424,8 @@
     "offlineSince": "desde las {{time}}",
     "savedThreads": "mostrando hilos guardados",
     "savedThreadsAt": "mostrando hilos de las {{time}}",
+    "savedFrom": "mostrando hilos guardados de las {{time}}",
+    "savedFromLine": "Mostrando hilos guardados de las {{time}}",
     "retrying": "reintentando",
     "actions": {
       "retry": "Reintentar ahora",

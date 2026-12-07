@@ -1626,7 +1626,11 @@ slow answer never closes a working connection. A rein-connect restart (close 101
 signs in again or the person presses Retry. **Retry now** keeps showing the problem, with
 "retrying", until the attempt succeeds. A failure seen now (rein-connect not answering) wins over
 presence read earlier, and a hop known only from stale evidence shows as not checked. Beside the
-thread list, a blocked reason shows in the banner and the sidebar's generic notice stands down.
+thread list, a blocked reason shows in the banner and the sidebar's generic notice stands down. While the
+threads on screen come from this device's cache and no live daemon has reconciled them (ADR-094),
+the same line says so quietly: "Showing saved threads from 13:58" on its own during a first
+connect, or "· showing saved threads from 13:58" after a problem's headline, in place of the last
+sync time.
 
 ---
 
