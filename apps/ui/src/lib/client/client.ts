@@ -564,6 +564,13 @@ const WAKE_FRESH_MS = 1_000;
 const SLEEP_GAP_MS = 5_000;
 /** A relay restart is retried after a random wait up to this long (ADR-089). */
 const RELAY_RESTART_JITTER_MS = 3_000;
+/**
+ * A DOM event the remote store dispatches when this device signs in to
+ * rein-connect: a client that stopped for a sign-out dials again.
+ */
+export const CREDENTIALS_CHANGED_EVENT = "rein-credentials-changed";
+/** Close kinds that retrying cannot fix until this device signs in again. */
+const CREDENTIAL_STOP_KINDS = new Set(["relaySignedOut"]);
 /** A DOM event the mobile shell dispatches when the app comes to the foreground. */
 export const APP_RESUMED_EVENT = "rein-app-resumed";
 
@@ -695,6 +702,14 @@ export class ReinClient {
   };
   private stopped = false;
   private fatal = false;
+  /**
+   * The transport closed because this device is signed out and it had no
+   * other path: automatic retries wait for a sign-in or the person's Retry.
+   */
+  private suspended = false;
+  private readonly onCredentialsChanged = (): void => {
+    if (this.suspended && !this.stopped) this.reconnectNow();
+  };
   private socketOpen = false;
   /** True once hello and the subscribe replay finished on this socket. */
   private handshaken = false;
@@ -750,6 +765,7 @@ export class ReinClient {
   start(): void {
     this.stopped = false;
     this.fatal = false;
+    this.suspended = false;
     this.installWakeListeners();
     this.setSnapshot({ status: "connecting", attempt: 0, error: null });
     this.openSocket();
@@ -775,6 +791,7 @@ export class ReinClient {
     this.clearReconnect();
     this.stopped = false;
     this.fatal = false;
+    this.suspended = false;
     // `stop()` removed the wake listeners; a manual Reconnect starts a live
     // client again, so put them back (installing twice is a no-op).
     this.installWakeListeners();
@@ -1500,6 +1517,21 @@ export class ReinClient {
     }
 
     if (this.stopped) return;
+    // Signed out with no other path: dialing again only repeats the refusal.
+    // Wait for a sign-in (CREDENTIALS_CHANGED_EVENT) or the person's Retry.
+    if (
+      source &&
+      (CREDENTIAL_STOP_KINDS.has(source.kind) || source.params?.reason === "signed_out")
+    ) {
+      this.suspended = true;
+      this.setSnapshot({
+        status: "offline",
+        error: clientProto("internal", source.kind, source),
+        nextRetryAt: null,
+        latencyMs: null,
+      });
+      return;
+    }
     // rein-connect restarting (1012, ADR-089) is not this link failing:
     // come back after 0–3 s of jitter without growing the backoff.
     const relayRestart =
@@ -1532,7 +1564,7 @@ export class ReinClient {
 
   /** Retries now and resets the backoff after a browser wake signal. */
   private retryImmediately(): void {
-    if (this.stopped || this.fatal || this.socketOpen) return;
+    if (this.stopped || this.fatal || this.suspended || this.socketOpen) return;
     // A wake during the very first connect is not a retry: nothing has failed
     // yet, and turning `connecting` into `degraded` would flash the reconnect
     // banner while the first socket is still opening. Once the client has
@@ -1565,6 +1597,7 @@ export class ReinClient {
       window.addEventListener("online", this.onNetworkWake);
       window.addEventListener("focus", this.onWake);
       window.addEventListener(APP_RESUMED_EVENT, this.onNetworkWake);
+      window.addEventListener(CREDENTIALS_CHANGED_EVENT, this.onCredentialsChanged);
     }
     if (hasDocument) {
       document.addEventListener("visibilitychange", this.onVisibilityChange);
@@ -1578,6 +1611,7 @@ export class ReinClient {
       window.removeEventListener("online", this.onNetworkWake);
       window.removeEventListener("focus", this.onWake);
       window.removeEventListener(APP_RESUMED_EVENT, this.onNetworkWake);
+      window.removeEventListener(CREDENTIALS_CHANGED_EVENT, this.onCredentialsChanged);
     }
     if (typeof document !== "undefined") {
       document.removeEventListener("visibilitychange", this.onVisibilityChange);

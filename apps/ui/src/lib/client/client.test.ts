@@ -11,7 +11,7 @@ import type {
 } from "@/gen";
 
 import { setLocalePreference } from "@/lib/i18n";
-import { APP_RESUMED_EVENT, chunkText, ReinClient } from "./client";
+import { APP_RESUMED_EVENT, CREDENTIALS_CHANGED_EVENT, chunkText, ReinClient } from "./client";
 import { clientSource, errorWords, ReinRequestError } from "./errors";
 import type { EventEnvelope, ReadyInfo, Transport, TransportHandlers } from "./types";
 import { isProtocolToken } from "./ws";
@@ -1931,6 +1931,47 @@ describe("a relay restart (ADR-089, council r1)", () => {
       expect(client.getSnapshot()).toMatchObject({ status: "online", transportDetail: null });
       client.stop();
     } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("a sign-out with no other path (council r1)", () => {
+  it("stops dialing until this device signs in or the person retries", async () => {
+    vi.useFakeTimers();
+    const windowStub = new EventTarget();
+    Object.defineProperty(globalThis, "window", { value: windowStub, configurable: true });
+    try {
+      const { client, transports } = harness(() => new FakeTransport(), {
+        reconnect: { baseMs: 1_000, jitter: 0, maxAttempts: 4 },
+      });
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      transports[0]?.handlers?.onClose({
+        code: 1011,
+        reason: "signed out",
+        wasClean: false,
+        error: { kind: "relaySignedOut", params: { reason: "signed_out" } },
+      });
+      expect(client.getSnapshot()).toMatchObject({
+        status: "offline",
+        nextRetryAt: null,
+        error: { client: { kind: "relaySignedOut" } },
+      });
+      await vi.advanceTimersByTimeAsync(60_000);
+      windowStub.dispatchEvent(new Event("online"));
+      windowStub.dispatchEvent(new Event("focus"));
+      await vi.advanceTimersByTimeAsync(1);
+      expect(transports.length).toBe(1);
+
+      // Signing in dials again at once.
+      windowStub.dispatchEvent(new Event(CREDENTIALS_CHANGED_EVENT));
+      await vi.advanceTimersByTimeAsync(1);
+      expect(transports.length).toBe(2);
+      expect(client.getSnapshot().status).toBe("online");
+      client.stop();
+    } finally {
+      Reflect.deleteProperty(globalThis, "window");
       vi.useRealTimers();
     }
   });

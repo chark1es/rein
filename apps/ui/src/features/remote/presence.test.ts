@@ -5,9 +5,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ConnectClient } from "@/features/remote/connect";
 import { setConnectClient } from "@/features/remote/session";
 import type { MachineSummary } from "@/gen";
+import { CREDENTIALS_CHANGED_EVENT } from "@/lib/client/client";
 import { emitRelayPresence, onRelayPresence, type RelayPresence } from "@/lib/client/relayPresence";
-
-import { applyRelayPresence, refreshMachines, remoteStore } from "./remoteStore";
+import { announceSignIns, applyRelayPresence, refreshMachines, remoteStore } from "./remoteStore";
 
 const initial = remoteStore.getState();
 
@@ -112,5 +112,20 @@ describe("relay presence pushes (ADR-092)", () => {
     );
     expect(await refreshMachines()).toBe(true);
     expect(remoteStore.getState()).toMatchObject({ relayReachable: true });
+  });
+
+  it("tells the client when this device signs in, so a stopped client dials again", () => {
+    const seen = vi.fn();
+    window.addEventListener(CREDENTIALS_CHANGED_EVENT, seen);
+    remoteStore.setState({ ...initial, phase: "signed_out" });
+    announceSignIns();
+    remoteStore.setState({ ...remoteStore.getState(), phase: "signing_in" });
+    expect(seen).not.toHaveBeenCalled();
+    remoteStore.setState({ ...remoteStore.getState(), phase: "signed_in" });
+    expect(seen).toHaveBeenCalledTimes(1);
+    // Staying signed in is not news.
+    remoteStore.setState({ ...remoteStore.getState(), lastSyncAt: 1 });
+    expect(seen).toHaveBeenCalledTimes(1);
+    window.removeEventListener(CREDENTIALS_CHANGED_EVENT, seen);
   });
 });

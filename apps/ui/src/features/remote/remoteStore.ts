@@ -29,6 +29,7 @@ import type {
   PairScope,
   ProviderInfo,
 } from "@/gen";
+import { CREDENTIALS_CHANGED_EVENT } from "@/lib/client/client";
 import { MOCK_ALLOWED, readBootConfig } from "@/lib/client/config";
 import { onRelayPresence, type RelayPresence } from "@/lib/client/relayPresence";
 import { rotateDeviceIdentity } from "@/lib/client/secure";
@@ -672,6 +673,7 @@ export function initializeRemote(): void {
   if (!presenceSubscribed) {
     presenceSubscribed = true;
     onRelayPresence(applyRelayPresence);
+    announceSignIns();
   }
 
   if (typeof window !== "undefined") {
@@ -1208,6 +1210,25 @@ export function applyRelayPresence(presence: RelayPresence): void {
     linkedMachines: state.linkedMachines.map(apply),
     // A push came over the relay socket, so rein-connect is reachable.
     relayReachable: true,
+  });
+}
+
+/**
+ * Tells the connection client when this device signs in to rein-connect, so
+ * a client that stopped for a sign-out dials again without a reload
+ * (ADR-092). A DOM event keeps the client free of store imports.
+ */
+export function announceSignIns(): void {
+  if (typeof window === "undefined" || typeof window.dispatchEvent !== "function") return;
+  let phase = getRemoteState().phase;
+  remoteStore.subscribe(() => {
+    const next = getRemoteState().phase;
+    if (next === phase) return;
+    const was = phase;
+    phase = next;
+    if (next === "signed_in" && was !== "signed_in") {
+      window.dispatchEvent(new Event(CREDENTIALS_CHANGED_EVENT));
+    }
   });
 }
 
