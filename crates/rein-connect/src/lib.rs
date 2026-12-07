@@ -61,9 +61,10 @@ pub async fn serve(addr: SocketAddr, state: AppState) -> std::io::Result<()> {
 /// 2. every relay WebSocket is closed with code 1012 and reason
 ///    `relay_restarting`, which tells daemons and apps to reconnect within a
 ///    few seconds without counting a failure;
-/// 3. the relay waits up to [`relay::DRAIN_TIMEOUT`] for sockets to finish
-///    their cleanup (presence rows, audit) and for HTTP requests in flight,
-///    then returns.
+/// 3. the relay waits up to [`relay::DRAIN_TIMEOUT`], first for HTTP requests
+///    in flight (an upgrade still authenticating is counted and re-checks the
+///    shutdown before it upgrades), then for sockets to finish their cleanup
+///    (presence rows, audit), then returns.
 pub async fn serve_until(
     listener: tokio::net::TcpListener,
     state: AppState,
@@ -90,9 +91,12 @@ pub async fn serve_until(
     );
     relay.begin_shutdown();
     let _ = accepting.send(true);
+    // HTTP first: once the server has stopped admitting requests, no upgrade
+    // can register a socket the drain below would miss. Then the sockets,
+    // each of which closes with 1012. One deadline covers both.
     let drained = tokio::time::timeout(relay::DRAIN_TIMEOUT, async {
-        relay.drained().await;
         let _ = (&mut server).await;
+        relay.drained().await;
     })
     .await;
     if drained.is_err() {

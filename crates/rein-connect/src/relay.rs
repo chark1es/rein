@@ -1410,11 +1410,12 @@ async fn upgrade_inner(
     // A relay that is draining takes no new sockets; the peer retries and
     // reaches the instance that replaces this one.
     if state.relay.shutting_down() {
-        return Err(AppError::unavailable(
-            rein_protocol::RELAY_RESTART_CLOSE_REASON,
-            "the relay is restarting; reconnect in a moment",
-        ));
+        return Err(restarting_error());
     }
+    // Counted for the drain from before authentication, which may wait on the
+    // database. A shutdown that starts meanwhile either sees this upgrade
+    // refused by the check below, or waits for its socket to get its 1012.
+    let counted = state.relay.track_socket();
     state.rate.check(
         "relay_connect",
         &client.0,
@@ -1506,9 +1507,11 @@ async fn upgrade_inner(
     let announces_hello = query.hello.as_deref() == Some("1");
 
     let ws = limit_upgrade(ws, state.config.relay_max_frame_bytes);
-    // Counted from before the upgrade completes, so a drain that starts in
-    // between still waits for this socket.
-    let counted = state.relay.track_socket();
+    // The last check, made while counted: a shutdown that began during
+    // authentication refuses this upgrade instead of racing it.
+    if state.relay.shutting_down() {
+        return Err(restarting_error());
+    }
     Ok(ws.on_upgrade(move |socket| async move {
         let _counted = counted;
         let (sink, stream) = socket.split();
@@ -1529,6 +1532,14 @@ async fn upgrade_inner(
 fn stored_now() -> DateTime<Utc> {
     use chrono::SubsecRound as _;
     Utc::now().trunc_subsecs(6)
+}
+
+/// What a draining relay answers a new `/relay` upgrade.
+fn restarting_error() -> AppError {
+    AppError::unavailable(
+        rein_protocol::RELAY_RESTART_CLOSE_REASON,
+        "the relay is restarting; reconnect in a moment",
+    )
 }
 
 /// Why a relay socket ended.
@@ -1767,6 +1778,15 @@ where
         self.last_inbound_at
     }
 
+    /// Waits for a writer that is closing for a restart, at most a little
+    /// longer than its own bounded close, then stops it.
+    async fn finish(&mut self) {
+        if let Some(writer) = self.writer.as_mut() {
+            let _ = tokio::time::timeout(CLOSE_TIMEOUT * 2, writer).await;
+        }
+        self.stop();
+    }
+
     /// Stops the writer if it is still running.
     fn stop(&mut self) {
         if let Some(writer) = self.writer.take() {
@@ -1901,7 +1921,13 @@ where
         }
     };
     let last_seen_at = reader.last_inbound_at();
-    reader.stop();
+    if state.relay.shutting_down() {
+        // The writer owes this socket its 1012: let it finish that bounded
+        // close instead of aborting it mid-send, whatever ended the loop.
+        reader.finish().await;
+    } else {
+        reader.stop();
+    }
     match end {
         SocketEnd::Idle => tracing::info!(
             device_id = %device.id,
@@ -4714,5 +4740,213 @@ mod tests {
         state.relay.queue_heartbeat(&state.store, device, at(120));
         assert_eq!(state.relay.heartbeats(), 3);
         assert_eq!(state.relay.heartbeat_queue.take(), [(device, at(120))]);
+    }
+
+    #[tokio::test]
+    async fn an_upgrade_still_authenticating_holds_the_drain() {
+        // Authentication waits on a database that never answers. The upgrade
+        // must already count as a socket, or a shutdown that starts now would
+        // exit before it upgrades and its socket would never get 1012.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "postgres://inert:inert@{}/rein",
+            silent.local_addr().unwrap()
+        );
+        let state = inert_state_on(&url, Duration::from_secs(60), |_| {});
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let server = tokio::spawn(crate::serve_until(listener, state.clone(), async {
+            let _ = stopped.await;
+        }));
+        let token = crate::jwt::issue_access_token(
+            &state.keystore,
+            &Uuid::now_v7().to_string(),
+            &Uuid::now_v7().to_string(),
+            &Uuid::now_v7().to_string(),
+            &Uuid::now_v7().to_string(),
+            &Uuid::now_v7().to_string(),
+            &[],
+            60,
+        )
+        .unwrap();
+        let _client = tokio::spawn(tokio_tungstenite::connect_async(format!(
+            "ws://{address}/relay?access_token={token}&proof=p&timestamp=1&nonce=n"
+        )));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while state.relay.open_sockets() == 0 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("the authenticating upgrade was not counted");
+
+        stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !state.relay.shutting_down() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        for _ in 0..10 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            assert!(
+                !server.is_finished(),
+                "the relay exited with an upgrade still in flight"
+            );
+        }
+        assert_eq!(state.relay.open_sockets(), 1);
+        server.abort();
+        drop(silent);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_socket_that_upgrades_after_the_shutdown_began_still_gets_1012() {
+        let state = inert_state();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // Counted while it authenticated, before the shutdown.
+        let counted = state.relay.track_socket();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let server = tokio::spawn(crate::serve_until(listener, state.clone(), async {
+            let _ = stopped.await;
+        }));
+        stop.send(()).unwrap();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(
+            !server.is_finished(),
+            "the drain did not wait for the upgrade"
+        );
+
+        // The upgrade completes now; its socket closes for the restart.
+        let (mut socket, task) = {
+            let (inbound, stream) = futures::channel::mpsc::unbounded();
+            let (sink, outbound) = futures::channel::mpsc::unbounded();
+            let state = state.clone();
+            let task = tokio::spawn(async move {
+                let _counted = counted;
+                serve_peer(
+                    state,
+                    sink,
+                    stream,
+                    authed("desktop"),
+                    false,
+                    Liveness::RELAY,
+                )
+                .await
+            });
+            (FakeSocket { inbound, outbound }, task)
+        };
+        assert_eq!(task.await.unwrap(), SocketEnd::Restarting);
+        assert!(socket.written().iter().any(|message| matches!(message,
+            Message::Close(Some(frame)) if frame.code == rein_protocol::RELAY_RESTART_CLOSE_CODE)));
+        tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .expect("the relay exited once the late socket closed")
+            .unwrap()
+            .unwrap();
+    }
+
+    /// A sink that takes `delay` to accept each message.
+    struct SlowSink {
+        inner: futures::channel::mpsc::UnboundedSender<Message>,
+        delay: Duration,
+        ready: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+    }
+
+    impl Sink<Message> for SlowSink {
+        type Error = futures::channel::mpsc::SendError;
+
+        fn poll_ready(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::result::Result<(), Self::Error>> {
+            let delay = self.delay;
+            let ready = self
+                .ready
+                .get_or_insert_with(|| Box::pin(tokio::time::sleep(delay)));
+            ready.as_mut().poll(cx).map(Ok)
+        }
+
+        fn start_send(
+            mut self: std::pin::Pin<&mut Self>,
+            message: Message,
+        ) -> std::result::Result<(), Self::Error> {
+            self.ready = None;
+            self.inner
+                .unbounded_send(message)
+                .map_err(|error| error.into_send_error())
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::result::Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::result::Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_overload_during_a_restart_still_lets_the_1012_go_out() {
+        let state = inert_state();
+        let client = authed("desktop");
+        let device = client.device.id;
+        let (inbound, stream) = futures::channel::mpsc::unbounded::<
+            std::result::Result<Message, std::convert::Infallible>,
+        >();
+        let (inner, mut outbound) = futures::channel::mpsc::unbounded();
+        let sink = SlowSink {
+            inner,
+            delay: Duration::from_millis(500),
+            ready: None,
+        };
+        let task = tokio::spawn(serve_peer(
+            state.clone(),
+            sink,
+            stream,
+            client,
+            false,
+            Liveness::RELAY,
+        ));
+        let connection = connection_of(&state.relay, device).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        // The restart and an overflowing control lane land together: the
+        // reader sees the overload at once, while the writer's close takes
+        // 500 ms to go out.
+        state.relay.begin_shutdown();
+        for _ in 0..=CONTROL_QUEUE_DEPTH {
+            let _ = state
+                .relay
+                .send_to(
+                    connection,
+                    RelayServerEvent::Presence {
+                        presence: PresenceUpdate {
+                            machine_id: "m".into(),
+                            online: true,
+                            last_seen: None,
+                            last_seen_at: None,
+                            online_since: None,
+                        },
+                    },
+                )
+                .await;
+        }
+        let end = task.await.unwrap();
+        assert!(matches!(end, SocketEnd::Overloaded | SocketEnd::Restarting));
+        let written: Vec<Message> = std::iter::from_fn(|| outbound.try_recv().ok()).collect();
+        assert!(
+            written.iter().any(|message| matches!(message,
+                Message::Close(Some(frame)) if frame.code == rein_protocol::RELAY_RESTART_CLOSE_CODE)),
+            "the restart close was aborted: {written:?}"
+        );
+        drop(inbound);
     }
 }
