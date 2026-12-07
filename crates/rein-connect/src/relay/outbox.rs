@@ -2,28 +2,34 @@
 //!
 //! Every socket has exactly one writer task, and everything the relay sends it
 //! goes through one [`PeerSender`] into one [`Outbox`]. Nothing that enqueues
-//! ever waits on a shared loop: a frame either fits now or is dropped, so one
-//! slow socket cannot hold up the socket that sends to it, or that socket's
-//! other sessions.
+//! from a socket's read loop ever waits: an event either fits now or is
+//! refused, so one slow socket cannot hold up the socket that sends to it, or
+//! that socket's other sessions. Every queue is bounded.
 //!
 //! There are two lanes:
 //!
-//! - **Control** carries out-of-band events: errors, opens, presence,
-//!   snapshots and pairing notices. It has its own small bound, so a socket
-//!   whose data is backed up still hears about a refused open. A socket that
-//!   lets even this lane fill is not reading at all; it is flagged
+//! - **Control** carries out-of-band events: errors, presence, snapshots and
+//!   pairing notices, bounded by [`CONTROL_QUEUE_DEPTH`]. A socket that lets
+//!   this lane fill is not reading at all; it is flagged
 //!   [`PeerSender::overloaded`] and its socket task drops it.
-//! - **Data** carries payload-bearing frames in order: session data, guest
-//!   requests and chunks, and ping echoes. Each is charged against a byte
-//!   budget and an event cap; one that does not fit is dropped (the Noise
-//!   session layer retransmits session data). A `close` and a guest `cancel`
-//!   ride this lane too, so they arrive after the data queued before them,
-//!   but they are never charged and never dropped.
+//! - **Ordered** carries everything that belongs to a session, first in,
+//!   first out: opens, data, closes, guest requests, chunks and cancels, and
+//!   ping echoes. Payload-bearing frames are charged against a byte budget and
+//!   an event cap and dropped when they do not fit (the Noise session layer
+//!   retransmits session data). Lifecycle events have their own reserves: at
+//!   most [`OPEN_ALLOWANCE`] pending opens (one more is refused, and the socket
+//!   stays up), and at most [`LIFECYCLE_QUEUE_DEPTH`] pending closes and
+//!   cancels, where a second close for a `conn_id` that already has one
+//!   pending coalesces into it. A socket that overflows that reserve is not
+//!   reading and is flagged overloaded. Because opens and closes share one
+//!   queue, a `conn_id` that is closed and opened again arrives in that order.
 //!
-//! The writer takes control events first. Budget is given back when an event
+//! The writer takes control events first. Room is given back when an event
 //! leaves the queue, so the accounting covers what is waiting, not the one
-//! message being written.
+//! message being written. When the hub lets a socket go (every sender
+//! dropped), the outbox ends at once instead of draining its backlog.
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use rein_protocol::{RelayFrame, RelayFrameKind, RelayServerEvent};
@@ -33,28 +39,39 @@ use tokio::time::Instant;
 /// How many control events one socket may have waiting.
 pub const CONTROL_QUEUE_DEPTH: usize = 256;
 
+/// How many closes and guest cancels one socket may have waiting.
+pub const LIFECYCLE_QUEUE_DEPTH: usize = 256;
+
+/// How many opens one daemon socket may have waiting. One more is refused
+/// with `relay_backpressure` under its own `conn_id`; the socket stays up.
+pub const OPEN_ALLOWANCE: usize = 64;
+
 /// The smallest per-socket byte budget the relay accepts, whatever the
 /// configuration says.
 pub const MIN_QUEUE_BYTES: usize = 64 * 1024;
 
-/// What one data-lane frame costs a socket's budget: roughly its size on the
+/// What one charged frame costs a socket's budget: roughly its size on the
 /// wire (base64 payload in JSON).
 pub fn frame_cost(frame: &RelayFrame) -> usize {
     frame.payload.len().div_ceil(3) * 4 + frame.conn_id.len() + 64
 }
 
-/// Which lane an event travels in.
+/// Which lane, and which reserve, an event uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lane {
     /// Out of band, bounded by [`CONTROL_QUEUE_DEPTH`].
     Control,
-    /// In order, charged against the budget; dropped when it does not fit.
+    /// Ordered, charged against the budget; dropped when it does not fit.
     Data {
         /// Bytes charged.
         cost: usize,
     },
-    /// In order behind data, never charged and never dropped.
-    Ordered,
+    /// Ordered, within [`OPEN_ALLOWANCE`].
+    Open,
+    /// Ordered, within [`LIFECYCLE_QUEUE_DEPTH`]; coalesces per `conn_id`.
+    Close,
+    /// Ordered, within [`LIFECYCLE_QUEUE_DEPTH`].
+    Cancel,
 }
 
 /// The lane an event belongs in.
@@ -67,11 +84,12 @@ pub fn lane_of(event: &RelayServerEvent) -> Lane {
             | RelayFrameKind::Ping => Lane::Data {
                 cost: frame_cost(frame),
             },
-            RelayFrameKind::Close | RelayFrameKind::GuestHttpCancel => Lane::Ordered,
-            RelayFrameKind::Open
-            | RelayFrameKind::Activity
-            | RelayFrameKind::GuestHttpAdmit
-            | RelayFrameKind::Hello => Lane::Control,
+            RelayFrameKind::Open => Lane::Open,
+            RelayFrameKind::Close => Lane::Close,
+            RelayFrameKind::GuestHttpCancel => Lane::Cancel,
+            RelayFrameKind::Activity | RelayFrameKind::GuestHttpAdmit | RelayFrameKind::Hello => {
+                Lane::Control
+            }
         },
         _ => Lane::Control,
     }
@@ -80,32 +98,57 @@ pub fn lane_of(event: &RelayServerEvent) -> Lane {
 /// What became of one event handed to a [`PeerSender`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Enqueued {
-    /// Waiting for the writer.
+    /// Waiting for the writer (or merged into an identical close).
     Queued,
-    /// It did not fit and was dropped. For the control lane this also flags
-    /// the socket as overloaded.
+    /// It did not fit and was not queued. For the control lane and the
+    /// close reserve this also flags the socket as overloaded.
     Dropped,
     /// The socket is gone.
     Gone,
 }
 
-/// The bytes and events one socket's data lane may hold.
+/// What a wait for room ended with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Charge {
+    Charged,
+    Full,
+    Closed,
+}
+
+/// What one ordered entry holds of its socket's reserves.
+#[derive(Debug)]
+enum Held {
+    Data(usize),
+    Open,
+    Close(String),
+    Cancel,
+}
+
+/// The room one socket's ordered lane has left.
 ///
-/// One lock covers both counts and every check-and-charge, so "full" is
-/// always read from the same state the writer releases into: a queue that
-/// drained is never reported full afterwards.
+/// One lock covers every count and every check-and-hold, so "full" is always
+/// read from the same state the writer releases into: a queue that drained is
+/// never reported full afterwards.
 #[derive(Debug)]
 pub struct SendBudget {
     bytes_cap: usize,
     events_cap: usize,
-    used: Mutex<Used>,
+    state: Mutex<State>,
     freed: Notify,
 }
 
 #[derive(Debug, Default)]
-struct Used {
+struct State {
     bytes: usize,
     events: usize,
+    opens: usize,
+    lifecycle: usize,
+    /// `conn_id`s with a close waiting.
+    closing: HashSet<String>,
+    /// The writer's side is gone; nothing will ever free room again.
+    closed: bool,
+    /// Callers waiting in [`SendBudget::charge_until`].
+    waiting: usize,
 }
 
 impl SendBudget {
@@ -115,13 +158,13 @@ impl SendBudget {
         Arc::new(Self {
             bytes_cap: bytes.max(MIN_QUEUE_BYTES),
             events_cap: events.max(1),
-            used: Mutex::default(),
+            state: Mutex::default(),
             freed: Notify::new(),
         })
     }
 
-    fn used(&self) -> std::sync::MutexGuard<'_, Used> {
-        self.used
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -131,45 +174,83 @@ impl SendBudget {
         self.bytes_cap
     }
 
-    /// Bytes waiting right now.
+    /// Charged bytes waiting right now.
     pub fn queued(&self) -> usize {
-        self.used().bytes
+        self.state().bytes
     }
 
-    /// Events waiting right now.
+    /// Charged events waiting right now.
     pub fn queued_events(&self) -> usize {
-        self.used().events
+        self.state().events
+    }
+
+    /// Closes and cancels waiting right now.
+    pub fn queued_lifecycle(&self) -> usize {
+        self.state().lifecycle
+    }
+
+    /// Opens waiting right now.
+    pub fn queued_opens(&self) -> usize {
+        self.state().opens
+    }
+
+    /// How many callers are waiting for room.
+    pub fn waiting(&self) -> usize {
+        self.state().waiting
+    }
+
+    fn fits(&self, state: &State, cost: usize) -> bool {
+        state.events < self.events_cap
+            && (state.bytes == 0 || state.bytes.saturating_add(cost) <= self.bytes_cap)
     }
 
     /// Charges `cost` if it fits now. An empty queue always takes one event,
     /// however large, so a frame the size limit allows can always be sent.
     pub fn try_charge(&self, cost: usize) -> bool {
-        let mut used = self.used();
-        if used.events >= self.events_cap
-            || (used.bytes != 0 && used.bytes.saturating_add(cost) > self.bytes_cap)
-        {
+        let mut state = self.state();
+        if state.closed || !self.fits(&state, cost) {
             return false;
         }
-        used.bytes = used.bytes.saturating_add(cost);
-        used.events += 1;
+        state.bytes = state.bytes.saturating_add(cost);
+        state.events += 1;
         true
     }
 
     /// Charges `cost`, waiting until `deadline` for room. Only callers that
-    /// own their task (an HTTP request) may wait; a socket's read loop never
-    /// does.
-    pub async fn charge_until(&self, cost: usize, deadline: Instant) -> bool {
+    /// own their task (a guest exchange's HTTP request) may wait; a socket's
+    /// read loop never does. A socket that closes wakes every waiter at once.
+    async fn charge_until(&self, cost: usize, deadline: Instant) -> Charge {
         loop {
-            // Registered before the check, so a release between the check and
-            // the wait still wakes this waiter.
+            // Registered before the check, so a release or a close between
+            // the check and the wait still wakes this waiter.
             let freed = self.freed.notified();
             tokio::pin!(freed);
             freed.as_mut().enable();
-            if self.try_charge(cost) {
-                return true;
+            {
+                let mut state = self.state();
+                if state.closed {
+                    return Charge::Closed;
+                }
+                if self.fits(&state, cost) {
+                    state.bytes = state.bytes.saturating_add(cost);
+                    state.events += 1;
+                    return Charge::Charged;
+                }
+                state.waiting += 1;
             }
-            if tokio::time::timeout_at(deadline, freed).await.is_err() {
-                return self.try_charge(cost);
+            let woke = tokio::time::timeout_at(deadline, freed).await;
+            self.state().waiting -= 1;
+            if woke.is_err() {
+                let state = self.state();
+                if state.closed {
+                    return Charge::Closed;
+                }
+                drop(state);
+                return if self.try_charge(cost) {
+                    Charge::Charged
+                } else {
+                    Charge::Full
+                };
             }
         }
     }
@@ -177,28 +258,84 @@ impl SendBudget {
     /// Gives back one charged event.
     pub fn release(&self, cost: usize) {
         {
-            let mut used = self.used();
-            used.bytes = used.bytes.saturating_sub(cost);
-            used.events = used.events.saturating_sub(1);
+            let mut state = self.state();
+            state.bytes = state.bytes.saturating_sub(cost);
+            state.events = state.events.saturating_sub(1);
         }
+        self.freed.notify_waiters();
+    }
+
+    fn try_hold_open(&self) -> bool {
+        let mut state = self.state();
+        if state.opens >= OPEN_ALLOWANCE {
+            return false;
+        }
+        state.opens += 1;
+        true
+    }
+
+    /// Holds room for a close, or reports that one is already waiting.
+    fn try_hold_close(&self, conn_id: &str) -> Option<bool> {
+        let mut state = self.state();
+        if state.closing.contains(conn_id) {
+            return Some(false);
+        }
+        if state.lifecycle >= LIFECYCLE_QUEUE_DEPTH {
+            return None;
+        }
+        state.lifecycle += 1;
+        state.closing.insert(conn_id.to_owned());
+        Some(true)
+    }
+
+    fn try_hold_cancel(&self) -> bool {
+        let mut state = self.state();
+        if state.lifecycle >= LIFECYCLE_QUEUE_DEPTH {
+            return false;
+        }
+        state.lifecycle += 1;
+        true
+    }
+
+    fn release_held(&self, held: &Held) {
+        match held {
+            Held::Data(cost) => return self.release(*cost),
+            Held::Open => {
+                let mut state = self.state();
+                state.opens = state.opens.saturating_sub(1);
+            }
+            Held::Close(conn_id) => {
+                let mut state = self.state();
+                state.lifecycle = state.lifecycle.saturating_sub(1);
+                state.closing.remove(conn_id);
+            }
+            Held::Cancel => {
+                let mut state = self.state();
+                state.lifecycle = state.lifecycle.saturating_sub(1);
+            }
+        }
+    }
+
+    /// Marks the writer's side gone and wakes everyone waiting for room.
+    fn close(&self) {
+        self.state().closed = true;
         self.freed.notify_waiters();
     }
 }
 
-/// One data-lane entry.
+/// One ordered entry.
 #[derive(Debug)]
 struct Queued {
     event: RelayServerEvent,
-    /// Bytes charged, or `None` for an ordered event that was not.
-    charged: Option<usize>,
+    held: Held,
 }
 
 /// The sending side of one socket. Cloning it is cheap; dropping the hub's
-/// last clone closes the socket.
+/// last clone ends the socket.
 #[derive(Clone, Debug)]
 pub struct PeerSender {
     control: mpsc::Sender<RelayServerEvent>,
-    data: mpsc::UnboundedSender<Queued>,
+    ordered: mpsc::UnboundedSender<Queued>,
     budget: Arc<SendBudget>,
     overloaded: Arc<Notify>,
 }
@@ -207,32 +344,32 @@ pub struct PeerSender {
 #[derive(Debug)]
 pub struct Outbox {
     control: mpsc::Receiver<RelayServerEvent>,
-    data: mpsc::UnboundedReceiver<Queued>,
+    ordered: mpsc::UnboundedReceiver<Queued>,
     budget: Arc<SendBudget>,
 }
 
-/// A new socket's queues: a byte budget of `bytes` and at most `events` data
-/// events waiting.
+/// A new socket's queues: a byte budget of `bytes` and at most `events`
+/// charged events waiting.
 pub fn outbox(bytes: usize, events: usize) -> (PeerSender, Outbox) {
     let (control_tx, control_rx) = mpsc::channel(CONTROL_QUEUE_DEPTH);
-    let (data_tx, data_rx) = mpsc::unbounded_channel();
+    let (ordered_tx, ordered_rx) = mpsc::unbounded_channel();
     let budget = SendBudget::new(bytes, events);
     (
         PeerSender {
             control: control_tx,
-            data: data_tx,
+            ordered: ordered_tx,
             budget: Arc::clone(&budget),
             overloaded: Arc::new(Notify::new()),
         },
         Outbox {
             control: control_rx,
-            data: data_rx,
+            ordered: ordered_rx,
             budget,
         },
     )
 }
 
-/// Room held in a socket's data lane for one event.
+/// Room held in a socket's ordered lane for one charged event.
 ///
 /// Dropping it unused gives the room back; [`Reservation::send`] queues the
 /// event without another await, so a caller can check something in between
@@ -240,23 +377,22 @@ pub fn outbox(bytes: usize, events: usize) -> (PeerSender, Outbox) {
 #[derive(Debug)]
 pub struct Reservation<'a> {
     sender: &'a PeerSender,
-    lane: Lane,
-    sent: bool,
+    cost: Option<usize>,
 }
 
 impl Reservation<'_> {
     /// Queues the event the room was held for.
     pub fn send(mut self, event: RelayServerEvent) -> Enqueued {
-        self.sent = true;
-        self.sender.commit(event, self.lane)
+        match self.cost.take() {
+            Some(cost) => self.sender.commit(event, Held::Data(cost)),
+            None => self.sender.try_send(event),
+        }
     }
 }
 
 impl Drop for Reservation<'_> {
     fn drop(&mut self) {
-        if !self.sent
-            && let Lane::Data { cost } = self.lane
-        {
+        if let Some(cost) = self.cost {
             self.sender.budget.release(cost);
         }
     }
@@ -268,20 +404,23 @@ impl PeerSender {
         self.control.is_closed()
     }
 
-    /// This socket's data budget.
+    /// This socket's budget.
     pub fn budget(&self) -> &Arc<SendBudget> {
         &self.budget
     }
 
-    /// Fires once the control lane overflowed: the socket is not reading.
+    /// Fires once a reserve that only a non-reading socket can overflow did:
+    /// the control lane or the close reserve.
     pub fn overloaded(&self) -> Arc<Notify> {
         Arc::clone(&self.overloaded)
     }
 
     /// Queues an event now or not at all. Never waits.
     pub fn try_send(&self, event: RelayServerEvent) -> Enqueued {
-        let lane = lane_of(&event);
-        match lane {
+        if self.is_closed() {
+            return Enqueued::Gone;
+        }
+        match lane_of(&event) {
             Lane::Control => match self.control.try_send(event) {
                 Ok(()) => Enqueued::Queued,
                 Err(mpsc::error::TrySendError::Full(_)) => {
@@ -291,57 +430,84 @@ impl PeerSender {
                 Err(mpsc::error::TrySendError::Closed(_)) => Enqueued::Gone,
             },
             Lane::Data { cost } => {
-                if self.is_closed() {
-                    return Enqueued::Gone;
-                }
                 if !self.budget.try_charge(cost) {
                     return Enqueued::Dropped;
                 }
-                self.commit(event, lane)
+                self.commit(event, Held::Data(cost))
             }
-            Lane::Ordered => self.commit(event, lane),
+            Lane::Open => {
+                // Refusing one open is the open's problem, not the socket's.
+                if !self.budget.try_hold_open() {
+                    return Enqueued::Dropped;
+                }
+                self.commit(event, Held::Open)
+            }
+            Lane::Close => {
+                let RelayServerEvent::Frame { frame } = event else {
+                    unreachable!("a close is a frame")
+                };
+                match self.budget.try_hold_close(&frame.conn_id) {
+                    // A close carries nothing but its conn_id, whatever the
+                    // peer put in it.
+                    Some(true) => self.commit(
+                        RelayServerEvent::Frame {
+                            frame: RelayFrame::close(frame.conn_id.clone()),
+                        },
+                        Held::Close(frame.conn_id),
+                    ),
+                    Some(false) => Enqueued::Queued,
+                    None => {
+                        self.overloaded.notify_one();
+                        Enqueued::Dropped
+                    }
+                }
+            }
+            Lane::Cancel => {
+                if !self.budget.try_hold_cancel() {
+                    self.overloaded.notify_one();
+                    return Enqueued::Dropped;
+                }
+                self.commit(event, Held::Cancel)
+            }
         }
     }
 
-    /// Holds room for `event`'s lane, waiting until `deadline` for data-lane
-    /// room. Control and ordered events need no room and never wait.
+    /// Holds room for `event`, waiting until `deadline` for charged room.
+    /// Other events need no waiting room and are queued by
+    /// [`Reservation::send`] as [`PeerSender::try_send`] would.
+    ///
+    /// Answers `Err(Dropped)` when the deadline passed and `Err(Gone)` as soon
+    /// as the socket is gone, even mid-wait.
     pub async fn reserve_until(
         &self,
         event: &RelayServerEvent,
         deadline: Instant,
-    ) -> Option<Reservation<'_>> {
-        let lane = lane_of(event);
-        if let Lane::Data { cost } = lane
-            && !self.budget.charge_until(cost, deadline).await
-        {
-            return None;
+    ) -> std::result::Result<Reservation<'_>, Enqueued> {
+        if self.is_closed() {
+            return Err(Enqueued::Gone);
         }
-        Some(Reservation {
-            sender: self,
-            lane,
-            sent: false,
-        })
+        let Lane::Data { cost } = lane_of(event) else {
+            return Ok(Reservation {
+                sender: self,
+                cost: None,
+            });
+        };
+        match self.budget.charge_until(cost, deadline).await {
+            Charge::Charged => Ok(Reservation {
+                sender: self,
+                cost: Some(cost),
+            }),
+            Charge::Full => Err(Enqueued::Dropped),
+            Charge::Closed => Err(Enqueued::Gone),
+        }
     }
 
-    /// Queues an event whose room is already held.
-    fn commit(&self, event: RelayServerEvent, lane: Lane) -> Enqueued {
-        let result = match lane {
-            Lane::Control => return self.try_send(event),
-            Lane::Data { cost } => self.data.send(Queued {
-                event,
-                charged: Some(cost),
-            }),
-            Lane::Ordered => self.data.send(Queued {
-                event,
-                charged: None,
-            }),
-        };
-        match result {
+    /// Queues an ordered event whose room is already held.
+    fn commit(&self, event: RelayServerEvent, held: Held) -> Enqueued {
+        match self.ordered.send(Queued { event, held }) {
             Ok(()) => Enqueued::Queued,
-            Err(_) => {
-                if let Lane::Data { cost } = lane {
-                    self.budget.release(cost);
-                }
+            Err(mpsc::error::SendError(queued)) => {
+                self.budget.release_held(&queued.held);
                 Enqueued::Gone
             }
         }
@@ -349,30 +515,32 @@ impl PeerSender {
 }
 
 impl Outbox {
-    /// The next event to write: control first, then data in order. `None`
-    /// once every sender is gone and both lanes are empty. Cancel-safe.
+    /// The next event to write: control first, then the ordered lane.
+    ///
+    /// `None` as soon as every sender is gone, even with events still
+    /// waiting: a socket the hub let go has nothing left to say. Cancel-safe.
     pub async fn recv(&mut self) -> Option<RelayServerEvent> {
+        if self.is_closed() {
+            return None;
+        }
         tokio::select! {
             biased;
             Some(event) = self.control.recv() => Some(event),
-            Some(queued) = self.data.recv() => Some(self.take(queued)),
+            Some(queued) = self.ordered.recv() => Some(self.take(queued)),
             else => None,
         }
     }
 
-    /// The next event if one is waiting.
+    /// The next event if one is waiting, even after every sender is gone.
     pub fn try_recv(&mut self) -> Result<RelayServerEvent, mpsc::error::TryRecvError> {
-        match self.control.try_recv() {
-            Ok(event) => return Ok(event),
-            Err(mpsc::error::TryRecvError::Empty | mpsc::error::TryRecvError::Disconnected) => {}
+        if let Ok(event) = self.control.try_recv() {
+            return Ok(event);
         }
-        self.data.try_recv().map(|queued| self.take(queued))
+        self.ordered.try_recv().map(|queued| self.take(queued))
     }
 
     fn take(&self, queued: Queued) -> RelayServerEvent {
-        if let Some(cost) = queued.charged {
-            self.budget.release(cost);
-        }
+        self.budget.release_held(&queued.held);
         queued.event
     }
 
@@ -381,9 +549,17 @@ impl Outbox {
         self.control.is_closed()
     }
 
-    /// This socket's data budget.
+    /// This socket's budget.
     pub fn budget(&self) -> &Arc<SendBudget> {
         &self.budget
+    }
+}
+
+impl Drop for Outbox {
+    fn drop(&mut self) {
+        // A guest exchange waiting for room learns at once that there will
+        // never be any.
+        self.budget.close();
     }
 }
 
@@ -394,6 +570,12 @@ mod tests {
     fn data(conn_id: &str, bytes: usize) -> RelayServerEvent {
         RelayServerEvent::Frame {
             frame: RelayFrame::data(conn_id, vec![0; bytes]),
+        }
+    }
+
+    fn open(conn_id: &str) -> RelayServerEvent {
+        RelayServerEvent::Frame {
+            frame: RelayFrame::open(conn_id, "m"),
         }
     }
 
@@ -434,13 +616,8 @@ mod tests {
                 "{kind:?} is uncharged"
             );
         }
-        assert_eq!(lane_of(&close("c")), Lane::Ordered);
-        assert_eq!(
-            lane_of(&RelayServerEvent::Frame {
-                frame: RelayFrame::open("c", "m")
-            }),
-            Lane::Control
-        );
+        assert_eq!(lane_of(&close("c")), Lane::Close);
+        assert_eq!(lane_of(&open("c")), Lane::Open);
     }
 
     #[test]
@@ -532,7 +709,12 @@ mod tests {
         assert_eq!(tx.try_send(data("a", 10)), Enqueued::Queued);
         let started = Instant::now();
         let deadline = started + std::time::Duration::from_secs(2);
-        assert!(tx.reserve_until(&data("b", 10), deadline).await.is_none());
+        assert_eq!(
+            tx.reserve_until(&data("b", 10), deadline)
+                .await
+                .unwrap_err(),
+            Enqueued::Dropped
+        );
         assert_eq!(started.elapsed(), std::time::Duration::from_secs(2));
         rx.try_recv().unwrap();
         let held = tx
@@ -545,12 +727,120 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_outbox_ends_once_every_sender_is_gone_and_it_is_empty() {
-        let (tx, mut rx) = outbox(MIN_QUEUE_BYTES, 8);
-        tx.try_send(close("s"));
+    async fn a_released_socket_ends_without_draining_its_backlog() {
+        let (tx, mut rx) = outbox(MIN_QUEUE_BYTES, 64);
+        for n in 0..10 {
+            tx.try_send(data("s", n));
+        }
         drop(tx);
-        assert!(rx.recv().await.is_some());
-        assert!(rx.recv().await.is_none());
         assert!(rx.is_closed());
+        assert!(
+            rx.recv().await.is_none(),
+            "a released socket drained its backlog"
+        );
+    }
+
+    fn drain(rx: &mut Outbox) -> Vec<String> {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|event| match &event {
+                RelayServerEvent::Frame { frame } if frame.kind == RelayFrameKind::Open => {
+                    format!("Open:{}", frame.conn_id)
+                }
+                RelayServerEvent::Frame { frame } => {
+                    format!("{:?}:{}:{}", frame.kind, frame.conn_id, frame.payload.len())
+                }
+                other => format!("{other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn closes_carry_nothing_coalesce_and_have_a_bounded_reserve() {
+        let (tx, mut rx) = outbox(MIN_QUEUE_BYTES, 8);
+        let overloaded = tx.overloaded();
+        let padded = RelayServerEvent::Frame {
+            frame: RelayFrame {
+                conn_id: "s".into(),
+                kind: RelayFrameKind::Close,
+                payload: vec![9; 4096],
+            },
+        };
+        assert_eq!(tx.try_send(padded), Enqueued::Queued);
+        assert_eq!(
+            tx.try_send(close("s")),
+            Enqueued::Queued,
+            "a repeat close is fine"
+        );
+        assert_eq!(
+            tx.budget().queued_lifecycle(),
+            1,
+            "the repeat was coalesced"
+        );
+        assert_eq!(drain(&mut rx), ["Close:s:0"], "the close kept its payload");
+        assert_eq!(tx.budget().queued_lifecycle(), 0);
+
+        for n in 0..LIFECYCLE_QUEUE_DEPTH {
+            assert_eq!(tx.try_send(close(&n.to_string())), Enqueued::Queued);
+        }
+        assert!(futures::FutureExt::now_or_never(overloaded.notified()).is_none());
+        assert_eq!(tx.try_send(close("one-too-many")), Enqueued::Dropped);
+        assert!(
+            futures::FutureExt::now_or_never(overloaded.notified()).is_some(),
+            "a socket that let its closes pile up was not flagged"
+        );
+    }
+
+    #[test]
+    fn an_open_past_its_allowance_is_refused_and_the_socket_stays_up() {
+        let (tx, mut rx) = outbox(MIN_QUEUE_BYTES, 8);
+        let overloaded = tx.overloaded();
+        for n in 0..OPEN_ALLOWANCE {
+            assert_eq!(tx.try_send(open(&n.to_string())), Enqueued::Queued);
+        }
+        assert_eq!(tx.try_send(open("late")), Enqueued::Dropped);
+        assert!(
+            futures::FutureExt::now_or_never(overloaded.notified()).is_none(),
+            "a refused open flagged the whole socket"
+        );
+        rx.try_recv().unwrap();
+        assert_eq!(tx.try_send(open("late")), Enqueued::Queued);
+    }
+
+    #[test]
+    fn a_reused_conn_id_arrives_close_then_open() {
+        let (tx, mut rx) = outbox(MIN_QUEUE_BYTES, 8);
+        tx.try_send(data("s", 3));
+        tx.try_send(close("s"));
+        tx.try_send(open("s"));
+        tx.try_send(data("s", 5));
+        assert_eq!(
+            drain(&mut rx),
+            ["Data:s:3", "Close:s:0", "Open:s", "Data:s:5"]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_waiter_learns_at_once_that_the_socket_closed() {
+        let (tx, rx) = outbox(MIN_QUEUE_BYTES, 1);
+        tx.try_send(data("a", 10));
+        let waiting = {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let started = Instant::now();
+                let outcome = tx
+                    .reserve_until(&data("b", 10), started + std::time::Duration::from_secs(30))
+                    .await
+                    .map(|_| ());
+                (outcome, started.elapsed())
+            })
+        };
+        while tx.budget().waiting() == 0 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        drop(rx);
+        let (outcome, waited) = waiting.await.unwrap();
+        assert_eq!(outcome.unwrap_err(), Enqueued::Gone);
+        assert_eq!(waited, std::time::Duration::from_secs(1));
     }
 }

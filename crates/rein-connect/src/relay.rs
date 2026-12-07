@@ -829,9 +829,16 @@ impl RelayHub {
         };
         if frame.kind == RelayFrameKind::Close {
             self.sessions.write().await.remove(&conn_id);
-            // The other end may already be gone; the close is done either way.
+            // A close carries nothing but its conn_id: whatever the peer put
+            // in it is not forwarded. The other end may already be gone; the
+            // close is done either way.
             let _ = self
-                .send_to(target, RelayServerEvent::Frame { frame })
+                .send_to(
+                    target,
+                    RelayServerEvent::Frame {
+                        frame: RelayFrame::close(conn_id),
+                    },
+                )
                 .await;
             return Ok(());
         }
@@ -942,12 +949,9 @@ impl RelayHub {
         wait: Duration,
     ) -> Result<()> {
         let tx = self.link_sender(link).await?;
-        let Some(room) = tx.reserve_until(&event, Instant::now() + wait).await else {
-            return Err(if tx.is_closed() {
-                peer_offline()
-            } else {
-                backpressure()
-            });
+        let room = match tx.reserve_until(&event, Instant::now() + wait).await {
+            Ok(room) => room,
+            Err(outcome) => return enqueued(outcome),
         };
         // No await between this check and the commit: the replacement either
         // committed before the check (and this frame is refused) or after
@@ -4402,5 +4406,143 @@ mod tests {
             "the relay held more than one chunk"
         );
         drop(queues);
+    }
+
+    // ---- council round 2: lifecycle order, open allowance, closure ----
+
+    fn kinds(rx: &mut Outbox) -> Vec<String> {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|event| match event {
+                RelayServerEvent::Frame { frame } => format!("{:?}:{}", frame.kind, frame.conn_id),
+                RelayServerEvent::Error { conn_id, error } => {
+                    format!("error:{}:{}", conn_id.unwrap_or_default(), error.code)
+                }
+                other => format!("{other:?}"),
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_reopened_conn_id_never_gets_the_previous_sessions_close_after_its_open() {
+        let hub = RelayHub::new();
+        let user = Uuid::now_v7();
+        let (daemon_peer, mut daemon_rx) = peer(Uuid::now_v7(), user, Some(Uuid::now_v7()), 64);
+        let (client_peer, _client_rx) = peer(Uuid::now_v7(), user, None, 8);
+        let (c, d) = (client_peer.connection_id, daemon_peer.connection_id);
+        hub.register(daemon_peer.clone()).await;
+        hub.register(client_peer.clone()).await;
+        let machine = daemon_peer.machine_id.unwrap().to_string();
+        let first = session("c1", &client_peer, &daemon_peer, c, d);
+        hub.open(first.clone(), RelayFrame::open("c1", machine.clone()))
+            .await
+            .unwrap();
+        hub.route(c, RelayFrame::data("c1", b"x".to_vec()))
+            .await
+            .unwrap();
+        // The peer's close carries a payload the relay must not forward.
+        hub.route(
+            c,
+            RelayFrame {
+                conn_id: "c1".into(),
+                kind: RelayFrameKind::Close,
+                payload: vec![1; 64],
+            },
+        )
+        .await
+        .unwrap();
+        hub.open(first, RelayFrame::open("c1", machine))
+            .await
+            .unwrap();
+        assert_eq!(
+            kinds(&mut daemon_rx),
+            ["Open:c1", "Data:c1", "Close:c1", "Open:c1"]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_open_past_the_daemons_allowance_is_refused_and_its_sessions_live_on() {
+        let state = inert_state();
+        let user = Uuid::now_v7();
+        let (daemon_peer, _daemon_rx) = peer(Uuid::now_v7(), user, Some(Uuid::now_v7()), 64);
+        let overloaded = daemon_peer.tx.overloaded();
+        let (client_peer, _client_rx) = peer(Uuid::now_v7(), user, None, 8);
+        let (c, d) = (client_peer.connection_id, daemon_peer.connection_id);
+        state.relay.register(daemon_peer.clone()).await;
+        state.relay.register(client_peer.clone()).await;
+        let machine = daemon_peer.machine_id.unwrap().to_string();
+        for n in 0..outbox::OPEN_ALLOWANCE {
+            let conn_id = format!("c{n}");
+            state
+                .relay
+                .open(
+                    session(&conn_id, &client_peer, &daemon_peer, c, d),
+                    RelayFrame::open(conn_id.clone(), machine.clone()),
+                )
+                .await
+                .unwrap();
+        }
+        let error = state
+            .relay
+            .open(
+                session("late", &client_peer, &daemon_peer, c, d),
+                RelayFrame::open("late", machine),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.body().code, "relay_backpressure");
+        assert!(
+            futures::FutureExt::now_or_never(overloaded.notified()).is_none(),
+            "one refused open flagged the daemon socket"
+        );
+        let sessions = state.relay.sessions.read().await;
+        assert!(!sessions.contains_key("late"), "a refused open was kept");
+        assert_eq!(sessions.len(), outbox::OPEN_ALLOWANCE);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_guest_frame_waiting_for_room_fails_as_soon_as_the_daemon_goes() {
+        let hub = Arc::new(RelayHub::new());
+        let device = Uuid::now_v7();
+        let (daemon_peer, daemon_rx) = peer(device, Uuid::now_v7(), Some(Uuid::now_v7()), 1);
+        let budget = Arc::clone(daemon_peer.tx.budget());
+        let link = link_for(device, daemon_peer.connection_id);
+        hub.register(daemon_peer).await;
+        hub.send_wait_to(link, data_event(0), Duration::from_secs(30))
+            .await
+            .unwrap();
+        let waiting = {
+            let hub = Arc::clone(&hub);
+            tokio::spawn(async move {
+                let started = Instant::now();
+                let outcome = hub
+                    .send_wait_to(link, data_event(1), Duration::from_secs(30))
+                    .await;
+                (outcome, started.elapsed())
+            })
+        };
+        while budget.waiting() == 0 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        // The daemon's socket task ends and its writer drops the outbox.
+        drop(daemon_rx);
+        let (outcome, waited) = waiting.await.unwrap();
+        assert_eq!(outcome.unwrap_err().body().code, "peer_offline");
+        assert_eq!(waited, Duration::from_secs(2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_replaced_socket_closes_without_writing_its_backlog() {
+        let (tx, queues) = outbox(1 << 20, 1024);
+        for n in 0..100 {
+            tx.try_send(data_event(n));
+        }
+        drop(tx);
+        let (sink, mut written) = futures::channel::mpsc::unbounded();
+        let (_stop, shutdown) = watch::channel(false);
+        let end = write_loop(sink, queues, Duration::from_secs(15), shutdown).await;
+        assert_eq!(end, SocketEnd::Released);
+        let messages: Vec<Message> = std::iter::from_fn(|| written.try_recv().ok()).collect();
+        assert_eq!(messages, [Message::Close(None)]);
     }
 }
