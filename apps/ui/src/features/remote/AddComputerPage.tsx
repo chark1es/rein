@@ -20,6 +20,7 @@ import { DEFAULT_WS_URL } from "@/lib/client/config";
 import { machineSeed } from "@/lib/entities";
 import { machineEnabled } from "@/lib/host-switch";
 import { formatRelativeTime, i18n } from "@/lib/i18n";
+import { isHostedWeb } from "@/lib/platform/hosted";
 import { DEV_CONNECT } from "@/lib/platform/phoneStart";
 import {
   CameraDeniedError,
@@ -79,9 +80,12 @@ function useSubmit(): (input: AddInput) => Promise<string | null> {
   return async (input) => {
     if (input.kind === "empty") return null;
     if (input.kind === "invalid") {
-      return input.reason === "missingDaemonOrToken"
-        ? t("errors.missingDaemonOrToken")
-        : t(`add.errors.${input.reason}`);
+      if (input.reason === "missingDaemonOrToken") return t("errors.missingDaemonOrToken");
+      // The hosted app never sends anyone to `reind pair --direct` (ADR-098).
+      if (input.reason === "daemonLinkDevOnly" && isHostedWeb()) {
+        return t("add.errors.daemonLinkHosted");
+      }
+      return t(`add.errors.${input.reason}`);
     }
     // A typed code carries no relay of its own; the claim needs this
     // device's rein-connect session.
@@ -978,12 +982,17 @@ function PasteSection({ inputRef }: { inputRef: RefObject<HTMLInputElement | nul
         </p>
       ) : null}
       <p className="q-pair-note">
-        <Trans
-          t={t}
-          i18nKey="add.paste.help"
-          values={{ command: DIRECT_COMMAND }}
-          components={{ code: <span className="q-mono" /> }}
-        />
+        {isHostedWeb() ? (
+          // A browser tab on https can't open a direct pairing (ADR-098).
+          t("add.paste.helpHosted")
+        ) : (
+          <Trans
+            t={t}
+            i18nKey="add.paste.help"
+            values={{ command: DIRECT_COMMAND }}
+            components={{ code: <span className="q-mono" /> }}
+          />
+        )}
       </p>
       <p className="q-pair-note">{t("add.paste.routes")}</p>
     </section>

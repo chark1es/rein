@@ -76,3 +76,41 @@ describe("hosted web app (ADR-098)", () => {
     expect(networkAccessVisible("direct", false, "web")).toBe(false);
   });
 });
+
+describe("what a hosted page on https can open (ADR-098)", () => {
+  it("knows loopback hosts", async () => {
+    const { isLoopbackHost } = await import("./hosted");
+    for (const host of [
+      "localhost",
+      "LOCALHOST",
+      "app.localhost",
+      "127.0.0.1",
+      "127.9.8.7",
+      "[::1]",
+    ]) {
+      expect(isLoopbackHost(host), host).toBe(true);
+    }
+    for (const host of ["192.168.1.2", "100.64.0.1", "atlas.ts.net", "127.0.0.1.nip.io", "[::2]"]) {
+      expect(isLoopbackHost(host), host).toBe(false);
+    }
+  });
+
+  it("refuses a plain socket to another computer only in the hosted app on https", async () => {
+    const { hostedPageCannotOpen } = await import("./hosted");
+    const page = (origin: string) =>
+      vi.stubGlobal("window", {
+        location: { origin, protocol: new URL(origin).protocol, search: "", pathname: "/" },
+        navigator: { userAgent: "Mozilla/5.0 (X11; Linux x86_64) Chrome/140.0" },
+      });
+    page("https://relay.example");
+    expect(hostedPageCannotOpen("ws://192.168.1.2:47800/secure")).toBe(false);
+    vi.stubEnv("VITE_REIN_WEB_HOSTED", "1");
+    expect(hostedPageCannotOpen("ws://192.168.1.2:47800/secure")).toBe(true);
+    expect(hostedPageCannotOpen("ws://atlas.tail1.ts.net:47800/secure")).toBe(true);
+    expect(hostedPageCannotOpen("wss://atlas.example/secure")).toBe(false);
+    expect(hostedPageCannotOpen("ws://127.0.0.1:47800/secure")).toBe(false);
+    expect(hostedPageCannotOpen("ws://localhost:47800/secure")).toBe(false);
+    page("http://relay.example");
+    expect(hostedPageCannotOpen("ws://192.168.1.2:47800/secure")).toBe(false);
+  });
+});

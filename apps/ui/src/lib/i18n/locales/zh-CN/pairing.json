@@ -79,7 +79,10 @@
       "notCode": "配对码由 8 个字母和数字组成，例如 ABCD-EFGH。",
       "daemonLinkDevOnly": "守护进程链接仅适用于调试构建。请使用 rein-connect 或 reind pair --direct 生成的链接。",
       "signInForCode": "请先在上方登录 rein-connect，再使用配对码。",
-      "badDirectLink": "该配对链接不完整或已损坏。请在电脑上重新运行 reind pair --direct，然后扫描或复制新的链接。"
+      "badDirectLink": "该配对链接不完整或已损坏。请在电脑上重新运行 reind pair --direct，然后扫描或复制新的链接。",
+      "directLinkInsecure": "https 网页无法打开此链接：它指向电脑上未加密的本地地址（ws://）。请改为用此账户让那台电脑登录 rein-connect，它会自动出现在这里。",
+      "badDirectLinkHosted": "该配对链接不完整或已损坏。请改为用此账户让这台电脑登录 rein-connect，它会自动出现在这里。",
+      "daemonLinkHosted": "守护进程链接仅在调试版本中可用。请改为用此账户让这台电脑登录 rein-connect。"
     },
     "back": "返回",
     "title": "添加电脑",
@@ -136,6 +139,7 @@
       "placeholder": "rein://… 或 ABCD-EFGH",
       "submit": "添加",
       "help": "配对码需要登录 rein-connect。没有账户时，请在你网络或 tailnet 中的电脑上运行 <code>{{command}}</code>，然后扫描或粘贴它显示的链接。",
+      "helpHosted": "配对码需要登录 rein-connect。登录此账户的电脑会自动出现在这里。",
       "routes": "对于已登录 rein-connect 的电脑，rein 会尽可能直接或通过 Tailscale 连接，否则通过中继连接。"
     },
     "advanced": {

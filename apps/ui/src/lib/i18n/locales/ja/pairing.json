@@ -79,7 +79,10 @@
       "notCode": "コードは ABCD-EFGH のような 8 文字の英数字です。",
       "daemonLinkDevOnly": "デーモンのリンクはデバッグビルドでのみ使えます。rein-connect か reind pair --direct のリンクを使ってください。",
       "signInForCode": "コードを使うには、上で rein-connect にサインインしてください。",
-      "badDirectLink": "このペアリングリンクは不完全か破損しています。コンピューターで reind pair --direct をもう一度実行し、新しいリンクをスキャンまたはコピーしてください。"
+      "badDirectLink": "このペアリングリンクは不完全か破損しています。コンピューターで reind pair --direct をもう一度実行し、新しいリンクをスキャンまたはコピーしてください。",
+      "directLinkInsecure": "https のページではこのリンクを開けません。暗号化されていないコンピューターのローカルアドレス（ws://）を指しています。代わりにそのコンピューターでこのアカウントの rein-connect にサインインすると、ここに自動で表示されます。",
+      "badDirectLinkHosted": "このペアリングリンクは不完全か破損しています。代わりにコンピューターでこのアカウントの rein-connect にサインインすると、ここに自動で表示されます。",
+      "daemonLinkHosted": "デーモンリンクはデバッグビルドでのみ使えます。代わりにコンピューターでこのアカウントの rein-connect にサインインしてください。"
     },
     "back": "戻る",
     "title": "コンピューターを追加",
@@ -136,6 +139,7 @@
       "placeholder": "rein://… または ABCD-EFGH",
       "submit": "追加",
       "help": "コードを使うには rein-connect へのサインインが必要です。アカウントがない場合は、同じネットワークまたは tailnet 上のコンピューターで <code>{{command}}</code> を実行し、表示されたリンクをスキャンするか貼り付けてください。",
+      "helpHosted": "コードを使うには rein-connect へのサインインが必要です。このアカウントでサインインしたコンピューターはここに自動で表示されます。",
       "routes": "rein-connect にサインインしたコンピューターには、可能なら直接または Tailscale 経由で、できない場合はリレー経由で接続します。"
     },
     "advanced": {

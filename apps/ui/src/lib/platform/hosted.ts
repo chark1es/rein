@@ -9,7 +9,9 @@
  * What "hosted" changes:
  * - the relay is the page's own origin, the one that served it;
  * - there is no daemon on this computer to start, update or sign in;
- * - the browser's own shortcuts win, so a few bindings move (keybindings).
+ * - the browser's own shortcuts win, so a few bindings move (keybindings);
+ * - a page on https can't open a plain `ws://` socket to another computer,
+ *   so a direct LAN/Tailscale pairing link that only offers one is refused.
  */
 import { tauriInternals } from "./tauri";
 
@@ -22,4 +24,30 @@ export function isHostedWeb(): boolean {
 export function hostedRelayUrl(): string | null {
   if (typeof window === "undefined" || !isHostedWeb()) return null;
   return window.location.origin;
+}
+
+/** Whether `hostname` (as `URL.hostname` gives it) is this computer. */
+export function isLoopbackHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/\.$/, "");
+  if (host === "localhost" || host.endsWith(".localhost")) return true;
+  if (host === "[::1]") return true;
+  return /^127(?:\.\d{1,3}){3}$/.test(host);
+}
+
+/**
+ * Whether the hosted app, served over https, could never open `socketUrl`:
+ * a plain `ws://` socket to another computer is mixed content, which the
+ * browser blocks before it dials. Loopback is the browser's one exception.
+ * False for every other build and for a hosted page on plain http.
+ */
+export function hostedPageCannotOpen(socketUrl: string): boolean {
+  if (typeof window === "undefined" || !isHostedWeb()) return false;
+  if (window.location.protocol !== "https:") return false;
+  let url: URL;
+  try {
+    url = new URL(socketUrl);
+  } catch {
+    return false;
+  }
+  return url.protocol === "ws:" && !isLoopbackHost(url.hostname);
 }

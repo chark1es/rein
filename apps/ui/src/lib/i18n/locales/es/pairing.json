@@ -81,7 +81,10 @@
       "notCode": "Los códigos tienen 8 letras y números, como ABCD-EFGH.",
       "daemonLinkDevOnly": "Los enlaces de daemon solo funcionan en compilaciones de depuración. Usa rein-connect o un enlace de reind pair --direct.",
       "signInForCode": "Inicia sesión en rein-connect arriba para usar un código.",
-      "badDirectLink": "Este enlace de vinculación está incompleto o dañado. Vuelve a ejecutar reind pair --direct en el ordenador y escanea o copia el enlace nuevo."
+      "badDirectLink": "Este enlace de vinculación está incompleto o dañado. Vuelve a ejecutar reind pair --direct en el ordenador y escanea o copia el enlace nuevo.",
+      "directLinkInsecure": "Una página en https no puede abrir este enlace: apunta a la dirección local del ordenador sin cifrar (ws://). Inicia sesión en rein-connect en ese ordenador con esta cuenta y aparecerá aquí por sí solo.",
+      "badDirectLinkHosted": "Este enlace de vinculación está incompleto o dañado. Inicia sesión en rein-connect en el ordenador con esta cuenta y aparecerá aquí por sí solo.",
+      "daemonLinkHosted": "Los enlaces de daemon solo funcionan en compilaciones de depuración. Inicia sesión en rein-connect en el ordenador con esta cuenta."
     },
     "back": "Atrás",
     "title": "Añadir un ordenador",
@@ -138,6 +141,7 @@
       "placeholder": "rein://… o ABCD-EFGH",
       "submit": "Añadir",
       "help": "Los códigos necesitan una sesión en rein-connect. Sin cuenta, ejecuta <code>{{command}}</code> en un ordenador de tu red o tailnet y escanea o pega su enlace.",
+      "helpHosted": "Los códigos necesitan una sesión en rein-connect. Los ordenadores con sesión en esta cuenta aparecen aquí por sí solos.",
       "routes": "rein llega a un ordenador con sesión en rein-connect de forma directa o por Tailscale cuando puede, y a través del relay cuando no."
     },
     "advanced": {

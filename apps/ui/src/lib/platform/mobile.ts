@@ -34,6 +34,7 @@ import { isAppProtocol } from "@/lib/legacy";
 import { ADD_COMPUTER_ROUTE } from "@/lib/router";
 import { navigate, openThread, pushToast } from "@/lib/store/appStore";
 import { markDelivered, takeUndelivered } from "./deliveredLinks";
+import { hostedPageCannotOpen, isHostedWeb } from "./hosted";
 import { parsePairingUrl as classifyPairingUrl, LinkError, linkErrorText } from "./pairingUrl";
 import { rememberConnectPair, rememberOidcCallback } from "./pending";
 import { DEV_CONNECT } from "./phoneStart";
@@ -318,12 +319,18 @@ export type DirectLink = {
  * {@link directLinkError}. Nothing is stored or replaced before it returns.
  */
 export async function readDirectLink(raw: string): Promise<DirectLink> {
+  let pairing: DirectPairing;
   try {
-    const pairing = await decodeDirectPairing(raw);
-    return { raw, pairing } as DirectLink;
+    pairing = await decodeDirectPairing(raw);
   } catch {
     throw directLinkError();
   }
+  // The hosted app on https can't open a plain socket to another computer
+  // (mixed content), and a direct pairing has no relay to fall back on.
+  if (hostedPageCannotOpen(pairing.url)) {
+    throw new LinkError(() => i18n.t("pairing:add.errors.directLinkInsecure"));
+  }
+  return { raw, pairing } as DirectLink;
 }
 
 /**
@@ -366,7 +373,9 @@ async function coldStartPairing(links: readonly string[]): Promise<Pairing | nul
 
 /** A direct link the transport's decoder refused, in words. */
 export function directLinkError(): Error {
-  return new LinkError(() => i18n.t("pairing:add.errors.badDirectLink"));
+  // The hosted app never sends anyone to `reind pair --direct` (ADR-098).
+  const key = isHostedWeb() ? "badDirectLinkHosted" : "badDirectLink";
+  return new LinkError(() => i18n.t(`pairing:add.errors.${key}`));
 }
 
 function safeAreaStyle(): void {

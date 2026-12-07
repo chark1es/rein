@@ -80,7 +80,10 @@
       "notCode": "Codes have 8 letters and numbers, like ABCD-EFGH.",
       "daemonLinkDevOnly": "Daemon links work only in debug builds. Use rein-connect or a link from reind pair --direct.",
       "signInForCode": "Sign in to rein-connect above to use a code.",
-      "badDirectLink": "This pairing link is incomplete or damaged. Run reind pair --direct on the computer again and scan or copy the new link."
+      "badDirectLink": "This pairing link is incomplete or damaged. Run reind pair --direct on the computer again and scan or copy the new link.",
+      "directLinkInsecure": "A browser page on https can't open this link: it points at the computer's local address without encryption (ws://). Sign that computer in to rein-connect with this account instead, and it shows up here by itself.",
+      "badDirectLinkHosted": "This pairing link is incomplete or damaged. Sign the computer in to rein-connect with this account instead, and it shows up here by itself.",
+      "daemonLinkHosted": "Daemon links work only in debug builds. Sign the computer in to rein-connect with this account instead."
     },
     "back": "Back",
     "title": "Add a computer",
@@ -137,6 +140,7 @@
       "placeholder": "rein://… or ABCD-EFGH",
       "submit": "Add",
       "help": "Codes need rein-connect sign-in. Without an account, run <code>{{command}}</code> on a computer on your network or tailnet, then scan or paste its link.",
+      "helpHosted": "Codes need rein-connect sign-in. Computers signed in to this account show up here by themselves.",
       "routes": "rein reaches a computer signed in to rein-connect directly or over Tailscale when it can, and through the relay when it can't."
     },
     "advanced": {
