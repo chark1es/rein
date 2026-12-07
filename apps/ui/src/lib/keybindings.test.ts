@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   bindingFor,
@@ -187,63 +187,131 @@ describe("a saved binding on a chord that became another command's default", () 
   });
 });
 
-describe("shortcuts in a browser tab (ADR-098)", () => {
-  const tauri = { __TAURI_INTERNALS__: { invoke: () => Promise.resolve(null) } };
+describe("shortcuts in the hosted web app (ADR-098)", () => {
+  const tauri = {
+    __TAURI_INTERNALS__: { invoke: () => Promise.resolve(null), transformCallback: () => 0 },
+  };
   function storage(saved: string | null = null) {
-    return { localStorage: { getItem: () => saved, setItem: () => undefined } };
+    return {
+      localStorage: { getItem: () => saved, setItem: () => undefined },
+      location: { origin: "https://relay.example", protocol: "https:" },
+    };
   }
 
-  async function keybindingsIn(window: object) {
+  async function keybindingsIn(window: object, hosted = true) {
     vi.stubGlobal("window", window);
+    vi.unstubAllEnvs();
+    if (hosted) vi.stubEnv("VITE_REIN_WEB_HOSTED", "1");
     vi.resetModules();
     return import("./keybindings");
   }
 
-  it("gives every default the browser keeps for itself a browser chord", async () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  });
+
+  it("gives every command a default outside the denylist, unique, on every platform", async () => {
     const keys = await keybindingsIn(storage());
-    const used = new Set<string>();
+    const used = new Map<string, string>();
     for (const command of keys.COMMANDS) {
       const binding = keys.defaultBinding(command);
-      expect(keys.BROWSER_RESERVED.has(binding), `${command.id}: ${binding}`).toBe(false);
-      expect(used.has(binding), `${command.id}: ${binding} is taken`).toBe(false);
-      used.add(binding);
+      const chord = keys.parseChord(binding);
+      expect(chord && keys.formatChord(chord), `${command.id}: ${binding}`).toBe(binding);
+      expect(keys.BROWSER_DENIED.has(binding), `${command.id}: ${binding}`).toBe(false);
+      for (const fallback of command.fallbacks ?? []) {
+        expect(keys.BROWSER_DENIED.has(fallback), `${command.id}: ${fallback}`).toBe(false);
+      }
+      expect(used.get(binding), `${command.id}: ${binding} is taken`).toBeUndefined();
+      used.set(binding, command.id);
+      expect(keys.bindingFor(command.id)).toBe(binding);
     }
-    expect(keys.bindingFor("thread.new")).toBe("mod+shift+o");
-    expect(keys.bindingFor("nav.pulls")).toBe("mod+shift+g");
-    expect(keys.bindingFor("nav.issues")).toBe("mod+shift+x");
-    vi.unstubAllGlobals();
+    // A command moves only when its own default is denied, and its web chord
+    // is no other command's desktop default either.
+    const desktop = new Set(keys.COMMANDS.map((command) => command.binding));
+    for (const command of keys.COMMANDS) {
+      if (!command.webBinding) continue;
+      expect(keys.BROWSER_DENIED.has(command.binding), command.id).toBe(true);
+      expect(desktop.has(command.webBinding), command.id).toBe(false);
+      expect(keys.BROWSER_PREVENTABLE.has(command.webBinding), command.id).toBe(false);
+    }
+    expect([...keys.BROWSER_PREVENTABLE].filter((chord) => keys.BROWSER_DENIED.has(chord))).toEqual(
+      [],
+    );
   });
 
-  it("keeps the desktop's defaults in the desktop shell", async () => {
-    const keys = await keybindingsIn({ ...storage(), ...tauri });
-    expect(keys.bindingFor("thread.new")).toBe("mod+shift+n");
-    expect(keys.bindingFor("nav.issues")).toBe("mod+shift+i");
-    vi.unstubAllGlobals();
-  });
-
-  it("matches the browser chord, which the palette and menus show", async () => {
+  it("moves the commands whose chords a browser keeps or uses", async () => {
     const keys = await keybindingsIn(storage());
-    const chord = keys.chordFromEvent(press("KeyO", "O", { shiftKey: true }));
-    expect(chord ? keys.matchCommand(chord) : null).toBe("thread.new");
-    expect(keys.chordText(keys.bindingFor("thread.new"), false)).toBe("Ctrl+Shift+O");
-    vi.unstubAllGlobals();
+    expect(keys.bindingFor("thread.new")).toBe("mod+shift+alt+n");
+    expect(keys.bindingFor("nav.pulls")).toBe("mod+shift+alt+p");
+    expect(keys.bindingFor("nav.issues")).toBe("mod+shift+alt+x");
+    expect(keys.bindingFor("thread.reply")).toBe("mod+'");
+    expect(keys.bindingFor("composer.attach")).toBe("mod+shift+'");
+    expect(keys.bindingFor("panel.subagents")).toBe("mod+\\");
+    expect(keys.bindingFor("terminal.toggle")).toBe("mod+shift+.");
+    expect(keys.bindingFor("panel.toggle")).toBe("mod+shift+alt+b");
   });
 
-  it("refuses a reserved chord in Settings, only in a browser", async () => {
-    const browser = await keybindingsIn(storage());
-    expect(browser.rebind("nav.usage", "mod+t")).toMatchObject({ ok: false });
+  it("keeps the desktop's defaults in the desktop shell and in a build served at the root", async () => {
+    // The desktop shell, even with the hosted flag; a root build without it.
+    for (const [window, hosted] of [
+      [{ ...storage(), ...tauri }, true],
+      [storage(), false],
+    ] as const) {
+      const keys = await keybindingsIn(window, hosted);
+      expect(keys.bindingFor("thread.new")).toBe("mod+shift+n");
+      expect(keys.bindingFor("nav.issues")).toBe("mod+shift+i");
+      expect(keys.bindingFor("thread.reply")).toBe("mod+l");
+    }
+  });
+
+  it("matches the web chord, which the palette and menus show", async () => {
+    const keys = await keybindingsIn(storage());
+    const chord = keys.chordFromEvent(press("KeyN", "N", { shiftKey: true, altKey: true }));
+    expect(chord ? keys.matchCommand(chord) : null).toBe("thread.new");
+    expect(keys.chordText(keys.bindingFor("thread.new"), false)).toBe("Ctrl+Alt+Shift+N");
+    expect(keys.chordText(keys.bindingFor("thread.new"), true)).toBe("⌘⌥⇧N");
+    const quote = keys.chordFromEvent(press("Quote", "'"));
+    expect(quote ? keys.matchCommand(quote) : null).toBe("thread.reply");
+    const backslash = keys.chordFromEvent(press("Backslash", "\\"));
+    expect(backslash ? keys.matchCommand(backslash) : null).toBe("panel.subagents");
+    const period = keys.chordFromEvent(press("Period", ">", { shiftKey: true }));
+    expect(period ? keys.matchCommand(period) : null).toBe("terminal.toggle");
+  });
+
+  it("refuses reserved and conflicting chords in Settings, only in the hosted app", async () => {
+    const hosted = await keybindingsIn(storage());
+    for (const chord of [
+      "mod+t",
+      "mod+l",
+      "mod+r",
+      "mod+shift+o",
+      "mod+shift+g",
+      "mod+j",
+      "mod+u",
+    ]) {
+      expect(hosted.rebind("nav.usage", chord), chord).toMatchObject({ ok: false });
+    }
+    const root = await keybindingsIn(storage(), false);
+    expect(root.rebind("nav.usage", "mod+t")).toEqual({ ok: true });
     const desktop = await keybindingsIn({ ...storage(), ...tauri });
     expect(desktop.rebind("nav.usage", "mod+t")).toEqual({ ok: true });
-    vi.unstubAllGlobals();
   });
 
-  it("resets a browser default to the browser chord", async () => {
+  it("claims a browser action's chord only in the hosted app", async () => {
+    const hosted = await keybindingsIn(storage());
+    expect(hosted.claimsBrowserChord("mod+p")).toBe(true);
+    expect(hosted.claimsBrowserChord("mod+z")).toBe(false);
+    const root = await keybindingsIn(storage(), false);
+    expect(root.claimsBrowserChord("mod+p")).toBe(false);
+  });
+
+  it("resets a moved default to the web chord", async () => {
     const keys = await keybindingsIn(storage(JSON.stringify({ "thread.new": "mod+shift+y" })));
     expect(keys.isCustomized("thread.new")).toBe(true);
     keys.resetBinding("thread.new");
-    expect(keys.bindingFor("thread.new")).toBe("mod+shift+o");
-    expect(keys.rebind("thread.new", "mod+shift+o")).toEqual({ ok: true });
+    expect(keys.bindingFor("thread.new")).toBe("mod+shift+alt+n");
+    expect(keys.rebind("thread.new", "mod+shift+alt+n")).toEqual({ ok: true });
     expect(keys.isCustomized("thread.new")).toBe(false);
-    vi.unstubAllGlobals();
   });
 });

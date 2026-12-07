@@ -10,7 +10,14 @@ import {
 import { getThreadSettings } from "@/features/threads/settings";
 import { getSettledTailCount } from "@/features/threads/settledTail";
 import { inboxForState, isSettled, isSnoozed, routeThreadId, visibleInboxOrder } from "@/lib/inbox";
-import { type CommandId, chordFromEvent, commandSpec, matchCommand } from "@/lib/keybindings";
+import {
+  type CommandId,
+  chordFromEvent,
+  claimsBrowserChord,
+  commandSpec,
+  formatChord,
+  matchCommand,
+} from "@/lib/keybindings";
 import { canSnooze, firstSnoozePreset } from "@/lib/snooze";
 import {
   getState,
@@ -320,6 +327,10 @@ export function useKeyboardShortcuts(): void {
       const chord = chordFromEvent(event);
       const id = chord ? matchCommand(chord) : null;
       if (!id) return;
+      // In the hosted app, a chord that is also a browser action (print,
+      // search, Back on macOS…) is the app's, whether or not its command has
+      // anything to do right now: the browser's action never runs instead.
+      if (chord && claimsBrowserChord(formatChord(chord))) event.preventDefault();
       if (isTypingTarget(event.target) && !commandSpec(id).inInputs) return;
       if (id === "thread.undo" && isTypingTarget(event.target) && !undoClaimsShortcut()) return;
       if (runCommand(id, state)) {

@@ -129,10 +129,17 @@ describe("New thread shortcut", () => {
     const state = getState();
     store.setState({ ...state, ui: { ...state.ui, newThreadChooserOpen: false } });
     delete (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+    vi.unstubAllEnvs();
   });
 
-  const press = (target: Element, key: string) =>
-    fireEvent.keyDown(target, { key, code: `Key${key}`, ctrlKey: true, shiftKey: true });
+  const press = (target: Element, key: string, alt = false) =>
+    fireEvent.keyDown(target, {
+      key,
+      code: `Key${key}`,
+      ctrlKey: true,
+      shiftKey: true,
+      altKey: alt,
+    });
 
   it("is mod+shift+n in the desktop shell, and opens the chooser even from the composer", () => {
     (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {
@@ -144,12 +151,36 @@ describe("New thread shortcut", () => {
     expect(getState().ui.newThreadOpen).toBe(false);
   });
 
-  it("is mod+shift+o in a browser tab, which keeps mod+shift+n for a private window", () => {
+  it("is mod+shift+n in a build served at the root, which stands in for the desktop", () => {
+    const { getByLabelText } = render(<Shortcuts />);
+    press(getByLabelText("composer"), "N");
+    expect(getState().ui.newThreadChooserOpen).toBe(true);
+  });
+
+  it("is mod+shift+alt+n in the hosted app, which leaves mod+shift+n to the browser", () => {
+    vi.stubEnv("VITE_REIN_WEB_HOSTED", "1");
     const { getByLabelText } = render(<Shortcuts />);
     press(getByLabelText("composer"), "N");
     expect(getState().ui.newThreadChooserOpen).toBe(false);
-    press(getByLabelText("composer"), "O");
+    press(getByLabelText("composer"), "N", true);
     expect(getState().ui.newThreadChooserOpen).toBe(true);
+  });
+});
+
+describe("browser actions on the app's chords", () => {
+  afterEach(() => vi.unstubAllEnvs());
+  const modP = { key: "p", code: "KeyP", ctrlKey: true };
+
+  it("cancels print in the hosted app even when Files has nothing to open", () => {
+    vi.stubEnv("VITE_REIN_WEB_HOSTED", "1");
+    const { getByLabelText } = render(<Shortcuts />);
+    expect(fireEvent.keyDown(getByLabelText("composer"), modP)).toBe(false);
+    expect(fireEvent.keyDown(document.body, modP)).toBe(false);
+  });
+
+  it("leaves it alone elsewhere when the command does nothing", () => {
+    render(<Shortcuts />);
+    expect(fireEvent.keyDown(document.body, modP)).toBe(true);
   });
 });
 
