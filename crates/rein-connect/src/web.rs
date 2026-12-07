@@ -11,14 +11,21 @@
 //! relay for an endpoint it lacks sees the same answer with or without a web
 //! directory.
 //!
-//! The hosted web app lives at [`APP_PATH`] (ADR-098). It holds the browser's
-//! device keys and signs in to this relay, so a script injected there could
-//! act as the person's device. Every response under it carries a strict
-//! Content-Security-Policy, `Referrer-Policy: no-referrer` and
-//! `X-Content-Type-Options: nosniff`. The preview loader beside it
+//! Every response from the web directory carries a Content-Security-Policy
+//! and `X-Content-Type-Options: nosniff`, picked by [`area`] (ADR-098). The
+//! hosted web app lives at [`APP_PATH`]. It holds the browser's device keys
+//! and signs in to this relay, so a script injected there could act as the
+//! person's device: its responses carry a strict policy and
+//! `Referrer-Policy: no-referrer`. The preview loader beside it
 //! ([`APP_PREVIEW_LOADER`]) renders workspace HTML instead, so it gets the
 //! preview's own policy and a CSP sandbox: an opaque origin with no access to
-//! the app's storage, even when it is opened on its own.
+//! the app's storage, even when it is opened on its own. The live demo
+//! ([`DEMO_PATH`]) shares this origin, so it runs in a CSP sandbox too, and
+//! the website gets a policy that only runs its own scripts.
+//!
+//! The area comes from the path the file service resolves (percent-decoded,
+//! empty and `.` segments dropped), so no spelling of a path reaches the
+//! app's or the demo's files without their policy.
 
 use std::convert::Infallible;
 use std::future::Future;
@@ -57,36 +64,146 @@ img-src data: https:; media-src data: https:; object-src data:; \
 style-src 'unsafe-inline' https:; script-src 'unsafe-inline' https:; font-src data: https:; \
 connect-src https:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
 
-/// Whether `path` is the hosted app or something under it.
-pub fn is_app_path(path: &str) -> bool {
-    path == APP_PATH
-        || path
-            .strip_prefix(APP_PATH)
-            .is_some_and(|rest| rest.starts_with('/'))
+/// Where the website's live demo is served: `<web dir>/demo/`.
+pub const DEMO_PATH: &str = "/demo";
+
+/// The live demo's policy. The demo is the real app on mock data, served
+/// from the same origin as the hosted app, so it runs in a CSP sandbox
+/// without `allow-same-origin`: an opaque origin that can't reach this
+/// origin's localStorage, sessionStorage, IndexedDB, cookies or
+/// BroadcastChannel (the app keeps its demo state in memory there). The
+/// rest matches [`APP_CSP`], except that the demo talks to nothing and the
+/// website may frame it.
+pub const DEMO_CSP: &str = "sandbox allow-scripts allow-forms allow-popups \
+allow-popups-to-escape-sandbox allow-downloads; default-src 'self'; \
+script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; \
+img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data:; \
+connect-src 'self'; frame-src 'self'; worker-src 'self'; manifest-src 'self'; \
+object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'";
+
+/// The policy for everything else in the web directory: the website's pages
+/// (`/`, `/privacy/`, `/terms/`), its 404 page and its images. Scripts come
+/// only from this origin; the landing page asks GitHub for the latest
+/// release and frames the demo.
+pub const SITE_CSP: &str = "default-src 'self'; script-src 'self'; \
+style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; \
+connect-src 'self' https://api.github.com; frame-src 'self'; object-src 'none'; \
+base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+
+/// Which part of the web directory a request reaches, and so which policy
+/// its response carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Area {
+    /// The hosted web app, under [`APP_PATH`].
+    App,
+    /// The hosted app's preview loader, [`APP_PREVIEW_LOADER`].
+    AppPreview,
+    /// The website's live demo, under [`DEMO_PATH`].
+    Demo,
+    /// Everything else: the website.
+    Site,
 }
 
-/// Adds the hosted app's security headers to a response for `path`.
-fn app_headers(path: &str, headers: &mut HeaderMap) {
-    if !is_app_path(path) {
-        return;
+/// The area a request path reaches.
+///
+/// The file service percent-decodes the path and drops empty and `.`
+/// segments before it looks for a file, so this does the same: `/%61pp/`,
+/// `//app/`, `/./app/` and `/app%2Findex.html` all serve the app's files and
+/// must carry its policy. It also ignores ASCII case, since a relay on a
+/// case-insensitive file system serves `/APP/` from `app/`. Erring towards
+/// the app or the demo is safe: their policies are stricter than the site's
+/// for anything the site serves.
+pub fn area(path: &str) -> Area {
+    let decoded = percent_decode(path).to_ascii_lowercase();
+    let mut segments = decoded
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty() && *part != ".");
+    let first = segments.next();
+    let rest: Vec<&str> = segments.collect();
+    match first {
+        Some(app) if Some(app) == APP_PATH.strip_prefix('/') => {
+            let loader = APP_PREVIEW_LOADER
+                .strip_prefix(APP_PATH)
+                .and_then(|rest| rest.strip_prefix('/'));
+            if rest.len() == 1 && Some(rest[0]) == loader {
+                Area::AppPreview
+            } else {
+                Area::App
+            }
+        }
+        Some(demo) if Some(demo) == DEMO_PATH.strip_prefix('/') => Area::Demo,
+        _ => Area::Site,
     }
-    let csp = if path == APP_PREVIEW_LOADER {
-        APP_PREVIEW_CSP
-    } else {
-        APP_CSP
+}
+
+/// Decodes `%XX` escapes. Invalid UTF-8 is replaced, which can only make a
+/// segment match nothing.
+fn percent_decode(path: &str) -> String {
+    fn hex(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+    let bytes = path.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && let (Some(high), Some(low)) = (
+                bytes.get(i + 1).copied().and_then(hex),
+                bytes.get(i + 2).copied().and_then(hex),
+            )
+        {
+            out.push(high << 4 | low);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Whether `path` is the hosted app or something under it.
+pub fn is_app_path(path: &str) -> bool {
+    matches!(area(path), Area::App | Area::AppPreview)
+}
+
+/// Adds the security headers for `path`'s area to its response.
+fn area_headers(path: &str, headers: &mut HeaderMap) {
+    let area = area(path);
+    let csp = match area {
+        Area::App => APP_CSP,
+        Area::AppPreview => APP_PREVIEW_CSP,
+        Area::Demo => DEMO_CSP,
+        Area::Site => SITE_CSP,
     };
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(csp),
     );
     headers.insert(
-        header::REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
-    );
-    headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
+    if area != Area::Site {
+        headers.insert(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("no-referrer"),
+        );
+    }
+    if area == Area::Demo {
+        // The sandboxed demo's origin is opaque, so its own module scripts,
+        // fonts and wasm are cross-origin fetches (`Origin: null`). They are
+        // public files with no credentials, so any origin may read them.
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            HeaderValue::from_static("*"),
+        );
+    }
 }
 
 /// Whether `dir` holds the hosted web app (`app/index.html`).
@@ -124,7 +241,7 @@ pub fn service(
             match files.call(request).await {
                 Ok(response) => {
                     let mut response = response.map(Body::new);
-                    app_headers(&path, response.headers_mut());
+                    area_headers(&path, response.headers_mut());
                     Ok(response)
                 }
                 Err(never) => match never {},
@@ -352,21 +469,164 @@ mod tests {
         assert!(csp.contains("frame-ancestors 'self'"));
     }
 
+    async fn response(dir: &Path, path: &str) -> (StatusCode, HeaderMap, String) {
+        let app: Router = Router::new().fallback_service(service(dir));
+        let response = app
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        (status, headers, String::from_utf8_lossy(&body).into_owned())
+    }
+
     #[tokio::test]
-    async fn the_site_and_the_demo_keep_their_headers() {
+    async fn the_demo_runs_in_a_sandbox_without_this_origin() {
         let dir = app_site();
-        for path in ["/", "/demo/", "/demo/t/thr_g", "/application", "/apps/x"] {
+        for path in ["/demo/", "/demo/t/thr_g", "/demo/assets/app.js", "/demo"] {
             let (_, headers) = headers(dir.path(), path).await;
-            assert!(
-                !headers.contains_key(header::CONTENT_SECURITY_POLICY),
+            assert_eq!(headers[header::CONTENT_SECURITY_POLICY], DEMO_CSP, "{path}");
+            assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*", "{path}");
+            assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
+            assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        }
+        let sandbox = "sandbox allow-scripts allow-forms allow-popups \
+            allow-popups-to-escape-sandbox allow-downloads;";
+        assert!(DEMO_CSP.starts_with(&sandbox.split_whitespace().collect::<Vec<_>>().join(" ")));
+        assert!(!DEMO_CSP.contains("allow-same-origin"));
+        for directive in [
+            "script-src 'self' 'wasm-unsafe-eval';",
+            "object-src 'none'",
+            "base-uri 'self'",
+            "connect-src 'self';",
+            "frame-ancestors 'self'",
+        ] {
+            assert!(DEMO_CSP.contains(directive), "{directive}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_site_runs_only_its_own_scripts() {
+        let dir = app_site();
+        for path in [
+            "/",
+            "/privacy/",
+            "/nope",
+            "/application",
+            "/apps/x",
+            "/demonstration",
+        ] {
+            let (_, headers) = headers(dir.path(), path).await;
+            assert_eq!(headers[header::CONTENT_SECURITY_POLICY], SITE_CSP, "{path}");
+            assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+            assert!(!headers.contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+        }
+        for directive in [
+            "script-src 'self';",
+            "object-src 'none'",
+            "base-uri 'self'",
+            "frame-ancestors 'none'",
+        ] {
+            assert!(SITE_CSP.contains(directive), "{directive}");
+        }
+        assert!(!SITE_CSP.contains("'unsafe-eval'"));
+        assert!(!SITE_CSP.contains("script-src 'self' 'unsafe-inline'"));
+        assert!(serves_app(dir.path()));
+        assert!(!serves_app(site().path()));
+    }
+
+    /// Every spelling the file service resolves to the app's, the loader's or
+    /// the demo's files carries that area's policy.
+    #[tokio::test]
+    async fn encoded_and_unnormalised_spellings_keep_their_policy() {
+        let dir = app_site();
+        let app = [
+            "/%61pp/",
+            "/%61%70%70/",
+            "/app%2findex.html",
+            "/app/%69ndex.html",
+            "/app/index%2Ehtml",
+            "/app/index%2ehtml",
+            "//app/",
+            "/app//",
+            "/app//index.html",
+            "/./app/",
+            "/app/./index.html",
+            "/./%61pp/./index%2Ehtml",
+            "/%2E/app/",
+            "//app//t/thr_1",
+        ];
+        for path in app {
+            let (status, headers, body) = response(dir.path(), path).await;
+            assert_eq!(
+                (status, body.as_str()),
+                (StatusCode::OK, "app"),
+                "{path} should serve the app"
+            );
+            assert_eq!(headers[header::CONTENT_SECURITY_POLICY], APP_CSP, "{path}");
+            assert_eq!(headers[header::REFERRER_POLICY], "no-referrer", "{path}");
+        }
+        let loader = [
+            "/app/preview-frame%2Ehtml",
+            "/app/preview%2Dframe.html",
+            "/%61pp/preview-frame.html",
+            "/app%2Fpreview-frame.html",
+            "//app//preview-frame.html",
+            "/./app/./preview-frame.html",
+            "/app/%70review-frame.htm%6C",
+        ];
+        for path in loader {
+            let (status, headers, body) = response(dir.path(), path).await;
+            assert_eq!(
+                (status, body.as_str()),
+                (StatusCode::OK, "loader"),
+                "{path} should serve the loader"
+            );
+            assert_eq!(
+                headers[header::CONTENT_SECURITY_POLICY],
+                APP_PREVIEW_CSP,
                 "{path}"
             );
         }
+        let demo = [
+            "/%64emo/",
+            "//demo/",
+            "/./demo/",
+            "/demo/%69ndex.html",
+            "/demo//assets/app.js",
+            "/%64emo/assets%2Fapp.js",
+        ];
+        for path in demo {
+            let (status, headers, body) = response(dir.path(), path).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            assert!(body == "demo" || body == "js", "{path}: {body}");
+            assert_eq!(headers[header::CONTENT_SECURITY_POLICY], DEMO_CSP, "{path}");
+        }
+        // A directory spelled without its slash redirects, and an encoded
+        // deep link falls back to the site's 404 page; both keep the app's
+        // policy.
+        for path in ["/app%2F", "/%61pp", "//app", "//%61pp//t/thr_1"] {
+            let (status, headers, _) = response(dir.path(), path).await;
+            assert_ne!(status, StatusCode::OK, "{path}");
+            assert_eq!(headers[header::CONTENT_SECURITY_POLICY], APP_CSP, "{path}");
+        }
+        for path in ["/demo%2F", "/%64emo", "//demo"] {
+            let (status, headers, _) = response(dir.path(), path).await;
+            assert!(status.is_redirection(), "{path}: {status}");
+            assert_eq!(headers[header::CONTENT_SECURITY_POLICY], DEMO_CSP, "{path}");
+        }
+        // Whatever is served under another case gets the stricter policy.
+        assert_eq!(area("/APP/"), Area::App);
+        assert_eq!(area("/App/Preview-Frame.HTML"), Area::AppPreview);
+        assert_eq!(area("/DEMO/"), Area::Demo);
+        assert_eq!(area("/app/preview-frame.html/x"), Area::App);
+        assert_eq!(area("/app/t/preview-frame.html"), Area::App);
+        assert_eq!(area("/application"), Area::Site);
+        assert_eq!(area("/%2561pp/"), Area::Site);
         assert!(is_app_path("/app"));
-        assert!(is_app_path("/app/x"));
-        assert!(!is_app_path("/application"));
-        assert!(serves_app(dir.path()));
-        assert!(!serves_app(site().path()));
+        assert!(is_app_path("/%61pp/x"));
+        assert!(!is_app_path("/demo/"));
     }
 
     #[tokio::test]
