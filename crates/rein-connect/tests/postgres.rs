@@ -6042,7 +6042,18 @@ async fn a_new_device_waits_for_approval_when_the_account_asks() {
     let desktop = another_device(&state, ConnectDeviceKind::Desktop, &subject).await;
     let computer =
         actor_with_subject(&state, ConnectDeviceKind::Daemon, Some("box"), &subject).await;
-    let _ = computer;
+    // What the computer's hello records: it admits devices the account vouches
+    // for (ADR-097), so a device that is let in gets an account link.
+    sqlx::query("UPDATE machines SET account_links = true WHERE id = $1")
+        .bind(
+            computer
+                .device
+                .machine_id
+                .expect("the computer has a machine"),
+        )
+        .execute(state.store.pool())
+        .await
+        .unwrap();
 
     // The setting is off by default and any app turns it on.
     let (status, me) = send(&state, request(Method::GET, "/v1/me", Some(&desktop), None)).await;
