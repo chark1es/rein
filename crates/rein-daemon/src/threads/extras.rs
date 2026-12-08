@@ -137,7 +137,18 @@ impl ThreadManager {
         let inner = Arc::clone(&self.inner);
         let id = thread_id.clone();
         tokio::spawn(async move {
-            let generated = service.thread_title(&prompt, &workspace, harness).await;
+            // The model call runs in a task of its own, so a backend that
+            // panics ends as a failure here and the flag is still cleared.
+            let generated = tokio::spawn(async move {
+                service.thread_title(&prompt, &workspace, harness).await
+            })
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "the title model stopped");
+                Err(TextGenerationError::Local(
+                    "the title model stopped unexpectedly".into(),
+                ))
+            });
             inner.finish_title_regeneration(&id, epoch, generated).await
         })
         .await

@@ -140,6 +140,42 @@ async fn a_failed_regeneration_keeps_the_title_and_says_why() {
 }
 
 #[tokio::test]
+async fn a_title_model_that_panics_clears_the_shimmer() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let host = HostId::new("host_extras");
+    let manager = open_test_manager(FakeHarness::new(), host.clone()).await;
+    let created = finished_thread(&manager, &host, workspace.path(), "Keep this").await;
+    manager.set_text_generation(Arc::new(TestTitles::panicking()));
+
+    let refusal = manager
+        .regenerate_thread_title(&created.thread_id)
+        .await
+        .expect_err("a panic is reported as a failure");
+    assert!(
+        matches!(refusal, ManagerError::Refused { .. }),
+        "{refusal:?}"
+    );
+    let summary = manager
+        .thread_summary(&created.thread_id)
+        .await
+        .expect("summary");
+    assert_eq!(summary.title, "Keep this");
+    assert!(
+        !summary.title_generating,
+        "the shimmer cannot outlive a panicking model"
+    );
+    let again = manager
+        .regenerate_thread_title(&created.thread_id)
+        .await
+        .expect_err("the backend panics again");
+    assert!(
+        !matches!(again, ManagerError::Conflict(_)),
+        "a later regeneration is not refused as already running: {again:?}"
+    );
+    manager.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_move_is_refused_while_a_turn_runs() {
     let workspace = tempfile::tempdir().expect("workspace");
     let target = tempfile::tempdir().expect("target");

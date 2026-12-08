@@ -26814,6 +26814,7 @@ mod tests {
         release: Option<Arc<tokio::sync::Notify>>,
         enabled: bool,
         calls: Option<Arc<std::sync::atomic::AtomicUsize>>,
+        panics: bool,
     }
 
     impl TestTitles {
@@ -26824,6 +26825,7 @@ mod tests {
                 release: None,
                 enabled: true,
                 calls: None,
+                panics: false,
             }
         }
 
@@ -26834,6 +26836,7 @@ mod tests {
                 release: None,
                 enabled: true,
                 calls: None,
+                panics: false,
             }
         }
 
@@ -26847,9 +26850,18 @@ mod tests {
                     release: None,
                     enabled: false,
                     calls: Some(Arc::clone(&calls)),
+                    panics: false,
                 },
                 calls,
             )
+        }
+
+        /// A backend that panics mid-answer.
+        fn panicking() -> Self {
+            Self {
+                panics: true,
+                ..Self::fixed("never written")
+            }
         }
 
         fn gated(title: &str) -> (Self, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
@@ -26862,6 +26874,7 @@ mod tests {
                     release: Some(Arc::clone(&release)),
                     enabled: true,
                     calls: None,
+                    panics: false,
                 },
                 started,
                 release,
@@ -26890,6 +26903,7 @@ mod tests {
             if let Some(release) = &self.release {
                 release.notified().await;
             }
+            assert!(!self.panics, "the title backend panicked");
             self.result.clone()
         }
     }
