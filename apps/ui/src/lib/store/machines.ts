@@ -111,7 +111,8 @@ function scopedSummary(machine: MachineKey, summary: ThreadSummary): ThreadSumma
   };
   // A side chat names its thread on the same computer (ADR-112): scoped too,
   // so the merged list files it under its own thread and no other.
-  if (summary.side_chat_of != null) copy.side_chat_of = scopedThreadId(machine, summary.side_chat_of);
+  if (summary.side_chat_of != null)
+    copy.side_chat_of = scopedThreadId(machine, summary.side_chat_of);
   copies.set(summary, copy);
   return copy;
 }

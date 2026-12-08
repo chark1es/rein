@@ -37,9 +37,7 @@ export function ThreadExtrasDialogs() {
       {moving && movingThread ? (
         <MoveThreadForm key={moving} id={moving} thread={movingThread} />
       ) : null}
-      {asking && askingThread ? (
-        <AskSideForm key={asking} id={asking} />
-      ) : null}
+      {asking && askingThread ? <AskSideForm key={asking} id={asking} /> : null}
     </>
   );
 }

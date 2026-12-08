@@ -672,11 +672,16 @@ describe("the computer a new thread starts on", () => {
 
   it("prefers the last one used only while it is online", () => {
     expect(
-      defaultNewThreadMachine([LOCAL_MACHINE, LAPTOP], LOCAL_MACHINE, on(LOCAL_MACHINE, LAPTOP), LAPTOP),
+      defaultNewThreadMachine(
+        [LOCAL_MACHINE, LAPTOP],
+        LOCAL_MACHINE,
+        on(LOCAL_MACHINE, LAPTOP),
+        LAPTOP,
+      ),
     ).toBe(LAPTOP);
-    expect(defaultNewThreadMachine([LOCAL_MACHINE, LAPTOP], LAPTOP, on(LOCAL_MACHINE), LAPTOP)).toBe(
-      LOCAL_MACHINE,
-    );
+    expect(
+      defaultNewThreadMachine([LOCAL_MACHINE, LAPTOP], LAPTOP, on(LOCAL_MACHINE), LAPTOP),
+    ).toBe(LOCAL_MACHINE);
   });
 
   it("falls back on one that is online when this device has no daemon", () => {

@@ -107,7 +107,8 @@ export function openThreadOrSideChat(threadId: string): void {
   // the summary's own `side_chat_of` is the id on that same computer.
   const parentId = summaryOf(threadId)?.side_chat_of;
   const { machine } = splitThreadId(threadId);
-  if (parentId) showSideChat(machine === null ? parentId : scopedThreadId(machine, parentId), threadId);
+  if (parentId)
+    showSideChat(machine === null ? parentId : scopedThreadId(machine, parentId), threadId);
   else openThread(threadId);
 }
 
