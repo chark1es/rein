@@ -12,13 +12,16 @@ All notable changes to rein are recorded here. The format follows
   meanwhile wins ([docs/thread-extras.md](docs/thread-extras.md), ADR-112).
 - **Move a thread to another project, or turn a chat into a project.** The conversation moves and
   the next turn runs in the new folder with the conversation handed over; files stay where they
-  were. Its side chats and subagents move with it. Refused while a turn runs in the thread or in
-  any of them, each time saying why. A chat's folder can become a project in place and shows in the
-  sidebar at once.
+  were. Its side chats and subagents move with it, including one asked as the move starts.
+  Refused while a turn runs in the thread or in any of them, each time saying why. Only a project
+  on the thread's own computer is a destination, and an imported or forked thread is grouped under
+  its new project. A chat's folder can become a project in place and shows in the sidebar at once;
+  a side chat or a chat on another host cannot, and a failed attempt leaves no stray project.
 - **Side chats.** Send `/btw <question>` (or `/side`) to ask about a thread without adding to it.
   The answer appears in the right panel's **Side chat** tab, and **Add to chat** quotes it into the
-  thread's composer. Side chats never clutter the sidebar, stay listed after a reload or
-  reconnect, and can be asked before the thread's transcript has loaded.
+  thread's composer. Side chats never clutter the sidebar or the palette's recent threads, stay
+  listed after a reload or reconnect, and can be asked before the thread's transcript has loaded
+  or right after a move or provider switch. Their answers never notify or count as unread.
 - **Four ways to show tool calls.** **Settings → Chat → Tool calls in chat** offers Show all, Hide
   successful, Hide all and Zen (only your prompt and the final reply), with a per-thread choice in
   the thread header. The old on/off switch carries over.

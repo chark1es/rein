@@ -7111,14 +7111,21 @@ settings and switch gates, the record's workspace changes, the resume id is clea
 `ThreadMoved` divider; then the old session is shut down. The next turn starts fresh in the new
 folder with the bounded handoff. Files are never moved: a worktree or chat folder the thread made is
 left on disk and released (`worktree_identity` cleared, `chat` false), because moving a checkout
-between repositories has no meaning and deleting one on a move would lose work. Only a registered
-project on the same host is a destination, so a client cannot point a thread at an arbitrary
-folder. The same in-flight work that refuses a switch refuses a move. Side chats and subagents
-(found transitively through `side_chat_of` and `parent_thread_id`) move with their thread: every
-gate of the family is taken in id order, every member is checked before anything changes, and a
-busy child refuses the whole move, so a thread and its children never end up in different
-folders. **Turn into project**
-registers the chat's folder (`ProjectSource::Existing`) and clears `chat`; nothing else changes.
+between repositories has no meaning and deleting one on a move would lose work. An import's or
+fork's saved grouping (`project_path`) is cleared too, since the thread now runs in a project's own
+folder. Only a registered project whose `host` is the thread's host is a destination, so a client
+cannot point a thread at an arbitrary folder. The same in-flight work that refuses a switch refuses
+a move. Side chats and subagents (found transitively through `side_chat_of` and `parent_thread_id`)
+move with their thread: every gate of the family is taken in id order, every member is checked
+before anything changes, and a busy child refuses the whole move. A side chat holds its parent's
+switch gate while it is made, and the move reads the family again once its gates are held (and
+retakes them if it grew), so one asked mid-move is never left behind. Moving the children is best
+effort only after the parent's own journal write: a child whose write then fails keeps its folder
+and is logged, because undoing the parent's committed move could fail the same way.
+**Turn into project** is only for a chat of its own (never a side chat or subagent) on the daemon's
+own host: it registers the chat's folder (`ProjectSource::Existing`), then clears `chat` and the
+saved grouping; if that write fails, a project the request added is removed again. Requests are
+serialized so one never removes another's project.
 
 **Side chats** are forks (`fork_thread_as`) with a new durable `side_chat_of`, not subagents:
 `parent_thread_id` means delegation, and its cascades (stop, settle, the subagent tree) are wrong
@@ -7130,7 +7137,8 @@ through its latest finished turn (so the parent may keep running) and the daemon
 at once. `StartSideChat.turn_id` is optional: without it the daemon picks the newest turn its
 journal saw finish, as T3 does, so a client that has not loaded the transcript can still ask. The copy keeps the
 parent's turn ids, so the panel shows only the turns after `forked_from.turn_id`. A side chat of a
-side chat is refused.
+side chat is refused. A move or switch divider is the UI's own row, never a turn a fork can name.
+A side chat never notifies or counts as unread, and its panel visits it while shown.
 
 **Tool-call modes** are a device setting (as T3) plus a per-thread override on this device, both in
 local storage; the old boolean is migrated once (Off → Hide all). One pure function,

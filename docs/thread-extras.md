@@ -40,16 +40,27 @@ computer. The next turn runs in that project's folder.
   is set to resume after a usage limit, the agent waits for an answer, or its session is still
   starting. Each refusal says which.
 - Subagents and side chats move with their thread, in the same operation, each with its own
-  divider. While any of them is busy (for the same reasons), the move is refused and says so, so a
-  thread never moves without them. A side chat or subagent cannot be moved on its own.
-- Only a project registered on that computer can be the destination.
+  divider. While any of them is busy (for the same reasons), the move is refused and says so. A side
+  chat asked while the move starts is either moved with it or, still answering, refuses it. Moving
+  them is best effort in one case only: if the computer cannot record a child's move after the
+  thread itself moved, that child stays in the old folder (and its next turn runs there); the
+  daemon logs it. A side chat or subagent cannot be moved on its own.
+- Only a project registered on the thread's own computer can be the destination.
+- An imported or forked thread that was grouped under the project it came from is grouped under
+  the new one afterwards.
 - When the thread left a project folder, the confirmation has **Undo**, which moves it back.
 
 ## Turn a chat into a project
 
 A chat runs in its own folder under the chats folder. **Turn into project** registers that folder
-as a project and the thread becomes one of its threads; the project shows in the sidebar at once. Nothing moves and the session keeps
-running, so this works while a turn runs.
+as a project and the thread becomes one of its threads; the project shows in the sidebar at once.
+Nothing moves and the session keeps running, so this works while a turn runs.
+
+- Only a chat of its own can: a side chat or subagent of a chat shares its folder and follows its
+  thread, so the menus leave the action out and the computer refuses it.
+- Only a chat on the computer it is asked of: a chat running on another host is refused.
+- If the thread cannot be updated, a project the request had just registered is removed again; a
+  project you already had stays.
 
 ## Side chats
 
@@ -72,6 +83,11 @@ folder and permissions. The thread keeps working meanwhile.
   side chat. **Open as a thread** shows the whole side chat in the main view.
 - A side chat cannot have side chats of its own, and it is not a subagent: stopping or settling the
   thread leaves it alone.
+- A side chat's answer never sends a finished-turn notification and never counts as unread (the
+  tab title and badges skip it); while its panel shows it, it is marked seen. It is never listed
+  among the palette's recent threads.
+- After a move or a provider switch, a side chat (and **Fork**) starts from the newest real turn,
+  never from the divider.
 
 ## Tool calls in chat
 
