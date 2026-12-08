@@ -347,6 +347,36 @@ impl Authed {
         }
     }
 
+    /// Authorises renaming or removing a device of the caller's own account
+    /// (ADR-100). Managing the account's devices is an account action: any
+    /// app the person signed in to (`desktop`, `mobile`, `web`) may do it for
+    /// the account's devices, whatever pairing scopes it holds, as it could
+    /// sign out or delete the whole account. The store only ever touches
+    /// devices of the caller's account. A daemon is a computer, not the
+    /// person, so it still needs `admin` over the device, as before.
+    pub async fn require_account_device_action(
+        &self,
+        state: &AppState,
+        target: Uuid,
+    ) -> Result<()> {
+        if target == self.device.id || self.is_person_app() {
+            return Ok(());
+        }
+        self.require_admin_over_device(state, target).await
+    }
+
+    /// Whether the caller is an app a person signed in to, not a daemon.
+    pub fn is_person_app(&self) -> bool {
+        matches!(
+            rein_protocol::ConnectDeviceKind::parse(&self.device.kind),
+            Some(
+                rein_protocol::ConnectDeviceKind::Desktop
+                    | rein_protocol::ConnectDeviceKind::Mobile
+                    | rein_protocol::ConnectDeviceKind::Web
+            )
+        )
+    }
+
     /// Authorises an action on another device: admin on every machine that
     /// device belongs to, or the account-wide default when it belongs to none.
     pub async fn require_admin_over_device(&self, state: &AppState, target: Uuid) -> Result<()> {
@@ -1204,6 +1234,7 @@ async fn device_approve(
                 grant_id,
                 &request.user_code,
                 authed.user.id,
+                authed.device.id,
             )
             .await
     };
@@ -1342,6 +1373,24 @@ async fn refresh(
             Some(&client.0),
         )
         .await?;
+    // A device signed in under an older name takes the one its app reports
+    // now, unless a person renamed it (ADR-100). It never fails the refresh.
+    state
+        .store
+        .report_device_name(
+            issued.session.device_id,
+            request.device_name.as_deref(),
+            request.platform.as_deref(),
+        )
+        .await
+        .ok();
+    if let Some(machine_id) = request.host_machine_id.as_deref() {
+        state
+            .store
+            .report_host_machine(issued.session.device_id, machine_id)
+            .await
+            .ok();
+    }
     state
         .store
         .audit(
@@ -1509,9 +1558,9 @@ async fn rename_device(
 ) -> Result<Json<ConnectDevice>> {
     let device_id = Uuid::parse_str(&id)
         .map_err(|_| AppError::bad_request("device_invalid", "device id is not a UUID"))?;
-    if device_id != authed.device.id {
-        authed.require_admin_over_device(&state, device_id).await?;
-    }
+    authed
+        .require_account_device_action(&state, device_id)
+        .await?;
     let device = state
         .store
         .rename_device(authed.user.id, device_id, &request.name)
@@ -1538,32 +1587,42 @@ async fn revoke_device(
 ) -> Result<StatusCode> {
     let device_id = Uuid::parse_str(&id)
         .map_err(|_| AppError::bad_request("device_invalid", "device id is not a UUID"))?;
-    if device_id != authed.device.id {
-        authed.require_admin_over_device(&state, device_id).await?;
-    }
-    let machines = state.store.revoke_device(authed.user.id, device_id).await?;
-    for machine_id in machines {
-        publish_devices(
-            &state.store,
-            &state.relay,
-            machine_id,
-            DeviceAudience::Daemon,
-            Some(device_id),
-        )
-        .await;
-    }
-    state
+    authed
+        .require_account_device_action(&state, device_id)
+        .await?;
+    // Removing a computer removes the desktop app on it too (ADR-100).
+    let revoked = state
         .store
-        .audit(
-            Some(authed.user.id),
-            Some(authed.device.id),
-            "device.revoked",
-            Some("device"),
-            Some(&device_id.to_string()),
-            serde_json::json!({}),
-        )
-        .await
-        .ok();
+        .revoke_computer(authed.user.id, device_id)
+        .await?;
+    for (revoked_id, machines) in &revoked {
+        for machine_id in machines {
+            publish_devices(
+                &state.store,
+                &state.relay,
+                *machine_id,
+                DeviceAudience::Daemon,
+                Some(*revoked_id),
+            )
+            .await;
+        }
+        state
+            .store
+            .audit(
+                Some(authed.user.id),
+                Some(authed.device.id),
+                "device.revoked",
+                Some("device"),
+                Some(&revoked_id.to_string()),
+                if *revoked_id == device_id {
+                    serde_json::json!({})
+                } else {
+                    serde_json::json!({"with_computer": device_id.to_string()})
+                },
+            )
+            .await
+            .ok();
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

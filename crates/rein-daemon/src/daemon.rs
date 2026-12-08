@@ -2096,6 +2096,12 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
         })
         .await?;
     if restart.requested() {
+        // This exit skips `main`'s own: end the git trees still running
+        // first, as it would (ADR-099).
+        let ended = crate::process_tree::end_running_trees();
+        if ended > 0 {
+            tracing::info!(ended, "ended child processes still running at exit");
+        }
         // A failure code, so the service starts the new binary (ADR-095).
         std::process::exit(crate::service::RESTART_EXIT_CODE);
     }

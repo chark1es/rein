@@ -969,6 +969,9 @@ fn untracked_changes(repo: &Path, prefix: &str) -> Result<(Vec<RawChange>, bool)
         .arg("-C")
         .arg(repo)
         .args(["ls-files", "--others", "--exclude-standard", "-z"])
+        // Never the daemon's own stdin, the desktop app's control channel
+        // (ADR-099).
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()

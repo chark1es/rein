@@ -1816,6 +1816,23 @@ impl Connection {
                 });
                 return None;
             }
+            // A worktree listing, clear or settings save runs git in every
+            // tracked checkout or project; the thread list and everything
+            // else on this socket must not wait for it (ADR-099).
+            Some(_) if handlers::worktrees::defers_reply(&body) => {
+                let state = self.state.clone();
+                let tx = self.tx.clone();
+                let frame_limit = self.frame_limit();
+                let deferred = handlers::worktrees::Deferred::arrive(&state, body);
+                tokio::spawn(async move {
+                    let frame = match handlers::worktrees::handle_deferred(&state, deferred).await {
+                        Ok(body) => response_frame(id, body, frame_limit),
+                        Err(error) => error_frame(id, error),
+                    };
+                    let _ = tx.send(Outbound::Text(frame)).await;
+                });
+                return None;
+            }
             Some(_) if handlers::acp_agents::defers_reply(&body) => {
                 let state = self.state.clone();
                 let tx = self.tx.clone();

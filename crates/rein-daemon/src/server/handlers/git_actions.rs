@@ -24,10 +24,15 @@ pub(super) fn matches(request: &ClientRequest) -> bool {
 }
 
 /// Whether the request should answer from its own task.
+///
+/// A status is read-only but runs git in the thread's checkout, which can be
+/// slow; it must not hold the thread list and every other frame behind it
+/// (ADR-099).
 pub(crate) fn defers_reply(request: &ClientRequest) -> bool {
     matches!(
         request,
-        ClientRequest::GitCommit { .. }
+        ClientRequest::GitStatus { .. }
+            | ClientRequest::GitCommit { .. }
             | ClientRequest::GitPush { .. }
             | ClientRequest::GenerateGitCommitMessage { .. }
             | ClientRequest::GeneratePullRequestText { .. }

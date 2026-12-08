@@ -2737,6 +2737,7 @@ mod tests {
             last_seen: None,
             revoked_at: None,
             created_at: Utc::now(),
+            host_machine_id: None,
         };
         let session = SessionRow {
             id: Uuid::now_v7(),

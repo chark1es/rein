@@ -88,6 +88,10 @@ pub struct DeviceRow {
     pub revoked_at: Option<DateTime<Utc>>,
     /// Creation time.
     pub created_at: DateTime<Utc>,
+    /// The computer a client app runs on (ADR-100). Read only by the queries
+    /// that list devices for people; the rest leave it out and get `None`.
+    #[sqlx(default)]
+    pub host_machine_id: Option<Uuid>,
 }
 
 impl DeviceRow {
@@ -107,6 +111,7 @@ impl DeviceRow {
             scopes: Vec::new(),
             account_trusted: false,
             link_expires_at: None,
+            host_machine_id: self.host_machine_id.map(|id| id.to_string()),
         }
     }
 }
@@ -880,6 +885,7 @@ impl Store {
         grant_id: Uuid,
         user_code: &str,
         user_id: Uuid,
+        approver_device_id: Uuid,
     ) -> Result<DeviceRow> {
         let mut tx = self.pool.begin().await?;
         let grant = sqlx::query_as::<_, DeviceGrantRow>(
@@ -914,6 +920,7 @@ impl Store {
                 return match (grant.user_id, grant.device_id) {
                     (Some(owner), Some(device_id)) if owner == user_id => {
                         let device = self.device_in_tx(&mut tx, device_id).await?;
+                        set_host_machine_in(&mut tx, user_id, approver_device_id, &device).await?;
                         tx.commit().await?;
                         Ok(device)
                     }
@@ -983,6 +990,7 @@ impl Store {
         .bind(&ciphertext)
         .execute(&mut *tx)
         .await?;
+        set_host_machine_in(&mut tx, user_id, approver_device_id, &device).await?;
         tx.commit().await?;
         self.relinked.mark(relinked);
         Ok(device)
@@ -1031,7 +1039,8 @@ impl Store {
     pub async fn devices(&self, user_id: Uuid) -> Result<Vec<DeviceRow>> {
         Ok(sqlx::query_as::<_, DeviceRow>(
             "SELECT id, user_id, machine_id, kind, name, proof_public_key,
-             noise_static_public_key, platform, last_seen, revoked_at, created_at
+             noise_static_public_key, platform, last_seen, revoked_at, created_at,
+             host_machine_id
              FROM devices WHERE user_id = $1 ORDER BY created_at ASC",
         )
         .bind(user_id)
@@ -1054,9 +1063,11 @@ impl Store {
             ));
         }
         let row = sqlx::query_as::<_, DeviceRow>(
-            "UPDATE devices SET name = $3 WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL
+            "UPDATE devices SET name = $3, name_set_by_person = true
+             WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL
              RETURNING id, user_id, machine_id, kind, name, proof_public_key,
-             noise_static_public_key, platform, last_seen, revoked_at, created_at",
+             noise_static_public_key, platform, last_seen, revoked_at, created_at,
+             host_machine_id",
         )
         .bind(device_id)
         .bind(user_id)
@@ -1094,72 +1105,119 @@ impl Store {
     /// lost phone that is revoked from the desktop must stop receiving thread
     /// titles at once, not at its next sign-out.
     pub async fn revoke_device(&self, user_id: Uuid, device_id: Uuid) -> Result<Vec<Uuid>> {
+        Ok(self
+            .revoke_computer(user_id, device_id)
+            .await?
+            .into_iter()
+            .flat_map(|(_, machines)| machines)
+            .collect())
+    }
+
+    /// Revokes a device the way a person removes it from a device list
+    /// (ADR-100), and returns every device revoked with the machines whose
+    /// daemons must be told about each.
+    ///
+    /// A computer's daemon takes the desktop app that runs on that computer
+    /// with it (`host_machine_id`): removing the computer removes both of its
+    /// credentials, in one transaction. Revoking the desktop app alone (its
+    /// own sign-out, or a row without a daemon) leaves the daemon signed in,
+    /// as ADR-096 says for signing the app out.
+    pub async fn revoke_computer(
+        &self,
+        user_id: Uuid,
+        device_id: Uuid,
+    ) -> Result<Vec<(Uuid, Vec<Uuid>)>> {
         let mut tx = self.pool.begin().await?;
         // The account-link lock comes before any row lock, as everywhere.
         lock_account_links(&mut tx, user_id).await?;
-        let device = sqlx::query_as::<_, DeviceRow>(
-            "SELECT id, user_id, machine_id, kind, name, proof_public_key,
-             noise_static_public_key, platform, last_seen, revoked_at, created_at
-             FROM devices WHERE id = $1 AND user_id = $2 FOR UPDATE",
+        let mut revoked = vec![(
+            device_id,
+            revoke_device_in(&mut tx, user_id, device_id).await?,
+        )];
+        let host_machine: Option<Uuid> = sqlx::query_scalar(
+            "SELECT m.id FROM machines m WHERE m.daemon_device_id = $1 AND m.user_id = $2",
         )
         .bind(device_id)
         .bind(user_id)
         .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(|| AppError::not_found("device_not_found", "device does not exist"))?;
-        if device.revoked_at.is_some() {
-            tx.rollback().await.ok();
-            return Err(AppError::conflict(
-                "device_revoked",
-                "device is already revoked",
-            ));
-        }
-        let mut machine_ids: Vec<Uuid> =
-            sqlx::query_scalar("SELECT machine_id FROM machine_devices WHERE device_id = $1")
-                .bind(device_id)
-                .fetch_all(&mut *tx)
-                .await?;
-        if let Some(machine_id) = device.machine_id {
-            machine_ids.push(machine_id);
-        }
-        machine_ids.sort_unstable();
-        machine_ids.dedup();
-
-        sqlx::query("UPDATE devices SET revoked_at = now() WHERE id = $1")
-            .bind(device_id)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("DELETE FROM machine_devices WHERE device_id = $1")
-            .bind(device_id)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("DELETE FROM push_devices WHERE user_id = $1 AND device_id = $2")
+        .await?;
+        if let Some(machine_id) = host_machine {
+            let apps: Vec<Uuid> = sqlx::query_scalar(
+                "SELECT id FROM devices
+                 WHERE host_machine_id = $1 AND user_id = $2 AND kind = 'desktop'
+                 AND revoked_at IS NULL ORDER BY id FOR UPDATE",
+            )
+            .bind(machine_id)
             .bind(user_id)
-            .bind(device_id.to_string())
-            .execute(&mut *tx)
+            .fetch_all(&mut *tx)
             .await?;
-        sqlx::query(
-            "UPDATE sessions SET revoked_at = now(), revoke_reason = 'device_revoked'
-             WHERE device_id = $1 AND revoked_at IS NULL",
-        )
-        .bind(device_id)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "INSERT INTO presence (device_id, user_id, machine_id, status, last_seen_at, updated_at)
-             VALUES ($1, $2, $3, 'offline', now(), now())
-             ON CONFLICT (device_id) DO UPDATE SET status = 'offline', last_seen_at = now(),
-             updated_at = now()",
-        )
-        .bind(device_id)
-        .bind(user_id)
-        .bind(device.machine_id)
-        .execute(&mut *tx)
-        .await?;
+            for app in apps {
+                revoked.push((app, revoke_device_in(&mut tx, user_id, app).await?));
+            }
+        }
         let relinked = reconcile_account_links_in(&mut tx, user_id).await?;
         tx.commit().await?;
         self.relinked.mark(relinked);
-        Ok(machine_ids)
+        Ok(revoked)
+    }
+
+    /// Records the name and platform an app reports for its device on a token
+    /// refresh (ADR-100), unless a person renamed it. A blank or over-long
+    /// name changes nothing; a daemon's name is its machine's and never
+    /// changes here.
+    pub async fn report_device_name(
+        &self,
+        device_id: Uuid,
+        name: Option<&str>,
+        platform: Option<&str>,
+    ) -> Result<()> {
+        let name = name
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && name.len() <= 120);
+        let platform = platform
+            .map(str::trim)
+            .filter(|platform| !platform.is_empty() && platform.len() <= 32);
+        if name.is_none() && platform.is_none() {
+            return Ok(());
+        }
+        sqlx::query(
+            "UPDATE devices SET
+             name = CASE WHEN name_set_by_person OR $2::text IS NULL THEN name ELSE $2 END,
+             platform = COALESCE($3, platform)
+             WHERE id = $1 AND kind <> 'daemon' AND revoked_at IS NULL",
+        )
+        .bind(device_id)
+        .bind(name)
+        .bind(platform)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Records the computer a desktop app's own local daemon says it is
+    /// signed in as (ADR-100), reported on a token refresh, so an app and a
+    /// computer that signed in before ADR-100 are grouped without a new
+    /// sign-in. Only for a live `desktop` device, and only for a machine of
+    /// the same account whose daemon is live; anything else changes nothing.
+    /// It grants nothing: rein-connect can't see where the app runs, so a
+    /// wrong report only groups the app with that computer, and removing
+    /// that computer removes the app too.
+    pub async fn report_host_machine(&self, device_id: Uuid, machine_id: &str) -> Result<()> {
+        let Ok(machine_id) = Uuid::parse_str(machine_id.trim()) else {
+            return Ok(());
+        };
+        sqlx::query(
+            "UPDATE devices d SET host_machine_id = m.id
+             FROM machines m JOIN devices daemon ON daemon.id = m.daemon_device_id
+             WHERE d.id = $1 AND d.kind = 'desktop' AND d.revoked_at IS NULL
+             AND m.id = $2 AND m.user_id = d.user_id AND daemon.revoked_at IS NULL
+             AND d.host_machine_id IS DISTINCT FROM m.id",
+        )
+        .bind(device_id)
+        .bind(machine_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     /// Registers or rotates one install's push token.
@@ -3524,6 +3582,103 @@ pub fn user_codes_match(stored: &str, given: &str) -> bool {
     !stored.is_empty() && bool::from(stored.ct_eq(&given))
 }
 
+/// Revokes one device inside the caller's transaction, which already holds
+/// the account-link lock: the device, its links, push registrations and
+/// sessions. Returns the machines whose daemons must be told. The caller
+/// reconciles the account's links once, after every device it revokes.
+async fn revoke_device_in(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: Uuid,
+    device_id: Uuid,
+) -> Result<Vec<Uuid>> {
+    let device = sqlx::query_as::<_, DeviceRow>(
+        "SELECT id, user_id, machine_id, kind, name, proof_public_key,
+         noise_static_public_key, platform, last_seen, revoked_at, created_at
+         FROM devices WHERE id = $1 AND user_id = $2 FOR UPDATE",
+    )
+    .bind(device_id)
+    .bind(user_id)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or_else(|| AppError::not_found("device_not_found", "device does not exist"))?;
+    if device.revoked_at.is_some() {
+        return Err(AppError::conflict(
+            "device_revoked",
+            "device is already revoked",
+        ));
+    }
+    let mut machine_ids: Vec<Uuid> =
+        sqlx::query_scalar("SELECT machine_id FROM machine_devices WHERE device_id = $1")
+            .bind(device_id)
+            .fetch_all(&mut **tx)
+            .await?;
+    if let Some(machine_id) = device.machine_id {
+        machine_ids.push(machine_id);
+    }
+    machine_ids.sort_unstable();
+    machine_ids.dedup();
+
+    sqlx::query("UPDATE devices SET revoked_at = now() WHERE id = $1")
+        .bind(device_id)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("DELETE FROM machine_devices WHERE device_id = $1")
+        .bind(device_id)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("DELETE FROM push_devices WHERE user_id = $1 AND device_id = $2")
+        .bind(user_id)
+        .bind(device_id.to_string())
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query(
+        "UPDATE sessions SET revoked_at = now(), revoke_reason = 'device_revoked'
+         WHERE device_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(device_id)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO presence (device_id, user_id, machine_id, status, last_seen_at, updated_at)
+         VALUES ($1, $2, $3, 'offline', now(), now())
+         ON CONFLICT (device_id) DO UPDATE SET status = 'offline', last_seen_at = now(),
+         updated_at = now()",
+    )
+    .bind(device_id)
+    .bind(user_id)
+    .bind(device.machine_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(machine_ids)
+}
+
+/// Records that the desktop app `approver` runs on the computer whose daemon
+/// it just signed in (ADR-096, ADR-100), so device lists show them as one
+/// computer. Only the app's own computer can be approved from it, so this is
+/// a fact about where the app runs, not a grant: nothing reads it to decide
+/// access. An approver that is not a live desktop device of the account, or
+/// a daemon without a machine, changes nothing.
+async fn set_host_machine_in(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: Uuid,
+    approver: Uuid,
+    daemon: &DeviceRow,
+) -> Result<()> {
+    let Some(machine_id) = daemon.machine_id else {
+        return Ok(());
+    };
+    sqlx::query(
+        "UPDATE devices SET host_machine_id = $3
+         WHERE id = $1 AND user_id = $2 AND kind = 'desktop' AND revoked_at IS NULL",
+    )
+    .bind(approver)
+    .bind(user_id)
+    .bind(machine_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 async fn upsert_device_in(
     tx: &mut Transaction<'_, Postgres>,
     user_id: Uuid,
@@ -3549,7 +3704,8 @@ async fn upsert_device_in(
             return Err(revoked_key_error());
         }
         return sqlx::query_as::<_, DeviceRow>(
-            "UPDATE devices SET name = $2, kind = $3,
+            "UPDATE devices
+             SET name = CASE WHEN name_set_by_person THEN name ELSE $2 END, kind = $3,
              noise_static_public_key = COALESCE($4, noise_static_public_key),
              platform = COALESCE($5, platform), last_seen = now()
              WHERE id = $1
