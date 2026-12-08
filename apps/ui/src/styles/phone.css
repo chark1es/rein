@@ -42,3 +42,29 @@
     translate: 0 -50%;
   }
 }
+
+@media (max-width: 639px) {
+  /* A banner with its own actions (.q-banner-stack): the text wraps beside
+     its icon and the buttons sit under it at the trailing edge, instead of
+     the sentence ellipsizing after three words. */
+  .q-banner.q-banner-stack {
+    flex-wrap: wrap;
+    align-items: flex-start;
+    height: auto;
+    min-height: 32px;
+    padding: 8px 10px;
+    row-gap: 8px;
+  }
+  .q-banner.q-banner-stack > .ic {
+    margin-top: 1px;
+  }
+  .q-banner.q-banner-stack > .grow {
+    flex: 1 1 calc(100% - 30px);
+    white-space: normal;
+    overflow: visible;
+    line-height: 18px;
+  }
+  .q-banner.q-banner-stack > .grow + * {
+    margin-inline-start: auto;
+  }
+}

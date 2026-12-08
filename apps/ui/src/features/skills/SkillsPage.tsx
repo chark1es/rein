@@ -517,7 +517,7 @@ export function SkillsPage() {
             <SyncBanner />
 
             {unmanaged.length > 0 && !foundDismissed && !inventory?.managed ? (
-              <div className="q-banner" style={{ margin: "0 0 18px" }} role="status">
+              <div className="q-banner q-banner-stack" style={{ margin: "0 0 18px" }} role="status">
                 <span className="ic">
                   <BlocksIcon className="q-icon s14" aria-hidden />
                 </span>
