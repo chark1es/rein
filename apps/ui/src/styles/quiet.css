@@ -1812,6 +1812,55 @@
   height: 22px;
   margin: -2px 0 6px -4px;
 }
+/* Find in thread (ADR-110): a small bar over the conversation's top edge. */
+.q-find {
+  position: absolute;
+  top: calc(var(--header-height) + 8px);
+  inset-inline-end: 16px;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 34px;
+  padding: 0 4px 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg-raised);
+  box-shadow: var(--shadow-popup);
+}
+.q-find-in {
+  width: 200px;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--fg);
+  font-size: 13px;
+  outline: none;
+}
+.q-find-count {
+  min-width: 64px;
+  padding: 0 6px;
+  font-size: 12px;
+  color: var(--fg-3);
+  text-align: end;
+  white-space: nowrap;
+}
+@media (max-width: 639px) {
+  .q-find {
+    inset-inline: 8px;
+  }
+  .q-find-in {
+    flex: 1;
+    width: auto;
+  }
+}
+::highlight(rein-find) {
+  background-color: color-mix(in oklch, var(--warn, oklch(0.8 0.15 85)) 35%, transparent);
+}
+::highlight(rein-find-current) {
+  background-color: color-mix(in oklch, var(--warn, oklch(0.8 0.15 85)) 75%, transparent);
+  color: var(--fg);
+}
 /* "Quote in composer", under a selection in a reply or plan. */
 .q-cite {
   position: fixed;
@@ -6893,6 +6942,14 @@ html.q-scanning #root {
   background: var(--bg);
   position: relative;
   container: rp / inline-size;
+}
+/* The right panel filling the window (Cmd+Alt+E). */
+.q-rp-max {
+  display: flex;
+  min-width: 0;
+}
+.q-rp-max > .q-rp {
+  border-left: 0;
 }
 .q-rp-head {
   display: flex;

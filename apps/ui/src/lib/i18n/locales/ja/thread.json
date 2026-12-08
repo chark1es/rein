@@ -237,7 +237,9 @@
     "subagents": "サブエージェント",
     "needsYou": "対応待ち",
     "close": "パネルを閉じる",
-    "resize": "パネルのサイズを変更"
+    "resize": "パネルのサイズを変更",
+    "maximize": "パネルを最大化",
+    "restore": "パネルを元に戻す"
   },
   "changes": {
     "compare": "比較",

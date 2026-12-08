@@ -10,9 +10,21 @@ export type ThreadFindState = {
   threadId: string | null;
   query: string;
   nonce: number;
+  /**
+   * The tool call holding the current match: shown even when tool calls are
+   * hidden, and opened even when folded, until the bar moves on or closes
+   * (T3 shows hidden tool output only while find needs it).
+   */
+  revealedTool: string | null;
 };
 
-let state: ThreadFindState = { open: false, threadId: null, query: "", nonce: 0 };
+let state: ThreadFindState = {
+  open: false,
+  threadId: null,
+  query: "",
+  nonce: 0,
+  revealedTool: null,
+};
 const listeners = new Set<() => void>();
 
 function set(next: ThreadFindState): void {
@@ -31,6 +43,7 @@ export function openThreadFind(threadId: string, query?: string): void {
     threadId,
     query: query ?? state.query,
     nonce: state.nonce + 1,
+    revealedTool: state.threadId === threadId ? state.revealedTool : null,
   });
 }
 
@@ -39,7 +52,18 @@ export function setThreadFindQuery(query: string): void {
 }
 
 export function closeThreadFind(): void {
-  if (state.open) set({ ...state, open: false });
+  if (state.open) set({ ...state, open: false, revealedTool: null });
+}
+
+/** Shows one tool call for the current match; `null` puts it back. */
+export function revealToolForFind(toolCallId: string | null): void {
+  if (state.revealedTool !== toolCallId) set({ ...state, revealedTool: toolCallId });
+}
+
+/** The tool call find is showing in `threadId`, if any. */
+export function useRevealedTool(threadId: string): string | null {
+  const find = useThreadFind();
+  return find.open && find.threadId === threadId ? find.revealedTool : null;
 }
 
 export function useThreadFind(): ThreadFindState {

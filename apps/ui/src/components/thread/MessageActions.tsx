@@ -76,6 +76,7 @@ function anchorFor(range: Range): { top: number; left: number } | null {
  * "Quote in composer" (T3's "Cite in composer"): selecting text in one of
  * the agent's replies or plans in `container` offers a small action that adds
  * it to this thread's composer as a quote, with the caret after it.
+ * `container` is the thread pane; only selections inside it count.
  */
 export function ThreadCite({
   threadId,
@@ -117,13 +118,14 @@ export function ThreadCite({
     document.addEventListener("mouseup", onUp);
     document.addEventListener("keyup", onUp);
     document.addEventListener("selectionchange", onChange);
-    container.addEventListener("scroll", hide, { passive: true });
+    // Scroll does not bubble; the capture phase sees the stream's own scroll.
+    container.addEventListener("scroll", hide, { capture: true, passive: true });
     window.addEventListener("resize", hide);
     return () => {
       document.removeEventListener("mouseup", onUp);
       document.removeEventListener("keyup", onUp);
       document.removeEventListener("selectionchange", onChange);
-      container.removeEventListener("scroll", hide);
+      container.removeEventListener("scroll", hide, { capture: true });
       window.removeEventListener("resize", hide);
     };
   }, [container, read]);

@@ -1,4 +1,4 @@
-import { XIcon } from "lucide-react";
+import { Maximize2Icon, Minimize2Icon, XIcon } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { Tabs, TabsCount, TabsList, TabsPanel, TabsTab } from "@/components/ui/tabs";
@@ -9,7 +9,14 @@ import { useSubagentCount } from "@/features/subagents/subagentStore";
 import type { ThreadSummary } from "@/gen";
 import { harnessLabel } from "@/lib/entities";
 import { formatNumber } from "@/lib/i18n";
-import { openPreview, type PanelTab, setPanelTab, togglePanel, useApp } from "@/lib/store/appStore";
+import {
+  openPreview,
+  type PanelTab,
+  setPanelTab,
+  togglePanel,
+  togglePanelMaximized,
+  useApp,
+} from "@/lib/store/appStore";
 import { ChangesSection } from "./ChangesSection";
 import { usePanelChanges } from "./usePanelChanges";
 import { WorkspaceFiles } from "./WorkspaceFiles";
@@ -19,7 +26,16 @@ function workspaceName(path: string): string {
 }
 
 /** The one right panel: Changes, Files, Preview and Subagents for the active thread. */
-export function RightPanel({ thread, ide = false }: { thread: ThreadSummary; ide?: boolean }) {
+export function RightPanel({
+  thread,
+  ide = false,
+  maximized = false,
+}: {
+  thread: ThreadSummary;
+  ide?: boolean;
+  /** Filling the window in place of the conversation (Cmd+Alt+E). */
+  maximized?: boolean;
+}) {
   const { t } = useTranslation("thread");
   const tab = useApp((state) => state.ui.layout.panelTab);
   const ideActivePath = useApp((state) => state.ui.ideActivePath);
@@ -66,6 +82,21 @@ export function RightPanel({ thread, ide = false }: { thread: ThreadSummary; ide
               ) : null}
             </TabsTab>
           </TabsList>
+          <Tip label={maximized ? t("panel.restore") : t("panel.maximize")} command="panel.maximize">
+            <button
+              type="button"
+              className="q-ibtn"
+              aria-label={maximized ? t("panel.restore") : t("panel.maximize")}
+              aria-pressed={maximized}
+              onClick={togglePanelMaximized}
+            >
+              {maximized ? (
+                <Minimize2Icon className="q-icon" strokeWidth={1.5} aria-hidden />
+              ) : (
+                <Maximize2Icon className="q-icon" strokeWidth={1.5} aria-hidden />
+              )}
+            </button>
+          </Tip>
           <Tip label={t("panel.close")} command="panel.toggle">
             <button
               type="button"

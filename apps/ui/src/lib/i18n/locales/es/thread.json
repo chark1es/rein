@@ -245,7 +245,9 @@
     "subagents": "Subagentes",
     "needsYou": "te necesita",
     "close": "Cerrar panel",
-    "resize": "Cambiar el tamaño del panel"
+    "resize": "Cambiar el tamaño del panel",
+    "maximize": "Maximizar el panel",
+    "restore": "Restaurar el panel"
   },
   "changes": {
     "compare": "Comparar",

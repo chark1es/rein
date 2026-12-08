@@ -237,7 +237,9 @@
     "subagents": "子智能体",
     "needsYou": "需要你处理",
     "close": "关闭面板",
-    "resize": "调整面板大小"
+    "resize": "调整面板大小",
+    "maximize": "最大化面板",
+    "restore": "还原面板"
   },
   "changes": {
     "compare": "比较",

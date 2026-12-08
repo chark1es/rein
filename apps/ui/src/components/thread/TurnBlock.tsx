@@ -18,6 +18,7 @@ import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { Menu, MenuContent, MenuItem, MenuTrigger } from "@/components/ui/menu";
 import { MessageAttachments } from "@/features/attachments/MessageAttachments";
 import { ChangeSetCard } from "@/features/changes/ChangeSetCard";
+import { useRevealedTool } from "@/features/threadFind/store";
 import type { PlanStep, ThreadSummary } from "@/gen";
 import { useSmoothText } from "@/hooks/use-smooth-text";
 import { agentStateIsActive, glyphForAgentState } from "@/lib/agent";
@@ -307,6 +308,9 @@ export function TurnBlock({
 }) {
   const { t } = useTranslation("thread");
   const showToolCalls = useShowToolCalls();
+  // Find in thread shows the call holding its current match, even when tool
+  // calls are hidden.
+  const revealedTool = useRevealedTool(threadId);
   const userItems = turn.items.filter(
     (item): item is MessageItem => item.kind === "message" && item.role === "user",
   );
@@ -388,6 +392,7 @@ export function TurnBlock({
         key={`tools:${group[0]?.itemId ?? content.length}`}
         calls={group.map((item) => item.toolCall)}
         scope={toolScope(threadId, turn.id)}
+        reveal={revealedTool}
       />,
     );
   };
@@ -395,7 +400,7 @@ export function TurnBlock({
     if (item.kind === "tool") {
       // Hidden calls leave the agent's messages next to each other; the live
       // line still names the tool that is running.
-      if (showToolCalls) toolGroup.push(item);
+      if (showToolCalls || item.toolCall.tool_call_id === revealedTool) toolGroup.push(item);
       continue;
     }
     // An approval renders nothing here (it has its own card), and neither
