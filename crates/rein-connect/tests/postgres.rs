@@ -5746,16 +5746,25 @@ async fn guessing_computer_codes_is_rate_limited_per_address_too() {
     let (status, body) = send(&state, lookup(&second, address)).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
     // Approving by code spends the same budget.
-    let mut approve = by_code("/v1/auth/device/approve", &second, &fresh_user_code());
-    approve
+    let mut by_code_approve = by_code("/v1/auth/device/approve", &second, &fresh_user_code());
+    by_code_approve
         .headers_mut()
         .insert("x-forwarded-for", address.parse().unwrap());
-    let (status, body) = send(&state, approve).await;
+    let (status, body) = send(&state, by_code_approve).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
     // Another address is not held back by this one (the first account
     // still has one ask left of its own).
     let (status, body) = send(&state, lookup(&first, "198.51.100.4")).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    // A desktop approving its own computer names a grant id, which can't be
+    // guessed: the spent address budget doesn't hold it back, so wrong codes
+    // from one address can't stall desktop sign-ins behind it.
+    let desktop = actor(&state, ConnectDeviceKind::Desktop, None).await;
+    let mut own = approve(&desktop, Uuid::now_v7(), &fresh_user_code());
+    own.headers_mut()
+        .insert("x-forwarded-for", address.parse().unwrap());
+    let (status, body) = send(&state, own).await;
+    assert_ne!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
 }
 
 /// A provider token endpoint that says it has received a poll, then holds

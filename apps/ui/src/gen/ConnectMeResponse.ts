@@ -19,7 +19,7 @@ devices: Array<ConnectDevice>,
 /**
  * Devices of the account waiting for approval (ADR-121), with their
  * codes. An app already in gets all of them; a waiting device gets only
- * its own; a computer gets none. Absent from older relays.
+ * its own; a computer that is already in gets none. Absent from older relays.
  */
 waiting?: Array<DeviceApproval>, 
 /**

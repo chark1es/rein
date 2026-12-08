@@ -1253,7 +1253,7 @@ async fn device_approve(
     client: ClientIp,
     Json(request): Json<DeviceGrantApproveRequest>,
 ) -> Result<Json<DeviceGrantApproveResponse>> {
-    check_computer_code_budget(&state, &authed, &client)?;
+    check_computer_code_budget(&state, &authed, &client, request.grant_id.is_none())?;
     // Every refusal past the rate limit is audited against the caller, the
     // checks before the grant is read included. (A rate-limited request is
     // not: writing a row for each would undo the limit.)
@@ -1381,7 +1381,18 @@ fn no_grant_with_code() -> AppError {
 /// looking one up and approving one. A code names a pending computer of any
 /// account, so guessing is limited per account and, beside it, per address:
 /// many accounts made by one guesser share the address's budget.
-fn check_computer_code_budget(state: &AppState, authed: &Authed, client: &ClientIp) -> Result<()> {
+/// The per-account budget covers every approval and look-up. The per-address
+/// one covers only what is asked by code (`by_code`): a code is what can be
+/// guessed across many accounts, while a desktop approving its own computer
+/// names a grant id it read over loopback. Keeping that path off the
+/// per-address budget means wrong codes from one address, or every client
+/// behind a proxy that hides addresses, can't stall desktop sign-ins.
+fn check_computer_code_budget(
+    state: &AppState,
+    authed: &Authed,
+    client: &ClientIp,
+    by_code: bool,
+) -> Result<()> {
     let limit = state.config.rate_limits.auth_per_minute;
     state.rate.check(
         "device_approve",
@@ -1389,12 +1400,14 @@ fn check_computer_code_budget(state: &AppState, authed: &Authed, client: &Client
         limit,
         Duration::from_secs(60),
     )?;
-    state.rate.check(
-        "device_approve_ip",
-        &client.0,
-        limit,
-        Duration::from_secs(60),
-    )?;
+    if by_code {
+        state.rate.check(
+            "device_approve_ip",
+            &client.0,
+            limit,
+            Duration::from_secs(60),
+        )?;
+    }
     Ok(())
 }
 
@@ -1407,7 +1420,7 @@ async fn device_lookup(
     Json(request): Json<DeviceGrantLookupRequest>,
 ) -> Result<Json<DeviceGrantLookupResponse>> {
     // The same budget as approving: a code is only guessable by asking.
-    check_computer_code_budget(&state, &authed, &client)?;
+    check_computer_code_budget(&state, &authed, &client, true)?;
     require_app_device(&authed)?;
     let grant = state
         .store
