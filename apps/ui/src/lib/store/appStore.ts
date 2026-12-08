@@ -475,12 +475,29 @@ export function resolvedTheme(theme: Theme): "light" | "dark" {
   return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
 }
 
+/**
+ * `--bg` from tokens.css as hex, for the browser's `theme-color` (the phone
+ * status bar and the browser chrome). public/theme-boot.js and
+ * apps/web/scripts/hosted.ts carry the same two values.
+ */
+export const THEME_COLOR = { light: "#fdfdfe", dark: "#131416" } as const;
+
+/**
+ * Puts the resolved theme on the document. public/theme-boot.js does the same
+ * before the first paint, so the two must set the same things.
+ */
 export function applyTheme(theme: Theme): void {
   if (typeof document === "undefined") return;
   const resolved = resolvedTheme(theme);
   document.documentElement.classList.toggle("dark", resolved === "dark");
   document.documentElement.classList.toggle("light", resolved === "light");
   document.documentElement.dataset.theme = resolved;
+  // Every theme-color meta follows the app's theme, including the hosted
+  // build's light/dark pair, so a theme that differs from the system's
+  // still colours the status bar to match the page.
+  for (const meta of document.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]')) {
+    meta.content = THEME_COLOR[resolved];
+  }
 }
 
 export function setTheme(theme: Theme): void {
