@@ -757,7 +757,7 @@
       "require": "新设备需要批准",
       "requireHint": "新的登录最多等待 10 分钟，由你在已登录的设备上批准。",
       "approveComputer": "批准一台电脑",
-      "approveComputerHint": "用 `reind up` 显示的代码，让设置好的电脑加入。",
+      "approveComputerHint": "用 reind up 显示的代码，让设置好的电脑加入。",
       "approveComputerOpen": "输入代码"
     }
   },

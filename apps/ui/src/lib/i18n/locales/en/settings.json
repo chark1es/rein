@@ -766,7 +766,7 @@
       "require": "Require approval for new devices",
       "requireHint": "A new sign-in waits up to 10 minutes for you to approve it from a device that's already signed in.",
       "approveComputer": "Approve a computer",
-      "approveComputerHint": "Let in a computer set up with `reind up`, by the code it printed.",
+      "approveComputerHint": "Let in a computer set up with reind up, by the code it printed.",
       "approveComputerOpen": "Enter code"
     }
   },

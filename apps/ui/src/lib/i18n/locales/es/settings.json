@@ -775,7 +775,7 @@
       "require": "Pedir aprobación para dispositivos nuevos",
       "requireHint": "Un nuevo inicio de sesión espera hasta 10 minutos a que lo apruebes desde un dispositivo que ya tenga la sesión iniciada.",
       "approveComputer": "Aprobar un equipo",
-      "approveComputerHint": "Deja entrar un equipo configurado con `reind up` con el código que mostró.",
+      "approveComputerHint": "Deja entrar un equipo configurado con reind up con el código que mostró.",
       "approveComputerOpen": "Escribir código"
     }
   },

@@ -177,7 +177,7 @@
   },
   "approve": {
     "title": "批准一台电脑",
-    "lead": "一台用 `reind up` 设置的电脑正在等待你允许它加入你的 rein 账号。请确认它是你的，然后批准。",
+    "lead": "一台用 reind up 设置的电脑正在等待你允许它加入你的 rein 账号。请确认它是你的，然后批准。",
     "signInFirst": "请先登录你的 rein 账号。",
     "codeLabel": "这台电脑显示的代码：",
     "codePlaceholder": "ABCD-1234",
@@ -193,8 +193,8 @@
     "doneBody": "它已加入 {{account}}，稍后会出现在你的电脑列表中。",
     "close": "完成",
     "errors": {
-      "notFound": "没有电脑在使用这个代码等待。请检查代码，或重新运行 `reind up`：代码只在几分钟内有效。",
-      "expired": "该请求已过期。请在那台电脑上重新运行 `reind up`。",
+      "notFound": "没有电脑在使用这个代码等待。请检查代码，或重新运行 reind up：代码只在几分钟内有效。",
+      "expired": "该请求已过期。请在那台电脑上重新运行 reind up。",
       "alreadyApproved": "那台电脑已经批准过了。",
       "otherAccount": "那台电脑已登录到另一个账号。",
       "notApp": "请在手机、桌面或浏览器中的 rein 应用里批准。",

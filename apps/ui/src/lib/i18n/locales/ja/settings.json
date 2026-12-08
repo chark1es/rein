@@ -757,7 +757,7 @@
       "require": "新しいデバイスに承認を求める",
       "requireHint": "新しいサインインは、サインイン済みのデバイスから承認されるまで最大 10 分間待機します。",
       "approveComputer": "コンピューターを承認",
-      "approveComputerHint": "`reind up` で設定したコンピューターを、表示されたコードで参加させます。",
+      "approveComputerHint": "reind up で設定したコンピューターを、表示されたコードで参加させます。",
       "approveComputerOpen": "コードを入力"
     }
   },
