@@ -79,6 +79,7 @@ import {
   updateAll,
   updateMachine,
 } from "./hostUpdateStore";
+import { confirmText, confirmTitle } from "./hostUpdateText";
 
 const updatable: SelfUpdate = {
   method: "daemon",
@@ -128,11 +129,14 @@ class FakeMachine implements HostSession {
   /** Refusals the next commits get, in order. */
   commitRefusals: unknown[] = [];
   closed = false;
+  /** What its hello says about continuing turns after a restart (ADR-117). */
+  continueAfterRestart: boolean | null = null;
   constructor(
     readonly name: string,
     public version: string,
   ) {}
-  ready = () => Promise.resolve(ready(this.version));
+  ready = () =>
+    Promise.resolve({ ...ready(this.version), continueAfterRestart: this.continueAfterRestart });
   // biome-ignore lint/suspicious/noExplicitAny: the fake answers loosely.
   async request(body: any): Promise<any> {
     this.sent.push(body);
@@ -327,6 +331,25 @@ describe("updating machines", () => {
     await run;
     expect(machine.sent.some((body) => body.type === "prepare_host_update")).toBe(false);
     expect(getHostUpdates().runs).toEqual({});
+  });
+
+  it("tells the person running turns pause when the machine continues them", async () => {
+    const machine = new FakeMachine("orion", "2.1.0");
+    machine.running = 2;
+    machine.continueAfterRestart = true;
+    fleetOf(machine);
+    const run = updateMachine("m-orion");
+    await until(() => getHostUpdates().confirm !== null);
+    const machines = getHostUpdates().confirm?.machines ?? [];
+    expect(machines).toEqual([
+      { machineId: "m-orion", name: "orion", running: 2, continues: true },
+    ]);
+    expect(confirmTitle(machines)).toBe("Update and restart?");
+    expect(confirmText(machines)).toBe(
+      "Updating restarts rein on orion (2 running). Running turns pause and continue when it’s back.",
+    );
+    answerConfirmation(false);
+    await run;
   });
 
   it("a yes tells the machine the person agreed to stop its turns", async () => {
