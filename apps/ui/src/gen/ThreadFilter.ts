@@ -34,4 +34,12 @@ include_snoozed: boolean,
  * about the user's own conversations; opening a parent asks for them
  * explicitly.
  */
-include_children: boolean, };
+include_children: boolean, 
+/**
+ * Include side chats (ADR-112) even when `include_children` is off.
+ *
+ * A client keeps side chats beside the top-level list so it can show
+ * them under their thread and open one by its link after a reload; its
+ * own partition keeps them out of the rows. Subagents stay hidden.
+ */
+include_side_chats: boolean, };

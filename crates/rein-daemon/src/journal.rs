@@ -292,6 +292,15 @@ pub struct ThreadMeta {
     /// session accepts the prompt that carried the handoff, so a failed start
     /// does not lose the history a later message needs.
     pub handoff_pending: bool,
+    /// Harnesses the thread ran on before its current one, oldest first, each
+    /// named once (ADR-112). A row shows them after a provider switch.
+    pub previous_harnesses: Vec<HarnessKind>,
+    /// The thread this one is a side chat of, when it is one (ADR-112).
+    ///
+    /// Kept apart from `parent_thread_id`, which names a delegating parent: a
+    /// side chat is not a subagent, so stopping or settling its parent leaves
+    /// it alone, and the subagent tree never lists it.
+    pub side_chat_of: Option<ThreadId>,
     /// What restarts of rein left on this thread (ADR-117): the turn one cut
     /// short, the newest continuation rein started, and the thread's own
     /// opt-out from continuing on its own.
@@ -402,6 +411,8 @@ impl ThreadMeta {
             switch_generation: 0,
             chat: false,
             start_id: None,
+            previous_harnesses: Vec::new(),
+            side_chat_of: None,
             restart: RestartRecord::default(),
         }
     }
@@ -1658,7 +1669,9 @@ impl SqliteJournal {
                 effort_named   INTEGER,
                 restart_json   TEXT,
                 queued_json    TEXT NOT NULL DEFAULT '[]',
-                claimed_json   TEXT NOT NULL DEFAULT '[]'
+                claimed_json   TEXT NOT NULL DEFAULT '[]',
+                previous_harnesses_json TEXT NOT NULL DEFAULT '[]',
+                side_chat_of   TEXT
             )",
         )
         .execute(&self.pool)
@@ -1696,6 +1709,8 @@ impl SqliteJournal {
                 ("claimed_json", "TEXT NOT NULL DEFAULT '[]'"),
                 ("reported_model", "TEXT"),
                 ("effort_named", "INTEGER"),
+                ("previous_harnesses_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("side_chat_of", "TEXT"),
                 ("restart_json", "TEXT"),
             ],
         )
@@ -2342,6 +2357,7 @@ async fn upsert_thread_on(
     let forked_json = serde_json::to_string(&meta.forked_from)?;
     let advertised_models_json = serde_json::to_string(&meta.advertised_models)?;
     let model_fast_json = serde_json::to_string(&meta.model_fast)?;
+    let previous_harnesses_json = serde_json::to_string(&meta.previous_harnesses)?;
     let context_json = meta
         .context
         .as_ref()
@@ -2353,8 +2369,8 @@ async fn upsert_thread_on(
         .transpose()?;
     sqlx::query(
         "INSERT INTO daemon_threads
-            (thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, provider_turns_json, forked_json, handoff_pending, switch_generation, chat, start_id, context_json, reported_model, effort_named, restart_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, provider_turns_json, forked_json, handoff_pending, switch_generation, chat, start_id, context_json, reported_model, effort_named, previous_harnesses_json, side_chat_of, restart_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(thread_id) DO UPDATE SET
             host = excluded.host,
             harness = excluded.harness,
@@ -2389,6 +2405,8 @@ async fn upsert_thread_on(
             context_json = excluded.context_json,
             reported_model = excluded.reported_model,
             effort_named = excluded.effort_named,
+            previous_harnesses_json = excluded.previous_harnesses_json,
+            side_chat_of = excluded.side_chat_of,
             restart_json = excluded.restart_json",
     )
     .bind(meta.thread_id.as_str())
@@ -2426,6 +2444,8 @@ async fn upsert_thread_on(
     .bind(context_json)
     .bind(meta.reported_model.as_deref())
     .bind(meta.effort_named.map(i64::from))
+    .bind(previous_harnesses_json)
+    .bind(meta.side_chat_of.as_ref().map(ThreadId::as_str))
     .bind(restart_json)
     .execute(&mut *conn)
     .await?;
@@ -2597,7 +2617,7 @@ impl Journal for SqliteJournal {
 
     async fn list_threads(&self) -> Result<Vec<ThreadMeta>, JournalError> {
         let rows = sqlx::query(
-            "SELECT thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, provider_turns_json, forked_json, handoff_pending, switch_generation, chat, start_id, context_json, reported_model, effort_named, restart_json
+            "SELECT thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, provider_turns_json, forked_json, handoff_pending, switch_generation, chat, start_id, context_json, reported_model, effort_named, previous_harnesses_json, side_chat_of, restart_json
              FROM daemon_threads ORDER BY created_at ASC",
         )
         .fetch_all(&self.pool)
@@ -2696,6 +2716,16 @@ impl Journal for SqliteJournal {
                 switch_generation: row.try_get::<i64, _>("switch_generation").unwrap_or(0) as u64,
                 chat: row.try_get::<i64, _>("chat").unwrap_or(0) != 0,
                 start_id: row.try_get::<Option<String>, _>("start_id").unwrap_or(None),
+                previous_harnesses: row
+                    .try_get::<Option<String>, _>("previous_harnesses_json")
+                    .ok()
+                    .flatten()
+                    .and_then(|json| serde_json::from_str(&json).ok())
+                    .unwrap_or_default(),
+                side_chat_of: row
+                    .try_get::<Option<String>, _>("side_chat_of")
+                    .unwrap_or(None)
+                    .map(ThreadId::new),
                 restart: row
                     .try_get::<Option<String>, _>("restart_json")
                     .ok()
@@ -4780,6 +4810,8 @@ mod tests {
             switch_generation: 0,
             chat: false,
             start_id: None,
+            previous_harnesses: Vec::new(),
+            side_chat_of: None,
             restart: Default::default(),
         }
     }
@@ -4833,6 +4865,10 @@ mod tests {
             chat: false,
             start_id: None,
             waits: Vec::new(),
+            title_generating: false,
+            previous_harnesses: Vec::new(),
+            side_chat_of: None,
+            pull_request: None,
             restart_interrupted: None,
             continue_after_restart: true,
         }

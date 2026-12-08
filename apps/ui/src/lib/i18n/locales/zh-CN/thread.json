@@ -117,7 +117,9 @@
       "armedIn": "自动恢复已开启，将在 {{time}}后恢复。",
       "off": "自动恢复已关闭。请手动恢复。",
       "offAfter": "自动恢复已关闭。请在 {{time}}后手动恢复。"
-    }
+    },
+    "moved": "已从 {{from}} 移动到 {{to}}",
+    "movedDetail": "文件保留在 {{from}}。此后的轮次在 {{to}} 中运行。"
   },
   "rewind": {
     "notLoaded": "对话尚未加载。",
@@ -242,6 +244,7 @@
     "needsYou": "需要你处理",
     "close": "关闭面板",
     "resize": "调整面板大小",
+    "sideChat": "旁聊",
     "maximize": "最大化面板",
     "restore": "还原面板"
   },
@@ -422,6 +425,35 @@
     "wakeup": "{{time}} 唤醒",
     "more": "{{what}} +{{count, number}}",
     "title": "正在等待：{{what}}"
+  },
+  "toolCallModes": {
+    "all": "全部显示",
+    "allHint": "显示所有工具调用，每段连续调用折叠为一行，展开即可查看。",
+    "hideSuccessful": "隐藏成功的调用",
+    "hideSuccessfulHint": "调用运行时显示，只有失败或被拒绝的调用会保留。",
+    "hideAll": "全部隐藏",
+    "hideAllHint": "只显示智能体说的话。实时状态行仍会显示正在运行的工具。",
+    "zen": "禅模式",
+    "zenHint": "只显示你的提示和本轮结束后智能体的最终回复。审批和错误仍会显示。",
+    "label": "此会话中的工具调用",
+    "followDevice": "使用设备设置（{{mode}}）"
+  },
+  "sideChat": {
+    "pick": "旁聊",
+    "newQuestion": "新的旁支问题",
+    "none": "还没有旁聊",
+    "openAsThread": "作为会话打开",
+    "new": "新建",
+    "unsupported": "请在此会话所在的电脑上更新 rein，以便提出旁支问题。",
+    "notInSideChat": "侧边对话里不能再开侧边对话。请在这里直接回复，或回到原对话中提问。",
+    "noFinishedTurn": "旁聊需要从已完成的一轮开始。请在第一次回复完成后再提问。",
+    "lead": "就此会话提问而不改动它。旁聊能看到目前的对话，并使用同一个智能体运行；原会话会继续工作。",
+    "ask": "提问",
+    "askTitle": "提一个旁支问题",
+    "placeholder": "你想了解什么？",
+    "addToChat": "添加到对话",
+    "followUp": "在旁聊中回复",
+    "send": "发送"
   },
   "restart": {
     "cutShort": "这一轮运行时 rein 重启了。",

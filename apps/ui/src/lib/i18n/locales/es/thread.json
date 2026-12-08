@@ -117,7 +117,9 @@
       "armedIn": "La reanudación automática está activada; se reanuda en {{time}}.",
       "off": "La reanudación automática está desactivada. Reanuda a mano.",
       "offAfter": "La reanudación automática está desactivada. Reanuda a mano dentro de {{time}}."
-    }
+    },
+    "moved": "Movido de {{from}} a {{to}}",
+    "movedDetail": "Los archivos se quedaron en {{from}}. Los turnos desde aquí se ejecutan en {{to}}."
   },
   "rewind": {
     "notLoaded": "El hilo aún no se ha cargado.",
@@ -250,6 +252,7 @@
     "needsYou": "te necesita",
     "close": "Cerrar panel",
     "resize": "Cambiar el tamaño del panel",
+    "sideChat": "Chat lateral",
     "maximize": "Maximizar el panel",
     "restore": "Restaurar el panel"
   },
@@ -454,6 +457,35 @@
     "wakeup": "despierta a las {{time}}",
     "more": "{{what}} +{{count, number}}",
     "title": "Esperando: {{what}}"
+  },
+  "toolCallModes": {
+    "all": "Mostrar todo",
+    "allHint": "Todas las llamadas a herramientas, plegadas en una línea por serie. Abre una serie para verlas.",
+    "hideSuccessful": "Ocultar las correctas",
+    "hideSuccessfulHint": "Una llamada se muestra mientras se ejecuta y solo se queda si falla o se deniega.",
+    "hideAll": "Ocultar todo",
+    "hideAllHint": "Solo se muestra lo que dice el agente. La línea en vivo sigue indicando la herramienta en marcha.",
+    "zen": "Zen",
+    "zenHint": "Solo tu mensaje y la respuesta final del agente cuando termina el turno. Las aprobaciones y los errores se siguen mostrando.",
+    "label": "Llamadas a herramientas en este hilo",
+    "followDevice": "Usar el ajuste del dispositivo ({{mode}})"
+  },
+  "sideChat": {
+    "pick": "Chat lateral",
+    "newQuestion": "Nueva pregunta aparte",
+    "none": "Aún no hay chats laterales",
+    "openAsThread": "Abrir como hilo",
+    "new": "Nuevo",
+    "unsupported": "Actualiza rein en el equipo de este hilo para hacer preguntas aparte.",
+    "notInSideChat": "Un chat lateral no puede abrir otro. Pregúntalo aquí como respuesta o en el hilo.",
+    "noFinishedTurn": "Un chat lateral parte de un turno terminado. Pregunta cuando termine la primera respuesta.",
+    "lead": "Pregunta sobre este hilo sin añadirle nada. El chat lateral ve la conversación hasta ahora y usa el mismo agente; el hilo sigue trabajando.",
+    "ask": "Preguntar",
+    "askTitle": "Hacer una pregunta aparte",
+    "placeholder": "¿Qué quieres saber?",
+    "addToChat": "Añadir al chat",
+    "followUp": "Responder en el chat lateral",
+    "send": "Enviar"
   },
   "restart": {
     "cutShort": "rein se reinició mientras este turno estaba en ejecución.",

@@ -73,6 +73,10 @@ only fail after the switch, so it is not listed.
    it and its countdown leaves the sidebar and the phone inbox. An armed
    auto-resume still refuses the switch, because it owns a prompt.
 
+The thread's sidebar row keeps the providers it used before as a small stack behind its harness
+logo ([thread-extras.md](thread-extras.md#thread-rows)). Moving a thread to another project uses the
+same fresh-session handoff ([thread-extras.md](thread-extras.md#move-to-project)).
+
 ## Settings that carry over
 
 The permission mode, reasoning effort and fast tier follow the thread when the

@@ -14,10 +14,14 @@ import { useApp } from "@/lib/store/appStore";
 
 export const TAB_TITLE = "rein";
 
-/** Threads that want the person: unread and not snoozed. */
+/**
+ * Threads that want the person: unread and not snoozed. A side chat has no
+ * row to clear it from, so it never counts; its parent's panel shows it.
+ */
 export function unreadCount(threads: Iterable<ThreadSummary>, now: number): number {
   let count = 0;
   for (const thread of threads) {
+    if (thread.side_chat_of != null) continue;
     if (isUnread(thread) && !isSnoozed(thread, now)) count += 1;
   }
   return count;

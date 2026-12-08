@@ -276,6 +276,13 @@ self_update?: SelfUpdate,
  */
 connect_sign_in?: boolean, 
 /**
+ * Whether the daemon answers `RegenerateThreadTitle`,
+ * `MoveThreadToProject`, `TurnChatIntoProject` and `StartSideChat`
+ * (ADR-112). An older daemon omits it (`false`), so a client hides
+ * those actions instead of sending a request it cannot parse.
+ */
+thread_extras?: boolean, 
+/**
  * Whether turns running when this daemon restarts continue
  * afterwards (ADR-117): the machine's **Continue threads after
  * restarts** setting. Present only from a daemon that keeps such
@@ -1171,6 +1178,10 @@ task_id: ScheduleTaskId,
 path: string | null, } | { "type": "thread_renamed", 
 /**
  * The thread with its new title.
+ */
+summary: ThreadSummary, } | { "type": "thread_moved", 
+/**
+ * The thread in its new place.
  */
 summary: ThreadSummary, } | { "type": "guest_sharing", 
 /**

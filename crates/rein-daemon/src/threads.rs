@@ -406,6 +406,10 @@ impl Drop for WorktreeRollback {
     }
 }
 
+mod extras;
+pub use extras::MAX_SIDE_QUESTION_CHARS;
+pub(crate) use extras::same_folder;
+
 /// Test-only: makes the workspace conversion fail for a chosen workspace, so a
 /// test can exercise a checkout whose path cannot be carried as UTF-8 without
 /// needing a real non-UTF-8 folder.
@@ -985,6 +989,11 @@ struct Inner {
     /// "may have been delivered" row: the write is still ours to resolve, and
     /// the text would then appear both delivered and uncertain.
     in_flight_claims: std::sync::Mutex<HashSet<QueuedMessageId>>,
+    /// Side chats a side question was just placed in and is still being sent
+    /// to (ADR-112). Marked under the parent's switch gate, so a second,
+    /// identical ask cannot take the same "unasked" side chat and send the
+    /// question twice; cleared once the send succeeds or fails.
+    side_chats_asking: std::sync::Mutex<HashSet<ThreadId>>,
     /// A shortened native-copy deadline for tests.
     #[cfg(test)]
     fork_copy_timeout_override: std::sync::Mutex<Option<Duration>>,
@@ -1001,6 +1010,14 @@ struct Inner {
     /// Pauses a fork between appending its copy and publishing its summary.
     #[cfg(test)]
     fork_publish_pause: std::sync::Mutex<Option<Arc<ForkPublishPause>>>,
+    /// Pauses a move between reading the thread's family and closing its
+    /// gates (ADR-112).
+    #[cfg(test)]
+    move_family_pause: std::sync::Mutex<Option<Arc<ForkPublishPause>>>,
+    /// Pauses a side question after its side chat is chosen and the
+    /// parent's gate released, before the question is sent (ADR-112).
+    #[cfg(test)]
+    side_chat_send_pause: std::sync::Mutex<Option<Arc<ForkPublishPause>>>,
     /// Pauses the auto-settle sweep after a thread passed the cheap check and
     /// before the decision made under its record lock.
     #[cfg(test)]
@@ -1618,6 +1635,14 @@ struct ThreadRecord {
     /// background work, the tasks the agent marked, and the waits last
     /// worked out for the summary.
     waits: crate::thread_waits::ThreadWaits,
+    /// The title model is writing a new title now (ADR-112). Memory only.
+    title_generating: bool,
+    /// Bumped by every manual rename, so a regenerated title that finishes
+    /// after one can tell it lost the race and is dropped.
+    rename_epoch: u64,
+    /// The newest linked pull request and its last read state (ADR-112).
+    /// Memory only: refreshed by every forge read of the link.
+    pull_request: Option<Box<rein_protocol::ThreadPullRequestBrief>>,
 }
 
 struct ActiveTurn {
@@ -3569,16 +3594,22 @@ impl ThreadRecord {
             active_turn_id: self.active.as_ref().map(|active| active.turn_id.clone()),
             steer: rein_harness::capabilities(self.meta.harness).steer,
             waits: self.waits.current().to_vec(),
+            title_generating: self.title_generating,
+            previous_harnesses: self.meta.previous_harnesses.clone(),
+            side_chat_of: self.meta.side_chat_of.clone(),
+            pull_request: self.pull_request.clone(),
             restart_interrupted: self
                 .meta
                 .restart
                 .interrupted
                 .as_ref()
                 .filter(|_| self.active.is_none())
-                .map(|mark| rein_protocol::RestartInterruption {
-                    turn_id: mark.turn_id.clone(),
-                    at: mark.at,
-                    native_resume: self.resumes_natively(),
+                .map(|mark| {
+                    Box::new(rein_protocol::RestartInterruption {
+                        turn_id: mark.turn_id.clone(),
+                        at: mark.at,
+                        native_resume: self.resumes_natively(),
+                    })
                 }),
             continue_after_restart: !self.meta.restart.opt_out,
         }
@@ -5057,6 +5088,7 @@ impl ThreadManager {
             fork_copies: Mutex::new(HashMap::new()),
             fork_copies_open: AtomicUsize::new(0),
             in_flight_claims: std::sync::Mutex::new(HashSet::new()),
+            side_chats_asking: std::sync::Mutex::new(HashSet::new()),
             #[cfg(test)]
             fork_copy_waiting: tokio::sync::Notify::new(),
             #[cfg(test)]
@@ -5069,6 +5101,10 @@ impl ThreadManager {
             controls_waiters: AtomicUsize::new(0),
             #[cfg(test)]
             fork_publish_pause: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            move_family_pause: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            side_chat_send_pause: std::sync::Mutex::new(None),
             #[cfg(test)]
             sweep_pause: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -6336,6 +6372,8 @@ impl ThreadManager {
             switch_generation: 0,
             chat: request.chat,
             start_id: request.start_id.clone(),
+            previous_harnesses: Vec::new(),
+            side_chat_of: None,
             restart: Default::default(),
         };
         meta.worktree_identity =
@@ -6390,6 +6428,9 @@ impl ThreadManager {
             restored_parked: false,
             closed: false,
             waits: crate::thread_waits::ThreadWaits::default(),
+            title_generating: false,
+            rename_epoch: 0,
+            pull_request: None,
         };
         let dispatch = record.begin_turn_for_work(
             now,
@@ -6569,6 +6610,8 @@ impl ThreadManager {
             switch_generation: 0,
             chat: false,
             start_id: None,
+            previous_harnesses: Vec::new(),
+            side_chat_of: None,
             restart: Default::default(),
         };
         let mut state = ThreadState::new(created_at);
@@ -6662,6 +6705,9 @@ impl ThreadManager {
             closed: false,
             switch_lock: Arc::new(Mutex::new(())),
             waits: crate::thread_waits::ThreadWaits::default(),
+            title_generating: false,
+            rename_epoch: 0,
+            pull_request: None,
         };
         let summary = record.summary(&self.inner.options.settings, now);
         wire.push(Event::ThreadUpserted(summary));
@@ -6713,6 +6759,18 @@ impl ThreadManager {
         &self,
         thread_id: &ThreadId,
         turn_id: &TurnId,
+    ) -> Result<ForkedThread, ManagerError> {
+        self.fork_thread_as(thread_id, turn_id, None).await
+    }
+
+    /// [`Self::fork_thread`], as a side chat titled `side_title` when given
+    /// (ADR-112): the copy is nested under its source instead of being listed
+    /// as a thread of its own.
+    async fn fork_thread_as(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        side_title: Option<String>,
     ) -> Result<ForkedThread, ManagerError> {
         let source = self.inner.handle(thread_id).await?;
         let (meta, active_turn) = {
@@ -6880,7 +6938,9 @@ impl ThreadManager {
             host: meta.host.clone(),
             harness: meta.harness,
             agent_id: meta.agent_id.clone(),
-            title: format!("{} (fork)", meta.title),
+            title: side_title
+                .clone()
+                .unwrap_or_else(|| format!("{} (fork)", meta.title)),
             title_source: TitleSource::Prompt,
             workspace_path: meta.workspace_path.clone(),
             model: meta.model.clone(),
@@ -6935,6 +6995,8 @@ impl ThreadManager {
             // A fork runs in its source's folder, so a chat's fork is a chat too.
             chat: meta.chat,
             start_id: None,
+            previous_harnesses: meta.previous_harnesses.clone(),
+            side_chat_of: side_title.is_some().then(|| meta.thread_id.clone()),
             restart: Default::default(),
         };
         let mut state = ThreadState::new(created_at);
@@ -7194,6 +7256,9 @@ impl ThreadManager {
             restored_parked: false,
             closed: false,
             waits: crate::thread_waits::ThreadWaits::default(),
+            title_generating: false,
+            rename_epoch: 0,
+            pull_request: None,
         };
         let summary = record.summary(&self.inner.options.settings, self.now());
         // The tick snapshots handles without the emit lock, so a handle that is
@@ -7289,6 +7354,8 @@ impl ThreadManager {
         let mut record = handle.lock().await;
         record.meta.title = title.to_owned();
         record.meta.title_source = TitleSource::Renamed;
+        // A regenerated title still being written lost to this name.
+        record.rename_epoch = record.rename_epoch.wrapping_add(1);
         let (summary, _) = self.inner.emit(&mut record, Vec::new(), Vec::new()).await?;
         Ok(summary)
     }
@@ -11035,6 +11102,11 @@ impl ThreadManager {
             // that refuses the write leaves the thread on its old harness with
             // its session intact instead of half-switched in memory.
             let previous = record.clone_for_switch();
+            record.meta.previous_harnesses = crate::provider_switch::previous_harnesses_after(
+                &record.meta.previous_harnesses,
+                from,
+                plan.harness,
+            );
             record.meta.harness = plan.harness;
             record.meta.agent_id = plan.agent_id.clone();
             record.meta.model = plan.model.clone();
@@ -12012,7 +12084,10 @@ impl ThreadManager {
             if snoozed && !filter.include_snoozed {
                 continue;
             }
-            if !filter.include_children && summary.parent_thread_id.is_some() {
+            if !filter.include_children
+                && (summary.parent_thread_id.is_some()
+                    || (summary.side_chat_of.is_some() && !filter.include_side_chats))
+            {
                 continue;
             }
             if !filter.tabs.is_empty() && !filter.tabs.contains(&summary.tab) {
@@ -13897,6 +13972,9 @@ impl Inner {
                 restored_parked: false,
                 closed: false,
                 waits: crate::thread_waits::ThreadWaits::default(),
+                title_generating: false,
+                rename_epoch: 0,
+                pull_request: None,
             };
 
             // A claim written before a steer outlived the daemon. One the
@@ -21205,6 +21283,7 @@ fn expand_home(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    mod extras;
     mod lifecycle;
     mod restart_resume;
 
@@ -27248,6 +27327,7 @@ mod tests {
         release: Option<Arc<tokio::sync::Notify>>,
         enabled: bool,
         calls: Option<Arc<std::sync::atomic::AtomicUsize>>,
+        panics: bool,
     }
 
     impl TestTitles {
@@ -27258,6 +27338,7 @@ mod tests {
                 release: None,
                 enabled: true,
                 calls: None,
+                panics: false,
             }
         }
 
@@ -27268,6 +27349,7 @@ mod tests {
                 release: None,
                 enabled: true,
                 calls: None,
+                panics: false,
             }
         }
 
@@ -27281,9 +27363,18 @@ mod tests {
                     release: None,
                     enabled: false,
                     calls: Some(Arc::clone(&calls)),
+                    panics: false,
                 },
                 calls,
             )
+        }
+
+        /// A backend that panics mid-answer.
+        fn panicking() -> Self {
+            Self {
+                panics: true,
+                ..Self::fixed("never written")
+            }
         }
 
         fn gated(title: &str) -> (Self, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
@@ -27296,6 +27387,7 @@ mod tests {
                     release: Some(Arc::clone(&release)),
                     enabled: true,
                     calls: None,
+                    panics: false,
                 },
                 started,
                 release,
@@ -27324,6 +27416,7 @@ mod tests {
             if let Some(release) = &self.release {
                 release.notified().await;
             }
+            assert!(!self.panics, "the title backend panicked");
             self.result.clone()
         }
     }

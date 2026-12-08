@@ -170,7 +170,24 @@
     "pinned": "ピン留め",
     "settleTitle": "{{title}} を整理",
     "unsettleTitle": "{{title}} の整理を解除",
-    "wakeTitle": "{{title}} のスヌーズを解除"
+    "wakeTitle": "{{title}} のスヌーズを解除",
+    "pr": {
+      "label": "{{repo}} のプルリクエスト #{{number}}",
+      "state": {
+        "open": "オープン",
+        "draft": "下書き",
+        "merged": "マージ済み",
+        "closed": "クローズ"
+      },
+      "checks": {
+        "passing": "チェック成功",
+        "failing": "チェック失敗",
+        "pending": "チェック実行中"
+      },
+      "short": "#{{number}}",
+      "joined": "{{first}} · {{rest}}"
+    },
+    "harnessHistory": "{{harness}}（以前は {{earlier}}）"
   },
   "phoneNav": {
     "label": "メイン",
@@ -200,6 +217,10 @@
     "moveUp": "上へ移動",
     "moveDown": "下へ移動",
     "arrange": "スレッドを並べ替え…",
+    "regenerateTitle": "タイトルを再生成",
+    "sideChat": "サイドで質問する…",
+    "moveToProject": "プロジェクトへ移動…",
+    "turnIntoProject": "プロジェクトにする",
     "continueAfterRestart": "再起動後に続行"
   },
   "snooze": {
@@ -279,5 +300,23 @@
     "reconnectingUnnamed": "コンピューターに再接続中",
     "unreachable": "{{name}} に接続できません",
     "unreachableUnnamed": "コンピューターに接続できません"
+  },
+  "extras": {
+    "regenerateFailed": "新しいタイトルを作成できませんでした",
+    "moved": "{{project}} に移動しました",
+    "movedNotice": "次のターンはそこで実行され、これまでの会話を引き継いだ新しいセッションで始まります。ファイルは元の場所に残っています。",
+    "moveFailed": "スレッドを移動できませんでした",
+    "turnedIntoProject": "チャットのフォルダーがプロジェクトになりました",
+    "turnIntoProjectFailed": "チャットをプロジェクトにできませんでした",
+    "sideChatFailed": "サイドチャットを開始できませんでした",
+    "undo": "元に戻す",
+    "moveTitle": "プロジェクトへ移動",
+    "moveDescription": "会話はこのコンピューター上の別のプロジェクトに移動し、次のターンはそのプロジェクトのフォルダーで実行されます。",
+    "noOtherProjects": "このコンピューターにはほかのプロジェクトがまだありません。先にサイドバーから追加してください。",
+    "moveTo": "プロジェクト",
+    "pickProject": "プロジェクトを選択",
+    "moveNote": "スレッドが作成したワークツリーを含め、ファイルはそのまま残ります。次のターンは、これまでの会話を引き継いだ新しいセッションでそこから始まります。",
+    "moveChatNote": "チャットのフォルダーはそのまま残ります。そのフォルダーでプロジェクトとして続けるには、「プロジェクトにする」を選んでください。",
+    "move": "移動"
   }
 }

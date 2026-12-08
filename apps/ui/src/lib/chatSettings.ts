@@ -10,7 +10,6 @@ export type FollowUpBehavior = "queue" | "steer";
 
 const FOLLOW_UP_KEY = "rein.chat.followUp";
 const MULTILINE_KEY = "rein.chat.multilineEnter";
-const TOOL_CALLS_KEY = "rein.chat.showToolCalls";
 
 function readFollowUp(): FollowUpBehavior {
   try {
@@ -28,17 +27,8 @@ function readMultiline(): boolean {
   }
 }
 
-function readShowToolCalls(): boolean {
-  try {
-    return window.localStorage.getItem(TOOL_CALLS_KEY) !== "false";
-  } catch {
-    return true;
-  }
-}
-
 let followUp: FollowUpBehavior = typeof window === "undefined" ? "queue" : readFollowUp();
 let multiline: boolean = typeof window === "undefined" ? false : readMultiline();
-let showToolCalls: boolean = typeof window === "undefined" ? true : readShowToolCalls();
 const listeners = new Set<() => void>();
 
 function notify(): void {
@@ -92,36 +82,5 @@ export function useMultilineEnter(): boolean {
     },
     () => multiline,
     () => false,
-  );
-}
-
-/**
- * Whether a turn shows the tools its agent called.
- *
- * Off leaves only what the agent said: the live line still names the tool
- * that is running, and a turn's changes card still lists the files it touched.
- */
-export function showsToolCalls(): boolean {
-  return showToolCalls;
-}
-
-export function setShowToolCalls(next: boolean): void {
-  showToolCalls = next;
-  try {
-    window.localStorage.setItem(TOOL_CALLS_KEY, String(next));
-  } catch {
-    // Non-fatal.
-  }
-  notify();
-}
-
-export function useShowToolCalls(): boolean {
-  return useSyncExternalStore(
-    (listener) => {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
-    () => showToolCalls,
-    () => true,
   );
 }

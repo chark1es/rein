@@ -180,7 +180,24 @@
     "pinned": "Fijado",
     "settleTitle": "Resolver {{title}}",
     "unsettleTitle": "Reabrir {{title}}",
-    "wakeTitle": "Reactivar {{title}}"
+    "wakeTitle": "Reactivar {{title}}",
+    "pr": {
+      "label": "Pull request #{{number}} en {{repo}}",
+      "state": {
+        "open": "Abierto",
+        "draft": "Borrador",
+        "merged": "Fusionado",
+        "closed": "Cerrado"
+      },
+      "checks": {
+        "passing": "Comprobaciones superadas",
+        "failing": "Comprobaciones fallidas",
+        "pending": "Comprobaciones en curso"
+      },
+      "short": "#{{number}}",
+      "joined": "{{first}} · {{rest}}"
+    },
+    "harnessHistory": "{{harness}}, antes {{earlier}}"
   },
   "phoneNav": {
     "label": "Principal",
@@ -212,6 +229,10 @@
     "moveUp": "Subir",
     "moveDown": "Bajar",
     "arrange": "Ordenar hilos…",
+    "regenerateTitle": "Regenerar título",
+    "sideChat": "Hacer una pregunta aparte…",
+    "moveToProject": "Mover a proyecto…",
+    "turnIntoProject": "Convertir en proyecto",
     "continueAfterRestart": "Continuar tras reinicios"
   },
   "snooze": {
@@ -297,5 +318,23 @@
     "reconnectingUnnamed": "Reconectando con tu ordenador",
     "unreachable": "No se puede acceder a {{name}}",
     "unreachableUnnamed": "No se puede acceder a tu ordenador"
+  },
+  "extras": {
+    "regenerateFailed": "No se pudo escribir un título nuevo",
+    "moved": "Movido a {{project}}",
+    "movedNotice": "El siguiente turno se ejecuta allí y abre una sesión nueva con la conversación hasta ahora. Los archivos se quedaron donde estaban.",
+    "moveFailed": "No se pudo mover el hilo",
+    "turnedIntoProject": "La carpeta del chat ahora es un proyecto",
+    "turnIntoProjectFailed": "No se pudo convertir el chat en proyecto",
+    "sideChatFailed": "No se pudo abrir el chat lateral",
+    "undo": "Deshacer",
+    "moveTitle": "Mover a proyecto",
+    "moveDescription": "La conversación pasa a otro proyecto de este equipo. Su siguiente turno se ejecuta en la carpeta de ese proyecto.",
+    "noOtherProjects": "Este equipo aún no tiene otro proyecto. Añade uno desde la barra lateral.",
+    "moveTo": "Proyecto",
+    "pickProject": "Elige un proyecto",
+    "moveNote": "Los archivos se quedan donde están, incluido un worktree que creó el hilo. El siguiente turno abre allí una sesión nueva con la conversación hasta ahora.",
+    "moveChatNote": "La carpeta del chat se queda donde está. Para seguir trabajando en ella como proyecto, elige Convertir en proyecto.",
+    "move": "Mover"
   }
 }

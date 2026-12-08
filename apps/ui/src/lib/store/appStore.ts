@@ -93,7 +93,7 @@ import { forgetStreamPlaces } from "./streamPlaces";
 export type Theme = "light" | "dark" | "system";
 
 export type UiView = "thread" | "ide";
-export type PanelTab = "changes" | "files" | "subagents" | "preview";
+export type PanelTab = "changes" | "files" | "subagents" | "preview" | "side-chat";
 
 export type ThreadFilterState = {
   host: HostId | null;
@@ -900,6 +900,44 @@ export const MAIN_MIN_WIDTH = 560;
 export function panelFits(layout: LayoutState, viewportWidth: number): boolean {
   const sidebar = layout.sidebarOpen ? layout.sidebarWidth : 0;
   return viewportWidth - sidebar - layout.panelWidth >= MAIN_MIN_WIDTH;
+}
+
+/** What decides whether the shell puts the right panel on screen. */
+export interface PanelScreen {
+  route: Route;
+  layout: LayoutState;
+  /** The new-thread draft has the main view. */
+  drafting: boolean;
+  panelMaximized: boolean;
+  /** The shell has a thread to hang the panel on. */
+  hasThread: boolean;
+  phone: boolean;
+  viewportWidth: number;
+}
+
+/**
+ * Where AppShell puts the right panel: `"beside"` main, `"maximized"` in
+ * place of it, or `null` when it renders none (a phone, a draft, no thread,
+ * or no room beside a 560 px main). The shell and anything that asks "is the
+ * panel on screen?" (a side chat's notifications) share this one predicate,
+ * so they can't drift.
+ */
+export function panelPlacement(screen: PanelScreen): "beside" | "maximized" | null {
+  const { route, layout } = screen;
+  if (screen.phone || screen.drafting || !layout.panelOpen || !screen.hasThread) return null;
+  const ide = layout.view === "ide" && (route.kind === "thread" || route.kind === "ide");
+  if (route.kind !== "thread" && !ide) return null;
+  if (screen.panelMaximized) return "maximized";
+  return panelFits(layout, screen.viewportWidth) ? "beside" : null;
+}
+
+/**
+ * Whether a request for the panel (which closes the sidebar to make room,
+ * `claimPanelRoom`) would get it on screen at this width.
+ */
+export function panelCanOpen(state: Pick<AppState, "ui">, viewportWidth: number): boolean {
+  if (state.ui.panelMaximized) return true;
+  return panelFits({ ...state.ui.layout, sidebarOpen: false }, viewportWidth);
 }
 
 /**
@@ -1932,6 +1970,10 @@ export async function loadThreads(): Promise<void> {
         search: null,
         include_snoozed: true,
         include_children: false,
+        // Side chats stay in the store so their panel and a link to one still
+        // work after a reload; the sidebar's partition leaves them out of the
+        // rows (ADR-112). An older daemon ignores the field and has none.
+        include_side_chats: true,
       },
     });
     if (response.type !== "threads") return;

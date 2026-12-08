@@ -23,6 +23,7 @@ import { SidebarReveal } from "@/components/shell/Sidebar";
 import { RenameThreadDialog } from "@/components/thread/RenameThreadDialog";
 import { useThreadProject } from "@/components/thread/ThreadContextBar";
 import { ThreadForkLine } from "@/components/thread/ThreadForkLine";
+import { ToolCallModeMenu } from "@/components/thread/ToolCallModeMenu";
 import {
   Menu,
   MenuContent,
@@ -223,6 +224,7 @@ export function ThreadHeader({
             </MenuItem>
           )}
         </MenuGroup>
+        <ToolCallModeMenu threadId={summary.thread_id} />
         <MenuSeparator />
         <MenuItem
           icon={<LinkIcon />}

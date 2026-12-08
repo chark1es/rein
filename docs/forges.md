@@ -618,6 +618,12 @@ never part of the link: `ListThreadPullRequests` reads each linked PR from the
 forge and returns it with the link, and a failed read is returned as an `error`
 with no summary rather than as stale state.
 
+A sidebar row shows the thread's newest link with what the daemon's latest read of it said
+(ADR-112): every read above (linking, listing, a watch poll, the auto-settle check) passes the state
+and checks to the thread's row, which is republished only when they change. It is labelled as the
+last read, never as live; after a restart the chip appears with the next read
+([thread-extras.md](thread-extras.md#thread-rows)).
+
 The one exception is how a PR **ended**, which auto-settle needs (ADR-056).
 The link row keeps `state`, `merged_at`, `closed_at` and `checked_at`, set only
 when a read found the PR merged or closed and cleared when a read finds it
