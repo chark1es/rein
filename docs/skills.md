@@ -52,11 +52,18 @@ leave room for an instructions-file fallback later, but none is needed today.
 
 ## Skills in the composer
 
-The composer's `/` menu lists the skills each harness would load for the thread's folder, from the
-same folders as the table above (and, for Claude Code, the project's `.claude/skills`), next to the
-harness's own commands ([ADR-111](decisions.md#adr-111-one-composer-with-the-harnesss-commands-references-and-a-prompt-stash)).
-Choosing one inserts the harness's own way to ask for it: `/name` for Claude Code, `$name` for
-Codex. A skill rein installs shows up there once its managed copy is in place, like any other.
+The composer's `/` menu lists skills for two harnesses, next to their own commands
+([ADR-111](decisions.md#adr-111-one-composer-with-the-harnesss-commands-references-and-a-prompt-stash)):
+
+- **Claude Code**: skills from its user folder above and the project's `.claude/skills`, inserted as
+  `/name`.
+- **Codex**: skills from its user folder above and the project's `.agents/skills`, inserted as
+  `$name`.
+
+OpenCode and Antigravity list none in the menu, though they still load the skills rein installs
+for them. An ACP agent lists only what its session advertises, which may include skills if the
+agent chooses to. A skill rein installs shows up in the menu once its managed copy is in place,
+like any other.
 
 ## Installing and ownership
 

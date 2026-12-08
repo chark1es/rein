@@ -35,6 +35,10 @@ const MAX_DESCRIPTION_CHARS: usize = 240;
 
 /// The commands Claude Code's `initialize` reply lists.
 ///
+/// The SDK control reply nests them as `response.response.commands`, each with
+/// `name`, `description` and an optional `menuDescription`; a real CLI's reply
+/// was checked against this shape in the ADR-111 review.
+///
 /// Internal entries (named with a leading `__`) are left out. The short
 /// `menuDescription` is preferred to the long description when there is one.
 pub fn parse_claude_commands(reply: &Value) -> Vec<HarnessCommand> {
