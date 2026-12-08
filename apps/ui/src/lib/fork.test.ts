@@ -131,4 +131,23 @@ describe("latestForkableTurn", () => {
     const daemonC = turn({ id: "turn_c" });
     expect(latestForkableTurn([settledA, cueB, cueC, daemonB, daemonC])).toBe("turn_c");
   });
+
+  it("skips a move or provider-switch divider to the real turn before it", () => {
+    const settled = turn({ id: "turn_1" });
+    const moved = turn({
+      id: "moved:/work/api:2026-01-01T00:01:00Z",
+      divider: true,
+      items: [{ kind: "thread_moved", itemId: "moved", from: "/work/app", to: "/work/api" }],
+    });
+    const switched = turn({
+      id: "switch:claude_code:codex:2026-01-01T00:02:00Z",
+      divider: true,
+      items: [{ kind: "harness_switch", itemId: "switch", from: "claude_code", to: "codex" }],
+    });
+    expect(forkableTurn(moved, [settled, moved])).toBeNull();
+    expect(forkableTurn(switched, [settled, switched])).toBeNull();
+    expect(latestForkableTurn([settled, moved])).toBe("turn_1");
+    expect(latestForkableTurn([settled, switched])).toBe("turn_1");
+    expect(latestForkableTurn([settled, moved, switched])).toBe("turn_1");
+  });
 });

@@ -10,13 +10,13 @@
 
 import { getRemoteState, type RemoteState, remoteStore } from "@/features/remote/remoteStore";
 import { currentConnectClient } from "@/features/remote/session";
+import { openThreadOrSideChat, visibleSideChat } from "@/features/sideChats/sideChatStore";
 import type { ConnectDevice, Event, MachineSummary, ThreadId, TurnId } from "@/gen";
 import type { ConnectionStatus, EventEnvelope } from "@/lib/client/types";
 import {
   type AppState,
   getState,
   onAnyMachineEvent,
-  openThread,
   refreshHosts,
   store,
 } from "@/lib/store/appStore";
@@ -739,6 +739,9 @@ export function scopeEnvelope(envelope: EventEnvelope, key: MachineKey): EventEn
   if ("parent_thread_id" in event && typeof event.parent_thread_id === "string") {
     scoped.parent_thread_id = scopedThreadId(key, event.parent_thread_id);
   }
+  if ("side_chat_of" in event && typeof event.side_chat_of === "string") {
+    scoped.side_chat_of = scopedThreadId(key, event.side_chat_of);
+  }
   return { ...envelope, event: scoped as Event };
 }
 
@@ -750,6 +753,7 @@ function focusSnapshot(): FocusSnapshot {
       state.ui.route.kind === "thread"
         ? stableThreadId(state.ui.route.threadId, state.focus)
         : null,
+    openSideChatId: visibleSideChat(),
     connection: state.connection.status,
   };
 }
@@ -783,7 +787,7 @@ export function startNotifications(): void {
     onRemoteChange: (listener) => remoteStore.subscribe(listener),
     onManualPlacement: (listener) =>
       onManualPlacement((threadId) => listener(stableThreadId(threadId, getState().focus))),
-    openThread,
+    openThread: openThreadOrSideChat,
     refreshHosts,
     connectClient: currentConnectClient,
     settings: getNotificationSettings,

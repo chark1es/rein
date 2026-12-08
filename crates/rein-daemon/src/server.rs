@@ -1203,6 +1203,23 @@ impl Connection {
         });
     }
 
+    /// Runs **Regenerate title** off the read loop (ADR-112).
+    fn spawn_title_regeneration(&self, id: u64, request: ClientRequest) {
+        let state = self.state.clone();
+        let origin = self.origin.clone();
+        let tx = self.tx.clone();
+        let frame_limit = self.frame_limit();
+        tokio::spawn(async move {
+            let result =
+                handlers::thread_extras::regenerate_off_loop(&state, &origin, request).await;
+            let frame = match result {
+                Ok(body) => response_frame(id, body, frame_limit),
+                Err(error) => error_frame(id, error),
+            };
+            let _ = tx.send(Outbound::Text(frame)).await;
+        });
+    }
+
     /// Answers `TerminalShells` from its own task (see `handle_frame`).
     fn spawn_terminal_shells(&self, id: u64, host: rein_protocol::HostId) {
         let terminals = Arc::clone(&self.state.terminals);
@@ -1746,6 +1763,12 @@ impl Connection {
             return None;
         }
 
+        // Regenerating a title waits for the title model the same way.
+        if matches!(&body, ClientRequest::RegenerateThreadTitle { .. }) {
+            self.spawn_title_regeneration(id, body);
+            return None;
+        }
+
         // Shell detection can wait seconds on `wsl.exe` (Windows). Answer it
         // from its own task so keystrokes and attaches on this socket do not
         // queue behind it.
@@ -1901,6 +1924,7 @@ impl Connection {
                             ),
                             client_message_ids: true,
                             connect_sign_in: !self.origin.is_remote(),
+                            thread_extras: true,
                             continue_after_restart: Some(
                                 self.state
                                     .manager
@@ -3715,6 +3739,10 @@ mod tests {
             chat: false,
             start_id: None,
             waits: Vec::new(),
+            title_generating: false,
+            previous_harnesses: Vec::new(),
+            side_chat_of: None,
+            pull_request: None,
             restart_interrupted: None,
             continue_after_restart: true,
         }

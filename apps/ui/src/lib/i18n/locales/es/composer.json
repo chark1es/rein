@@ -92,6 +92,10 @@
     "newThread": {
       "label": "Nuevo hilo",
       "hint": "Empieza uno en {{project}}"
+    },
+    "sideChat": {
+      "label": "Hacer una pregunta aparte",
+      "hint": "O envía /btw y tu pregunta"
     }
   },
   "controls": {

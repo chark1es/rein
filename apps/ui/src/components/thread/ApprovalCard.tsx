@@ -6,7 +6,17 @@ import { harnessLabel } from "@/lib/entities";
 import { tildePath } from "@/lib/format";
 import { respondApproval, useApp } from "@/lib/store/appStore";
 
-export function ApprovalCard({ threadId }: { threadId: string }) {
+/**
+ * The pending approval or question of `threadId`. `shortcuts` shows the
+ * approve and deny chords, which act on the open thread's card only.
+ */
+export function ApprovalCard({
+  threadId,
+  shortcuts = true,
+}: {
+  threadId: string;
+  shortcuts?: boolean;
+}) {
   const { t } = useTranslation("thread");
   const log = useApp((state) => state.logs[threadId]);
   const summary = useApp((state) => state.threads[threadId]);
@@ -97,7 +107,7 @@ export function ApprovalCard({ threadId }: { threadId: string }) {
           aria-disabled={waiting || undefined}
           onClick={() => respond("deny")}
         >
-          {t("approval.deny")} <ShortcutCaps command="approval.deny" />
+          {t("approval.deny")} {shortcuts ? <ShortcutCaps command="approval.deny" /> : null}
         </button>
         <button
           type="button"
@@ -111,7 +121,8 @@ export function ApprovalCard({ threadId }: { threadId: string }) {
             t("approval.approving")
           ) : (
             <>
-              {t("approval.approve")} <ShortcutCaps command="approval.approve" />
+              {t("approval.approve")}{" "}
+              {shortcuts ? <ShortcutCaps command="approval.approve" /> : null}
             </>
           )}
         </button>

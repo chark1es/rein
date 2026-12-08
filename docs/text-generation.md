@@ -21,6 +21,9 @@ Picked in **Settings → Threads → Title model**:
     shape, such as Ollama (`http://localhost:11434/v1`) or LM Studio. The key is optional.
   - **Anthropic** messages (`https://api.anthropic.com`).
 
+**Regenerate title** in a thread's menu asks the same title model again, with the same two inputs;
+a rename made while it works wins ([thread-extras.md](thread-extras.md#regenerate-title)).
+
 The setting lives on the daemon, not in the app, so every device sees the same choice and titles
 are written even when no app is open. Removing the generator a title setting points at turns the
 setting **Off**; it never falls back to a coding agent the person did not choose.

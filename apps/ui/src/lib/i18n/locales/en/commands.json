@@ -127,7 +127,11 @@
       "autoSettleFollow": "Auto-settle this thread by the settings",
       "snooze": "Snooze: {{choice}}",
       "snoozeCustom": "Snooze: Custom…",
-      "memory": "Memory"
+      "memory": "Memory",
+      "regenerateTitle": "Regenerate title",
+      "sideChat": "Ask a side question…",
+      "moveToProject": "Move to project…",
+      "turnIntoProject": "Turn chat into project"
     },
     "footer": {
       "move": "Move",

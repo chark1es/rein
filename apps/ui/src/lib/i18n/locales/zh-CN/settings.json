@@ -184,9 +184,7 @@
     "enterNewLineOn": "Cmd/Ctrl+Enter 发送。轮次运行时加按 Shift 执行另一种后续操作；没有轮次运行时则发送并转到下一个线程。",
     "enterNewLineOff": "Enter 发送。轮次运行时 Cmd/Ctrl+Enter 执行另一种后续操作；没有轮次运行时则发送并转到下一个线程。",
     "toolCalls": "工具调用",
-    "showToolCalls": "显示工具调用",
-    "showToolCallsOn": "连续的工具调用会折叠为一行；展开即可查看，点击某个调用可查看其输入和输出。",
-    "showToolCallsOff": "只显示智能体说的话。实时状态行仍会显示正在运行的工具。"
+    "toolCallsInChat": "聊天中的工具调用"
   },
   "shortcuts": {
     "title": "快捷键",
@@ -1498,6 +1496,14 @@
     "confirmAction": "更新并重启",
     "confirmTitleContinue": "更新并重启？",
     "confirmBodyContinue": "更新会重启 {{machines}} 上的 rein。正在运行的轮次会暂停。恢复后，大多数会自动继续，其余的会等你点按“继续”。"
+  },
+  "threadRows": {
+    "title": "会话行",
+    "lead": "此设备上侧边栏每一行在标题下方显示的内容。状态始终显示。",
+    "project": "项目",
+    "branch": "分支",
+    "pullRequest": "拉取请求与检查",
+    "provider": "切换后之前使用的提供方"
   },
   "voice": {
     "title": "语音",

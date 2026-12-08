@@ -177,7 +177,24 @@
     "settleTitle": "Settle {{title}}",
     "unsettleTitle": "Un-settle {{title}}",
     "wakeTitle": "Wake {{title}}",
-    "onMachine": "On {{name}}"
+    "onMachine": "On {{name}}",
+    "pr": {
+      "label": "Pull request #{{number}} in {{repo}}",
+      "state": {
+        "open": "Open",
+        "draft": "Draft",
+        "merged": "Merged",
+        "closed": "Closed"
+      },
+      "checks": {
+        "passing": "Checks passing",
+        "failing": "Checks failing",
+        "pending": "Checks running"
+      },
+      "short": "#{{number}}",
+      "joined": "{{first}} · {{rest}}"
+    },
+    "harnessHistory": "{{harness}}, earlier {{earlier}}"
   },
   "phoneNav": {
     "label": "Main",
@@ -208,6 +225,10 @@
     "moveUp": "Move up",
     "moveDown": "Move down",
     "arrange": "Arrange threads…",
+    "regenerateTitle": "Regenerate title",
+    "sideChat": "Ask a side question…",
+    "moveToProject": "Move to project…",
+    "turnIntoProject": "Turn into project",
     "continueAfterRestart": "Continue after restarts"
   },
   "snooze": {
@@ -293,5 +314,23 @@
   },
   "machines": {
     "thisComputer": "This computer"
+  },
+  "extras": {
+    "regenerateFailed": "Couldn't write a new title",
+    "moved": "Moved to {{project}}",
+    "movedNotice": "The next turn runs there and starts a fresh session with the conversation so far. Files stayed where they were.",
+    "moveFailed": "Couldn't move the thread",
+    "turnedIntoProject": "The chat's folder is now a project",
+    "turnIntoProjectFailed": "Couldn't turn the chat into a project",
+    "sideChatFailed": "Couldn't start the side chat",
+    "undo": "Undo",
+    "moveTitle": "Move to project",
+    "moveDescription": "The conversation moves to another project on this computer. Its next turn runs in that project's folder.",
+    "noOtherProjects": "This computer has no other project yet. Add one from the sidebar first.",
+    "moveTo": "Project",
+    "pickProject": "Choose a project",
+    "moveNote": "Files stay where they are, including a worktree the thread made. The next turn starts a fresh session there with the conversation so far.",
+    "moveChatNote": "The chat's folder stays where it is. To keep working in it as a project, choose Turn into project instead.",
+    "move": "Move"
   }
 }

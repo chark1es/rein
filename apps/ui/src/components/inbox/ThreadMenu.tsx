@@ -5,10 +5,14 @@ import {
   ArrowDownUpIcon,
   ArrowUpIcon,
   CircleCheckIcon,
+  FolderInputIcon,
+  FolderPlusIcon,
+  MessageCircleQuestionIcon,
   PinIcon,
   PinOffIcon,
   RotateCcwIcon,
   Share2Icon,
+  SparklesIcon,
   TimerIcon,
 } from "lucide-react";
 import { useMemo } from "react";
@@ -28,8 +32,16 @@ import {
   MenuSubTrigger,
 } from "@/components/ui/menu";
 import { openGuestShare } from "@/features/guest/guestStore";
+import { openSideChatAsk } from "@/features/sideChats/sideChatStore";
 import { openArrange } from "@/features/threads/arrange";
 import { openCustomSnooze } from "@/features/threads/customSnooze";
+import {
+  canTurnIntoProject,
+  openMoveThread,
+  regenerateTitle,
+  turnChatIntoProject,
+  useThreadExtras,
+} from "@/features/threads/extras";
 import { settleAndAdvance } from "@/features/threads/flow";
 import { useSnoozePresets } from "@/features/threads/lifecycleSettings";
 import { useThreadSettings } from "@/features/threads/settings";
@@ -54,7 +66,7 @@ import {
   wakeThread,
 } from "@/lib/store/appStore";
 import { planMove } from "@/lib/threadDrop";
-import { threadMenuModel } from "@/lib/threadMenu";
+import { settleRefused, threadMenuModel } from "@/lib/threadMenu";
 import { snoozeWhen, useSnoozeLabel } from "./snoozeText";
 
 /**
@@ -86,6 +98,7 @@ export function ThreadMenuItems({
   const shortcut = (command: CommandId) => (shortcuts ? command : undefined);
   const id = thread.thread_id;
   const inline = useIsPhone();
+  const extras = useThreadExtras();
   const { workingSection, groupByProject } = useThreadSettings();
   const layout = { workingSection, groupByProject };
   // Move up and Move down, where the thread's section keeps an order (T3).
@@ -256,6 +269,39 @@ export function ThreadMenuItems({
           <MenuGroup>
             <MenuGroupLabel>{t("menu.autoSettle")}</MenuGroupLabel>
             {autoSettleItems}
+          </MenuGroup>
+        </>
+      ) : null}
+      {extras ? (
+        <>
+          <MenuSeparator />
+          <MenuGroup>
+            <MenuItem
+              icon={<SparklesIcon />}
+              disabled={thread.title_generating === true}
+              onSelect={() => void regenerateTitle(id)}
+            >
+              {t("menu.regenerateTitle")}
+            </MenuItem>
+            {thread.side_chat_of == null ? (
+              <MenuItem icon={<MessageCircleQuestionIcon />} onSelect={() => openSideChatAsk(id)}>
+                {t("menu.sideChat")}
+              </MenuItem>
+            ) : null}
+            {thread.side_chat_of == null && thread.parent_thread_id == null ? (
+              <MenuItem
+                icon={<FolderInputIcon />}
+                disabled={settleRefused(thread)}
+                onSelect={() => openMoveThread(id)}
+              >
+                {t("menu.moveToProject")}
+              </MenuItem>
+            ) : null}
+            {canTurnIntoProject(thread) ? (
+              <MenuItem icon={<FolderPlusIcon />} onSelect={() => void turnChatIntoProject(id)}>
+                {t("menu.turnIntoProject")}
+              </MenuItem>
+            ) : null}
           </MenuGroup>
         </>
       ) : null}

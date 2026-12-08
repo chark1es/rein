@@ -30,4 +30,12 @@ describe("unread count", () => {
     ] as ThreadSummary[];
     expect(unreadCount(threads, now)).toBe(2);
   });
+
+  it("never counts a side chat, which has no row to clear it from", () => {
+    const threads = [
+      thread({ section: "active", unread: true }),
+      thread({ section: "active", unread: true, side_chat_of: "parent" }),
+    ] as ThreadSummary[];
+    expect(unreadCount(threads, now)).toBe(1);
+  });
 });

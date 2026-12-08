@@ -970,16 +970,70 @@ pub struct ThreadSummary {
     #[serde(default)]
     #[ts(as = "Option<Vec<ThreadWait>>", optional)]
     pub waits: Vec<ThreadWait>,
-    /// The turn a restart of rein cut short, while it waits to continue
-    /// (ADR-117). A client offers **Continue** for it.
+    /// Whether the title model is writing a new title for this thread now
+    /// (**Regenerate title**, ADR-112). Daemon memory: a restart drops it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub title_generating: bool,
+    /// Harnesses the thread ran on before its current one, oldest first,
+    /// each named once and never the current harness (ADR-112). A row shows
+    /// them as a small overlapped stack after a provider switch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<HarnessKind>>", optional)]
+    pub previous_harnesses: Vec<HarnessKind>,
+    /// The thread this one is a side chat of, when it is one (ADR-112).
+    ///
+    /// A side chat is a fork made for one quick question. It is nested under
+    /// its parent and never listed as a top-level thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    pub restart_interrupted: Option<RestartInterruption>,
+    pub side_chat_of: Option<ThreadId>,
+    /// The pull request linked to this thread, newest link first, with the
+    /// last state the daemon read for it (ADR-112).
+    ///
+    /// Boxed so the summary (and the `ThreadUpserted` event) stays small.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<ThreadPullRequestBrief>")]
+    pub pull_request: Option<Box<ThreadPullRequestBrief>>,
+    /// The turn a restart of rein cut short, while it waits to continue
+    /// (ADR-117). A client offers **Continue** for it.
+    ///
+    /// Boxed, like `pull_request`, so the summary (and the `ThreadUpserted`
+    /// event) stays small.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<RestartInterruption>")]
+    pub restart_interrupted: Option<Box<RestartInterruption>>,
     /// Whether this thread continues on its own after a restart, when the
     /// machine's setting allows it (ADR-117). An older daemon omits it.
     #[serde(default = "default_true")]
     #[ts(as = "Option<bool>", optional)]
     pub continue_after_restart: bool,
+}
+
+/// A thread row's linked pull request and its last read state (ADR-112).
+///
+/// The state is what the daemon's most recent forge read of this PR said:
+/// linking it, opening its details, a watch poll or the auto-settle check.
+/// `None` until a read has happened since the daemon started. Clients show it
+/// as the last known state, never as live.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ThreadPullRequestBrief {
+    /// PR/MR number.
+    pub number: u32,
+    /// Repository, as `owner/name`.
+    pub repo: String,
+    /// Open, draft, merged or closed, from the last read.
+    #[serde(default)]
+    #[ts(optional)]
+    pub state: Option<crate::forge::ForgePrState>,
+    /// Aggregate check state from the last read.
+    #[serde(default)]
+    #[ts(optional)]
+    pub checks: Option<crate::forge::ForgeChecksState>,
+    /// Browser URL, once a read reported it.
+    #[serde(default)]
+    #[ts(optional)]
+    pub web_url: Option<String>,
 }
 
 /// The ADR-056 lifecycle facts of one thread, flattened into
@@ -1311,6 +1365,13 @@ pub struct ThreadFilter {
     /// explicitly.
     #[serde(default)]
     pub include_children: bool,
+    /// Include side chats (ADR-112) even when `include_children` is off.
+    ///
+    /// A client keeps side chats beside the top-level list so it can show
+    /// them under their thread and open one by its link after a reload; its
+    /// own partition keeps them out of the rows. Subagents stay hidden.
+    #[serde(default)]
+    pub include_side_chats: bool,
 }
 
 /// What a [`crate::ClientRequest::SearchThreads`] hit matched (ADR-110).
@@ -1518,6 +1579,10 @@ mod tests {
             chat: false,
             start_id: None,
             waits: Vec::new(),
+            title_generating: false,
+            previous_harnesses: Vec::new(),
+            side_chat_of: None,
+            pull_request: None,
             restart_interrupted: None,
             continue_after_restart: true,
         }

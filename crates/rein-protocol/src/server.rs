@@ -287,6 +287,13 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         connect_sign_in: bool,
+        /// Whether the daemon answers `RegenerateThreadTitle`,
+        /// `MoveThreadToProject`, `TurnChatIntoProject` and `StartSideChat`
+        /// (ADR-112). An older daemon omits it (`false`), so a client hides
+        /// those actions instead of sending a request it cannot parse.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        thread_extras: bool,
         /// Whether turns running when this daemon restarts continue
         /// afterwards (ADR-117): the machine's **Continue threads after
         /// restarts** setting. Present only from a daemon that keeps such
@@ -1267,6 +1274,12 @@ pub enum ResponseBody {
         /// The thread with its new title.
         summary: ThreadSummary,
     },
+    /// A thread after it moved to another project, or after its chat became
+    /// a project (ADR-112).
+    ThreadMoved {
+        /// The thread in its new place.
+        summary: ThreadSummary,
+    },
     /// Sharing state for one thread (ADR-044).
     GuestSharing {
         /// Whether links are on and the thread's live link, if any.
@@ -1431,6 +1444,18 @@ pub enum Event {
         from: crate::HarnessKind,
         /// Harness the next turn runs on.
         to: crate::HarnessKind,
+    },
+    /// The thread moved to another project between turns (ADR-112).
+    ///
+    /// The transcript shows a quiet divider: files stayed in `from`, and the
+    /// next turn runs in `to`.
+    ThreadMoved {
+        /// Thread.
+        thread_id: ThreadId,
+        /// Folder the thread ran in until now.
+        from: String,
+        /// Folder the next turn runs in.
+        to: String,
     },
     /// A turn started.
     TurnStarted {

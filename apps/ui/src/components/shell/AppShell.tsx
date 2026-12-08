@@ -37,6 +37,7 @@ import { PreviewPanel } from "@/features/preview/PreviewPanel";
 import { AddProjectDialog } from "@/features/projects/AddProjectDialog";
 import { loadProjects } from "@/features/projects/store";
 import { AddComputerPage } from "@/features/remote/AddComputerPage";
+import { ThreadExtrasDialogs } from "@/features/threads/ThreadExtrasDialogs";
 import { AppUpdateRestartDialog } from "@/features/updates/SidebarUpdatePill";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { useViewportWidth } from "@/hooks/use-viewport-width";
@@ -44,7 +45,7 @@ import { useDesktopQuitShortcut } from "@/lib/platform/desktopShell";
 import {
   closeLinkPullRequest,
   navigate,
-  panelFits,
+  panelPlacement,
   setPanelWidth,
   setSidebarWidth,
   useApp,
@@ -159,13 +160,16 @@ function ShellLayout() {
   const previewExpanded = useApp((state) => state.ui.previewExpanded);
   const panelMaximized = useApp((state) => state.ui.panelMaximized);
   const viewportWidth = useViewportWidth();
-  const showPanel =
-    !isPhone &&
-    !drafting &&
-    layout.panelOpen &&
-    Boolean(thread) &&
-    (isThread || ide) &&
-    panelFits(layout, viewportWidth);
+  const panelAt = panelPlacement({
+    route,
+    layout,
+    drafting,
+    panelMaximized,
+    hasThread: thread !== null,
+    phone: isPhone,
+    viewportWidth,
+  });
+  const showPanel = panelAt === "beside";
 
   if (isPhone) {
     return (
@@ -203,6 +207,7 @@ function ShellLayout() {
         <UnpinConfirmDialog />
         <CustomSnoozeDialog />
         <ThreadArrangementSheet />
+        <ThreadExtrasDialogs />
       </div>
     );
   }
@@ -216,14 +221,13 @@ function ShellLayout() {
     (isThread || ide);
 
   // Cmd+Alt+E: the right panel fills the window in place of the conversation.
-  const maximizedPanel =
-    !isPhone && panelMaximized && layout.panelOpen && thread !== null && (isThread || ide);
+  const maximizedPanel = panelAt === "maximized" ? thread : null;
 
   const main = drafting ? (
     <NewThreadView />
   ) : maximizedPanel ? (
     <main className="q-main q-rp-max">
-      <RightPanel thread={thread} ide={ide} maximized />
+      <RightPanel thread={maximizedPanel} ide={ide} maximized />
     </main>
   ) : expandedPreview ? (
     <PreviewPanel
@@ -297,6 +301,7 @@ function ShellLayout() {
       <UnpinConfirmDialog />
       <CustomSnoozeDialog />
       <ThreadArrangementSheet />
+      <ThreadExtrasDialogs />
     </div>
   );
 }

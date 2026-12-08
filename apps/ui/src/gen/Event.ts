@@ -50,7 +50,19 @@ from: HarnessKind,
 /**
  * Harness the next turn runs on.
  */
-to: HarnessKind, } | { "type": "turn_started", 
+to: HarnessKind, } | { "type": "thread_moved", 
+/**
+ * Thread.
+ */
+thread_id: ThreadId, 
+/**
+ * Folder the thread ran in until now.
+ */
+from: string, 
+/**
+ * Folder the next turn runs in.
+ */
+to: string, } | { "type": "turn_started", 
 /**
  * Thread.
  */

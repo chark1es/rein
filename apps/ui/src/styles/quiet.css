@@ -10481,3 +10481,142 @@ button.q-upd-notes {
     font-size: 13px;
   }
 }
+
+/* ---------------------------------------------------------------------------
+   Thread extras (ADR-112)
+   ------------------------------------------------------------------------- */
+
+/* A title the model is rewriting: the same quiet highlight a running tool
+   call uses crosses it, only while it is being written. Without motion it
+   simply dims. */
+.q-row-title.q-title-generating {
+  color: var(--fg-3);
+}
+@media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+  .q-row-title.q-title-generating {
+    background-image:
+      linear-gradient(90deg, transparent, var(--fg), transparent),
+      linear-gradient(var(--fg-3), var(--fg-3));
+    background-size:
+      4.5rem 100%,
+      100% 100%;
+    background-repeat: no-repeat;
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+    animation: q-tool-shine 2.2s steps(30) infinite;
+  }
+}
+
+/* The linked pull request on line 2: its state icon and number, with a dot
+   for its checks. Quiet unless something needs a look. */
+.q-row-pr {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--fg-3);
+}
+.q-row-pr.is-open {
+  color: var(--ok);
+}
+.q-row-pr.is-closed {
+  color: var(--danger);
+}
+.q-row-pr .q-num {
+  color: var(--fg-3);
+}
+.q-row-ci {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--fg-3);
+}
+.q-row-ci.is-passing {
+  background: var(--ok);
+}
+.q-row-ci.is-failing {
+  background: var(--danger);
+}
+.q-row-ci.is-pending {
+  background: var(--warn);
+}
+.q-row-meta + .q-row-pr,
+.q-row-branch + .q-row-pr,
+.q-row-pr:first-child {
+  margin-left: auto;
+}
+
+/* The harness logo with the providers before a switch tucked behind it. */
+.q-row-harness-stack {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+.q-row-harness-stack .q-row-harness.is-earlier {
+  margin-right: -5px;
+  opacity: 0.55;
+}
+.q-row-meta + .q-row-harness-stack,
+.q-row-branch + .q-row-harness-stack,
+.q-row-harness-stack:first-child {
+  margin-left: auto;
+}
+
+/* The right panel's Side chat tab. */
+.q-side-ask {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+}
+.q-side-ask-note {
+  margin: 0;
+  font-size: 12px;
+}
+.q-side-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+.q-side-chat {
+  padding: 12px 16px;
+}
+.q-side-turn {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-bottom: 12px;
+  margin-bottom: 12px;
+  border-bottom: 1px solid var(--line);
+}
+.q-side-turn:last-of-type {
+  border-bottom: 0;
+}
+.q-side-q {
+  margin: 0;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--bg-sunk);
+  color: var(--fg-2);
+  white-space: pre-wrap;
+  font-size: 13px;
+}
+.q-side-a {
+  font-size: 13px;
+}
+.q-side-err {
+  margin: 0;
+  color: var(--danger);
+  font-size: 12px;
+}
+.q-side-reply {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+  padding: 8px 12px 10px 16px;
+  border-top: 1px solid var(--line);
+  flex: none;
+}
