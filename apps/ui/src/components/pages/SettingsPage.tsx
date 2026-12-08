@@ -62,6 +62,7 @@ import {
 } from "@/features/threads/ThreadSettings";
 import { AboutSettings } from "@/features/updates/AboutSettings";
 import { AutoResumeSettings } from "@/features/usage/AutoResumeSettings";
+import { WELCOME_ROUTE } from "@/features/welcome/welcome";
 import { WorktreeSettings } from "@/features/worktrees/WorktreeSettings";
 import { useIsPhone } from "@/hooks/use-media-query";
 import {
@@ -106,7 +107,7 @@ import {
 import { desktopShellBridge, QUIT_BINDING, type ShellSettings } from "@/lib/platform/desktopShell";
 import { deviceAlertsShell } from "@/lib/platform/push";
 import { secretShell } from "@/lib/platform/secrets";
-import { setTheme, setUi, type Theme, useApp } from "@/lib/store/appStore";
+import { navigate, setTheme, setUi, type Theme, useApp } from "@/lib/store/appStore";
 import { setTerminalMatchesApp, useTerminalMatchesApp } from "@/lib/terminalTheme";
 
 function Toggle({
@@ -149,6 +150,24 @@ function GeneralForm() {
       <p className="lead">{t("general.lead")}</p>
       <StartupSettings />
       <AboutSettings />
+      <div className="q-group">
+        <h2>{t("general.welcome")}</h2>
+        <div className="q-field">
+          <div className="lab">
+            <div className="t">{t("general.welcome")}</div>
+            <div className="s">{t("general.welcomeHint")}</div>
+          </div>
+          <div className="ctl">
+            <button
+              type="button"
+              className="q-btn secondary"
+              onClick={() => navigate(WELCOME_ROUTE)}
+            >
+              {t("general.welcomeOpen")}
+            </button>
+          </div>
+        </div>
+      </div>
       <div className="q-group">
         <h2>{t("general.daemon")}</h2>
         <div className="q-field">

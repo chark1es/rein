@@ -1,0 +1,58 @@
+{
+  "label": "Welcome",
+  "title": "Welcome to rein",
+  "lead": "Set up an agent on this computer, put rein on your phone, and bring the projects you already work on. You can come back here from Settings → General.",
+  "start": "Start using rein",
+  "startWithout": "Start without an agent",
+  "startWithoutHint": "You can set one up later from Settings → Harnesses.",
+  "retry": "Try again",
+  "cancel": "Cancel",
+  "copied": "Copied",
+  "agents": {
+    "title": "Agents",
+    "lead": "rein runs the coding agents installed on this computer. Install and sign in to at least one. Each uses its vendor's own installer and sign-in, and you see exactly what runs.",
+    "setUpAll": "Set up all",
+    "settingUpAll": "Setting up…",
+    "loading": "Checking which agents are installed",
+    "none": "This rein can't run any agents here.",
+    "installing": "Installing…",
+    "signingIn": "Signing in…",
+    "notInstalled": "Not installed",
+    "signedOut": "Not signed in",
+    "ready": "Ready",
+    "installed": "Installed",
+    "install": "Install",
+    "signIn": "Sign in",
+    "runs": "Running",
+    "output": "Command output",
+    "willRun": "Install runs the vendor's installer on this computer:",
+    "noInstaller": "rein doesn't know an installer for this system. Install it with the vendor's instructions, then reopen this page.",
+    "terminalSignIn": "This agent signs in from a terminal on this computer. Run:",
+    "terminalUnknown": "rein can't tell whether this agent is signed in. If it isn't, run this in a terminal:"
+  },
+  "signIn": {
+    "enterCode": "Enter this code on the sign-in page:",
+    "copyCode": "Copy code",
+    "open": "Open sign-in page",
+    "waiting": "rein finishes by itself once you approve in the browser.",
+    "pasteLabel": "Then paste the code the page shows:",
+    "finish": "Finish"
+  },
+  "phone": {
+    "title": "Your phone",
+    "lead": "Follow your agents and answer them from your phone. Sign in to the same account here and on the phone, and the phone reaches this computer with no code.",
+    "qrLabel": "QR code for the rein Android app download",
+    "android": "Android:",
+    "androidBody": "scan the code to download the app from the latest release.",
+    "androidLink": "Open the download page",
+    "iphone": "iPhone:",
+    "iphoneBody": "the app isn't in the App Store yet. Use rein in Safari instead:",
+    "signedIn": "Signed in as {{name}}",
+    "signedInBody": "Sign in to this account on your phone and pick this computer.",
+    "signInFirst": "Sign in here first, so your phone can find this computer."
+  },
+  "projects": {
+    "title": "Projects",
+    "lead": "Bring in the projects and recent conversations your agents already have on this computer."
+  }
+}

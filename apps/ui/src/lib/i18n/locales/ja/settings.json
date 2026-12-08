@@ -47,7 +47,10 @@
     "title": "一般",
     "lead": "rein の起動方法と、ローカルの状態を保存する場所です。",
     "daemon": "デーモン",
-    "dataDirectory": "データディレクトリ"
+    "dataDirectory": "データディレクトリ",
+    "welcome": "ようこそページ",
+    "welcomeHint": "エージェント、スマートフォン、プロジェクトをもう一度設定します",
+    "welcomeOpen": "開く"
   },
   "startup": {
     "title": "起動",

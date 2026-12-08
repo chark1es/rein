@@ -47,7 +47,10 @@
     "title": "通用",
     "lead": "rein 如何启动，以及在哪里保存本地状态。",
     "daemon": "守护进程",
-    "dataDirectory": "数据目录"
+    "dataDirectory": "数据目录",
+    "welcome": "欢迎页面",
+    "welcomeHint": "再次设置智能体、手机和项目",
+    "welcomeOpen": "打开"
   },
   "startup": {
     "title": "启动",

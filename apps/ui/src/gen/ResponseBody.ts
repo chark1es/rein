@@ -52,6 +52,7 @@ import type { GitThreadStatus } from "./GitThreadStatus";
 import type { GuestSettings } from "./GuestSettings";
 import type { GuestSharing } from "./GuestSharing";
 import type { HarnessModelCatalog } from "./HarnessModelCatalog";
+import type { HarnessSetupInfo } from "./HarnessSetupInfo";
 import type { HarnessVersionInfo } from "./HarnessVersionInfo";
 import type { HostId } from "./HostId";
 import type { HostSummary } from "./HostSummary";
@@ -1013,7 +1014,11 @@ count: number, } | { "type": "harness_versions",
 /**
  * One row per harness, in stable order.
  */
-harnesses: Array<HarnessVersionInfo>, } | { "type": "acp_agents", 
+harnesses: Array<HarnessVersionInfo>, } | { "type": "harness_setup", 
+/**
+ * One row per harness, in stable order.
+ */
+harnesses: Array<HarnessSetupInfo>, } | { "type": "acp_agents", 
 /**
  * Configured agents, in creation order.
  */

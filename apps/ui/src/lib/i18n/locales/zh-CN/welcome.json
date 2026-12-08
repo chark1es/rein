@@ -1,0 +1,58 @@
+{
+  "label": "欢迎",
+  "title": "欢迎使用 rein",
+  "lead": "在这台电脑上设置一个智能体，在手机上使用 rein，并导入你已有的项目。之后可以从“设置 → 通用”回到这里。",
+  "start": "开始使用 rein",
+  "startWithout": "先不设置智能体",
+  "startWithoutHint": "之后可以在“设置 → Harness”中设置。",
+  "retry": "重试",
+  "cancel": "取消",
+  "copied": "已复制",
+  "agents": {
+    "title": "智能体",
+    "lead": "rein 运行这台电脑上安装的编程智能体。请至少安装并登录一个。每个智能体都使用厂商自己的安装程序和登录方式，运行的命令会完整显示给你。",
+    "setUpAll": "全部设置",
+    "settingUpAll": "正在设置…",
+    "loading": "正在检查已安装的智能体",
+    "none": "这个 rein 无法在这里运行任何智能体。",
+    "installing": "正在安装…",
+    "signingIn": "正在登录…",
+    "notInstalled": "未安装",
+    "signedOut": "未登录",
+    "ready": "就绪",
+    "installed": "已安装",
+    "install": "安装",
+    "signIn": "登录",
+    "runs": "正在运行",
+    "output": "命令输出",
+    "willRun": "“安装”会在这台电脑上运行厂商的安装程序：",
+    "noInstaller": "rein 不知道这个系统上的安装程序。请按厂商说明安装，然后重新打开此页面。",
+    "terminalSignIn": "这个智能体需要在这台电脑的终端中登录。请运行：",
+    "terminalUnknown": "rein 无法判断这个智能体是否已登录。如果没有，请在终端中运行："
+  },
+  "signIn": {
+    "enterCode": "在登录页面输入此代码：",
+    "copyCode": "复制代码",
+    "open": "打开登录页面",
+    "waiting": "在浏览器中批准后，rein 会自动完成。",
+    "pasteLabel": "然后粘贴页面显示的代码：",
+    "finish": "完成"
+  },
+  "phone": {
+    "title": "你的手机",
+    "lead": "在手机上查看智能体并回复它们。在这里和手机上登录同一个账号，手机无需代码即可连接这台电脑。",
+    "qrLabel": "rein 安卓应用下载二维码",
+    "android": "安卓：",
+    "androidBody": "扫描二维码，从最新版本下载应用。",
+    "androidLink": "打开下载页面",
+    "iphone": "iPhone：",
+    "iphoneBody": "应用尚未上架 App Store。请改用 Safari 打开 rein：",
+    "signedIn": "已登录为 {{name}}",
+    "signedInBody": "在手机上登录此账号，然后选择这台电脑。",
+    "signInFirst": "请先在这里登录，这样手机才能找到这台电脑。"
+  },
+  "projects": {
+    "title": "项目",
+    "lead": "导入智能体在这台电脑上已有的项目和最近的对话。"
+  }
+}

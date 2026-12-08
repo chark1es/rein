@@ -38,6 +38,8 @@ import { loadProjects } from "@/features/projects/store";
 import { AddComputerPage } from "@/features/remote/AddComputerPage";
 import { AppUpdateRestartDialog } from "@/features/updates/SidebarUpdatePill";
 import { UsagePage } from "@/features/usage/UsagePage";
+import { useFirstRunWelcome } from "@/features/welcome/useFirstRunWelcome";
+import { WelcomePage } from "@/features/welcome/WelcomePage";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { useViewportWidth } from "@/hooks/use-viewport-width";
 import { useDesktopQuitShortcut } from "@/lib/platform/desktopShell";
@@ -75,6 +77,8 @@ function Surface({ surface, path }: { surface: string; path: string }) {
       return <PairingPage />;
     case "add":
       return <AddComputerPage />;
+    case "welcome":
+      return <WelcomePage />;
     default:
       return <InboxDetailEmpty />;
   }
@@ -110,6 +114,8 @@ export function AppShell() {
   // Windows and Linux, where there is no app menu to carry it.
   useDesktopQuitShortcut();
   useUnreadTabTitle();
+  // A fresh desktop install opens the Welcome page once (ADR-116).
+  useFirstRunWelcome();
   return (
     <>
       <ShellLayout />

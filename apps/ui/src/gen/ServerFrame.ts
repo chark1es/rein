@@ -2,6 +2,7 @@
 import type { AccountLimitsReport } from "./AccountLimitsReport";
 import type { Event } from "./Event";
 import type { HarnessModelCatalog } from "./HarnessModelCatalog";
+import type { HarnessSetupEvent } from "./HarnessSetupEvent";
 import type { HarnessUpdateEvent } from "./HarnessUpdateEvent";
 import type { HostUpdateEvent } from "./HostUpdateEvent";
 import type { ImportEvent } from "./ImportEvent";
@@ -55,7 +56,11 @@ report: AccountLimitsReport, } | { "kind": "harness_event",
 /**
  * One output line or the final result.
  */
-event: HarnessUpdateEvent, } | { "kind": "host_update_event", 
+event: HarnessUpdateEvent, } | { "kind": "harness_setup_event", 
+/**
+ * One step's start, output, prompt or result.
+ */
+event: HarnessSetupEvent, } | { "kind": "host_update_event", 
 /**
  * The request and its new stage.
  */

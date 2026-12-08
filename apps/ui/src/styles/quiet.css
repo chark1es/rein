@@ -10172,3 +10172,168 @@ button.q-upd-notes {
     font-size: 13px;
   }
 }
+
+/* The Welcome page (ADR-116): agents, the phone, projects. One column of
+   settings-style rows; a running step opens its detail under its row. */
+.q-welcome .q-group {
+  margin-bottom: 36px;
+}
+.q-welcome-agent {
+  border-bottom: 1px solid var(--line);
+}
+.q-welcome-agent:first-child {
+  border-top: 1px solid var(--line);
+}
+.q-welcome-agent > .q-field,
+.q-welcome-agent > .q-field:first-of-type {
+  border: 0;
+}
+.q-welcome-ok {
+  display: inline-flex;
+  color: var(--ok);
+}
+.q-welcome-detail {
+  display: grid;
+  gap: 8px;
+  padding: 0 0 14px;
+  min-width: 0;
+}
+.q-welcome-runs {
+  margin: 0;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--fg-2);
+}
+.q-welcome-runs > code {
+  font-size: 12px;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+.q-welcome-log {
+  margin: 0;
+  padding: 8px 10px;
+  max-height: calc(6 * 18px + 16px);
+  overflow: hidden;
+  border-radius: 6px;
+  background: var(--bg-sunk);
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--fg-2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.q-welcome-prompt {
+  display: grid;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg-raised);
+}
+.q-welcome-code {
+  display: grid;
+  gap: 4px;
+}
+.q-welcome-code-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.q-welcome-code-row > code {
+  font-size: 20px;
+  line-height: 28px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  font-variant-numeric: tabular-nums;
+}
+.q-welcome-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+.q-welcome-paste {
+  display: grid;
+  gap: 6px;
+}
+.q-welcome-paste-row {
+  display: flex;
+  gap: 8px;
+}
+.q-welcome-paste-row > .q-input {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+}
+.q-welcome-note {
+  font-size: 12px;
+  color: var(--fg-2);
+}
+.q-welcome-error {
+  margin: 0;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+.q-welcome-phone {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  padding: 12px 0 16px;
+}
+.q-welcome-phone svg {
+  flex: none;
+  border-radius: 8px;
+}
+.q-welcome-phone-text {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--fg-2);
+}
+.q-welcome-phone-text p {
+  margin: 0;
+}
+.q-welcome-phone-text strong {
+  font-weight: 500;
+  color: var(--fg);
+}
+.q-welcome-phone-text .q-icon {
+  vertical-align: -2px;
+  color: var(--fg-3);
+}
+.q-welcome-phone-text .q-link {
+  overflow-wrap: anywhere;
+  text-align: start;
+}
+.q-welcome-account {
+  display: grid;
+  gap: 8px;
+}
+.q-welcome-account > .q-group {
+  margin: 0;
+}
+.q-welcome-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding-top: 8px;
+}
+@media (max-width: 639px) {
+  .q-welcome-phone {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+  .q-welcome-foot .q-btn,
+  .q-welcome-actions .q-btn.primary {
+    min-height: 44px;
+  }
+  .q-welcome-foot .q-btn {
+    width: 100%;
+    justify-content: center;
+  }
+}
