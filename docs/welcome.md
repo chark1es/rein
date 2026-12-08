@@ -106,3 +106,35 @@ have on this computer, with the recommended ones checked.
 | 6 | Tap the computer | Tap the computer |
 
 Every step now happens on one page, in order, with nothing to look up.
+
+A headless computer: (1) `curl … | sh`, which runs `reind up`; (2) open its link on your phone and
+approve. Before, it was five: download the archive, unpack it, `reind login --connect <URL>`,
+finish the code in a browser, `reind service install`.
+
+## A computer without the desktop app
+
+On a server, a second machine or anything headless (ADR-117):
+
+```sh
+curl -fsSL https://rein.spwnd.dev/install.sh | sh
+```
+
+The script downloads the latest `reind` for the computer, checks it against the release's checksum,
+puts it in `~/.local/bin` (no `sudo`) and runs `reind up`. To use your own relay:
+`curl -fsSL https://rein.spwnd.dev/install.sh | sh -s -- --connect https://relay.example.com`.
+`REIN_VERSION=2.4.0` picks a version; `REIN_NO_UP=1` installs without running `reind up`.
+
+`reind up` prints a link and a QR code. Open it on any device signed in to your rein account (your
+phone is easiest), check that the code matches, and press **Approve**. You can also type the code
+in rein under **Settings → Account & relay → Approve a computer**, or use the browser sign-in link
+it prints below. Once approved it installs the background service, and the computer shows up on
+your devices. Run `reind up` again at any time; a computer that is already signed in goes straight
+to the service. `reind up --no-service` signs in only.
+
+## New devices on your account
+
+When a device signs in to your account for the first time, your phone gets an alert and every rein
+app shows a notice with **It's me** and **Remove**. Under **Settings → Account & relay**, **Require
+approval for new devices** makes a new device wait (up to 10 minutes) until you approve it from a
+device that's already signed in: it shows a six-digit code, and the same code appears on your
+other devices beside **Approve**. A device nobody approves is removed.

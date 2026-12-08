@@ -22,8 +22,8 @@ in the [root README](../README.md).
 
 ## Using rein
 
-- [welcome.md](welcome.md): the Welcome page: install and sign in to agents, get the phone app,
-  import projects.
+- [welcome.md](welcome.md): the Welcome page (install and sign in to agents, get the phone app,
+  import projects), `reind up` for a headless computer, and new-device alerts and approval.
 - [composer.md](composer.md): the reply box: drafts, model and permission controls, `@` files,
   `/` commands, the queue and the offline outbox.
 - [worktrees.md](worktrees.md): start a thread in its own git checkout, from origin or a local
