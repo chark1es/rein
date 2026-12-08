@@ -204,7 +204,7 @@ describe("SidebarUpdatePill", () => {
     await act(() => requestAppRestart());
     expect(
       screen.getByText(
-        "2 threads are running. They pause while rein restarts and continue on 1.1.0.",
+        "2 threads are running. They pause while rein restarts. On 1.1.0, most continue on their own; the rest wait for you to press Continue.",
       ),
     ).toBeTruthy();
     expect(active.install).not.toHaveBeenCalled();
