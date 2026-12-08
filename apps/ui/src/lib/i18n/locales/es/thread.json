@@ -477,6 +477,7 @@
     "openAsThread": "Abrir como hilo",
     "new": "Nuevo",
     "unsupported": "Actualiza rein en el equipo de este hilo para hacer preguntas aparte.",
+    "notInSideChat": "Un chat lateral no puede abrir otro. Pregúntalo aquí como respuesta o en el hilo.",
     "noFinishedTurn": "Un chat lateral parte de un turno terminado. Pregunta cuando termine la primera respuesta.",
     "lead": "Pregunta sobre este hilo sin añadirle nada. El chat lateral ve la conversación hasta ahora y usa el mismo agente; el hilo sigue trabajando.",
     "ask": "Preguntar",

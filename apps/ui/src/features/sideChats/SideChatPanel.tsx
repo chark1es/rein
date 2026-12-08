@@ -21,10 +21,12 @@ import { glyphForThread, isTurnRunning } from "@/lib/agent";
 import { isUnread } from "@/lib/inbox";
 import { ensureThread, openThread, sendMessage, useApp, visitThread } from "@/lib/store/appStore";
 import type { StreamTurn } from "@/lib/store/projection";
+import { pushToast } from "@/lib/toast";
 import { visibleTurnItems } from "@/lib/toolCallMode";
 import { selectSideChat, useSelectedSideChat } from "./sideChatStore";
 import {
   lastReplyText,
+  parseSideChatCommand,
   shownSideChat,
   sideChatStart,
   sideChatsOf,
@@ -191,6 +193,12 @@ function SideChatView({ parent, side }: { parent: ThreadSummary; side: ThreadSum
   const send = async () => {
     const text = reply.trim();
     if (!text) return;
+    // `/btw` here cannot start another side chat; keep it rather than send
+    // the command to the agent as words.
+    if (parseSideChatCommand(text) !== null) {
+      pushToast({ variant: "error", title: t("sideChat.notInSideChat") });
+      return;
+    }
     setReply("");
     const result = await sendMessage(side.thread_id, text);
     if (result === "failed") setReply(text);

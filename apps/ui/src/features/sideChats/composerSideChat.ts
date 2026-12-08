@@ -14,7 +14,8 @@ import { parseSideChatCommand, sideChatStart } from "./sideChats";
 /**
  * What a send did with a side-chat command: `"none"` when the text is not one
  * (send it as usual), `"asked"` when the side chat started or the ask dialog
- * opened (clear the box), `"kept"` when it could not start (keep the text).
+ * opened (clear the box), `"kept"` when it could not start (keep the text):
+ * inside a side chat, on a daemon without side chats, or when the start failed.
  */
 export type SideChatSend = "none" | "asked" | "kept";
 
@@ -24,7 +25,17 @@ export async function sendAsSideChat(
   supported: boolean,
 ): Promise<SideChatSend> {
   const question = parseSideChatCommand(text);
-  if (question === null || !supported || thread.side_chat_of != null) return "none";
+  if (question === null) return "none";
+  // Sent as is, the agent would read the command as part of a message. Keep
+  // the text and say why nothing was asked.
+  if (thread.side_chat_of != null) {
+    pushToast({ variant: "error", title: i18n.t("thread:sideChat.notInSideChat") });
+    return "kept";
+  }
+  if (!supported) {
+    pushToast({ variant: "error", title: i18n.t("thread:sideChat.unsupported") });
+    return "kept";
+  }
   if (!question) {
     openSideChatAsk(thread.thread_id);
     return "asked";

@@ -17,6 +17,12 @@ vi.mock("@/features/threads/extras", async (importOriginal) => ({
   ...extras,
 }));
 
+const toasts = vi.hoisted(() => ({ pushToast: vi.fn() }));
+vi.mock("@/lib/toast", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/toast")>()),
+  ...toasts,
+}));
+
 vi.mock("@/lib/store/appStore", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/store/appStore")>()),
   ensureThread: vi.fn(),
@@ -119,6 +125,7 @@ function seed(threads: ThreadSummary[], logs: Record<string, StreamTurn[]>) {
 
 beforeEach(() => {
   extras.startSideChat.mockClear();
+  toasts.pushToast.mockClear();
   vi.mocked(visitThread).mockClear();
   extras.useThreadExtras.mockReturnValue(true);
 });
@@ -159,6 +166,25 @@ describe("the Side chat tab", () => {
     const restore = getState().ui.composerRestore;
     expect(restore?.threadId).toBe("parent");
     expect(restore?.prompt).toBe("> The lint step fails.\n\n");
+  });
+
+  it("keeps /btw typed in the follow-up field instead of sending it as words", () => {
+    const parent = summary();
+    const side = summary({
+      thread_id: "side_1",
+      side_chat_of: "parent",
+      forked_from: { thread_id: "parent", turn_id: "t1" },
+    });
+    seed([parent, side], { parent: parentTurns, side_1: parentTurns });
+    selectSideChat("parent", "side_1");
+    render(<SideChatPanel thread={parent} />);
+    const field = screen.getByRole("textbox", {
+      name: "Reply in the side chat",
+    }) as HTMLTextAreaElement;
+    fireEvent.change(field, { target: { value: "/btw deeper?" } });
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(field.value).toBe("/btw deeper?");
+    expect(toasts.pushToast).toHaveBeenCalled();
   });
 
   it("records an answer that lands while it shows as seen", () => {
@@ -244,7 +270,6 @@ describe("/btw in a thread's composer", () => {
   it("sends anything else as a normal message", async () => {
     seed([summary()], { parent: parentTurns });
     expect(await sendAsSideChat(summary(), "fix it", true)).toBe("none");
-    expect(await sendAsSideChat(summary(), "/btw why?", false)).toBe("none");
     expect(extras.startSideChat).not.toHaveBeenCalled();
   });
 
@@ -279,11 +304,23 @@ describe("/btw in a thread's composer", () => {
     expect(extras.startSideChat).not.toHaveBeenCalled();
   });
 
-  it("is an ordinary message inside a side chat", async () => {
+  it("keeps the text and says why inside a side chat, never sending the command", async () => {
     const side = summary({ thread_id: "side_1", side_chat_of: "parent" });
     seed([summary(), side], { parent: parentTurns, side_1: parentTurns });
-    expect(await sendAsSideChat(side, "/btw deeper?", true)).toBe("none");
+    expect(await sendAsSideChat(side, "/btw deeper?", true)).toBe("kept");
     expect(extras.startSideChat).not.toHaveBeenCalled();
+    expect(toasts.pushToast).toHaveBeenLastCalledWith(
+      expect.objectContaining({ title: expect.stringContaining("can't start another") }),
+    );
+  });
+
+  it("keeps the text and says why on a daemon without side chats", async () => {
+    seed([summary()], { parent: parentTurns });
+    expect(await sendAsSideChat(summary(), "/btw why?", false)).toBe("kept");
+    expect(extras.startSideChat).not.toHaveBeenCalled();
+    expect(toasts.pushToast).toHaveBeenLastCalledWith(
+      expect.objectContaining({ title: expect.stringContaining("Update rein") }),
+    );
   });
 
   it("keeps the text when the daemon refuses", async () => {

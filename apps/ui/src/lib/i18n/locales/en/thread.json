@@ -461,6 +461,7 @@
     "openAsThread": "Open as a thread",
     "new": "New",
     "unsupported": "Update rein on this thread's computer to ask side questions.",
+    "notInSideChat": "A side chat can't start another. Ask it here as a reply, or in the thread.",
     "noFinishedTurn": "A side chat starts from a finished turn. Ask once the first reply is done.",
     "lead": "Ask about this thread without adding to it. The side chat sees the conversation so far and runs on the same agent; the thread keeps working.",
     "ask": "Ask",
