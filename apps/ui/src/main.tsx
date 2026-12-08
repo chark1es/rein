@@ -20,6 +20,9 @@ import { prepareI18n } from "./lib/i18n";
 // primes the platform secret store before the first synchronous config read,
 // so no credential has to live in localStorage.
 import { preparePlatform } from "./lib/platform/mobile";
+// A screen loaded on first use whose code a deploy since renamed reloads the
+// page once, instead of failing (ADR-114).
+import { recoverFromStaleChunks } from "./lib/platform/staleChunks";
 
 const container = document.getElementById("root");
 
@@ -28,6 +31,7 @@ if (!container) {
   throw new Error("Root element #root is missing from index.html");
 }
 
+recoverFromStaleChunks();
 const languageReady = prepareI18n();
 void Promise.allSettled([preparePlatform(), languageReady]).finally(() => {
   createRoot(container).render(

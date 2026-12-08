@@ -73,5 +73,9 @@
     "useTyped": "Usar «{{model}}»",
     "noMatch": "Ningún modelo coincide.",
     "current": "(actual)"
+  },
+  "paneLoadFailed": {
+    "title": "Esta pantalla no se cargó",
+    "body": "No se pudo obtener su código. Puede que no tengas conexión o que rein se haya actualizado después de abrir esta ventana. Reintentar la vuelve a cargar y, si hace falta, recarga rein."
   }
 }
