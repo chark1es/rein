@@ -531,6 +531,27 @@ pub enum ClientRequest {
         /// Follow the machine settings.
         enabled: bool,
     },
+    /// Continue a turn a restart of rein cut short (ADR-117): the thread's
+    /// `restart_interrupted`. The daemon sends the continuation exactly once,
+    /// whoever asks first (this request, a resend of it, or the daemon's own
+    /// automatic continuation); a later ask for the same turn is answered as
+    /// done. Refused when another turn started since. Needs
+    /// `hello.continue_after_restart`.
+    ContinueThread {
+        /// Thread to continue.
+        thread_id: ThreadId,
+        /// The cut-short turn, as `restart_interrupted` named it.
+        turn_id: TurnId,
+    },
+    /// Set whether one thread continues on its own after a restart
+    /// (ADR-117). `false` opts it out; **Continue** still works. Needs
+    /// `hello.continue_after_restart`.
+    SetThreadContinueAfterRestart {
+        /// Thread to change.
+        thread_id: ThreadId,
+        /// Continue on its own, when the machine's setting allows it.
+        enabled: bool,
+    },
     /// Record that the person opened a thread; this clears `unread`.
     VisitThread {
         /// Thread that was opened.
@@ -2532,6 +2553,8 @@ impl ClientRequest {
             | Self::ReorderPinnedThread { .. }
             | Self::ReorderActiveThread { .. }
             | Self::SetThreadAutoSettle { .. }
+            | Self::ContinueThread { .. }
+            | Self::SetThreadContinueAfterRestart { .. }
             | Self::VisitThread { .. }
             | Self::SetThreadRuntimeMode { .. }
             | Self::SetThreadModel { .. }
@@ -3214,6 +3237,20 @@ mod tests {
             ),
             (
                 ClientRequest::SetThreadAutoSettle {
+                    thread_id: thread(),
+                    enabled: false,
+                },
+                Approve,
+            ),
+            (
+                ClientRequest::ContinueThread {
+                    thread_id: thread(),
+                    turn_id: TurnId::new("turn_cut_short"),
+                },
+                Approve,
+            ),
+            (
+                ClientRequest::SetThreadContinueAfterRestart {
                     thread_id: thread(),
                     enabled: false,
                 },

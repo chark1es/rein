@@ -1923,6 +1923,13 @@ impl Connection {
                             client_message_ids: true,
                             connect_sign_in: !self.origin.is_remote(),
                             thread_extras: true,
+                            continue_after_restart: Some(
+                                self.state
+                                    .manager
+                                    .thread_lifecycle_settings()
+                                    .await
+                                    .continue_after_restart,
+                            ),
                             thread_search: true,
                         })
                     }
@@ -3733,6 +3740,8 @@ mod tests {
             previous_harnesses: Vec::new(),
             side_chat_of: None,
             pull_request: None,
+            restart_interrupted: None,
+            continue_after_restart: true,
         }
     }
 

@@ -226,7 +226,8 @@
     "regenerateTitle": "Regenerate title",
     "sideChat": "Ask a side question…",
     "moveToProject": "Move to project…",
-    "turnIntoProject": "Turn into project"
+    "turnIntoProject": "Turn into project",
+    "continueAfterRestart": "Continue after restarts"
   },
   "snooze": {
     "inMinutes_one": "In {{count, number}} minute",

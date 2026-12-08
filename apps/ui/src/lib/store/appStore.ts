@@ -302,6 +302,12 @@ export type AppState = {
    */
   threadLifecycle: number;
   /**
+   * Whether the connected daemon continues turns a restart cut short
+   * (`hello.continue_after_restart`, ADR-117): `null` for an older daemon,
+   * which cannot, else its machine setting.
+   */
+  continueAfterRestart: boolean | null;
+  /**
    * The connect machine the connected daemon owns, from its `hello`.
    *
    * A direct socket reaches exactly this daemon, so this is the machine the
@@ -386,6 +392,7 @@ function createInitialState(): AppState {
     localHostId: null,
     daemonTimezone: null,
     threadLifecycle: 1,
+    continueAfterRestart: null,
     daemonMachineId: null,
     pendingCreates: [],
     pendingActions: {},
@@ -1228,6 +1235,7 @@ export function startConnection(): void {
       localHostId: info.localHostId,
       daemonTimezone: info.daemonTimezone || null,
       threadLifecycle: info.threadLifecycle,
+      continueAfterRestart: info.continueAfterRestart ?? null,
       daemonMachineId: info.daemonMachineId,
       connection: { ...state.connection, error: null },
     });
@@ -2216,6 +2224,8 @@ export type ThreadActionKind =
   | "snooze"
   | "wake"
   | "autoSettle"
+  | "continue"
+  | "continueAfterRestart"
   | "reorder"
   | "interrupt"
   | "mode"
@@ -2253,7 +2263,9 @@ async function runThreadAction(
         | "unpin_thread"
         | "reorder_active_thread"
         | "reorder_pinned_thread"
-        | "set_thread_auto_settle";
+        | "set_thread_auto_settle"
+        | "continue_thread"
+        | "set_thread_continue_after_restart";
     }
   >,
 ): Promise<boolean> {
@@ -2615,6 +2627,52 @@ export async function setThreadAutoSettle(threadId: ThreadId, enabled: boolean):
   if (!threadLifecycleSupported()) return false;
   return runThreadAction(threadId, "autoSettle", {
     type: "set_thread_auto_settle",
+    thread_id: threadId,
+    enabled,
+  });
+}
+
+/**
+ * Whether the connected daemon keeps turns a restart cut short and answers
+ * Continue for them (ADR-117).
+ */
+export function restartContinueSupported(state: AppState = getState()): boolean {
+  return state.continueAfterRestart !== null;
+}
+
+/**
+ * Keeps the connected daemon's **Continue threads after restarts** answer
+ * current after a save, so an update's question words it right without a
+ * reconnect. An older daemon (`null`) stays as it is.
+ */
+export function noteContinueAfterRestart(enabled: boolean | undefined): void {
+  const state = getState();
+  if (state.continueAfterRestart === null) return;
+  const next = enabled !== false;
+  if (state.continueAfterRestart !== next) setState({ ...state, continueAfterRestart: next });
+}
+
+/**
+ * Continue: picks up the turn a restart of rein cut short (ADR-117). The
+ * daemon sends the continuation once, however many devices ask.
+ */
+export async function continueThread(threadId: ThreadId, turnId: string): Promise<boolean> {
+  if (!restartContinueSupported()) return false;
+  return runThreadAction(threadId, "continue", {
+    type: "continue_thread",
+    thread_id: threadId,
+    turn_id: turnId,
+  });
+}
+
+/** Whether one thread continues on its own after a restart (ADR-117). */
+export async function setThreadContinueAfterRestart(
+  threadId: ThreadId,
+  enabled: boolean,
+): Promise<boolean> {
+  if (!restartContinueSupported()) return false;
+  return runThreadAction(threadId, "continueAfterRestart", {
+    type: "set_thread_continue_after_restart",
     thread_id: threadId,
     enabled,
   });

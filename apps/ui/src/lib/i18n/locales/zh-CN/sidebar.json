@@ -220,7 +220,8 @@
     "regenerateTitle": "重新生成标题",
     "sideChat": "提一个旁支问题…",
     "moveToProject": "移动到项目…",
-    "turnIntoProject": "转为项目"
+    "turnIntoProject": "转为项目",
+    "continueAfterRestart": "重启后继续"
   },
   "snooze": {
     "inMinutes_other": "{{count, number}} 分钟后",

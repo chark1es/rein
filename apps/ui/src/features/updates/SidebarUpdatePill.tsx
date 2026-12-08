@@ -5,6 +5,7 @@ import { useTranslation } from "react-i18next";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { Popover } from "@/components/common/Popover";
 import { formatNumber } from "@/lib/i18n";
+import { useApp } from "@/lib/store/appStore";
 
 import { canCheck, type UpdatePill, updatePill } from "./appUpdateLogic";
 import {
@@ -185,6 +186,9 @@ export function AppUpdateRestartDialog() {
   const confirming = useAppUpdate((view) => view.confirming);
   const count = useAppUpdate((view) => view.runningCount);
   const version = useAppUpdate((view) => view.update?.downloadedVersion ?? null);
+  // The count comes from this computer's daemon, which then also says
+  // whether its turns pause and continue rather than stop (ADR-117).
+  const continues = useApp((state) => state.continueAfterRestart === true);
   if (!version) return null;
   return (
     <ConfirmDialog
@@ -193,7 +197,9 @@ export function AppUpdateRestartDialog() {
       description={
         count === null
           ? t("update.confirmBodyUnknown", { version })
-          : t("update.confirmBody", { count, version })
+          : continues
+            ? t("update.confirmBodyContinue", { count, version })
+            : t("update.confirmBody", { count, version })
       }
       confirmLabel={t("update.confirmAction")}
       onOpenChange={setRestartConfirming}

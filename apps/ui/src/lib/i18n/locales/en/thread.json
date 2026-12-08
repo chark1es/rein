@@ -471,6 +471,12 @@
     "followUp": "Reply in the side chat",
     "send": "Send"
   },
+  "restart": {
+    "cutShort": "rein restarted while this turn was running.",
+    "noResume": "This agent can’t resume its conversation, so Continue sends it the thread so far.",
+    "continue": "Continue",
+    "continuing": "Continuing…"
+  },
   "message": {
     "copy": "Copy message",
     "copied": "Copied",

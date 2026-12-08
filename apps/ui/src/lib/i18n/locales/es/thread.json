@@ -487,6 +487,12 @@
     "followUp": "Responder en el chat lateral",
     "send": "Enviar"
   },
+  "restart": {
+    "cutShort": "rein se reinició mientras este turno estaba en ejecución.",
+    "noResume": "Este agente no puede retomar su conversación, así que Continuar le envía el hilo hasta ahora.",
+    "continue": "Continuar",
+    "continuing": "Continuando…"
+  },
   "message": {
     "copy": "Copiar mensaje",
     "copied": "Copiado",

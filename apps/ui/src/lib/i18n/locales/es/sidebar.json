@@ -232,7 +232,8 @@
     "regenerateTitle": "Regenerar título",
     "sideChat": "Hacer una pregunta aparte…",
     "moveToProject": "Mover a proyecto…",
-    "turnIntoProject": "Convertir en proyecto"
+    "turnIntoProject": "Convertir en proyecto",
+    "continueAfterRestart": "Continuar tras reinicios"
   },
   "snooze": {
     "inMinutes_one": "En {{count, number}} minuto",

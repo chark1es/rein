@@ -220,7 +220,8 @@
     "regenerateTitle": "タイトルを再生成",
     "sideChat": "サイドで質問する…",
     "moveToProject": "プロジェクトへ移動…",
-    "turnIntoProject": "プロジェクトにする"
+    "turnIntoProject": "プロジェクトにする",
+    "continueAfterRestart": "再起動後に続行"
   },
   "snooze": {
     "inMinutes_other": "{{count, number}} 分後",

@@ -2,7 +2,7 @@
 
 import { formatList, formatNumber, i18n } from "@/lib/i18n";
 
-import type { HostRun, RunFailure, SkipReason } from "./hostUpdateLogic";
+import { type HostRun, type RunFailure, type SkipReason, turnsContinue } from "./hostUpdateLogic";
 
 export function skipText(reason: SkipReason): string {
   return i18n.t(`settings:hostUpdate.skip.${reason}`);
@@ -72,7 +72,7 @@ export function runText(run: HostRun): string {
 
 /** The body of the "stop running work?" question. */
 export function confirmText(
-  machines: ReadonlyArray<{ name: string; running: number | null }>,
+  machines: ReadonlyArray<{ name: string; running: number | null; continues?: boolean }>,
 ): string {
   const t = i18n.t.bind(i18n);
   const names = machines.map((machine) =>
@@ -80,7 +80,19 @@ export function confirmText(
       ? t("settings:hostUpdate.confirmMachineUnknown", { name: machine.name })
       : t("settings:hostUpdate.confirmMachine", { name: machine.name, count: machine.running }),
   );
-  return t("settings:hostUpdate.confirmBody", {
-    machines: formatList(names, "conjunction", "long"),
-  });
+  return t(
+    turnsContinue(machines)
+      ? "settings:hostUpdate.confirmBodyContinue"
+      : "settings:hostUpdate.confirmBody",
+    { machines: formatList(names, "conjunction", "long") },
+  );
+}
+
+/** The update question's title: stop running work, or just restart (ADR-117). */
+export function confirmTitle(machines: ReadonlyArray<{ continues?: boolean }>): string {
+  return i18n.t(
+    turnsContinue(machines)
+      ? "settings:hostUpdate.confirmTitleContinue"
+      : "settings:hostUpdate.confirmTitle",
+  );
 }
