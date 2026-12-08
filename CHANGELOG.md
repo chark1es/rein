@@ -20,11 +20,13 @@ All notable changes to rein are recorded here. The format follows
 - **Mention threads, projects, models and pull requests.** `@` now also finds threads, projects
   and models, and `#` finds the workspace's open pull requests. A thread or pull request becomes a
   chip above the box (hover it for its card); pasting a rein thread link or dragging a thread from
-  the sidebar onto the composer does the same. Chips stay with the draft and are sent as plain
-  lines the agent can read.
+  the sidebar onto the composer does the same (the drop outline shows only on a composer that will
+  take it). Chips stay with the draft and are sent as plain lines the agent can read, so a reply
+  of chips alone can wait in the outbox while offline.
 - **Prompt stash.** `⌘S` / `Ctrl+S` puts the draft (text, files and chips) aside; press it again in
   an empty composer to bring back the newest. Each draft keeps up to 20, so a second stash never
-  replaces the first.
+  replaces the first. If the browser's storage is full, the stash is kept for this window; the box
+  only empties once the stash is safe.
 - **Picker shortcuts.** Model `⌘⌥M`, reasoning effort `⌘⇧E`, and for a new thread branch `⌘⇧G`,
   local or new worktree `⌘⇧X` and host `⌘⌥⇧H`. All can be changed in Settings → Shortcuts.
 
