@@ -292,6 +292,69 @@ pub struct ThreadMeta {
     /// session accepts the prompt that carried the handoff, so a failed start
     /// does not lose the history a later message needs.
     pub handoff_pending: bool,
+    /// What restarts of rein left on this thread (ADR-117): the turn one cut
+    /// short, the newest continuation rein started, and the thread's own
+    /// opt-out from continuing on its own.
+    pub restart: RestartRecord,
+}
+
+/// What restarts of rein left on a thread (ADR-117).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestartRecord {
+    /// The turn a restart cut short, while it waits to continue.
+    ///
+    /// Cleared in the append that starts the thread's next turn, whichever
+    /// turn that is, so a continuation can never be sent after the person
+    /// moved on, and never twice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interrupted: Option<InterruptedTurn>,
+    /// The newest continuation rein started, so a turn that keeps getting cut
+    /// short stops continuing on its own (T3 Code stops after three).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continued: Option<ContinuedTurn>,
+    /// The person opted this thread out of continuing on its own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub opt_out: bool,
+}
+
+/// A turn a restart cut short (ADR-117).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InterruptedTurn {
+    /// The turn.
+    pub turn_id: rein_protocol::TurnId,
+    /// When the daemon stopped it, or found it after a crash.
+    pub at: DateTime<Utc>,
+    /// How the daemon went away.
+    pub cause: RestartCause,
+    /// How many restarts in a row cut this work short: 1 for an ordinary
+    /// turn, one more than its source for a continuation that was itself cut
+    /// short.
+    pub chain: u32,
+    /// Something only the person can answer was waiting (an approval or a
+    /// question), so rein does not continue it on its own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub awaiting_person: bool,
+}
+
+/// How the daemon went away under a running turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestartCause {
+    /// A planned stop: an update, a quit, a service restart or a reboot.
+    Stopped,
+    /// The daemon did not stop cleanly; the next start found the turn open.
+    Crashed,
+}
+
+/// A continuation rein started for a cut-short turn (ADR-117).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContinuedTurn {
+    /// The continuation's own turn.
+    pub turn_id: rein_protocol::TurnId,
+    /// The chain of the turn it continued.
+    pub chain: u32,
+    /// When it started.
+    pub at: DateTime<Utc>,
 }
 
 impl ThreadMeta {
@@ -339,6 +402,7 @@ impl ThreadMeta {
             switch_generation: 0,
             chat: false,
             start_id: None,
+            restart: RestartRecord::default(),
         }
     }
 
@@ -1492,6 +1556,7 @@ impl SqliteJournal {
                 context_json   TEXT,
                 reported_model TEXT,
                 effort_named   INTEGER,
+                restart_json   TEXT,
                 queued_json    TEXT NOT NULL DEFAULT '[]',
                 claimed_json   TEXT NOT NULL DEFAULT '[]'
             )",
@@ -1531,6 +1596,7 @@ impl SqliteJournal {
                 ("claimed_json", "TEXT NOT NULL DEFAULT '[]'"),
                 ("reported_model", "TEXT"),
                 ("effort_named", "INTEGER"),
+                ("restart_json", "TEXT"),
             ],
         )
         .await?;
@@ -2168,10 +2234,14 @@ async fn upsert_thread_on(
         .as_ref()
         .map(serde_json::to_string)
         .transpose()?;
+    // An untouched record stays NULL, as every row before ADR-117 is.
+    let restart_json = (meta.restart != RestartRecord::default())
+        .then(|| serde_json::to_string(&meta.restart))
+        .transpose()?;
     sqlx::query(
         "INSERT INTO daemon_threads
-            (thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, provider_turns_json, forked_json, handoff_pending, switch_generation, chat, start_id, context_json, reported_model, effort_named)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, provider_turns_json, forked_json, handoff_pending, switch_generation, chat, start_id, context_json, reported_model, effort_named, restart_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(thread_id) DO UPDATE SET
             host = excluded.host,
             harness = excluded.harness,
@@ -2205,7 +2275,8 @@ async fn upsert_thread_on(
             start_id = excluded.start_id,
             context_json = excluded.context_json,
             reported_model = excluded.reported_model,
-            effort_named = excluded.effort_named",
+            effort_named = excluded.effort_named,
+            restart_json = excluded.restart_json",
     )
     .bind(meta.thread_id.as_str())
     .bind(meta.host.as_str())
@@ -2242,6 +2313,7 @@ async fn upsert_thread_on(
     .bind(context_json)
     .bind(meta.reported_model.as_deref())
     .bind(meta.effort_named.map(i64::from))
+    .bind(restart_json)
     .execute(&mut *conn)
     .await?;
     Ok(())
@@ -2412,7 +2484,7 @@ impl Journal for SqliteJournal {
 
     async fn list_threads(&self) -> Result<Vec<ThreadMeta>, JournalError> {
         let rows = sqlx::query(
-            "SELECT thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, provider_turns_json, forked_json, handoff_pending, switch_generation, chat, start_id, context_json, reported_model, effort_named
+            "SELECT thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, provider_turns_json, forked_json, handoff_pending, switch_generation, chat, start_id, context_json, reported_model, effort_named, restart_json
              FROM daemon_threads ORDER BY created_at ASC",
         )
         .fetch_all(&self.pool)
@@ -2511,6 +2583,12 @@ impl Journal for SqliteJournal {
                 switch_generation: row.try_get::<i64, _>("switch_generation").unwrap_or(0) as u64,
                 chat: row.try_get::<i64, _>("chat").unwrap_or(0) != 0,
                 start_id: row.try_get::<Option<String>, _>("start_id").unwrap_or(None),
+                restart: row
+                    .try_get::<Option<String>, _>("restart_json")
+                    .ok()
+                    .flatten()
+                    .and_then(|json| serde_json::from_str(&json).ok())
+                    .unwrap_or_default(),
             });
         }
         Ok(metas)

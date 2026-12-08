@@ -76,7 +76,7 @@ pub use common::{
     ActivePlacement, AgentState, ApprovalDecision, ApprovalKind, ApprovalOption,
     DEFAULT_AUTO_SETTLE_DAYS, DeviceInfo, DroppedSetting, DroppedSettingKind, ForkRef, HarnessKind,
     HostSummary, Item, MAX_SNOOZE_PRESET_MINUTES, MAX_SNOOZE_PRESETS, MatchUnit, MessageRole,
-    PlanStep, QUEUE_PAGE_BYTES, QUEUE_PAGE_MESSAGES, QueuedMessage, RuntimeMode, SettledOverride,
+    PlanStep, QUEUE_PAGE_BYTES, QUEUE_PAGE_MESSAGES, QueuedMessage, RestartInterruption, RuntimeMode, SettledOverride,
     SnoozePresetDay, SnoozePresetSetting, ThreadFilter, ThreadLifecycleSettings,
     ThreadLifecycleView, ThreadOrderKey, ThreadSection, ThreadSummary, ThreadTab, ThreadWait,
     ToolCall, ToolCallStatus, ToolStats, Topic, TurnStatus, Usage, WaitTaskKind, WorktreeRequest,

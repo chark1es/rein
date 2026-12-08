@@ -1613,6 +1613,15 @@ impl BoundDaemon {
             }
             routes
         };
+        // Turns the last stop or crash cut short continue now that every
+        // service a session needs is up (ADR-117). In the background: a
+        // session start must never hold the listener back.
+        {
+            let manager = Arc::clone(&manager);
+            tokio::spawn(async move {
+                manager.continue_restarted_threads().await;
+            });
+        }
         server::serve_all(routes, shutdown).await?;
         // Clones are stopped first and in the background: their wait is
         // bounded (`SHUTDOWN_CLONE_WAIT`) and runs alongside the rest, so the

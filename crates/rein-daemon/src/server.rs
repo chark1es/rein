@@ -1897,6 +1897,13 @@ impl Connection {
                             ),
                             client_message_ids: true,
                             connect_sign_in: !self.origin.is_remote(),
+                            continue_after_restart: Some(
+                                self.state
+                                    .manager
+                                    .thread_lifecycle_settings()
+                                    .await
+                                    .continue_after_restart,
+                            ),
                         })
                     }
                 }

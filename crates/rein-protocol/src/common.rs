@@ -250,6 +250,14 @@ pub struct ThreadLifecycleSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub snooze_presets: Option<Vec<SnoozePresetSetting>>,
+    /// Continue threads after restarts (ADR-117, T3 Code's setting of the
+    /// same name): after an update, a crash or a reboot, a turn rein cut
+    /// short continues on its own where the harness can resume its
+    /// conversation. On by default; a thread can opt out on its own. A save
+    /// from a client that predates it turns it back on.
+    #[serde(default = "default_true")]
+    #[ts(as = "Option<bool>", optional)]
+    pub continue_after_restart: bool,
 }
 
 impl Default for ThreadLifecycleSettings {
@@ -259,8 +267,29 @@ impl Default for ThreadLifecycleSettings {
             settle_on_merge: true,
             keep_pull_requests: false,
             snooze_presets: Some(default_snooze_presets()),
+            continue_after_restart: true,
         }
     }
+}
+
+/// A turn a restart of rein cut short, which has not continued yet
+/// (ADR-117).
+///
+/// Set when the daemon stopped (an update, a quit, a reboot) or crashed
+/// while the turn ran. It clears when the thread's next turn starts: the
+/// continuation rein sends on its own, the person's **Continue**, or any
+/// message they send.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct RestartInterruption {
+    /// The turn that was cut short.
+    pub turn_id: crate::ids::TurnId,
+    /// When rein stopped it (for a crash, when the restarted daemon found it).
+    pub at: DateTime<Utc>,
+    /// Whether the harness continues its own conversation on the next start
+    /// (Claude Code `--resume`, Codex `thread/resume`, ACP `session/load` or
+    /// `session/resume`). When it cannot, **Continue** hands a fresh session
+    /// the thread's history instead, and rein never continues it on its own.
+    pub native_resume: bool,
 }
 
 impl ThreadLifecycleSettings {
@@ -941,6 +970,16 @@ pub struct ThreadSummary {
     #[serde(default)]
     #[ts(as = "Option<Vec<ThreadWait>>", optional)]
     pub waits: Vec<ThreadWait>,
+    /// The turn a restart of rein cut short, while it waits to continue
+    /// (ADR-117). A client offers **Continue** for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub restart_interrupted: Option<RestartInterruption>,
+    /// Whether this thread continues on its own after a restart, when the
+    /// machine's setting allows it (ADR-117). An older daemon omits it.
+    #[serde(default = "default_true")]
+    #[ts(as = "Option<bool>", optional)]
+    pub continue_after_restart: bool,
 }
 
 /// The ADR-056 lifecycle facts of one thread, flattened into
@@ -1449,6 +1488,8 @@ mod tests {
             chat: false,
             start_id: None,
             waits: Vec::new(),
+            restart_interrupted: None,
+            continue_after_restart: true,
         }
     }
 
