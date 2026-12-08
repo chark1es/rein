@@ -58,25 +58,43 @@ function citeSource(node: Node | null): HTMLElement | null {
   return element?.closest<HTMLElement>("[data-cite-source]") ?? null;
 }
 
-type Anchor = { text: string; top: number; left: number };
+type Anchor = { text: string; top: number; left: number; touch: boolean };
 
-/** Where the action sits: just under the selection's end, kept on screen. */
-function anchorFor(range: Range): { top: number; left: number } | null {
+/** How long a touch selection must hold still before the action shows. */
+export const TOUCH_SETTLE_MS = 350;
+
+/**
+ * Where the action sits: just under the selection's end, kept on screen. On
+ * touch it drops further, below the selection handles, because the system's
+ * own Copy menu sits above the selection; with no room below it goes above
+ * the selection's first line, clear of that menu.
+ */
+function anchorFor(range: Range, touch: boolean): { top: number; left: number } | null {
   const rects = Array.from(range.getClientRects()).filter((rect) => rect.width > 0);
+  const first = rects[0] ?? range.getBoundingClientRect();
   const last = rects.at(-1) ?? range.getBoundingClientRect();
   if (!last || (last.width === 0 && last.height === 0)) return null;
-  const width = 170;
+  const width = touch ? 200 : 170;
+  const height = touch ? 40 : 28;
+  const gap = touch ? 30 : 6;
   const left = Math.max(8, Math.min(last.right - width / 2, window.innerWidth - width - 8));
-  const below = last.bottom + 6;
-  const top = below + 32 > window.innerHeight ? Math.max(8, last.top - 38) : below;
-  return { top, left };
+  const below = last.bottom + gap;
+  if (below + height + 8 <= window.innerHeight) return { top: below, left };
+  const above = (first?.top ?? last.top) - height - (touch ? 56 : 10);
+  return { top: Math.max(8, above), left };
 }
 
 /**
  * "Quote in composer" (T3's "Cite in composer"): selecting text in one of
  * the agent's replies or plans in `container` offers a small action that adds
- * it to this thread's composer as a quote, with the caret after it.
- * `container` is the thread pane; only selections inside it count.
+ * it to this thread's composer as a quote, with the caret after it, ready for
+ * the person's comment. `container` is the thread pane; only selections
+ * inside it count.
+ *
+ * A mouse or keyboard selection settles on mouseup or keyup. A touch
+ * selection is made with the system's handles, which send no mouseup, so on
+ * touch the action follows `selectionchange` once the selection has held
+ * still for {@link TOUCH_SETTLE_MS} (ADR-118).
  */
 export function ThreadCite({
   threadId,
@@ -87,6 +105,10 @@ export function ThreadCite({
 }) {
   const { t } = useTranslation("thread");
   const [anchor, setAnchor] = useState<Anchor | null>(null);
+  // The last pointer that touched the page: a finger, or a mouse or pen.
+  const touch = useRef(false);
+  // A press on the action itself: the tap may collapse the selection first.
+  const pressing = useRef(false);
 
   const read = useCallback(() => {
     const selection = window.getSelection();
@@ -102,28 +124,61 @@ export function ThreadCite({
       return;
     }
     const text = selection.toString();
-    const at = anchorFor(selection.getRangeAt(0));
-    setAnchor(text.trim() && at ? { text, ...at } : null);
+    const at = anchorFor(selection.getRangeAt(0), touch.current);
+    setAnchor(text.trim() && at ? { text, ...at, touch: touch.current } : null);
   }, [container]);
 
   useEffect(() => {
     if (!container) return;
+    let settle: ReturnType<typeof setTimeout> | null = null;
+    const clearSettle = () => {
+      if (settle) clearTimeout(settle);
+      settle = null;
+    };
+    const onPointer = (event: PointerEvent) => {
+      touch.current = event.pointerType === "touch" || event.pointerType === "pen";
+    };
     // Mouse selections settle on mouseup; keyboard ones on keyup.
-    const onUp = () => requestAnimationFrame(read);
+    const onUp = () => {
+      if (touch.current) return;
+      requestAnimationFrame(read);
+    };
+    const onKeyUp = () => {
+      touch.current = false;
+      requestAnimationFrame(read);
+    };
     const onChange = () => {
       const selection = window.getSelection();
-      if (!selection || selection.isCollapsed) setAnchor(null);
+      if (!selection || selection.isCollapsed) {
+        clearSettle();
+        if (!pressing.current) setAnchor(null);
+        return;
+      }
+      if (!touch.current) return;
+      // A handle is moving: hide until it stops, then show at the new end.
+      setAnchor(null);
+      clearSettle();
+      settle = setTimeout(() => {
+        settle = null;
+        read();
+      }, TOUCH_SETTLE_MS);
     };
-    const hide = () => setAnchor(null);
+    const hide = () => {
+      clearSettle();
+      setAnchor(null);
+    };
+    document.addEventListener("pointerdown", onPointer, { capture: true, passive: true });
     document.addEventListener("mouseup", onUp);
-    document.addEventListener("keyup", onUp);
+    document.addEventListener("keyup", onKeyUp);
     document.addEventListener("selectionchange", onChange);
     // Scroll does not bubble; the capture phase sees the stream's own scroll.
     container.addEventListener("scroll", hide, { capture: true, passive: true });
     window.addEventListener("resize", hide);
     return () => {
+      clearSettle();
+      document.removeEventListener("pointerdown", onPointer, { capture: true });
       document.removeEventListener("mouseup", onUp);
-      document.removeEventListener("keyup", onUp);
+      document.removeEventListener("keyup", onKeyUp);
       document.removeEventListener("selectionchange", onChange);
       container.removeEventListener("scroll", hide, { capture: true });
       window.removeEventListener("resize", hide);
@@ -135,10 +190,20 @@ export function ThreadCite({
     <button
       type="button"
       className="q-cite"
+      data-touch={anchor.touch ? "" : undefined}
       style={{ top: anchor.top, left: anchor.left }}
-      // Keep the selection: a mousedown on a button would otherwise clear it.
+      // Keep the selection: a press on a button would otherwise clear it,
+      // and on touch the tap may clear it anyway, so the text is kept here.
+      onPointerDown={(event) => {
+        event.preventDefault();
+        pressing.current = true;
+      }}
+      onPointerCancel={() => {
+        pressing.current = false;
+      }}
       onMouseDown={(event) => event.preventDefault()}
       onClick={() => {
+        pressing.current = false;
         if (citeIntoComposer(threadId, anchor.text)) window.getSelection()?.removeAllRanges();
         setAnchor(null);
       }}

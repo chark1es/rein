@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { getState, store } from "@/lib/store/appStore";
 import { installPopupStubs } from "@/test/popups";
-import { MessageCopyButton, ThreadCite } from "./MessageActions";
+import { MessageCopyButton, ThreadCite, TOUCH_SETTLE_MS } from "./MessageActions";
 
 beforeAll(() => installPopupStubs());
 
@@ -81,6 +81,72 @@ describe("ThreadCite", () => {
     });
     expect(window.getSelection()?.isCollapsed ?? true).toBe(true);
     expect(screen.queryByRole("button", { name: "Quote in composer" })).toBeNull();
+  });
+
+  /** A finger's long-press selection: no mouseup, only selection changes. */
+  function touchSelect(id: string, start: number, end: number): void {
+    document.dispatchEvent(
+      Object.assign(new Event("pointerdown", { bubbles: true }), { pointerType: "touch" }),
+    );
+    const text = pane.querySelector(`#${id}`)?.firstChild as Text;
+    const range = document.createRange();
+    range.setStart(text, start);
+    range.setEnd(text, end);
+    const selection = window.getSelection();
+    selection?.removeAllRanges();
+    selection?.addRange(range);
+    document.dispatchEvent(new Event("selectionchange"));
+  }
+
+  describe("on touch", () => {
+    beforeEach(() => vi.useFakeTimers());
+    afterEach(() => vi.useRealTimers());
+
+    it("waits for the handles to stop, then offers a thumb-sized Quote under them", () => {
+      render(<ThreadCite threadId="th_1" container={pane} />);
+      touchSelect("reply", 4, 9);
+      // Still moving: nothing yet.
+      act(() => vi.advanceTimersByTime(TOUCH_SETTLE_MS - 50));
+      expect(screen.queryByRole("button", { name: "Quote in composer" })).toBeNull();
+      // The handle moved on: the wait starts again.
+      touchSelect("reply", 4, 18);
+      act(() => vi.advanceTimersByTime(TOUCH_SETTLE_MS - 50));
+      expect(screen.queryByRole("button", { name: "Quote in composer" })).toBeNull();
+      act(() => vi.advanceTimersByTime(60));
+      const quote = screen.getByRole("button", { name: "Quote in composer" });
+      expect(quote.hasAttribute("data-touch")).toBe(true);
+      // Below the selection's handles, not on the system menu above it.
+      expect(Number.parseFloat(quote.style.top)).toBeGreaterThanOrEqual(36 + 30);
+    });
+
+    it("keeps the action when the tap on it clears the selection first", () => {
+      render(<ThreadCite threadId="th_1" container={pane} />);
+      touchSelect("reply", 4, 18);
+      act(() => vi.advanceTimersByTime(TOUCH_SETTLE_MS));
+      const quote = screen.getByRole("button", { name: "Quote in composer" });
+      fireEvent.pointerDown(quote);
+      act(() => {
+        window.getSelection()?.removeAllRanges();
+        document.dispatchEvent(new Event("selectionchange"));
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Quote in composer" }));
+      expect(getState().ui.composerRestore).toMatchObject({
+        threadId: "th_1",
+        prompt: "> cache is cold\n\n",
+      });
+      expect(screen.queryByRole("button", { name: "Quote in composer" })).toBeNull();
+    });
+
+    it("hides when the selection goes away", () => {
+      render(<ThreadCite threadId="th_1" container={pane} />);
+      touchSelect("reply", 4, 18);
+      act(() => vi.advanceTimersByTime(TOUCH_SETTLE_MS));
+      act(() => {
+        window.getSelection()?.removeAllRanges();
+        document.dispatchEvent(new Event("selectionchange"));
+      });
+      expect(screen.queryByRole("button", { name: "Quote in composer" })).toBeNull();
+    });
   });
 
   it("offers nothing for the person's own messages", async () => {

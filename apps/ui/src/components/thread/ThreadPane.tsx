@@ -302,7 +302,7 @@ export function ThreadPane({ threadId }: { threadId: string }) {
       />
 
       {loaded ? <ThreadFindBar threadId={threadId} turns={turns} root={mainEl} /> : null}
-      {isPhone ? null : <ThreadCite threadId={threadId} container={mainEl} />}
+      <ThreadCite threadId={threadId} container={mainEl} />
 
       {loaded && offline && isWorking(summary) ? (
         <div
