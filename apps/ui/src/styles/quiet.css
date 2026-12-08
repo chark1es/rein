@@ -4344,13 +4344,6 @@ dl.q-tool-io-in {
     translate: 0 8px;
   }
 }
-/* Reduced motion: the dialog and its scrim simply appear, as UI SDK dialogs do. */
-@media (prefers-reduced-motion: reduce) {
-  .q-switch-dialog,
-  .q-switch-scrim {
-    animation: none;
-  }
-}
 .q-pal-kbd {
   margin-left: auto;
   display: inline-flex;
@@ -9082,6 +9075,14 @@ button.q-upd-notes {
 }
 .q-switch-dialog:focus {
   outline: none;
+}
+/* Reduced motion: the dialog and its scrim simply appear, as UI SDK dialogs do.
+   It sits after both rules so it wins over their animation shorthand. */
+@media (prefers-reduced-motion: reduce) {
+  .q-switch-dialog,
+  .q-switch-scrim {
+    animation: none;
+  }
 }
 .q-switch-sheet {
   max-height: min(72dvh, calc(100dvh - 64px));
