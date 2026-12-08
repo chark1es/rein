@@ -992,6 +992,10 @@ struct Inner {
     /// Pauses a fork between appending its copy and publishing its summary.
     #[cfg(test)]
     fork_publish_pause: std::sync::Mutex<Option<Arc<ForkPublishPause>>>,
+    /// Pauses a move between reading the thread's family and closing its
+    /// gates (ADR-112).
+    #[cfg(test)]
+    move_family_pause: std::sync::Mutex<Option<Arc<ForkPublishPause>>>,
     /// Pauses the auto-settle sweep after a thread passed the cheap check and
     /// before the decision made under its record lock.
     #[cfg(test)]
@@ -4913,6 +4917,8 @@ impl ThreadManager {
             controls_waiters: AtomicUsize::new(0),
             #[cfg(test)]
             fork_publish_pause: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            move_family_pause: std::sync::Mutex::new(None),
             #[cfg(test)]
             sweep_pause: std::sync::Mutex::new(None),
             #[cfg(test)]

@@ -9,6 +9,16 @@ use super::*;
 
 /// Longest side-chat question, in characters.
 pub const MAX_SIDE_QUESTION_CHARS: usize = 20_000;
+/// How many times a move reads a thread's family again when a side chat or
+/// subagent appeared while it closed the gates.
+const MOVE_FAMILY_ATTEMPTS: usize = 3;
+
+/// A family's thread ids in order, to compare two reads of it.
+fn family_ids(family: &[(ThreadId, ThreadHandle)]) -> Vec<&str> {
+    let mut ids: Vec<&str> = family.iter().map(|(id, _)| id.as_str()).collect();
+    ids.sort_unstable();
+    ids
+}
 /// Longest side-chat title, in characters, before an ellipsis.
 const SIDE_TITLE_CHARS: usize = 80;
 
@@ -174,24 +184,45 @@ impl ThreadManager {
         project_path: &str,
     ) -> Result<ThreadSummary, ManagerError> {
         let handle = self.inner.handle(thread_id).await?;
-        let family = self.inner.thread_family(thread_id).await;
         // The settings and switch gates of the thread and of every child keep
         // a Send, a setting change or a provider switch from interleaving with
         // the move. They are taken in id order, like an approval's two gates,
         // so two operations on overlapping threads never wait on each other.
-        let mut gated: Vec<(ThreadId, ThreadHandle)> = family.clone();
-        gated.push((thread_id.clone(), handle.clone()));
-        gated.sort_by(|left, right| left.0.as_str().cmp(right.0.as_str()));
-        let mut _settings = Vec::with_capacity(gated.len());
-        for (_, gated_handle) in &gated {
-            let gate = gated_handle.lock().await.settings_lock.clone();
-            _settings.push(gate.lock_owned().await);
-        }
-        let mut _switches = Vec::with_capacity(gated.len());
-        for (_, gated_handle) in &gated {
-            let gate = gated_handle.lock().await.switch_lock.clone();
-            _switches.push(gate.lock_owned().await);
-        }
+        //
+        // A side chat takes its parent's switch gate while it is made, so once
+        // the parent's gate is held no new one can appear; one made between
+        // reading the family and closing the gates is found by the second
+        // read, and the gates are taken again with it included.
+        let mut attempts = 0;
+        let (family, _settings, _switches) = loop {
+            let family = self.inner.thread_family(thread_id).await;
+            #[cfg(test)]
+            self.inner.pause_move_family().await;
+            let mut gated: Vec<(ThreadId, ThreadHandle)> = family.clone();
+            gated.push((thread_id.clone(), handle.clone()));
+            gated.sort_by(|left, right| left.0.as_str().cmp(right.0.as_str()));
+            let mut settings = Vec::with_capacity(gated.len());
+            for (_, gated_handle) in &gated {
+                let gate = gated_handle.lock().await.settings_lock.clone();
+                settings.push(gate.lock_owned().await);
+            }
+            let mut switches = Vec::with_capacity(gated.len());
+            for (_, gated_handle) in &gated {
+                let gate = gated_handle.lock().await.switch_lock.clone();
+                switches.push(gate.lock_owned().await);
+            }
+            let now_family = self.inner.thread_family(thread_id).await;
+            if family_ids(&now_family) == family_ids(&family) {
+                break (family, settings, switches);
+            }
+            attempts += 1;
+            if attempts >= MOVE_FAMILY_ATTEMPTS {
+                return Err(ManagerError::Conflict(
+                    "The thread's side chats or subagents kept changing. Try the move again."
+                        .into(),
+                ));
+            }
+        };
         let now = self.now();
         {
             let record = handle.lock().await;
@@ -244,8 +275,9 @@ impl ThreadManager {
             self.inner.apply_move(&mut record, project_path).await?
         };
         // Every child was checked above under its gates, so only a journal
-        // write can fail here; the parent has already moved, so a child that
-        // cannot be written is logged and keeps its folder.
+        // write can fail here. Moving the children is best effort: the parent
+        // has already moved, so a child that cannot be written is logged and
+        // keeps its old folder (its next turn still runs there).
         for (child_id, child) in &family {
             let mut record = child.lock().await;
             if record.closed || same_folder(&record.meta.workspace_path, project_path) {
@@ -341,7 +373,7 @@ impl ThreadManager {
                 "a side question is at most {MAX_SIDE_QUESTION_CHARS} characters"
             )));
         }
-        {
+        let gate = {
             let handle = self.inner.handle(thread_id).await?;
             let record = handle.lock().await;
             if record.meta.side_chat_of.is_some() {
@@ -350,14 +382,20 @@ impl ThreadManager {
                     hint: Some("Ask the question here, or in the main thread.".into()),
                 });
             }
-        }
+            record.switch_lock.clone()
+        };
         let turn_id = match turn_id {
             Some(turn_id) => turn_id.clone(),
             None => self.inner.latest_finished_turn(thread_id).await?,
         };
+        // The parent's switch gate is held while the side chat is made, so a
+        // move of the parent either finds it or runs before it and has it copy
+        // the new folder: the side chat never stays behind in the old one.
+        let parent_gate = gate.lock_owned().await;
         let forked = self
             .fork_thread_as(thread_id, &turn_id, Some(side_chat_title(question)))
             .await?;
+        drop(parent_gate);
         self.send_message(&forked.thread_id, question.to_owned(), Vec::new())
             .await?;
         let summary = self
@@ -428,6 +466,21 @@ impl Inner {
                 message: "This thread has no finished turn to ask about yet.".into(),
                 hint: Some("Wait for the first reply, then ask your side question.".into()),
             })
+    }
+
+    /// Waits between a move's read of the family and its gates, when a test
+    /// installed a hold.
+    #[cfg(test)]
+    async fn pause_move_family(&self) {
+        let pause = self
+            .move_family_pause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(pause) = pause {
+            pause.appended.notify_one();
+            pause.resume.notified().await;
+        }
     }
 
     /// Every open thread nested under `thread_id`: its side chats and

@@ -378,6 +378,67 @@ async fn side_chats_move_with_their_thread_and_a_busy_one_refuses() {
 }
 
 #[tokio::test]
+async fn a_side_chat_started_while_a_move_reads_the_family_never_stays_behind() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let target = tempfile::tempdir().expect("target");
+    let host = HostId::new("host_extras");
+    let manager = Arc::new(open_test_manager(FakeHarness::new(), host.clone()).await);
+    let created = finished_thread(&manager, &host, workspace.path(), "first").await;
+    let target_path = target.path().display().to_string();
+
+    // Hold the move after it read the family (no side chats yet) and before
+    // it closed the gates.
+    let pause = Arc::new(ForkPublishPause::default());
+    *manager
+        .inner
+        .move_family_pause
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&pause));
+    let moving = {
+        let manager = Arc::clone(&manager);
+        let thread_id = created.thread_id.clone();
+        let target_path = target_path.clone();
+        tokio::spawn(async move {
+            manager
+                .move_thread_to_project(&thread_id, &target_path)
+                .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(10), pause.appended.notified())
+        .await
+        .expect("the move read the family");
+
+    let side = manager
+        .start_side_chat(&created.thread_id, Some(&created.turn_id), "why?")
+        .await
+        .expect("side chat");
+    pause.resume.notify_one();
+    let moved = tokio::time::timeout(Duration::from_secs(10), moving)
+        .await
+        .expect("the move finished")
+        .expect("the move task");
+
+    let parent = manager.thread_meta(&created.thread_id).await.expect("meta");
+    let side_meta = manager
+        .thread_meta(&side.thread_id)
+        .await
+        .expect("side meta");
+    match moved {
+        // The side chat was still answering: the move saw it and refused.
+        Err(error) => {
+            assert!(error.to_string().contains("side chat"), "{error}");
+            assert_eq!(parent.workspace_path, workspace.path().display().to_string());
+        }
+        Ok(_) => assert_eq!(parent.workspace_path, target_path),
+    }
+    assert_eq!(
+        side_meta.workspace_path, parent.workspace_path,
+        "the side chat is where its thread is"
+    );
+    manager.shutdown().await;
+}
+
+#[tokio::test]
 async fn only_a_chat_becomes_a_project() {
     let workspace = tempfile::tempdir().expect("workspace");
     let host = HostId::new("host_extras");
