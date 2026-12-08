@@ -18,6 +18,24 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **Reopening the desktop app keeps you signed in to rein-connect.** On Windows the saved session was
+  larger than one Credential Manager entry holds, so it was never saved and every start was signed
+  out. It is now split over several entries. On the phone, a secure-storage hiccup at start no
+  longer wipes the device's key and session (which made it sign in again as a new device), and
+  writes reach the disk before the app moves on. Only rein-connect refusing the session signs you
+  out; a start with no network stays signed in. Browser tabs of the web app share one session
+  instead of rotating it against each other.
+- **One computer is one device, with a real name.** A PC signed in through the desktop app showed up
+  twice in Devices (the app and the computer). It is now one row, "Includes the rein app", counted
+  once. Devices are named after what they are: the computer's name ("DAPHOKINGPC"), the phone's
+  model ("Pixel 9"), or the browser and system ("Chrome on Windows"), never "rein · Edge". Devices
+  signed in under the old names get the new ones on their own within minutes, unless you renamed
+  them. Removing a computer removes the rein app on it too; signing the app out on that computer
+  still leaves the computer reachable.
+- **Removing a device works from the phone and the browser.** It said to pair the device again,
+  because it asked for a permission signed-in phones never get. Removing and renaming your
+  account's devices is now something any app signed in to the account can do.
+
 - **The phone's Settings tab opens Settings.** On a phone the Settings and Hosts tabs both opened
   Hosts & devices, and no other Settings page could be reached. Settings now opens a grouped list
   of every Settings page, in the desktop sidebar's order, with MCP servers and Skills under Tools;

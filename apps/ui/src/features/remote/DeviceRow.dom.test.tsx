@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { ConnectDevice } from "@/gen";
@@ -132,5 +132,76 @@ describe("DeviceRow rename", () => {
     fireEvent.click(screen.getByRole("button", { name: "Revoke" }));
     expect(onRevoke).not.toHaveBeenCalled();
     expect(screen.getByRole("alertdialog", { hidden: true }).textContent).toMatch(/Work laptop/);
+  });
+});
+
+describe("DeviceRow for a computer with the rein app on it (ADR-100)", () => {
+  const computer: ConnectDevice = {
+    ...laptop,
+    id: "daemon_1",
+    kind: "daemon",
+    name: "DAPHOKINGPC",
+    machine_id: "machine_1",
+    platform: "windows",
+  };
+  const app: ConnectDevice = {
+    ...laptop,
+    id: "app_1",
+    name: "DAPHOKINGPC",
+    platform: "windows",
+    host_machine_id: "machine_1",
+  };
+
+  it("is one computer, and removing it says the app goes too", async () => {
+    const onRevoke = vi.fn(async () => true);
+    render(
+      <table>
+        <tbody>
+          <DeviceRow
+            device={computer}
+            apps={[app]}
+            current={false}
+            now={Date.now()}
+            onRename={vi.fn(async () => true)}
+            onRevoke={onRevoke}
+          />
+        </tbody>
+      </table>,
+    );
+    expect(screen.getByText("DAPHOKINGPC")).toBeTruthy();
+    expect(screen.getByText("Includes the rein app")).toBeTruthy();
+    expect(screen.getByText("Computer")).toBeTruthy();
+    expect(screen.queryByText("Daemon")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Revoke" }));
+    expect(
+      screen.getByText(
+        "DAPHOKINGPC leaves your account, along with the rein app on it. Your other devices can't reach it until it signs in again.",
+      ),
+    ).toBeTruthy();
+    const dialog = screen.getByRole("alertdialog");
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole("button", { name: "Revoke" }));
+    });
+    expect(onRevoke).toHaveBeenCalledTimes(1);
+  });
+
+  it("on that computer, only signs this app out", () => {
+    render(
+      <table>
+        <tbody>
+          <DeviceRow
+            device={computer}
+            apps={[app]}
+            current
+            now={Date.now()}
+            onRename={vi.fn(async () => true)}
+            onRevoke={vi.fn(async () => true)}
+          />
+        </tbody>
+      </table>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+    expect(screen.getByText("Sign out of this device?")).toBeTruthy();
   });
 });

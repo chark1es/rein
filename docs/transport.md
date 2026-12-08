@@ -486,6 +486,9 @@ approves the grant with its own session through `POST /v1/auth/device/approve`,
 and the daemon saves the session exactly as `login` does. One sign-in runs at a
 time (`CancelConnectSignIn` stops it), and `GetRelayStatus` reports its progress
 in `sign_in { state, error }`. Signing the app out leaves the computer signed in.
+The approval also records the app's device as running on that computer
+(`host_machine_id`, ADR-100), so device lists show one computer, and removing
+the computer removes the app's credential with it.
 
 ### Devices of one account (ADR-097)
 
