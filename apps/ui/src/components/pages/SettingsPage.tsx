@@ -39,6 +39,12 @@ import {
   setDeviceLiveUpdates,
 } from "@/features/notifications/devicePush";
 import {
+  type GlanceSupport,
+  glanceLiveActivityEnabled,
+  glanceSupport,
+  setGlanceLiveActivity,
+} from "@/features/notifications/glance";
+import {
   displayedNotificationSetting,
   hostOfflineVisibility,
   type NotificationSettingKey,
@@ -574,6 +580,19 @@ function NotificationsForm() {
   const [liveUpdates, setLiveUpdates] = useState(deviceLiveUpdatesEnabled);
   const alertsShell = deviceAlertsShell();
   const liveShell = deviceLiveUpdatesSupported();
+  const [glance, setGlance] = useState<GlanceSupport | null>(null);
+  const [liveActivity, setLiveActivity] = useState(glanceLiveActivityEnabled);
+
+  useEffect(() => {
+    if (!alertsShell) return;
+    let cancelled = false;
+    void glanceSupport().then((support) => {
+      if (!cancelled) setGlance(support);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [alertsShell]);
 
   useEffect(() => {
     void loadAgentAlertSettings();
@@ -639,6 +658,11 @@ function NotificationsForm() {
   const changeAgentAlerts = async (next: boolean) => {
     if (next && !signedIn && !daemonPaired) return;
     await setAgentAlertsEnabled(next);
+  };
+
+  const changeLiveActivity = (next: boolean) => {
+    setLiveActivity(next);
+    setGlanceLiveActivity(next);
   };
 
   const changeLiveUpdates = (next: boolean) => {
@@ -783,6 +807,26 @@ function NotificationsForm() {
                     label={t("notifications.liveUpdates")}
                     disabled={!deviceLiveUpdatesUsable(device)}
                     onChange={changeLiveUpdates}
+                  />
+                </div>
+              </div>
+            ) : null}
+            {glance?.liveActivities ? (
+              <div className="q-field">
+                <div className="lab">
+                  <div className="t">{t("notifications.liveActivity")}</div>
+                  <div className="s">
+                    {glance.liveActivitiesAllowed
+                      ? t("notifications.liveActivityHint")
+                      : t("notifications.liveActivityBlocked")}
+                  </div>
+                </div>
+                <div className="ctl">
+                  <Toggle
+                    checked={liveActivity && glance.liveActivitiesAllowed}
+                    label={t("notifications.liveActivity")}
+                    disabled={!glance.liveActivitiesAllowed}
+                    onChange={changeLiveActivity}
                   />
                 </div>
               </div>

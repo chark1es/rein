@@ -51,8 +51,8 @@ in the [root README](../README.md).
 
 - [mobile.md](mobile.md): the Android and iOS app: how it starts, pairing, demo mode, and building
   and running it.
-- [mobile-notifications.md](mobile-notifications.md): phone alerts through Connect, and Android
-  Live Updates.
+- [mobile-notifications.md](mobile-notifications.md): phone alerts through Connect, Android
+  Live Updates, and the iPhone's widget and Live Activity.
 - [mobile-ota.md](mobile-ota.md): interface updates over the air for the phone app: what can ship
   without a store build, the fingerprint, publishing and rollback.
 - [transport.md](transport.md): the end-to-end encrypted, multipath connection between a device

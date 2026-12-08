@@ -476,12 +476,18 @@ jobs:
       # The alert words and their rules are plain Foundation, so they run as a
       # host Swift package; the plural tests need Darwin's .stringsdict support.
       - run: swift test --package-path apps/mobile/native/ios-notifications
+      # The widget's snapshot model is plain Foundation too (ADR-118).
+      - run: swift test --package-path apps/mobile/native/ios-widgets
       # Simulator builds need no Apple credentials and are therefore the part
       # CI can verify. TestFlight signing requirements are in docs/mobile.md.
       - run: bun run --cwd apps/mobile tauri ios init --ci
       # Adds the Notification Service Extension target to the generated
-      # project, so the simulator build compiles it too (ADR-055).
+      # project, so the simulator build compiles it too (ADR-055), and the
+      # widget extension (ADR-118), which a release adds only once its App ID
+      # and App Group exist.
       - run: scripts/mobile-ios-notifications.sh
+        env:
+          REIN_IOS_WIDGETS: "1"
       # Replaces the template's scaffold app icon with rein's.
       - run: scripts/mobile-ios-icons.sh
       - run: bun run --cwd apps/mobile tauri ios build --debug --ci --target aarch64-sim

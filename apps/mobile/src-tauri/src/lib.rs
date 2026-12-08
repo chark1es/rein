@@ -11,6 +11,9 @@
 //!   a pairing link (`rein://connect?daemon=…&token=…`, `rein://pair?…`), open
 //!   a thread, and forward the OIDC callback;
 //! - QR scanning through the barcode-scanner plugin (called by the UI);
+//! - `share_text`: the system share sheet for a reply (ADR-118);
+//! - `glance_status` / `glance_sync`: the iPhone's widget and Live Activity
+//!   (ADR-118);
 //! - the Android back button, mapped onto WebView history in MainActivity;
 //! - over-the-air interface updates (`ota`, ADR-120): a signed newer build of
 //!   the web interface is downloaded and served from the next start, with the
@@ -34,6 +37,10 @@ use std::sync::Arc;
 tauri::ios_plugin_binding!(init_plugin_rein_secret_store);
 #[cfg(target_os = "ios")]
 tauri::ios_plugin_binding!(init_plugin_rein_push);
+#[cfg(target_os = "ios")]
+tauri::ios_plugin_binding!(init_plugin_rein_share);
+#[cfg(target_os = "ios")]
+tauri::ios_plugin_binding!(init_plugin_rein_glance);
 
 /// The DOM event the UI's client treats as a wake (`APP_RESUMED_EVENT` in
 /// `apps/ui/src/lib/client/client.ts`).
@@ -51,6 +58,90 @@ struct SecretStore(PluginHandle<tauri::Wry>);
 /// The phone's push bridge (ADR-051, ADR-052): FCM on Android, APNs on iOS.
 #[cfg(any(target_os = "android", target_os = "ios"))]
 struct PushBridge(PluginHandle<tauri::Wry>);
+
+/// The system share sheet (ADR-118): an `ACTION_SEND` chooser on Android and
+/// `UIActivityViewController` on iOS.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+struct ShareBridge(PluginHandle<tauri::Wry>);
+
+/// Upper bound for shared text: a long reply, not a whole transcript.
+const MAX_SHARE_TEXT: usize = 256 * 1024;
+/// Upper bound for the share sheet's title (Android shows it above the targets).
+const MAX_SHARE_TITLE: usize = 512;
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+#[derive(serde::Serialize)]
+struct ShareTextArgs<'a> {
+    text: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<&'a str>,
+}
+
+/// Checks a share request; a blank title is dropped.
+fn validate_share(text: &str, title: Option<&str>) -> Result<Option<String>, String> {
+    if text.trim().is_empty() {
+        return Err("there is nothing to share".into());
+    }
+    if text.len() > MAX_SHARE_TEXT {
+        return Err(format!("the text is larger than {MAX_SHARE_TEXT} bytes"));
+    }
+    let title = title.map(str::trim).filter(|title| !title.is_empty());
+    if let Some(title) = title
+        && title.len() > MAX_SHARE_TITLE
+    {
+        return Err(format!("the title is longer than {MAX_SHARE_TITLE} bytes"));
+    }
+    Ok(title.map(str::to_string))
+}
+
+/// The iPhone's widget and Live Activity (ADR-118).
+#[cfg(target_os = "ios")]
+struct GlanceBridge(PluginHandle<tauri::Wry>);
+
+/// Upper bound for a glance snapshot: four rows and their words.
+const MAX_GLANCE_SNAPSHOT: usize = 16 * 1024;
+
+/// What the iOS build can show; every field is false on other targets.
+#[derive(serde::Serialize, serde::Deserialize, Default, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct GlanceStatusValue {
+    #[serde(default)]
+    widgets: bool,
+    #[serde(default)]
+    live_activities: bool,
+    #[serde(default)]
+    live_activities_allowed: bool,
+}
+
+#[cfg(target_os = "ios")]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GlanceSyncArgs<'a> {
+    /// The snapshot as JSON text; the Swift side decodes it itself.
+    snapshot: &'a str,
+    live_activity: bool,
+}
+
+/// Checks the UI's snapshot and returns it as JSON text for the extension.
+///
+/// Only the shape is checked here (an object of the version the extension
+/// reads, within the size bound); the extension decodes the fields itself and
+/// treats a snapshot it cannot read as no snapshot.
+fn encode_glance(snapshot: &serde_json::Value) -> Result<String, String> {
+    let object = snapshot
+        .as_object()
+        .ok_or_else(|| "the glance snapshot is not an object".to_string())?;
+    if object.get("v").and_then(serde_json::Value::as_u64) != Some(1) {
+        return Err("the glance snapshot is not version 1".into());
+    }
+    let text = serde_json::to_string(snapshot).map_err(|error| error.to_string())?;
+    if text.len() > MAX_GLANCE_SNAPSHOT {
+        return Err(format!(
+            "the glance snapshot is larger than {MAX_GLANCE_SNAPSHOT} bytes"
+        ));
+    }
+    Ok(text)
+}
 
 /// The command's answer on every target; the host build reports unavailable.
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -405,6 +496,85 @@ fn push_take_pending_link(app: tauri::AppHandle) -> Result<PendingPushLink, Stri
     }
 }
 
+/// Opens the system share sheet with `text` (a reply's Markdown source).
+#[tauri::command]
+fn share_text(app: tauri::AppHandle, text: String, title: Option<String>) -> Result<(), String> {
+    let title = validate_share(&text, title.as_deref())?;
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let bridge = app.state::<ShareBridge>();
+        bridge
+            .0
+            .run_mobile_plugin::<()>(
+                "shareText",
+                ShareTextArgs {
+                    text: &text,
+                    title: title.as_deref(),
+                },
+            )
+            .map_err(|error| error.to_string())
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let _ = (app, title);
+        Err("the share sheet is only implemented on the mobile shells".into())
+    }
+}
+
+/// Reports whether this build has the widget extension and can start a Live
+/// Activity. Only an iOS build with the extension says yes (ADR-118).
+#[tauri::command]
+fn glance_status(app: tauri::AppHandle) -> Result<GlanceStatusValue, String> {
+    #[cfg(target_os = "ios")]
+    {
+        let bridge = app.state::<GlanceBridge>();
+        bridge
+            .0
+            .run_mobile_plugin::<GlanceStatusValue>("glanceStatus", ())
+            .map_err(|error| error.to_string())
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = app;
+        Ok(GlanceStatusValue::default())
+    }
+}
+
+/// Hands the widget and the Live Activity a new snapshot of the agents that
+/// need the person and those working. A no-op off iOS.
+#[tauri::command]
+fn glance_sync(
+    app: tauri::AppHandle,
+    snapshot: serde_json::Value,
+    live_activity: bool,
+) -> Result<(), String> {
+    let text = encode_glance(&snapshot)?;
+
+    #[cfg(target_os = "ios")]
+    {
+        let bridge = app.state::<GlanceBridge>();
+        bridge
+            .0
+            .run_mobile_plugin::<()>(
+                "glanceSync",
+                GlanceSyncArgs {
+                    snapshot: &text,
+                    live_activity,
+                },
+            )
+            .map_err(|error| error.to_string())
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = (app, text, live_activity);
+        Ok(())
+    }
+}
+
 /// Returns the `rein://` URLs that launched this process, if any.
 ///
 /// Android delivers a cold-start deep link through the launching intent rather
@@ -572,6 +742,43 @@ pub fn run() {
                 })
                 .build(),
         )
+        .plugin(
+            tauri::plugin::Builder::<tauri::Wry>::new("rein-share")
+                .setup(|app, api| {
+                    #[cfg(target_os = "android")]
+                    {
+                        let handle = api.register_android_plugin("dev.spwnd.rein", "SharePlugin")?;
+                        app.manage(ShareBridge(handle));
+                    }
+                    #[cfg(target_os = "ios")]
+                    {
+                        let handle = api.register_ios_plugin(init_plugin_rein_share)?;
+                        app.manage(ShareBridge(handle));
+                    }
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    {
+                        let _ = (app, api);
+                    }
+                    Ok(())
+                })
+                .build(),
+        )
+        .plugin(
+            tauri::plugin::Builder::<tauri::Wry>::new("rein-glance")
+                .setup(|app, api| {
+                    #[cfg(target_os = "ios")]
+                    {
+                        let handle = api.register_ios_plugin(init_plugin_rein_glance)?;
+                        app.manage(GlanceBridge(handle));
+                    }
+                    #[cfg(not(target_os = "ios"))]
+                    {
+                        let _ = (app, api);
+                    }
+                    Ok(())
+                })
+                .build(),
+        )
         .invoke_handler(tauri::generate_handler![
             secret_get,
             secret_set,
@@ -585,6 +792,9 @@ pub fn run() {
             push_set_live_updates,
             push_reconcile_live,
             push_take_pending_link,
+            share_text,
+            glance_status,
+            glance_sync,
             deep_link_current,
             preview::preview_capabilities,
             preview::preview_prepare,
@@ -663,7 +873,86 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{PendingPushLink, PushStatusValue};
+    use super::{
+        MAX_GLANCE_SNAPSHOT, MAX_SHARE_TEXT, MAX_SHARE_TITLE, PendingPushLink, PushStatusValue,
+        encode_glance, validate_share,
+    };
+
+    /// What `buildGlance` (apps/ui/src/features/notifications/glance.ts) sends.
+    fn glance(rows: usize) -> serde_json::Value {
+        let row = serde_json::json!({
+            "id": "th_1",
+            "title": "Fix the login test",
+            "detail": "api · Needs approval",
+            "state": "approval",
+            "url": "rein://thread/th_1",
+        });
+        serde_json::json!({
+            "v": 1,
+            "at": 1_765_195_200_000_u64,
+            "needsYou": 1,
+            "working": 0,
+            "headline": "1 needs you",
+            "rows": vec![row; rows],
+            "words": { "empty": "Nothing running", "stale": "Not updated lately", "title": "rein" },
+        })
+    }
+
+    #[test]
+    fn a_glance_snapshot_from_the_ui_is_passed_on_as_json_text() {
+        let snapshot = glance(4);
+        let text = encode_glance(&snapshot).expect("a UI snapshot is accepted");
+        let back: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
+        assert_eq!(back, snapshot);
+    }
+
+    #[test]
+    fn a_glance_snapshot_must_be_a_version_1_object() {
+        assert!(encode_glance(&serde_json::json!([1])).is_err());
+        assert!(encode_glance(&serde_json::json!("v1")).is_err());
+        let mut snapshot = glance(1);
+        snapshot["v"] = serde_json::json!(2);
+        assert!(encode_glance(&snapshot).is_err());
+        // 1.0 is not the integer the extension decodes.
+        snapshot["v"] = serde_json::json!(1.0);
+        assert!(encode_glance(&snapshot).is_err());
+        snapshot["v"] = serde_json::json!("1");
+        assert!(encode_glance(&snapshot).is_err());
+        snapshot.as_object_mut().expect("object").remove("v");
+        assert!(encode_glance(&snapshot).is_err());
+    }
+
+    #[test]
+    fn a_glance_snapshot_is_bounded() {
+        let mut snapshot = glance(1);
+        let room = MAX_GLANCE_SNAPSHOT - encode_glance(&snapshot).expect("small").len();
+        snapshot["headline"] = serde_json::json!(format!("1 needs you{}", "x".repeat(room)));
+        assert_eq!(
+            encode_glance(&snapshot)
+                .expect("exactly at the bound")
+                .len(),
+            MAX_GLANCE_SNAPSHOT
+        );
+        snapshot["headline"] = serde_json::json!(format!("1 needs you{}", "x".repeat(room + 1)));
+        assert!(encode_glance(&snapshot).is_err());
+    }
+
+    #[test]
+    fn a_share_needs_words_and_drops_a_blank_title() {
+        assert!(validate_share("  \n ", None).is_err());
+        assert_eq!(validate_share("done", Some("  ")), Ok(None));
+        assert_eq!(
+            validate_share("done", Some(" Fix the login test ")),
+            Ok(Some("Fix the login test".to_string()))
+        );
+    }
+
+    #[test]
+    fn a_share_is_bounded() {
+        assert!(validate_share(&"a".repeat(MAX_SHARE_TEXT + 1), None).is_err());
+        assert!(validate_share("done", Some(&"t".repeat(MAX_SHARE_TITLE + 1))).is_err());
+        assert!(validate_share(&"a".repeat(MAX_SHARE_TEXT), None).is_ok());
+    }
 
     #[test]
     fn a_pending_push_link_serialises_as_url_or_null() {

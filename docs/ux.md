@@ -331,7 +331,16 @@ terminal.
   (older WebKitGTK), the current match is selected instead.
 - **Copy and quote.** Every message has a Copy button (the Markdown source). Selecting text in a
   reply or plan offers **Quote in composer**, which adds it below the draft as a `>` quote with
-  the caret after it.
+  the caret after it, ready for your comment. On a phone, long-press to select and drag the
+  handles; once they rest for a moment the action appears under the selection, clear of the
+  system's own Copy menu above it, at thumb size (ADR-118).
+- **Share a reply.** On the phone apps, and in a browser on a phone or tablet, a finished turn's
+  last reply has a Share button that opens the system share sheet with its Markdown source. The
+  desktop app and desktop browsers keep Copy only.
+- **Images.** A message's image opens full screen on a dark ground: pinch or double-tap to zoom,
+  drag to look around a zoomed image, swipe sideways for the message's other images and swipe down
+  to close. On a computer, a trackpad pinch or `Ctrl` + wheel zooms, double-click zooms, and the
+  arrow buttons or `←`/`→` move between images; `Esc` closes. Download stays in the top bar.
 - **The sidebar by keyboard.** `↑` and `↓` move between thread rows without opening them; `↵`
   or `⌘↵` opens one (on a focused row `⌘↵` opens it, never approving the open thread's
   request); `⇧F10` or the context-menu key opens its menu.

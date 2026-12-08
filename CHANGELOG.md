@@ -88,6 +88,18 @@ All notable changes to rein are recorded here. The format follows
   including parts scrolled away or folded. `Enter` and `Shift+Enter` step through matches.
 - **Copy and quote replies.** Every message has a Copy button. Select text in a reply or plan and
   choose **Quote in composer** to reply to that part.
+- **Quote replies on a phone.** Long-press to select part of a reply, adjust the handles, and
+  **Quote in composer** appears under the selection, sized for a thumb (ADR-118).
+- **Share a reply.** A finished turn's last reply has a Share button on the phone apps and in a
+  browser on a phone or tablet. It opens the system share sheet with the reply's text.
+- **A full-screen image viewer.** Images in a message open full screen: pinch or double-tap to
+  zoom, swipe sideways through the message's images, swipe down to close. On a computer, a
+  trackpad pinch or `Ctrl` + wheel zooms and the arrow keys move between images.
+- **An iPhone widget and Live Activity** for the agents that need you and those working, with a
+  tap to open the thread. They update while rein runs and grey out half an hour after it last did.
+  The Live Activity is off until you turn on **Settings → Notifications → Show agents on the Lock
+  Screen**. A release includes them once the owner has set up the App Group and the widget's App
+  ID (docs/mobile-notifications.md).
 - **Keyboard moves.** `Cmd/Ctrl+F6` and `Cmd/Ctrl+F7` move focus between the sidebar, the
   conversation, the composer and the right panel; `Cmd/Ctrl+Alt+←/→` go back and forward through
   the pages you visited; arrow keys move between sidebar rows without opening them;
@@ -111,6 +123,8 @@ All notable changes to rein are recorded here. The format follows
 
 ### Changed
 
+- **The iPhone app needs iOS 16.2 or later** (it was 16.0), the first release whose Live
+  Activities can say when they are out of date. Every iPhone on iOS 16 can update to it for free.
 - **Long threads and streaming replies stay fast.** Opening a long thread folds its history about
   18 times faster (a 400-turn thread: 1.1 s to 63 ms on a desktop), and a streamed token now
   redraws only the turn it lands in: the sidebar, the thread list and the other turns stay still.

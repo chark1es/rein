@@ -7494,6 +7494,68 @@ the turn and promote the queue while the daemon shuts down; SIGTERM already lets
 conversation); sending the original prompt again (it repeats work the turn already did); a lifecycle
 event for the opt-out (an older daemon could not read the log back).
 
+## ADR-118: Phone niceties: quote on touch, share a reply, a gesture image viewer, and the iPhone's widget and Live Activity
+
+**Status:** Accepted (2026-12-08). Parity with T3 Code's mobile app (assistant citations, the share
+sheet, its zoomable image viewer, and its agent-activity widget and Live Activity).
+
+**Problem.** On a phone, **Quote in composer** (ADR-110) was not offered at all: it waited for a
+mouseup or keyup, and a touch selection made with the system's handles sends neither. Nothing could
+hand a reply to another app; Android's WebView has no `navigator.share`. An attachment opened in a
+desktop dialog (a bottom sheet on the phone) that could not be zoomed or paged. And an iPhone had
+no running-agents surface at all, where Android has Live Updates (ADR-053).
+
+**Decision.**
+
+- **Quote on touch.** `ThreadCite` tracks the last pointer type. For a touch or pen, it follows
+  `selectionchange` and shows the action once the selection has held still for 350 ms, hidden while
+  a handle moves. It sits 30 px below the selection's last line (below the handles, since the
+  system's Copy menu sits above), or above the first line with room for that menu when there is no
+  space below, at 40 px tall. A tap on it may collapse the selection first, so it keeps the text it
+  was shown with and ignores a collapse while pressed. Mouse and keyboard behave as before.
+- **Share.** A finished turn's last non-empty reply gets a Share button beside Copy, sending its
+  Markdown source and the thread's title. `lib/platform/share.ts` routes it: the phone shells call
+  `share_text`, a small plugin per platform (`SharePlugin`, an `ACTION_SEND` chooser on Android;
+  `ReinSharePlugin`, `UIActivityViewController` on iOS, anchored for iPad); a browser uses the Web
+  Share API, but only on a touch-first device (`hover: none`). The desktop app and desktop browsers
+  get no button: Copy covers them. Closing the sheet is not an error; a failure is a toast.
+- **Image viewer.** One full-screen viewer replaces the dialog on every platform. It is the
+  existing Dialog primitive (focus trap, `Esc`, rise and fall) with a dark ground in both themes, a
+  top bar (close, name, size, Download) and, for several images, a pager. Gestures are pointer
+  events on a `touch-action: none` stage; the geometry lives in `features/attachments/zoom.ts`
+  (fit, pinch about the fingers' midpoint, pan clamped to the image's edges, double tap to 2.5×
+  about the tapped point, swipe a quarter of the width or a flick to page with resistance at the
+  ends, swipe down to close while the ground fades). The open image's neighbours are drawn beside
+  it so a swipe shows them at once. `Ctrl` + wheel (a trackpad pinch) zooms; WebKit's own
+  `gesturestart` page zoom is prevented. `←`/`→` page while the viewer has focus: they are the
+  viewer's own keys, not app shortcuts, so ADR-110's chord rule does not apply.
+- **The iPhone's widget and Live Activity.** The app writes a snapshot (`features/notifications/
+  glance.ts`) of the connected machine's threads that need the person (approvals first, then
+  failures, limits and other requests) and those working: counts, a headline and the first four
+  rows, worded in the app's language, with the same fields an alert discloses (ADR-051). It writes
+  on a thread-list change (debounced 1 s, skipped when only the time changed), on resume, and every
+  5 minutes while visible. The Rust shell checks shape and size (`v: 1`, 16 KiB) and hands the JSON
+  to the `rein-glance` plugin, which stores it in the App Group `group.<app id>`, reloads WidgetKit,
+  and keeps exactly one Live Activity while something needs the person or works and the person
+  turned **Show agents on the Lock Screen** on; it ends it otherwise. The extension
+  (`native/ios-widgets`) draws a small, medium, large and Lock Screen widget and the Live Activity,
+  with the stale date half an hour after the snapshot; past it both grey and say to open rein. The
+  model shared by app and extension (`ReinGlance`) is plain Foundation and tested with `swift test`.
+  `scripts/mobile-ios-notifications.sh` adds the extension only with `REIN_IOS_WIDGETS=1` (CI on;
+  a release only once `IOS_WIDGETS_PROFILE` exists), and adds the App Group to the app's
+  entitlements without dropping what they held. The app detects the embedded `.appex` and the App
+  Group container and reports both, so a build without them offers neither. The iOS minimum moves
+  from 16.0 to 16.2: ActivityKit's content and stale-date API start there, and a strong link to
+  ActivityKit would fail to launch on 16.0.
+
+**Rejected.** Updating the Live Activity and widget from Connect while the app is closed: it needs
+ActivityKit push tokens stored per device on the relay, an `apns-push-type: liveactivity` sender
+and an App Group for the notification extension (ADR-055 chose none); it is the follow-up if a
+stale glance proves a problem. A long-press sheet listing a reply's paragraphs to pick from (T3's
+picker): the webview's own selection does that without a second UI. Web Share on desktop browsers:
+the share targets there are rarely where a reply goes, and Copy already works. A gesture library:
+the four gestures are a few hundred lines of tested geometry.
+
 ## ADR-120: The phone updates its interface over the air from signed bundles
 
 **Status:** Accepted (2026-12-08). Details and the runbook: [`docs/mobile-ota.md`](mobile-ota.md).

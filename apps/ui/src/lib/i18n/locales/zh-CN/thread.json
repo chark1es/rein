@@ -202,7 +202,11 @@
     "loadFailed": "无法加载该文件。",
     "cancelled": "下载已取消。",
     "stalled": "守护进程已停止发送该文件。",
-    "notSavedOffline": "未离线保存"
+    "notSavedOffline": "未离线保存",
+    "viewerHint": "双指捏合或双击可缩放。左右滑动查看其他图片，向下滑动可关闭。",
+    "position": "第 {{index, number}} 张，共 {{count, number}} 张",
+    "previous": "上一张图片",
+    "next": "下一张图片"
   },
   "fork": {
     "open": "打开 {{title}}",
@@ -464,7 +468,9 @@
   "message": {
     "copy": "复制消息",
     "copied": "已复制",
-    "quote": "引用到输入框"
+    "quote": "引用到输入框",
+    "share": "分享回复",
+    "shareFailed": "无法打开分享面板。请改为复制回复。"
   },
   "find": {
     "label": "在线程中查找",
