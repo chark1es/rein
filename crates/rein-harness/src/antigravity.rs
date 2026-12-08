@@ -33,9 +33,9 @@
 //!
 //! # Detection
 //!
-//! [`detect_agy`] looks for `agy` on `PATH` and in `~/.local/bin` (the
-//! documented manual install location), then asks it for `--version`. Nothing
-//! in the daemon hard-codes a path.
+//! [`detect_agy`] looks for `agy` on `PATH`, then where the vendor installer
+//! puts it (`~/.local/bin`, `%LOCALAPPDATA%\agy\bin` on Windows), then asks it
+//! for `--version`. Nothing in the daemon hard-codes a path.
 //!
 //! # Scope
 //!
@@ -296,10 +296,11 @@ fn antigravity_policy() -> AcpSessionPolicy {
 
 /// Detects an `agy` installation on this host.
 ///
-/// Candidates are the `REIN_AGY_PATH` override, `agy` on `PATH`, and the
-/// documented manual install location `~/.local/bin/agy`. The version comes
-/// from `agy --version`; an install that cannot be queried still counts as
-/// detected and reports `unknown`.
+/// Candidates are the `REIN_AGY_PATH` override, `agy` on `PATH`, where the
+/// vendor installer puts it (`~/.local/bin`, `%LOCALAPPDATA%\agy\bin`), and
+/// the per-user bin folders. The version comes from `agy --version`; an
+/// install that cannot be queried still counts as detected and reports
+/// `unknown`.
 pub fn detect_agy() -> Option<HarnessInstall> {
     let path = std::env::var_os(ENV_AGY_PATH)
         .map(PathBuf::from)
@@ -309,29 +310,27 @@ pub fn detect_agy() -> Option<HarnessInstall> {
     Some(HarnessInstall { path, version })
 }
 
+/// `agy` on `PATH`, where Antigravity's installer puts it, or a per-user
+/// bin folder; the first that is a file.
 fn find_executable(name: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for directory in std::env::split_paths(&path_var) {
-        for candidate in [name.to_string(), format!("{name}.exe")] {
-            let path = directory.join(candidate);
-            if path.is_file() {
-                return Some(path);
-            }
-        }
-    }
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
-    for suffix in [".local/bin", "bin"] {
-        let path = home.join(suffix).join(name);
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-    None
+    let names: Vec<String> = if cfg!(windows) {
+        vec![
+            format!("{name}.exe"),
+            format!("{name}.cmd"),
+            name.to_owned(),
+        ]
+    } else {
+        vec![name.to_owned()]
+    };
+    crate::versions::install_search_dirs(HarnessKind::Antigravity, &[".local/bin", "bin"])
+        .into_iter()
+        .flat_map(|directory| names.iter().map(move |name| directory.join(name)))
+        .find(|path| path.is_file())
 }
 
 fn version_of(path: &Path) -> Option<String> {
     let output = {
-        let mut command = Command::new(path);
+        let mut command = crate::models::command_for(path);
         command.arg("--version");
         crate::versions::run_version(command, crate::versions::VERSION_TIMEOUT).ok()?
     };

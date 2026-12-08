@@ -1376,13 +1376,16 @@ fn random_password() -> String {
 }
 
 fn candidate_dirs() -> Vec<PathBuf> {
-    crate::versions::install_search_dirs(&[
-        ".local/bin",
-        ".opencode/bin",
-        ".bun/bin",
-        ".npm-global/bin",
-        "bin",
-    ])
+    crate::versions::install_search_dirs(
+        HarnessKind::Opencode,
+        &[
+            ".local/bin",
+            ".opencode/bin",
+            ".bun/bin",
+            ".npm-global/bin",
+            "bin",
+        ],
+    )
 }
 
 fn candidate_names() -> Vec<&'static str> {
