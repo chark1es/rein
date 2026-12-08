@@ -158,7 +158,10 @@
       "senderUnknown": "Could not check whether this Connect server can send alerts."
     },
     "agentAlertsFailed": "Agent alerts could not be changed",
-    "phoneAppOnly": "Phone alerts are only available in the rein phone app."
+    "phoneAppOnly": "Phone alerts are only available in the rein phone app.",
+    "liveActivity": "Show agents on the Lock Screen",
+    "liveActivityHint": "A Live Activity counts the agents that need you and those working, and names the first. It updates while rein is open or was opened in the last few minutes; iOS greys it when it is older.",
+    "liveActivityBlocked": "Live Activities are off for rein in iOS Settings → rein."
   },
   "chat": {
     "title": "Chat",
@@ -1531,5 +1534,20 @@
     "languageHint": "A two-letter code such as en or ja. Leave it empty to detect the language.",
     "offline": "Connect to the host to see and change its dictation settings.",
     "loadFailed": "Couldn't read the host's dictation settings."
+  },
+  "glance": {
+    "title": "Agents",
+    "needsYou_one": "{{count, number}} needs you",
+    "needsYou_other": "{{count, number}} need you",
+    "working_one": "{{count, number}} working",
+    "working_other": "{{count, number}} working",
+    "empty": "No agents running",
+    "stale": "Open rein to refresh",
+    "untitled": "Untitled thread",
+    "state": {
+      "approval": "Needs approval",
+      "attention": "Needs you",
+      "working": "Working"
+    }
   }
 }

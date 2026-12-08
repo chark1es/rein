@@ -3,6 +3,7 @@ import { useEffect } from "react";
 import { AppShell } from "@/components/shell/AppShell";
 import { startModelWatch } from "@/features/models/modelStore";
 import { startDevicePush } from "@/features/notifications/devicePush";
+import { startGlance } from "@/features/notifications/glance";
 import { startNotifications } from "@/features/notifications/runtime";
 import { watchDirectPairLinks } from "@/features/remote/addComputer";
 import { startComputerSignIn } from "@/features/remote/computerSignIn";
@@ -20,6 +21,8 @@ export function App() {
     startConnection();
     startNotifications();
     startDevicePush();
+    // The iPhone's widget and Live Activity (ADR-118); inert elsewhere.
+    startGlance();
     startUsageWatch();
     // Harness model lists load as soon as the daemon is online, not when a
     // picker first opens.
