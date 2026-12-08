@@ -3,10 +3,12 @@
 Your phone can alert you when an agent finishes, fails, waits for an approval,
 asks a question or stops at a limit. Tap the alert to open that thread. Android
 and iOS carry the same record and alert on the same transitions. Android can
-additionally keep a running turn on screen as an ongoing **Live Update**; iOS
-cannot without an ActivityKit widget extension, which this repository does not
-build. Their lock-screen behaviour differs where iOS cannot run app code; the
-limits below say exactly where. Delivery goes through
+additionally keep a running turn on screen as an ongoing **Live Update**; an
+iPhone shows the same agents in a **Live Activity** and a home-screen widget
+that the app keeps up to date while it runs (see [On an iPhone: the widget and
+the Live Activity](#on-an-iphone-the-widget-and-the-live-activity)). Their
+lock-screen behaviour differs where iOS cannot run app code; the limits below
+say exactly where. Delivery goes through
 Connect only: a direct or Tailscale pairing is not enough, because the daemon
 does not hold a phone's push token and a push provider cannot reach a LAN
 address.
@@ -32,8 +34,9 @@ address.
    notification that names a running thread, its project and what the agent is
    doing (Working, Waiting for approval, Asked a question). It still needs
    **Device notifications** on and the phone signed in. See [While an agent is
-   running](#while-an-agent-is-running-android-live-updates) below. iOS is not
-   offered this switch.
+   running](#while-an-agent-is-running-android-live-updates) below. On an
+   iPhone the switch is **Show agents on the Lock Screen**, for the Live
+   Activity instead; it needs neither Connect nor Device notifications.
 
 Alerts are quiet only when the app is in the foreground **and** that exact
 thread is on screen. Every other thread still alerts, as does the same thread
@@ -154,6 +157,41 @@ last Finished, Failed or limit alert stays until you read it. A grouped alert na
 update; each thread's own entry stays until its turn ends. Turning the switch
 off, turning **Device notifications** off or signing out removes what is already
 showing.
+
+## On an iPhone: the widget and the Live Activity
+
+An iPhone build that includes rein's widget extension (ADR-118) offers two
+glance surfaces for the machine the app is connected to:
+
+- **The rein widget** for the home screen (small, medium and large) and the
+  Lock Screen. It counts the threads that need you and those working, lists
+  the first of them (approvals first, then anything else that needs you, then
+  working threads), and opens a thread when you tap it. Add it the usual way:
+  touch and hold the home screen, then **+**.
+- **A Live Activity** on the Lock Screen and in the Dynamic Island, with the
+  same counts and the first thread. Turn it on in **Settings → Notifications →
+  Show agents on the Lock Screen**. It is off by default, and it follows iOS
+  Settings → rein → Live Activities: when that is off, the row says so and the
+  switch cannot be turned on.
+
+Both are drawn from a snapshot the app writes whenever the connected
+machine's thread list changes, and every five minutes while it is on screen:
+the thread titles, project names and a state word (Needs approval, Needs you,
+Working), worded in the app's language. Nothing else is in it: no prompt,
+reply or output, as with an alert. The snapshot lives in an App Group that only
+the app and its widget can read.
+
+**They update only while the app runs.** iOS keeps an app's code running for a
+short while after it leaves the screen, so the widget and the Live Activity are
+current while rein is open and for a moment after. Once a snapshot is half an
+hour old, both grey out and say **Open rein to refresh**; opening the app
+brings them up to date at once. A Live Activity can only be started while the
+app is on screen. Updating either from the relay while the app is closed would
+need ActivityKit push tokens on Connect and an App Group for the notification
+extension; neither is part of this release.
+
+Android keeps its own equivalent, the Live Updates above, which Connect drives
+while the app is closed.
 
 ## How each phone is told
 
@@ -377,8 +415,38 @@ What the owner creates in the Apple Developer account, once:
    profiles for both App IDs, names them in `ExportOptions.plist` and runs
    this script with `REIN_IOS_SIGNING_STYLE=Manual`
    ([release.md](release.md#ios)).
-3. **No App Group.** The extension reads nothing the app wrote; it only
-   rewords the alert it was handed.
+3. **No App Group** for this extension. It reads nothing the app wrote; it
+   only rewords the alert it was handed.
+
+### The widget extension
+
+The widget and the Live Activity (ADR-118) come from a second extension,
+`ReinWidgets`, in `apps/mobile/native/ios-widgets`. The same script adds it,
+but only when asked, because a signed build of it needs more from the Apple
+Developer account than the notification extension does:
+
+```sh
+REIN_IOS_WIDGETS=1 scripts/mobile-ios-notifications.sh
+```
+
+It adds the `ReinWidgets` target (`<app id>.widgets`, iOS 16.2 and later) and
+the App Group `group.<app id>` to the entitlements of both the app and the
+extension, keeping what the app's entitlements already held. CI builds the
+simulator app with it on. A build without it leaves the extension out, and the
+app then reports the widget and the Live Activity as unavailable and offers
+neither.
+
+What the owner creates, once, before a release ships it:
+
+1. The **App Group** `group.dev.spwnd.rein`.
+2. An **App ID** `dev.spwnd.rein.widgets` with the App Groups capability, in
+   that group, and the **App Groups** capability on `dev.spwnd.rein`, in the
+   same group. Regenerate the app's profile afterwards so it carries the group.
+3. An App Store profile for `dev.spwnd.rein.widgets`, stored base64-encoded in
+   the `release` environment as `IOS_WIDGETS_PROFILE`. The release workflow
+   adds the extension, installs the profile and names it in
+   `ExportOptions.plist` only when that secret is set; until then releases
+   ship without the widget, exactly as before.
 
 Nothing here goes in the repository: no profile, certificate, team id or key.
 
@@ -397,9 +465,12 @@ flag alone to silence a phone whose removal never reached Connect.
 
 ## Limits
 
-- Live Updates are Android only. iOS would need an ActivityKit widget extension
-  with its own Xcode target, which this repository does not build, so the
-  iPhone app offers no equivalent and is not sent the `working` record.
+- Live Updates are Android only, and Connect never sends the `working` record to
+  an iPhone. The iPhone's Live Activity and widget are updated by the app while
+  it runs, not by Connect, so they go grey and ask to be refreshed half an hour
+  after the app last ran (ADR-118). They also need a build that includes the
+  widget extension, and they have been checked by tests and by reading, not
+  yet on a device.
 - An Android ongoing notification is removed by its final alert, by the app's
   thread list, or by the switch-off/sign-out cancel. If the app is not running
   and the turn ends without an alert (a Stop, or a grouped finish), the entry

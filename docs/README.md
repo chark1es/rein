@@ -49,8 +49,8 @@ in the [root README](../README.md).
 
 - [mobile.md](mobile.md): the Android and iOS app: how it starts, pairing, demo mode, and building
   and running it.
-- [mobile-notifications.md](mobile-notifications.md): phone alerts through Connect, and Android
-  Live Updates.
+- [mobile-notifications.md](mobile-notifications.md): phone alerts through Connect, Android
+  Live Updates, and the iPhone's widget and Live Activity.
 - [transport.md](transport.md): the end-to-end encrypted, multipath connection between a device
   and a daemon, and what the relay can see.
 
