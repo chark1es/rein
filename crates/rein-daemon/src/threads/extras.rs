@@ -393,18 +393,37 @@ impl ThreadManager {
         // move of the parent either finds it or runs before it and has it copy
         // the new folder: the side chat never stays behind in the old one.
         let parent_gate = gate.lock_owned().await;
-        let forked = self
-            .fork_thread_as(thread_id, &turn_id, Some(side_chat_title(question)))
-            .await?;
-        drop(parent_gate);
-        self.send_message(&forked.thread_id, question.to_owned(), Vec::new())
-            .await?;
-        let summary = self
-            .thread_summary(&forked.thread_id)
+        let title = side_chat_title(question);
+        // A side chat this question already made but never reached (its first
+        // send failed) is asked in again, so a retry never leaves a second,
+        // empty side chat beside it. There is no way to remove a thread, so
+        // the half-made one is finished instead of abandoned.
+        let (side_id, forked_summary) = match self
+            .inner
+            .unasked_side_chat(thread_id, &turn_id, &title)
             .await
-            .unwrap_or(forked.summary);
+        {
+            Some(side_id) => (side_id, None),
+            None => {
+                let forked = self
+                    .fork_thread_as(thread_id, &turn_id, Some(title))
+                    .await?;
+                (forked.thread_id, Some(forked.summary))
+            }
+        };
+        drop(parent_gate);
+        self.send_message(&side_id, question.to_owned(), Vec::new())
+            .await?;
+        let summary = match (self.thread_summary(&side_id).await, forked_summary) {
+            (Some(summary), _) | (None, Some(summary)) => summary,
+            (None, None) => {
+                return Err(ManagerError::NotFound(format!(
+                    "thread {side_id} not found"
+                )));
+            }
+        };
         Ok(ForkedThread {
-            thread_id: forked.thread_id,
+            thread_id: side_id,
             summary,
         })
     }
@@ -445,6 +464,48 @@ impl ThreadManager {
 }
 
 impl Inner {
+    /// A side chat of `parent_id` titled `title` and forked at `turn_id` that
+    /// holds nothing of its own: its question never reached it. Its journal
+    /// still ends at the copied turn, and nothing runs or waits in it.
+    async fn unasked_side_chat(
+        &self,
+        parent_id: &ThreadId,
+        turn_id: &TurnId,
+        title: &str,
+    ) -> Option<ThreadId> {
+        let handles: Vec<ThreadHandle> = self.threads.lock().await.values().cloned().collect();
+        for handle in handles {
+            let candidate = {
+                let record = handle.lock().await;
+                let meta = &record.meta;
+                let unasked = !record.closed
+                    && meta.side_chat_of.as_ref() == Some(parent_id)
+                    && meta.title == title
+                    && meta
+                        .forked_from
+                        .as_ref()
+                        .is_some_and(|origin| &origin.turn_id == turn_id)
+                    && record.active.is_none()
+                    && meta.queued.is_empty()
+                    && meta.claimed.is_empty();
+                unasked.then(|| meta.thread_id.clone())
+            };
+            let Some(candidate) = candidate else {
+                continue;
+            };
+            let last = self
+                .journal
+                .read_journaled_turns(&candidate)
+                .await
+                .ok()
+                .and_then(|turns| turns.last().map(|turn| turn.turn_id.clone()));
+            if last.as_ref() == Some(turn_id) {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
     /// The newest turn of `thread_id` a fork can copy: one the journal saw
     /// finish, never the turn that is running now.
     async fn latest_finished_turn(&self, thread_id: &ThreadId) -> Result<TurnId, ManagerError> {

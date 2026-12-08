@@ -750,3 +750,55 @@ async fn a_switch_remembers_the_earlier_provider() {
     );
     manager.shutdown().await;
 }
+
+/// A side chat whose question never reached it (the send after the fork
+/// failed) is asked again in place: a retry never leaves a second, empty
+/// side chat beside it.
+#[tokio::test]
+async fn a_retried_side_question_reuses_the_side_chat_it_never_reached() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let host = HostId::new("host_extras");
+    let manager = open_test_manager(FakeHarness::new(), host.clone()).await;
+    let created = finished_thread(&manager, &host, workspace.path(), "first").await;
+
+    // The state a failed first send leaves: the fork, with no question in it.
+    let half_made = manager
+        .fork_thread_as(
+            &created.thread_id,
+            &created.turn_id,
+            Some(crate::threads::extras::side_chat_title("why is CI red?")),
+        )
+        .await
+        .expect("fork");
+
+    let mut events = manager.subscribe();
+    let side = manager
+        .start_side_chat(&created.thread_id, Some(&created.turn_id), "why is CI red?")
+        .await
+        .expect("side chat");
+    assert_eq!(
+        side.thread_id, half_made.thread_id,
+        "the retry asked in the side chat it had already made"
+    );
+    side_turn_settles(&mut events, &side.thread_id, &created.turn_id).await;
+    let listed = manager
+        .list_threads(&ThreadFilter {
+            include_side_chats: true,
+            ..ThreadFilter::default()
+        })
+        .await;
+    let side_chats: Vec<_> = listed
+        .iter()
+        .filter(|summary| summary.side_chat_of.as_ref() == Some(&created.thread_id))
+        .collect();
+    assert_eq!(side_chats.len(), 1, "one side chat, not two");
+
+    // Once answered it is a side chat like any other: the same question
+    // asked again starts a new one.
+    let again = manager
+        .start_side_chat(&created.thread_id, Some(&created.turn_id), "why is CI red?")
+        .await
+        .expect("second side chat");
+    assert_ne!(again.thread_id, side.thread_id);
+    manager.shutdown().await;
+}
