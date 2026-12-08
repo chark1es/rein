@@ -109,11 +109,11 @@ elevation:
   pop: "0 1px 2px oklch(0.2 0.01 260/.06), 0 10px 28px -10px oklch(0.2 0.01 260/.22)"
   dialog: "0 2px 8px oklch(0.2 0.01 260/.08), 0 28px 64px -16px oklch(0.2 0.01 260/.32)"
 motion:
-  dur-1: "120ms  hover, press, colour"
-  dur-2: "180ms  focus, segmented change, switch, approval resolve, palette in"
-  dur-3: "240ms  sheet, panel reveal"
-  ease-out: "cubic-bezier(0.22, 1, 0.36, 1)"
-  ease-in: "cubic-bezier(0.4, 0, 1, 1)"
+  dur-1: "120ms  hover, press, colour (--duration-micro; exit 80ms)"
+  dur-2: "180ms  focus, segmented change, switch, approval resolve, menus, palette in (--duration-popup; exit 120ms)"
+  dur-3: "240ms  dialog, sheet (--duration-modal; exit 160ms)"
+  ease-out: "cubic-bezier(0.22, 1, 0.36, 1)  (--ease-enter)"
+  ease-in: "cubic-bezier(0.4, 0, 1, 1)  (--ease-exit)"
 ---
 
 # rein: Quiet native
@@ -254,13 +254,19 @@ Every command is ⌘ (Ctrl on Windows and Linux) plus a key, with optional ⇧ o
 
 ## Motion
 
-| Token | Value | Use |
-|---|---|---|
-| dur-1 | 120 ms | hover, press, colour |
-| dur-2 | 180 ms | focus, segmented change, switch thumb, approval card resolving, palette pop |
-| dur-3 | 240 ms | phone sheet rise, panel reveal |
-| ease-out | `cubic-bezier(0.22, 1, 0.36, 1)` | entrances |
-| ease-in | `cubic-bezier(0.4, 0, 1, 1)` | exits |
+| Token | CSS | Value | Use |
+|---|---|---|---|
+| dur-1 | `--duration-micro` | 120 ms (exit 80) | hover, press, colour |
+| dur-2 | `--duration-popup` | 180 ms (exit 120) | focus, segmented change, switch thumb, approval card resolving, menus and popovers, palette pop |
+| dur-3 | `--duration-modal` | 240 ms (exit 160) | dialog, phone sheet rise |
+| ease-out | `--ease-enter` | `cubic-bezier(0.22, 1, 0.36, 1)` | entrances: a fast start, so a surface is readable at once |
+| ease-in | `--ease-exit` | `cubic-bezier(0.4, 0, 1, 1)` | exits |
+
+- **Navigation and selection change at once** (ADR-102). Picking a thread, switching Thread and IDE, opening a settings page or a phone tab, and pushing or popping a phone screen never fade or slide. Motion is for surfaces that come from somewhere: menus, popovers, dialogs and sheets. Panels and the sidebar open and close at once too.
+- Only `transform`/`translate`/`scale` and `opacity` move. A surface and its scrim share one duration and curve, so they move as one plane. Every transition can be interrupted by the next action.
+- A dialog or sheet rises the same way whether a button opened it or it was rendered open, and once it starts leaving it no longer catches taps.
+- Something that arrives late (a connection status, a linked PR) takes room that does not move what is already there.
+- Touch: no tap highlight from the WebView; buttons and rows show a pressed state on touch, and hover colours apply only where a pointer hovers.
 
 - One authored moment: **resolving an approval**. The card fades and drops 6 px over 180 ms, then collapses to a one-line receipt with Undo. Nothing else on the screen moves.
 - Live motion is limited to the orb (1.4 s orbit), the streaming caret (1 s blink), the skeleton pulse (1.6 s, opacity only), and a running tool call's word sweep (a 4.5 rem highlight crossing the label in 30 steps over 2.2 s). The orb means the agent; a tool call never uses it.

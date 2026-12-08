@@ -6601,3 +6601,63 @@ page on the origin reaches the real APIs); a CSP `<meta>` in the build (cannot c
 `frame-ancestors` or `sandbox`, and the relay already knows the path); a service worker for
 offline (nothing safe to cache); a camera QR decoder (a new dependency for a flow same-account
 computers no longer need).
+
+## ADR-102: One motion system, and navigation that never waits on it
+
+**Status:** Accepted
+
+The owner asked for the desktop and phone UI to lose its glitches and for its motion to be
+"smooth and intentional", judged the way Theo judges T3 Code: calm, fast, nothing that makes you
+wait on an animation, nothing that runs on its own. An audit in Chromium against the mock daemon
+(desktop 1440 px and phone 390 px, light and dark, plus a production build) found the motion
+mostly tokenised but uneven, and several real glitches with measured causes:
+
+- A saved theme that differs from the system's painted the other theme for about 200 ms while the
+  bundle loaded, because only the app's own script put the theme on the page.
+- Every route change (thread to thread, thread to IDE, a settings section, inbox to thread on the
+  phone) faded the main view in from transparent over 180 ms.
+- A sheet that is rendered already open (`{open ? <Sheet defaultOpen> : null}`, how most of the
+  phone's sheets mount) popped in with no rise, then slid out on close: UI SDK treats a popup whose
+  first render is open as restored state and skips the entrance.
+- A closing sheet's full-screen viewport stayed hit-testable until its spring settled, about
+  0.35 s after the sheet was out of sight, so the next tap did nothing.
+- The phone inbox's "Connecting to atlas" line sat under the title and disappeared on connect, so
+  the list jumped up 16–40 px right as it became usable. On the desktop the linked-PR badge
+  arrived a moment after the header and pushed the state word and actions 104 px sideways.
+- Progress and context bars animated `width`, an indeterminate bar animated `left`, and the tab
+  and segment indicators animated `left`; the waiting-subagent dot pulsed forever; Android
+  painted its grey tap box over every tapped control, and hover colours stuck after a tap.
+
+**Decision.**
+
+1. **Tokens.** Three durations and two curves, used everywhere (tokens.css, DESIGN.md): 120 ms
+   (`--duration-micro`: hover, press, colour), 180 ms (`--duration-popup`: menus, popovers,
+   tooltips, the palette, indicators) and 240 ms (`--duration-modal`: dialogs, sheets), each with
+   an exit about two thirds as long. Entrances use `cubic-bezier(0.22, 1, 0.36, 1)`, a fast start
+   that settles, so most of a move lands in its first third; exits use
+   `cubic-bezier(0.4, 0, 1, 1)`. Only `transform`/`translate`/`scale` and `opacity` move; a
+   surface and its scrim share one duration and curve.
+2. **Navigation and selection are instant.** No crossfade between views (the `useViewFade` hook is
+   gone). Motion explains where a surface came from or went: popovers, dialogs and sheets.
+3. **Theme before the first paint.** `public/theme-boot.js` is a blocking classic script in
+   `<head>` (a file, because the CSP allows only `'self'` scripts) that applies the saved or
+   `?theme=` theme, using the sub-path's storage key (ADR-098), and colours `theme-color`.
+   `applyTheme` sets the same things, including the hosted build's light/dark `theme-color` pair.
+4. **Sheets.** `useOpenAfterMount` renders a dialog or sheet that starts open closed for one pass
+   and opens it in a layout effect, before paint, so it enters like any other. A closing drawer's
+   viewport lets pointer events through.
+5. **Things that arrive late take their room without moving what is there.** The phone's
+   connecting status lives in the nav bar's fixed-height middle; a connection problem (rare, with
+   an action) stays under the title. The PR badge sits before the state word, taking its room from
+   the title.
+6. **Touch.** No WebView tap highlight; controls show a pressed state on touch; hover colours apply
+   only where a pointer hovers; `touch-action: manipulation`; the root never overscrolls.
+7. **Continuous motion** stays limited to DESIGN.md's list (orb, streaming caret, skeleton pulse,
+   a running tool call's words), each of which stops under reduced motion; the orbs also stop when
+   hidden or off screen.
+
+Rejected: animating navigation (a push slide or crossfade between threads; it makes every switch
+wait and, on the phone, would mean keeping both screens mounted); patching UI SDK (the deferred
+open is a documented controlled open, not a workaround of its internals); reserving empty space for
+the connecting line (a blank band under the title for the life of the app); `scaleX` for bars
+(squashes their rounded ends, so the fill slides with `translateX` instead).

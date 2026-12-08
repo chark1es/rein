@@ -26,6 +26,14 @@
    stay lit after the finger lifts. */
 html {
   -webkit-tap-highlight-color: transparent;
+  /* No double-tap zoom to wait for, so a tap acts at once. */
+  touch-action: manipulation;
+}
+/* The shell never scrolls as a whole: a list pulled past its end stops
+   there instead of dragging the tab bar along or reloading the page. */
+html,
+body {
+  overscroll-behavior-y: none;
 }
 @media (hover: none) {
   .q-btn.secondary:active,
@@ -4219,6 +4227,14 @@ dl.q-tool-io-in {
     opacity: 0;
   }
 }
+/* A dialog's entrance: a short rise on `translate`, so it composes with any
+   centring `transform` the dialog already has. */
+@keyframes q-dialog-in {
+  from {
+    opacity: 0;
+    translate: 0 8px;
+  }
+}
 .q-pal-kbd {
   margin-left: auto;
   display: inline-flex;
@@ -5911,27 +5927,6 @@ dl.q-tool-io-in {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-/* A passing status in the nav bar's middle ("Connecting to atlas" over
-   "showing saved threads from 13:58"): quiet, two short lines inside the
-   bar's fixed 44 px. */
-.q-ph-nav .q-nav-status {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  font-size: 13px;
-  line-height: 16px;
-  font-weight: 500;
-}
-.q-nav-status > span {
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.q-nav-status .q-home-status-sub {
-  color: var(--fg-3);
-  font-size: 12px;
-  font-weight: 400;
-}
 .q-ph-lt {
   font-size: 24px;
   line-height: 30px;
@@ -6152,7 +6147,8 @@ dl.q-tool-io-in {
   border: 0;
   padding: 0;
   background: var(--scrim);
-  animation: q-fade var(--duration-popup) var(--ease-enter);
+  /* The scrim and the sheet over it move as one: same time, same curve. */
+  animation: q-fade var(--duration-modal) var(--ease-enter);
 }
 .q-ph-sheet-cmd {
   margin: 14px 16px 4px;
@@ -8897,14 +8893,16 @@ button.q-upd-notes:hover {
   border: 0;
   padding: 0;
   background: var(--scrim);
-  animation: q-fade var(--duration-popup) var(--ease-enter);
+  animation: q-fade var(--duration-modal) var(--ease-enter);
 }
+/* Rises with its scrim, as every dialog does (dialog.tsx). */
 .q-switch-dialog {
   position: fixed;
   z-index: 22;
   left: 50%;
   top: 14vh;
   transform: translateX(-50%);
+  animation: q-dialog-in var(--duration-modal) var(--ease-enter);
   width: min(420px, calc(100vw - 32px));
   max-height: min(72dvh, calc(100dvh - 120px));
   display: flex;
@@ -9919,6 +9917,28 @@ button.q-upd-notes:hover {
 }
 .q-home-status-sub {
   color: var(--fg-2);
+}
+/* A passing status in the nav bar's middle ("Connecting to atlas" over
+   "showing saved threads from 13:58"): quiet, two short lines inside the
+   bar's fixed 44 px. */
+.q-ph-nav .q-nav-status {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  font-size: 13px;
+  line-height: 16px;
+  font-weight: 500;
+}
+.q-nav-status .q-home-status-head,
+.q-nav-status .q-home-status-sub {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.q-nav-status .q-home-status-sub {
+  color: var(--fg-3);
+  font-size: 12px;
+  font-weight: 400;
 }
 .q-home-status-acts {
   display: flex;
