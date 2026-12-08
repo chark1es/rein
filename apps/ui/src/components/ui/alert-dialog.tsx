@@ -31,9 +31,9 @@ function AlertDialogContent({
         className={cn(
           modalSurfaceClassName,
           "fixed inset-0 m-auto h-fit max-h-[calc(100dvh-4rem)] w-[calc(100%-2rem)] max-w-100 rounded-xl",
-          "transition-[opacity,scale] duration-modal ease-enter",
-          "data-starting-style:scale-96 data-starting-style:opacity-0",
-          "data-ending-style:scale-98 data-ending-style:opacity-0 data-ending-style:duration-modal-exit data-ending-style:ease-exit",
+          "transition-[opacity,translate] duration-modal ease-enter",
+          "data-starting-style:translate-y-2 data-starting-style:opacity-0",
+          "data-ending-style:translate-y-1 data-ending-style:opacity-0 data-ending-style:duration-modal-exit data-ending-style:ease-exit",
           "motion-reduce:transition-opacity",
           className,
         )}

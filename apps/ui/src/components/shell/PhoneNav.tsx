@@ -116,6 +116,7 @@ export function PhoneLargeTitle({
   children,
   actions,
   back,
+  status,
 }: {
   title: string;
   summary?: React.ReactNode;
@@ -123,12 +124,17 @@ export function PhoneLargeTitle({
   actions?: React.ReactNode;
   /** A back control for the nav bar's leading slot, such as `PhoneSettingsBack`. */
   back?: React.ReactNode;
+  /**
+   * A passing status for the nav bar's middle ("Connecting to atlas"). The
+   * bar's height is fixed, so the status coming and going moves nothing.
+   */
+  status?: React.ReactNode;
 }) {
   return (
     <>
       <div className="q-ph-nav">
         {back ?? <span className="w-11" />}
-        <span className="ttl" />
+        <span className="ttl">{status}</span>
         <span className="q-ph-nav-actions">{actions}</span>
       </div>
       <h1 className="q-ph-lt">{title}</h1>

@@ -20,6 +20,36 @@
   padding-top: env(safe-area-inset-top, 0px);
 }
 
+/* Touch. A tap gets no grey WebView box (Android paints one over whatever
+   was tapped); controls answer with their own pressed state instead, and
+   hover colours are kept to pointers that hover, so a tapped button does not
+   stay lit after the finger lifts. */
+html {
+  -webkit-tap-highlight-color: transparent;
+}
+@media (hover: none) {
+  .q-btn.secondary:active,
+  .q-btn.ghost:active,
+  .q-ibtn:active,
+  .q-row:active,
+  .q-shelf:active,
+  .q-ph-pg-h:active {
+    background: var(--hover);
+  }
+  .q-btn.primary:active {
+    background: var(--accent-hi);
+  }
+  .q-btn.danger:active {
+    background: var(--danger-soft);
+  }
+  /* Bare text and icon buttons in the nav bar and tab bar dim, as the
+     platform's do. */
+  .q-ph-nav .navbtn:active,
+  .q-ph-tab:active {
+    opacity: 0.5;
+  }
+}
+
 .q-muted {
   color: var(--fg-2);
 }
@@ -147,8 +177,10 @@
   background: var(--accent);
   color: var(--accent-fg);
 }
-.q-btn.primary:hover {
-  background: var(--accent-hi);
+@media (hover: hover) {
+  .q-btn.primary:hover {
+    background: var(--accent-hi);
+  }
 }
 .q-btn.secondary {
   background: var(--bg-raised);
@@ -156,15 +188,19 @@
     inset 0 0 0 1px var(--line-2),
     0 1px 0 oklch(0.2 0.01 260 / 0.04);
 }
-.q-btn.secondary:hover {
-  background: var(--hover);
+@media (hover: hover) {
+  .q-btn.secondary:hover {
+    background: var(--hover);
+  }
 }
 .q-btn.ghost {
   color: var(--fg-2);
 }
-.q-btn.ghost:hover {
-  background: var(--hover);
-  color: var(--fg);
+@media (hover: hover) {
+  .q-btn.ghost:hover {
+    background: var(--hover);
+    color: var(--fg);
+  }
 }
 /* An inline action: a text-only button that starts or ends a column. Its 6px
    hover pad hangs past that edge so the label lines up with the text and
@@ -185,8 +221,10 @@
   box-shadow: inset 0 0 0 1px var(--line-2);
   background: var(--bg-raised);
 }
-.q-btn.danger:hover {
-  background: var(--danger-soft);
+@media (hover: hover) {
+  .q-btn.danger:hover {
+    background: var(--danger-soft);
+  }
 }
 .q-btn[disabled] {
   opacity: 0.45;
@@ -261,9 +299,11 @@
     height: max(100%, 2.75rem);
   }
 }
-.q-ibtn:hover {
-  background: var(--hover);
-  color: var(--fg);
+@media (hover: hover) {
+  .q-ibtn:hover {
+    background: var(--hover);
+    color: var(--fg);
+  }
 }
 .q-ibtn.on {
   background: var(--fill);
@@ -837,11 +877,13 @@
 .q-side .q-row + .q-row::before {
   display: none;
 }
-.q-row:hover {
-  background: var(--hover);
-}
-.q-side .q-row:hover {
-  background: var(--hover);
+@media (hover: hover) {
+  .q-row:hover {
+    background: var(--hover);
+  }
+  .q-side .q-row:hover {
+    background: var(--hover);
+  }
 }
 .q-row.sel {
   background: var(--sel);
@@ -1340,10 +1382,10 @@
   display: none;
 }
 @container q-head (max-width: 1019px) {
-  .q-th-actions .q-pr-badge .q-cshort {
+  .q-th-head .q-pr-badge .q-cshort {
     display: inline;
   }
-  .q-th-actions .q-pr-badge .q-clabel {
+  .q-th-head .q-pr-badge .q-clabel {
     position: absolute;
     width: 1px;
     height: 1px;
@@ -2912,13 +2954,15 @@ dl.q-tool-io-in {
   background: var(--fill-2);
   overflow: hidden;
 }
+/* The fill is the track's full width, slid left so only --ctx-fill of it
+   shows (at least 2 px): transform moves on the compositor, width did not. */
 .q-ctxbar i {
   display: block;
   height: 100%;
-  min-width: 2px;
   border-radius: inherit;
   background: var(--ctx-tone, var(--fg-3));
-  transition: width 240ms ease-out;
+  transform: translateX(max(calc(var(--ctx-fill, 0%) - 100%), calc(2px - 100%)));
+  transition: transform var(--duration-modal) var(--ease-enter);
 }
 @media (prefers-reduced-motion: reduce) {
   .q-ctxbar i {
@@ -3235,7 +3279,7 @@ dl.q-tool-io-in {
   border-radius: 4px;
   color: var(--fg-3);
   opacity: 0;
-  transition: opacity 120ms ease;
+  transition: opacity var(--duration-micro) var(--ease-enter);
 }
 :where(.q-ttab-wrap):hover .q-ttab-x,
 :where(.q-ttab-wrap):focus-within .q-ttab-x {
@@ -5482,22 +5526,14 @@ dl.q-tool-io-in {
   color: var(--fg-muted);
   font-size: 13px;
 }
+/* Still: waiting on you is not work happening, so it does not pulse
+   (DESIGN.md, Motion). */
 .q-sas-waiting::before {
   content: "";
   width: 7px;
   height: 7px;
   border-radius: 50%;
   background: var(--accent);
-  animation: q-sas-pulse 1.4s ease-in-out infinite;
-}
-@keyframes q-sas-pulse {
-  0%,
-  100% {
-    opacity: 0.35;
-  }
-  50% {
-    opacity: 1;
-  }
 }
 .q-sas-host {
   margin-top: 14px;
@@ -5874,6 +5910,27 @@ dl.q-tool-io-in {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+/* A passing status in the nav bar's middle ("Connecting to atlas" over
+   "showing saved threads from 13:58"): quiet, two short lines inside the
+   bar's fixed 44 px. */
+.q-ph-nav .q-nav-status {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  font-size: 13px;
+  line-height: 16px;
+  font-weight: 500;
+}
+.q-nav-status > span {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.q-nav-status .q-home-status-sub {
+  color: var(--fg-3);
+  font-size: 12px;
+  font-weight: 400;
 }
 .q-ph-lt {
   font-size: 24px;
@@ -7375,8 +7432,7 @@ html.q-scanning #root {
     opacity: 0.7;
   }
   .q-caret,
-  .q-term-cur,
-  .q-sas-waiting::before {
+  .q-term-cur {
     animation: none;
   }
 }
@@ -7861,7 +7917,8 @@ button.q-upd-notes:hover {
   display: block;
   height: 100%;
   background: var(--fg-3);
-  transition: width var(--duration-micro) var(--ease-enter);
+  transform: translateX(calc(var(--upd-fill, 0%) - 100%));
+  transition: transform var(--duration-micro) var(--ease-enter);
 }
 .q-upd-pop-h {
   margin-bottom: 6px;
@@ -8145,15 +8202,16 @@ button.q-upd-notes:hover {
 }
 .q-clone-bar.indeterminate .q-clone-fill {
   width: 30%;
-  transform: none;
   animation: q-clone-slide 1.4s var(--ease-enter) infinite;
 }
+/* From just off the left edge to just off the right one; a percentage in
+   translate is of the fill's own 30%. */
 @keyframes q-clone-slide {
   from {
-    left: -30%;
+    transform: translateX(-100%);
   }
   to {
-    left: 100%;
+    transform: translateX(calc(100% / 0.3));
   }
 }
 .q-clone-meta {
@@ -8176,8 +8234,8 @@ button.q-upd-notes:hover {
     transition: none;
   }
   .q-clone-bar.indeterminate .q-clone-fill {
-    left: 0;
     width: 100%;
+    transform: none;
     opacity: 0.35;
     animation: none;
   }
