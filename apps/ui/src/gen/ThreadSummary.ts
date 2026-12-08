@@ -4,6 +4,7 @@ import type { ForkRef } from "./ForkRef";
 import type { HarnessKind } from "./HarnessKind";
 import type { HostId } from "./HostId";
 import type { LimitBrief } from "./LimitBrief";
+import type { RestartInterruption } from "./RestartInterruption";
 import type { RewindMethod } from "./RewindMethod";
 import type { RuntimeMode } from "./RuntimeMode";
 import type { SettledOverride } from "./SettledOverride";
@@ -306,6 +307,16 @@ steer: boolean,
  * does not send it, so it is optional in TypeScript.
  */
 waits?: Array<ThreadWait>, 
+/**
+ * The turn a restart of rein cut short, while it waits to continue
+ * (ADR-117). A client offers **Continue** for it.
+ */
+restart_interrupted?: RestartInterruption, 
+/**
+ * Whether this thread continues on its own after a restart, when the
+ * machine's setting allows it (ADR-117). An older daemon omits it.
+ */
+continue_after_restart?: boolean, 
 /**
  * The section the thread belongs in (ADR-056).
  *

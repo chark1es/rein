@@ -271,7 +271,16 @@ self_update?: SelfUpdate,
  * the request and answers with an error the client cannot match to
  * it, so a client checks this before asking.
  */
-connect_sign_in?: boolean, } | { "type": "host_update", 
+connect_sign_in?: boolean, 
+/**
+ * Whether turns running when this daemon restarts continue
+ * afterwards (ADR-117): the machine's **Continue threads after
+ * restarts** setting. Present only from a daemon that keeps such
+ * turns and answers `ContinueThread` and
+ * `SetThreadContinueAfterRestart`; an older daemon omits it, and its
+ * turns stop with it.
+ */
+continue_after_restart?: boolean, } | { "type": "host_update", 
 /**
  * Why the request was refused; absent when it was accepted.
  */
