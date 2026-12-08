@@ -411,9 +411,19 @@ impl ThreadManager {
                 (forked.thread_id, Some(forked.summary))
             }
         };
+        // Marked before the gate opens: an identical ask racing this one
+        // finds the side chat taken and forks its own, rather than sending
+        // the question here a second time.
+        let asking = AskingSideChat::mark(&self.inner, &side_id);
         drop(parent_gate);
-        self.send_message(&side_id, question.to_owned(), Vec::new())
-            .await?;
+        #[cfg(test)]
+        self.inner.pause_side_chat_send().await;
+        let sent = self
+            .send_message(&side_id, question.to_owned(), Vec::new())
+            .await;
+        // Sent, the side chat holds its question; failed, a retry may reuse it.
+        drop(asking);
+        sent?;
         let summary = match (self.thread_summary(&side_id).await, forked_summary) {
             (Some(summary), _) | (None, Some(summary)) => summary,
             (None, None) => {
@@ -463,9 +473,41 @@ impl ThreadManager {
     }
 }
 
+/// A side chat a side question is being sent to; the mark clears when this
+/// drops, after the send succeeds or fails or the request is cancelled.
+struct AskingSideChat<'a> {
+    inner: &'a Inner,
+    thread_id: ThreadId,
+}
+
+impl<'a> AskingSideChat<'a> {
+    fn mark(inner: &'a Inner, thread_id: &ThreadId) -> Self {
+        inner
+            .side_chats_asking
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(thread_id.clone());
+        Self {
+            inner,
+            thread_id: thread_id.clone(),
+        }
+    }
+}
+
+impl Drop for AskingSideChat<'_> {
+    fn drop(&mut self) {
+        self.inner
+            .side_chats_asking
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.thread_id);
+    }
+}
+
 impl Inner {
     /// A side chat of `parent_id` titled `title` and forked at `turn_id` that
-    /// holds nothing of its own: its question never reached it. Its journal
+    /// holds nothing of its own: its question never reached it, and no other
+    /// ask is sending it one now. Its journal
     /// still ends at the copied turn, and nothing runs or waits in it.
     async fn unasked_side_chat(
         &self,
@@ -479,6 +521,7 @@ impl Inner {
                 let record = handle.lock().await;
                 let meta = &record.meta;
                 let unasked = !record.closed
+                    && !self.side_chat_asking(&meta.thread_id)
                     && meta.side_chat_of.as_ref() == Some(parent_id)
                     && meta.title == title
                     && meta
@@ -528,6 +571,29 @@ impl Inner {
                 message: "This thread has no finished turn to ask about yet.".into(),
                 hint: Some("Wait for the first reply, then ask your side question.".into()),
             })
+    }
+
+    /// Whether a side question is being sent to `thread_id` right now.
+    fn side_chat_asking(&self, thread_id: &ThreadId) -> bool {
+        self.side_chats_asking
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(thread_id)
+    }
+
+    /// Waits between a side question's choice of side chat and its send,
+    /// when a test installed a hold.
+    #[cfg(test)]
+    async fn pause_side_chat_send(&self) {
+        let pause = self
+            .side_chat_send_pause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(pause) = pause {
+            pause.appended.notify_one();
+            pause.resume.notified().await;
+        }
     }
 
     /// Waits between a move's read of the family and its gates, when a test

@@ -989,6 +989,11 @@ struct Inner {
     /// "may have been delivered" row: the write is still ours to resolve, and
     /// the text would then appear both delivered and uncertain.
     in_flight_claims: std::sync::Mutex<HashSet<QueuedMessageId>>,
+    /// Side chats a side question was just placed in and is still being sent
+    /// to (ADR-112). Marked under the parent's switch gate, so a second,
+    /// identical ask cannot take the same "unasked" side chat and send the
+    /// question twice; cleared once the send succeeds or fails.
+    side_chats_asking: std::sync::Mutex<HashSet<ThreadId>>,
     /// A shortened native-copy deadline for tests.
     #[cfg(test)]
     fork_copy_timeout_override: std::sync::Mutex<Option<Duration>>,
@@ -1009,6 +1014,10 @@ struct Inner {
     /// gates (ADR-112).
     #[cfg(test)]
     move_family_pause: std::sync::Mutex<Option<Arc<ForkPublishPause>>>,
+    /// Pauses a side question after its side chat is chosen and the
+    /// parent's gate released, before the question is sent (ADR-112).
+    #[cfg(test)]
+    side_chat_send_pause: std::sync::Mutex<Option<Arc<ForkPublishPause>>>,
     /// Pauses the auto-settle sweep after a thread passed the cheap check and
     /// before the decision made under its record lock.
     #[cfg(test)]
@@ -5079,6 +5088,7 @@ impl ThreadManager {
             fork_copies: Mutex::new(HashMap::new()),
             fork_copies_open: AtomicUsize::new(0),
             in_flight_claims: std::sync::Mutex::new(HashSet::new()),
+            side_chats_asking: std::sync::Mutex::new(HashSet::new()),
             #[cfg(test)]
             fork_copy_waiting: tokio::sync::Notify::new(),
             #[cfg(test)]
@@ -5093,6 +5103,8 @@ impl ThreadManager {
             fork_publish_pause: std::sync::Mutex::new(None),
             #[cfg(test)]
             move_family_pause: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            side_chat_send_pause: std::sync::Mutex::new(None),
             #[cfg(test)]
             sweep_pause: std::sync::Mutex::new(None),
             #[cfg(test)]

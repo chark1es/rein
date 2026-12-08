@@ -802,3 +802,76 @@ async fn a_retried_side_question_reuses_the_side_chat_it_never_reached() {
     assert_ne!(again.thread_id, side.thread_id);
     manager.shutdown().await;
 }
+
+/// Two identical side questions that race: the first has chosen its side
+/// chat and let the parent's gate go, but has not sent yet. The second must
+/// not take that side chat as "unasked" and send the question into it again.
+#[tokio::test]
+async fn two_identical_side_questions_at_once_never_ask_one_side_chat_twice() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let host = HostId::new("host_extras");
+    let manager = Arc::new(open_test_manager(FakeHarness::new(), host.clone()).await);
+    let created = finished_thread(&manager, &host, workspace.path(), "first").await;
+
+    let pause = Arc::new(ForkPublishPause::default());
+    *manager
+        .inner
+        .side_chat_send_pause
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&pause));
+    let first = {
+        let manager = Arc::clone(&manager);
+        let thread_id = created.thread_id.clone();
+        let turn_id = created.turn_id.clone();
+        tokio::spawn(async move {
+            manager
+                .start_side_chat(&thread_id, Some(&turn_id), "why is CI red?")
+                .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(10), pause.appended.notified())
+        .await
+        .expect("the first ask chose its side chat");
+
+    let mut events = manager.subscribe();
+    let second = manager
+        .start_side_chat(&created.thread_id, Some(&created.turn_id), "why is CI red?")
+        .await
+        .expect("second side chat");
+    pause.resume.notify_one();
+    let first = tokio::time::timeout(Duration::from_secs(10), first)
+        .await
+        .expect("the first ask finished")
+        .expect("the first ask's task")
+        .expect("first side chat");
+    assert_ne!(
+        first.thread_id, second.thread_id,
+        "the second ask sent its question into the first ask's side chat"
+    );
+
+    // Each side chat got its question once: one turn of its own each.
+    let mut waiting: HashSet<ThreadId> =
+        HashSet::from([first.thread_id.clone(), second.thread_id.clone()]);
+    while !waiting.is_empty() {
+        let wire = next_event(&mut events).await;
+        if let Event::TurnCompleted { turn_id, .. } = &wire.event
+            && turn_id != &created.turn_id
+        {
+            waiting.remove(&wire.thread_id);
+        }
+    }
+    for side in [&first.thread_id, &second.thread_id] {
+        let turns = manager
+            .inner
+            .journal
+            .read_journaled_turns(side)
+            .await
+            .expect("journal");
+        let own = turns
+            .iter()
+            .filter(|turn| turn.turn_id != created.turn_id)
+            .count();
+        assert_eq!(own, 1, "{side} was asked {own} times");
+    }
+    manager.shutdown().await;
+}

@@ -2424,6 +2424,45 @@ mod tests {
         assert_eq!(states, vec![AgentAlertState::Working]);
     }
 
+    /// A side chat never shows working (ADR-112): its hand, held while the
+    /// relay was down and answered while its turn runs on, is dropped rather
+    /// than turned into the `working` a thread's would become.
+    #[tokio::test(start_paused = true)]
+    async fn a_side_chat_hand_answered_during_the_outage_is_dropped_not_turned_into_working() {
+        let relay = FlakyRelay::down();
+        let thread_id = ThreadId::new("th_test");
+        let mut side = summary(&thread_id, None);
+        side.side_chat_of = Some(ThreadId::new("th_parent"));
+        let mut lookup = Lookup::default();
+        lookup.summaries.insert(thread_id.clone(), side);
+        let service = Arc::new(AgentAlertService::new(
+            Arc::new(AgentAlertSettingsStore::in_memory()),
+            Some(Arc::new(lookup) as Arc<dyn ThreadLookup>),
+            Arc::clone(&relay) as Arc<dyn ActivityPublisher>,
+            None,
+        ));
+        service.set_enabled(true).await.expect("enable");
+        service.start().await;
+
+        observe(&service, turn_started("turn_1")).await;
+        assert_eq!(service.held().await, 0, "a side chat's start held working");
+        observe(&service, approval_requested()).await;
+        assert_eq!(service.held().await, 1, "a side chat's hand is held");
+        observe(&service, approval_resolved()).await;
+        assert_eq!(
+            service.held().await,
+            0,
+            "the answered hand stayed held (as working)"
+        );
+
+        relay.reconnect();
+        settle().await;
+        assert!(
+            relay.sent.lock().await.is_empty(),
+            "the phone heard about an answered side-chat hand"
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn an_alert_in_flight_is_sent_once_by_flushes_and_publishes_alike() {
         let relay = FlakyRelay::down();
