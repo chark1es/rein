@@ -48,7 +48,7 @@ computer. The next turn runs in that project's folder.
 ## Turn a chat into a project
 
 A chat runs in its own folder under the chats folder. **Turn into project** registers that folder
-as a project and the thread becomes one of its threads. Nothing moves and the session keeps
+as a project and the thread becomes one of its threads; the project shows in the sidebar at once. Nothing moves and the session keeps
 running, so this works while a turn runs.
 
 ## Side chats
@@ -61,7 +61,11 @@ folder and permissions. The thread keeps working meanwhile.
   **Ask a side question…** in the `/` menu, the thread menu or the palette.
 - **Find it:** on desktop it opens in the right panel's **Side chat** tab, which lists the thread's
   side chats newest first. On a phone it opens as its own screen. Side chats never appear as rows in
-  the sidebar or the phone inbox.
+  the sidebar or the phone inbox, but the app keeps them beside the thread list, so the tab and a
+  link to a side chat still work after a reload or a reconnect.
+- **Before the transcript loads:** you can ask straight away. When this device has the thread's
+  transcript, the side chat starts from the newest finished turn it shows; otherwise the computer
+  running the thread picks its newest finished turn. If nothing has finished yet, it says so.
 - **Bring the answer back:** **Add to chat** under a reply quotes it into the thread's composer,
   below anything you had typed.
 - The panel shows the question and the final reply (like Zen below), and a field to reply in the

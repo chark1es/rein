@@ -6987,7 +6987,8 @@ sidebar rows ([thread-extras.md](thread-extras.md)).
 
 **Regenerate title** is a request that answers once the model has: `RegenerateThreadTitle` runs off
 the connection's read loop (like a generator Test) and inside its own task, so a client that
-disconnects cannot leave the thread stuck. While it runs, the summary's `title_generating` (memory
+disconnects cannot leave the thread stuck. The model call runs in a task of its own inside that, so
+a backend that panics ends as a failure and the flag is still cleared. While it runs, the summary's `title_generating` (memory
 only) lets every client shimmer the title. A per-record `rename_epoch`, bumped by every rename, is
 read when the job starts and again when it ends; a different value means the person renamed the
 thread meanwhile, and their name stays. It sends what a first title sends, the first prompt and the
@@ -7010,9 +7011,13 @@ registers the chat's folder (`ProjectSource::Existing`) and clears `chat`; nothi
 
 **Side chats** are forks (`fork_thread_as`) with a new durable `side_chat_of`, not subagents:
 `parent_thread_id` means delegation, and its cascades (stop, settle, the subagent tree) are wrong
-for a question on the side. The list filter that hides children hides side chats too, and the UI's
-partition drops them as a second guard. The fork copies the parent through its latest finished turn
-(so the parent may keep running) and the daemon sends the question at once. The copy keeps the
+for a question on the side. The list filter that hides children hides side chats too, unless the
+client asks for them with `include_side_chats`: rein's own clients do, so a reload or reconnect
+(which replaces the client's list) keeps every side chat findable by its panel and by a link, and
+the UI's partition keeps them out of the rows. Subagents stay hidden. The fork copies the parent
+through its latest finished turn (so the parent may keep running) and the daemon sends the question
+at once. `StartSideChat.turn_id` is optional: without it the daemon picks the newest turn its
+journal saw finish, as T3 does, so a client that has not loaded the transcript can still ask. The copy keeps the
 parent's turn ids, so the panel shows only the turns after `forked_from.turn_id`. A side chat of a
 side chat is refused.
 
