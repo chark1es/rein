@@ -341,28 +341,68 @@ pub enum SignInUpdate {
     Prompt(HarnessSignInPrompt),
 }
 
+/// Why a sign-in failed, split by who may read it.
+///
+/// A CLI's own words can quote a sign-in link or a device code, which is
+/// enough to finish that sign-in with someone else's account. So rein's
+/// sentence and the CLI's words never share a string: `message` is shown on
+/// every device, `detail` only where the sign-in's output is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignInFailure {
+    /// rein's own sentence for the person; never contains CLI output.
+    pub message: String,
+    /// The tail of what the CLI said (its stderr, or its answer), redacted
+    /// and cut short. Only for those who may see the sign-in's output.
+    pub detail: Option<String>,
+}
+
+impl SignInFailure {
+    /// A failure with the CLI's last words attached.
+    fn with_detail(message: impl Into<String>, detail: Option<String>) -> Self {
+        Self {
+            message: message.into(),
+            detail,
+        }
+    }
+}
+
+impl From<String> for SignInFailure {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            detail: None,
+        }
+    }
+}
+
+impl From<&str> for SignInFailure {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+
 /// Runs `kind`'s own sign-in until it finishes. Updates go to `updates`; a
 /// code the person pasted arrives on `codes`. Dropping the future (a cancel)
-/// stops the CLI. The error is a sentence for the person.
+/// stops the CLI.
 pub async fn sign_in(
     kind: HarnessKind,
     program: &Path,
     same_machine: bool,
     updates: mpsc::UnboundedSender<SignInUpdate>,
     codes: mpsc::UnboundedReceiver<String>,
-) -> Result<(), String> {
+) -> Result<(), SignInFailure> {
     let flow = async {
         match kind {
             HarnessKind::ClaudeCode => claude_sign_in(program, same_machine, updates, codes).await,
             HarnessKind::Codex => codex_sign_in(program, same_machine, updates).await,
             HarnessKind::Antigravity | HarnessKind::Opencode | HarnessKind::Acp => {
-                Err("This agent signs in from a terminal on the computer.".to_owned())
+                Err("This agent signs in from a terminal on the computer.".into())
             }
         }
     };
     tokio::time::timeout(SIGN_IN_TIMEOUT, flow)
         .await
-        .unwrap_or_else(|_| Err("Sign-in timed out. Start it again.".to_owned()))
+        .unwrap_or_else(|_| Err("Sign-in timed out. Start it again.".into()))
 }
 
 /// A `BROWSER` helper that records the link a CLI wanted to open.
@@ -415,7 +455,7 @@ async fn claude_sign_in(
     same_machine: bool,
     updates: mpsc::UnboundedSender<SignInUpdate>,
     mut codes: mpsc::UnboundedReceiver<String>,
-) -> Result<(), String> {
+) -> Result<(), SignInFailure> {
     let capture = if same_machine {
         BrowserCapture::new()
     } else {
@@ -503,17 +543,17 @@ async fn claude_sign_in(
     drop(stdin);
     let status = status.map_err(|_| "rein lost track of Claude Code's sign-in.".to_owned())?;
     if !status.success() {
+        // What the CLI said goes in `detail`, never the sentence: it can be a
+        // vendor link or a device code printed just before it gave up.
         let stderr = child.stderr().await;
-        let detail = stderr_summary(&stderr)
-            .map(|summary| format!(" ({summary})"))
-            .unwrap_or_default();
-        return Err(format!(
-            "Claude Code could not finish signing in{detail}. Start sign-in again."
+        return Err(SignInFailure::with_detail(
+            "Claude Code could not finish signing in. Start sign-in again.",
+            stderr_summary(&stderr),
         ));
     }
     match signed_in(HarnessKind::ClaudeCode, program).await {
         Some(false) => {
-            Err("Claude Code did not report a signed-in account. Start sign-in again.".to_owned())
+            Err("Claude Code did not report a signed-in account. Start sign-in again.".into())
         }
         _ => Ok(()),
     }
@@ -564,18 +604,25 @@ impl CodexStart {
     }
 }
 
-/// "Codex could not be started", with the step, the error and the tail of
-/// Codex's stderr, so a failure says why. Also logged.
-fn codex_not_started(stage: CodexStart, error: &dyn std::fmt::Display, stderr: &str) -> String {
-    let mut message = format!(
+/// "Codex could not be started", with the step and rein's own error (an
+/// I/O error, never Codex's words) in the sentence, and what Codex said (its
+/// answer, then the tail of its stderr) in the detail. Also logged.
+fn codex_not_started(
+    stage: CodexStart,
+    error: &dyn std::fmt::Display,
+    said: Option<&str>,
+    stderr: &str,
+) -> SignInFailure {
+    let message = format!(
         "Codex could not be started ({}: {error}).",
         stage.describe()
     );
-    if let Some(detail) = stderr_summary(stderr) {
-        message.push_str(&format!(" Codex said: {detail}"));
-    }
     tracing::warn!(stage = stage.describe(), %error, "Codex app-server did not start");
-    message
+    let detail = [said.and_then(stderr_summary), stderr_summary(stderr)]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    SignInFailure::with_detail(message, (!detail.is_empty()).then(|| detail.join(" | ")))
 }
 
 /// Codex's words when ChatGPT refuses device-code sign-in for an account.
@@ -628,14 +675,15 @@ async fn codex_sign_in(
     program: &Path,
     same_machine: bool,
     updates: mpsc::UnboundedSender<SignInUpdate>,
-) -> Result<(), String> {
+) -> Result<(), SignInFailure> {
     let stopped = || "Codex stopped before sign-in finished. Start sign-in again.".to_owned();
     let mut child = ProbeChild::spawn(program, &["app-server"], &[], &[])
-        .map_err(|error| codex_not_started(CodexStart::Spawn, &error, ""))?;
+        .map_err(|error| codex_not_started(CodexStart::Spawn, &error, None, ""))?;
     let Some(mut lines) = child.take_stdout() else {
         return Err(codex_not_started(
             CodexStart::Spawn,
             &"its output was not piped",
+            None,
             "",
         ));
     };
@@ -646,14 +694,24 @@ async fn codex_sign_in(
     });
     if let Err(error) = child.write_line(&initialize).await {
         let stderr = child.stderr().await;
-        return Err(codex_not_started(CodexStart::Initialize, &error, &stderr));
+        return Err(codex_not_started(
+            CodexStart::Initialize,
+            &error,
+            None,
+            &stderr,
+        ));
     }
     loop {
         let value = match read_value(&mut lines).await {
             Ok(value) => value,
             Err(error) => {
                 let stderr = child.stderr().await;
-                return Err(codex_not_started(CodexStart::Handshake, &error, &stderr));
+                return Err(codex_not_started(
+                    CodexStart::Handshake,
+                    &error,
+                    None,
+                    &stderr,
+                ));
             }
         };
         if value.get("id").and_then(Value::as_u64) == Some(0) {
@@ -665,7 +723,8 @@ async fn codex_sign_in(
                 let stderr = child.stderr().await;
                 return Err(codex_not_started(
                     CodexStart::Handshake,
-                    &format!("it answered {}", stderr_summary(said).unwrap_or_default()),
+                    &"it answered with an error",
+                    Some(said),
                     &stderr,
                 ));
             }
@@ -674,7 +733,12 @@ async fn codex_sign_in(
     }
     if let Err(error) = child.write_line(&json!({"method": "initialized"})).await {
         let stderr = child.stderr().await;
-        return Err(codex_not_started(CodexStart::Initialized, &error, &stderr));
+        return Err(codex_not_started(
+            CodexStart::Initialized,
+            &error,
+            None,
+            &stderr,
+        ));
     }
     let kind = if same_machine {
         "chatgpt"
@@ -697,7 +761,11 @@ async fn codex_sign_in(
             continue;
         }
         if let Some(error) = value.get("error") {
-            return Err(codex_failure(error.get("message").and_then(Value::as_str)));
+            let said = error.get("message").and_then(Value::as_str);
+            return Err(SignInFailure::with_detail(
+                codex_failure(said),
+                said.and_then(stderr_summary),
+            ));
         }
         break value.get("result").cloned().unwrap_or(Value::Null);
     };
@@ -722,8 +790,10 @@ async fn codex_sign_in(
         },
     };
     if completed.get("success").and_then(Value::as_bool) != Some(true) {
-        return Err(codex_failure(
-            completed.get("error").and_then(Value::as_str),
+        let said = completed.get("error").and_then(Value::as_str);
+        return Err(SignInFailure::with_detail(
+            codex_failure(said),
+            said.and_then(stderr_summary),
         ));
     }
     child
@@ -1098,9 +1168,10 @@ mod tests {
         let missing = dir.path().join("codex");
         let (updates, _seen) = mpsc::unbounded_channel();
         let (_codes, received) = mpsc::unbounded_channel();
-        let error = sign_in(HarnessKind::Codex, &missing, true, updates, received)
+        let failure = sign_in(HarnessKind::Codex, &missing, true, updates, received)
             .await
             .expect_err("nothing to start");
+        let error = &failure.message;
         assert!(error.contains("starting `codex app-server`"), "{error}");
         assert!(error.contains("No such file"), "{error}");
 
@@ -1113,15 +1184,56 @@ mod tests {
         );
         let (updates, _seen) = mpsc::unbounded_channel();
         let (_codes, received) = mpsc::unbounded_channel();
-        let error = sign_in(HarnessKind::Codex, &cli, true, updates, received)
+        let failure = sign_in(HarnessKind::Codex, &cli, true, updates, received)
             .await
             .expect_err("it exited");
+        let error = &failure.message;
         assert!(
             error.contains("waiting for its answer to initialize"),
             "{error}"
         );
         assert!(error.contains("exited before answering"), "{error}");
-        assert!(error.contains("config is broken"), "{error}");
+        // Codex's own words are the detail, never the sentence.
+        assert!(!error.contains("config is broken"), "{error}");
+        assert_eq!(failure.detail.as_deref(), Some("config is broken"));
+    }
+
+    /// A CLI that prints a sign-in link or a short device code to stderr and
+    /// then gives up: rein's sentence, which every device sees, carries none
+    /// of it; the detail, which only admins see, carries all of it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_sign_in_keeps_what_the_cli_said_out_of_its_sentence() {
+        let dir = tempfile::tempdir().expect("dir");
+        // Built at runtime: a code shaped like a real one is never a literal.
+        let code = ["QW", "ER-", "7531"].concat();
+        // No digits in the link, so `redact` keeps it as it is.
+        let link = "https://vendor.example/activate";
+        let cli = fake_cli(
+            &dir,
+            "claude",
+            &format!(
+                "#!/bin/sh\nif [ \"$2\" = status ]; then echo '{{\"loggedIn\":false}}'; exit 0; fi\n\
+                 echo 'Visit {link}' >&2\n\
+                 echo 'and enter {code}, then try again' >&2\nexit 1\n"
+            ),
+        );
+        let (updates, _seen) = mpsc::unbounded_channel();
+        let (_codes, received) = mpsc::unbounded_channel();
+        let failure = tokio::time::timeout(
+            Duration::from_secs(10),
+            sign_in(HarnessKind::ClaudeCode, &cli, false, updates, received),
+        )
+        .await
+        .expect("the sign-in ended")
+        .expect_err("the CLI exited 1");
+        assert_eq!(
+            failure.message,
+            "Claude Code could not finish signing in. Start sign-in again."
+        );
+        let detail = failure.detail.expect("what the CLI said");
+        assert!(detail.contains(link), "{detail}");
+        assert!(detail.contains(&code), "{detail}");
     }
 
     #[cfg(unix)]

@@ -1554,6 +1554,9 @@ where
     ));
 
     let viewer_id = state.terminals.next_viewer_id();
+    // Holds `admin` while this device does, so a sign-in it starts can tell
+    // when it lost it.
+    let setup_client = handlers::harness_setup::setup_client(&state.devices, &origin);
     let mut connection = Connection {
         state,
         hello_done: false,
@@ -1569,7 +1572,7 @@ where
         overflowed: Arc::clone(&overflowed),
         notify: Arc::clone(&notify),
         replay_gate: Arc::new(tokio::sync::RwLock::new(())),
-        setup_client: crate::harness_setup::SetupClient::new(),
+        setup_client,
     };
     let journal_forward = tokio::spawn(forward::forward_loop(
         connection.state.manager.subscribe(),

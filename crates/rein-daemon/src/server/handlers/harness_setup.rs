@@ -5,12 +5,17 @@
 //! connections that hold `admin` (see [`crate::harness_setup`]). The check
 //! runs as each event is forwarded, against the scopes the device holds at
 //! that moment, and covers direct and relayed sessions alike, since both are
-//! a [`Connection`] with an authenticated origin.
+//! a [`Connection`] with an authenticated origin. A starter that loses
+//! `admin` while its connection stays open hands its prompt to the `admin`
+//! connections, as one that closes does.
 
 use rein_protocol::{ClientRequest, PairScope, ProtoError, ResponseBody, ServerFrame, Topic};
 use tokio::task::JoinHandle;
 
-use crate::harness_setup::{SetupBroadcast, SetupViewer};
+use std::sync::Arc;
+
+use crate::harness_setup::{SetupBroadcast, SetupClient, SetupViewer};
+use crate::remote::{DeviceRegistry, SessionOrigin};
 use crate::server::Connection;
 use crate::server::forward::{
     ForwardConfig, ForwardContext, ForwardFrame, FullPolicy, LagPolicy, forward_loop,
@@ -69,6 +74,20 @@ fn is_admin(conn: &Connection) -> bool {
     crate::remote::authorize_scope(&conn.state.devices, &conn.origin, PairScope::Admin).is_ok()
 }
 
+/// The setup service's handle on a connection from `origin`. It holds
+/// `admin` exactly while the device behind `origin` does, read afresh each
+/// time, so a sign-in whose starter loses `admin` hands its prompt over.
+pub(crate) fn setup_client(
+    devices: &Arc<DeviceRegistry>,
+    origin: &SessionOrigin,
+) -> Arc<SetupClient> {
+    let devices = Arc::clone(devices);
+    let origin = origin.clone();
+    SetupClient::checked(move || {
+        crate::remote::authorize_scope(&devices, &origin, PairScope::Admin).is_ok()
+    })
+}
+
 /// Spawns this service's transient-event forwarder for one connection.
 pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
     let devices = std::sync::Arc::clone(&conn.state.devices);
@@ -111,7 +130,7 @@ mod tests {
     use tokio::sync::{Notify, mpsc};
 
     use super::*;
-    use crate::harness_setup::tests::setup;
+    use crate::harness_setup::tests::{loud_detail, setup};
     use crate::remote::SessionOrigin;
     use crate::server::{AppState, Outbound};
 
@@ -145,6 +164,7 @@ mod tests {
         origin: SessionOrigin,
     ) -> (Connection, mpsc::Receiver<Outbound>) {
         let (tx, rx) = mpsc::channel::<Outbound>(64);
+        let client = setup_client(&state.devices, &origin);
         let connection = Connection {
             state: state.clone(),
             hello_done: true,
@@ -160,7 +180,7 @@ mod tests {
             overflowed: Arc::new(AtomicBool::new(false)),
             notify: Arc::new(Notify::new()),
             replay_gate: Arc::default(),
-            setup_client: crate::harness_setup::SetupClient::new(),
+            setup_client: client,
         };
         (connection, rx)
     }
@@ -339,6 +359,152 @@ mod tests {
         .await;
         assert_eq!(kinds(&other), ["started", "output", "finished"]);
         assert!(!listed_prompt(&other_admin).await);
+        for forwarder in forwarders {
+            forwarder.abort();
+        }
+    }
+
+    /// A failed sign-in's `finished` reaches every device, so it carries only
+    /// rein's sentence; what the CLI said as it gave up (here a vendor link
+    /// and a device code) reaches admins as output.
+    #[tokio::test]
+    async fn a_failed_sign_ins_cli_words_reach_admins_as_output_and_never_a_view_device() {
+        let (_data, state) = state().await;
+        let viewer_key = [3u8; 32];
+        state
+            .devices
+            .insert_scoped("phone", viewer_key, vec![PairScope::View])
+            .expect("pair viewer");
+        let (starter, mut starter_rx) = connection(&state, SessionOrigin::local());
+        let (viewer, mut viewer_rx) =
+            connection(&state, SessionOrigin::relay(None, Some(viewer_key)));
+        let forwarders: Vec<_> = [&starter, &viewer].into_iter().map(spawn).collect();
+        handle(
+            &starter,
+            ClientRequest::SignInHarness {
+                harness: HarnessKind::ClaudeCode,
+                same_machine: false,
+            },
+        )
+        .await
+        .expect("started");
+        received_until(&mut starter_rx, |event| {
+            matches!(event, HarnessSetupEvent::Prompt { .. })
+        })
+        .await;
+        handle(
+            &starter,
+            ClientRequest::SubmitHarnessSignInCode {
+                harness: HarnessKind::ClaudeCode,
+                code: "loud".into(),
+            },
+        )
+        .await
+        .expect("code sent");
+        let finished =
+            |event: &HarnessSetupEvent| matches!(event, HarnessSetupEvent::Finished { .. });
+        let detail = loud_detail();
+        let admin_saw = received_until(&mut starter_rx, finished).await;
+        assert!(
+            admin_saw.iter().any(|event| matches!(
+                event,
+                HarnessSetupEvent::Output { line, .. } if *line == detail
+            )),
+            "an admin gets what the CLI said as output: {admin_saw:?}"
+        );
+        let viewer_saw = received_until(&mut viewer_rx, finished).await;
+        assert_eq!(kinds(&viewer_saw), ["started", "finished"]);
+        for event in admin_saw.iter().chain(&viewer_saw) {
+            if let HarnessSetupEvent::Finished { message, .. } = event {
+                assert_eq!(
+                    message,
+                    "Claude Code could not finish signing in. Start sign-in again."
+                );
+            }
+        }
+        let leaked = serde_json::to_string(&viewer_saw).expect("json");
+        assert!(!leaked.contains("vendor.example"), "{leaked}");
+        assert!(!leaked.contains("2468"), "{leaked}");
+        for forwarder in forwarders {
+            forwarder.abort();
+        }
+    }
+
+    /// A starter whose device loses `admin` while its connection stays open
+    /// (a grant lapses, a re-pair with fewer scopes) no longer gets the
+    /// prompt, and the `admin` connections take it over, as when it closes.
+    #[tokio::test]
+    async fn a_starter_that_loses_admin_hands_its_prompt_to_the_admins() {
+        let (_data, state) = state().await;
+        let tablet_key = [4u8; 32];
+        let phone_key = [5u8; 32];
+        state
+            .devices
+            .insert_scoped("tablet", tablet_key, PairScope::ALL.to_vec())
+            .expect("pair tablet");
+        state
+            .devices
+            .insert_scoped("phone", phone_key, vec![PairScope::View])
+            .expect("pair phone");
+        let (starter, mut starter_rx) =
+            connection(&state, SessionOrigin::relay(None, Some(tablet_key)));
+        let (other_admin, mut admin_rx) = connection(&state, SessionOrigin::local());
+        let (viewer, mut viewer_rx) =
+            connection(&state, SessionOrigin::relay(None, Some(phone_key)));
+        let forwarders: Vec<_> = [&starter, &other_admin, &viewer]
+            .into_iter()
+            .map(spawn)
+            .collect();
+        handle(
+            &starter,
+            ClientRequest::SignInHarness {
+                harness: HarnessKind::ClaudeCode,
+                same_machine: false,
+            },
+        )
+        .await
+        .expect("started");
+        received_until(&mut starter_rx, |event| {
+            matches!(event, HarnessSetupEvent::Prompt { .. })
+        })
+        .await;
+        assert!(listed_prompt(&starter).await);
+        assert!(!listed_prompt(&other_admin).await);
+
+        // The tablet is paired again with `view` only; its socket stays open.
+        state
+            .devices
+            .insert_scoped("tablet", tablet_key, vec![PairScope::View])
+            .expect("demote tablet");
+        assert!(!listed_prompt(&starter).await, "a demoted starter loses it");
+        assert!(listed_prompt(&other_admin).await, "an admin may finish it");
+        assert!(!listed_prompt(&viewer).await);
+        // The open admin page is sent the prompt without reloading.
+        let admin_saw = received_until(&mut admin_rx, |event| {
+            matches!(event, HarnessSetupEvent::Prompt { .. })
+        })
+        .await;
+        assert_eq!(kinds(&admin_saw), ["started", "output", "prompt"]);
+
+        let finished =
+            |event: &HarnessSetupEvent| matches!(event, HarnessSetupEvent::Finished { .. });
+        handle(
+            &other_admin,
+            ClientRequest::CancelHarnessSetup {
+                harness: HarnessKind::ClaudeCode,
+            },
+        )
+        .await
+        .expect("cancelled");
+        assert_eq!(
+            kinds(&received_until(&mut starter_rx, finished).await),
+            ["finished"],
+            "the demoted starter is not sent the prompt again"
+        );
+        assert_eq!(
+            kinds(&received_until(&mut viewer_rx, finished).await),
+            ["started", "finished"]
+        );
         for forwarder in forwarders {
             forwarder.abort();
         }

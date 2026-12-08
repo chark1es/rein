@@ -16,10 +16,15 @@
 //! event carries a [`SetupAudience`] that each connection checks when it
 //! forwards it: a step starting and finishing reaches everyone, output reaches
 //! connections that hold `admin`, and a prompt reaches only the connection
-//! that started the step. If that connection goes away, any `admin`
-//! connection takes the prompt over, so a reloaded page can finish the
-//! sign-in. [`HarnessSetupService::list`] applies the same rule to the prompt
-//! it reports.
+//! that started the step. If that connection goes away or loses `admin`, any
+//! `admin` connection takes the prompt over, so a reloaded page can finish
+//! the sign-in. [`HarnessSetupService::list`] applies the same rule to the
+//! prompt it reports.
+//!
+//! Only rein's own sentences reach everyone. What a CLI printed, including
+//! the words it gave up with, is output: a failed sign-in's `finished` says
+//! that it failed, and the CLI's last words follow as an `admin`-only output
+//! line just before it.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -28,15 +33,18 @@ use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
 use rein_harness::Detection;
-use rein_harness::setup::{InstallCommand, Platform, SignInUpdate};
+use rein_harness::setup::{InstallCommand, Platform, SignInFailure, SignInUpdate};
 use rein_harness::versions::UpdateLine;
 use rein_protocol::{
-    HarnessKind, HarnessSetupEvent, HarnessSetupInfo, HarnessSetupOutcome, HarnessSetupStep,
-    HarnessSignInMethod, HarnessSignInPrompt, ProtoError, ProtoErrorCode,
+    HarnessKind, HarnessOutputStream, HarnessSetupEvent, HarnessSetupInfo, HarnessSetupOutcome,
+    HarnessSetupStep, HarnessSignInMethod, HarnessSignInPrompt, ProtoError, ProtoErrorCode,
 };
 use tokio::sync::{broadcast, mpsc};
 
 use crate::harnesses::{HarnessCatalog, all_harness_kinds};
+
+/// How often a running sign-in checks that its starter still holds `admin`.
+pub const DEMOTION_CHECK: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Runs the setup commands. Production uses [`ProcessSetupRunner`].
 #[async_trait]
@@ -45,6 +53,8 @@ pub trait SetupRunner: Send + Sync {
     fn install_command(&self, kind: HarnessKind) -> Option<InstallCommand>;
 
     /// Runs an installer; returns its exit code. Dropping the future stops it.
+    /// The error is rein's own sentence, shown on every device: the
+    /// installer's words go only to `on_line`.
     async fn install(
         &self,
         command: &InstallCommand,
@@ -62,7 +72,7 @@ pub trait SetupRunner: Send + Sync {
         same_machine: bool,
         updates: mpsc::UnboundedSender<SignInUpdate>,
         codes: mpsc::UnboundedReceiver<String>,
-    ) -> Result<(), String>;
+    ) -> Result<(), SignInFailure>;
 }
 
 /// The real commands, from [`rein_harness::setup`].
@@ -102,7 +112,7 @@ impl SetupRunner for ProcessSetupRunner {
         same_machine: bool,
         updates: mpsc::UnboundedSender<SignInUpdate>,
         codes: mpsc::UnboundedReceiver<String>,
-    ) -> Result<(), String> {
+    ) -> Result<(), SignInFailure> {
         rein_harness::setup::sign_in(kind, program, same_machine, updates, codes).await
     }
 }
@@ -147,18 +157,39 @@ impl SetupChanged for NoSetupChanged {
 /// A connection holds its `Arc` for as long as it is open; a step keeps only
 /// a [`Weak`] to the one that started it, so a step outlives its page without
 /// keeping the page's identity alive.
-#[derive(Debug)]
 pub struct SetupClient {
     id: u64,
+    /// Whether the connection holds `admin` right now. Scopes change while a
+    /// connection stays open (a grant expires, a device is re-paired with
+    /// fewer), so this is asked again each time it matters.
+    admin: Box<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl std::fmt::Debug for SetupClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SetupClient").field("id", &self.id).finish()
+    }
 }
 
 impl SetupClient {
-    /// A client distinct from every other one in this process.
+    /// A client whose `admin` never lapses, distinct from every other one in
+    /// this process. For connections that are not checked per scope.
     pub fn new() -> Arc<Self> {
+        Self::checked(|| true)
+    }
+
+    /// A client that holds `admin` while `admin` says so.
+    pub fn checked(admin: impl Fn() -> bool + Send + Sync + 'static) -> Arc<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Arc::new(Self {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
+            admin: Box::new(admin),
         })
+    }
+
+    /// Whether this connection holds `admin` now.
+    pub fn is_admin(&self) -> bool {
+        (self.admin)()
     }
 }
 
@@ -179,7 +210,7 @@ pub enum SetupAudience {
     /// Connections that hold `admin`: output, which can carry links and codes.
     Admins,
     /// The `admin` connection that started the step, or every `admin`
-    /// connection once that one has gone: a sign-in's prompt.
+    /// connection once that one has gone or lost `admin`: a sign-in's prompt.
     Starter(Weak<SetupClient>),
 }
 
@@ -193,7 +224,7 @@ impl SetupAudience {
                 viewer.admin
                     && starter
                         .upgrade()
-                        .is_none_or(|starter| starter.id == viewer.client.id)
+                        .is_none_or(|starter| starter.id == viewer.client.id || !starter.is_admin())
             }
         }
     }
@@ -363,13 +394,29 @@ impl HarnessSetupService {
     /// connection; called when that connection closes, so an open page
     /// can take over without reloading.
     pub fn client_left(&self, client: &Arc<SetupClient>) {
+        self.hand_over(|starter| starter.id == client.id);
+    }
+
+    /// Hands the prompts of steps whose starter no longer holds `admin` to
+    /// every `admin` connection, as if that starter had left. A demoted
+    /// starter's own page stops getting the prompt at once (each event is
+    /// checked against its scopes); this pushes it to the pages that may now
+    /// finish the sign-in. Asked about every [`DEMOTION_CHECK`] while a
+    /// sign-in runs.
+    pub fn starters_demoted(&self) {
+        self.hand_over(|starter| !starter.is_admin());
+    }
+
+    /// Gives up the starter of every running step `leaving` picks, and sends
+    /// its prompt, if it has one, to every `admin` connection.
+    fn hand_over(&self, leaving: impl Fn(&SetupClient) -> bool) {
         let mut running = self.running();
         for (kind, run) in running.iter_mut() {
-            let started_here = run
+            let gone = run
                 .starter
                 .upgrade()
-                .is_some_and(|starter| starter.id == client.id);
-            if !started_here {
+                .is_some_and(|starter| leaving(&starter));
+            if !gone {
                 continue;
             }
             run.starter = Weak::new();
@@ -619,7 +666,17 @@ impl HarnessSetupService {
         let task = async move {
             let (updates, mut progress) = mpsc::unbounded_channel();
             let forward = async {
-                while let Some(update) = progress.recv().await {
+                let mut demotions = tokio::time::interval(DEMOTION_CHECK);
+                demotions.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    let update = tokio::select! {
+                        update = progress.recv() => update,
+                        _ = demotions.tick() => {
+                            service.starters_demoted();
+                            continue;
+                        }
+                    };
+                    let Some(update) = update else { break };
                     match update {
                         SignInUpdate::Output(line) => service.send(
                             HarnessSetupEvent::Output {
@@ -664,7 +721,22 @@ impl HarnessSetupService {
                     HarnessSetupOutcome::Done,
                     format!("Signed in to {}.", display_name(kind)),
                 ),
-                Err(error) => (HarnessSetupOutcome::Failed, error),
+                Err(SignInFailure { message, detail }) => {
+                    // The CLI's last words are output, for admins; the
+                    // `finished` everyone gets carries only rein's sentence.
+                    if let Some(detail) = detail {
+                        service.send(
+                            HarnessSetupEvent::Output {
+                                harness: kind,
+                                step: HarnessSetupStep::SignIn,
+                                stream: HarnessOutputStream::Stderr,
+                                line: detail,
+                            },
+                            SetupAudience::Admins,
+                        );
+                    }
+                    (HarnessSetupOutcome::Failed, message)
+                }
             };
             service.finish(
                 kind,
@@ -794,7 +866,6 @@ pub(crate) mod tests {
 
     use async_trait::async_trait;
     use rein_harness::{Harness, HarnessError, HarnessInstall, HarnessSession, SessionSpec};
-    use rein_protocol::HarnessOutputStream;
 
     use super::*;
     use crate::harnesses::StaticHarnessCatalog;
@@ -932,7 +1003,7 @@ pub(crate) mod tests {
             _same_machine: bool,
             updates: mpsc::UnboundedSender<SignInUpdate>,
             mut codes: mpsc::UnboundedReceiver<String>,
-        ) -> Result<(), String> {
+        ) -> Result<(), SignInFailure> {
             let _ = updates.send(SignInUpdate::Output(UpdateLine {
                 stream: HarnessOutputStream::Stdout,
                 text: "Open https://claude.ai/oauth to sign in.".into(),
@@ -950,9 +1021,21 @@ pub(crate) mod tests {
                     self.signed_in.store(true, Ordering::SeqCst);
                     Ok(())
                 }
+                // A CLI that printed a link and a code to stderr as it gave up.
+                Some("loud") => Err(SignInFailure {
+                    message: "Claude Code could not finish signing in. Start sign-in again.".into(),
+                    detail: Some(loud_detail()),
+                }),
                 _ => Err("That code didn't work.".into()),
             }
         }
+    }
+
+    /// What the "loud" stand-in CLI said as it gave up: a vendor link and a
+    /// short device code, built at runtime.
+    pub(crate) fn loud_detail() -> String {
+        let code = ["ZX", "CV-", "2468"].concat();
+        format!("Visit https://vendor.example/activate and enter {code}")
     }
 
     pub(crate) fn setup(
