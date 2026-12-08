@@ -37,6 +37,7 @@ import { openCustomSnooze } from "@/features/threads/customSnooze";
 import {
   openMoveThread,
   regenerateTitle,
+  canTurnIntoProject,
   turnChatIntoProject,
   useThreadExtras,
 } from "@/features/threads/extras";
@@ -282,7 +283,7 @@ export function ThreadMenuItems({
                 {t("menu.moveToProject")}
               </MenuItem>
             ) : null}
-            {thread.chat ? (
+            {canTurnIntoProject(thread) ? (
               <MenuItem icon={<FolderPlusIcon />} onSelect={() => void turnChatIntoProject(id)}>
                 {t("menu.turnIntoProject")}
               </MenuItem>

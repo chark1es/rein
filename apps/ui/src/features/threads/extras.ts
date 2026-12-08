@@ -101,6 +101,17 @@ export async function moveThreadToProject(
   }
 }
 
+/**
+ * Whether **Turn into project** applies: a chat of its own. A side chat or a
+ * subagent shares its parent's folder and moves with it, so the daemon
+ * refuses it there and the menus never offer it.
+ */
+export function canTurnIntoProject(
+  thread: Pick<ThreadSummary, "chat" | "side_chat_of" | "parent_thread_id">,
+): boolean {
+  return thread.chat === true && thread.side_chat_of == null && thread.parent_thread_id == null;
+}
+
 /** Registers a chat's folder as a project; the thread becomes one of its threads. */
 export async function turnChatIntoProject(threadId: ThreadId): Promise<boolean> {
   try {

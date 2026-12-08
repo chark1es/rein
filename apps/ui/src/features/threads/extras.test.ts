@@ -11,7 +11,7 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => ({
 vi.mock("@/features/projects/store", () => ({ loadProjects }));
 
 import type { ThreadSummary } from "@/gen";
-import { startSideChat, turnChatIntoProject } from "./extras";
+import { canTurnIntoProject, startSideChat, turnChatIntoProject } from "./extras";
 
 function moved(): ThreadSummary {
   return { thread_id: "chat_1", chat: false } as ThreadSummary;
@@ -23,6 +23,14 @@ beforeEach(() => {
 });
 
 describe("Turn into project", () => {
+  it("applies to a chat of its own, never to its side chat or subagent", () => {
+    const chat = { chat: true, side_chat_of: null, parent_thread_id: null };
+    expect(canTurnIntoProject(chat)).toBe(true);
+    expect(canTurnIntoProject({ ...chat, chat: false })).toBe(false);
+    expect(canTurnIntoProject({ ...chat, side_chat_of: "parent" })).toBe(false);
+    expect(canTurnIntoProject({ ...chat, parent_thread_id: "parent" })).toBe(false);
+  });
+
   it("lists the new project at once", async () => {
     request.mockResolvedValueOnce({ type: "thread_moved", summary: moved() });
     expect(await turnChatIntoProject("chat_1")).toBe(true);

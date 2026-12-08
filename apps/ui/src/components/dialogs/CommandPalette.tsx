@@ -60,6 +60,7 @@ import { openCustomSnooze } from "@/features/threads/customSnooze";
 import {
   openMoveThread,
   regenerateTitle,
+  canTurnIntoProject,
   turnChatIntoProject,
   useThreadExtras,
 } from "@/features/threads/extras";
@@ -247,7 +248,8 @@ export function CommandPalette() {
   const recent = useMemo(
     () =>
       Object.values(threads)
-        .filter((thread) => thread.thread_id !== currentId)
+        // A side chat lives in its parent's panel, never as a thread of its own.
+        .filter((thread) => thread.thread_id !== currentId && thread.side_chat_of == null)
         .sort((a, b) => Date.parse(b.last_activity) - Date.parse(a.last_activity))
         .slice(0, searching ? 5 : 2),
     [threads, currentId, searching],
@@ -392,7 +394,7 @@ export function CommandPalette() {
                     }),
                   ]
                 : []),
-              ...(current.chat
+              ...(canTurnIntoProject(current)
                 ? [
                     paletteRow({
                       key: "turnIntoProject",
