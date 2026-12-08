@@ -294,7 +294,8 @@ hosts: Array<HostSummary>, } | { "type": "threads",
  */
 threads: Array<ThreadSummary>, } | { "type": "thread_search", 
 /**
- * One entry per thread, with its newest match.
+ * One entry per thread: its pull request, or else its newest matching
+ * message.
  */
 hits: Array<ThreadSearchHit>, 
 /**

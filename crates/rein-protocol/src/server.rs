@@ -311,9 +311,11 @@ pub enum ResponseBody {
         /// Matching threads.
         threads: Vec<ThreadSummary>,
     },
-    /// Answer to `SearchThreads`: matching threads, newest match first.
+    /// Answer to `SearchThreads`: matching threads, pull requests first, then
+    /// newest messages first.
     ThreadSearch {
-        /// One entry per thread, with its newest match.
+        /// One entry per thread: its pull request, or else its newest matching
+        /// message.
         hits: Vec<crate::ThreadSearchHit>,
         /// Older messages remain unsearched: ask again with this as
         /// `before_seq`. Absent when the whole journal was searched.

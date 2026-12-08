@@ -316,7 +316,7 @@ terminal.
   row's Settle action, a sweep or the palette, opens the next thread once the daemon has settled
   it. Next means the rows after it as the sidebar shows them, then the rows above it, skipping
   settled and snoozed threads; with nothing left it opens a new draft. A failed settle stays put.
-  The phone layout returns to its inbox as before.
+  On a phone the settled thread stays on screen; it does not move on.
 - **Find in thread.** `⌘F` in the conversation opens a find bar that searches every loaded
   message, plan and tool call, including rows scrolled out of view and folded tool output (the
   matching call opens while find is on it, even with tool calls hidden). `↵` and `⇧↵` step through
