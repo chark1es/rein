@@ -86,3 +86,42 @@
     font-size: 12px;
   }
 }
+
+@media (max-width: 639px) {
+  /* Fields on a phone: 16 px text and 44 px single-line height, like the
+     Select triggers. Under 16 px, iOS zooms the whole page when a field
+     takes focus; the viewport keeps pinch zoom, so the fix is the size. Mono
+     fields too. Textareas keep their own height. */
+  .q-input,
+  .q-input.q-mono,
+  .q-fb-bar .q-input,
+  .q-welcome .q-welcome-paste-row > .q-input,
+  .q-issues-search input,
+  .q-issue-body-input,
+  .q-issue-notes,
+  .q-issue-title-input,
+  .q-ac-input.q-mono {
+    font-size: 16px;
+  }
+  .q-ac-input.q-ac-boxed {
+    height: 44px;
+  }
+  input.q-input:not([type="checkbox"], [type="radio"]) {
+    height: 44px;
+    padding-inline: 12px;
+    border-radius: 8px;
+  }
+  textarea.q-input {
+    border-radius: 8px;
+  }
+  .q-issues-search {
+    height: 44px;
+    padding-inline: 12px;
+    border-radius: 8px;
+  }
+  /* A button in the same row as a field matches the field's height, so the
+     row lines up (Find computer, Add account, Save, Connect and test). */
+  :has(> input.q-input) > .q-btn {
+    height: 44px;
+  }
+}
