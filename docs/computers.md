@@ -51,8 +51,9 @@ in the same row connects to it again. Signing out forgets the list.
 ## New threads
 
 A new thread starts on the computer your last new thread started on while it is online, else on
-this computer, else on one of your computers that is online. Starting from an open thread keeps you on that thread's computer. The
-new-thread chooser has a **Computer** picker at the bottom while more than one is connected.
+this computer, else on one of your computers that is online. Starting from an open thread keeps
+you on that thread's computer. The new-thread chooser has a **Computer** picker at the bottom
+while more than one is connected.
 
 ## Cost
 
