@@ -75,6 +75,13 @@ enum GlanceSupport {
 
 @available(iOS 16.2, *)
 enum GlanceLiveActivity {
+  /// Guards `tail`: a sync can arrive on any thread.
+  private static let lock = NSLock()
+  /// The last queued reconcile. Each one waits for the one before it, so only
+  /// one at a time reads the running activities and decides; two syncs close
+  /// together can no longer both see none and both start one.
+  private static var tail: Task<Void, Never>?
+
   /// Keeps exactly one activity while something needs the person or works,
   /// and the switch is on; none otherwise.
   static func apply(_ snapshot: GlanceSnapshot, enabled: Bool) {
@@ -85,27 +92,40 @@ enum GlanceLiveActivity {
     let wanted =
       enabled && GlanceSupport.liveActivities && GlanceSupport.liveActivitiesAllowed
       && !snapshot.isEmpty
+    lock.lock()
+    defer { lock.unlock() }
+    let previous = tail
+    tail = Task {
+      await previous?.value
+      await reconcile(content, wanted: wanted)
+    }
+  }
+
+  /// Runs only inside the queue above, so what it reads of the running
+  /// activities is still true when it acts on it: a request made by the one
+  /// before is already in `activities`, and this one updates it.
+  private static func reconcile(
+    _ content: ActivityContent<GlanceActivityState>, wanted: Bool
+  ) async {
     let running = Activity<AgentsActivityAttributes>.activities
-    Task {
-      guard wanted else {
-        for activity in running {
-          await activity.end(nil, dismissalPolicy: .immediate)
-        }
-        return
+    guard wanted else {
+      for activity in running {
+        await activity.end(nil, dismissalPolicy: .immediate)
       }
-      // A second one can only come from an earlier race; keep the first.
-      for extra in running.dropFirst() {
-        await extra.end(nil, dismissalPolicy: .immediate)
-      }
-      if let current = running.first {
-        await current.update(content)
-      } else {
-        // iOS only lets an app in the foreground start one; a refusal here
-        // (the app went to the background first) is retried with the next
-        // snapshot.
-        _ = try? Activity.request(
-          attributes: AgentsActivityAttributes(), content: content, pushType: nil)
-      }
+      return
+    }
+    // A second one can only come from an older build's race; keep the first.
+    for extra in running.dropFirst() {
+      await extra.end(nil, dismissalPolicy: .immediate)
+    }
+    if let current = running.first {
+      await current.update(content)
+    } else {
+      // iOS only lets an app in the foreground start one; a refusal here
+      // (the app went to the background first) is retried with the next
+      // snapshot.
+      _ = try? Activity.request(
+        attributes: AgentsActivityAttributes(), content: content, pushType: nil)
     }
   }
 }
