@@ -6,7 +6,7 @@ import {
   TypeIcon,
   Undo2Icon,
 } from "lucide-react";
-import { type PointerEvent, useEffect, useMemo, useRef, useState } from "react";
+import { type PointerEvent, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import {
@@ -112,8 +112,14 @@ export function ImageAnnotator({
   const [saving, setSaving] = useState(false);
   const [failed, setFailed] = useState(false);
   const pointer = useRef<number | null>(null);
-  const url = useMemo(() => URL.createObjectURL(original), [original]);
-  useEffect(() => () => URL.revokeObjectURL(url), [url]);
+  // Made and revoked in one effect: a memoised URL would be revoked by a
+  // StrictMode remount (or any cleanup) while the <img> still points at it.
+  const [url, setUrl] = useState<string | null>(null);
+  useEffect(() => {
+    const next = URL.createObjectURL(original);
+    setUrl(next);
+    return () => URL.revokeObjectURL(next);
+  }, [original]);
 
   const marks = history.present;
 
@@ -323,7 +329,7 @@ export function ImageAnnotator({
           <div className="flex justify-center rounded-lg bg-fill p-2">
             <div className="relative inline-block max-w-full">
               <img
-                src={url}
+                src={url ?? undefined}
                 alt=""
                 draggable={false}
                 className="block max-h-[min(62dvh,640px)] max-w-full select-none rounded-md"
