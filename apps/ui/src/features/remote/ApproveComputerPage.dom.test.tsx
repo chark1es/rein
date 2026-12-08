@@ -1,0 +1,84 @@
+// @vitest-environment jsdom
+
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+
+import "@/lib/i18n";
+import { installPopupStubs } from "@/test/popups";
+import { getRemoteState, remoteStore } from "./remoteStore";
+
+const client = vi.hoisted(() => ({
+  lookupDeviceGrant: vi.fn(),
+  approveDeviceGrantByCode: vi.fn(),
+}));
+
+vi.mock("./session", async (original) => ({
+  ...(await original<typeof import("./session")>()),
+  currentConnectClient: () => client,
+  loadConnectClient: async () => client,
+}));
+
+import { ApproveComputerPage } from "./ApproveComputerPage";
+
+beforeAll(installPopupStubs);
+afterEach(cleanup);
+
+beforeEach(() => {
+  client.lookupDeviceGrant.mockReset();
+  client.approveDeviceGrantByCode.mockReset();
+  window.history.replaceState(null, "", "/approve?code=g795-s6kt");
+  remoteStore.setState({
+    ...getRemoteState(),
+    phase: "signed_in",
+    user: { id: "user-1", email: "me@example.com", display_name: null, avatar_url: null },
+    machines: [],
+  });
+});
+
+const grant = {
+  grant_id: "grant-1",
+  machine_name: "build-box",
+  platform: "linux",
+  user_code: "G795-S6KT",
+  expires_at: new Date(Date.now() + 5 * 60_000).toISOString(),
+};
+
+describe("approving a computer from the link `reind up` printed (ADR-117)", () => {
+  it("looks the link's code up, shows the computer, and approves it", async () => {
+    client.lookupDeviceGrant.mockResolvedValue(grant);
+    client.approveDeviceGrantByCode.mockResolvedValue({
+      device: { machine_id: "machine-1" },
+    });
+    await act(async () => {
+      render(<ApproveComputerPage />);
+    });
+    expect(client.lookupDeviceGrant).toHaveBeenCalledWith("G795-S6KT");
+    expect(screen.getByText("build-box")).toBeTruthy();
+    expect(screen.getByText("G795-S6KT")).toBeTruthy();
+    expect(screen.getByText(/Only approve a computer you just set up yourself/)).toBeTruthy();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Approve build-box" }));
+    });
+    expect(client.approveDeviceGrantByCode).toHaveBeenCalledWith("G795-S6KT");
+    expect(screen.getByText("build-box is approved")).toBeTruthy();
+  });
+
+  it("says so when no computer waits with the code", async () => {
+    client.lookupDeviceGrant.mockRejectedValue(
+      Object.assign(new Error("nope"), { code: "grant_not_found", status: 404 }),
+    );
+    await act(async () => {
+      render(<ApproveComputerPage />);
+    });
+    expect(screen.getByRole("alert").textContent).toContain("No computer is waiting with that code");
+    expect(client.approveDeviceGrantByCode).not.toHaveBeenCalled();
+  });
+
+  it("asks a signed-out person to sign in first", () => {
+    remoteStore.setState({ ...getRemoteState(), phase: "signed_out", user: null });
+    render(<ApproveComputerPage />);
+    expect(screen.getByText("Sign in to your rein account first.")).toBeTruthy();
+    expect(client.lookupDeviceGrant).not.toHaveBeenCalled();
+  });
+});

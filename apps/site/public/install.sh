@@ -13,9 +13,11 @@
 #   REIN_VERSION      install this version (for example 2.4.0) instead of the latest
 #   REIN_INSTALL_DIR  where to put reind (default ~/.local/bin)
 #   REIN_NO_UP=1      install only; don't run `reind up`
+#   REIN_REPO_URL     the repository whose releases to use (tests point it at a
+#                     local server; the default is rein's own)
 set -eu
 
-REPO="https://github.com/chark1es/rein"
+REPO="${REIN_REPO_URL:-https://github.com/chark1es/rein}"
 INSTALL_DIR="${REIN_INSTALL_DIR:-$HOME/.local/bin}"
 
 say() { printf '%s\n' "$*"; }
