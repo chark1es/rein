@@ -35,6 +35,7 @@ vi.mock("@/lib/platform/secrets", () => ({
     secrets.delete(key);
   },
   onSecretNotSaved: () => () => undefined,
+  onSecretSaved: () => () => undefined,
 }));
 
 vi.mock("@/lib/client/wasm", () => ({ loadTransportWasm: async () => undefined }));
