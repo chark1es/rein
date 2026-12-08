@@ -6599,3 +6599,63 @@ page on the origin reaches the real APIs); a CSP `<meta>` in the build (cannot c
 `frame-ancestors` or `sandbox`, and the relay already knows the path); a service worker for
 offline (nothing safe to cache); a camera QR decoder (a new dependency for a flow same-account
 computers no longer need).
+
+## ADR-099: Children never share the daemon's stdin, and the app replaces a daemon it did not start
+
+**Status:** Accepted
+
+**The hang.** ADR-095 made the bundled daemon's stdin the desktop app's control channel, and the
+daemon keeps a blocking read pending on it for its whole life. A child the daemon spawned without
+naming a stdin (Rust's `Command::spawn` and `status` inherit it) got that pipe. On Windows the pipe
+is synchronous: Git for Windows' launcher and its MSYS2 runtime query their stdin handle when they
+start, and that query waits behind the daemon's pending read, which never finishes. Every `git`
+the worktree listing ran (`rev-parse --git-dir`, `--git-common-dir`) hung at 0 % CPU; the
+timeout killed only the launcher (`cmd\git.exe`), so the real `mingw64\bin\git.exe` stayed
+behind, and on one machine 48 piled up. The listing ran on the connection's receive loop, so the
+thread list sent after it on the same socket timed out and the app said it could not reach the
+daemon. On Unix the same inheritance would have let a child read the app's control lines.
+
+**The fix, at the root.**
+
+- When the app starts the daemon with the control channel, `capture_launch_env` (in `main`,
+  before any thread exists) moves stdin to a private, non-inheritable handle that only the
+  channel's reader holds, and puts an empty stdin in its place: `NUL` through `SetStdHandle` on
+  Windows (the inheritable original is closed), `/dev/null` with `dup2` on Unix (the copy is
+  close-on-exec). Every later child, in this crate or any other (harnesses, `gh`, the proxy),
+  inherits nothing. If the move fails the reader falls back to the real stdin and says so.
+- The daemon's own helpers name an empty stdin anyway: the git builders (`git_command`, the
+  bounded runner), the untracked-files listing, the supervisor's `kill`/`taskkill`.
+- A bounded git call runs as its own process tree (`process_tree::ChildTree`): its own process
+  group on Unix, its own job object on Windows, created suspended so nothing escapes before it
+  joins, then resumed. A timeout ends the whole tree. The job is not kill-on-close, so a helper git
+  detaches on purpose after a normal exit (`gc --auto`) keeps running.
+- `ListWorktrees` and `GitStatus` answer from their own task, like commits and pushes already did.
+  Both only read, so their answers may overtake later frames.
+
+Tests: a re-run of the test binary plays the daemon, with its stdin a pipe the test holds open and
+a reader blocked on it; a probe through the git helper, a default spawn and a `ChildTree` must all
+see end-of-file at once, and the reader must still get the next control line. Without the fix the
+stand-in hangs. A killed tree takes a grandchild with it. An integration test makes `.git/HEAD` a
+FIFO so every git on that repository blocks, and the thread list must answer first.
+
+**The update.** The install side already did what T3 Code does: stop the backend, verify, install
+silently, relaunch, restart the backend if the install failed. The gap was the start: the shell
+used whatever answered on port 47800. T3 Code never reuses a backend it did not start; it ends one
+an earlier desktop left and starts its own. So before the first start of a launch the shell reads
+`/healthz` (version, running turns) and counts the processes that run this install's bundled
+`reind` but were not started by this launch (`leftovers`, the identity check the update stop
+uses). `takeover::decide`:
+
+- a leftover is stopped and this app's own daemon started: at once with no turn running, else in
+  the background once the last turn finishes (polled every 15 s), so a restart never stops a turn;
+  the old daemon is used meanwhile. It is done once per launch, so a bundled binary that is itself
+  old cannot cause a loop;
+- with no leftover, the daemon belongs to another install (`reind` on `PATH`, a service): it is
+  kept, and a different version is logged. Stopping it would fight whatever manages it; it updates
+  itself through its own updater (ADR-095).
+
+**Rejected:** killing a child's tree by walking descendants after the fact (racy, and the
+launcher's child is already orphaned); a kill-on-close job (ends `gc --auto` after every normal
+run); asking before replacing a leftover (no turn is ever stopped, so there is nothing to ask);
+restarting another install's daemon.
+

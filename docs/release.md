@@ -200,6 +200,16 @@ the prepared one), and the asking rein sees the machine come back on that
 version (ADR-095). A version that did not apply here is not installed again
 from elsewhere.
 
+The app always ends up running the daemon it ships with, as T3 Code does with
+its backend (ADR-099). Before installing it stops its own `reind` and any other
+process running this install's `reind`, and installs only once they are gone.
+When it starts, it looks at the daemon that already answers on the local port:
+one that runs this install's `reind` but that this launch did not start (left
+by a crash, or by an update that could not stop it) is stopped and replaced by
+a fresh one, at once when no turn runs, otherwise as soon as the last turn
+finishes. A daemon from another install (`reind` on `PATH`, a service) is left
+running; one at another version is noted in the app's log.
+
 - **No placeholder key in releases.** The committed `__REIN_UPDATER_PUBKEY__` is
   deliberately invalid: a development build fails its check quietly (it is
   logged, never shown). A release must be built through
