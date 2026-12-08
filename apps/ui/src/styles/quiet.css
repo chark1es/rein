@@ -1141,15 +1141,15 @@ body {
   text-overflow: ellipsis;
 }
 /* The computer a thread runs on, while more than one is connected
-   (ADR-115): its face and name lead line 2, quietly, and give way to the
-   status before the project does. */
+   (ADR-115): its face and name lead line 2, quietly. Names are short, so it
+   keeps its width and the project and branch give way first. */
 .q-row-machine {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  flex: 0 1 auto;
+  flex: none;
   min-width: 0;
-  max-width: 40%;
+  max-width: 9em;
   font-size: 12px;
   line-height: 16px;
   color: var(--fg-2);

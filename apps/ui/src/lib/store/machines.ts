@@ -280,11 +280,10 @@ export function machinePresence(
   alwaysOn: boolean | null,
   anotherOnline: boolean,
 ): MachinePresence {
-  // A degraded link keeps its session while it re-dials (ADR-091).
-  if (status === "online" || status === "degraded") return "online";
-  if (status === "connecting" && alwaysOn !== false) return "connecting";
+  if (status === "online") return "online";
   if (alwaysOn === false && anotherOnline) return "asleep";
-  return status === "connecting" ? "connecting" : "offline";
+  // A degraded link is re-dialing (ADR-091): not up, but not given up on.
+  return status === "offline" ? "offline" : "connecting";
 }
 
 // ---------------------------------------------------------------------------

@@ -402,7 +402,9 @@ function HostsMenuContent({
                 disabled={row.machineId !== null && busy !== null}
                 icon={
                   <EntityAvatar
-                    seed={machineSeed(row.id)}
+                    // A machine wears the same face here as on its thread rows
+                    // and in Settings → Hosts; a WSL host its own.
+                    seed={machineSeed(row.machineId !== null && !row.sub ? row.machineId : row.id)}
                     kind="machine"
                     label={row.name}
                     size={14}
@@ -692,6 +694,8 @@ function ThreadsSidebar() {
   // A phone with no computer is not offline (ADR-083).
   const noComputer = useApp((state) => state.noComputer);
   const inboxInput = useInboxInput();
+  // Every connected computer's hosts, for the rows (ADR-115).
+  const rowHosts = inboxInput.hosts;
   const settings = useThreadSettings();
   // Advances the moment a snooze wakes, so the thread leaves Snoozed on time.
   const now = useInboxNow(Object.values(threads));
@@ -854,7 +858,7 @@ function ThreadsSidebar() {
           <ThreadSections
             variant="side"
             parts={parts}
-            hosts={hosts}
+            hosts={rowHosts}
             selectedId={selectedId}
             revealId={revealId}
             now={now}
@@ -871,7 +875,7 @@ function ThreadsSidebar() {
                       order={groupKeys}
                       dragging={dragging}
                       onDragging={setDragging}
-                      hosts={hosts}
+                      hosts={rowHosts}
                       selectedId={selectedId}
                       revealId={revealId}
                       closed={layout.closedProjects[group.key] === true}

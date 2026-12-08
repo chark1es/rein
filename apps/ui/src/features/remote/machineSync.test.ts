@@ -115,6 +115,8 @@ describe("a computer that is often offline (T3's rule)", () => {
   it("is asleep, not offline, while another computer is up", () => {
     expect(machinePresence("offline", false, true)).toBe("asleep");
     expect(machinePresence("connecting", false, true)).toBe("asleep");
+    expect(machinePresence("degraded", false, true)).toBe("asleep");
+    expect(machinePresence("degraded", true, true)).toBe("connecting");
   });
 
   it("is offline when nothing else is up, or when it is usually on", () => {
