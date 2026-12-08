@@ -7,6 +7,14 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **Connecting is faster when the app starts and when the phone comes back.** On start the app
+  dials your last computer at once instead of waiting for rein-connect to list your machines first,
+  which saved a round trip on every LAN or tailnet connect and up to 6 s when rein-connect was slow.
+  A computer switched off on another device meanwhile is still left as soon as rein-connect says so.
+  When the phone app (or a tab hidden for 10 s or more) comes back, a socket that died in the
+  background is replaced after 150 ms instead of about 1.5 s: a new socket is opened beside it and
+  whichever answers first carries on, with nothing sent twice (ADR-113).
+
 - **The phone's Settings tab opens Settings.** On a phone the Settings and Hosts tabs both opened
   Hosts & devices, and no other Settings page could be reached. Settings now opens a grouped list
   of every Settings page, in the desktop sidebar's order, with MCP servers and Skills under Tools;

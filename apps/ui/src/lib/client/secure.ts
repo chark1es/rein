@@ -516,7 +516,7 @@ export class SecureTransport implements Transport {
     if (!handlers) return;
 
     try {
-      if (this.options.remote) markColdStart();
+      markColdStart();
       await loadTransportWasm();
       if (this.closedByUs) return;
 
