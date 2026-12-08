@@ -902,6 +902,16 @@ impl DaemonBuilder {
         manager.set_reported_efforts(
             Arc::clone(&harness_models) as Arc<dyn crate::threads::ReportedEfforts>
         );
+        // Installing and signing in harnesses from the Welcome page (ADR-116).
+        let harness_setup = Arc::new(crate::harness_setup::HarnessSetupService::new(
+            Arc::clone(&catalog),
+            Arc::new(crate::harness_setup::ProcessSetupRunner),
+            Arc::new(crate::harness_setup::DaemonSetupChanged {
+                versions: Arc::clone(&harness_versions),
+                models: Arc::clone(&harness_models),
+                hosts: Arc::clone(&hosts),
+            }),
+        ));
         let account_limits = crate::account_limits::AccountLimitService::new(
             Arc::clone(&catalog),
             Arc::clone(&hosts),
@@ -944,6 +954,7 @@ impl DaemonBuilder {
             _data_lock: data_lock,
             acp_agents,
             harness_versions,
+            harness_setup,
             harness_models,
             account_limits,
             host_updates,
@@ -1025,6 +1036,7 @@ pub struct Daemon {
     proxy: Arc<rein_proxy::ProxyService>,
     meter: Arc<rein_meter::MeterHub>,
     harness_versions: Arc<crate::harness_versions::HarnessVersionService>,
+    harness_setup: Arc<crate::harness_setup::HarnessSetupService>,
     harness_models: Arc<crate::harness_models::HarnessModelService>,
     account_limits: Arc<crate::account_limits::AccountLimitService>,
     /// Updates of this machine asked for from another rein (ADR-095).
@@ -1334,6 +1346,7 @@ impl Daemon {
             proxy: Arc::clone(&self.proxy),
             meter: Arc::clone(&self.meter),
             harness_versions: Arc::clone(&self.harness_versions),
+            harness_setup: Arc::clone(&self.harness_setup),
             harness_models: Arc::clone(&self.harness_models),
             account_limits: Arc::clone(&self.account_limits),
             host_updates: Arc::clone(&self.host_updates),

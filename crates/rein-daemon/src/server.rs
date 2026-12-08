@@ -119,6 +119,8 @@ pub struct AppState {
     pub meter: Arc<rein_meter::MeterHub>,
     /// Harness CLI versions and updates (ADR-043).
     pub harness_versions: Arc<crate::harness_versions::HarnessVersionService>,
+    /// Installing and signing in harnesses (ADR-116).
+    pub harness_setup: Arc<crate::harness_setup::HarnessSetupService>,
     /// Cached harness model lists and their detection.
     pub harness_models: Arc<crate::harness_models::HarnessModelService>,
     /// Updates of this machine asked for from another rein (ADR-095).

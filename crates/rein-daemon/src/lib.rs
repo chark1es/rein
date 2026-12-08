@@ -52,6 +52,7 @@ pub mod git_settings;
 pub mod guest;
 pub mod handoff;
 pub mod harness_models;
+pub mod harness_setup;
 pub mod harness_versions;
 pub mod harnesses;
 pub mod host_update;
