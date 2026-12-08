@@ -73,8 +73,7 @@ export function showSideChat(parentId: string, sideChatId: string | null): void 
 /**
  * Opens a thread named by a notification: a side chat opens where it is
  * shown (its parent's Side chat tab, or its own screen where the panel has
- * no room), since it
- * has no row of its own (ADR-112).
+ * no room), since it has no row of its own (ADR-112).
  */
 export function openThreadOrSideChat(threadId: string): void {
   const parentId = getState().threads[threadId]?.side_chat_of;

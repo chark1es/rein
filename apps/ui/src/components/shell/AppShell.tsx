@@ -221,13 +221,13 @@ function ShellLayout() {
     (isThread || ide);
 
   // Cmd+Alt+E: the right panel fills the window in place of the conversation.
-  const maximizedPanel = panelAt === "maximized";
+  const maximizedPanel = panelAt === "maximized" ? thread : null;
 
   const main = drafting ? (
     <NewThreadView />
   ) : maximizedPanel ? (
     <main className="q-main q-rp-max">
-      <RightPanel thread={thread} ide={ide} maximized />
+      <RightPanel thread={maximizedPanel} ide={ide} maximized />
     </main>
   ) : expandedPreview ? (
     <PreviewPanel
