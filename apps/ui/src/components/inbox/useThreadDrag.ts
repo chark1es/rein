@@ -423,7 +423,7 @@ export function useThreadDrag(input: {
       }
       event.preventDefault();
       update(current);
-      // Held over a composer, the drop makes a reference chip there (ADR-111).
+      // Held over a composer, the drop makes a reference chip there (ADR-119).
       holdOver(composerDropTarget(event.clientX, event.clientY, current.key));
     };
     current.exit = startDragSession({

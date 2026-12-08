@@ -6971,7 +6971,66 @@ open is a documented controlled open, not a workaround of its internals); reserv
 the connecting line (a blank band under the title for the life of the app); `scaleX` for bars
 (squashes their rounded ends, so the fill slides with `translateX` instead).
 
-## ADR-111: One composer, with the harness's commands, references and a prompt stash
+## ADR-111: Dictation in the browser or on the host, and drawing on images before sending
+
+**Status:** Accepted
+
+T3 Code dictates into the composer (`mod+shift+d`, `Esc` discards, five-minute cap) with on-device
+models, Apple Speech or cloud providers, and lets you draw on an image attachment before sending
+it. rein had neither.
+
+**Engines, in order, each only where it really works.** (1) The browser's Web Speech API, when the
+page runs in a real browser (Chrome, Edge, Safari: the hosted web app). The desktop and phone
+webviews are excluded by detecting Tauri: WebView2 and Android WebView expose the constructor with
+no service behind it (it fails with `network`), and WKWebView needs speech entitlements rein does
+not ship. A `network` or `language-not-supported` error marks the engine broken for the session.
+(2) The host: the device records with `MediaRecorder` and uploads the audio as a blob over the
+existing chunked, encrypted upload (ADR-008); `TranscribeAudio { blob }` makes the daemon post it
+as `multipart/form-data` to `{base_url}/audio/transcriptions` of an OpenAI-compatible text
+generator (ADR-016's key store, Settings → Providers) and answer `Transcription { text }`. The key
+never leaves the host, no redirect is followed, a reply echoing the key is discarded, and the
+recording is deleted as soon as the call returns (`BlobStore::discard_if_unused`, which keeps a
+blob a thread or a send still holds). With neither, the button is hidden and Settings → Voice says
+why; a picked engine is never silently replaced by the other one.
+
+`DictationSettings { generator_id, model, language }` is a separate host setting
+(`GetDictationSettings` view, `SetDictationSettings` admin, `TranscribeAudio` approve) rather than a
+field of `TextGenerationSettings`, so no title or source-control write path changes. The
+transcription model is required: rein never names a model (the chat model is never a speech model).
+`TranscribeAudio` runs off the connection's read loop like a provider Test, with one 120 s deadline
+for the whole provider call (send and reply); the client waits 130 s. A blob over 25 MiB is refused
+from its recorded size before it is read. `DiscardRecording { blob }` (approve) deletes an unused
+audio blob at once: a recording discarded after its upload committed but before `TranscribeAudio`
+went out would otherwise sit on the host until the sweep. It refuses anything that is not audio, so
+it is not a general delete.
+
+**Shortcut.** `mod+alt+v` (V for voice), because rein binds `mod+shift+d` to the Changes panel and
+moving an existing chord would break muscle memory. It is free in every browser and OS rein runs
+on, rebindable, and shown in the shortcuts dialog.
+
+**Switching threads discards a recording**, including one waiting for its transcript, instead of
+following its thread as T3 does: the composer that started it is gone, and writing into a draft the
+person is not looking at would surprise them. The same happens when the host goes offline. The
+composer reuses one text box across threads, so the button takes a `scope` (host and thread, or the
+new-thread draft's host and folder slot) and discards when it changes; a transcript arriving in
+between is dropped because its scope no longer matches. A recorder that errors or stops by itself
+ends the session with a message and sends nothing.
+
+**Drawing.** Marks live in the image's pixel space (an SVG over the `<img>`), so they line up at
+any size and flatten 1:1 onto a canvas; the flattened file is always a PNG, scaled down only past
+16.7 megapixels or 8192 px a side (the iOS canvas limit). Save swaps the chip's file in place
+(`replaceAttachmentFile`, same item id) and uploads the new bytes; the picked file and the marks
+stay on the chip in memory until it is sent, so the editor reopens on them and Restore puts the
+original back. A flattened PNG over the 50 MiB attachment limit is not swapped in (the chip would be
+unsendable and lose Restore); the editor stays open with the marks and says why. Tools are buttons only: T3's single-letter tool keys would break rein's chord-only
+rule (docs/ux.md).
+
+Rejected: a client-side API key for a transcription provider (it would put a secret on every
+device); Web Speech inside the apps (it does not work there); the desktop's OS speech engine
+(macOS `SFSpeechRecognizer` needs a native plugin and a device to test on; a later change can add
+it as a third engine behind the same choice).
+
+## ADR-119: One composer, with the harness's commands, references and a prompt stash
 
 **Status:** Accepted
 
@@ -6985,8 +7044,8 @@ another thread or a pull request. T3 Code has all of these.
 menus, the send keys and the setting, ArrowUp recall, paste-to-file, chips and the stash chord.
 The thread composer and the new-thread draft both use it and keep their own layout, draft
 storage and send. It exposes `insertText` (for quoting into the composer) and an `onKeyDown` hook
-that runs before the send keys (for a send-and-go-next), and the toolbars keep a
-`data-composer-tools` spot for more buttons.
+that runs before the send keys (for a send-and-go-next); both toolbars hold the dictation button
+(ADR-111) before the stash button.
 
 **Commands come from the harness.** `list_harness_commands` (scope `approve`: the reply reads files
 the agent could read anyway) answers with what the thread's live session advertised (an ACP

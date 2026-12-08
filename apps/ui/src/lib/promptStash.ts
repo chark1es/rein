@@ -3,7 +3,7 @@
  * chips puts them aside; the same chord in an empty composer brings the newest
  * back. Each draft (a thread, or a new-thread slot) keeps a short list in this
  * device's storage, so it survives a reload and a second stash never replaces
- * the first (ADR-111).
+ * the first (ADR-119).
  *
  * Files are kept by their committed upload, so stashing never re-uploads.
  * The daemon still sweeps uploads nobody sent after its retention window; a

@@ -3,7 +3,7 @@
  * uses the chord; see `lib/keybindings.ts`). The shortcut dispatcher asks the
  * composer on screen to open a picker; the picker that can answer marks the
  * request handled, so a chord with nothing to open is left to the browser
- * or the field (ADR-111).
+ * or the field (ADR-119).
  */
 import { useEffect, useRef } from "react";
 

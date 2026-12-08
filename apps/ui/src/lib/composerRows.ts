@@ -1,5 +1,5 @@
 /**
- * The rows each composer menu shows, and what choosing one does (ADR-111).
+ * The rows each composer menu shows, and what choosing one does (ADR-119).
  *
  * Pure, so the merge and filter rules are tested without a DOM:
  *

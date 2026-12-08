@@ -237,6 +237,10 @@ export function runCommand(id: CommandId, state: State = getState()): boolean {
     case "composer.workspaceMode":
     case "composer.hostPicker":
       return requestComposerPicker(COMPOSER_PICKERS[id]);
+    case "composer.dictate":
+      // The composer that owns the screen starts or stops its microphone.
+      window.dispatchEvent(new CustomEvent("rein:dictate"));
+      return true;
     case "thread.steerQueuedMessage":
       if (!openId) return false;
       return steerOldestQueued(openId);

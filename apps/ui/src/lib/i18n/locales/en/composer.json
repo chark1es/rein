@@ -149,6 +149,33 @@
       "stalled": "The daemon stopped acknowledging {{name}} at {{percent}}.",
       "gone": "It is no longer on the computer.",
       "goneHint": "Remove it and attach the file again."
+    },
+    "annotate": {
+      "open": "Draw on {{name}}",
+      "title": "Draw on image",
+      "tools": "Drawing tool",
+      "tool": {
+        "pen": "Pen",
+        "arrow": "Arrow",
+        "rect": "Box",
+        "text": "Text"
+      },
+      "color": "Color",
+      "colors": {
+        "red": "Red",
+        "amber": "Amber",
+        "green": "Green",
+        "blue": "Blue",
+        "white": "White"
+      },
+      "undo": "Undo",
+      "redo": "Redo",
+      "restore": "Restore original",
+      "textLabel": "Label text",
+      "textPlaceholder": "Type a label, then Enter",
+      "surface": "Drawing surface for {{name}}",
+      "saveFailed": "The drawing couldn't be saved. Try again or cancel.",
+      "tooLarge": "The drawn image would be {{size}}, over the {{limit}} limit, so it wasn't saved. Your marks are still here; Cancel keeps the picture as it was."
     }
   },
   "queue": {
@@ -240,5 +267,19 @@
     "stashedCount": "Stashed · {{count, number}}",
     "full": "{{count, number}} prompts are already stashed here. Bring one back before stashing another.",
     "failed": "This prompt couldn't be stashed, so it stays in the box."
+  },
+  "dictation": {
+    "start": "Dictate",
+    "stop": "Stop and transcribe",
+    "transcribing": "Transcribing…",
+    "listening": "Listening",
+    "escDiscards": "Esc discards",
+    "failed": "Couldn't transcribe",
+    "micDenied": "rein can't use the microphone. Allow it in your browser or system settings.",
+    "noMicrophone": "No microphone is available. Connect one, or check that no other app is using it.",
+    "interrupted": "The recording stopped before you finished, so nothing was added. Check the microphone and try again.",
+    "serviceDown": "This browser's speech service didn't answer. Pick The host in Settings → Voice.",
+    "unavailable": "Dictation isn't set up on this device",
+    "openSettings": "Voice settings"
   }
 }

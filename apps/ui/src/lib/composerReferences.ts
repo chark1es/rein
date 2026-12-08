@@ -1,6 +1,6 @@
 /**
  * References a composer carries beside its text: another thread or a pull
- * request, shown as chips above the box (ADR-111).
+ * request, shown as chips above the box (ADR-119).
  *
  * A chip is kept with the draft it belongs to, in this device's storage, so a
  * reload or a trip to another thread keeps it like the text. On send the

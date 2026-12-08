@@ -1,7 +1,7 @@
 /**
  * Where the composer's menus get their rows beyond files: the harness's own
  * commands and skills for `/`, and the workspace's open pull requests for `#`
- * (ADR-111). Each read is cached for a short while so reopening a menu is
+ * (ADR-119). Each read is cached for a short while so reopening a menu is
  * instant, and concurrent opens share one request.
  */
 import { useEffect, useState } from "react";

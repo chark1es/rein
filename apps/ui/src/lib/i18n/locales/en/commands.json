@@ -58,7 +58,8 @@
       "effortPicker": "Choose the reasoning effort",
       "branch": "Choose the new thread’s branch",
       "workspaceMode": "Switch between local and a new worktree",
-      "hostPicker": "Choose the new thread’s host"
+      "hostPicker": "Choose the new thread’s host",
+      "dictate": "Dictate"
     },
     "sidebar": {
       "toggle": "Toggle sidebar"

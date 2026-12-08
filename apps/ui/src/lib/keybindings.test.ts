@@ -111,7 +111,7 @@ describe("keybindings", () => {
     expect(bindingFor("thread.undo")).toBe("mod+z");
   });
 
-  it("binds the composer's picker chords, stash and start in background (ADR-111)", () => {
+  it("binds the composer's picker chords, stash and start in background (ADR-119)", () => {
     // T3's Cmd+Shift+E/G/X; M and H are rein's Tools and inbox, so they move.
     const expected = {
       "composer.modelPicker": "mod+alt+m",

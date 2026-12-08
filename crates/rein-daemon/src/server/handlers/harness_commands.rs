@@ -1,4 +1,4 @@
-//! Harness commands and skills for the composer's `/` menu (ADR-111).
+//! Harness commands and skills for the composer's `/` menu (ADR-119).
 
 use std::path::PathBuf;
 

@@ -146,6 +146,33 @@
       "stalled": "守护进程在 {{percent}} 处停止确认 {{name}}。",
       "gone": "该文件已不在这台电脑上。",
       "goneHint": "请将其移除，然后重新附加该文件。"
+    },
+    "annotate": {
+      "open": "在 {{name}} 上绘制",
+      "title": "在图片上绘制",
+      "tools": "绘图工具",
+      "tool": {
+        "pen": "画笔",
+        "arrow": "箭头",
+        "rect": "方框",
+        "text": "文字"
+      },
+      "color": "颜色",
+      "colors": {
+        "red": "红色",
+        "amber": "琥珀色",
+        "green": "绿色",
+        "blue": "蓝色",
+        "white": "白色"
+      },
+      "undo": "撤销",
+      "redo": "重做",
+      "restore": "恢复原图",
+      "textLabel": "标签文字",
+      "textPlaceholder": "输入标签后按 Enter",
+      "surface": "{{name}} 的绘图区域",
+      "saveFailed": "无法保存绘制内容。请重试或取消。",
+      "tooLarge": "绘制后的图片将达到 {{size}}，超过 {{limit}} 的上限，因此未保存。你的标注仍在这里；点“取消”可保留原图。"
     }
   },
   "queue": {
@@ -237,5 +264,19 @@
     "stashedCount": "已暂存 · {{count, number}}",
     "full": "这里已暂存 {{count, number}} 条提示。请先取回一条，再暂存新的。",
     "failed": "无法暂存这条提示，它仍留在输入框中。"
+  },
+  "dictation": {
+    "start": "语音输入",
+    "stop": "停止并转写",
+    "transcribing": "正在转写…",
+    "listening": "正在聆听",
+    "escDiscards": "按 Esc 放弃",
+    "failed": "无法转写",
+    "micDenied": "rein 无法使用麦克风。请在浏览器或系统设置中允许。",
+    "noMicrophone": "没有可用的麦克风。请连接一个麦克风，或确认没有其他应用正在使用它。",
+    "interrupted": "录音在你说完之前就停止了，因此没有添加任何内容。请检查麦克风后重试。",
+    "serviceDown": "此浏览器的语音服务没有响应。请在 设置 → 语音 中选择“主机”。",
+    "unavailable": "此设备尚未设置语音输入",
+    "openSettings": "语音设置"
   }
 }

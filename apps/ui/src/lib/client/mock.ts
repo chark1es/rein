@@ -22,6 +22,7 @@ import type {
   BlobInfo,
   ClientFrame,
   ClientRequest,
+  DictationSettings,
   DirectDevice,
   DirectoryListing,
   Event,
@@ -2163,6 +2164,12 @@ class MockDaemon {
     ],
   };
   private guestLinksEnabled = false;
+  /** The demo has no text generators, so host dictation starts and stays off. */
+  private dictationSettings: DictationSettings = {
+    generator_id: null,
+    model: null,
+    language: null,
+  };
   private textGenerationSettings: TextGenerationSettings = {
     title: { mode: "off", harness: null, generator_id: null, model: null },
     source_control: {
@@ -2755,6 +2762,30 @@ class MockDaemon {
           type: "text_generation_settings",
           settings: this.textGenerationSettings,
         });
+        return;
+      case "get_dictation_settings":
+        this.ok(frame.id, { type: "dictation_settings", settings: this.dictationSettings });
+        return;
+      case "set_dictation_settings":
+        if (body.settings.generator_id !== null) {
+          this.err(
+            frame.id,
+            "not_found",
+            "no such text generator",
+            "The demo has no text generators to transcribe with.",
+          );
+          return;
+        }
+        this.dictationSettings = body.settings;
+        this.ok(frame.id, { type: "dictation_settings", settings: this.dictationSettings });
+        return;
+      case "transcribe_audio":
+        this.err(
+          frame.id,
+          "unsupported",
+          "dictation is off on this host",
+          "The demo has no text generator to transcribe with.",
+        );
         return;
       case "get_guest_settings":
         this.ok(frame.id, {

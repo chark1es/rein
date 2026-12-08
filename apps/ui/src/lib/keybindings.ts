@@ -57,6 +57,7 @@ export type CommandId =
   | "composer.branch"
   | "composer.workspaceMode"
   | "composer.hostPicker"
+  | "composer.dictate"
   | "thread.steerQueuedMessage"
   | "thread.editQueuedMessage";
 
@@ -423,6 +424,14 @@ export const COMMANDS: readonly CommandSpec[] = [
     id: "composer.hostPicker",
     group: "Thread",
     binding: "mod+shift+alt+h",
+    inInputs: true,
+  },
+  {
+    // T3 Code's dictation chord is Cmd+Shift+D, which rein gives the Changes
+    // panel; V for voice is free in every browser and OS rein runs on.
+    id: "composer.dictate",
+    group: "Thread",
+    binding: "mod+alt+v",
     inInputs: true,
   },
   {

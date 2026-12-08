@@ -885,7 +885,7 @@ struct Inner {
     learned_windows: std::sync::Mutex<HashMap<(HarnessKind, String), u64>>,
     /// The slash commands each thread's live session advertised (an ACP
     /// `available_commands_update`), newest last, for the composer's `/`
-    /// menu (ADR-111). In memory only: a session advertises them again when
+    /// menu (ADR-119). In memory only: a session advertises them again when
     /// it starts.
     advertised_commands: std::sync::Mutex<AdvertisedCommands>,
     /// Told when a thread settles (guest links, pull-request watches).
@@ -5048,7 +5048,7 @@ impl ThreadManager {
     }
 
     /// The commands `thread_id`'s live session last advertised, when it
-    /// advertised any (ADR-111).
+    /// advertised any (ADR-119).
     pub fn advertised_commands(
         &self,
         thread_id: &ThreadId,

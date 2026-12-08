@@ -122,7 +122,7 @@ export function ModelSelector({
   align?: "start" | "end";
   /**
    * Opens on the model and effort picker chords while true: the composer
-   * that holds this picker is the one on screen (ADR-111).
+   * that holds this picker is the one on screen (ADR-119).
    */
   chordActive?: boolean;
 }) {

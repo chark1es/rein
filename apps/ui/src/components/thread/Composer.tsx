@@ -16,6 +16,7 @@ import { AttachmentTray } from "@/features/attachments/AttachmentTray";
 import { threadTrayKey } from "@/features/attachments/persistence";
 import { FILE_ACCEPT } from "@/features/attachments/picker";
 import { useAttachmentDrafts, useAttachShortcut } from "@/features/attachments/use-attachments";
+import { DictationButton } from "@/features/voice/DictationButton";
 import type { QueuedMessage, ThreadSummary } from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { isTurnRunning } from "@/lib/agent";
@@ -838,6 +839,19 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
           >
             <PlusIcon className="q-icon s22" strokeWidth={1.5} aria-hidden />
           </button>
+          <DictationButton
+            scope={`${summary.host}/${summary.thread_id}`}
+            target={ref}
+            onChange={(value) => {
+              // Like typing: a recall the words land in becomes the draft.
+              editor.resetHistory();
+              update(value);
+              requestAnimationFrame(autosize);
+            }}
+            disabled={!writable}
+            active={!newThreadOpen}
+            size={20}
+          />
           <div className="in">
             {editBar}
             {inputBlock}
@@ -899,8 +913,19 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
           >
             <AtSignIcon className="q-icon" strokeWidth={1.5} aria-hidden />
           </button>
-          {/* Composer tools (W2b's annotate and dictation buttons go here). */}
-          <span className="grow" data-composer-tools="" />
+          <DictationButton
+            scope={`${summary.host}/${summary.thread_id}`}
+            target={ref}
+            onChange={(value) => {
+              // Like typing: a recall the words land in becomes the draft.
+              editor.resetHistory();
+              update(value);
+              requestAnimationFrame(autosize);
+            }}
+            disabled={!writable}
+            active={!newThreadOpen}
+          />
+          <span className="grow" />
           {stashButton}
 
           <ThreadControls summary={summary} />

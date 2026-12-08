@@ -66,6 +66,7 @@ import {
 import { shortPath, useProjects } from "@/features/projects/store";
 import { useProxy, useProxyCatalog } from "@/features/proxy/proxyStore";
 import { useThreadSettings } from "@/features/threads/settings";
+import { DictationButton } from "@/features/voice/DictationButton";
 import type { HarnessKind, HostId, ProtoError, RuntimeMode } from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { useMultilineEnter } from "@/lib/chatSettings";
@@ -955,7 +956,7 @@ export function NewThreadView() {
               modelPicked,
               isNativeList(catalogs[catalogKey(harness, harness === "acp" ? agentId : null)]),
             ),
-      // Chips go along as plain lines after the text (ADR-111).
+      // Chips go along as plain lines after the text (ADR-119).
       prompt: composerMessage(typed.trim(), sentReferences).trim(),
       attachments: sent.attachments,
       runtimeMode,
@@ -1645,8 +1646,21 @@ export function NewThreadView() {
                     </button>
                   </Tip>
                 )}
-                {/* Composer tools (W2b's annotate and dictation buttons go here). */}
-                {isPhone ? null : <span className="grow" data-composer-tools="" />}
+                <DictationButton
+                  // The box follows the host and folder slot; a recording
+                  // started for one slot never lands in another.
+                  scope={open ? `${boundHost}/${workspace}` : ""}
+                  target={textareaRef}
+                  onChange={(value) => {
+                    // Like typing: a recall the words land in becomes the draft.
+                    editor.resetHistory();
+                    setPrompt(value);
+                    draftSession().setText(value);
+                  }}
+                  disabled={offline || !boundHost}
+                  active={open}
+                />
+                {isPhone ? null : <span className="grow" />}
                 {/* Brings back the newest, like the chord in an empty draft. */}
                 {stashes.length > 0 ? (
                   <button

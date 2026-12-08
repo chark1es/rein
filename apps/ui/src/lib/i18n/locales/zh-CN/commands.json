@@ -58,7 +58,8 @@
       "effortPicker": "选择推理强度",
       "branch": "选择新线程的分支",
       "workspaceMode": "在本地与新工作树之间切换",
-      "hostPicker": "选择新线程的主机"
+      "hostPicker": "选择新线程的主机",
+      "dictate": "语音输入"
     },
     "sidebar": {
       "toggle": "切换侧边栏"

@@ -1,5 +1,5 @@
 //! The commands and skills a harness offers, for the composer's `/` menu
-//! (ADR-111).
+//! (ADR-119).
 //!
 //! What a live session advertised (an ACP agent's `available_commands`) is
 //! kept by the thread manager. Everything else comes from

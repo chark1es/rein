@@ -1,6 +1,6 @@
 /**
  * The text a send carries: what was typed, then a line for each chip
- * (ADR-111). The lines are written in the person's language, like the rest
+ * (ADR-119). The lines are written in the person's language, like the rest
  * of their message.
  */
 import { type ComposerReference, serializeMessage } from "@/lib/composerReferences";

@@ -1,6 +1,6 @@
 /**
  * The composer's editing behaviour, shared by a thread's composer and the
- * new-thread draft (ADR-111): the `@`, `/` and `#` menus, the send keys and
+ * new-thread draft (ADR-119): the `@`, `/` and `#` menus, the send keys and
  * the "Enter sends" setting, ArrowUp recall, paste-to-file, thread link
  * chips, the prompt stash chord and a thread dropped from the sidebar.
  *

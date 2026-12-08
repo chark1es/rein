@@ -178,10 +178,11 @@ pub use terminal::{
     TerminalShell,
 };
 pub use text_generation::{
-    MAX_SOURCE_CONTROL_INSTRUCTIONS, SourceControlModelMode, SourceControlModelSetting,
-    TextGenerationSettings, TextGenerationSettingsUpdate, TextGenerator, TextGeneratorDraft,
-    TextGeneratorId, TextGeneratorKind, TextGeneratorPatch, TextGeneratorTestReport,
-    TitleModelMode, TitleModelSetting,
+    DictationSettings, MAX_DICTATION_FIELD_CHARS, MAX_SOURCE_CONTROL_INSTRUCTIONS,
+    SourceControlModelMode, SourceControlModelSetting, TextGenerationSettings,
+    TextGenerationSettingsUpdate, TextGenerator, TextGeneratorDraft, TextGeneratorId,
+    TextGeneratorKind, TextGeneratorPatch, TextGeneratorTestReport, TitleModelMode,
+    TitleModelSetting,
 };
 pub use transport::{
     TransportPathKind, TransportPathState, TransportPathStatus, TransportSessionState,

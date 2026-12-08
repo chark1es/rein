@@ -612,3 +612,228 @@ async fn display_names_cannot_traverse_out_of_the_thread_directory() {
             .ends_with("passwd")
     );
 }
+
+#[tokio::test]
+async fn a_dictation_recording_is_transcribed_on_the_host_and_then_deleted() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let provider = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/audio/transcriptions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "text": "ship it"
+        })))
+        .expect(1)
+        .mount(&provider)
+        .await;
+
+    let daemon = boot().await;
+    let mut client = Client::connect(&daemon).await;
+    client.hello().await;
+
+    // A browser's recording: WebM, which the store names by its bytes.
+    let mut audio = vec![0x1a, 0x45, 0xdf, 0xa3];
+    audio.extend_from_slice(b"\x9f\x42\x82\x84webm");
+    audio.extend(std::iter::repeat_n(7u8, 4096));
+    let upload = client
+        .upload("dictation.webm", Some("audio/webm"), &audio)
+        .await;
+    let blob = client
+        .commit(&upload, &content_hash(&audio))
+        .await
+        .expect("commit");
+
+    // Off until a generator is picked: nothing is sent anywhere.
+    let off = client
+        .request(ClientRequest::TranscribeAudio {
+            blob: blob.id.clone(),
+        })
+        .await
+        .expect_err("dictation is off");
+    assert_eq!(off.code, ProtoErrorCode::Unsupported);
+    // A failed attempt deletes the recording too: the device still has it,
+    // and the host never keeps audio it was sent.
+    let dropped = client
+        .request(ClientRequest::GetBlob {
+            id: blob.id.clone(),
+            range: None,
+            thumbnail: false,
+        })
+        .await
+        .expect_err("deleted after a failed attempt");
+    assert_eq!(dropped.code, ProtoErrorCode::NotFound);
+
+    let ResponseBody::TextGenerator { generator } = client
+        .request(ClientRequest::AddTextGenerator {
+            generator: rein_protocol::TextGeneratorDraft {
+                name: "Speech".into(),
+                kind: rein_protocol::TextGeneratorKind::OpenAiCompatible,
+                base_url: format!("{}/v1", provider.uri()),
+                model: "chat-model".into(),
+                api_key: None,
+            },
+        })
+        .await
+        .expect("add generator")
+    else {
+        panic!("unexpected AddTextGenerator response");
+    };
+    let ResponseBody::DictationSettings { settings } = client
+        .request(ClientRequest::SetDictationSettings {
+            settings: rein_protocol::DictationSettings {
+                generator_id: Some(generator.id.clone()),
+                model: Some("speech-model".into()),
+                language: None,
+            },
+        })
+        .await
+        .expect("save dictation")
+    else {
+        panic!("unexpected SetDictationSettings response");
+    };
+    assert!(settings.enabled());
+
+    // The device sends the recording again.
+    let upload = client
+        .upload("dictation.webm", Some("audio/webm"), &audio)
+        .await;
+    let blob = client
+        .commit(&upload, &content_hash(&audio))
+        .await
+        .expect("commit again");
+
+    let answer = client
+        .request(ClientRequest::TranscribeAudio {
+            blob: blob.id.clone(),
+        })
+        .await
+        .expect("transcribe");
+    assert_eq!(
+        answer,
+        ResponseBody::Transcription {
+            text: "ship it".into()
+        }
+    );
+
+    // The recording is gone once its text is back.
+    let gone = client
+        .request(ClientRequest::GetBlob {
+            id: blob.id.clone(),
+            range: None,
+            thumbnail: false,
+        })
+        .await
+        .expect_err("deleted");
+    assert_eq!(gone.code, ProtoErrorCode::NotFound);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn an_oversized_recording_is_refused_from_its_size_before_it_is_read() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = BlobStore::open(
+        dir.path().join("blobs"),
+        dir.path().join("attachments"),
+        1024 * 1024,
+        Duration::from_secs(60),
+    )
+    .await
+    .expect("store");
+
+    let bytes = vec![7u8; 64];
+    let upload = store
+        .begin_upload(UploadOwner::Local, "big.webm", bytes.len() as u64, None)
+        .unwrap();
+    store
+        .append_chunk(UploadOwner::Local, upload.stream_id, 0, &bytes)
+        .unwrap();
+    let blob = store
+        .commit_upload(UploadOwner::Local, &upload.upload_id, &content_hash(&bytes))
+        .await
+        .expect("commit");
+    let (_, read) = store.read_at_most(&blob.id, 64).await.expect("fits");
+    assert_eq!(read, bytes);
+
+    // Take the bytes away: a read that touches the file now fails with an
+    // I/O error, so a size refusal proves nothing was read.
+    std::fs::remove_file(
+        dir.path()
+            .join("blobs")
+            .join(&blob.id.as_str()[..2])
+            .join(&blob.id.as_str()[2..]),
+    )
+    .expect("remove blob file");
+    match store.read_at_most(&blob.id, 16).await {
+        Err(rein_daemon::blobs::BlobError::TooLarge { size, max }) => {
+            assert_eq!((size, max), (64, 16));
+        }
+        other => panic!("expected a size refusal, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_recording_discarded_after_its_upload_is_deleted_at_once() {
+    let daemon = boot().await;
+    let mut client = Client::connect(&daemon).await;
+    client.hello().await;
+
+    let mut audio = vec![0x1a, 0x45, 0xdf, 0xa3];
+    audio.extend_from_slice(b"\x9f\x42\x82\x84webm");
+    audio.extend(std::iter::repeat_n(3u8, 512));
+    let upload = client
+        .upload("dictation.webm", Some("audio/webm"), &audio)
+        .await;
+    let blob = client
+        .commit(&upload, &content_hash(&audio))
+        .await
+        .expect("commit");
+
+    let answer = client
+        .request(ClientRequest::DiscardRecording {
+            blob: blob.id.clone(),
+        })
+        .await
+        .expect("discard");
+    assert_eq!(answer, ResponseBody::Ack);
+    let gone = client
+        .request(ClientRequest::GetBlob {
+            id: blob.id.clone(),
+            range: None,
+            thumbnail: false,
+        })
+        .await
+        .expect_err("deleted");
+    assert_eq!(gone.code, ProtoErrorCode::NotFound);
+    // Discarding twice is fine: the device may retry after a dropped reply.
+    client
+        .request(ClientRequest::DiscardRecording {
+            blob: blob.id.clone(),
+        })
+        .await
+        .expect("already gone");
+
+    // Anything that is not a recording stays: this is not a general delete.
+    let text = b"a pending attachment";
+    let upload = client.upload("notes.txt", Some("text/plain"), text).await;
+    let note = client
+        .commit(&upload, &content_hash(text))
+        .await
+        .expect("commit note");
+    let refused = client
+        .request(ClientRequest::DiscardRecording {
+            blob: note.id.clone(),
+        })
+        .await
+        .expect_err("not a recording");
+    assert_eq!(refused.code, ProtoErrorCode::InvalidRequest);
+    client
+        .request(ClientRequest::GetBlob {
+            id: note.id.clone(),
+            range: None,
+            thumbnail: false,
+        })
+        .await
+        .expect("the note is still there");
+    daemon.stop().await;
+}

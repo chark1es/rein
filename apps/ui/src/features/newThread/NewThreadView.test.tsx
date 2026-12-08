@@ -2334,7 +2334,7 @@ describe("NewThreadView drafts", () => {
     expect(mock.closeNewThread).toHaveBeenCalled();
   });
 
-  describe("the same composer as a thread (ADR-111)", () => {
+  describe("the same composer as a thread (ADR-119)", () => {
     const ready = async () => {
       mock.state.hosts = { host_a: host("host_a", "atlas") };
       mock.state.localHostId = "host_a";

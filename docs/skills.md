@@ -53,7 +53,7 @@ leave room for an instructions-file fallback later, but none is needed today.
 ## Skills in the composer
 
 The composer's `/` menu lists skills for two harnesses, next to their own commands
-([ADR-111](decisions.md#adr-111-one-composer-with-the-harnesss-commands-references-and-a-prompt-stash)):
+([ADR-119](decisions.md#adr-119-one-composer-with-the-harnesss-commands-references-and-a-prompt-stash)):
 
 - **Claude Code**: skills from its user folder above and the project's `.claude/skills`, inserted as
   `/name`.

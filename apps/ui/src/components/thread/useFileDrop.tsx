@@ -1,6 +1,6 @@
 /**
  * Files dragged from the desktop onto a composer become attachments. The
- * thread composer and the new-thread draft share this (ADR-111), so both
+ * thread composer and the new-thread draft share this (ADR-119), so both
  * accept a drop the same way and show the same overlay while one is over them.
  */
 import { type DragEvent, useState } from "react";

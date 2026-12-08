@@ -21,6 +21,9 @@
     <!-- The pairing screen scans the QR code a computer shows; frames stay on the phone. -->
     <key>NSCameraUsageDescription</key>
     <string>rein uses the camera to scan the pairing code your computer shows.</string>
+    <!-- Dictation records here; the computer's host transcribes it (Settings → Voice). -->
+    <key>NSMicrophoneUsageDescription</key>
+    <string>rein records your voice only while you dictate into a message.</string>
     <!-- A paired computer on the same network is reached directly, without the relay. -->
     <key>NSLocalNetworkUsageDescription</key>
     <string>rein connects directly to your paired computers on this network.</string>

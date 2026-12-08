@@ -1719,7 +1719,7 @@ body {
   color: var(--fg-2);
   background: var(--bg);
 }
-/* Threads and pull requests a draft refers to (ADR-111). */
+/* Threads and pull requests a draft refers to (ADR-119). */
 .q-comp-refs {
   display: flex;
   flex-wrap: wrap;
@@ -1848,6 +1848,40 @@ body {
   width: 100%;
   height: 100%;
   object-fit: cover;
+}
+/* An image chip opens the drawing editor; the pencil says so on hover/focus. */
+button.q-att-ic.q-att-edit {
+  position: relative;
+  padding: 0;
+  border: 0;
+  cursor: pointer;
+}
+button.q-att-ic.q-att-edit:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+.q-att-edit-badge {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  background: color-mix(in oklch, var(--bg) 55%, transparent);
+  color: var(--fg);
+  opacity: 0;
+  transition: opacity var(--duration-micro) ease;
+}
+button.q-att-edit:hover .q-att-edit-badge,
+button.q-att-edit:focus-visible .q-att-edit-badge {
+  opacity: 1;
+}
+@media (hover: none) {
+  .q-att-edit-badge {
+    inset: auto 1px 1px auto;
+    width: 14px;
+    height: 14px;
+    border-radius: 4px;
+    opacity: 1;
+  }
 }
 .q-att-tx {
   display: flex;

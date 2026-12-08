@@ -728,7 +728,7 @@ function DropComposer({ threadId, online }: { threadId: string | null; online: b
   );
 }
 
-describe("dropping a sidebar thread on a composer (ADR-111)", () => {
+describe("dropping a sidebar thread on a composer (ADR-119)", () => {
   /** The composer sits right of the sidebar: x ≥ 400 is over it. */
   function renderWithComposer(threadId: string | null, online = true) {
     renderList();

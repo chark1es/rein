@@ -1030,7 +1030,7 @@ pub trait Harness: Send + Sync {
     }
 
     /// Lists the commands and skills this harness offers for a prompt run in
-    /// `workspace` (ADR-111), for the composer's `/` menu.
+    /// `workspace` (ADR-119), for the composer's `/` menu.
     ///
     /// Only what the harness itself reports or reads is listed (see
     /// [`commands`]). Adapters without a way to say keep this default, an

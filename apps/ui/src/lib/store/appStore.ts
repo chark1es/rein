@@ -4142,7 +4142,7 @@ export type CreateThreadInput = {
    */
   fromDraft?: boolean;
   /**
-   * Started with "start in background" from the draft (ADR-111): the view
+   * Started with "start in background" from the draft (ADR-119): the view
    * stays where it is and the draft stays open for the next task. A refusal
    * is a toast, never a jump.
    */

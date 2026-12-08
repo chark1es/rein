@@ -2438,7 +2438,7 @@ describe("follow-up behaviour and queued messages", () => {
   });
 });
 
-describe("Composer harness commands, references and stash (ADR-111)", () => {
+describe("Composer harness commands, references and stash (ADR-119)", () => {
   it("lists the harness's own commands and skills under / and inserts the chosen one", async () => {
     mock.request.mockImplementation(async (request) => {
       expect(request).toMatchObject({

@@ -58,7 +58,8 @@
       "effortPicker": "Elegir el esfuerzo de razonamiento",
       "branch": "Elegir la rama del hilo nuevo",
       "workspaceMode": "Cambiar entre local y un worktree nuevo",
-      "hostPicker": "Elegir el host del hilo nuevo"
+      "hostPicker": "Elegir el host del hilo nuevo",
+      "dictate": "Dictar"
     },
     "sidebar": {
       "toggle": "Alternar barra lateral"

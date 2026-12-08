@@ -39,7 +39,7 @@ export type NewThreadDraftSubmission = {
   revision: DraftRevision | null;
   /**
    * The text sent was a recalled prompt, not the slot's draft: a successful
-   * start leaves the draft where it is (ADR-111).
+   * start leaves the draft where it is (ADR-119).
    */
   keepDraft?: boolean;
 };
