@@ -2431,15 +2431,19 @@ export async function settleThread(threadId: ThreadId): Promise<boolean> {
 /**
  * Settles several threads, as the range action does (T3's `settleThreads`),
  * and offers one Undo for all of them once they are done, rather than a
- * notice that recounts with every row.
+ * notice that recounts with every row. Resolves to the threads the daemon
+ * accepted the settle for; their projections arrive separately.
  */
-export async function settleThreads(threadIds: readonly ThreadId[]): Promise<void> {
+export async function settleThreads(threadIds: readonly ThreadId[]): Promise<Set<ThreadId>> {
   const undos: UndoEntry[] = [];
+  const settled = new Set<ThreadId>();
   for (const threadId of threadIds) {
-    const { undo } = await sendSettle(threadId);
+    const { ok, undo } = await sendSettle(threadId);
+    if (ok) settled.add(threadId);
     if (undo) undos.push(undo);
   }
   showUndoNotices(undos);
+  return settled;
 }
 
 /** Settles one thread; on success, the Undo entry that puts it back. */

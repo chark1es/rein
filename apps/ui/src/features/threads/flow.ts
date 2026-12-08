@@ -167,9 +167,10 @@ export async function settleManyAndAdvance(threadIds: readonly string[]): Promis
     openId && threadIds.includes(openId) && advancesHere()
       ? planForward(openId, { wrap: true, skip: new Set(threadIds) }, state)
       : null;
-  await settleThreads(threadIds);
-  const after = openId ? getState().threads[openId] : undefined;
-  if (plan && openId && after && isSettled(after) && isOpenThread(openId)) plan();
+  const settled = await settleThreads(threadIds);
+  // The daemon accepting the open thread's settle is what counts: its new
+  // projection comes in a separate frame, possibly after this resolves.
+  if (plan && openId && settled.has(openId) && isOpenThread(openId)) plan();
 }
 
 /** T3's Settle shortcut: settles (and moves on) or un-settles the thread. */

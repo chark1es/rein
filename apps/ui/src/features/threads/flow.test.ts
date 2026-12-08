@@ -4,6 +4,8 @@ import type { ThreadSummary } from "@/gen";
 
 const actions = vi.hoisted(() => ({
   settle: vi.fn(async (_id: string) => true),
+  /** When set, the settled projection arrives only after the request resolves. */
+  delayProjection: false,
 }));
 
 vi.mock("@/lib/store/appStore", async (importOriginal) => {
@@ -13,7 +15,7 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => {
     const ok = await actions.settle(id);
     const state = original.getState();
     const thread = state.threads[id];
-    if (ok && thread) {
+    if (ok && thread && !actions.delayProjection) {
       original.store.setState({
         ...state,
         threads: {
@@ -28,7 +30,9 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => {
     ...original,
     settleThread: vi.fn(settle),
     settleThreads: vi.fn(async (ids: readonly string[]) => {
-      for (const id of ids) await settle(id);
+      const settled = new Set<string>();
+      for (const id of ids) if (await settle(id)) settled.add(id);
+      return settled;
     }),
   };
 });
@@ -101,6 +105,7 @@ beforeEach(() => {
   resetSettledTail();
   actions.settle.mockClear();
   actions.settle.mockImplementation(async () => true);
+  actions.delayProjection = false;
 });
 
 afterEach(() => {
@@ -211,5 +216,20 @@ describe("settle then next", () => {
     seed([], "a1");
     await settleManyAndAdvance(["a1", "a2"]);
     expect(routeId()).toBe("a3");
+  });
+
+  it("moves on a sweep even when the settled projection arrives later", async () => {
+    // The daemon answers the request, then sends ThreadUpserted in its own frame.
+    seed([], "a1");
+    actions.delayProjection = true;
+    await settleManyAndAdvance(["a1", "a2"]);
+    expect(routeId()).toBe("a3");
+  });
+
+  it("stays put on a sweep whose open thread failed to settle", async () => {
+    seed([], "a1");
+    actions.settle.mockImplementation(async (id: string) => id !== "a1");
+    await settleManyAndAdvance(["a1", "a2"]);
+    expect(routeId()).toBe("a1");
   });
 });
