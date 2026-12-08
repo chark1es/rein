@@ -586,6 +586,20 @@ pub enum ClientRequest {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         #[ts(as = "Option<bool>", optional)]
         accepts_snapshot: bool,
+        /// The threads whose transcript this connection follows, as
+        /// [`Self::WatchThreads`] names them, applied before the replay
+        /// (ADR-114).
+        ///
+        /// The replay and the `snapshot_required` count then leave out the
+        /// transcript detail of every other thread, exactly as the live
+        /// stream does afterwards, so a client waking from sleep is not sent
+        /// (or told to reload over) another thread's tokens. `None` keeps the
+        /// set the connection already has: every thread on a new one. Only a
+        /// daemon whose `hello` reports `thread_watch` reads it; a client
+        /// sends it only then.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        thread_ids: Option<Vec<ThreadId>>,
     },
     /// Names the threads whose transcript this connection follows (ADR-114).
     ///
@@ -2756,11 +2770,26 @@ mod tests {
             topics: vec![crate::Topic::All],
             since_seq: Some(4),
             accepts_snapshot: true,
+            thread_ids: None,
         };
-        assert_eq!(
-            serde_json::to_value(&newer).unwrap()["accepts_snapshot"],
-            serde_json::json!(true)
-        );
+        let value = serde_json::to_value(&newer).unwrap();
+        assert_eq!(value["accepts_snapshot"], serde_json::json!(true));
+        // A client that names no set writes exactly what an older one wrote.
+        assert!(value.get("thread_ids").is_none());
+        let following = ClientRequest::Subscribe {
+            topics: vec![crate::Topic::All],
+            since_seq: Some(4),
+            accepts_snapshot: true,
+            thread_ids: Some(vec![crate::ThreadId::new("thr_a")]),
+        };
+        match serde_json::from_value::<ClientRequest>(serde_json::to_value(&following).unwrap())
+            .unwrap()
+        {
+            ClientRequest::Subscribe { thread_ids, .. } => {
+                assert_eq!(thread_ids, Some(vec![crate::ThreadId::new("thr_a")]));
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
     }
 
     #[test]

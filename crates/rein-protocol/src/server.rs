@@ -328,6 +328,16 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         thread_watch: bool,
+        /// A random id this daemon process chose when it started (ADR-114).
+        ///
+        /// A restart re-reads some thread fields from disk (a branch, a linked
+        /// worktree) without journaling a summary, so a client keeps the
+        /// thread list it holds across a reconnect only when this is the id
+        /// it read that list from. An older daemon omits it, and the client
+        /// reads the list again, as it always did.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(as = "Option<String>", optional)]
+        daemon_boot_id: Option<String>,
     },
     /// Answer to `PrepareHostUpdate`, `CommitHostUpdate` and
     /// `CancelHostUpdate`: accepted, or why not.

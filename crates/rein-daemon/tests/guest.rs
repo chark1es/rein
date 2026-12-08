@@ -262,6 +262,7 @@ impl Client {
                 topics: vec![Topic::All],
                 since_seq: None,
                 accepts_snapshot: false,
+                thread_ids: None,
             })
             .await;
         client

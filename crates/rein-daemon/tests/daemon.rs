@@ -1147,6 +1147,7 @@ async fn a_host_switch_pushes_the_new_host_list_to_connected_clients() {
             topics: vec![Topic::Hosts],
             since_seq: None,
             accepts_snapshot: false,
+            thread_ids: None,
         })
         .await
         .expect("subscribe");
@@ -1349,6 +1350,7 @@ async fn subscribe_answers_with_the_journal_head_it_served() {
             topics: vec![Topic::All],
             since_seq: None,
             accepts_snapshot: false,
+            thread_ids: None,
         })
         .await
         .expect("subscribe");
@@ -1378,6 +1380,7 @@ async fn subscribe_answers_with_the_journal_head_it_served() {
             topics: vec![Topic::All],
             since_seq: Some(last_seq),
             accepts_snapshot: false,
+            thread_ids: None,
         })
         .await
         .expect("resubscribe");
@@ -1410,6 +1413,7 @@ async fn an_idle_resume_costs_one_small_answer() {
             topics: vec![Topic::All],
             since_seq: None,
             accepts_snapshot: true,
+            thread_ids: None,
         })
         .await
         .expect("subscribe")
@@ -1425,6 +1429,7 @@ async fn an_idle_resume_costs_one_small_answer() {
             topics: vec![Topic::All],
             since_seq: Some(replay_through),
             accepts_snapshot: true,
+            thread_ids: None,
         })
         .await;
     let mut bytes = 0_usize;
@@ -1942,6 +1947,7 @@ async fn subscribe_without_threads_suppresses_thread_events() {
             topics: vec![Topic::Usage],
             since_seq: None,
             accepts_snapshot: false,
+            thread_ids: None,
         })
         .await
         .expect("subscribe");
@@ -5710,6 +5716,7 @@ async fn a_fixture_coding_agent_writes_the_generated_thread_title() {
             topics: vec![Topic::All],
             since_seq: None,
             accepts_snapshot: false,
+            thread_ids: None,
         })
         .await
         .expect("subscribe");
