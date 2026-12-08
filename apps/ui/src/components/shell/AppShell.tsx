@@ -19,6 +19,7 @@ import { PhoneNav } from "@/components/shell/PhoneNav";
 import { ShellSplit } from "@/components/shell/ShellSplit";
 import { Sidebar, SidebarRail } from "@/components/shell/Sidebar";
 import { HarnessSwitchCommand } from "@/components/thread/HarnessSwitch";
+import { ThreadErrorBoundary } from "@/components/thread/ThreadErrorBoundary";
 import { ThreadPane } from "@/components/thread/ThreadPane";
 import { Toaster } from "@/components/ui/sonner";
 import { DemoBanner } from "@/features/demo/DemoBanner";
@@ -180,7 +181,9 @@ function ShellLayout() {
           ) : ide ? (
             <PhoneIdeNotice />
           ) : isThread ? (
-            <ThreadPane threadId={route.threadId} />
+            <ThreadErrorBoundary threadId={route.threadId}>
+              <ThreadPane threadId={route.threadId} />
+            </ThreadErrorBoundary>
           ) : (
             (surface ?? <PhoneInbox />)
           )}
@@ -226,7 +229,9 @@ function ShellLayout() {
   ) : ide ? (
     <IdePane />
   ) : isThread ? (
-    <ThreadPane threadId={route.threadId} />
+    <ThreadErrorBoundary threadId={route.threadId}>
+      <ThreadPane threadId={route.threadId} />
+    </ThreadErrorBoundary>
   ) : surface ? (
     surface
   ) : noComputer ? (

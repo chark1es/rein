@@ -8,7 +8,7 @@ import {
   PinOffIcon,
   RotateCcwIcon,
 } from "lucide-react";
-import type { PointerEvent as ReactPointerEvent } from "react";
+import { type PointerEvent as ReactPointerEvent, useCallback, useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 
 import { AgentGlyph } from "@/components/agent/AgentGlyph";
@@ -81,6 +81,11 @@ type ThreadRowProps = {
   showHost?: boolean;
   onOpen: () => void;
   onFocus?: () => void;
+  /**
+   * The person is about to open the row: a press, a hover that lingers, or
+   * keyboard focus. Used to start reading the thread before the open lands.
+   */
+  onIntent?: () => void;
   /** Dragging and the range action, in the desktop sidebar. */
   drag?: RowDrag;
 };
@@ -144,6 +149,51 @@ function statusFor(thread: ThreadSummary): {
   }
 }
 
+/** How long a mouse rests on a row before it counts as about to open it. */
+export const HOVER_INTENT_MS = 120;
+
+/**
+ * How long a finger (or pen) stays down on a row before it counts. A scroll
+ * that starts on the row cancels the pointer first, so flicking through the
+ * list reads nothing.
+ */
+export const PRESS_INTENT_MS = 50;
+
+/**
+ * Calls `onIntent` when the person is about to open the row: a mouse resting
+ * on it for {@link HOVER_INTENT_MS}, or a primary touch or pen press held for
+ * {@link PRESS_INTENT_MS}. A mouse press says nothing more than its hover
+ * did, and in the sidebar it may be the start of a drag; another button
+ * (a right-click for the menu) is not an open either.
+ */
+function useOpenIntent(onIntent: (() => void) | undefined) {
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const clear = useCallback(() => {
+    if (timer.current !== null) clearTimeout(timer.current);
+    timer.current = null;
+  }, []);
+  useEffect(() => clear, [clear]);
+  const after = (ms: number) => {
+    if (!onIntent) return;
+    clear();
+    timer.current = setTimeout(() => {
+      timer.current = null;
+      onIntent();
+    }, ms);
+  };
+  return {
+    onPointerEnter: (event: ReactPointerEvent) => {
+      if (event.pointerType === "mouse") after(HOVER_INTENT_MS);
+    },
+    onPointerDown: (event: ReactPointerEvent) => {
+      if (event.pointerType === "mouse" || event.button !== 0) return;
+      after(PRESS_INTENT_MS);
+    },
+    onPointerLeave: clear,
+    onPointerCancel: clear,
+  };
+}
+
 export function ThreadRow({
   thread,
   host,
@@ -155,9 +205,11 @@ export function ThreadRow({
   showHost = false,
   onOpen,
   onFocus,
+  onIntent,
   drag,
 }: ThreadRowProps) {
   const { t } = useTranslation("sidebar");
+  const intent = useOpenIntent(onIntent);
   const lifecycle = useApp((state) => threadLifecycleSupported(state));
   const hostOnline = host?.online ?? false;
   const glyph = glyphForThread(thread, hostOnline);
@@ -235,7 +287,11 @@ export function ThreadRow({
           data-thread-id={thread.thread_id}
           className="flex min-w-0 basis-full gap-2.5 rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
           onClick={onOpen}
-          onFocus={onFocus}
+          onFocus={() => {
+            onFocus?.();
+            onIntent?.();
+          }}
+          {...intent}
           onKeyDown={(event) => {
             if (event.key === "Enter" || event.key === " ") {
               event.preventDefault();

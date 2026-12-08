@@ -1524,6 +1524,7 @@ async fn a_real_attachment_from_another_thread_is_refused() {
         .request(ClientRequest::GetThread {
             thread_id: other.clone(),
             since_seq: 0,
+            skip_summaries: false,
         })
         .await;
     let attachment_id = match response {
@@ -2183,6 +2184,7 @@ async fn summary_pending_guest_requests(client: &mut Client, thread_id: &ThreadI
         .request(ClientRequest::GetThread {
             thread_id: thread_id.clone(),
             since_seq: u64::MAX,
+            skip_summaries: false,
         })
         .await
     {
@@ -2200,6 +2202,7 @@ async fn owner_events(client: &mut Client, thread_id: &ThreadId) -> Vec<Event> {
             .request(ClientRequest::GetThread {
                 thread_id: thread_id.clone(),
                 since_seq: since,
+                skip_summaries: false,
             })
             .await
         {
@@ -3043,6 +3046,7 @@ async fn an_auto_settled_thread_ends_its_guest_link() {
             .request(ClientRequest::GetThread {
                 thread_id: thread_id.clone(),
                 since_seq: u64::MAX,
+                skip_summaries: false,
             })
             .await
         {
@@ -3065,6 +3069,7 @@ async fn an_auto_settled_thread_ends_its_guest_link() {
             .request(ClientRequest::GetThread {
                 thread_id: thread_id.clone(),
                 since_seq: u64::MAX,
+                skip_summaries: false,
             })
             .await;
         let tab = match response {
@@ -3145,6 +3150,7 @@ async fn the_sweep_ends_a_link_left_on_a_settled_thread() {
         .request(ClientRequest::GetThread {
             thread_id: thread_id.clone(),
             since_seq: u64::MAX,
+            skip_summaries: false,
         })
         .await;
     match response {
@@ -3250,6 +3256,7 @@ async fn a_guest_write_to_a_settled_thread_is_refused_before_it_is_stored() {
         .request(ClientRequest::GetThread {
             thread_id: thread_id.clone(),
             since_seq: u64::MAX,
+            skip_summaries: false,
         })
         .await;
     match response {
@@ -3307,6 +3314,7 @@ async fn a_settled_thread_takes_no_new_link_and_no_guest_message() {
         .request(ClientRequest::GetThread {
             thread_id: thread_id.clone(),
             since_seq: u64::MAX,
+            skip_summaries: false,
         })
         .await;
     match response {
@@ -3930,6 +3938,7 @@ async fn a_sweep_never_touches_a_send_that_claimed_its_row() {
             .request(ClientRequest::GetThread {
                 thread_id: thread_id.clone(),
                 since_seq: 0,
+                skip_summaries: false,
             })
             .await;
         let found = match response {
@@ -4178,6 +4187,7 @@ async fn a_thumbnail_zero_request_serves_the_original_image() {
         .request(ClientRequest::GetThread {
             thread_id: thread_id.clone(),
             since_seq: 0,
+            skip_summaries: false,
         })
         .await;
     let attachment_id = match response {

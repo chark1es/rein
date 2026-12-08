@@ -828,6 +828,23 @@ pub struct WirePage {
     pub more: bool,
 }
 
+/// A page of a thread's events with its `thread_upserted` events left out.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TranscriptPage {
+    /// The page's other events, in sequence order.
+    pub events: Vec<WireEvent>,
+    /// Whether a later event exists beyond the page.
+    pub more: bool,
+    /// The last sequence the page covered, counting the events left out, so
+    /// the next ask starts after them. `None` when the page covered nothing.
+    pub through: Option<u64>,
+}
+
+/// Whether a projected event is a whole thread summary.
+pub fn is_summary_event(event: &Event) -> bool {
+    matches!(event, Event::ThreadUpserted(_))
+}
+
 /// One row the page walk yielded.
 ///
 /// The walk visits the page plus the first row that did not fit. That last row
@@ -840,6 +857,8 @@ struct PageRow {
     event_json: Option<String>,
     /// Whether this row is past the page.
     stopped: bool,
+    /// Whether this row is a summary the page walked past without keeping.
+    skipped: bool,
 }
 
 // A write a test can land between the page statement and its answer.
@@ -989,6 +1008,35 @@ pub trait Journal: Send + Sync {
         max_events: usize,
         max_bytes: usize,
     ) -> Result<WirePage, JournalError>;
+
+    /// One page of a thread's events after `after` without its whole-summary
+    /// (`thread_upserted`) events.
+    ///
+    /// The summaries left out count for nothing against `max_events` and
+    /// `max_bytes`, so a page carries as much transcript as an ordinary page
+    /// would. The default reads an ordinary page and drops them; the SQLite
+    /// journal leaves them out inside its one page statement.
+    async fn read_transcript_page(
+        &self,
+        thread_id: &ThreadId,
+        after: u64,
+        max_events: usize,
+        max_bytes: usize,
+    ) -> Result<TranscriptPage, JournalError> {
+        let page = self
+            .read_wire_page(thread_id, after, max_events, max_bytes)
+            .await?;
+        let through = page.events.last().map(|event| event.seq);
+        Ok(TranscriptPage {
+            events: page
+                .events
+                .into_iter()
+                .filter(|event| !is_summary_event(&event.event))
+                .collect(),
+            more: page.more,
+            through,
+        })
+    }
 
     /// Projected events across every thread with `seq > after`, in order.
     ///
@@ -2698,7 +2746,7 @@ impl Journal for SqliteJournal {
         max_bytes: usize,
     ) -> Result<WirePage, JournalError> {
         let rows = self
-            .page_rows(thread_id, after, max_events, max_bytes)
+            .page_rows(thread_id, after, max_events, max_bytes, false)
             .await?;
 
         let mut more = false;
@@ -2728,6 +2776,44 @@ impl Journal for SqliteJournal {
                 .await?;
         }
         Ok(WirePage { events, more })
+    }
+
+    async fn read_transcript_page(
+        &self,
+        thread_id: &ThreadId,
+        after: u64,
+        max_events: usize,
+        max_bytes: usize,
+    ) -> Result<TranscriptPage, JournalError> {
+        let rows = self
+            .page_rows(thread_id, after, max_events, max_bytes, true)
+            .await?;
+        let mut more = false;
+        let mut through = None;
+        let mut events = Vec::with_capacity(rows.len());
+        for row in rows {
+            if row.stopped {
+                more = true;
+                continue;
+            }
+            through = Some(row.seq);
+            if row.skipped {
+                continue;
+            }
+            let Some(event_json) = row.event_json else {
+                continue;
+            };
+            events.push(WireEvent {
+                seq: row.seq,
+                thread_id: thread_id.clone(),
+                event: serde_json::from_str(&event_json)?,
+            });
+        }
+        Ok(TranscriptPage {
+            events,
+            more,
+            through,
+        })
     }
 
     async fn read_wire_since_global(&self, after: u64) -> Result<Vec<WireEvent>, JournalError> {
@@ -3835,40 +3921,67 @@ impl SqliteJournal {
         after: u64,
         max_events: usize,
         max_bytes: usize,
+        skip_summaries: bool,
     ) -> Result<Vec<PageRow>, JournalError> {
+        // With `skip_summaries`, a `thread_upserted` row is walked (so the
+        // page's end moves past it) but costs nothing against either limit
+        // and its text is not selected. A page only stops once it holds one
+        // event it keeps, so the first kept event always fits, as before.
+        // `CASE` is evaluated lazily: an ordinary page never parses a row, and
+        // a row too large to be a summary is never loaded just to be tested.
         let rows = sqlx::query(
-            "WITH RECURSIVE page(seq, used, n, stopped) AS (
-                 SELECT seq, octet_length(event_json), 1, 0
-                   FROM daemon_wire_events
-                  WHERE thread_id = ?1
-                    AND seq = (SELECT MIN(seq) FROM daemon_wire_events
-                                WHERE thread_id = ?1 AND seq > ?2)
+            "WITH RECURSIVE page(seq, used, n, stopped, skipped) AS (
+                 SELECT first.seq,
+                        CASE WHEN first.skip THEN 0 ELSE octet_length(first.event_json) END,
+                        CASE WHEN first.skip THEN 0 ELSE 1 END,
+                        0,
+                        first.skip
+                   FROM (SELECT seq, event_json,
+                                CASE WHEN NOT ?5 THEN 0
+                                     WHEN octet_length(event_json) > 65536 THEN 0
+                                     ELSE json_extract(event_json, '$.type') = 'thread_upserted'
+                                END AS skip
+                           FROM daemon_wire_events
+                          WHERE thread_id = ?1
+                            AND seq = (SELECT MIN(seq) FROM daemon_wire_events
+                                        WHERE thread_id = ?1 AND seq > ?2)) AS first
                  UNION ALL
                  SELECT next.seq,
-                        page.used + octet_length(next.event_json),
-                        page.n + 1,
-                        CASE WHEN page.n >= ?4
-                                  OR page.used + octet_length(next.event_json) > ?3
-                             THEN 1 ELSE 0 END
+                        page.used + CASE WHEN next.skip THEN 0
+                                         ELSE octet_length(next.event_json) END,
+                        page.n + CASE WHEN next.skip THEN 0 ELSE 1 END,
+                        CASE WHEN page.n > 0
+                                  AND (page.n >= ?4
+                                       OR (NOT next.skip
+                                           AND page.used + octet_length(next.event_json) > ?3))
+                             THEN 1 ELSE 0 END,
+                        next.skip
                    FROM page
-                   JOIN daemon_wire_events AS next
-                     ON next.thread_id = ?1
-                    AND next.seq = (SELECT MIN(seq) FROM daemon_wire_events
+                   JOIN (SELECT seq, event_json,
+                                CASE WHEN NOT ?5 THEN 0
+                                     WHEN octet_length(event_json) > 65536 THEN 0
+                                     ELSE json_extract(event_json, '$.type') = 'thread_upserted'
+                                END AS skip
+                           FROM daemon_wire_events
+                          WHERE thread_id = ?1) AS next
+                     ON next.seq = (SELECT MIN(seq) FROM daemon_wire_events
                                      WHERE thread_id = ?1 AND seq > page.seq)
                   WHERE page.stopped = 0
              )
-             SELECT page.seq, events.event_json, page.stopped
+             SELECT page.seq, events.event_json, page.stopped, page.skipped
                FROM page
                LEFT JOIN daemon_wire_events AS events
                  ON events.thread_id = ?1
                 AND events.seq = page.seq
                 AND page.stopped = 0
+                AND page.skipped = 0
               ORDER BY page.seq",
         )
         .bind(thread_id.as_str())
         .bind(after as i64)
         .bind(max_bytes as i64)
         .bind(max_events as i64)
+        .bind(skip_summaries)
         .fetch_all(&self.pool)
         .await?;
 
@@ -3878,6 +3991,7 @@ impl SqliteJournal {
                 seq: row.try_get::<i64, _>("seq")? as u64,
                 event_json: row.try_get("event_json")?,
                 stopped: row.try_get::<i64, _>("stopped")? != 0,
+                skipped: row.try_get::<i64, _>("skipped")? != 0,
             });
         }
         Ok(page)
@@ -5782,6 +5896,138 @@ mod tests {
         assert!(page.more, "the third event does not fit");
     }
 
+    /// A thread whose transcript events are interleaved with whole summaries,
+    /// as the daemon writes them: one after almost every change.
+    async fn thread_with_summaries(
+        journal: &SqliteJournal,
+        id: &str,
+        transcript: usize,
+        text_bytes: usize,
+    ) -> ThreadId {
+        let thread_id = ThreadId::new(id);
+        journal.upsert_thread(&meta(id)).await.unwrap();
+        let mut events = vec![Event::ThreadUpserted(summary())];
+        for index in 0..transcript {
+            events.push(page_event(&thread_id, index, text_bytes));
+            events.push(Event::ThreadUpserted(summary()));
+            events.push(Event::ThreadUpserted(summary()));
+        }
+        journal.append_wire(&thread_id, &events).await.unwrap();
+        thread_id
+    }
+
+    /// Every page of a transcript read, as a client asks for it.
+    async fn transcript_pages(
+        journal: &SqliteJournal,
+        thread_id: &ThreadId,
+        budget: usize,
+    ) -> Vec<TranscriptPage> {
+        let mut pages = Vec::new();
+        let mut after = 0;
+        loop {
+            let page = journal
+                .read_transcript_page(thread_id, after, 4096, budget)
+                .await
+                .unwrap();
+            after = page.through.unwrap_or(after);
+            let more = page.more;
+            pages.push(page);
+            assert!(pages.len() < 1000, "the pages must end");
+            if !more {
+                return pages;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_transcript_page_leaves_summaries_out_and_pays_nothing_for_them() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        let thread_id = thread_with_summaries(&journal, "th_transcript", 6, 1024).await;
+        let all = journal.read_wire_since(&thread_id, 0).await.unwrap();
+        let last = all.last().unwrap().seq;
+        let wanted: Vec<u64> = all
+            .iter()
+            .filter(|event| !is_summary_event(&event.event))
+            .map(|event| event.seq)
+            .collect();
+
+        // One page holds the whole transcript although the summaries alone
+        // would pass the budget.
+        let budget = 8 * 1024;
+        let summaries: usize = all
+            .iter()
+            .filter(|event| is_summary_event(&event.event))
+            .map(|event| serde_json::to_string(&event.event).unwrap().len())
+            .sum();
+        assert!(summaries > budget, "{summaries} bytes of summaries");
+        let pages = transcript_pages(&journal, &thread_id, budget).await;
+        assert_eq!(pages.len(), 1, "summaries cost nothing against the budget");
+        let seqs: Vec<u64> = pages[0].events.iter().map(|event| event.seq).collect();
+        assert_eq!(seqs, wanted);
+        assert_eq!(
+            pages[0].through,
+            Some(last),
+            "the page covers the summaries after its last kept event"
+        );
+        assert!(!pages[0].more);
+    }
+
+    #[tokio::test]
+    async fn transcript_pages_deliver_every_event_once() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        let thread_id = thread_with_summaries(&journal, "th_transcript_pages", 12, 3 * 1024).await;
+        let all = journal.read_wire_since(&thread_id, 0).await.unwrap();
+        let wanted: Vec<u64> = all
+            .iter()
+            .filter(|event| !is_summary_event(&event.event))
+            .map(|event| event.seq)
+            .collect();
+        let pages = transcript_pages(&journal, &thread_id, 8 * 1024).await;
+        assert!(pages.len() > 1, "a small budget pages the transcript");
+        let got: Vec<u64> = pages
+            .iter()
+            .flat_map(|page| page.events.iter().map(|event| event.seq))
+            .collect();
+        assert_eq!(got, wanted, "every transcript event, once, in order");
+        for page in &pages {
+            assert!(!page.events.is_empty(), "no page is only summaries");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_transcript_page_of_only_summaries_still_moves_on() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        let thread_id = ThreadId::new("th_only_summaries");
+        journal
+            .upsert_thread(&meta("th_only_summaries"))
+            .await
+            .unwrap();
+        let seqs = journal
+            .append_wire(
+                &thread_id,
+                &[
+                    Event::ThreadUpserted(summary()),
+                    Event::ThreadUpserted(summary()),
+                ],
+            )
+            .await
+            .unwrap();
+        let page = journal
+            .read_transcript_page(&thread_id, 0, 4096, 1024)
+            .await
+            .unwrap();
+        assert!(page.events.is_empty());
+        assert_eq!(page.through, seqs.last().copied());
+        assert!(!page.more);
+
+        let empty = journal
+            .read_transcript_page(&thread_id, page.through.unwrap(), 4096, 1024)
+            .await
+            .unwrap();
+        assert_eq!(empty.through, None, "nothing after the last summary");
+        assert!(!empty.more);
+    }
+
     #[tokio::test]
     async fn a_page_stops_at_its_byte_budget() {
         const PAGE: usize = 25 * 1024;
@@ -5971,7 +6217,7 @@ mod tests {
 
         sqlite_largest_allocation(true);
         let rows = journal
-            .page_rows(&thread_id, 0, 4096, 256 * 1024)
+            .page_rows(&thread_id, 0, 4096, 256 * 1024, false)
             .await
             .unwrap();
         let largest_allocation = sqlite_largest_allocation(false);
