@@ -44,7 +44,7 @@ import { ToolCard, ToolGroup } from "./ToolCard";
 
 function AssistantMessage({ item, streaming }: { item: MessageItem; streaming: boolean }) {
   const text = useSmoothText(item.text, streaming);
-  return <Markdown text={text} interceptHtmlLinks />;
+  return <Markdown text={text} interceptHtmlLinks streaming={streaming} />;
 }
 
 function TurnMenu({
