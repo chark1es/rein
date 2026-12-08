@@ -7766,12 +7766,15 @@ unexpired computer grant with that code (its machine name and platform), shows a
 name, the code to compare, what approving grants and a warning to approve only a computer the
 person just set up, and approves with `POST /v1/auth/device/approve { user_code }` (no
 `grant_id`). Both need a signed-in app device (`desktop`, `mobile` or `web`, else `app_required`)
-and share the approval's per-account rate limit; codes compare as before (case, dashes and spaces
+and share the approval's rate limit, per account and, beside it, per client address (so accounts
+one guesser makes share their address's budget); codes compare as before (case, dashes and spaces
 ignored) and an unknown, expired or wrong code all read `grant_not_found`. The approval then runs
 exactly as ADR-096's, except that only the desktop app approving the grant it named records itself
 as running on that computer (`host_machine_id`, ADR-100): a phone approving by code runs elsewhere.
 The identity provider's codes are long enough (the reference one has eight characters of a
-32-letter alphabet) that guessing one within the rate limit is hopeless. The risk that remains is
+32-letter alphabet, 40 bits) that guessing one within the rate limits is hopeless; a deployment
+whose provider issues shorter codes is not safe for this, and `docs/self-hosting.md` states the
+40-bit minimum. The risk that remains is
 the device-code one: someone persuading the person to approve the attacker's code. The card's
 warning says so, and the new-device alert below fires for it.
 
@@ -7781,8 +7784,9 @@ cards on someone's devices, and the code entry costs one step. The grant's lifet
 provider's device-code lifetime (minutes), not T3's seven days.
 
 **New-device alerts.** When a device signs in through the identity provider to an account that
-already has devices, and its key is new to rein-connect, the store queues a `NewSignIn` after the
-commit and one relay task sends the account's other phones a push: "New sign-in to your rein
+already has devices, or a computer is approved by its code from another device, and its key is
+new to rein-connect, the store queues a `NewSignIn` after the commit (the desktop app approving
+the daemon on its own computer, ADR-096, does not: its own sign-in alerted already) and one relay task sends the account's other phones a push: "New sign-in to your rein
 account. <name> signed in. If it wasn't you, remove it in rein under Settings → Devices." The
 payload carries the device's id, name (no control characters, at most 64 characters) and kind,
 `rein_alert: device`, and no thread, so current phones show the English title and body as sent.
@@ -7808,6 +7812,14 @@ apps show it in the notice with **Approve** (`POST /v1/devices/{id}/approve`, an
 account) and **Remove**, and the push names the code. A device not approved in time is removed: at
 its next request, or by the retention sweep. Signing in again while waiting gets a fresh code. A
 computer approved by code (above) is already approved by a person and never waits.
+
+A computer that signs in through the identity provider can wait like any device: `reind up` reads
+`/v1/me` after the sign-in, and while the computer waits it prints the code, says it waits for
+approval from one of the person's apps, asks every three seconds, and only then publishes its
+hosts and installs the service; a request that lapses forgets the local session and says to run
+`reind up` again. A running daemon's relay link treats `device_approval_pending` as a refusal to
+retry, so it comes online within one backoff of the approval. A desktop app that waits does not
+sign its computer in (ADR-096) until it is let in; the approval starts that sign-in afresh.
 
 Rejected: a desktop-only approval (a headless host has no desktop); a seven-day request bound to
 an email (approval-card spam); alerting on every sign-in of a known key (refreshes and re-sign-ins
