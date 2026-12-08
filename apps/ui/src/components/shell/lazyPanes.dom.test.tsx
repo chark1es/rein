@@ -46,11 +46,15 @@ describe("a screen loaded on first use", () => {
   });
 });
 
-describe("Retry on a screen that did not load", () => {
-  function Hello() {
-    return <p>loaded</p>;
-  }
+function Hello() {
+  return <p>loaded</p>;
+}
 
+function Broken(): never {
+  throw new Error("a bug in the screen");
+}
+
+describe("Retry on a screen that did not load", () => {
   function mount(load: () => Promise<typeof Hello | undefined>) {
     const pane = lazyPane(load);
     render(
@@ -99,9 +103,6 @@ describe("Retry on a screen that did not load", () => {
 
   it("leaves any other failure to the boundary above", async () => {
     vi.spyOn(console, "error").mockImplementation(() => undefined);
-    function Broken(): never {
-      throw new Error("a bug in the screen");
-    }
     const pane = lazyPane(async () => Broken);
     const caught: unknown[] = [];
     await act(async () => {

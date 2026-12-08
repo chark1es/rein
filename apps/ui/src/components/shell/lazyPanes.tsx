@@ -111,7 +111,8 @@ export class PaneLoadBoundary extends Component<BoundaryProps, BoundaryState> {
     if (this.state.retrying) return;
     this.setState({ retrying: true });
     this.props.retry().then(
-      () => this.setState((state) => ({ error: null, attempt: state.attempt + 1, retrying: false })),
+      () =>
+        this.setState((state) => ({ error: null, attempt: state.attempt + 1, retrying: false })),
       () => pageReload.run(),
     );
   };

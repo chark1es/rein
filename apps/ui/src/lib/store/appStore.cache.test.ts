@@ -1024,7 +1024,10 @@ describe("reading ahead (ADR-101, round 1)", () => {
     const needsYou = { ...summary("w2"), needs_attention: true } as ThreadSummary;
     fake.answers.set("list_threads", () => ({
       type: "threads",
-      threads: [summary("t1", "Live one"), ...ids.map((id) => (id === "w2" ? needsYou : summary(id)))],
+      threads: [
+        summary("t1", "Live one"),
+        ...ids.map((id) => (id === "w2" ? needsYou : summary(id))),
+      ],
     }));
     fake.answers.set("get_thread", (body) => {
       const threadId = String(body.thread_id);
@@ -1071,7 +1074,10 @@ describe("reading ahead (ADR-101, round 1)", () => {
     if (!w0) throw new Error("w0 should be kept");
     app.store.setState({
       ...app.getState(),
-      logs: { ...app.getState().logs, w0: { ...w0, approvals: { appr_w0: { status: "resolved" } } } },
+      logs: {
+        ...app.getState().logs,
+        w0: { ...w0, approvals: { appr_w0: { status: "resolved" } } },
+      },
     });
     app.openThread("t1");
     await flush();

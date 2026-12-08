@@ -82,7 +82,11 @@ const noop = () => {};
 function stream(
   threadId: string,
   count: number,
-  { host = "host_1", from = 0, ids = threadId }: { host?: string; from?: number; ids?: string } = {},
+  {
+    host = "host_1",
+    from = 0,
+    ids = threadId,
+  }: { host?: string; from?: number; ids?: string } = {},
 ) {
   return (
     <ThreadStream

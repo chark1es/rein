@@ -46,8 +46,13 @@ function tags(html, tag) {
   const found = [];
   for (const match of html.matchAll(new RegExp(`<${tag}\\b([^>]*)>`, "gi"))) {
     const attributes = new Map();
-    for (const attribute of match[1].matchAll(/([^\s=/]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g)) {
-      attributes.set(attribute[1].toLowerCase(), attribute[2] ?? attribute[3] ?? attribute[4] ?? "");
+    for (const attribute of match[1].matchAll(
+      /([^\s=/]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g,
+    )) {
+      attributes.set(
+        attribute[1].toLowerCase(),
+        attribute[2] ?? attribute[3] ?? attribute[4] ?? "",
+      );
     }
     found.push(attributes);
   }
