@@ -6,13 +6,7 @@
  * Every command runs on the computer, through the daemon; the page shows the
  * exact command, its output, and the sign-in link or code the CLI produced.
  */
-import {
-  CheckIcon,
-  CopyIcon,
-  ExternalLinkIcon,
-  LoaderCircleIcon,
-  SmartphoneIcon,
-} from "lucide-react";
+import { CheckIcon, CopyIcon, ExternalLinkIcon, LoaderCircleIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -270,7 +264,6 @@ function AgentDetail({
   if (need === "install" && row.install_command) {
     return (
       <div className="q-welcome-detail">
-        <p className="q-welcome-runs">{t("agents.willRun")}</p>
         <CopyCommand command={row.install_command} />
         {failure}
       </div>
@@ -426,7 +419,6 @@ function PhoneSection() {
         <QrCode value={PHONE_RELEASES_URL} label={t("phone.qrLabel")} size={132} />
         <div className="q-welcome-phone-text">
           <p>
-            <SmartphoneIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />{" "}
             <strong>{t("phone.android")}</strong> {t("phone.androidBody")}{" "}
             <button
               type="button"

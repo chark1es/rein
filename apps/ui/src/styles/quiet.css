@@ -10184,8 +10184,8 @@ button.q-upd-notes {
 .q-welcome-agent:first-child {
   border-top: 1px solid var(--line);
 }
-.q-welcome-agent > .q-field,
-.q-welcome-agent > .q-field:first-of-type {
+.q-welcome .q-welcome-agent > .q-field,
+.q-welcome .q-welcome-agent > .q-field:first-of-type {
   border: 0;
 }
 .q-welcome-ok {
@@ -10260,7 +10260,7 @@ button.q-upd-notes {
   display: flex;
   gap: 8px;
 }
-.q-welcome-paste-row > .q-input {
+.q-welcome .q-welcome-paste-row > .q-input {
   flex: 1;
   min-width: 0;
   font-size: 12px;
@@ -10282,7 +10282,7 @@ button.q-upd-notes {
   gap: 20px;
   padding: 12px 0 16px;
 }
-.q-welcome-phone svg {
+.q-welcome .q-welcome-phone > svg {
   flex: none;
   border-radius: 8px;
 }
@@ -10294,18 +10294,18 @@ button.q-upd-notes {
   line-height: 18px;
   color: var(--fg-2);
 }
-.q-welcome-phone-text p {
+.q-welcome .q-welcome-phone-text p {
   margin: 0;
 }
-.q-welcome-phone-text strong {
+.q-welcome .q-welcome-phone-text strong {
   font-weight: 500;
   color: var(--fg);
 }
-.q-welcome-phone-text .q-icon {
+.q-welcome .q-welcome-phone-text .q-icon {
   vertical-align: -2px;
   color: var(--fg-3);
 }
-.q-welcome-phone-text .q-link {
+.q-welcome .q-welcome-phone-text .q-link {
   overflow-wrap: anywhere;
   text-align: start;
 }
@@ -10313,7 +10313,7 @@ button.q-upd-notes {
   display: grid;
   gap: 8px;
 }
-.q-welcome-account > .q-group {
+.q-welcome .q-welcome-account > .q-group {
   margin: 0;
 }
 .q-welcome-foot {
@@ -10336,4 +10336,13 @@ button.q-upd-notes {
     width: 100%;
     justify-content: center;
   }
+}
+/* On a phone the person is holding the screen the QR would be on. */
+@media (max-width: 639px) {
+  .q-welcome .q-welcome-phone > svg {
+    display: none;
+  }
+}
+.q-welcome-account > .q-welcome-runs + .q-group {
+  margin-top: 8px;
 }

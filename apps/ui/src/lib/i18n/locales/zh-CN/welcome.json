@@ -25,7 +25,6 @@
     "signIn": "登录",
     "runs": "正在运行",
     "output": "命令输出",
-    "willRun": "“安装”会在这台电脑上运行厂商的安装程序：",
     "noInstaller": "rein 不知道这个系统上的安装程序。请按厂商说明安装，然后重新打开此页面。",
     "terminalSignIn": "这个智能体需要在这台电脑的终端中登录。请运行：",
     "terminalUnknown": "rein 无法判断这个智能体是否已登录。如果没有，请在终端中运行："
@@ -43,7 +42,7 @@
     "lead": "在手机上查看智能体并回复它们。在这里和手机上登录同一个账号，手机无需代码即可连接这台电脑。",
     "qrLabel": "rein 安卓应用下载二维码",
     "android": "安卓：",
-    "androidBody": "扫描二维码，从最新版本下载应用。",
+    "androidBody": "从最新版本获取应用。",
     "androidLink": "打开下载页面",
     "iphone": "iPhone：",
     "iphoneBody": "应用尚未上架 App Store。请改用 Safari 打开 rein：",

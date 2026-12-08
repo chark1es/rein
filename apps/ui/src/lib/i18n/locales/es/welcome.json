@@ -25,7 +25,6 @@
     "signIn": "Iniciar sesión",
     "runs": "Ejecutando",
     "output": "Salida del comando",
-    "willRun": "Instalar ejecuta el instalador del proveedor en este equipo:",
     "noInstaller": "rein no conoce un instalador para este sistema. Instálalo con las instrucciones del proveedor y vuelve a abrir esta página.",
     "terminalSignIn": "Este agente inicia sesión desde una terminal en este equipo. Ejecuta:",
     "terminalUnknown": "rein no puede saber si este agente tiene la sesión iniciada. Si no la tiene, ejecuta esto en una terminal:"
@@ -43,7 +42,7 @@
     "lead": "Sigue a tus agentes y respóndeles desde el teléfono. Inicia sesión con la misma cuenta aquí y en el teléfono, y el teléfono llegará a este equipo sin código.",
     "qrLabel": "Código QR para descargar la app de rein para Android",
     "android": "Android:",
-    "androidBody": "escanea el código para descargar la app de la última versión.",
+    "androidBody": "descarga la app de la última versión.",
     "androidLink": "Abrir la página de descarga",
     "iphone": "iPhone:",
     "iphoneBody": "la app aún no está en el App Store. Usa rein en Safari:",
