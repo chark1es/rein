@@ -230,6 +230,8 @@ mod tests {
                     true,
                 ),
             ],
+            waiting: Vec::new(),
+            require_device_approval: false,
         };
         let machines = vec![
             machine(
@@ -274,6 +276,8 @@ mod tests {
                     )
                 })
                 .collect(),
+            waiting: Vec::new(),
+            require_device_approval: false,
         }
     }
 

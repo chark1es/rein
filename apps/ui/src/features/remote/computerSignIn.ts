@@ -29,10 +29,12 @@ import { readBootConfig } from "@/lib/client/config";
 import { clientSource, ReinRequestError } from "@/lib/client/errors";
 import { getClient, onClientChange, onConnectionReady } from "@/lib/store/appStore";
 import { type ConnectError, setLocalComputerMachine } from "./connect";
+import { ownWait } from "./deviceApprovalRules";
 import { isUnsupported, loadRelayStatus, type RelayLinkSignIn } from "./RelayLinkRow";
 import { RemoteFailure } from "./remoteError";
 import {
   connectProviders,
+  type RemoteState,
   refreshMachines,
   remoteStore,
   shellKind,
@@ -394,12 +396,42 @@ async function deviceGrantProvider(connectUrl: string): Promise<string | null> {
   return providers.find((provider) => provider.device_grant)?.id ?? null;
 }
 
+type SessionState = Pick<RemoteState, "phase" | "user" | "connectUrl" | "device" | "waiting">;
+
+/**
+ * Whether this app's own device still waits for another device's approval
+ * (ADR-121). The relay refuses everything but `/v1/me` until then, the grant
+ * approval included, so the computer's sign-in waits for it too.
+ */
+export function deviceWaiting(state: Pick<SessionState, "device" | "waiting">): boolean {
+  return ownWait(state.waiting, state.device?.id ?? null) !== null;
+}
+
+/**
+ * Who the app is signed in as, where, and whether its device is let in yet;
+ * `null` when signed out. A change of any part is a new sign-in to the
+ * watcher, so the approval of a waiting device starts the computer's
+ * sign-in afresh.
+ */
+export function signedInSessionKey(state: SessionState): string | null {
+  if (state.phase !== "signed_in" || !state.user) return null;
+  const approval = deviceWaiting(state) ? "waiting" : "approved";
+  return [state.user.id, state.connectUrl, state.device?.id ?? "", approval].join("\n");
+}
+
+/**
+ * The session a computer sign-in is bound to, or `null` while signed out or
+ * while this device waits for approval: the relay would refuse the grant.
+ */
+export function computerSignInTarget(state: SessionState, client: ReinClient): SignInTarget | null {
+  if (state.phase !== "signed_in" || !state.user || deviceWaiting(state)) return null;
+  return { connectUrl: state.connectUrl, userId: state.user.id, client };
+}
+
 export const computerSignIn = createComputerSignIn({
   target() {
     if (!attachedToLocalDaemon()) return null;
-    const state = remoteStore.getState();
-    if (state.phase !== "signed_in" || !state.user) return null;
-    return { connectUrl: state.connectUrl, userId: state.user.id, client: getClient() };
+    return computerSignInTarget(remoteStore.getState(), getClient());
   },
   // Called through, so the import cycle with the row is only ever used at
   // run time.
@@ -460,7 +492,11 @@ export function makeComputerReachable(replace = false): void {
  */
 export function useComputerSignInControls(): RelayLinkSignIn | null {
   const phase = useComputerSignIn();
-  const signedIn = useRemote((state) => state.phase === "signed_in" && state.user !== null);
+  // A device still waiting for approval has nothing to sign the computer in
+  // with yet; the row only reports until it is let in.
+  const signedIn = useRemote(
+    (state) => state.phase === "signed_in" && state.user !== null && !deviceWaiting(state),
+  );
   if (!signedIn || !attachedToLocalDaemon()) return null;
   return {
     phase,
@@ -517,11 +553,7 @@ export function watchComputerSignIn(
     current: () => ReinClient;
   } = {
     subscribe: remoteStore.subscribe,
-    signedInSession: () => {
-      const state = remoteStore.getState();
-      if (state.phase !== "signed_in" || !state.user) return null;
-      return [state.user.id, state.connectUrl, state.device?.id ?? ""].join("\n");
-    },
+    signedInSession: () => signedInSessionKey(remoteStore.getState()),
     onClientChange,
     current: getClient,
   },

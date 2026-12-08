@@ -117,6 +117,58 @@ impl PushAlert {
     }
 }
 
+/// A device name as an alert may carry it: no control characters, at most
+/// 64 characters.
+fn alert_device_name(name: &str) -> String {
+    let clean: String = name.chars().filter(|c| !c.is_control()).take(64).collect();
+    let clean = clean.trim();
+    if clean.is_empty() {
+        "A new device".to_string()
+    } else {
+        clean.to_string()
+    }
+}
+
+/// The push payload for a new sign-in (ADR-121).
+pub fn new_sign_in_data(sign_in: &crate::store::NewSignIn) -> BTreeMap<String, String> {
+    let name = alert_device_name(&sign_in.name);
+    let (title, body) = match &sign_in.approval_code {
+        Some(code) => (
+            "A new device is waiting for approval".to_string(),
+            format!(
+                "{name} wants to join your rein account. Code {code}. Approve or remove it in rein."
+            ),
+        ),
+        None => (
+            "New sign-in to your rein account".to_string(),
+            format!(
+                "{name} signed in. If it wasn't you, remove it in rein under Settings → Devices."
+            ),
+        ),
+    };
+    let mut data = BTreeMap::from([
+        (
+            rein_protocol::legacy::ALERT_FIELD.to_string(),
+            "device".to_string(),
+        ),
+        (
+            rein_protocol::legacy::LEGACY_ALERT_FIELD.to_string(),
+            "device".to_string(),
+        ),
+        ("state".to_string(), "new_device".to_string()),
+        ("title".to_string(), title),
+        ("body".to_string(), body),
+        ("count".to_string(), "1".to_string()),
+        ("device_id".to_string(), sign_in.device_id.to_string()),
+        ("device_name".to_string(), name),
+        ("device_kind".to_string(), sign_in.kind.clone()),
+    ]);
+    if let Some(code) = &sign_in.approval_code {
+        data.insert("approval_code".to_string(), code.clone());
+    }
+    data
+}
+
 /// Whether a completion is too old to alert.
 ///
 /// Only finishing states have a cutoff. An approval that sat on the relay is
@@ -786,8 +838,34 @@ impl AlertService {
         }
     }
 
+    /// Tells the account's other phones that a device signed in (ADR-121).
+    ///
+    /// The English title and body are what every phone shows today; the
+    /// other fields let a later phone word it in its own language. Nothing
+    /// here is a credential: the device's name, its kind, and, when the
+    /// account asks for approval, the code both screens show.
+    pub async fn notify_new_sign_in(&self, sign_in: &crate::store::NewSignIn) {
+        let devices = match self.store.push_devices(sign_in.user_id).await {
+            Ok(devices) => devices,
+            Err(error) => {
+                tracing::warn!(%error, "could not list push devices");
+                return;
+            }
+        };
+        let data = new_sign_in_data(sign_in);
+        let own = sign_in.device_id.to_string();
+        for device in devices.iter().filter(|device| device.device_id != own) {
+            self.send_data(device, data.clone()).await;
+        }
+    }
+
     /// Delivers one alert to one phone over its own platform's transport.
     async fn send_to(&self, device: &PushDeviceRow, alert: &PushAlert) {
+        self.send_data(device, alert.data()).await;
+    }
+
+    /// Delivers one data payload to one phone.
+    async fn send_data(&self, device: &PushDeviceRow, data: BTreeMap<String, String>) {
         let platform = device_platform(device);
         if !platform_has_sender(platform, self.fcm.configured(), self.apns.configured()) {
             // This phone's platform has no sender on this relay. The other
@@ -798,7 +876,7 @@ impl AlertService {
             token: &device.token,
             platform,
             package_name: device.package_name.as_deref(),
-            data: alert.data(),
+            data,
         };
         let result = match platform {
             PushPlatform::Android => self.fcm.send(&message).await,
@@ -825,6 +903,52 @@ impl AlertService {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod new_sign_in_tests {
+    use super::*;
+
+    fn sign_in(name: &str, code: Option<&str>) -> crate::store::NewSignIn {
+        crate::store::NewSignIn {
+            user_id: Uuid::nil(),
+            device_id: Uuid::nil(),
+            name: name.into(),
+            kind: "mobile".into(),
+            approval_code: code.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn a_new_sign_in_names_the_device_and_how_to_remove_it() {
+        let data = new_sign_in_data(&sign_in("Pixel 9", None));
+        assert_eq!(data["rein_alert"], "device");
+        assert_eq!(data["state"], "new_device");
+        assert_eq!(data["title"], "New sign-in to your rein account");
+        assert!(data["body"].starts_with("Pixel 9 signed in."));
+        assert!(!data.contains_key("approval_code"));
+        // No thread: the phone shows the title and body as sent.
+        assert!(!data.contains_key("thread_id"));
+        assert!(!data.contains_key("thread_title"));
+    }
+
+    #[test]
+    fn a_waiting_device_carries_its_code() {
+        let data = new_sign_in_data(&sign_in("Chrome on Windows", Some("042917")));
+        assert_eq!(data["approval_code"], "042917");
+        assert!(data["body"].contains("042917"));
+    }
+
+    #[test]
+    fn a_device_name_is_cleaned_and_capped() {
+        let data = new_sign_in_data(&sign_in(&format!("evil\n{}", "x".repeat(200)), None));
+        assert!(!data["device_name"].contains('\n'));
+        assert_eq!(data["device_name"].chars().count(), 64);
+        assert_eq!(
+            new_sign_in_data(&sign_in("  ", None))["device_name"],
+            "A new device"
+        );
     }
 }
 

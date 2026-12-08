@@ -739,7 +739,10 @@
       "pairingFailed": "Could not create a pairing.",
       "renameFailed": "Could not rename the device.",
       "revoked": "Device revoked. Its next request fails.",
-      "revokeFailed": "Could not revoke the device."
+      "revokeFailed": "Could not revoke the device.",
+      "approved": "Device approved.",
+      "approveFailed": "Could not approve the device.",
+      "settingFailed": "Could not change the setting."
     },
     "errors": {
       "removeRefused": "This rein-connect is too old to manage devices from here. Use the rein app on your computer, or update rein-connect."
@@ -751,6 +754,24 @@
       "androidPhone": "Android phone",
       "windowsPc": "Windows PC",
       "computer": "Computer"
+    },
+    "approval": {
+      "region": "New devices on your account",
+      "unnamed": "A new device",
+      "waitingTitle": "Waiting for approval",
+      "waitingBody": "Your account {{account}} asks for new devices to be approved. Open rein on a device that's already signed in and approve this one. Check that it shows this code:",
+      "expires": "Expires in {{time}}",
+      "cancel": "Cancel and sign out",
+      "waitingRow": "{{name}} wants to join your account, code {{code}} ({{time}} left).",
+      "signedInRow": "{{name}} signed in to your account.",
+      "approve": "Approve",
+      "remove": "Remove",
+      "itsMe": "It's me",
+      "require": "Require approval for new devices",
+      "requireHint": "A new sign-in waits up to 10 minutes for you to approve it from a device that's already signed in.",
+      "approveComputer": "Approve a computer",
+      "approveComputerHint": "Let in a computer set up with reind up, by the code it printed.",
+      "approveComputerOpen": "Enter code"
     }
   },
   "account": {

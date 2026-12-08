@@ -8,9 +8,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use rein_protocol::connect::{
-    AccountDeleteRequest, AuditEntry, AuditPage, ConnectDevice, ConnectErrorBody,
-    ConnectMeResponse, ConnectSessionTokens, ConnectUser, DeviceGrantApproveRequest,
-    DeviceGrantApproveResponse, DeviceGrantPollResponse, DeviceGrantStartResponse,
+    AccountDeleteRequest, AccountSettingsRequest, AuditEntry, AuditPage, ConnectDevice,
+    ConnectErrorBody, ConnectMeResponse, ConnectSessionTokens, ConnectUser, DeviceApproval,
+    DeviceGrantApproveRequest, DeviceGrantApproveResponse, DeviceGrantLookupRequest,
+    DeviceGrantLookupResponse, DeviceGrantPollResponse, DeviceGrantStartResponse,
     DeviceRenameRequest, LoginCompleteRequest, LoginCompleteResponse, LoginStartRequest,
     LoginStartResponse, LogoutRequest, MachineHost, MachineHostEnabledUpdate, MachineHostInput,
     MachineHostsUpdate, MachineSummary, PairingClaimRequest, PairingClaimResponse,
@@ -89,6 +90,10 @@ fn export_typescript_bindings() {
     ConnectSessionTokens::export_all_to(&dir).expect("export session tokens");
     ConnectUser::export_all_to(&dir).expect("export connect user");
     DeviceGrantApproveRequest::export_all_to(&dir).expect("export device grant approve request");
+    DeviceGrantLookupRequest::export_all_to(&dir).expect("export device grant lookup request");
+    DeviceGrantLookupResponse::export_all_to(&dir).expect("export device grant lookup response");
+    DeviceApproval::export_all_to(&dir).expect("export device approval");
+    AccountSettingsRequest::export_all_to(&dir).expect("export account settings request");
     DeviceGrantApproveResponse::export_all_to(&dir).expect("export device grant approve");
     DeviceGrantPollResponse::export_all_to(&dir).expect("export device grant poll");
     DeviceGrantStartResponse::export_all_to(&dir).expect("export device grant start");

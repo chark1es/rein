@@ -3738,6 +3738,25 @@ mod tests {
             ))
         };
         assert_eq!(upgrade_failure(&response(401)), DialFailure::Unauthorized);
+        // A computer waiting for approval (ADR-121) is refused until one of
+        // the person's apps lets it in; the link keeps trying, so it comes
+        // online within one backoff of the approval.
+        assert_eq!(
+            session_failure(&client, &refused(403, Some("device_approval_pending"))),
+            DialFailure::failed(RelayLinkError::RefreshFailed)
+        );
+        let waiting = upgrade_failure(&response(403));
+        assert_eq!(
+            waiting,
+            DialFailure::Failed {
+                reason: RelayLinkError::Refused,
+                http_status: Some(403)
+            }
+        );
+        assert!(!matches!(
+            LinkEnd::from(waiting),
+            LinkEnd::SignedOut | LinkEnd::NotSignedIn
+        ));
         assert_eq!(
             upgrade_failure(&response(502)),
             DialFailure::Failed {

@@ -81,6 +81,7 @@ import {
   renameDevice,
   revokeDevice,
   setHostEnabled,
+  setRequireDeviceApproval,
   shellKind,
   useRemote,
 } from "./remoteStore";
@@ -1359,6 +1360,27 @@ function PairedDevicesGroup() {
 // Account
 // ---------------------------------------------------------------------------
 
+/** The account's "Require approval for new devices" (ADR-121). */
+function RequireApprovalField() {
+  const { t } = useTranslation(["settings", "common"]);
+  const on = useRemote((state) => state.requireDeviceApproval);
+  return (
+    <div className="q-field">
+      <div className="lab">
+        <div className="t">{t("devices.approval.require")}</div>
+        <div className="s">{t("devices.approval.requireHint")}</div>
+      </div>
+      <div className="ctl">
+        <Switch
+          checked={on}
+          aria-label={t("devices.approval.require")}
+          onCheckedChange={(next) => void setRequireDeviceApproval(next)}
+        />
+      </div>
+    </div>
+  );
+}
+
 export function LiveAccountForm() {
   const user = useRemote((state) => state.user);
   const device = useRemote((state) => state.device);
@@ -1487,6 +1509,24 @@ export function LiveAccountForm() {
                   }
                 >
                   {t("account.manageDevices")}
+                </button>
+              </div>
+            </div>
+            <RequireApprovalField />
+            <div className="q-field">
+              <div className="lab">
+                <div className="t">{t("devices.approval.approveComputer")}</div>
+                <div className="s">{t("devices.approval.approveComputerHint")}</div>
+              </div>
+              <div className="ctl">
+                <button
+                  type="button"
+                  className="q-btn secondary"
+                  onClick={() =>
+                    navigate({ kind: "placeholder", surface: "approve", path: "/approve" })
+                  }
+                >
+                  {t("devices.approval.approveComputerOpen")}
                 </button>
               </div>
             </div>

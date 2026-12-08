@@ -19,9 +19,11 @@ import { ReinRequestError } from "@/lib/client/errors";
 import {
   type ComputerSignIn,
   type ComputerSignInDeps,
+  computerSignInTarget,
   createComputerSignIn,
   SIGN_IN_POLL_MS,
   SIGN_IN_WAIT_MS,
+  signedInSessionKey,
   watchComputerSignIn,
 } from "./computerSignIn";
 
@@ -551,6 +553,69 @@ describe("the machine this desktop's own daemon is signed in as (ADR-100)", () =
     attached = false;
     for (const ready of listeners) ready({ daemonMachineId: "machine-2" });
     expect(reported).toHaveBeenLastCalledWith(null);
+    stop();
+  });
+});
+
+describe("a desktop that waits for approval (ADR-121)", () => {
+  it("signs the computer in once, after the device is let in", async () => {
+    // The app's session as the store holds it: signed in, but this device
+    // waits for another device's approval.
+    const state = {
+      phase: "signed_in" as const,
+      user: { id: "user-1" },
+      connectUrl: TARGET.connectUrl,
+      device: { id: "desktop-1" },
+      waiting: [{ device_id: "desktop-1" }],
+    } as unknown as Parameters<typeof signedInSessionKey>[0];
+    const deps = fakes({
+      target: vi.fn(() => computerSignInTarget(state, DAEMON)),
+      relayStatus: vi
+        .fn()
+        .mockResolvedValueOnce(status({ state: "not_signed_in" }))
+        .mockResolvedValue(status({ state: "connected" })),
+    });
+    const runner = createComputerSignIn(deps);
+    // Every run the watcher starts, so the test can wait for each to end.
+    const runs: Promise<unknown>[] = [];
+    const watched: ComputerSignIn = {
+      ...runner,
+      run: (options) => {
+        const run = runner.run(options);
+        runs.push(run);
+        return run;
+      },
+    };
+    let storeListener: (() => void) | null = null;
+    const stop = watchComputerSignIn(watched, {
+      subscribe: (listener) => {
+        storeListener = listener;
+        return () => {
+          storeListener = null;
+        };
+      },
+      signedInSession: () => signedInSessionKey(state),
+      onClientChange: () => () => {},
+      current: () => ({ onReady: () => () => {} }) as unknown as ReinClient,
+    });
+    await Promise.all(runs);
+    expect(runner.getPhase()).toEqual({ kind: "idle" });
+    // The relay would refuse the grant approval while the device waits.
+    expect(deps.start).not.toHaveBeenCalled();
+    expect(deps.approve).not.toHaveBeenCalled();
+
+    // Another device lets it in: the next account read empties the list.
+    state.waiting = [];
+    (storeListener as (() => void) | null)?.();
+    await Promise.all(runs);
+    expect(runner.getPhase().kind).toBe("reachable");
+    expect(deps.start).toHaveBeenCalledTimes(1);
+    expect(deps.approve).toHaveBeenCalledTimes(1);
+
+    // Later reads of the same approved session do not start it again.
+    (storeListener as (() => void) | null)?.();
+    await Promise.all(runs);
+    expect(deps.start).toHaveBeenCalledTimes(1);
     stop();
   });
 });

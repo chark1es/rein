@@ -10,6 +10,7 @@
 import { isDemoMode } from "@/features/demo/demoMode";
 import type {
   AccountDeleteRequest,
+  AccountSettingsRequest,
   ConnectDevice,
   ConnectDeviceKind,
   ConnectErrorBody,
@@ -18,6 +19,8 @@ import type {
   ConnectUser,
   DeviceGrantApproveRequest,
   DeviceGrantApproveResponse,
+  DeviceGrantLookupRequest,
+  DeviceGrantLookupResponse,
   DeviceGrantPollResponse,
   DeviceGrantStartResponse,
   DeviceRegistration,
@@ -695,6 +698,32 @@ export class ConnectClient {
   async approveDeviceGrant(grantId: string, userCode: string): Promise<DeviceGrantApproveResponse> {
     const body: DeviceGrantApproveRequest = { grant_id: grantId, user_code: userCode };
     return this.authorizedJson<DeviceGrantApproveResponse>("POST", "/v1/auth/device/approve", body);
+  }
+
+  /**
+   * Names the computer waiting with the code `reind up` printed (ADR-121).
+   * A relay older than this endpoint answers 404, like an unknown code.
+   */
+  async lookupDeviceGrant(userCode: string): Promise<DeviceGrantLookupResponse> {
+    const body: DeviceGrantLookupRequest = { user_code: userCode };
+    return this.authorizedJson<DeviceGrantLookupResponse>("POST", "/v1/auth/device/lookup", body);
+  }
+
+  /** Approves a headless computer by its code, from any app of the account (ADR-121). */
+  async approveDeviceGrantByCode(userCode: string): Promise<DeviceGrantApproveResponse> {
+    const body: DeviceGrantApproveRequest = { user_code: userCode };
+    return this.authorizedJson<DeviceGrantApproveResponse>("POST", "/v1/auth/device/approve", body);
+  }
+
+  /** Lets a device waiting for approval in (ADR-121). */
+  async approveWaitingDevice(id: string): Promise<void> {
+    await this.authorized("POST", `/v1/devices/${encodeURIComponent(id)}/approve`);
+  }
+
+  /** Turns the account's "require approval for new devices" on or off (ADR-121). */
+  async setRequireDeviceApproval(on: boolean): Promise<void> {
+    const body: AccountSettingsRequest = { require_device_approval: on };
+    await this.authorized("PUT", "/v1/account/settings", body);
   }
 
   async devices(): Promise<ConnectDevice[]> {
