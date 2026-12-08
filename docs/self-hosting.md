@@ -421,8 +421,19 @@ approved there and expires on its own; the daemon collects its tokens from
 `/v1/auth/device/poll` as usual. No migration is needed. An older relay answers
 404 and the app falls back to showing the command below.
 
-On a headless host, or to sign in without the app, point a daemon at this
-deployment and complete the OIDC device grant:
+On a headless host, or to sign in without the app, one command installs the
+daemon and signs it in to this deployment; approve it from any device signed in
+to the account, or finish the OIDC device grant in a browser (ADR-117):
+
+```bash
+curl -fsSL https://rein.spwnd.dev/install.sh | sh -s -- --connect https://connect.example.com
+```
+
+`reind up --connect https://connect.example.com` does the same with a daemon
+already installed. Building the daemon with
+`REIN_DEFAULT_CONNECT_URL=https://connect.example.com` makes that deployment the
+default. The approval link `reind up` prints opens `/app/approve` on this
+deployment, so it needs the web app served (ADR-098). Or step by step:
 
 ```bash
 reind login --connect https://connect.example.com --provider orbitid --name workstation
