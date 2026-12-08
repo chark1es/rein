@@ -163,21 +163,37 @@ impl ThreadManager {
     /// and the next turn starts a fresh one in `project_path` with a bounded
     /// handoff of the conversation, exactly as after a provider switch. A
     /// `ThreadMoved` divider tells every client what happened.
+    ///
+    /// The thread's side chats and subagents (and theirs) move with it, in
+    /// the same operation: all of them are checked before anything changes,
+    /// so a move is refused while any of them is busy and none moves alone.
     pub async fn move_thread_to_project(
         &self,
         thread_id: &ThreadId,
         project_path: &str,
     ) -> Result<ThreadSummary, ManagerError> {
         let handle = self.inner.handle(thread_id).await?;
-        // The settings and switch gates keep a Send, a setting change or a
-        // provider switch from interleaving with the move.
-        let settings_lock = handle.lock().await.settings_lock.clone();
-        let _settings = settings_lock.lock().await;
-        let switch_lock = handle.lock().await.switch_lock.clone();
-        let _switch = switch_lock.lock().await;
+        let family = self.inner.thread_family(thread_id).await;
+        // The settings and switch gates of the thread and of every child keep
+        // a Send, a setting change or a provider switch from interleaving with
+        // the move. They are taken in id order, like an approval's two gates,
+        // so two operations on overlapping threads never wait on each other.
+        let mut gated: Vec<(ThreadId, ThreadHandle)> = family.clone();
+        gated.push((thread_id.clone(), handle.clone()));
+        gated.sort_by(|left, right| left.0.as_str().cmp(right.0.as_str()));
+        let mut _settings = Vec::with_capacity(gated.len());
+        for (_, gated_handle) in &gated {
+            let gate = gated_handle.lock().await.settings_lock.clone();
+            _settings.push(gate.lock_owned().await);
+        }
+        let mut _switches = Vec::with_capacity(gated.len());
+        for (_, gated_handle) in &gated {
+            let gate = gated_handle.lock().await.switch_lock.clone();
+            _switches.push(gate.lock_owned().await);
+        }
         let now = self.now();
-        let (summary, detached, retired) = {
-            let mut record = handle.lock().await;
+        {
+            let record = handle.lock().await;
             if record.closed {
                 return Err(ManagerError::NotFound(format!(
                     "thread {thread_id} is closed"
@@ -189,8 +205,7 @@ impl ThreadManager {
                     hint: Some("Move the parent thread instead.".into()),
                 });
             }
-            let from = record.meta.workspace_path.clone();
-            if same_folder(&from, project_path) {
+            if same_folder(&record.meta.workspace_path, project_path) {
                 return Err(ManagerError::InvalidRequest(
                     "the thread already runs in that project".into(),
                 ));
@@ -201,77 +216,50 @@ impl ThreadManager {
                     hint: None,
                 });
             }
-            let previous = record.clone_for_switch();
-            let previous_linked = record.linked_worktree;
-            let previous_branch = record.branch.clone();
-            record.meta.workspace_path = project_path.to_owned();
-            // The thread no longer owns the checkout or chat folder it leaves.
-            record.meta.chat = false;
-            record.meta.worktree = None;
-            record.meta.worktree_identity = None;
-            record.linked_worktree =
-                crate::worktrees::git::is_linked_worktree(std::path::Path::new(project_path));
-            record.branch = None;
-            // The provider's conversation lives with the old folder; the next
-            // session starts fresh there and receives the history instead.
-            record.meta.resume_id = None;
-            record.meta.agent_fingerprint = None;
-            record.meta.handoff_pending = true;
-            if matches!(
-                record.meta.pending_rewind,
-                Some(rein_protocol::PendingRewind::Native { .. })
-            ) {
-                record.meta.pending_rewind = Some(rein_protocol::PendingRewind::Handoff);
-            }
-            if let Some(imported) = record.meta.imported.as_mut() {
-                imported.native_resume = false;
-            }
-            if let Some(forked) = record.meta.forked_from.as_mut() {
-                forked.native_fork = false;
-            }
-            // A late write from the session being left names the old
-            // generation and is refused.
-            record.meta.switch_generation = record.meta.switch_generation.saturating_add(1);
-            record.session_settings = None;
-            record.session_model = None;
-            record.context_window = None;
-            record.meta.context = None;
-            let wire = vec![Event::ThreadMoved {
-                thread_id: thread_id.clone(),
-                from,
-                to: project_path.to_owned(),
-            }];
-            let summary = match self.inner.emit(&mut record, Vec::new(), wire).await {
-                Ok((summary, _)) => summary,
-                Err(error) => {
-                    previous.restore(&mut record);
-                    record.linked_worktree = previous_linked;
-                    record.branch = previous_branch;
-                    return Err(error);
-                }
-            };
-            let generation = match &record.session {
-                SessionSlot::Live { generation, .. } => Some(*generation),
-                SessionSlot::None | SessionSlot::Starting(_) => None,
-            };
-            let detached = generation.and_then(|generation| record.detach_session(generation));
-            let retired: Vec<SharedSession> = std::mem::take(&mut record.dying_sessions)
-                .into_values()
-                .map(|dying| dying.session)
-                .collect();
-            (summary, detached, retired)
-        };
-        tracing::info!(%thread_id, at = %now, "thread moved to another project");
-        // Both gates are held through these shutdowns, so no next session can
-        // start beside one being ended.
-        if let Some(session) = detached
-            && let Err(error) = session.lock().await.shutdown().await
-        {
-            tracing::warn!(%thread_id, %error, "harness shutdown during a thread move failed");
         }
-        for session in retired {
+        for (_, child) in &family {
+            let record = child.lock().await;
+            if record.closed {
+                continue;
+            }
+            if let Some(reason) = record.move_refusal() {
+                let kind = if record.meta.side_chat_of.is_some() {
+                    "A side chat"
+                } else {
+                    "A subagent"
+                };
+                return Err(ManagerError::Refused {
+                    message: format!("{kind} of this thread is busy: {reason}"),
+                    hint: Some(format!("{kind} moves with its thread. Open \"{}\" to see it.", record.meta.title)),
+                });
+            }
+        }
+
+        let (summary, mut ended) = {
+            let mut record = handle.lock().await;
+            self.inner.apply_move(&mut record, project_path).await?
+        };
+        // Every child was checked above under its gates, so only a journal
+        // write can fail here; the parent has already moved, so a child that
+        // cannot be written is logged and keeps its folder.
+        for (child_id, child) in &family {
+            let mut record = child.lock().await;
+            if record.closed || same_folder(&record.meta.workspace_path, project_path) {
+                continue;
+            }
+            match self.inner.apply_move(&mut record, project_path).await {
+                Ok((_, sessions)) => ended.extend(sessions),
+                Err(error) => {
+                    tracing::warn!(thread_id = %child_id, %error, "a child thread could not move with its parent");
+                }
+            }
+        }
+        tracing::info!(%thread_id, children = family.len(), at = %now, "thread moved to another project");
+        // Every gate is held through these shutdowns, so no next session can
+        // start beside one being ended.
+        for session in ended {
             if let Err(error) = session.lock().await.shutdown().await {
-                tracing::warn!(%thread_id, %error, "a dying session could not be shut down during a thread move");
+                tracing::warn!(%thread_id, %error, "a session could not be shut down during a thread move");
             }
         }
         Ok(summary)
@@ -402,6 +390,112 @@ impl ThreadManager {
 }
 
 impl Inner {
+    /// Every open thread nested under `thread_id`: its side chats and
+    /// subagents, and theirs, in no particular order.
+    async fn thread_family(&self, thread_id: &ThreadId) -> Vec<(ThreadId, ThreadHandle)> {
+        let handles: Vec<ThreadHandle> = self.threads.lock().await.values().cloned().collect();
+        let mut links = Vec::with_capacity(handles.len());
+        for handle in handles {
+            let record = handle.lock().await;
+            if record.closed {
+                continue;
+            }
+            let owner = record
+                .meta
+                .side_chat_of
+                .clone()
+                .or_else(|| record.meta.parent_thread_id.clone());
+            if let Some(owner) = owner {
+                links.push((record.meta.thread_id.clone(), owner, handle.clone()));
+            }
+        }
+        let mut family: Vec<(ThreadId, ThreadHandle)> = Vec::new();
+        let mut owners = vec![thread_id.clone()];
+        while let Some(owner) = owners.pop() {
+            for (id, link, handle) in &links {
+                if *link == owner && !family.iter().any(|(known, _)| known == id) && id != thread_id {
+                    family.push((id.clone(), handle.clone()));
+                    owners.push(id.clone());
+                }
+            }
+        }
+        family
+    }
+
+    /// Points one checked record at `project_path`, journals it with a
+    /// `ThreadMoved` divider and returns its summary and the sessions to end.
+    async fn apply_move(
+        &self,
+        record: &mut ThreadRecord,
+        project_path: &str,
+    ) -> Result<(ThreadSummary, Vec<SharedSession>), ManagerError> {
+        let thread_id = record.meta.thread_id.clone();
+        let from = record.meta.workspace_path.clone();
+        let previous = record.clone_for_switch();
+        let previous_linked = record.linked_worktree;
+        let previous_branch = record.branch.clone();
+        record.meta.workspace_path = project_path.to_owned();
+        // The thread no longer owns the checkout or chat folder it leaves.
+        record.meta.chat = false;
+        record.meta.worktree = None;
+        record.meta.worktree_identity = None;
+        record.linked_worktree =
+            crate::worktrees::git::is_linked_worktree(std::path::Path::new(project_path));
+        record.branch = None;
+        // The provider's conversation lives with the old folder; the next
+        // session starts fresh there and receives the history instead.
+        record.meta.resume_id = None;
+        record.meta.agent_fingerprint = None;
+        record.meta.handoff_pending = true;
+        if matches!(
+            record.meta.pending_rewind,
+            Some(rein_protocol::PendingRewind::Native { .. })
+        ) {
+            record.meta.pending_rewind = Some(rein_protocol::PendingRewind::Handoff);
+        }
+        if let Some(imported) = record.meta.imported.as_mut() {
+            imported.native_resume = false;
+        }
+        if let Some(forked) = record.meta.forked_from.as_mut() {
+            forked.native_fork = false;
+        }
+        // A late write from the session being left names the old
+        // generation and is refused.
+        record.meta.switch_generation = record.meta.switch_generation.saturating_add(1);
+        record.session_settings = None;
+        record.session_model = None;
+        record.context_window = None;
+        record.meta.context = None;
+        let wire = vec![Event::ThreadMoved {
+            thread_id,
+            from,
+            to: project_path.to_owned(),
+        }];
+        let summary = match self.emit(record, Vec::new(), wire).await {
+            Ok((summary, _)) => summary,
+            Err(error) => {
+                previous.restore(record);
+                record.linked_worktree = previous_linked;
+                record.branch = previous_branch;
+                return Err(error);
+            }
+        };
+        let generation = match &record.session {
+            SessionSlot::Live { generation, .. } => Some(*generation),
+            SessionSlot::None | SessionSlot::Starting(_) => None,
+        };
+        let mut ended: Vec<SharedSession> = generation
+            .and_then(|generation| record.detach_session(generation))
+            .into_iter()
+            .collect();
+        ended.extend(
+            std::mem::take(&mut record.dying_sessions)
+                .into_values()
+                .map(|dying| dying.session),
+        );
+        Ok((summary, ended))
+    }
+
     /// Ends one regeneration: clears the flag and applies the title unless a
     /// rename landed since it started.
     async fn finish_title_regeneration(

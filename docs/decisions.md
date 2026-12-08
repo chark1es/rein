@@ -7001,7 +7001,11 @@ folder with the bounded handoff. Files are never moved: a worktree or chat folde
 left on disk and released (`worktree_identity` cleared, `chat` false), because moving a checkout
 between repositories has no meaning and deleting one on a move would lose work. Only a registered
 project on the same host is a destination, so a client cannot point a thread at an arbitrary
-folder. The same in-flight work that refuses a switch refuses a move. **Turn into project**
+folder. The same in-flight work that refuses a switch refuses a move. Side chats and subagents
+(found transitively through `side_chat_of` and `parent_thread_id`) move with their thread: every
+gate of the family is taken in id order, every member is checked before anything changes, and a
+busy child refuses the whole move, so a thread and its children never end up in different
+folders. **Turn into project**
 registers the chat's folder (`ProjectSource::Existing`) and clears `chat`; nothing else changes.
 
 **Side chats** are forks (`fork_thread_as`) with a new durable `side_chat_of`, not subagents:

@@ -36,9 +36,12 @@ computer. The next turn runs in that project's folder.
   handoff of the conversation so far, exactly as after a provider switch
   ([provider-switch.md](provider-switch.md)).
 - The transcript shows a quiet divider: **Moved from api to web**, with both folders in its tooltip.
-- A move is refused while a turn runs, a message waits in the queue, the thread is set to resume
-  after a usage limit, or the agent waits for an answer. Subagents and side chats move with their
-  thread.
+- A move is refused while a turn runs, a message waits in the queue, a prompt is parked, the thread
+  is set to resume after a usage limit, the agent waits for an answer, or its session is still
+  starting. Each refusal says which.
+- Subagents and side chats move with their thread, in the same operation, each with its own
+  divider. While any of them is busy (for the same reasons), the move is refused and says so, so a
+  thread never moves without them. A side chat or subagent cannot be moved on its own.
 - Only a project registered on that computer can be the destination.
 - When the thread left a project folder, the confirmation has **Undo**, which moves it back.
 

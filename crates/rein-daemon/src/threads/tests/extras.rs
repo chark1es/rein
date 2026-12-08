@@ -254,6 +254,78 @@ async fn a_move_runs_the_next_turn_in_the_project_with_a_handoff() {
     manager.shutdown().await;
 }
 
+/// Waits for the side chat's own turn (not a copied one) to settle.
+async fn side_turn_settles(
+    events: &mut broadcast::Receiver<WireEvent>,
+    side: &ThreadId,
+    copied: &TurnId,
+) {
+    loop {
+        let wire = next_event(events).await;
+        if let Event::TurnCompleted { turn_id, .. } = &wire.event
+            && &wire.thread_id == side
+            && turn_id != copied
+        {
+            return;
+        }
+    }
+}
+
+#[tokio::test]
+async fn side_chats_move_with_their_thread_and_a_busy_one_refuses() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let target = tempfile::tempdir().expect("target");
+    let host = HostId::new("host_extras");
+    let manager = open_test_manager(FakeHarness::new(), host.clone()).await;
+    let created = finished_thread(&manager, &host, workspace.path(), "first").await;
+    let target_path = target.path().display().to_string();
+    let mut events = manager.subscribe();
+    let side = manager
+        .start_side_chat(&created.thread_id, &created.turn_id, "why?")
+        .await
+        .expect("side chat");
+
+    // The side chat's question is still being answered.
+    let refusal = manager
+        .move_thread_to_project(&created.thread_id, &target_path)
+        .await
+        .expect_err("a busy side chat refuses the move");
+    assert!(refusal.to_string().contains("side chat"), "{refusal}");
+    let parent = manager.thread_meta(&created.thread_id).await.expect("meta");
+    assert_eq!(
+        parent.workspace_path,
+        workspace.path().display().to_string(),
+        "nothing moved alone"
+    );
+
+    side_turn_settles(&mut events, &side.thread_id, &created.turn_id).await;
+    manager
+        .move_thread_to_project(&created.thread_id, &target_path)
+        .await
+        .expect("move");
+    let moved = manager.thread_meta(&side.thread_id).await.expect("side meta");
+    assert_eq!(moved.workspace_path, target_path, "the side chat moved too");
+    assert!(moved.handoff_pending, "its next turn hears its conversation");
+    let wire = manager
+        .inner
+        .journal
+        .read_wire_since(&side.thread_id, 0)
+        .await
+        .expect("journal");
+    assert!(
+        wire.iter()
+            .any(|entry| matches!(&entry.event, Event::ThreadMoved { to, .. } if *to == target_path)),
+        "the side chat's transcript gets the divider too"
+    );
+
+    let direct = manager
+        .move_thread_to_project(&side.thread_id, &workspace.path().display().to_string())
+        .await
+        .expect_err("a side chat only moves with its thread");
+    assert!(matches!(direct, ManagerError::Refused { .. }), "{direct:?}");
+    manager.shutdown().await;
+}
+
 #[tokio::test]
 async fn only_a_chat_becomes_a_project() {
     let workspace = tempfile::tempdir().expect("workspace");
