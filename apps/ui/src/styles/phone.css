@@ -203,3 +203,16 @@
     padding-inline-start: 0;
   }
 }
+
+@media (max-width: 639px) {
+  /* Settings → Shortcuts: the keys start under the label on every row
+     (their 6 px hover pad hangs past the edge, like an inline action),
+     instead of right-aligning in a fixed box whose left edge jumps. */
+  .q-keybind,
+  .q-keybind.on {
+    justify-content: flex-start;
+    min-width: 0;
+    height: 34px;
+    margin-inline-start: -6px;
+  }
+}
