@@ -11,9 +11,13 @@ vi.mock("@/lib/store/appStore", () => ({
   pushToast: vi.fn(),
 }));
 
-// Every image is ready at once, named after its id.
+// Every image is ready at once, named after its id; a thumbnail's name ends
+// in `:thumb`, and a disabled load stays pending, as the real hook does.
 vi.mock("./use-blob", () => ({
-  useBlobUrl: (id: string) => ({ url: `blob:${id}`, loading: false, error: null }),
+  useBlobUrl: (id: string, options: { thumbnail?: boolean; enabled?: boolean } = {}) =>
+    options.enabled === false
+      ? { url: null, loading: true, error: null }
+      : { url: `blob:${id}${options.thumbnail ? ":thumb" : ""}`, loading: false, error: null },
 }));
 
 import { MessageAttachments } from "./MessageAttachments";
@@ -74,6 +78,69 @@ describe("the image viewer", () => {
   it("explains the gestures to a screen reader", () => {
     const viewer = openViewer(/one\.png/);
     expect(viewer.textContent).toContain("Pinch or double-tap to zoom.");
+  });
+
+  it("loads only the open image at full size, and its neighbours as thumbnails", () => {
+    const viewer = openViewer(/two\.png/);
+    const sources = () =>
+      [...viewer.querySelectorAll<HTMLImageElement>(".q-viewer-slide img")].map((img) => ({
+        src: img.getAttribute("src"),
+        open: img.closest("[aria-hidden]") === null,
+      }));
+    expect(sources()).toEqual([
+      { src: "blob:att_1:thumb", open: false },
+      { src: "blob:att_2", open: true },
+      { src: "blob:att_3:thumb", open: false },
+    ]);
+    // Moving on hands the original to the new open image and drops the old one's.
+    fireEvent.click(within(viewer).getByRole("button", { name: "Next image" }));
+    expect(sources()).toEqual([
+      { src: "blob:att_2:thumb", open: false },
+      { src: "blob:att_3", open: true },
+    ]);
+  });
+
+  it("keeps both copies of an image a message carries twice", () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const twice = [images[0] as Attachment, { ...(images[0] as Attachment) }, images[1] as Attachment];
+      render(<MessageAttachments attachments={twice} />);
+      expect(screen.getAllByRole("button", { name: /one\.png/ })).toHaveLength(2);
+      fireEvent.click(screen.getAllByRole("button", { name: /one\.png/ })[1] as HTMLElement);
+      const viewer = screen.getByRole("dialog");
+      expect(within(viewer).getByText("2 of 3")).toBeTruthy();
+      expect(viewer.querySelectorAll(".q-viewer-slide")).toHaveLength(3);
+      fireEvent.click(within(viewer).getByRole("button", { name: "Previous image" }));
+      expect(within(viewer).getByText("1 of 3")).toBeTruthy();
+      expect(viewer.querySelectorAll(".q-viewer-slide")).toHaveLength(2);
+      const duplicateKeys = error.mock.calls.filter((call) =>
+        String(call[0]).includes("same key"),
+      );
+      expect(duplicateKeys).toEqual([]);
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  it("follows the finger without easing when a pinch carries on as a pan", () => {
+    const viewer = openViewer(/one\.png/);
+    const stage = viewer.querySelector(".q-viewer-stage") as HTMLElement;
+    const at = (pointerId: number, clientX: number, clientY = 0) => ({
+      pointerId,
+      pointerType: "touch",
+      clientX,
+      clientY,
+    });
+    fireEvent.pointerDown(stage, at(1, 10));
+    fireEvent.pointerDown(stage, at(2, 50));
+    fireEvent.pointerMove(stage, at(2, 120));
+    // One finger lifts: the zoom eases into its bounds...
+    fireEvent.pointerUp(stage, at(2, 120));
+    expect(stage.hasAttribute("data-animate")).toBe(true);
+    // ...and the finger still down pans the image with no lag.
+    fireEvent.pointerMove(stage, at(1, 30, 20));
+    expect(stage.hasAttribute("data-animate")).toBe(false);
+    expect(viewer.querySelector("[data-animate]")).toBeNull();
   });
 
   it("shows a lone image without a pager", () => {
