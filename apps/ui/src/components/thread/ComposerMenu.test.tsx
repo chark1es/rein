@@ -300,3 +300,34 @@ describe("ComposerMenu phone sheet height", () => {
     expect(screen.queryByText(/Files in/)).toBeNull();
   });
 });
+
+describe("ComposerMenu groups", () => {
+  it("puts each group's options in a group named by its heading", () => {
+    const grouped: ComposerMenuRow[] = [
+      { kind: "command", id: "stop", label: "Stop the turn", icon: "stop", group: "rein" },
+      { kind: "command", id: "terminal", label: "Terminal", icon: "terminal", group: "rein" },
+      { kind: "entity", id: "compact", entity: "slash", label: "/compact", group: "Claude Code" },
+    ];
+    renderMenu({ left: 0, bottom: 0 }, { rows: grouped });
+    const listbox = screen.getByRole("listbox");
+    const groups = within(listbox).getAllByRole("group");
+    expect(groups).toHaveLength(2);
+    const rein = within(listbox).getByRole("group", { name: "rein" });
+    expect(
+      within(rein)
+        .getAllByRole("option")
+        .map((option) => option.id),
+    ).toEqual(["menu-option-0", "menu-option-1"]);
+    const claude = within(listbox).getByRole("group", { name: "Claude Code" });
+    expect(
+      within(claude)
+        .getAllByRole("option")
+        .map((option) => option.id),
+    ).toEqual(["menu-option-2"]);
+    // Every child of the listbox is an option or a group: no bare headings.
+    for (const child of Array.from(listbox.children)) {
+      const role = child.getAttribute("role") ?? (child.tagName === "FIELDSET" ? "group" : null);
+      expect(["option", "group"]).toContain(role);
+    }
+  });
+});

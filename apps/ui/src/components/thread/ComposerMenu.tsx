@@ -238,30 +238,42 @@ export function ComposerMenu({
   const [placement, setPlacement] = useState<PopoverPlacement | null>(null);
   /** The measured sheet geometry on a phone, or null before layout. */
   const [sheet, setSheet] = useState<PhoneSheetGeometry | null>(null);
-  const rowsView = rows.flatMap((row, index) => {
-    const option = (
-      <MenuRow
-        key={`${row.kind}:${row.id}`}
-        id={`${listId}-option-${index}`}
-        row={row}
-        active={index === activeIndex}
-        onSelect={() => onSelect(index)}
-        onHighlight={() => onHighlight(index)}
-      />
-    );
-    // A heading where the group changes; it is not an option, so the
-    // highlighted index still counts rows only.
-    const previous = index > 0 ? rows[index - 1]?.group : undefined;
-    if (!row.group || row.group === previous) return [option];
+  // Rows of one group sit in a group (a fieldset) named by its heading, as in
+  // the APG grouped listbox: the heading is not an option, so the highlighted
+  // index still counts rows only, and a screen reader names the group.
+  const runs: { group: string | undefined; start: number; rows: ComposerMenuRow[] }[] = [];
+  rows.forEach((row, index) => {
+    const last = runs[runs.length - 1];
+    if (last && row.group && last.group === row.group) last.rows.push(row);
+    else runs.push({ group: row.group, start: index, rows: [row] });
+  });
+  const rowsView = runs.flatMap((run) => {
+    const options = run.rows.map((row, offset) => {
+      const index = run.start + offset;
+      return (
+        <MenuRow
+          key={`${row.kind}:${row.id}`}
+          id={`${listId}-option-${index}`}
+          row={row}
+          active={index === activeIndex}
+          onSelect={() => onSelect(index)}
+          onHighlight={() => onHighlight(index)}
+        />
+      );
+    });
+    if (!run.group) return options;
+    const headingId = `${listId}-group-${run.start}`;
     return [
-      <div
-        key={`group:${row.group}:${row.kind}:${row.id}`}
-        role="presentation"
-        className="q-comp-menu-group"
+      <fieldset
+        key={`group:${run.start}:${run.group}`}
+        className="q-comp-menu-groupbox"
+        aria-labelledby={headingId}
       >
-        {row.group}
-      </div>,
-      option,
+        <div id={headingId} role="presentation" className="q-comp-menu-group">
+          {run.group}
+        </div>
+        {options}
+      </fieldset>,
     ];
   });
 

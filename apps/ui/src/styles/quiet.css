@@ -2872,7 +2872,13 @@ dl.q-tool-io-in {
   font-weight: 500;
   color: var(--fg-3);
 }
-.q-comp-menu-group:first-child {
+.q-comp-menu-groupbox {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+.q-comp-menu-groupbox:first-child > .q-comp-menu-group {
   padding-top: 4px;
 }
 .q-comp-menu-empty {
