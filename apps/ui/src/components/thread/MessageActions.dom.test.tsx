@@ -2,8 +2,19 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { getState, store } from "@/lib/store/appStore";
+import { pushToast } from "@/lib/toast";
 import { installPopupStubs } from "@/test/popups";
-import { MessageCopyButton, ThreadCite, TOUCH_SETTLE_MS } from "./MessageActions";
+import {
+  MessageCopyButton,
+  MessageShareButton,
+  ThreadCite,
+  TOUCH_SETTLE_MS,
+} from "./MessageActions";
+
+vi.mock("@/lib/toast", async (actual) => ({
+  ...(await actual<typeof import("@/lib/toast")>()),
+  pushToast: vi.fn(),
+}));
 
 beforeAll(() => installPopupStubs());
 
@@ -32,6 +43,69 @@ describe("MessageCopyButton", () => {
     fireEvent.click(screen.getByRole("button", { name: "Copy message" }));
     await act(async () => undefined);
     expect(screen.getByRole("button", { name: "Copy message" })).toBeTruthy();
+  });
+});
+
+describe("MessageShareButton", () => {
+  const original = window.matchMedia;
+  /** A browser on a touch-first device (no hover), with or without Web Share. */
+  function touchBrowser(share?: (data: unknown) => Promise<void>): void {
+    window.matchMedia = ((query: string) => ({
+      matches: query.includes("hover: none"),
+      media: query,
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+    })) as unknown as typeof window.matchMedia;
+    vi.stubGlobal("navigator", { ...navigator, userAgent: "Mozilla/5.0 (Linux)", share });
+  }
+
+  afterEach(() => {
+    window.matchMedia = original;
+    vi.mocked(pushToast).mockClear();
+  });
+
+  it("offers nothing on a computer", () => {
+    vi.stubGlobal("navigator", { ...navigator, share: vi.fn() });
+    render(<MessageShareButton text="done" title="Fix it" />);
+    expect(screen.queryByRole("button", { name: "Share reply" })).toBeNull();
+  });
+
+  it("offers nothing where the browser cannot share", () => {
+    touchBrowser(undefined);
+    render(<MessageShareButton text="done" />);
+    expect(screen.queryByRole("button", { name: "Share reply" })).toBeNull();
+  });
+
+  it("hands the reply and the thread's title to the share sheet", async () => {
+    const share = vi.fn(async () => undefined);
+    touchBrowser(share);
+    render(<MessageShareButton text={"**Done.** Tests pass."} title="Fix the login test" />);
+    fireEvent.click(screen.getByRole("button", { name: "Share reply" }));
+    await act(async () => undefined);
+    expect(share).toHaveBeenCalledWith({
+      title: "Fix the login test",
+      text: "**Done.** Tests pass.",
+    });
+    expect(pushToast).not.toHaveBeenCalled();
+  });
+
+  it("stays quiet when the person closes the sheet, and says so when it fails", async () => {
+    const share = vi.fn(async () => {
+      throw new DOMException("closed", "AbortError");
+    });
+    touchBrowser(share);
+    render(<MessageShareButton text="done" />);
+    fireEvent.click(screen.getByRole("button", { name: "Share reply" }));
+    await act(async () => undefined);
+    expect(pushToast).not.toHaveBeenCalled();
+    share.mockImplementationOnce(async () => {
+      throw new DOMException("no", "NotAllowedError");
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Share reply" }));
+    await act(async () => undefined);
+    expect(pushToast).toHaveBeenCalledWith(
+      expect.objectContaining({ variant: "error", title: expect.stringContaining("share sheet") }),
+    );
   });
 });
 

@@ -462,7 +462,9 @@
   "message": {
     "copy": "Copiar mensaje",
     "copied": "Copiado",
-    "quote": "Citar en el editor"
+    "quote": "Citar en el editor",
+    "share": "Compartir respuesta",
+    "shareFailed": "No se pudo abrir el menú para compartir. Copia la respuesta en su lugar."
   },
   "find": {
     "label": "Buscar en el hilo",

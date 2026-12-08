@@ -5,7 +5,7 @@
 // `src-tauri/build.rs` copies Tauri's iOS API package into `.tauri/tauri-api`
 // and calls `link_apple_library` once per product, so these packages are
 // compiled into the app's Rust static library exactly like a Tauri plugin's
-// native code. Both targets are static libraries with their own `init_plugin_*`
+// native code. Every target is a static library with its own `init_plugin_*`
 // entry point.
 
 import PackageDescription
@@ -26,6 +26,11 @@ let package = Package(
       type: .static,
       targets: ["ReinPush"]
     ),
+    .library(
+      name: "rein-share",
+      type: .static,
+      targets: ["ReinShare"]
+    ),
   ],
   dependencies: [
     .package(name: "Tauri", path: "../.tauri/tauri-api")
@@ -44,6 +49,13 @@ let package = Package(
         .byName(name: "Tauri")
       ],
       path: "Sources/ReinPush"
+    ),
+    .target(
+      name: "ReinShare",
+      dependencies: [
+        .byName(name: "Tauri")
+      ],
+      path: "Sources/ReinShare"
     ),
     .testTarget(
       name: "ReinPushTests",

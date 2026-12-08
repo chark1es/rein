@@ -58,6 +58,7 @@ fn link_ios_native() {
 
         tauri_utils::build::link_apple_library("rein-secret-store", &source);
         tauri_utils::build::link_apple_library("rein-push", &source);
+        tauri_utils::build::link_apple_library("rein-share", &source);
     }
 }
 

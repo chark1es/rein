@@ -430,7 +430,9 @@
   "message": {
     "copy": "复制消息",
     "copied": "已复制",
-    "quote": "引用到输入框"
+    "quote": "引用到输入框",
+    "share": "分享回复",
+    "shareFailed": "无法打开分享面板。请改为复制回复。"
   },
   "find": {
     "label": "在线程中查找",

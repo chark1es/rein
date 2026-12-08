@@ -446,7 +446,9 @@
   "message": {
     "copy": "Copy message",
     "copied": "Copied",
-    "quote": "Quote in composer"
+    "quote": "Quote in composer",
+    "share": "Share reply",
+    "shareFailed": "Couldn’t open the share sheet. Copy the reply instead."
   },
   "find": {
     "label": "Find in thread",

@@ -1,8 +1,11 @@
-import { CheckIcon, CopyIcon, QuoteIcon } from "lucide-react";
+import { CheckIcon, CopyIcon, QuoteIcon, Share2Icon, ShareIcon } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Tip } from "@/components/ui/tooltip";
 import { citeIntoComposer } from "@/features/composer/cite";
+import { deviceAlertsPlatform } from "@/lib/platform/push";
+import { shareRoute, shareText } from "@/lib/platform/share";
+import { pushToast } from "@/lib/toast";
 
 /** How long "Copied" shows before the button returns to Copy. */
 const COPIED_MS = 1_400;
@@ -47,6 +50,46 @@ export function MessageCopyButton({ text }: { text: string }) {
         ) : (
           <CopyIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
         )}
+      </button>
+    </Tip>
+  );
+}
+
+/**
+ * Shares a turn's final reply through the system share sheet (ADR-118). Only
+ * where this device has one: the phone apps, and a browser on a touch-first
+ * device. The icon is the platform's own: iOS's box and arrow, elsewhere the
+ * three joined dots.
+ */
+export function MessageShareButton({ text, title }: { text: string; title?: string | undefined }) {
+  const { t } = useTranslation("thread");
+  const [busy, setBusy] = useState(false);
+  if (shareRoute() === null) return null;
+  const share = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      if ((await shareText(text, title)) === "failed") {
+        pushToast({ variant: "error", title: t("message.shareFailed") });
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+  const Icon =
+    deviceAlertsPlatform() === "ios" || /iPhone|iPad/.test(navigator.userAgent)
+      ? ShareIcon
+      : Share2Icon;
+  return (
+    <Tip label={t("message.share")}>
+      <button
+        type="button"
+        className="q-msg-act"
+        aria-label={t("message.share")}
+        aria-busy={busy || undefined}
+        onClick={() => void share()}
+      >
+        <Icon className="q-icon s14" strokeWidth={1.5} aria-hidden />
       </button>
     </Tip>
   );

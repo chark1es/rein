@@ -11,6 +11,7 @@
 //!   a pairing link (`rein://connect?daemon=…&token=…`, `rein://pair?…`), open
 //!   a thread, and forward the OIDC callback;
 //! - QR scanning through the barcode-scanner plugin (called by the UI);
+//! - `share_text`: the system share sheet for a reply (ADR-118);
 //! - the Android back button, mapped onto WebView history in MainActivity.
 //!
 //! The daemon itself does not run on the phone; the app connects to a daemon on
@@ -28,6 +29,8 @@ mod preview;
 tauri::ios_plugin_binding!(init_plugin_rein_secret_store);
 #[cfg(target_os = "ios")]
 tauri::ios_plugin_binding!(init_plugin_rein_push);
+#[cfg(target_os = "ios")]
+tauri::ios_plugin_binding!(init_plugin_rein_share);
 
 /// The DOM event the UI's client treats as a wake (`APP_RESUMED_EVENT` in
 /// `apps/ui/src/lib/client/client.ts`).
@@ -45,6 +48,41 @@ struct SecretStore(PluginHandle<tauri::Wry>);
 /// The phone's push bridge (ADR-051, ADR-052): FCM on Android, APNs on iOS.
 #[cfg(any(target_os = "android", target_os = "ios"))]
 struct PushBridge(PluginHandle<tauri::Wry>);
+
+/// The system share sheet (ADR-118): an `ACTION_SEND` chooser on Android and
+/// `UIActivityViewController` on iOS.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+struct ShareBridge(PluginHandle<tauri::Wry>);
+
+/// Upper bound for shared text: a long reply, not a whole transcript.
+const MAX_SHARE_TEXT: usize = 256 * 1024;
+/// Upper bound for the share sheet's title (Android shows it above the targets).
+const MAX_SHARE_TITLE: usize = 512;
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+#[derive(serde::Serialize)]
+struct ShareTextArgs<'a> {
+    text: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<&'a str>,
+}
+
+/// Checks a share request; a blank title is dropped.
+fn validate_share(text: &str, title: Option<&str>) -> Result<Option<String>, String> {
+    if text.trim().is_empty() {
+        return Err("there is nothing to share".into());
+    }
+    if text.len() > MAX_SHARE_TEXT {
+        return Err(format!("the text is larger than {MAX_SHARE_TEXT} bytes"));
+    }
+    let title = title.map(str::trim).filter(|title| !title.is_empty());
+    if let Some(title) = title
+        && title.len() > MAX_SHARE_TITLE
+    {
+        return Err(format!("the title is longer than {MAX_SHARE_TITLE} bytes"));
+    }
+    Ok(title.map(str::to_string))
+}
 
 /// The command's answer on every target; the host build reports unavailable.
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -399,6 +437,33 @@ fn push_take_pending_link(app: tauri::AppHandle) -> Result<PendingPushLink, Stri
     }
 }
 
+/// Opens the system share sheet with `text` (a reply's Markdown source).
+#[tauri::command]
+fn share_text(app: tauri::AppHandle, text: String, title: Option<String>) -> Result<(), String> {
+    let title = validate_share(&text, title.as_deref())?;
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let bridge = app.state::<ShareBridge>();
+        bridge
+            .0
+            .run_mobile_plugin::<()>(
+                "shareText",
+                ShareTextArgs {
+                    text: &text,
+                    title: title.as_deref(),
+                },
+            )
+            .map_err(|error| error.to_string())
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let _ = (app, title);
+        Err("the share sheet is only implemented on the mobile shells".into())
+    }
+}
+
 /// Returns the `rein://` URLs that launched this process, if any.
 ///
 /// Android delivers a cold-start deep link through the launching intent rather
@@ -482,6 +547,27 @@ pub fn run() {
                 })
                 .build(),
         )
+        .plugin(
+            tauri::plugin::Builder::<tauri::Wry>::new("rein-share")
+                .setup(|app, api| {
+                    #[cfg(target_os = "android")]
+                    {
+                        let handle = api.register_android_plugin("dev.spwnd.rein", "SharePlugin")?;
+                        app.manage(ShareBridge(handle));
+                    }
+                    #[cfg(target_os = "ios")]
+                    {
+                        let handle = api.register_ios_plugin(init_plugin_rein_share)?;
+                        app.manage(ShareBridge(handle));
+                    }
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    {
+                        let _ = (app, api);
+                    }
+                    Ok(())
+                })
+                .build(),
+        )
         .invoke_handler(tauri::generate_handler![
             secret_get,
             secret_set,
@@ -495,6 +581,7 @@ pub fn run() {
             push_set_live_updates,
             push_reconcile_live,
             push_take_pending_link,
+            share_text,
             deep_link_current,
             preview::preview_capabilities,
             preview::preview_prepare,
@@ -549,7 +636,26 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{PendingPushLink, PushStatusValue};
+    use super::{
+        MAX_SHARE_TEXT, MAX_SHARE_TITLE, PendingPushLink, PushStatusValue, validate_share,
+    };
+
+    #[test]
+    fn a_share_needs_words_and_drops_a_blank_title() {
+        assert!(validate_share("  \n ", None).is_err());
+        assert_eq!(validate_share("done", Some("  ")), Ok(None));
+        assert_eq!(
+            validate_share("done", Some(" Fix the login test ")),
+            Ok(Some("Fix the login test".to_string()))
+        );
+    }
+
+    #[test]
+    fn a_share_is_bounded() {
+        assert!(validate_share(&"a".repeat(MAX_SHARE_TEXT + 1), None).is_err());
+        assert!(validate_share("done", Some(&"t".repeat(MAX_SHARE_TITLE + 1))).is_err());
+        assert!(validate_share(&"a".repeat(MAX_SHARE_TEXT), None).is_ok());
+    }
 
     #[test]
     fn a_pending_push_link_serialises_as_url_or_null() {
