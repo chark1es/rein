@@ -14,6 +14,7 @@ import {
   setSecret,
 } from "@/lib/platform/secrets";
 import { forgetSavedTarget } from "@/lib/store/cache/instance";
+import { markColdStart, markFrame, markResume } from "./connectTiming";
 import { directEndpointUrl, normalizeSecureUrl } from "./endpoint";
 import { type ClientErrorSource, clientProto, clientSource, ReinRequestError } from "./errors";
 import { emitRelayPresence } from "./relayPresence";
@@ -176,7 +177,22 @@ export type SecureTransportOptions = {
    * nothing (ADR-057).
    */
   admit?: (() => Promise<boolean>) | null;
+  /**
+   * Says, once rein-connect's first machine read is in, whether the machine
+   * may still be dialed. Runs beside the first dial rather than before it,
+   * so a cold start never waits on Connect (ADR-113); a refusal closes the
+   * attempt with `relayHostDisabled`, as `admit` would have.
+   */
+  confirmAdmission?: (() => Promise<boolean>) | null;
 };
+
+/**
+ * After a resume, how long the path carrying the session has to answer
+ * before a replacement is dialed beside it (ADR-113). A healthy LAN or
+ * tailnet socket answers sooner; one that died while the app was in the
+ * background never does, and gives no close event.
+ */
+export const RESUME_REPLACEMENT_AFTER_MS = 150;
 
 /**
  * The factories whose `pairing` the decoder refused. A factory is made once
@@ -335,6 +351,17 @@ export class SecureTransport implements Transport {
   private relayConnIds: Array<string | null> = [];
   /** Per-machine resume-ticket key; the local pairing uses the default. */
   private sessionKey: string = SESSION_KEY;
+  /** Packets received per path, so a resume can tell whether a path answered. */
+  private inbound: number[] = [];
+  /** The replacement timer a resume armed (ADR-113). */
+  private resumeTimer: ReturnType<typeof setTimeout> | null = null;
+  /**
+   * A replacement dialed beside path `of` after a resume. The race ends when
+   * the engine settles it: the replacement carries the session (the old path
+   * is withdrawn) or it is ready while the old one still does (it answered
+   * first; the replacement is withdrawn), or the replacement fails.
+   */
+  private replacement: { index: number; of: number } | null = null;
 
   constructor(
     private readonly context: TransportContext,
@@ -374,8 +401,114 @@ export class SecureTransport implements Transport {
     }
   }
 
+  /**
+   * The app came back from the background (ADR-113). Like `redialNow`, and
+   * if the path carrying the session has not answered within
+   * {@link RESUME_REPLACEMENT_AFTER_MS}, a replacement socket is dialed on
+   * the same route beside it. Both belong to the one session: the engine
+   * moves it to whichever answers first, unacknowledged frames go with it
+   * and the daemon drops any copy delivered twice, and the loser is
+   * withdrawn. Nothing reaches `ReinClient`, so its outbox is never replayed.
+   */
+  resume(): void {
+    if (!this.wasm || this.notifiedClose || this.closedByUs) return;
+    markResume();
+    const active = this.activeIndex;
+    const seen = active === null ? 0 : (this.inbound[active] ?? 0);
+    this.redialNow();
+    // Before a session exists there is nothing to keep: `ReinClient` owns
+    // the first connection's retries. A race already running carries on.
+    if (active === null || !this.established || this.replacement || this.resumeTimer) return;
+    this.resumeTimer = setTimeout(() => {
+      this.resumeTimer = null;
+      this.replaceAfterResume(active, seen);
+    }, RESUME_REPLACEMENT_AFTER_MS);
+  }
+
+  /** Dials a replacement beside path `of`, unless it answered meanwhile. */
+  private replaceAfterResume(of: number, seen: number): void {
+    if (!this.wasm || this.notifiedClose || this.closedByUs || this.replacement) return;
+    // Another path took over, or this one answered: nothing to replace.
+    if (this.activeIndex !== of || (this.inbound[of] ?? 0) > seen) return;
+    const path = this.paths[of];
+    if (!path || this.retired.has(of)) return;
+    let index: number;
+    try {
+      index = this.wasm.add_path(path.kind, path.endpoint);
+    } catch {
+      return;
+    }
+    this.registerPath(index, path);
+    this.replacement = { index, of };
+    this.dial(index);
+  }
+
+  /**
+   * Settles a resume race from the engine's status, by position: the
+   * replacement shares its route's kind and endpoint, so the candidates are
+   * matched to live paths in order. Deferred: this runs inside a wasm
+   * callback, and withdrawing a path calls back into wasm.
+   */
+  private settleReplacement(states: ReadonlyArray<string>): void {
+    const race = this.replacement;
+    if (!race) return;
+    // A machine-list refresh withdrew the route: there is no race left.
+    if (this.retired.has(race.index) || this.retired.has(race.of)) {
+      this.replacement = null;
+      return;
+    }
+    const live = this.livePaths();
+    // Positions only name paths when the status lists one candidate per
+    // live path; anything else is mid-change, and the next status settles it.
+    if (states.length !== live.length) return;
+    const stateOf = (index: number) => states[live.indexOf(index)];
+    const replacement = stateOf(race.index);
+    const old = stateOf(race.of);
+    let loser: number | null = null;
+    const gone = (state: string | undefined) => state === "failed" || state === "disabled";
+    const elsewhere = live.some(
+      (index, position) =>
+        index !== race.index && index !== race.of && states[position] === "active",
+    );
+    // The replacement carries the session, or the old path died beside a
+    // ready replacement: the old path goes.
+    if (replacement === "active" || (replacement === "ready" && gone(old))) loser = race.of;
+    // The old path answered first (the engine would have moved a session
+    // still waiting on it), the replacement could not connect, or another
+    // path took the session: the replacement was only needed beside `of`.
+    else if ((replacement === "ready" && old === "active") || gone(replacement) || elsewhere) {
+      loser = race.index;
+    }
+    if (loser === null) return;
+    this.replacement = null;
+    const withdraw = loser;
+    queueMicrotask(() => this.withdrawPath(withdraw));
+  }
+
+  /** Stops using path `index` for good: its socket closes, the engine forgets it. */
+  private withdrawPath(index: number): void {
+    if (!this.wasm || this.notifiedClose || this.closedByUs || this.retired.has(index)) return;
+    this.retired.add(index);
+    this.retireSocket(index);
+    this.closedPaths.delete(index);
+    this.pathFailures[index] = null;
+    if (this.lastActiveIndex === index) this.lastActiveIndex = this.activeIndex;
+    try {
+      this.wasm.remove_path(index, nowMs());
+    } catch {
+      // The engine may already be closed.
+    }
+  }
+
+  private clearResumeRace(): void {
+    if (this.resumeTimer !== null) clearTimeout(this.resumeTimer);
+    this.resumeTimer = null;
+    this.replacement = null;
+  }
+
   close(): void {
     this.closedByUs = true;
+    this.clearResumeRace();
     this.stopTimer();
     try {
       this.wasm?.close(nowMs());
@@ -396,6 +529,7 @@ export class SecureTransport implements Transport {
     if (!handlers) return;
 
     try {
+      markColdStart();
       await loadTransportWasm();
       if (this.closedByUs) return;
 
@@ -408,13 +542,16 @@ export class SecureTransport implements Transport {
           });
           return;
         }
+        // Connect's first answer arrives while the paths are dialed.
+        this.confirmInBackground();
       }
 
       const resolved = await this.resolveConfig();
       // A wake may have replaced this transport while its config was being
-      // resolved. A cancelled attempt must not create wasm state, sockets or
-      // timers behind the replacement's back.
-      if (this.closedByUs) return;
+      // resolved, or Connect's answer closed it (`confirmInBackground`). A
+      // cancelled attempt must not create wasm state, sockets or timers
+      // behind the replacement's back.
+      if (this.closedByUs || this.notifiedClose) return;
       if (!resolved) {
         if (this.options.remote) {
           this.finishClose(1011, "No route to this machine is available.", false, {
@@ -476,6 +613,25 @@ export class SecureTransport implements Transport {
   }
 
   private pinned: PairingPin | null = null;
+
+  /**
+   * Waits for Connect's verdict beside the dial: a machine switched off on
+   * another device while this one was closed is left as soon as that is
+   * known, the same clean close a refused `admit` gives (ADR-057, ADR-113).
+   */
+  private confirmInBackground(): void {
+    const confirm = this.options.confirmAdmission;
+    if (!confirm) return;
+    void confirm().then(
+      (admitted) => {
+        if (admitted || this.closedByUs || this.notifiedClose) return;
+        this.finishClose(4403, "This machine is switched off.", true, {
+          kind: "relayHostDisabled",
+        });
+      },
+      () => undefined,
+    );
+  }
 
   private async resolveConfig(): Promise<ResolvedConfig | null> {
     if (this.options.remote) {
@@ -610,6 +766,7 @@ export class SecureTransport implements Transport {
     this.outbound = this.paths.map(() => []);
     this.relayConnIds = this.paths.map(() => null);
     this.pathFailures = this.paths.map(() => null);
+    this.inbound = this.paths.map(() => 0);
     for (let index = 0; index < this.paths.length; index += 1) this.dial(index);
   }
 
@@ -903,14 +1060,20 @@ export class SecureTransport implements Transport {
       } catch {
         continue;
       }
-      this.paths[index] = { ...candidate };
-      this.sockets[index] = null;
-      this.socketIds[index] = 0;
-      this.outbound[index] = [];
-      this.relayConnIds[index] = null;
-      this.pathFailures[index] = null;
+      this.registerPath(index, candidate);
       this.dial(index);
     }
+  }
+
+  /** Sets up the per-path state of a path the engine just added. */
+  private registerPath(index: number, path: PathConfig): void {
+    this.paths[index] = { ...path };
+    this.sockets[index] = null;
+    this.socketIds[index] = 0;
+    this.outbound[index] = [];
+    this.relayConnIds[index] = null;
+    this.pathFailures[index] = null;
+    this.inbound[index] = 0;
   }
 
   private clearOpenTimer(id: number): void {
@@ -1095,6 +1258,7 @@ export class SecureTransport implements Transport {
   }
 
   private receive(index: number, data: ArrayBuffer): void {
+    this.inbound[index] = (this.inbound[index] ?? 0) + 1;
     try {
       this.wasm?.receive(index, new Uint8Array(data), nowMs());
     } catch (error) {
@@ -1119,6 +1283,7 @@ export class SecureTransport implements Transport {
   private onFrame(value: string | Uint8Array): void {
     const handlers = this.handlers;
     if (!handlers) return;
+    markFrame();
     if (typeof value === "string") {
       // Never re-enter wasm from inside a wasm callback: `performHello` sends
       // synchronously, and a recursive borrow of the wasm object panics.
@@ -1145,8 +1310,9 @@ export class SecureTransport implements Transport {
       return;
     }
     this.lastStatus = status;
-    this.activeIndex = status.active ? this.indexOf(status.active) : null;
+    this.activeIndex = status.active ? this.activeFrom(status) : null;
     if (this.activeIndex !== null) this.lastActiveIndex = this.activeIndex;
+    this.settleReplacement((status.candidates ?? []).map((candidate) => candidate.state));
     const handlers = this.handlers;
     queueMicrotask(() => {
       if (!this.notifiedClose) handlers?.onTransportStatus?.(status);
@@ -1163,6 +1329,22 @@ export class SecureTransport implements Transport {
       const { reason, error } = noSecurePathClose(status.detail);
       this.finishClose(1011, reason, false, this.closeFailure() ?? error);
     });
+  }
+
+  /**
+   * The live path carrying the session. The engine lists one candidate per
+   * live path, in the order they were added, so position names it even when
+   * a resume's replacement shares its route; a status that does not line up
+   * falls back to matching kind and endpoint.
+   */
+  private activeFrom(status: TransportStatus): number | null {
+    const live = this.livePaths();
+    const candidates = status.candidates ?? [];
+    if (candidates.length === live.length) {
+      const position = candidates.findIndex((candidate) => candidate.state === "active");
+      if (position >= 0) return live[position] ?? null;
+    }
+    return status.active ? this.indexOf(status.active) : null;
   }
 
   /** The live path a status entry names. */
@@ -1229,6 +1411,7 @@ export class SecureTransport implements Transport {
     if (this.closedByUs || this.notifiedClose) return;
     this.restartedFresh = true;
     this.freshSession = true;
+    this.clearResumeRace();
     this.stopTimer();
     this.dropSockets();
     try {
@@ -1259,6 +1442,7 @@ export class SecureTransport implements Transport {
   ): void {
     if (this.notifiedClose || this.closedByUs) return;
     this.notifiedClose = true;
+    this.clearResumeRace();
     this.stopTimer();
 
     // A failed resume must not poison every later attempt: drop the ticket so

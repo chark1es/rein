@@ -1252,3 +1252,103 @@ fn an_older_daemon_refusing_the_only_path_before_welcome_ends_the_attempt_as_exp
         "otherwise every later attempt presents the same stale ticket"
     );
 }
+
+/// A wake on a session whose only path may have died while the device slept,
+/// then a replacement socket opened on the same route `replace_after` ms
+/// later (ADR-113). `old_rtt` is how long the old socket takes to answer, or
+/// `None` when it died silently. A frame is sent just before the wake, so it
+/// is in flight on the old socket when the race starts. Returns the harness,
+/// the old path, the replacement, and the virtual ms from the wake until the
+/// session first had a path that answered.
+fn race_after_wake(old_rtt: Option<u64>, replace_after: u64) -> (Harness, PathId, PathId, u64) {
+    let (mut harness, old) = single_path_harness(TransportPathKind::Direct);
+    harness.advance(harness.now + 300);
+    match old_rtt {
+        Some(rtt) => {
+            harness.delays.insert(old, rtt);
+        }
+        None => {
+            harness.down.insert(old);
+        }
+    }
+    harness.send("in-flight");
+    let woke = harness.now;
+    let effects = harness.engine.redial_now(woke);
+    harness.apply(effects, woke);
+    harness.advance(woke + replace_after);
+    let replacement = harness.engine.add_path(PathSpec {
+        kind: TransportPathKind::Direct,
+        endpoint: "path-0".into(),
+    });
+    harness.delays.insert(replacement, 5);
+    let effects = harness
+        .engine
+        .on_path_open(replacement, harness.now)
+        .expect("open replacement");
+    harness.apply(effects, harness.now);
+    let answered = |h: &Harness| {
+        h.engine.active_path() == Some(replacement)
+            || (h.engine.active_path() == Some(old) && h.peer_texts() == vec!["in-flight"])
+    };
+    let mut waited = harness.now - woke;
+    while !answered(&harness) {
+        assert!(waited <= 5_000, "no path answered within 5 s of the wake");
+        harness.tick(harness.now + 5);
+        waited = harness.now - woke;
+    }
+    (harness, old, replacement, waited)
+}
+
+#[test]
+fn a_replacement_beside_a_silently_dead_socket_takes_over_once_it_answers() {
+    let (mut harness, old, replacement, waited) = race_after_wake(None, 150);
+    assert_eq!(harness.active(), replacement);
+    assert!(
+        waited < 250,
+        "the replacement took over {waited} ms after the wake, not at the wake deadline"
+    );
+    // The frame the dead socket swallowed arrives once, over the replacement.
+    harness.advance(harness.now + 200);
+    assert_eq!(harness.peer_texts(), vec!["in-flight"]);
+    // The old socket still owes its wake probe and fails when that runs out.
+    harness.advance(harness.now + 1_500);
+    assert_ne!(
+        harness.engine.path_state(old),
+        Some(TransportPathState::Active)
+    );
+    assert_eq!(harness.active(), replacement);
+    assert_eq!(harness.peer_texts(), vec!["in-flight"]);
+}
+
+#[test]
+fn an_old_socket_answering_before_the_replacement_keeps_the_session() {
+    // The old socket answers 140 ms after the wake; the replacement is only
+    // ready at about 160 ms, so the old one stays.
+    let (mut harness, old, replacement, waited) = race_after_wake(Some(140), 150);
+    assert_eq!(harness.active(), old);
+    assert!(waited <= 160, "took {waited} ms");
+    // The replacement joins as a standby; the old socket answered first, so
+    // it carries on (the caller then withdraws the replacement).
+    harness.advance(harness.now + 30);
+    assert_eq!(harness.active(), old);
+    assert_eq!(
+        harness.engine.path_state(replacement),
+        Some(TransportPathState::Ready)
+    );
+    let effects = harness.engine.remove_path(replacement, harness.now);
+    harness.apply(effects, harness.now);
+    harness.advance(harness.now + 2_000);
+    assert_eq!(harness.active(), old);
+    assert_eq!(harness.peer_texts(), vec!["in-flight"]);
+}
+
+#[test]
+fn a_replacement_ready_before_a_slow_old_socket_answers_wins() {
+    // The old socket would answer at 200 ms; the replacement is ready first.
+    let (mut harness, _old, replacement, waited) = race_after_wake(Some(200), 150);
+    assert_eq!(harness.active(), replacement);
+    assert!(waited < 200, "took {waited} ms");
+    // The old socket's late copy of the frame is not delivered twice.
+    harness.advance(harness.now + 1_000);
+    assert_eq!(harness.peer_texts(), vec!["in-flight"]);
+}

@@ -1336,6 +1336,15 @@ impl TransportEngine {
             self.switch_to(best, now_ms, effects, "active path is gone");
             return;
         }
+        if let Some(answered) = self.wake_answer(active, &ordered) {
+            // The active path has not answered its wake probe and another
+            // path of the same or a better kind has: whichever answers first
+            // carries the session (ADR-113). Unacknowledged frames move with
+            // it, and the daemon drops any copy the old socket delivers late.
+            self.better_candidate = None;
+            self.switch_to(answered, now_ms, effects, "answered first after a wake");
+            return;
+        }
         if best == active {
             self.better_candidate = None;
             return;
@@ -1393,6 +1402,26 @@ impl TransportEngine {
         }
         self.flush(now_ms, true, effects);
         self.maybe_emit_status(effects, true, Some(reason), true);
+    }
+
+    /// While `active` still owes an answer to a wake probe, the best ready
+    /// path that does not: one that answered its own probe, or one that
+    /// joined the session after the wake (a replacement socket the caller
+    /// opened beside a socket that may have died while the device slept).
+    /// Only a path of the same or a better kind qualifies, so a relay standby
+    /// that answers a moment sooner never takes a LAN session.
+    fn wake_answer(&self, active: PathId, ordered: &[PathId]) -> Option<PathId> {
+        let current = self.paths.get(&active)?;
+        current.wake_deadline?;
+        let rank = current.spec.kind.rank();
+        ordered.iter().copied().find(|candidate| {
+            *candidate != active
+                && self.paths.get(candidate).is_some_and(|runtime| {
+                    runtime.wake_deadline.is_none()
+                        && runtime.confirmed
+                        && runtime.spec.kind.rank() <= rank
+                })
+        })
     }
 
     fn is_better(&self, candidate: PathId, active: PathId) -> bool {

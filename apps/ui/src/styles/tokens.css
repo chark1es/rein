@@ -74,7 +74,9 @@
   --duration-micro-exit: 80ms;
   --duration-popup-exit: 120ms;
   --duration-modal-exit: 160ms;
-  --ease-enter: cubic-bezier(0.2, 0, 0, 1);
+  /* A fast start that settles: most of the move lands in the first third,
+     so an opening surface is readable at once (DESIGN.md, Motion). */
+  --ease-enter: cubic-bezier(0.22, 1, 0.36, 1);
   --ease-exit: cubic-bezier(0.4, 0, 1, 1);
 
   /*

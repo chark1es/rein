@@ -366,6 +366,11 @@ export function ThreadHeader({
         <ThreadForkLine summary={summary} />
       </div>
 
+      {/* Before the state, not among the actions: the badge arrives with the
+          forge's answer, a moment after the header, and from here it takes
+          its room from the title instead of shoving the state sideways. */}
+      <ThreadPullRequestBadge threadId={summary.thread_id} />
+
       <CollapsedLabelTip label={stateLabel}>
         <div className={cn("q-th-state", summary.needs_attention && "q-accent")}>
           <AgentGlyph glyph={glyph} size={14} />
@@ -374,7 +379,6 @@ export function ThreadHeader({
       </CollapsedLabelTip>
 
       <div className="q-th-actions">
-        <ThreadPullRequestBadge threadId={summary.thread_id} />
         {gitActions(true)}
         {working && !stale && !unreachable && (!isWaiting(summary) || canStopWaiting(summary)) ? (
           <CollapsedLabelTip label={t("header.stop")}>

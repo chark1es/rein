@@ -105,9 +105,11 @@
   right: 10px;
   border-top: 1px solid var(--line);
 }
-.q-mem-list > li:hover + li .q-mem-row::before,
-.q-mem-list > li + li:hover .q-mem-row::before {
-  border-top-color: transparent;
+@media (hover: hover) {
+  .q-mem-list > li:hover + li .q-mem-row::before,
+  .q-mem-list > li + li:hover .q-mem-row::before {
+    border-top-color: transparent;
+  }
 }
 .q-mem-row {
   position: relative;
@@ -125,8 +127,15 @@
   cursor: default;
   transition: background-color var(--duration-micro) var(--ease-enter);
 }
-.q-mem-row:hover {
-  background: var(--hover);
+@media (hover: hover) {
+  .q-mem-row:hover {
+    background: var(--hover);
+  }
+}
+@media (hover: none) {
+  .q-mem-row:active {
+    background: var(--hover);
+  }
 }
 .q-mem-row:focus-visible {
   outline: 2px solid var(--focus);
@@ -502,10 +511,15 @@
   cursor: default;
   flex: none;
 }
-.q-mem-ind:hover,
 .q-mem-ind[data-popup-open] {
   background: var(--hover);
   color: var(--fg);
+}
+@media (hover: hover) {
+  .q-mem-ind:hover {
+    background: var(--hover);
+    color: var(--fg);
+  }
 }
 .q-mem-ind:focus-visible {
   outline: 2px solid var(--focus);
@@ -577,9 +591,11 @@
   white-space: nowrap;
   cursor: default;
 }
-.q-mem-panel button.it:hover {
-  text-decoration: underline;
-  text-underline-offset: 2px;
+@media (hover: hover) {
+  .q-mem-panel button.it:hover {
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
 }
 .q-mem-panel button.it:focus-visible {
   outline: 2px solid var(--focus);
