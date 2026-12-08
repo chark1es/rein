@@ -28,8 +28,8 @@ pub fn download_verified(
     expected_size: u64,
     expected_sha256: &str,
 ) -> Result<(), String> {
-    let mut file = fs::File::create(dest)
-        .map_err(|error| format!("create {}: {error}", dest.display()))?;
+    let mut file =
+        fs::File::create(dest).map_err(|error| format!("create {}: {error}", dest.display()))?;
     let mut hasher = Sha256::new();
     let mut total: u64 = 0;
     let mut buffer = vec![0u8; 64 * 1024];
@@ -66,10 +66,12 @@ pub fn download_verified(
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
-    bytes.iter().fold(String::with_capacity(bytes.len() * 2), |mut out, byte| {
-        let _ = write!(out, "{byte:02x}");
-        out
-    })
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut out, byte| {
+            let _ = write!(out, "{byte:02x}");
+            out
+        })
 }
 
 /// Unpacks `archive` (gzip'd tar) into `scratch`, checks it, then renames it
@@ -203,8 +205,8 @@ fn safe_relative_path(raw: &[u8]) -> Result<Option<PathBuf>, String> {
 /// hashes or nonces Tauri computes for the built-in bundle at compile time.
 fn check_bundle(root: &Path) -> Result<(), String> {
     let index = root.join("index.html");
-    let meta = fs::symlink_metadata(&index)
-        .map_err(|_| "the bundle has no index.html".to_string())?;
+    let meta =
+        fs::symlink_metadata(&index).map_err(|_| "the bundle has no index.html".to_string())?;
     if !meta.is_file() {
         return Err("the bundle's index.html is not a file".into());
     }
@@ -315,8 +317,7 @@ pub(crate) mod tests {
         ));
         for item in items {
             let mut header = tar::Header::new_gnu();
-            let (name, kind, data, link): (&str, tar::EntryType, &[u8], Option<&str>) = match item
-            {
+            let (name, kind, data, link): (&str, tar::EntryType, &[u8], Option<&str>) = match item {
                 Item::File(name, data) => (name, tar::EntryType::Regular, data, None),
                 Item::Dir(name) => (name, tar::EntryType::Directory, b"", None),
                 Item::Symlink(name, to) => (name, tar::EntryType::Symlink, b"", Some(to)),
@@ -381,27 +382,57 @@ pub(crate) mod tests {
     #[test]
     fn unsafe_entries_are_refused_and_leave_nothing_behind() {
         let cases: Vec<(&str, Vec<Item<'_>>)> = vec![
-            ("parent", vec![Item::File("index.html", INDEX), Item::File("../evil", b"x")]),
+            (
+                "parent",
+                vec![Item::File("index.html", INDEX), Item::File("../evil", b"x")],
+            ),
             (
                 "nested parent",
-                vec![Item::File("index.html", INDEX), Item::File("a/../../evil", b"x")],
+                vec![
+                    Item::File("index.html", INDEX),
+                    Item::File("a/../../evil", b"x"),
+                ],
             ),
-            ("absolute", vec![Item::File("index.html", INDEX), Item::File("/etc/evil", b"x")]),
+            (
+                "absolute",
+                vec![
+                    Item::File("index.html", INDEX),
+                    Item::File("/etc/evil", b"x"),
+                ],
+            ),
             (
                 "symlink",
-                vec![Item::File("index.html", INDEX), Item::Symlink("assets", "/etc")],
+                vec![
+                    Item::File("index.html", INDEX),
+                    Item::Symlink("assets", "/etc"),
+                ],
             ),
             (
                 "hard link",
-                vec![Item::File("index.html", INDEX), Item::HardLink("b", "index.html")],
+                vec![
+                    Item::File("index.html", INDEX),
+                    Item::HardLink("b", "index.html"),
+                ],
             ),
-            ("device", vec![Item::File("index.html", INDEX), Item::Device("dev")]),
-            ("backslash", vec![Item::File("index.html", INDEX), Item::File("a\\..\\b", b"x")]),
+            (
+                "device",
+                vec![Item::File("index.html", INDEX), Item::Device("dev")],
+            ),
+            (
+                "backslash",
+                vec![
+                    Item::File("index.html", INDEX),
+                    Item::File("a\\..\\b", b"x"),
+                ],
+            ),
         ];
         for (why, items) in cases {
             let (result, dir) = unpack(&items);
             assert!(result.is_err(), "{why} was accepted");
-            assert!(!dir.join("bundles").join("1-a").exists(), "{why} left a bundle");
+            assert!(
+                !dir.join("bundles").join("1-a").exists(),
+                "{why} left a bundle"
+            );
             assert!(!dir.join("tmp").join("x").exists(), "{why} left scratch");
             assert!(!dir.join("evil").exists(), "{why} escaped");
             fs::remove_dir_all(dir).ok();
@@ -427,9 +458,15 @@ pub(crate) mod tests {
 
     #[test]
     fn the_inline_check_matches_what_vite_writes() {
-        assert_eq!(needs_csp_hashes(std::str::from_utf8(INDEX).expect("utf8")), None);
+        assert_eq!(
+            needs_csp_hashes(std::str::from_utf8(INDEX).expect("utf8")),
+            None
+        );
         // The UI's own source page: external scripts only.
-        assert_eq!(needs_csp_hashes(include_str!("../../../../ui/index.html")), None);
+        assert_eq!(
+            needs_csp_hashes(include_str!("../../../../ui/index.html")),
+            None
+        );
         assert!(needs_csp_hashes("<script>1</script>").is_some());
         assert!(needs_csp_hashes("<SCRIPT type=module>x</SCRIPT>").is_some());
         assert!(needs_csp_hashes("<script src=a.js>x</script>").is_some());
@@ -450,8 +487,8 @@ pub(crate) mod tests {
         let error = download_verified(&data[..], &dest, data.len() as u64 - 1, &sha)
             .expect_err("larger than the manifest");
         assert!(error.contains("larger"), "{error}");
-        let error = download_verified(&data[..], &dest, data.len() as u64 + 1, &sha)
-            .expect_err("short");
+        let error =
+            download_verified(&data[..], &dest, data.len() as u64 + 1, &sha).expect_err("short");
         assert!(error.contains("bytes"), "{error}");
         let error = download_verified(&data[..], &dest, data.len() as u64, &"0".repeat(64))
             .expect_err("hash");

@@ -148,7 +148,10 @@ impl std::fmt::Display for Rejection {
             Self::BadSignature(detail) => write!(f, "the update signature is invalid: {detail}"),
             Self::Malformed(detail) => write!(f, "the update manifest is malformed: {detail}"),
             Self::UnsupportedSchema(schema) => {
-                write!(f, "the update manifest uses schema {schema}, which this app cannot read")
+                write!(
+                    f,
+                    "the update manifest uses schema {schema}, which this app cannot read"
+                )
             }
             Self::WrongFingerprint => write!(f, "the update was built for a different app build"),
             Self::NotNewer => write!(f, "no newer interface is published"),
@@ -194,7 +197,10 @@ pub fn verify(
         return Err(Rejection::WrongFingerprint);
     }
     let Some(bundle) = BundleRef::parse(&parsed.id) else {
-        return Err(Rejection::Malformed(format!("bad bundle id {:?}", parsed.id)));
+        return Err(Rejection::Malformed(format!(
+            "bad bundle id {:?}",
+            parsed.id
+        )));
     };
     if bundle.created_at != parsed.created_at {
         return Err(Rejection::Malformed(
@@ -202,7 +208,9 @@ pub fn verify(
         ));
     }
     if !is_sha256_hex(&parsed.archive_sha256) {
-        return Err(Rejection::Malformed("archiveSha256 is not a SHA-256".into()));
+        return Err(Rejection::Malformed(
+            "archiveSha256 is not a SHA-256".into(),
+        ));
     }
     if parsed.archive_size == 0 || parsed.archive_size > MAX_ARCHIVE_BYTES {
         return Err(Rejection::Malformed(format!(
@@ -210,7 +218,7 @@ pub fn verify(
             parsed.archive_size
         )));
     }
-    if expect.blocked.iter().any(|id| *id == parsed.id) {
+    if expect.blocked.contains(&parsed.id) {
         return Err(Rejection::Blocked);
     }
     if !bundle.is_newer_than(expect.newest) {
@@ -275,7 +283,9 @@ pub(crate) mod tests {
         "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     pub(crate) fn manifest(id: &str, archive_sha256: &str, size: u64) -> Manifest {
-        let created_at = id.split_once('-').map_or(0, |(c, _)| c.parse().unwrap_or(0));
+        let created_at = id
+            .split_once('-')
+            .map_or(0, |(c, _)| c.parse().unwrap_or(0));
         Manifest {
             schema: SCHEMA,
             id: id.to_owned(),
@@ -313,12 +323,22 @@ pub(crate) mod tests {
         let wanted = manifest("1800000000-bbbbbbbbbbbb", &"c".repeat(64), 1024);
         let (bytes, signature) = signed(&key, &wanted);
         let newest = embedded();
-        let got = verify(&bytes, &signature, &key.public_tauri(), &expect(&newest, &[]))
-            .expect("a valid manifest");
+        let got = verify(
+            &bytes,
+            &signature,
+            &key.public_tauri(),
+            &expect(&newest, &[]),
+        )
+        .expect("a valid manifest");
         assert_eq!(got, wanted);
         // The bare minisign text forms work too.
-        let got = verify(&bytes, &key.sign_text(&bytes), &key.public_text(), &expect(&newest, &[]))
-            .expect("minisign text forms");
+        let got = verify(
+            &bytes,
+            &key.sign_text(&bytes),
+            &key.public_text(),
+            &expect(&newest, &[]),
+        )
+        .expect("minisign text forms");
         assert_eq!(got.id, wanted.id);
     }
 
@@ -326,33 +346,51 @@ pub(crate) mod tests {
     fn another_key_is_refused() {
         let key = TestKey::generate();
         let other = TestKey::generate();
-        let (bytes, signature) =
-            signed(&key, &manifest("1800000000-bbbbbbbbbbbb", &"c".repeat(64), 1));
+        let (bytes, signature) = signed(
+            &key,
+            &manifest("1800000000-bbbbbbbbbbbb", &"c".repeat(64), 1),
+        );
         let newest = embedded();
-        let error = verify(&bytes, &signature, &other.public_tauri(), &expect(&newest, &[]))
-            .expect_err("wrong key");
+        let error = verify(
+            &bytes,
+            &signature,
+            &other.public_tauri(),
+            &expect(&newest, &[]),
+        )
+        .expect_err("wrong key");
         assert!(matches!(error, Rejection::BadSignature(_)), "{error:?}");
     }
 
     #[test]
     fn a_changed_byte_is_refused() {
         let key = TestKey::generate();
-        let (mut bytes, signature) =
-            signed(&key, &manifest("1800000000-bbbbbbbbbbbb", &"c".repeat(64), 1));
+        let (mut bytes, signature) = signed(
+            &key,
+            &manifest("1800000000-bbbbbbbbbbbb", &"c".repeat(64), 1),
+        );
         // Bump the size without re-signing.
         let text = String::from_utf8(bytes.clone()).expect("utf8");
-        bytes = text.replace("\"archiveSize\": 1", "\"archiveSize\": 2").into_bytes();
+        bytes = text
+            .replace("\"archiveSize\": 1", "\"archiveSize\": 2")
+            .into_bytes();
         let newest = embedded();
-        let error = verify(&bytes, &signature, &key.public_tauri(), &expect(&newest, &[]))
-            .expect_err("tampered");
+        let error = verify(
+            &bytes,
+            &signature,
+            &key.public_tauri(),
+            &expect(&newest, &[]),
+        )
+        .expect_err("tampered");
         assert!(matches!(error, Rejection::BadSignature(_)), "{error:?}");
     }
 
     #[test]
     fn a_missing_key_disables_verification() {
         let key = TestKey::generate();
-        let (bytes, signature) =
-            signed(&key, &manifest("1800000000-bbbbbbbbbbbb", &"c".repeat(64), 1));
+        let (bytes, signature) = signed(
+            &key,
+            &manifest("1800000000-bbbbbbbbbbbb", &"c".repeat(64), 1),
+        );
         let newest = embedded();
         for public in ["", crate::ota::runtime::PLACEHOLDER_PUBKEY] {
             let error =
@@ -369,7 +407,12 @@ pub(crate) mod tests {
         let (bytes, signature) = signed(&key, &other);
         let newest = embedded();
         assert_eq!(
-            verify(&bytes, &signature, &key.public_tauri(), &expect(&newest, &[])),
+            verify(
+                &bytes,
+                &signature,
+                &key.public_tauri(),
+                &expect(&newest, &[])
+            ),
             Err(Rejection::WrongFingerprint)
         );
     }
@@ -381,7 +424,12 @@ pub(crate) mod tests {
         for id in ["1800000000-bbbbbbbbbbbb", "1700000000-cccccccccccc"] {
             let (bytes, signature) = signed(&key, &manifest(id, &"c".repeat(64), 1));
             assert_eq!(
-                verify(&bytes, &signature, &key.public_tauri(), &expect(&newest, &[])),
+                verify(
+                    &bytes,
+                    &signature,
+                    &key.public_tauri(),
+                    &expect(&newest, &[])
+                ),
                 Err(Rejection::NotNewer),
                 "{id}"
             );
@@ -396,7 +444,12 @@ pub(crate) mod tests {
         let newest = embedded();
         let blocked = vec![id.to_owned()];
         assert_eq!(
-            verify(&bytes, &signature, &key.public_tauri(), &expect(&newest, &blocked)),
+            verify(
+                &bytes,
+                &signature,
+                &key.public_tauri(),
+                &expect(&newest, &blocked)
+            ),
             Err(Rejection::Blocked)
         );
     }
@@ -406,12 +459,18 @@ pub(crate) mod tests {
         let key = TestKey::generate();
         let newest = embedded();
         let cases: Vec<(Manifest, &str)> = vec![
-            (manifest("1800000000-b", &"c".repeat(64), 0), "empty archive"),
+            (
+                manifest("1800000000-b", &"c".repeat(64), 0),
+                "empty archive",
+            ),
             (
                 manifest("1800000000-b", &"c".repeat(64), MAX_ARCHIVE_BYTES + 1),
                 "over the cap",
             ),
-            (manifest("1800000000-b", &"C".repeat(64), 1), "upper-case hash"),
+            (
+                manifest("1800000000-b", &"C".repeat(64), 1),
+                "upper-case hash",
+            ),
             (manifest("1800000000-b", "abc", 1), "short hash"),
             (manifest("1800000000-../x", &"c".repeat(64), 1), "path id"),
             (
@@ -424,15 +483,25 @@ pub(crate) mod tests {
         ];
         for (candidate, why) in cases {
             let (bytes, signature) = signed(&key, &candidate);
-            let error = verify(&bytes, &signature, &key.public_tauri(), &expect(&newest, &[]))
-                .expect_err(why);
+            let error = verify(
+                &bytes,
+                &signature,
+                &key.public_tauri(),
+                &expect(&newest, &[]),
+            )
+            .expect_err(why);
             assert!(matches!(error, Rejection::Malformed(_)), "{why}: {error:?}");
         }
         let mut future = manifest("1800000000-b", &"c".repeat(64), 1);
         future.schema = 2;
         let (bytes, signature) = signed(&key, &future);
         assert_eq!(
-            verify(&bytes, &signature, &key.public_tauri(), &expect(&newest, &[])),
+            verify(
+                &bytes,
+                &signature,
+                &key.public_tauri(),
+                &expect(&newest, &[])
+            ),
             Err(Rejection::UnsupportedSchema(2))
         );
     }
@@ -445,7 +514,9 @@ pub(crate) mod tests {
         assert!(b.is_newer_than(&a));
         assert!(c.is_newer_than(&b));
         assert!(!b.is_newer_than(&b));
-        for bad in ["", "-x", "17-", "abc-def", "17/x", "17-a/b", "17-a\\b", ".."] {
+        for bad in [
+            "", "-x", "17-", "abc-def", "17/x", "17-a/b", "17-a\\b", "..",
+        ] {
             assert!(BundleRef::parse(bad).is_none(), "{bad:?}");
         }
     }

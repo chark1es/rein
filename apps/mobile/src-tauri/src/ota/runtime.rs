@@ -10,10 +10,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
+use super::archive;
 use super::fetch::{self, Fetch};
 use super::manifest::{self, BundleRef, Rejection};
 use super::state::{self, Bundle, OtaState, Source};
-use super::archive;
 
 /// The value a build without a key carries in Tauri configs; never a key.
 pub(crate) const PLACEHOLDER_PUBKEY: &str = "__REIN_UPDATER_PUBKEY__";
@@ -242,7 +242,9 @@ impl Ota {
     }
 
     fn lock_state(&self) -> std::sync::MutexGuard<'_, OtaState> {
-        self.state.lock().unwrap_or_else(|poison| poison.into_inner())
+        self.state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
     }
 
     pub(crate) fn note_error(&self, error: String) {
@@ -337,10 +339,7 @@ impl Ota {
             persist(dirs, &state)?;
             return Err("no interface update is ready".into());
         }
-        let source = state
-            .active
-            .clone()
-            .map_or(Source::Embedded, Source::Ota);
+        let source = state.active.clone().map_or(Source::Embedded, Source::Ota);
         self.set_serving(dirs, source);
         persist(dirs, &state)
     }
@@ -564,7 +563,10 @@ mod tests {
     }
 
     fn published(key: &TestKey, id: &str, index: &[u8]) -> Files {
-        let archive = tar_gz(&[Item::File("index.html", index), Item::File("assets/a.js", b"1")]);
+        let archive = tar_gz(&[
+            Item::File("index.html", index),
+            Item::File("assets/a.js", b"1"),
+        ]);
         let sha = archive::hex(&Sha256::digest(&archive));
         let manifest = manifest(id, &sha, archive.len() as u64);
         let bytes = serde_json::to_vec_pretty(&manifest).expect("json");
@@ -573,7 +575,10 @@ mod tests {
             &FINGERPRINT[..TAG_FINGERPRINT_LEN]
         );
         Files(HashMap::from([
-            (format!("{base}/manifest.json.sig"), key.sign_tauri(&bytes).into_bytes()),
+            (
+                format!("{base}/manifest.json.sig"),
+                key.sign_tauri(&bytes).into_bytes(),
+            ),
             (format!("{base}/manifest.json"), bytes),
             (format!("{base}/bundle.tar.gz"), archive),
         ]))
@@ -592,7 +597,11 @@ mod tests {
         assert_eq!(ota.status().source, "embedded");
         assert!(!ota.status().enabled);
         for (fingerprint, key, id) in [
-            (Some(FINGERPRINT), Some(PLACEHOLDER_PUBKEY), Some(EMBEDDED_ID)),
+            (
+                Some(FINGERPRINT),
+                Some(PLACEHOLDER_PUBKEY),
+                Some(EMBEDDED_ID),
+            ),
             (Some("short"), Some("x"), Some(EMBEDDED_ID)),
             (Some(FINGERPRINT), Some("not a key"), Some(EMBEDDED_ID)),
         ] {
@@ -635,20 +644,32 @@ mod tests {
 
         // A confirmed bundle survives restarts.
         let third = restart(&dir);
-        assert_eq!(third.status().active_id.as_deref(), Some("1800000000-bbbbbbbbbbbb"));
+        assert_eq!(
+            third.status().active_id.as_deref(),
+            Some("1800000000-bbbbbbbbbbbb")
+        );
 
         // A newer bundle that never confirms is rolled back to the confirmed one.
         let newer = published(&key, "1900000000-cccccccccccc", PAGE);
         assert_eq!(third.check(&newer, false), Outcome::Staged);
         let fourth = restart(&dir);
-        assert_eq!(fourth.status().active_id.as_deref(), Some("1900000000-cccccccccccc"));
+        assert_eq!(
+            fourth.status().active_id.as_deref(),
+            Some("1900000000-cccccccccccc")
+        );
         // ... the app dies before drawing; the next start rolls back.
         let fifth = restart(&dir);
-        assert_eq!(fifth.status().active_id.as_deref(), Some("1800000000-bbbbbbbbbbbb"));
+        assert_eq!(
+            fifth.status().active_id.as_deref(),
+            Some("1800000000-bbbbbbbbbbbb")
+        );
         assert!(fifth.status().last_error.is_some());
         // The blocked bundle is never downloaded again.
         assert_eq!(fifth.check(&newer, false), Outcome::UpToDate);
-        assert!(!dir.join("ota/bundles/1900000000-cccccccccccc").exists(), "collected");
+        assert!(
+            !dir.join("ota/bundles/1900000000-cccccccccccc").exists(),
+            "collected"
+        );
         fs::remove_dir_all(dir).ok();
     }
 
@@ -679,7 +700,12 @@ mod tests {
         assert_eq!(ota.check(&files, false), Outcome::Failed);
         let status = ota.status();
         assert_eq!(status.pending, None);
-        assert!(status.last_error.as_deref().is_some_and(|e| e.contains("SHA-256")));
+        assert!(
+            status
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("SHA-256"))
+        );
         assert!(!dir.join("ota/bundles/1800000000-bbbbbbbbbbbb").exists());
         fs::remove_dir_all(dir).ok();
     }

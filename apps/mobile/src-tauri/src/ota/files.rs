@@ -97,12 +97,24 @@ mod tests {
         fs::write(dir.join("assets/a.js"), b"ota js").expect("js");
         let embedded = |_: &str| Some(b"built-in".to_vec());
 
-        assert_eq!(resolve(Some(&dir), "/index.html", embedded).as_deref(), Some(&b"ota page"[..]));
-        assert_eq!(resolve(Some(&dir), "/assets/a.js", embedded).as_deref(), Some(&b"ota js"[..]));
+        assert_eq!(
+            resolve(Some(&dir), "/index.html", embedded).as_deref(),
+            Some(&b"ota page"[..])
+        );
+        assert_eq!(
+            resolve(Some(&dir), "/assets/a.js", embedded).as_deref(),
+            Some(&b"ota js"[..])
+        );
         // Not per file: a miss is a miss, never a built-in file of another build.
         assert_eq!(resolve(Some(&dir), "/assets/other.js", embedded), None);
         // Nothing outside the bundle folder is reachable.
-        for key in ["/../secret", "/assets/../../secret", "/assets\\..\\x", "/", ""] {
+        for key in [
+            "/../secret",
+            "/assets/../../secret",
+            "/assets\\..\\x",
+            "/",
+            "",
+        ] {
             assert_eq!(resolve(Some(&dir), key, embedded), None, "{key:?}");
         }
         // A folder is not a file.
@@ -114,6 +126,9 @@ mod tests {
     #[test]
     fn without_a_downloaded_bundle_the_built_in_one_is_served() {
         let embedded = |key: &str| (key == "/index.html").then(|| b"built-in".to_vec());
-        assert_eq!(resolve(None, "/index.html", embedded).as_deref(), Some(&b"built-in"[..]));
+        assert_eq!(
+            resolve(None, "/index.html", embedded).as_deref(),
+            Some(&b"built-in"[..])
+        );
     }
 }

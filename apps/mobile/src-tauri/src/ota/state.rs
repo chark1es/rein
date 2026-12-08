@@ -208,8 +208,7 @@ pub fn plan_launch(
     state.promote_pending(embedded, exists);
 
     // 3. A missing folder, or a built-in bundle at least as new, falls back.
-    let unusable =
-        |bundle: &Bundle| !exists(&bundle.id) || !bundle.order().is_newer_than(embedded);
+    let unusable = |bundle: &Bundle| !exists(&bundle.id) || !bundle.order().is_newer_than(embedded);
     if state.previous.as_ref().is_some_and(unusable) {
         state.previous = None;
     }
@@ -444,6 +443,9 @@ mod tests {
         assert_eq!(state.active, Some(bundle("300-b")));
         assert_eq!(state.previous, Some(bundle("200-a")));
         assert!(!state.active_confirmed);
-        assert!(!state.promote_pending(&embedded(), &all_exist), "nothing left");
+        assert!(
+            !state.promote_pending(&embedded(), &all_exist),
+            "nothing left"
+        );
     }
 }
