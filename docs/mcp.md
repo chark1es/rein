@@ -1,7 +1,7 @@
 # MCP hub
 
 rein runs exactly one MCP hub per daemon and injects it into every harness session as the single
-entry `rein` (ADR-006). This document describes what Phase 4 ships: the loopback streamable-HTTP
+entry `rein` (ADR-006). This document describes the loopback streamable-HTTP
 endpoint, per-session tokens, upstream transports, native-config import, cross-machine sharing and
 the security boundaries around secrets. The design is recorded in
 [ADR-036](decisions.md#adr-036-mcp-is-implemented-in-tree-with-server__tool-names-and-deterministic-collisions)
