@@ -47,8 +47,9 @@ import { vouchedForByAccount } from "./accountTrust";
 import { ConnectSignIn, SignOutButton } from "./ConnectSignIn";
 import { useComputerSignIn, useComputerSignInControls } from "./computerSignIn";
 import { DeleteAccountButton } from "./DeleteAccount";
+import { entryHolds, entryLastSeen, groupDevices } from "./deviceGroups";
 import { UseThisMachineButton } from "./LocalMachineAction";
-import { NetworkAccessSettings } from "./NetworkAccess";
+import { NetworkAccessSettings, networkAccessVisible } from "./NetworkAccess";
 import {
   DEFAULT_PAIR_SCOPES,
   formatShortCode,
@@ -61,6 +62,7 @@ import {
 } from "./pairingScopes";
 import { QrCode } from "./QrCode";
 import { RelayLinkRow } from "./RelayLinkRow";
+import { type RemoteError, signedInErrorText } from "./remoteError";
 import {
   activateMachine,
   createPairing,
@@ -113,11 +115,12 @@ function signedIn(user: unknown): boolean {
  * A quiet line instead of an unexplained empty list: signed in, but the relay
  * is unreachable, so the machine count says nothing about the world.
  */
-function RelayUnreachable({ connectUrl }: { connectUrl: string }) {
-  const { t } = useTranslation(["settings", "common"]);
+function RelayUnreachable({ connectUrl, error }: { connectUrl: string; error: RemoteError }) {
+  // Subscribes to the language so the line follows a switch.
+  useTranslation(["settings", "common"]);
   return (
     <p className="q-muted text-xs mt-0 mx-0 mb-2.5" role="status">
-      {t("hosts.cantReach", { target: connectUrl })}
+      {signedInErrorText(error, connectUrl)}
     </p>
   );
 }
@@ -498,7 +501,7 @@ export function LiveHostsForm({ pairing: pairFirst = false }: { pairing?: boolea
       {isSignedIn ? (
         machines.length > 0 ? (
           <>
-            {error ? <RelayUnreachable connectUrl={connectUrl} /> : null}
+            {error ? <RelayUnreachable connectUrl={connectUrl} error={error} /> : null}
             <MachineRows
               machines={machines}
               activeId={activeId}
@@ -511,7 +514,7 @@ export function LiveHostsForm({ pairing: pairFirst = false }: { pairing?: boolea
           <div className="q-group">
             <h2>{t("hosts.machines")}</h2>
             {error ? (
-              <RelayUnreachable connectUrl={connectUrl} />
+              <RelayUnreachable connectUrl={connectUrl} error={error} />
             ) : (
               <p className="desc">
                 <Trans
@@ -700,7 +703,9 @@ function deviceIcon(device: ConnectDevice) {
   return MonitorIcon;
 }
 
-function deviceKindLabel(device: ConnectDevice): string {
+function deviceKindLabel(device: ConnectDevice, withApp = false): string {
+  // A computer with the rein app on it is a computer, whatever signed in.
+  if (withApp) return i18n.t("settings:devices.kind.computer");
   if (device.kind === "daemon") return i18n.t("settings:devices.kind.daemon");
   if (device.kind === "mobile") return i18n.t("settings:devices.kind.phone");
   return i18n.t("settings:devices.kind.computer");
@@ -711,17 +716,28 @@ const DEVICE_NAME_MAX_BYTES = 120;
 
 export function DeviceRow({
   device,
+  apps = [],
+  lastSeen = device.last_seen,
   current,
   now,
   onRename,
   onRevoke,
 }: {
   device: ConnectDevice;
+  /**
+   * The rein desktop apps on this computer, shown as part of it (ADR-100).
+   * Removing the row removes them too; on that computer, the row's action
+   * signs only the app out.
+   */
+  apps?: readonly ConnectDevice[];
+  /** When any part of the row was last seen. */
+  lastSeen?: string | null;
   current: boolean;
   now: number;
   onRename: (name: string) => Promise<boolean>;
   onRevoke: () => Promise<boolean>;
 }) {
+  const withApp = apps.length > 0;
   const { t } = useTranslation(["settings", "common"]);
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(device.name);
@@ -831,19 +847,22 @@ export function DeviceRow({
             <span>
               <span className="font-medium">{device.name}</span>
               {current ? <span className="q-faint"> · {t("devices.thisDevice")}</span> : null}
+              {withApp ? (
+                <span className="q-faint block text-xs">{t("devices.includesApp")}</span>
+              ) : null}
             </span>
           )}
         </span>
       </td>
       <td data-label={t("devices.table.kind")} className="q-muted">
-        {deviceKindLabel(device)}
+        {deviceKindLabel(device, withApp)}
       </td>
       <td data-label={t("devices.table.scopes")} className="q-muted">
         {scopesLabel(device.scopes)}
       </td>
       <td data-label={t("devices.table.lastSeen")}>
-        {device.last_seen ? (
-          <Health tone="on">{relativeSeen(device.last_seen, now)}</Health>
+        {lastSeen ? (
+          <Health tone="on">{relativeSeen(lastSeen, now)}</Health>
         ) : (
           <span className="q-muted">{t("devices.neverConnected")}</span>
         )}
@@ -891,9 +910,11 @@ export function DeviceRow({
                     ? "devices.confirmDescription.signOutDesktop"
                     : "devices.confirmDescription.signOut",
                 )
-              : device.kind === "daemon"
-                ? t("devices.confirmDescription.disconnect", { name: device.name })
-                : t("devices.confirmDescription.revoke", { name: device.name })
+              : withApp
+                ? t("devices.confirmDescription.removeComputer", { name: device.name })
+                : device.kind === "daemon"
+                  ? t("devices.confirmDescription.disconnect", { name: device.name })
+                  : t("devices.confirmDescription.revoke", { name: device.name })
           }
           confirmLabel={current ? t("devices.signOut") : t("common:revoke")}
           onOpenChange={setConfirming}
@@ -975,7 +996,15 @@ function usePairingConfirmations(enabled: boolean): {
 function PairingConfirmations() {
   const { t } = useTranslation(["settings", "common"]);
   const isSignedIn = useRemote((state) => state.user !== null);
-  const { entries: confirmations, decide: decidePairing } = usePairingConfirmations(isSignedIn);
+  const remoteActive = useRemote((state) => state.active !== null);
+  const transport = useApp((state) => state.connection.transport);
+  // Only this computer's own daemon asks its owner to compare codes, and
+  // only its local app may answer (`admin`). A phone or browser reaching a
+  // computer through the account would be refused every two seconds.
+  const local = networkAccessVisible(transport, remoteActive);
+  const { entries: confirmations, decide: decidePairing } = usePairingConfirmations(
+    isSignedIn && local,
+  );
   if (confirmations.length === 0) return null;
   return (
     <div className="q-group">
@@ -1230,13 +1259,14 @@ function PairedDevicesGroup() {
   const device = useRemote((state) => state.device);
   const devices = useRemote((state) => state.devices);
   const now = useNow();
-  const liveDevices = devices.filter((candidate) => !candidate.revoked_at);
+  // One entry per computer: its daemon and the rein app on it (ADR-100).
+  const entries = useMemo(() => groupDevices(devices), [devices]);
   return (
     <div className="q-group">
       <h2>
         {t("devices.title")}{" "}
         <span className="q-faint q-num" style={{ fontSize: 12, fontWeight: 400 }}>
-          {liveDevices.length}
+          {entries.length}
         </span>
       </h2>
       <p className="desc">{t("devices.hint")}</p>
@@ -1251,23 +1281,31 @@ function PairedDevicesGroup() {
           </tr>
         </thead>
         <tbody>
-          {liveDevices.length === 0 ? (
+          {entries.length === 0 ? (
             <tr>
               <td colSpan={5} className="q-muted py-4 px-0">
                 {t("devices.empty")}
               </td>
             </tr>
           ) : null}
-          {liveDevices.map((candidate) => (
-            <DeviceRow
-              key={candidate.id}
-              device={candidate}
-              current={candidate.id === device?.id}
-              now={now}
-              onRename={(name) => renameDevice(candidate.id, name)}
-              onRevoke={() => revokeDevice(candidate.id)}
-            />
-          ))}
+          {entries.map((entry) => {
+            const current = entryHolds(entry, device?.id);
+            return (
+              <DeviceRow
+                key={entry.device.id}
+                device={entry.device}
+                apps={entry.apps}
+                lastSeen={entryLastSeen(entry)}
+                current={current}
+                now={now}
+                onRename={(name) => renameDevice(entry.device.id, name)}
+                // On the computer itself the row signs this app out and keeps
+                // the computer reachable (ADR-096); elsewhere it removes the
+                // computer, and the relay takes its app with it.
+                onRevoke={() => revokeDevice(current && device ? device.id : entry.device.id)}
+              />
+            );
+          })}
         </tbody>
       </table>
     </div>
@@ -1343,7 +1381,7 @@ export function LiveAccountForm() {
               <div className="ctl">
                 {error ? (
                   <span className="q-muted text-xs" role="status">
-                    {t("hosts.cantReach", { target: connectUrl })}
+                    {signedInErrorText(error, connectUrl)}
                   </span>
                 ) : (
                   <span className="q-muted q-num">

@@ -5560,7 +5560,9 @@ subscribe replay ran, and any request in flight failed.
 - **`redial_now`** (wasm `redial_now`, `SecureTransport.redialNow()`, native `Client::redial_now`,
   the optional `Transport.redialNow`) is the hook for wake, foreground and network-change events:
   every live path is probed and must answer within 1.5 s (or its own timeout, if shorter), and
-  every failed path is re-dialed without waiting for its backoff.
+  every failed path is re-dialed without waiting for its backoff. *Since ADR-113:* a path that
+  answers while the active one still owes its wake probe takes the session at once, and a resume
+  from the background also dials a replacement beside the active path after 150 ms.
 - **Each relay socket is new, and the LAN never waits for it.** Direct and Tailscale sockets open
   at once; a relay URL is minted when the relay socket is dialed (the token is refreshed when it
   expires within 60 s) with a fresh `conn_id`. Mint failures are typed (`RelayMintError`:
@@ -5635,7 +5637,10 @@ computer going offline showed up only at the next 30 s poll.
   transport's optional `redialNow()` (ADR-091) and gives it one more 3 s probe, because tearing the
   transport down throws away its resume grace; while the transport reports `degraded` the client
   shows Reconnecting and does not tear it down at all. A liveness check that fires far later than
-  planned means the device slept, so it probes instead of dropping.
+  planned means the device slept, so it probes instead of dropping. *Since ADR-113:* the phone
+  app's resume, and a page shown after 10 s or more hidden, call the transport's `resume()`
+  instead, which races a replacement socket beside the old one; the 3 s probe stays as the
+  backstop.
 - **Presence.** The secure transport forwards relay `presence` events to a small registry
   (`relayPresence.ts`, the only edit to `secure.ts`); the remote store applies them to its machine
   rows at once, reads `last_seen_at` (ADR-089) or the older `last_seen` for "offline since", and
@@ -6048,7 +6053,8 @@ serves both installers.
 
 ## ADR-096: Signing in on the desktop also signs in this computer
 
-**Status:** Accepted. Amended by ADR-097 (the phone needs no pairing afterwards).
+**Status:** Accepted. Amended by ADR-097 (the phone needs no pairing afterwards) and ADR-100
+(removing the computer removes the app on it).
 
 A person signed in to rein-connect on their Windows desktop app and on their Android phone, and the
 phone still had no computer to open. Signing the desktop app in registers only the app, as a
@@ -6172,7 +6178,8 @@ little gain).
 ## ADR-097: Devices signed in to one account reach its computers without a code
 
 **Status:** Accepted. Amends ADR-030, ADR-042, ADR-083 and ADR-096 for devices of one account on
-one rein-connect.
+one rein-connect. Amended by ADR-100: renaming and removing the account's devices is an
+account action any signed-in app may take, without `admin`.
 
 A person signed in to rein-connect on their phone and on their computer still had to pair the two:
 a QR or typed code, then a code comparison on both screens (ADR-042, ADR-083), and after ADR-096 a
@@ -6602,6 +6609,247 @@ page on the origin reaches the real APIs); a CSP `<meta>` in the build (cannot c
 offline (nothing safe to cache); a camera QR decoder (a new dependency for a flow same-account
 computers no longer need).
 
+## ADR-099: Children never share the daemon's stdin, and the app replaces a daemon it did not start
+
+**Status:** Accepted
+
+**The hang.** ADR-095 made the bundled daemon's stdin the desktop app's control channel, and the
+daemon keeps a blocking read pending on it for its whole life. A child the daemon spawned without
+naming a stdin (Rust's `Command::spawn` and `status` inherit it) got that pipe. On Windows the pipe
+is synchronous: Git for Windows' launcher and its MSYS2 runtime query their stdin handle when they
+start, and that query waits behind the daemon's pending read, which never finishes. Every `git`
+the worktree listing ran (`rev-parse --git-dir`, `--git-common-dir`) hung at 0 % CPU; the
+timeout killed only the launcher (`cmd\git.exe`), so the real `mingw64\bin\git.exe` stayed
+behind, and on one machine 48 piled up. The listing ran on the connection's receive loop, so the
+thread list sent after it on the same socket timed out and the app said it could not reach the
+daemon. On Unix the same inheritance would have let a child read the app's control lines.
+
+**The fix, at the root.**
+
+- When the app starts the daemon with the control channel, `capture_launch_env` (in `main`,
+  before any thread exists) moves stdin to a private, non-inheritable handle that only the
+  channel's reader holds, and puts an empty stdin in its place: `NUL` through `SetStdHandle` on
+  Windows (the inheritable original is closed), `/dev/null` with `dup2` on Unix (the copy is
+  close-on-exec). Every later child, in this crate or any other (harnesses, `gh`, the proxy),
+  inherits nothing. If the move fails the reader falls back to the real stdin and says so.
+- The daemon's own helpers name an empty stdin anyway: the git builders (`git_command`, the
+  bounded runner), the untracked-files listing, the supervisor's `kill`/`taskkill`.
+- A bounded git call runs as its own process tree (`process_tree::ChildTree`): its own process
+  group on Unix, its own job object on Windows. Standard Rust cannot create a process straight
+  into a job (`PROC_THREAD_ATTRIBUTE_JOB_LIST` needs `CommandExt::raw_attribute`, not stable), so
+  the child is created suspended, joins the job, then its one thread is resumed (found in a thread
+  snapshot, since `main_thread_handle` is not stable either). A resume that fails is retried
+  twice; then the never-run child is ended and spawned again without a job, with a warning, so the
+  git call still works. A timeout ends the whole tree. The job is not kill-on-close, so a helper
+  git detaches on purpose after a normal exit (`gc --auto`) keeps running.
+- Every tree is registered while it runs. A tree leads its own group or job, so the desktop app's
+  stop (a signal to the daemon's group, or ending its job) no longer reaches it; when `reind`
+  exits, `main` (and the restart-for-update exit, which skips `main`'s) ends every tree still
+  registered and refuses new ones. The registry is process-wide, so this runs there, not in the
+  daemon's own shutdown (tests run several daemons in one process). A tree leaves the registry
+  under its lock as its child is reaped, so a closing registry never signals a reused id.
+- `ListWorktrees`, `ClearWorktrees`, `SetWorktreeSettings` (which runs git in every project to
+  check the location) and `GitStatus` answer from their own task, like commits and pushes already
+  did. A settings save takes a ticket on the receive loop; a save that finishes after a later one
+  applied changes nothing, so the result is the same as saving in order. Saves write one at a
+  time under their own lock, so taking a ticket never waits on a write's fsync.
+
+Tests: a re-run of the test binary plays the daemon, with its stdin a pipe the test holds open and
+a reader blocked on it; a probe through the git helper, a default spawn and a `ChildTree` must all
+see end-of-file at once, and the reader must still get the next control line. Without the fix the
+stand-in hangs. A killed tree takes a grandchild with it, and closing the registry ends a running
+tree and refuses the next. An integration test makes `.git/HEAD` a FIFO so every git on that
+repository blocks; with a worktree listing and a git status of that checkout in flight, the thread
+list must answer first.
+
+**The update.** The install side already did what T3 Code does: stop the backend, verify, install
+silently, relaunch, restart the backend if the install failed. The gap was the start: the shell
+used whatever answered on port 47800. T3 Code never reuses a backend it did not start; it ends one
+an earlier desktop left and starts its own. So before the first start of a launch the shell reads
+`/healthz` (version, running turns) and counts the processes that run this install's bundled
+`reind` but were not started by this launch (`leftovers`, the identity check the update stop
+uses). The identity also matches the names `reind update` moves the binary aside to in the same
+folder (`reind.old.exe`, `reind.failed.exe`, `reind.previous.exe`; no extension on Unix). Which
+name a running daemon reports after such a rename depends on the system: Linux's
+`/proc/<pid>/exe` and macOS's `proc_pidpath` follow the file to its new name, while Windows'
+`QueryFullProcessImageNameW` usually keeps the path the process started from. Matching both is
+right either way, as matching a replaced Linux binary's ` (deleted)` link already was. Whether a
+manual installer run over a live `reind` leaves any other name is for the Windows device test.
+The leftovers are found by executable, so a daemon that holds the port but does not answer
+`/healthz` is still looked for; a process list that cannot be read is logged and the takeover
+skipped, never taken for "none".
+`takeover::decide`:
+
+- a leftover is stopped and this app's own daemon started: at once with no turn running, else in
+  the background once the last turn finishes (polled every 15 s), so a restart never stops a
+  turn; the old daemon is used meanwhile. A missed answer is never taken for idle, at the first
+  check or later: only an idle answer, a free port, or four silent checks in a row with the port
+  still held (wedged) lets it go ahead. It is done once per launch, so a bundled binary that is itself old
+  cannot cause a loop;
+- with no leftover, the daemon belongs to another install (`reind` on `PATH`, a service): it is
+  kept, and a different version is logged. Stopping it would fight whatever manages it; it updates
+  itself through its own updater (ADR-095).
+
+**Rejected:** killing a child's tree by walking descendants after the fact (racy, and the
+launcher's child is already orphaned); a kill-on-close job (ends `gc --auto` after every normal
+run); `PROC_THREAD_ATTRIBUTE_JOB_LIST` (needs an unstable standard-library API); asking before
+replacing a leftover (no turn is ever stopped, so there is nothing to ask); restarting another
+install's daemon.
+
+## ADR-100: Sessions survive a restart; one computer is one device; any app of the account removes devices
+
+**Status:** Accepted. Amends ADR-016 (secret storage), ADR-096 (what removing a computer does) and
+ADR-097 (who may remove devices).
+
+Three things went wrong for one person on 2.3.0. The desktop app came back signed out of
+rein-connect every time it was reopened, and the phone came back as a new device. One PC showed in
+Devices twice (`desktop "rein · Edge"` and `daemon "STUDIO-PC"`), the phone as `rein · Chrome`.
+And removing a device from the phone said to pair the device again.
+
+**Why the desktop reopened signed out.** Windows Credential Manager holds at most 2560 bytes in an
+entry, and the `keyring` crate writes a password there as UTF-16: 1280 characters. The saved
+rein-connect session (account, device record and both tokens) is larger. Every write of it failed,
+`writeSlot` swallowed the error, and the page kept the session in memory, so the app looked signed
+in and refreshed its token every ten minutes all day. On the next start the keychain had nothing
+and the app showed itself signed out; signing in again made a new session for the same device key,
+which is small enough to fit. macOS and Linux keychains hold the session in one entry, but their
+stores vary (the Linux kernel keyring caps a key near 32 KiB), so every platform gets a
+conservative per-entry limit: 1,280 UTF-16 units on Windows, 8,192 elsewhere.
+
+- `keychain_set` now splits a value that doesn't fit one entry into chunk entries and writes a small
+  head in the caller's entry, `rein-chunked:v1:<set>:<count>`. Chunks go first and the head last,
+  so the head is the commit point: a write cut short (the app quit, the keychain refused a chunk)
+  leaves the old value whole. Two chunk sets alternate, so a write never overwrites the chunks the
+  current head names. `keychain_get` joins them; a head whose chunks are missing is an error, never
+  "no secret". A value that fits stays one entry, so nothing saved before moves; a plain value that
+  happens to start with the head's prefix is chunked too, so reading is never ambiguous. The logic
+  is pure (`keychain.rs`) and tested against a keychain with Windows' cap.
+- A refused write is no longer silent. The secret store tries again in the background (after 1,
+  4 and 15 seconds, unless a newer write or a delete superseded it). If every try fails it says
+  so: for the saved session, the account shows "rein couldn't save your sign-in on this device.
+  You may be signed out when you restart rein." where Settings shows the account's state (in
+  place of "Can't reach …"), and a toast says it once. The warning holds through later account
+  reads until a save of the session lands, and never replaces an error that ended the session
+  (`sessionEnded`, `deviceRemoved`). The page keeps working
+  on the session it holds; what it can't do is keep it across a restart, whose refresh token
+  rein-connect already retired, so the next start signs in again.
+
+**Why the phone became a new device.** We could not prove which of these hit the phone; each is
+fixed:
+
+- The Android store deleted an entry on *any* read error, so a Keystore that was busy or not ready
+  at start cost the phone its device key and its session at once. It now drops only what can never
+  be decrypted (a GCM tag failure, a damaged record, a master key that is gone) and rejects
+  everything else, keeping the entry. It also no longer makes a master key while reading.
+- Writes used `apply()`, which writes later; a process killed before then lost them. Writes and
+  deletes now `commit()` before they resolve, and a failed commit rejects.
+- Two first writes could each make a master key; making it is synchronized.
+- In the view, a failed read looked like a missing entry. `ensureDeviceIdentity` then made a new
+  key and saved it over the old one (a new device on rein-connect), and start-up read a missing
+  session as signed out. The store now tells them apart: `getSecretStrict` retries a native read
+  that failed and then throws `SecretUnreadableError` instead of answering "none". The device key
+  and the saved session use it; start-up asks again a few times and then shows an error, never
+  "signed out", and never replaces the key. The browser's store is the same: a secret database
+  it couldn't open or read at start is not an empty one, and strict reads ask it again and throw
+  rather than answer "none". Reading the browser store's wrapping key failing is no longer taken
+  as "no key" either: a new one would leave every record sealed under the old one unreadable. A
+  page with no IndexedDB at all (the demo's opaque origin) keeps secrets in memory by design. A
+  wrapping key that could not be read is not remembered either, so a strict read later in the same
+  page recovers once the database answers.
+
+**What signs a device out.** Only rein-connect refusing the refresh token for good (`invalid_grant`:
+expired, rotated away, revoked) or revoking the device (`device_revoked`). A start with no network,
+a 5xx or a rate limit keeps the session. A refresh is saved before anything uses the new token. In
+the browser, every tab of the app shares one saved session: a refresh runs under a Web Lock
+(`rein.connect.refresh`), first re-reads the saved session past the page's cache, and takes a token
+another tab already rotated instead of presenting the rotated-away one (which would revoke the whole
+session after the 30-second grace, ADR-011). The desktop and phone run one page each.
+
+**One computer, one entry.** rein-connect records the computer a desktop app runs on as
+`devices.host_machine_id` (migration `0013_device_computers.sql`) and lists it on the app's device
+(`ConnectDevice.host_machine_id`). It learns it two ways:
+
+- When a desktop app approves a computer's sign-in (ADR-096). The app only does that for the daemon
+  it reaches over loopback, but rein-connect can't see where the app runs, so this is the app's
+  word, not something the relay checks.
+- On the app's token refresh, which carries `host_machine_id`: the machine the app's own local
+  daemon says it is signed in as (its hello's `daemon_machine_id`, read from the daemon's stored
+  session), sent only while the app talks to its own daemon over loopback. This groups an app and a
+  computer that signed in before ADR-100, with no new sign-in.
+
+Either way rein-connect records it only for a live `desktop` device and only for a machine of the
+same account whose daemon is live. It grants nothing and no access check reads it: a wrong report
+groups the app with another of the person's own computers, and removing that computer then removes
+the app too, which is the worst it can do. Every list of
+the account's devices (Settings → Devices and the count in the Settings sidebar) groups the app into
+its computer's entry: one row, named after the computer, "Includes the rein app", last seen when
+either was. An app whose computer is not listed (revoked, or an older relay that sends no
+`host_machine_id`) stays a row of its own.
+
+The rule for removing it:
+
+- *Removing a computer* (its daemon device) removes the desktop apps on it too, in the same
+  transaction (`revoke_computer`), each audited. Both of the computer's credentials go: the person
+  removed the PC. The app on it is told it was removed, as for any revocation, and signs in again
+  with a new key.
+- *On that computer*, the row's action is still **Sign out**, and revokes only the app's own device,
+  so the computer stays reachable from the person's other devices (ADR-096). `reind logout`, or
+  removing the computer from another device, is how the computer leaves.
+
+**Names.** A device is named after what it is, not after the WebView's browser engine (which is how a
+Windows desktop on WebView2 became "rein · Edge"). The shells answer a `device_info` command: the
+desktop gives the host name without its domain (the name its daemon gives the machine) and the
+platform it was built for; Android gives the maker's market name, else the model led by the maker
+unless the model already says it or the maker is Google ("Pixel 9", "Samsung SM-S921U"); iOS
+gives "iPhone" or "iPad" (Apple keeps marketing names out of the system). Tauri apps never read the
+user agent for this. The browser has no shell to ask, so it is named after the browser and the
+system it runs on, in the app's language: "Chrome on Windows", "Safari on iPhone". A shell that
+can't answer falls back to the platform's plain name ("Windows PC", "Android phone").
+
+The name goes out at sign-in, as before, and now with every token refresh (`RefreshRequest`'s
+optional `device_name` and `platform`), so devices named before this get the new name within ten
+minutes, with no new sign-in. rein-connect takes a reported name unless a person renamed the device
+(`devices.name_set_by_person`, set by a rename); after that only another rename changes it, at a
+refresh or a sign-in. A rename before this left no mark, so migration
+`0014_device_names_set_by_people.sql` marks every app device whose name is not one an app made up
+(`rein · …`, 1.x's `h4rn · …`) as named by a person, and every computer's daemon whose name differs
+from its machine's (a daemon registers under its machine's name, so the difference is a rename);
+only the made-up names are replaced, by a refresh or by the next `reind login`. A blank or over-long name changes nothing, and a daemon's name (its machine's)
+never changes this way. Older clients and daemons send no name, and older relays ignore it.
+
+**Removing devices is an account action.** Since ADR-097 a phone reaches the account's computers
+with `view`, `approve`, `terminal` and `files`, never `admin`, and both ways it tried to remove a
+device needed `admin`: rein-connect's `DELETE /v1/devices/{id}` (`require_admin_over_device`) and,
+on the computer, the pairing-confirmation poll (`pairing_confirmations`, every two seconds while
+Settings was open). The relay's refusal carried the hint "Pair the device again and enable that
+permission", which the app showed. Now:
+
+- rein-connect lets any app the person signed in to (`desktop`, `mobile`, `web`) rename and remove
+  the account's devices with its own session (`require_account_device_action`), whatever pairing
+  scopes it holds. The store only ever reads or changes devices of the caller's account, so another
+  account's device does not exist for it (404 `device_not_found`). A daemon is a computer, not the
+  person: it still needs `admin` over the device. This is the same trust as account deletion, which
+  any signed-in app may already do (ADR-068), and as the account itself, which ADR-097 made the
+  trust root for adding devices. A daemon without `admin` over another device is still refused,
+  with `scope_required`. Revocation goes through the relay's account path: the device's
+  sessions are revoked and each affected daemon gets a fresh device list (ADR-097's publication).
+- The app removes account devices through rein-connect on the desktop, phone and browser alike.
+  Devices paired directly with a computer, with no account (`reind pair --direct`), are removed on
+  that computer through its daemon, where `admin` is legitimately needed; that list is shown only
+  for this computer's own daemon, as before. The pairing-confirmation poll now runs only there too.
+- A relay from before this answers `scope_required`; the app says that this rein-connect is too old
+  to manage devices from here and to use the app on the computer or update rein-connect. It never
+  tells a signed-in person to pair again.
+
+Rejected: shortening the saved session to fit 1280 characters (the access token alone is most of
+it, and an avatar URL or a longer device record would break it again); storing it in a file next to
+the keychain (a secret outside the OS store, ADR-038); a longer refresh grace to absorb a lost
+write (it would let a stolen rotated-away token in; the write now lands or the old value stays);
+`admin` on account links (it would let any account device re-home computers and create pairings,
+not just manage the account's device list); merging the app's and the daemon's credentials into
+one device (they hold different keys on purpose, ADR-096); parsing the WebView's user agent for the
+apps' names (it names the engine, not the device).
+
 ## ADR-101: Opening a thread reads only its transcript, starts at once, and never draws a blank screen
 
 **Status:** Accepted
@@ -6647,3 +6895,133 @@ daemon to send the cut set, a larger protocol change than this needed once summa
 Also rejected: dropping all but the latest `tool_call` event per call (the first event fixes the
 item's place in the turn), and compressing frames (the transport is end-to-end encrypted with a
 fixed frame budget; leaving bytes out wins more for less).
+
+## ADR-102: One motion system, and navigation that never waits on it
+
+**Status:** Accepted
+
+The owner asked for the desktop and phone UI to lose its glitches and for its motion to be
+"smooth and intentional", judged the way Theo judges T3 Code: calm, fast, nothing that makes you
+wait on an animation, nothing that runs on its own. An audit in Chromium against the mock daemon
+(desktop 1440 px and phone 390 px, light and dark, plus a production build) found the motion
+mostly tokenised but uneven, and several real glitches with measured causes:
+
+- A saved theme that differs from the system's painted the other theme for about 200 ms while the
+  bundle loaded, because only the app's own script put the theme on the page.
+- Every route change (thread to thread, thread to IDE, a settings section, inbox to thread on the
+  phone) faded the main view in from transparent over 180 ms.
+- A sheet that is rendered already open (`{open ? <Sheet defaultOpen> : null}`, how most of the
+  phone's sheets mount) popped in with no rise, then slid out on close: UI SDK treats a popup whose
+  first render is open as restored state and skips the entrance.
+- A closing sheet's full-screen viewport stayed hit-testable until its spring settled, about
+  0.35 s after the sheet was out of sight, so the next tap did nothing.
+- The phone inbox's "Connecting to atlas" line sat under the title and disappeared on connect, so
+  the list jumped up 16–40 px right as it became usable. On the desktop the linked-PR badge
+  arrived a moment after the header and pushed the state word and actions 104 px sideways.
+- Progress and context bars animated `width`, an indeterminate bar animated `left`, and the tab
+  and segment indicators animated `left`; the waiting-subagent dot pulsed forever; Android
+  painted its grey tap box over every tapped control, and hover colours stuck after a tap.
+
+**Decision.**
+
+1. **Tokens.** Three durations and two curves, used everywhere (tokens.css, DESIGN.md): 120 ms
+   (`--duration-micro`: hover, press, colour), 180 ms (`--duration-popup`: menus, popovers,
+   tooltips, the palette, indicators) and 240 ms (`--duration-modal`: dialogs, sheets), each with
+   an exit about two thirds as long. Entrances use `cubic-bezier(0.22, 1, 0.36, 1)`, a fast start
+   that settles, so most of a move lands in its first third; exits use
+   `cubic-bezier(0.4, 0, 1, 1)`. Only `transform`/`translate`/`scale` and `opacity` move; a
+   surface and its scrim share one duration and curve.
+2. **Navigation and selection are instant.** No crossfade between views (the `useViewFade` hook is
+   gone), and that includes the phone's thread screen as it mounts: the thread view keeps no fade
+   of its own, and its loading states (header, then content, a skeleton or an error) belong to the
+   thread-open work (brief C, a separate PR). Motion explains where a surface came from or went:
+   popovers, dialogs and sheets. Tab and segment indicators slide by `translate`; their width
+   changes at once.
+3. **Theme before the first paint.** `public/theme-boot.js` is a blocking classic script in
+   `<head>` (a file, because the CSP allows only `'self'` scripts) that applies the saved or
+   `?theme=` theme, using the sub-path's storage key (ADR-098), and colours `theme-color`.
+   `applyTheme` sets the same things, including the hosted build's light/dark `theme-color` pair.
+4. **Sheets.** `useOpenAfterMount` renders a dialog or sheet that starts open closed for one pass
+   and opens it in a layout effect, before paint, so it enters like any other. Every sheet
+   presentation (Drawer, Dialog sheet, Menu and Select sheets) shares one surface ref,
+   `sheetSurfaceRef`: when the sheet starts closing it turns its `*-viewport`'s pointer events off,
+   and it gives the SDK's value back when the sheet opens again.
+5. **Things that arrive late take their room without moving what is there.** The phone's
+   connecting status lives in the nav bar's fixed-height middle; a connection problem (rare, with
+   an action) stays under the title. The PR badge sits before the state word, taking its room from
+   the title.
+6. **Touch.** No WebView tap highlight; controls show a pressed state on touch; every hover colour
+   sits under `@media (hover: hover)`, so a tap (which sets `:hover` and keeps it) leaves nothing
+   lit. Hover rules that reveal an action (row tools, a project group's + and ⋯) stay ungated,
+   because on touch that tap is how they appear. `touch-action: manipulation`; the root never
+   overscrolls.
+7. **Continuous motion** stays limited to DESIGN.md's list (orb, streaming caret, skeleton pulse,
+   a running tool call's words), each of which stops under reduced motion; the orbs also stop when
+   hidden or off screen.
+
+Rejected: animating navigation (a push slide or crossfade between threads; it makes every switch
+wait and, on the phone, would mean keeping both screens mounted); patching UI SDK (the deferred
+open is a documented controlled open, not a workaround of its internals); reserving empty space for
+the connecting line (a blank band under the title for the life of the app); `scaleX` for bars
+(squashes their rounded ends, so the fill slides with `translateX` instead).
+
+## ADR-113: Connect at once on a cold start, and race a replacement socket on resume
+
+**Status:** Accepted
+
+Two waits made rein slower to connect than T3 Code.
+
+**A cold start waited for rein-connect before dialing anything.** The transport asked the switch
+gate (ADR-057) whether the saved machine may be dialed, and the gate waited for the remote store's
+first `/v1/machines` read, up to 6 s. So a LAN or tailnet connect cost a round trip to Connect (and
+a token refresh when the token was stale) before the first socket opened. T3 reads its cached
+server config and dials at once.
+
+Now the transport dials on the last answer this device saw (`rein.remote.switched-off`): a machine
+last seen on is dialed at once, the relay URL is minted while the direct paths dial, and
+Connect's answer is heard beside the dial (`SecureTransportOptions.confirmAdmission`). If the first
+read says the machine's main host was switched off meanwhile, the attempt closes with
+`relayHostDisabled` and the remote store leaves the machine: the same clean disconnect ADR-057
+already gives a switch seen while connected. A machine last seen off still waits for the read, so a
+machine switched back on elsewhere is not left by mistake. A machine Connect no longer lists is
+forgotten by the remote store's own read, as before.
+
+Trade-off: a machine switched off on another device while this one was closed can be reached for
+the length of one Connect round trip before the app leaves it. The switch is an account
+preference, not an access control (Connect refuses relay sessions to it; a direct path never asked
+Connect), and the same window already existed whenever Connect was unreachable.
+
+**A phone resume waited 1.5 s for a dead socket.** A socket that died while the app was in the
+background gives no close event. `redial_now` probed it and waited for the 1.5 s wake deadline
+before failing it and re-dialing, and the client's own 3 s probe ran beside that. T3 opens a
+replacement beside the old socket when its probe has not answered within 150 ms, and whichever
+answers first wins (`RESUME_REPLACEMENT_AFTER`).
+
+Now `SecureTransport.resume()`, called for the phone shell's `rein-app-resumed` and for a page
+shown after at least 10 s hidden (`LONG_BACKGROUND_MS`, T3's mobile "long background"), calls
+`redial_now` and, if the active path has received nothing 150 ms later
+(`RESUME_REPLACEMENT_AFTER_MS`), adds a path with the same kind and endpoint to the running
+session (`add_path`) and dials it. The engine (`TransportEngine::evaluate_active`) moves the
+session to a path that answered while the active one still owes its wake probe, if it is of the
+same or a better kind; a replacement that joined since the wake has answered by definition once its
+`Welcome` arrives. The transport then withdraws the loser: the old path once the replacement is
+active, the replacement once it is ready while the old path is still active (the old one answered
+first), or when it fails. There is never a second session: both sockets belong to the one session,
+unacknowledged frames move with it, the daemon drops by sequence number any copy the old socket
+delivers late, and `ReinClient` sees no close, so its outbox (ADR-093) is never replayed.
+
+Measured with simulated latency (virtual clocks in the tests):
+
+| | Before | After |
+| --- | --- | --- |
+| Cold start to first socket, Connect answering in 800 ms | 800 ms (up to 6 s) | 0 ms |
+| Resume to a path carrying the session, old socket dead | 1455 ms | 160 ms |
+| Same, old socket answering at 200 ms | 200 ms | 160 ms |
+| Same, old socket answering at 140 ms | 150 ms (no replacement) | 150 ms (no replacement) |
+
+Debug-only User Timing marks (`connectTiming.ts`) measure the same two spans in a real app.
+
+Rejected: closing the old socket at 150 ms and re-dialing it (a slow but live socket would be
+thrown away); a second `SecureTransport` beside the first (two sessions for one device, and
+`ReinClient` would have to choose); arming the race on every focus event (a window switch on a
+desktop is not a resume, and costs a socket each time).

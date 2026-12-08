@@ -25,9 +25,12 @@ const secrets = vi.hoisted(() => {
 
 vi.mock("@/lib/platform/secrets", () => ({
   getSecret: secrets.getSecret,
+  getSecretStrict: secrets.getSecret,
   peekSecret: secrets.peekSecret,
   setSecret: secrets.setSecret,
   forgetSecret: secrets.forgetSecret,
+  onSecretNotSaved: () => () => undefined,
+  onSecretSaved: () => () => undefined,
 }));
 
 vi.mock("@/lib/client/wasm", () => ({ loadTransportWasm: async () => undefined }));

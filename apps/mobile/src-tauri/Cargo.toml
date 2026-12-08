@@ -26,3 +26,8 @@ tauri-plugin-barcode-scanner = "2.5.3"
 tauri-plugin-deep-link = "2.6.3"
 tauri-plugin-dialog = "2.8.4"
 tauri-plugin-opener = "2.7.3"
+
+# The phone's model for its rein-connect device name (ADR-100): Android's
+# system properties and iOS's `hw.machine`.
+[target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+libc = "0.2.191"

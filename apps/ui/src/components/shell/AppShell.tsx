@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import { CommandPalette } from "@/components/dialogs/CommandPalette";
 import { NewThreadDialog } from "@/components/dialogs/NewThreadDialog";
@@ -40,7 +40,6 @@ import { AddComputerPage } from "@/features/remote/AddComputerPage";
 import { AppUpdateRestartDialog } from "@/features/updates/SidebarUpdatePill";
 import { UsagePage } from "@/features/usage/UsagePage";
 import { useIsPhone } from "@/hooks/use-media-query";
-import { useViewFade, viewKey } from "@/hooks/use-view-fade";
 import { useViewportWidth } from "@/hooks/use-viewport-width";
 import { useDesktopQuitShortcut } from "@/lib/platform/desktopShell";
 import {
@@ -156,8 +155,6 @@ function ShellLayout() {
       <Surface surface={route.surface} path={route.path} />
     ) : null;
   const ide = layout.view === "ide" && !isPhone && (isThread || route.kind === "ide");
-  const viewRef = useRef<HTMLDivElement>(null);
-  useViewFade(viewRef, viewKey(route, ide ? "ide" : "main"));
   const thread = activeThread(threads, selectedThreadId);
   const preview = useApp((state) => state.ui.preview);
   const previewExpanded = useApp((state) => state.ui.previewExpanded);
@@ -177,7 +174,7 @@ function ShellLayout() {
         {surface ? <OfflineBanner /> : null}
         <AppUpdateRestartDialog />
         <McpApprovalCard />
-        <div ref={viewRef} className="q-ph-content flex min-h-0 flex-1 flex-col">
+        <div className="q-ph-content flex min-h-0 flex-1 flex-col">
           {drafting ? (
             <NewThreadView />
           ) : ide ? (
@@ -269,7 +266,7 @@ function ShellLayout() {
           label={t("thread:panel.resize")}
           onWidth={setPanelWidth}
         >
-          <div ref={viewRef} className="flex min-h-0 min-w-0 flex-1">
+          <div className="flex min-h-0 min-w-0 flex-1">
             <SidebarRail />
             {main}
           </div>

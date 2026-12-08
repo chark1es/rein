@@ -86,6 +86,7 @@ fn signal_group(pgid: u32, signal: Signal) {
         let status = std::process::Command::new("sh")
             .arg("-c")
             .arg(format!("kill {flag} -- -{pgid}"))
+            .stdin(std::process::Stdio::null())
             .status();
         if let Err(error) = status {
             tracing::warn!(pgid, %error, "could not signal harness process group");
@@ -97,6 +98,7 @@ fn signal_group(pgid: u32, signal: Signal) {
         let _ = signal;
         let status = std::process::Command::new("taskkill")
             .args(["/PID", &pgid.to_string(), "/T", "/F"])
+            .stdin(std::process::Stdio::null())
             .status();
         if let Err(error) = status {
             tracing::warn!(pgid, %error, "could not terminate harness process tree");

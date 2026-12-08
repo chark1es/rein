@@ -3249,6 +3249,7 @@ name = "rein-mobile"
 version = "2.3.0"
 dependencies = [
  "getrandom 0.3.4",
+ "libc",
  "serde",
  "serde_json",
  "tauri",

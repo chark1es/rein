@@ -69,15 +69,15 @@ function CommandDialog({
     <DialogPrimitive open={open} onOpenChange={(next) => onOpenChange(next)}>
       <DialogBackdrop
         className={cn(
-          "fixed inset-0 bg-scrim transition-opacity duration-modal ease-enter",
-          "data-starting-style:opacity-0 data-ending-style:opacity-0 data-ending-style:duration-modal-exit data-ending-style:ease-exit",
+          "fixed inset-0 bg-scrim transition-opacity duration-popup ease-enter",
+          "data-starting-style:opacity-0 data-ending-style:opacity-0 data-ending-style:duration-popup-exit data-ending-style:ease-exit",
         )}
       />
       <DialogContent
         className={cn(
           "fixed inset-x-0 top-[clamp(--spacing(4),12vh,--spacing(24))] mx-auto flex max-h-[calc(100dvh-clamp(--spacing(4),12vh,--spacing(24))-var(--spacing)*4)] w-[min(--spacing(155),calc(100vw-var(--spacing)*8))] flex-col overflow-hidden rounded-xl border border-border bg-popover p-0 text-popover-foreground shadow-modal outline-none",
-          "transition-[opacity,translate] duration-modal ease-enter data-starting-style:-translate-y-1 data-starting-style:opacity-0",
-          "data-ending-style:opacity-0 data-ending-style:duration-modal-exit data-ending-style:ease-exit",
+          "transition-[opacity,translate] duration-popup ease-enter data-starting-style:-translate-y-1 data-starting-style:opacity-0",
+          "data-ending-style:opacity-0 data-ending-style:duration-popup-exit data-ending-style:ease-exit",
           "motion-reduce:transition-opacity",
           "phone:inset-0 phone:top-0 phone:h-full phone:max-h-none phone:w-full phone:rounded-none phone:border-0",
           className,

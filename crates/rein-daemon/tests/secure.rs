@@ -3142,6 +3142,7 @@ fn account_device(id: &str, identity: &DeviceIdentity) -> rein_protocol::Connect
         scopes: PairScope::DEFAULT.to_vec(),
         account_trusted: true,
         link_expires_at: None,
+        host_machine_id: None,
     }
 }
 
