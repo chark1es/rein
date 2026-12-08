@@ -2,9 +2,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type FakeIndexedDb, fakeIndexedDb } from "@/test/indexedDb";
 import {
   deleteSecret,
+  getSecretStrict,
   peekSecret,
   prepareSecrets,
   resetSecretStoreForTests,
+  SecretUnreadableError,
   setLegacyDatabaseTimeoutForTests,
   setSecret,
 } from "./secrets";
@@ -550,5 +552,78 @@ describe("browser secrets h4rn 1.x stored", () => {
     await deleteSecret("rein.remote.credentials");
     expect(window.localStorage.getItem("h4rn.remote.credentials")).toBeNull();
     expect(window.sessionStorage.getItem("rein.remote.credentials")).toBeNull();
+  });
+});
+
+describe("a native store that fails to answer (ADR-100)", () => {
+  /** A phone whose keystore fails reads of `failing` until told otherwise. */
+  function stubPhone(entries: Record<string, string>, failing: Set<string>) {
+    const store = new Map(Object.entries(entries));
+    const writes: string[] = [];
+    const invoke = async (command: string, args: Record<string, string>) => {
+      if (command === "secret_get") {
+        if (failing.has(args.key ?? "")) throw new Error("Keystore operation failed");
+        return { value: store.get(args.key ?? "") ?? null };
+      }
+      if (command === "secret_set") {
+        writes.push(args.key ?? "");
+        store.set(args.key ?? "", args.value ?? "");
+        return null;
+      }
+      if (command === "secret_delete") {
+        store.delete(args.key ?? "");
+        return null;
+      }
+      throw new Error(`unexpected ${command}`);
+    };
+    stubWindow({
+      __TAURI_INTERNALS__: { invoke },
+      navigator: { userAgent: "Mozilla/5.0 (Linux; Android 15; Pixel 9)" },
+      location: { href: "http://tauri.localhost/" },
+      history: { replaceState: () => undefined },
+    });
+    vi.stubGlobal("navigator", { userAgent: "Mozilla/5.0 (Linux; Android 15; Pixel 9)" });
+    return { store, writes };
+  }
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("says a key it could not read is unreadable, not missing, and reads it once it can", async () => {
+    const failing = new Set(["rein.secure.identity"]);
+    const { writes } = stubPhone({ "rein.secure.identity": "the-device-key" }, failing);
+    await prepareSecrets();
+    // Boot's synchronous view has nothing, as before...
+    expect(peekSecret("rein.secure.identity")).toBeNull();
+    // ...but a strict read does not answer "none", which would make a new
+    // device key and a new device on rein-connect.
+    vi.useFakeTimers();
+    const read = getSecretStrict("rein.secure.identity").catch((error: unknown) => error);
+    await vi.runAllTimersAsync();
+    expect(await read).toBeInstanceOf(SecretUnreadableError);
+    expect(writes).toEqual([]);
+
+    failing.clear();
+    const again = getSecretStrict("rein.secure.identity");
+    await vi.runAllTimersAsync();
+    await expect(again).resolves.toBe("the-device-key");
+  });
+
+  it("answers none for a key that was never stored", async () => {
+    stubPhone({}, new Set());
+    await expect(getSecretStrict("rein.secure.identity")).resolves.toBeNull();
+  });
+
+  it("rides out a store that answers on a retry", async () => {
+    const failing = new Set(["rein.remote.credentials"]);
+    stubPhone({ "rein.remote.credentials": "saved-session" }, failing);
+    await prepareSecrets();
+    vi.useFakeTimers();
+    const read = getSecretStrict("rein.remote.credentials");
+    // The keystore comes up while the read waits to try again.
+    failing.clear();
+    await vi.runAllTimersAsync();
+    await expect(read).resolves.toBe("saved-session");
   });
 });

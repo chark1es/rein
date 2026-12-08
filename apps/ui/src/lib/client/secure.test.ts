@@ -36,6 +36,7 @@ const identities = vi.hoisted(() => ({ count: 0 }));
 
 vi.mock("@/lib/platform/secrets", () => ({
   getSecret: secrets.getSecret,
+  getSecretStrict: secrets.getSecret,
   peekSecret: secrets.peekSecret,
   setSecret: secrets.setSecret,
   forgetSecret: secrets.forgetSecret,

@@ -86,6 +86,7 @@ import {
   completeLogin,
   deviceRegistration,
   isDeviceRevoked,
+  isRefreshRefused,
   type LinkedMachines,
   listProviders,
   normalizeTokens,
@@ -97,6 +98,8 @@ import {
   startLogin,
   writeCredentials,
 } from "./connect";
+import { removedWith } from "./deviceGroups";
+import { browserDeviceName, deviceLabel } from "./deviceName";
 import { mockOffer, offerFromCreate, type PairingOffer } from "./pairingOffer";
 import { DEFAULT_PAIR_SCOPES, isPairScope, orderedScopes } from "./pairingScopes";
 import { type RemoteError, RemoteFailure, remoteErrorText, toRemoteError } from "./remoteError";
@@ -428,21 +431,9 @@ function describe(error: unknown): RemoteError {
   return toRemoteError(error);
 }
 
-function defaultDeviceName(): string {
-  const platform = shellKind();
-  const ua = typeof navigator === "undefined" ? "" : navigator.userAgent;
-  const browser = /Firefox\//.test(ua)
-    ? "Firefox"
-    : /Edg\//.test(ua)
-      ? "Edge"
-      : /Chrome\//.test(ua)
-        ? "Chrome"
-        : /Safari\//.test(ua)
-          ? "Safari"
-          : platform === "desktop"
-            ? "Desktop"
-            : "Browser";
-  return `rein · ${browser}`;
+/** This device's name on rein-connect (ADR-100, `deviceName.ts`). */
+async function thisDeviceName(): Promise<string> {
+  return (await deviceLabel()).name;
 }
 
 // ---------------------------------------------------------------------------
@@ -578,7 +569,11 @@ export function initializeRemote(): void {
     mockFixtures = true;
     const ua = typeof navigator === "undefined" ? "" : navigator.userAgent;
     const device: ConnectDevice = {
-      ...mockDevice("demo-this-device", defaultDeviceName(), deviceKind()),
+      ...mockDevice(
+        "demo-this-device",
+        browserDeviceName(ua, typeof navigator === "undefined" ? 0 : navigator.maxTouchPoints),
+        deviceKind(),
+      ),
       platform: /iPhone|iPad|iPod/.test(ua) ? "ios" : /Android/.test(ua) ? "android" : "web",
     };
     remoteStore.setState({
@@ -679,7 +674,7 @@ export function initializeRemote(): void {
 
   void (async () => {
     try {
-      const credentials = await readCredentials();
+      const credentials = await readSavedAccount();
       if (!credentials) {
         // No account, no switches to wait for.
         noteReadSettled();
@@ -692,6 +687,7 @@ export function initializeRemote(): void {
         connectUrl: credentials.connectUrl,
         user: credentials.user,
         device: credentials.device,
+        error: null,
       });
       await refresh();
     } catch (error) {
@@ -725,6 +721,27 @@ export function initializeRemote(): void {
     });
     if (shellKind() === "desktop") {
       listenOnShell<unknown>(DESKTOP_DEEP_LINK, finishDeepLinks).catch(() => undefined);
+    }
+  }
+}
+
+/** Waits between start-up reads of a secret store that did not answer. */
+const SAVED_ACCOUNT_RETRY_MS = [1_000, 3_000, 8_000] as const;
+
+/**
+ * Reads the saved account at start (ADR-100). A secret store that can't
+ * answer yet (a keystore still starting) is asked again a few times before
+ * the start gives up with an error; it never reads as signed out, which
+ * would hide a session that is still there.
+ */
+async function readSavedAccount(): Promise<RemoteCredentials | null> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await readCredentials();
+    } catch (error) {
+      const wait = SAVED_ACCOUNT_RETRY_MS[attempt];
+      if (wait === undefined) throw error;
+      await delay(wait);
     }
   }
 }
@@ -1059,6 +1076,15 @@ export async function refresh(): Promise<boolean> {
   } catch (error) {
     // Same as above: a session that already ended has no error to show.
     if (currentConnectClient() !== client) return false;
+    if (isRefreshRefused(error)) {
+      // rein-connect refused the refresh token for good: this session is
+      // over, and only a new sign-in helps. Anything else (no network, a
+      // 5xx) keeps it, so a start without a network stays signed in.
+      endLocalSession();
+      await clearCredentials();
+      patch({ error: { kind: "sessionEnded" } });
+      return false;
+    }
     patch({ error: describe(error), ...reachabilityFrom(read, relayAnswered(error)) });
     return false;
   }
@@ -1521,7 +1547,10 @@ function deviceKind(): ConnectDeviceKind {
 async function startWithUsableKey<T>(
   start: (device: DeviceRegistration) => Promise<T>,
 ): Promise<T> {
-  const register = () => deviceRegistration(deviceKind(), defaultDeviceName());
+  const register = async () => {
+    const label = await deviceLabel();
+    return deviceRegistration(deviceKind(), label.name, label.platform);
+  };
   try {
     return await start(await register());
   } catch (error) {
@@ -2412,7 +2441,7 @@ export async function pairMachine(raw: string): Promise<boolean> {
     // Nothing is claimed before the allowlist is begun (`ensureVerifiedBegun`):
     // its seed must never see a link this claim made.
     await ensureVerifiedBegun(client);
-    const answer = await client.claimPairing(raw, defaultDeviceName());
+    const answer = await client.claimPairing(raw, await thisDeviceName());
     const machine = answer.machine;
     const active: ActiveRemote = {
       connectUrl: client.connectUrl,
@@ -2573,7 +2602,7 @@ export async function pairByCode(code: string): Promise<boolean> {
     // Nothing is claimed before the allowlist is begun (`ensureVerifiedBegun`):
     // its seed must never see a link this claim made.
     await ensureVerifiedBegun(client);
-    const answer = await client.claimPairingCode(code, defaultDeviceName());
+    const answer = await client.claimPairingCode(code, await thisDeviceName());
     const machine = answer.machine;
     const daemonNoiseKey = base64UrlToHex(answer.daemon_noise_public_key);
     const active: ActiveRemote = {
@@ -2856,26 +2885,50 @@ export async function renameDevice(id: string, name: string): Promise<boolean> {
     );
     return true;
   } catch (error) {
-    patch({ devices: before, error: describe(error) });
+    const remote = deviceActionError(error);
+    patch({ devices: before, error: remote });
     pushToast({
       variant: "error",
       title: i18n.t("settings:devices.toasts.renameFailed"),
-      description: remoteErrorText(describe(error)),
+      description: remoteErrorText(remote),
     });
     return false;
   }
 }
 
-/** Revokes a device optimistically; rollback restores it to the table. */
+/**
+ * Why renaming or removing an account device failed. Since ADR-100 any app
+ * signed in to the account may; a relay from before then still asks for a
+ * pairing scope and its hint says to pair again, which a signed-in person
+ * can't act on, so that answer gets words of its own.
+ */
+function deviceActionError(error: unknown): RemoteError {
+  if ((error as { code?: string } | null)?.code === "scope_required") {
+    return { kind: "removeDeviceRefused" };
+  }
+  return describe(error);
+}
+
+/**
+ * Removes an account device through rein-connect, with this app's own
+ * session (ADR-100): removing devices is an account action, so the phone
+ * and the browser can do it as well as the desktop. A computer goes with
+ * the desktop app that runs on it. Optimistic; a failure puts the rows
+ * back. Devices paired directly with a computer (no account) are removed
+ * on that computer instead (`revokeDirectDevice`).
+ */
 export async function revokeDevice(id: string): Promise<boolean> {
   const before = getRemoteState().devices;
-  patch({ devices: before.filter((device) => device.id !== id) });
+  const removed = removedWith(before, id);
+  patch({ devices: before.filter((device) => !removed.has(device.id)) });
   if (mockFixtures) return true;
   const client = await loadConnectClient();
   if (!client) return false;
   try {
     await client.revokeDevice(id);
-    const revokedSelf = getRemoteState().device?.id === id;
+    // This app goes too when the computer it runs on is removed.
+    const self = getRemoteState().device?.id;
+    const revokedSelf = self !== undefined && removed.has(self);
     pushToast({ variant: "success", title: i18n.t("settings:devices.toasts.revoked") });
     if (revokedSelf) {
       // These credentials are the device that was just revoked. Keeping them
@@ -2886,11 +2939,12 @@ export async function revokeDevice(id: string): Promise<boolean> {
     }
     return true;
   } catch (error) {
-    patch({ devices: before, error: describe(error) });
+    const remote = deviceActionError(error);
+    patch({ devices: before, error: remote });
     pushToast({
       variant: "error",
       title: i18n.t("settings:devices.toasts.revokeFailed"),
-      description: remoteErrorText(describe(error)),
+      description: remoteErrorText(remote),
     });
     return false;
   }

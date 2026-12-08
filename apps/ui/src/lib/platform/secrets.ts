@@ -82,6 +82,14 @@ const memory = new Map<string, string>();
  * after a sign-out would bring the credential back.
  */
 const generations = new Map<string, number>();
+/**
+ * Keys a native store failed to read this page load (a keystore that was
+ * busy or not ready), as opposed to keys it has no entry for. Such a key is
+ * not "signed out" or "no device key": `getSecretStrict` asks again and,
+ * failing that, throws, so nothing replaces a value that is only out of
+ * reach for now (ADR-100).
+ */
+const unreadable = new Set<string>();
 let prepared: Promise<void> | null = null;
 let webDb: Promise<IDBDatabase | null> | null = null;
 let webKey: Promise<CryptoKey | null> | null = null;
@@ -156,6 +164,78 @@ export async function getSecret(key: string): Promise<string | null> {
   return value;
 }
 
+/** Thrown by `getSecretStrict` for a key the store could not read. */
+export class SecretUnreadableError extends Error {
+  constructor(readonly key: string) {
+    super(i18n.t("shell:secureStorage.readFailed"));
+    this.name = "SecretUnreadableError";
+  }
+}
+
+/** Waits between strict reads of a native store that failed to answer. */
+const STRICT_READ_RETRY_MS = [150, 600] as const;
+
+/**
+ * Reads one secret, telling "never stored" (`null`) from "the store could
+ * not answer" (throws {@link SecretUnreadableError}, after retrying).
+ *
+ * For values whose absence starts something new: the device's key (a new
+ * key is a new device on rein-connect) and the rein-connect session (none
+ * means signed out). With `getSecret`, a keystore hiccup at start read as
+ * "none", and the app made a new device or showed itself signed out.
+ */
+export async function getSecretStrict(key: string): Promise<string | null> {
+  await prepareSecrets();
+  if (hostedLeavesAlone(key)) return null;
+  if (memory.has(key)) return memory.get(key) ?? null;
+  if (secretShell() === "web") return null;
+  for (let attempt = 0; ; attempt += 1) {
+    const since = generation(key);
+    const value = await tryReadSlot(currentSlot(key));
+    // A write or delete made during the read is newer than what was read.
+    if (generation(key) !== since) return memory.get(key) ?? null;
+    if (value !== undefined) {
+      unreadable.delete(key);
+      if (value !== null) {
+        memory.set(key, value);
+        return value;
+      }
+      // No current entry: a 1.x copy may still be carried over.
+      return getSecret(key);
+    }
+    const wait = STRICT_READ_RETRY_MS[attempt];
+    if (wait === undefined) break;
+    await new Promise((resolve) => setTimeout(resolve, wait));
+  }
+  unreadable.add(key);
+  throw new SecretUnreadableError(key);
+}
+
+/**
+ * Reads one secret from the store itself, past this page's cache, and
+ * caches what it finds. Another tab or window of the same build may have
+ * written it since this page loaded (a rotated rein-connect session, ADR-100).
+ * Null when it is not stored or can't be read now.
+ */
+export async function readSecretFresh(key: string): Promise<string | null> {
+  await prepareSecrets();
+  if (hostedLeavesAlone(key)) return null;
+  const since = generation(key);
+  const value =
+    secretShell() === "web"
+      ? await readWebSecretFromDisk(key)
+      : await tryReadSlot(currentSlot(key));
+  if (value === undefined) return memory.get(key) ?? null;
+  // A write or delete made here during the read is newer than what was read.
+  if (generation(key) !== since) return memory.get(key) ?? null;
+  if (value === null) {
+    memory.delete(key);
+  } else {
+    memory.set(key, value);
+  }
+  return value;
+}
+
 /** Stores one secret and makes it visible to later synchronous reads. */
 export async function setSecret(key: string, value: string): Promise<void> {
   await prepareSecrets();
@@ -187,6 +267,7 @@ export function prepareSecrets(): Promise<void> {
 /** Clears the in-memory cache between tests. */
 export function resetSecretStoreForTests(): void {
   memory.clear();
+  unreadable.clear();
   generations.clear();
   prepared = null;
   webDb = null;
@@ -252,7 +333,14 @@ async function loadAll(): Promise<void> {
     await migrateLegacyWebSecrets();
   } else {
     for (const key of KNOWN_KEYS) {
-      const value = await readCarryingOver(key);
+      const current = await tryReadSlot(currentSlot(key));
+      if (current === undefined) {
+        // Not absent, only out of reach for now: never carried over from
+        // 1.x over it, and asked again when it is needed.
+        unreadable.add(key);
+        continue;
+      }
+      const value = current ?? (await readCarryingOver(key));
       if (value !== null) memory.set(key, value);
     }
   }
@@ -359,6 +447,14 @@ async function readCarryingOver(key: string): Promise<string | null> {
 }
 
 async function readSlot(slot: Slot): Promise<string | null> {
+  return (await tryReadSlot(slot)) ?? null;
+}
+
+/**
+ * Reads one native entry: its value, `null` when there is none, or
+ * `undefined` when the store failed to answer.
+ */
+async function tryReadSlot(slot: Slot): Promise<string | null | undefined> {
   const shell = secretShell();
   const shellInternals = internals();
   if (shell === "web" || !shellInternals) return null;
@@ -371,7 +467,7 @@ async function readSlot(slot: Slot): Promise<string | null> {
     }
     return await shellInternals.invoke<string | null>("keychain_get", slot);
   } catch {
-    return null;
+    return undefined;
   }
 }
 
@@ -424,9 +520,12 @@ async function persist(key: string, value: string): Promise<void> {
   // Synchronously, before any await, so a later delete supersedes this write.
   const own = nextGeneration(key);
   if (secretShell() !== "web") {
-    // The cache still serves this page load; a keychain that rejects a write
-    // must not make the caller believe a credential is durable.
-    await writeSlot(currentSlot(key), value);
+    // The cache still serves this page load. A write the store refused is
+    // said out loud: it is the difference between staying signed in and
+    // being signed out at the next start (ADR-100).
+    if (!(await writeSlot(currentSlot(key), value))) {
+      console.warn(`rein: the system keychain did not store ${key}`);
+    }
     return;
   }
   try {
@@ -921,6 +1020,36 @@ async function moveLegacyWebSecrets(live: () => boolean): Promise<void> {
 
 async function readWebSecret(key: string): Promise<string | null> {
   return memory.get(key) ?? null;
+}
+
+/**
+ * Decrypts one web record from IndexedDB itself: its value, `null` when
+ * there is none, or `undefined` when the database can't be read now.
+ */
+async function readWebSecretFromDisk(key: string): Promise<string | null | undefined> {
+  const database = await openWebDatabase();
+  if (!database) return undefined;
+  const wrapping = await wrappingKey(database);
+  if (!wrapping) return undefined;
+  try {
+    const transaction = database.transaction(RECORD_STORE, "readonly");
+    const record = await requestResult<StoredRecord | undefined>(
+      transaction.objectStore(RECORD_STORE).get(key),
+    );
+    if (!record) return null;
+    const plaintext = await browserCrypto()?.subtle?.decrypt(
+      {
+        name: "AES-GCM",
+        iv: record.iv as BufferSource,
+        additionalData: new TextEncoder().encode(record.key),
+      },
+      wrapping,
+      record.data,
+    );
+    return plaintext ? new TextDecoder().decode(plaintext) : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**

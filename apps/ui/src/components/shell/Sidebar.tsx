@@ -62,6 +62,7 @@ import {
   useProjectDrag,
 } from "@/features/projects/SidebarProjects";
 import { loadProjects, sidebarProjects, useProjects } from "@/features/projects/store";
+import { accountDeviceCount } from "@/features/remote/deviceGroups";
 import { UseThisMachineButton } from "@/features/remote/LocalMachineAction";
 import { forgetMachine, pickMachine, useRemote } from "@/features/remote/remoteStore";
 import { loadSkills, useSkills } from "@/features/skills/store";
@@ -848,7 +849,8 @@ function SettingsSidebar() {
   const skillInventory = useSkills((state) => state.inventory);
   const skills = skillInventory?.skills ?? NO_SKILLS;
   const daemonHost = useApp((state) => state.localHostId);
-  const deviceCount = useRemote((state) => state.devices.length);
+  // A computer and the rein app on it count once (ADR-100); removed ones not at all.
+  const deviceCount = useRemote((state) => accountDeviceCount(state.devices));
   // Settings → Memory exists only on a daemon that has memory.
   const memorySupported = useMemory((state) => state.supported === true);
   useHarnessVersions();

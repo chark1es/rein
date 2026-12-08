@@ -10,6 +10,7 @@ import {
   deleteSecret,
   forgetSecret,
   getSecret,
+  getSecretStrict,
   peekSecret,
   setSecret,
 } from "@/lib/platform/secrets";
@@ -1418,7 +1419,10 @@ function withIdentityLock<T>(task: () => Promise<T>): Promise<T> {
  */
 export function ensureDeviceIdentity(): Promise<string> {
   return withIdentityLock(async () => {
-    const existing = await getSecret(IDENTITY_KEY);
+    // Strict: a key the keystore could not read right now is not a missing
+    // key. Making a new one would make this a new device on rein-connect
+    // and sign it out (ADR-100); the caller fails and tries again instead.
+    const existing = await getSecretStrict(IDENTITY_KEY);
     if (existing) return existing;
     const identity = generate_identity();
     await setSecret(IDENTITY_KEY, identity);

@@ -380,7 +380,8 @@
     "unavailable": "El almacenamiento seguro no está disponible en este navegador.",
     "requestFailed": "La solicitud a IndexedDB falló.",
     "writeFailed": "La escritura en IndexedDB falló.",
-    "writeAborted": "La escritura en IndexedDB se interrumpió."
+    "writeAborted": "La escritura en IndexedDB se interrumpió.",
+    "readFailed": "El almacenamiento seguro de este dispositivo no respondió. Inténtalo de nuevo en un momento."
   },
   "undo": {
     "settled_one": "{{count, number}} hilo resuelto",

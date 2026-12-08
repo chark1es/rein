@@ -11,6 +11,8 @@
 import {
   deleteSecret as deletePlatformSecret,
   getSecret as getPlatformSecret,
+  getSecretStrict as getPlatformSecretStrict,
+  readSecretFresh as readPlatformSecretFresh,
   setSecret as setPlatformSecret,
 } from "@/lib/platform/secrets";
 
@@ -19,6 +21,19 @@ const PREFIX = "rein.remote.";
 /** Reads one connect secret, or `null` when it was never stored. */
 export function getSecret(key: string): Promise<string | null> {
   return getPlatformSecret(PREFIX + key);
+}
+
+/**
+ * Reads one connect secret, throwing when the store could not answer rather
+ * than reporting it missing (`getSecretStrict`).
+ */
+export function getSecretStrict(key: string): Promise<string | null> {
+  return getPlatformSecretStrict(PREFIX + key);
+}
+
+/** Reads one connect secret past this page's cache (`readSecretFresh`). */
+export function readSecretFresh(key: string): Promise<string | null> {
+  return readPlatformSecretFresh(PREFIX + key);
 }
 
 /** Stores one connect secret. */

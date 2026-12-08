@@ -40,8 +40,9 @@ import { ensureDeviceIdentity, RelayMintError } from "@/lib/client/secure";
 import { loadTransportWasm } from "@/lib/client/wasm";
 import { MACHINES_FILTER_HEADERS, machinesFilter, PROOF_HEADERS } from "@/lib/legacy";
 
+import { type DeviceLabel, deviceLabel, platformFromUserAgent } from "./deviceName";
 import { RemoteFailure } from "./remoteError";
-import { deleteSecret, getSecret, setSecret } from "./secretStore";
+import { deleteSecret, getSecretStrict, readSecretFresh, setSecret } from "./secretStore";
 
 const CREDENTIALS_KEY = "credentials";
 
@@ -144,6 +145,16 @@ const TOKEN_EXPIRY_SLACK_MS = 30_000;
  */
 const SESSION_REFUSAL_CODES = new Set(["invalid_grant", "invalid_token"]);
 
+/**
+ * Whether rein-connect refused this session's refresh token for good
+ * (`invalid_grant`: expired, rotated away or revoked). Only this, or a
+ * revoked device, means signed out; a network error, a 5xx or a rate limit
+ * leaves the session as it is (ADR-100).
+ */
+export function isRefreshRefused(error: unknown): boolean {
+  return (error as Partial<ConnectError> | null)?.code === "invalid_grant";
+}
+
 /** Whether rein-connect refused the session itself, as opposed to failing. */
 function isSessionRefusal(error: unknown): boolean {
   const code = (error as Partial<ConnectError> | null)?.code;
@@ -208,6 +219,7 @@ export function base64UrlToHex(value: string): string {
 export async function deviceRegistration(
   kind: ConnectDeviceKind,
   name: string,
+  platform: string = platformLabel(),
 ): Promise<DeviceRegistration> {
   await loadTransportWasm();
   const identity = await ensureDeviceIdentity();
@@ -220,20 +232,15 @@ export async function deviceRegistration(
     kind,
     proof_public_key: publicIdentity.proofPublicKey,
     noise_static_public_key: publicIdentity.noisePublic,
-    platform: platformLabel(),
+    platform,
     machine_name: kind === "daemon" ? name : null,
   };
 }
 
+/** The platform the user agent names; the shells report theirs (`deviceName.ts`). */
 export function platformLabel(): string {
   if (typeof navigator === "undefined") return "web";
-  const ua = navigator.userAgent;
-  if (/Android/i.test(ua)) return "android";
-  if (/iPhone|iPad|iPod/i.test(ua)) return "ios";
-  if (/Macintosh/i.test(ua)) return "macos";
-  if (/Windows/i.test(ua)) return "windows";
-  if (/Linux/i.test(ua)) return "linux";
-  return "web";
+  return platformFromUserAgent(navigator.userAgent, navigator.maxTouchPoints ?? 0);
 }
 
 async function randomNonce(): Promise<string> {
@@ -267,19 +274,43 @@ function withCredentialsLock<T>(task: () => Promise<T>): Promise<T> {
   return result;
 }
 
-/** Reads the persisted credentials, if this device is signed in. */
+function parseCredentials(raw: string | null): RemoteCredentials | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as RemoteCredentials;
+    if (!parsed.connectUrl || !parsed.tokens?.access_token) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Reads the persisted credentials, if this device is signed in.
+ *
+ * Rejects when the secret store could not answer (ADR-100): that is not
+ * "signed out", and the caller must not act as if it were.
+ */
 export function readCredentials(): Promise<RemoteCredentials | null> {
-  return withCredentialsLock(async () => {
-    const raw = await getSecret(CREDENTIALS_KEY);
-    if (!raw) return null;
-    try {
-      const parsed = JSON.parse(raw) as RemoteCredentials;
-      if (!parsed.connectUrl || !parsed.tokens?.access_token) return null;
-      return parsed;
-    } catch {
-      return null;
-    }
-  });
+  return withCredentialsLock(async () => parseCredentials(await getSecretStrict(CREDENTIALS_KEY)));
+}
+
+/**
+ * Runs `task` while no other tab or window of this browser refreshes the
+ * same session (the Web Locks API). Several tabs of the web app share one
+ * stored session; without this, two could rotate one refresh token, and
+ * rein-connect revokes the whole session when a rotated token comes back
+ * after its grace (ADR-011). The desktop and phone run one page.
+ */
+function withRefreshLock<T>(task: () => Promise<T>): Promise<T> {
+  const locks = typeof navigator === "undefined" ? undefined : navigator.locks;
+  if (typeof locks?.request !== "function") return task();
+  return locks.request("rein.connect.refresh", task) as Promise<T>;
+}
+
+/** The session another tab saved, read past this page's cache. */
+function readCredentialsFresh(): Promise<RemoteCredentials | null> {
+  return withCredentialsLock(async () => parseCredentials(await readSecretFresh(CREDENTIALS_KEY)));
 }
 
 export function writeCredentials(credentials: RemoteCredentials): Promise<void> {
@@ -288,6 +319,25 @@ export function writeCredentials(credentials: RemoteCredentials): Promise<void> 
 
 export function clearCredentials(): Promise<void> {
   return withCredentialsLock(() => deleteSecret(CREDENTIALS_KEY));
+}
+
+/**
+ * Whether other pages of this build may hold the same session: the browser,
+ * where every tab of the app shares one stored session. The desktop and
+ * phone run one page each.
+ */
+function shareSessionAcrossPages(): boolean {
+  if (typeof window === "undefined") return false;
+  return !(window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+}
+
+/** This device's name for a refresh, or nothing when it can't be had. */
+async function deviceLabelForRefresh(): Promise<DeviceLabel | null> {
+  try {
+    return await deviceLabel();
+  } catch {
+    return null;
+  }
 }
 
 /** Demo mode (ADR-069) never reaches a relay, whatever asks. */
@@ -460,7 +510,28 @@ export class ConnectClient {
 
   private async refresh(): Promise<void> {
     if (this.refreshing) return this.refreshing;
-    this.refreshing = (async () => {
+    this.refreshing = withRefreshLock(async () => {
+      // Another tab may have rotated the token while this one waited for the
+      // lock, or since it loaded. Its saved session is the live one; a token
+      // it still has time on needs no refresh of its own.
+      if (shareSessionAcrossPages()) {
+        const saved = await readCredentialsFresh();
+        if (
+          !this.closed &&
+          saved !== null &&
+          saved.connectUrl === this.connectUrl &&
+          saved.device.id === this.credentials.device.id &&
+          saved.tokens.refresh_token !== this.credentials.tokens.refresh_token
+        ) {
+          this.credentials = {
+            ...this.credentials,
+            tokens: saved.tokens,
+            expires_at: saved.expires_at,
+          };
+          if (Date.now() < saved.expires_at) return;
+        }
+      }
+      const label = await deviceLabelForRefresh();
       const tokens = normalizeTokens(
         await publicJson<{
           access_token: string;
@@ -469,12 +540,19 @@ export class ConnectClient {
           token_type: string;
         }>(this.connectUrl, "/v1/auth/refresh", {
           method: "POST",
-          body: { refresh_token: this.credentials.tokens.refresh_token },
+          body: {
+            refresh_token: this.credentials.tokens.refresh_token,
+            // The relay takes the name unless a person renamed the device,
+            // so devices named before ADR-100 get a real name (ADR-100).
+            ...(label ? { device_name: label.name, platform: label.platform } : {}),
+          },
         }),
       );
       this.credentials = { ...this.credentials, tokens };
+      // Saved before anything uses the new token: rein-connect already
+      // retired the old one, and a quit now must not leave it on disk.
       await this.persist();
-    })();
+    });
     try {
       await this.refreshing;
     } finally {

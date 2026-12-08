@@ -24,6 +24,7 @@ const secrets = vi.hoisted(() => new Map<string, string>());
 
 vi.mock("@/lib/platform/secrets", () => ({
   getSecret: async (key: string) => secrets.get(key) ?? null,
+  getSecretStrict: async (key: string) => secrets.get(key) ?? null,
   peekSecret: (key: string) => secrets.get(key) ?? null,
   setSecret: async (key: string, value: string) => {
     secrets.set(key, value);

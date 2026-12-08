@@ -20,6 +20,10 @@ export type RemoteError =
   | { kind: "revokedDuringSignIn" }
   /** Revoked from another device while signed in here. */
   | { kind: "deviceRemoved" }
+  /** rein-connect refused this device's session for good (ADR-100). */
+  | { kind: "sessionEnded" }
+  /** The relay refused to remove a device for want of a scope (an older relay). */
+  | { kind: "removeDeviceRefused" }
   | { kind: "noNoiseKey"; params: { name: string } }
   | { kind: "notPairingLink" }
   /** A pasted link or code that isn't one; it says nothing of a QR code. */
@@ -53,6 +57,10 @@ export function remoteErrorText(error: RemoteError): string {
       return i18n.t("settings:connect.errors.revokedDuringSignIn");
     case "deviceRemoved":
       return i18n.t("settings:connect.errors.deviceRemoved");
+    case "sessionEnded":
+      return i18n.t("settings:connect.errors.sessionEnded");
+    case "removeDeviceRefused":
+      return i18n.t("settings:devices.errors.removeRefused");
     case "noNoiseKey":
       return i18n.t("sidebar:hosts.errors.noNoiseKey", {
         name: error.params.name,

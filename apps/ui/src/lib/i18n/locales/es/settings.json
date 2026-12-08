@@ -663,7 +663,8 @@
       "revoke": "{{name}} pierde el acceso a tu cuenta hasta que vuelva a iniciar sesión.",
       "disconnect": "{{name}} sale de tu cuenta. Sus hilos dejan de mostrarse aquí hasta que vuelva a iniciar sesión.",
       "signOut": "Este dispositivo deja de llegar a tus hosts hasta que vuelvas a iniciar sesión.",
-      "signOutDesktop": "Esta app deja de llegar a tus hosts hasta que vuelvas a iniciar sesión. Este equipo sigue accesible desde tus otros dispositivos."
+      "signOutDesktop": "Esta app deja de llegar a tus hosts hasta que vuelvas a iniciar sesión. Este equipo sigue accesible desde tus otros dispositivos.",
+      "removeComputer": "{{name}} sale de tu cuenta, junto con la app de rein que tiene. Tus otros dispositivos no podrán llegar a ella hasta que vuelva a iniciar sesión."
     },
     "signOut": "Cerrar sesión",
     "scopes": {
@@ -719,6 +720,17 @@
       "renameFailed": "No se pudo cambiar el nombre del dispositivo.",
       "revoked": "Dispositivo revocado. Su próxima solicitud fallará.",
       "revokeFailed": "No se pudo revocar el dispositivo."
+    },
+    "errors": {
+      "removeRefused": "Esta versión de rein-connect es demasiado antigua para gestionar dispositivos desde aquí. Usa la app de rein en tu computadora o actualiza rein-connect."
+    },
+    "includesApp": "Incluye la app de rein",
+    "autoName": {
+      "browser": "Navegador",
+      "browserOn": "{{browser}} en {{system}}",
+      "androidPhone": "Teléfono Android",
+      "windowsPc": "PC con Windows",
+      "computer": "Computadora"
     }
   },
   "account": {
@@ -799,7 +811,8 @@
       "expired": "Ese código ha caducado.",
       "noSignInWindow": "Esta aplicación no puede abrir una ventana de inicio de sesión.",
       "revokedDuringSignIn": "Este dispositivo se quitó de tu cuenta mientras iniciabas sesión. Ya tiene una clave nueva, así que vuelve a iniciar sesión.",
-      "status": "rein-connect respondió {{status}}."
+      "status": "rein-connect respondió {{status}}.",
+      "sessionEnded": "Tu sesión de rein-connect terminó. Vuelve a iniciar sesión para llegar a tus computadoras."
     }
   },
   "localMachine": {
