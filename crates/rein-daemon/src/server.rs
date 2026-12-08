@@ -147,6 +147,8 @@ pub struct AppState {
     pub schedules: Arc<crate::schedules::ScheduleService>,
     /// Cross-harness memory (ADR-085).
     pub memory: Arc<crate::memory::MemoryService>,
+    /// Whether this machine is usually on (ADR-115).
+    pub uptime: Arc<crate::uptime::UptimeTracker>,
     /// Server boot time, for `/healthz`.
     pub started: Instant,
 }
@@ -1907,6 +1909,7 @@ impl Connection {
                                     .continue_after_restart,
                             ),
                             thread_search: true,
+                            always_on: self.state.uptime.always_on(),
                         })
                     }
                 }
