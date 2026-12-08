@@ -1441,7 +1441,7 @@ function PrDetail({
               <span aria-current="page">#{number}</span>
             </nav>
           )}
-          <h1 style={{ fontSize: 16, lineHeight: "22px" }}>
+          <h1 style={isPhone ? undefined : { fontSize: 16, lineHeight: "22px" }}>
             {pr.summary.title} <span className="q-faint font-normal">#{number}</span>
           </h1>
           {isPhone ? (

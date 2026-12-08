@@ -232,3 +232,28 @@
     width: auto;
   }
 }
+
+@media (max-width: 639px) {
+  /* A pushed screen's title (MCP servers, Skills) is the same 20/600 title,
+     16 px under the "‹ Settings" nav, as every Settings page's. */
+  .q-ph-lt.q-ph-pushed-title {
+    font-size: 20px;
+    line-height: 28px;
+    letter-spacing: -0.015em;
+    padding: 16px 16px 12px;
+  }
+}
+
+@media (max-width: 639px) {
+  /* A pull request is a pushed screen too: the same title, under the same
+     gap, as Settings pages. Its long title wraps instead of running off. */
+  .q-ph .q-pr-head {
+    padding-top: 16px;
+  }
+  .q-ph .q-pr-head h1 {
+    font-size: 20px;
+    line-height: 28px;
+    letter-spacing: -0.015em;
+    white-space: normal;
+  }
+}
