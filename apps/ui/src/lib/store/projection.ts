@@ -514,14 +514,14 @@ function foldInto(draft: Draft, event: Event, at: string): void {
     case "thread_moved": {
       // A move happens between turns, like a provider switch: its own row.
       const id = `moved:${event.to}:${at}`;
-      if (log.turns.some((turn) => turn.id === id)) return log;
+      if (turnIndex(draft.log, id) >= 0) return;
       const item: ThreadMovedItem = {
         kind: "thread_moved",
         itemId: id,
         from: event.from,
         to: event.to,
       };
-      log.turns.push({
+      addTurn(draft, {
         id,
         startedAt: at,
         status: "completed",
@@ -530,7 +530,7 @@ function foldInto(draft: Draft, event: Event, at: string): void {
         changes: null,
         divider: true,
       });
-      return log;
+      return;
     }
 
     case "message_delta": {
