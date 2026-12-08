@@ -868,6 +868,33 @@ impl Store {
         Ok((user, device))
     }
 
+    /// The pending, unexpired computer sign-in whose code is `user_code`
+    /// (ADR-117), compared as [`user_codes_match`] does: ignoring case,
+    /// dashes and spaces.
+    pub async fn pending_daemon_grant_by_code(
+        &self,
+        user_code: &str,
+    ) -> Result<Option<DeviceGrantRow>> {
+        let code = normalized_user_code(user_code);
+        if code.is_empty() {
+            return Ok(None);
+        }
+        let grant = sqlx::query_as::<_, DeviceGrantRow>(
+            "SELECT id, provider_id, device_code, user_code, verification_uri,
+             verification_uri_complete, interval_secs, expires_at, status, device_kind,
+             device_name, proof_public_key, noise_static_public_key, platform, machine_name,
+             user_id, device_id, session_id, refresh_ciphertext, last_polled_at
+             FROM device_authorizations
+             WHERE status = 'pending' AND device_kind = 'daemon' AND expires_at > now()
+               AND upper(translate(user_code, '- ', '')) = $1
+             ORDER BY created_at DESC LIMIT 1",
+        )
+        .bind(code)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(grant)
+    }
+
     /// Approves a pending daemon grant for an already signed-in user, with no
     /// OIDC profile (ADR-096): the desktop's own session vouches for the
     /// account.
@@ -886,6 +913,7 @@ impl Store {
         user_code: &str,
         user_id: Uuid,
         approver_device_id: Uuid,
+        approver_on_this_computer: bool,
     ) -> Result<DeviceRow> {
         let mut tx = self.pool.begin().await?;
         let grant = sqlx::query_as::<_, DeviceGrantRow>(
@@ -920,7 +948,10 @@ impl Store {
                 return match (grant.user_id, grant.device_id) {
                     (Some(owner), Some(device_id)) if owner == user_id => {
                         let device = self.device_in_tx(&mut tx, device_id).await?;
-                        set_host_machine_in(&mut tx, user_id, approver_device_id, &device).await?;
+                        if approver_on_this_computer {
+                            set_host_machine_in(&mut tx, user_id, approver_device_id, &device)
+                                .await?;
+                        }
                         tx.commit().await?;
                         Ok(device)
                     }
@@ -990,7 +1021,12 @@ impl Store {
         .bind(&ciphertext)
         .execute(&mut *tx)
         .await?;
-        set_host_machine_in(&mut tx, user_id, approver_device_id, &device).await?;
+        // Only the desktop app approving its own computer's sign-in (ADR-096)
+        // says where it runs. A phone approving a headless computer by its
+        // code (ADR-117) runs somewhere else.
+        if approver_on_this_computer {
+            set_host_machine_in(&mut tx, user_id, approver_device_id, &device).await?;
+        }
         tx.commit().await?;
         self.relinked.mark(relinked);
         Ok(device)
@@ -3569,6 +3605,14 @@ where
 
 /// Whether two device-grant user codes are the same, ignoring case, dashes
 /// and spaces, compared in constant time.
+/// A device code as compared: upper case, without dashes or whitespace.
+pub fn normalized_user_code(code: &str) -> String {
+    code.chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .flat_map(char::to_uppercase)
+        .collect()
+}
+
 pub fn user_codes_match(stored: &str, given: &str) -> bool {
     use subtle::ConstantTimeEq as _;
     let normalize = |code: &str| -> Vec<u8> {

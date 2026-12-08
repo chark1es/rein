@@ -27,7 +27,8 @@ use rein_protocol::skills::{
 use rein_protocol::{
     ACCOUNT_DELETE_CONFIRMATION, AccountDeleteRequest, AuditEntry, AuditIngestRequest, AuditPage,
     ConnectDevice, ConnectMeResponse, ConnectPushStatus, ConnectSessionTokens,
-    DeviceGrantApproveRequest, DeviceGrantApproveResponse, DeviceGrantPollRequest,
+    DeviceGrantApproveRequest, DeviceGrantApproveResponse, DeviceGrantLookupRequest,
+    DeviceGrantLookupResponse, DeviceGrantPollRequest,
     DeviceGrantPollResponse, DeviceGrantStartRequest, DeviceGrantStartResponse, DeviceGrantStatus,
     DeviceRegistration, DeviceRenameRequest, GuestHttpRequest, LoginCompleteRequest,
     LoginCompleteResponse, LoginStartRequest, LoginStartResponse, LogoutRequest,
@@ -148,6 +149,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/auth/device/start", post(device_start))
         .route("/v1/auth/device/poll", post(device_poll))
         .route("/v1/auth/device/approve", post(device_approve))
+        .route("/v1/auth/device/lookup", post(device_lookup))
         .route("/v1/auth/refresh", post(refresh))
         .route("/v1/auth/logout", post(logout))
         .route("/v1/me", get(me).delete(delete_account))
@@ -1217,15 +1219,30 @@ async fn device_approve(
     // checks before the grant is read included. (A rate-limited request is
     // not: writing a row for each would undo the limit.)
     let approval = async {
-        if authed.device.kind != rein_protocol::ConnectDeviceKind::Desktop.as_str() {
-            return Err(AppError::forbidden_hint(
-                "desktop_required",
-                "only the desktop app can sign its computer in",
-                "Sign the computer in from the rein desktop app, or run `reind login` on it.",
-            ));
-        }
-        let grant_id = Uuid::parse_str(&request.grant_id)
-            .map_err(|_| AppError::bad_request("grant_invalid", "grant_id is not a UUID"))?;
+        // Any app the person signed in to may approve a computer (ADR-117):
+        // the desktop for its own computer (ADR-096), and the phone, browser
+        // or desktop for a headless one by its code. A computer may not.
+        require_app_device(&authed)?;
+        let desktop = authed.device.kind == rein_protocol::ConnectDeviceKind::Desktop.as_str();
+        let (grant_id, on_this_computer) = match request.grant_id.as_deref() {
+            Some(id) => (
+                Uuid::parse_str(id).map_err(|_| {
+                    AppError::bad_request("grant_invalid", "grant_id is not a UUID")
+                })?,
+                // Naming the grant is the desktop app approving the daemon it
+                // reaches over loopback.
+                desktop,
+            ),
+            None => (
+                state
+                    .store
+                    .pending_daemon_grant_by_code(&request.user_code)
+                    .await?
+                    .ok_or_else(no_grant_with_code)?
+                    .id,
+                false,
+            ),
+        };
         state
             .store
             .approve_grant_for_user(
@@ -1235,14 +1252,22 @@ async fn device_approve(
                 &request.user_code,
                 authed.user.id,
                 authed.device.id,
+                on_this_computer,
             )
             .await
     };
     let device = match approval.await {
         Ok(device) => device,
         Err(error) => {
-            // A malformed id is kept only as far as an id could reach.
-            let target: String = request.grant_id.chars().take(64).collect();
+            // A malformed id is kept only as far as an id could reach; a
+            // code is never written down.
+            let target: String = request
+                .grant_id
+                .as_deref()
+                .unwrap_or("by_code")
+                .chars()
+                .take(64)
+                .collect();
             state
                 .store
                 .audit(
@@ -1258,7 +1283,7 @@ async fn device_approve(
             return Err(error);
         }
     };
-    let grant_id = request.grant_id.as_str();
+    let grant_id = request.grant_id.as_deref().unwrap_or("by_code");
     state
         .store
         .audit(
@@ -1276,6 +1301,67 @@ async fn device_approve(
         .ok();
     Ok(Json(DeviceGrantApproveResponse {
         device: device.to_wire(),
+    }))
+}
+
+/// Fails unless the caller is an app the person signed in to (`desktop`,
+/// `mobile`, `web`): a computer cannot approve another one.
+fn require_app_device(authed: &Authed) -> Result<()> {
+    let kind = rein_protocol::ConnectDeviceKind::parse(&authed.device.kind);
+    if matches!(
+        kind,
+        Some(
+            rein_protocol::ConnectDeviceKind::Desktop
+                | rein_protocol::ConnectDeviceKind::Mobile
+                | rein_protocol::ConnectDeviceKind::Web
+        )
+    ) {
+        Ok(())
+    } else {
+        Err(AppError::forbidden_hint(
+            "app_required",
+            "only an app you signed in to can approve a computer",
+            "Approve it from the rein app on your phone, desktop or browser.",
+        ))
+    }
+}
+
+/// No computer is waiting with the code; a wrong code and an expired one
+/// read the same.
+fn no_grant_with_code() -> AppError {
+    AppError::not_found_hint(
+        "grant_not_found",
+        "no computer is waiting with that code",
+        "Check the code `reind up` printed, or run it again: a code lasts a few minutes.",
+    )
+}
+
+/// Names the computer waiting with a code, so the approving app can show
+/// what it is about to let in (ADR-117).
+async fn device_lookup(
+    State(state): State<AppState>,
+    authed: Authed,
+    Json(request): Json<DeviceGrantLookupRequest>,
+) -> Result<Json<DeviceGrantLookupResponse>> {
+    // The same budget as approving: a code is only guessable by asking.
+    state.rate.check(
+        "device_approve",
+        &authed.user.id.to_string(),
+        state.config.rate_limits.auth_per_minute,
+        Duration::from_secs(60),
+    )?;
+    require_app_device(&authed)?;
+    let grant = state
+        .store
+        .pending_daemon_grant_by_code(&request.user_code)
+        .await?
+        .ok_or_else(no_grant_with_code)?;
+    Ok(Json(DeviceGrantLookupResponse {
+        grant_id: grant.id.to_string(),
+        machine_name: grant.machine_name.clone(),
+        platform: grant.platform.clone(),
+        user_code: grant.user_code.clone(),
+        expires_at: grant.expires_at,
     }))
 }
 

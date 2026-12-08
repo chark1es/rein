@@ -1126,14 +1126,47 @@ pub struct DeviceGrantStartResponse {
 ///
 /// A signed-in desktop approves the device grant its own computer's daemon
 /// started, so signing in on the desktop also makes the computer reachable
-/// without a second trip through the browser. Only a `desktop` device may
-/// call it, and only for a pending `daemon` grant whose code matches.
+/// without a second trip through the browser, and lets any signed-in app
+/// approve a headless computer by the code it printed (ADR-117). Only a
+/// pending `daemon` grant whose code matches can be approved.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct DeviceGrantApproveRequest {
-    /// Connect-side grant id from the daemon's `device/start`.
-    pub grant_id: String,
-    /// The user code the same start returned.
+    /// Connect-side grant id from the daemon's `device/start`. The desktop
+    /// app approving its own computer names it (ADR-096). Omitted when a
+    /// person approves a computer by the code it printed (ADR-117): the
+    /// relay finds the pending computer sign-in with that code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub grant_id: Option<String>,
+    /// The user code the same start returned, or the one the computer
+    /// printed.
     pub user_code: String,
+}
+
+/// `POST /v1/auth/device/lookup`: which computer is waiting with this code
+/// (ADR-117). Any signed-in app of the account may ask, before it approves.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct DeviceGrantLookupRequest {
+    /// The code the computer printed.
+    pub user_code: String,
+}
+
+/// The computer waiting for approval with a code (ADR-117).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct DeviceGrantLookupResponse {
+    /// Connect-side grant id, passed back to approve.
+    pub grant_id: String,
+    /// The name the computer gives itself (its host name).
+    #[serde(default)]
+    pub machine_name: Option<String>,
+    /// Its platform label (`linux`, `macos`, `windows`), when it said.
+    #[serde(default)]
+    pub platform: Option<String>,
+    /// The code, as the computer shows it.
+    pub user_code: String,
+    /// When the request lapses.
+    #[ts(type = "string")]
+    pub expires_at: DateTime<Utc>,
 }
 
 /// Response to `POST /v1/auth/device/approve`.
