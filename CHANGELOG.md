@@ -7,6 +7,18 @@ All notable changes to rein are recorded here. The format follows
 
 ### Added
 
+- **A Welcome page that gets a new computer ready.** The first time the desktop app starts on a
+  computer with no threads, it opens a page that installs Claude Code, Codex, OpenCode or
+  Antigravity with each vendor's own installer (the exact command is shown, its output streams,
+  Cancel stops it and everything it started, on Windows too, and rein finds the new CLI where the
+  installer put it without a restart), and signs in to Claude Code and Codex in the app: open the sign-in page, then
+  paste the code or enter the device code. **Set up all** does every agent. The same page links
+  the phone app (a QR code to the latest release for Android; the web app for iPhone, which isn't
+  in the App Store yet), signs this computer in to rein-connect so the phone finds it, and imports
+  your existing projects. Open it again from Settings → General. A sign-in's link and code only
+  reach the window that started it (or another admin window once that one closes or loses
+  `admin`), never a device without `admin`; what a CLI printed as its sign-in failed shows only in
+  admin windows. See [docs/welcome.md](docs/welcome.md).
 - **Regenerate a thread's title.** **Regenerate title** in the thread menu or the palette asks the
   title model again; the title shimmers in the sidebar while it writes, and a rename you make
   meanwhile wins ([docs/thread-extras.md](docs/thread-extras.md), ADR-112).

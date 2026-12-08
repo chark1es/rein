@@ -247,8 +247,9 @@ jobs:
             exit 1
           fi
 
-  # The close path's Windows fallback (a cloned console handle) only runs on
-  # Windows, so its unit tests get their own job instead of the Linux suite.
+  # The close path's Windows fallback (a cloned console handle) and the `.cmd`
+  # shim spawns only run on Windows, so their unit tests get their own job
+  # instead of the Linux suite.
   rust-windows-terminal:
     name: Windows terminal close
     needs: changes
@@ -268,6 +269,9 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test -p rein-daemon --lib terminal::session
+      # Harness CLIs installed as `.cmd` shims (npm, Antigravity) must start
+      # with their arguments intact from a folder with a space in its name.
+      - run: cargo test -p rein-harness --lib windows_cmd_shim
 
   wasm:
     name: Browser transport wasm is current

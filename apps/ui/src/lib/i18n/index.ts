@@ -18,6 +18,7 @@ import enShell from "./locales/en/shell.json";
 import enSidebar from "./locales/en/sidebar.json";
 import enThread from "./locales/en/thread.json";
 import enUsage from "./locales/en/usage.json";
+import enWelcome from "./locales/en/welcome.json";
 
 /**
  * UI translations.
@@ -52,6 +53,7 @@ export const NAMESPACES = [
   "sidebar",
   "thread",
   "usage",
+  "welcome",
 ] as const;
 export type Namespace = (typeof NAMESPACES)[number];
 
@@ -82,6 +84,7 @@ export const englishResources = {
   sidebar: enSidebar,
   thread: enThread,
   usage: enUsage,
+  welcome: enWelcome,
 } as const;
 
 const STORAGE_KEY = "rein.locale";

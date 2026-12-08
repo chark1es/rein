@@ -60,10 +60,92 @@ const STDERR_KEEP: usize = 4096;
 /// How long a failed probe waits for the rest of its stderr.
 const STDERR_GRACE: Duration = Duration::from_millis(250);
 
+/// Ends a child's whole tree when dropped, unless it exited normally first.
+///
+/// The tree is the child's process group on Unix and its kill-on-close job
+/// object on Windows ([`crate::process_job`]); `taskkill /T` walks the tree
+/// only while the leader is alive, so a leader killed first left its
+/// children running.
+pub(crate) struct TreeGuard {
+    pid: Option<u32>,
+    #[cfg(windows)]
+    job: Option<crate::process_job::Job>,
+}
+
+impl TreeGuard {
+    /// The child exited by itself: leave anything it started on purpose.
+    pub(crate) fn exited(&mut self) {
+        self.pid = None;
+        #[cfg(windows)]
+        if let Some(job) = self.job.take() {
+            job.release();
+        }
+    }
+
+    /// Ends the tree now.
+    pub(crate) fn kill(&mut self) {
+        #[cfg(windows)]
+        if let Some(job) = self.job.take() {
+            job.terminate();
+            self.pid = None;
+        }
+        if let Some(pid) = self.pid.take() {
+            kill_tree(pid);
+        }
+    }
+}
+
+impl Drop for TreeGuard {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+/// Spawns `command` as the root of a tree [`TreeGuard`] can end: the leader
+/// of its own process group (Unix), or inside a new kill-on-close job object
+/// with no console window (Windows). The child is also killed when dropped.
+pub(crate) fn spawn_tree(
+    #[cfg_attr(windows, allow(unused_mut))] mut command: std::process::Command,
+) -> std::io::Result<(Child, TreeGuard)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut command = tokio::process::Command::from(command);
+    command.kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        // No console window flashes up on every model refresh.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let (child, job) = crate::process_job::spawn_in_job(
+            true,
+            CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW,
+            &mut |flags| {
+                command.creation_flags(flags);
+                command.spawn()
+            },
+            &|child: &Child| Some((child.raw_handle()?, child.id()?)),
+            &mut |child: &mut Child| {
+                let _ = child.start_kill();
+            },
+        )?;
+        let pid = child.id();
+        Ok((child, TreeGuard { pid, job }))
+    }
+    #[cfg(not(windows))]
+    {
+        let child = command.spawn()?;
+        let pid = child.id();
+        Ok((child, TreeGuard { pid }))
+    }
+}
+
 /// A probe child that is killed, with its process group, when dropped.
 pub(crate) struct ProbeChild {
     child: Child,
-    pid: Option<u32>,
+    tree: TreeGuard,
     stderr: Arc<Mutex<String>>,
     stderr_reader: Option<JoinHandle<()>>,
 }
@@ -89,23 +171,7 @@ impl ProbeChild {
         for (key, value) in env {
             command.env(key, value);
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            command.process_group(0);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-            // No console window flashes up on every model refresh.
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            command.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
-        }
-        let mut command = tokio::process::Command::from(command);
-        command.kill_on_drop(true);
-        let mut child = command.spawn()?;
-        let pid = child.id();
+        let (mut child, tree) = spawn_tree(command)?;
         let stderr = Arc::new(Mutex::new(String::new()));
         let stderr_reader = child.stderr.take().map(|pipe| {
             let buffer = Arc::clone(&stderr);
@@ -113,7 +179,7 @@ impl ProbeChild {
         });
         Ok(Self {
             child,
-            pid,
+            tree,
             stderr,
             stderr_reader,
         })
@@ -145,6 +211,17 @@ impl ProbeChild {
             .map(|stdout| BufReader::new(stdout).lines())
     }
 
+    /// Takes the child's stdin, for a caller that writes to it while it
+    /// waits for the child to exit.
+    pub(crate) fn take_stdin(&mut self) -> Option<tokio::process::ChildStdin> {
+        self.child.stdin.take()
+    }
+
+    /// Waits for the child to exit.
+    pub(crate) async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        self.child.wait().await
+    }
+
     pub(crate) async fn write_line(&mut self, value: &Value) -> std::io::Result<()> {
         let stdin = self
             .child
@@ -160,9 +237,8 @@ impl ProbeChild {
 
 impl Drop for ProbeChild {
     fn drop(&mut self) {
-        if let Some(pid) = self.pid {
-            kill_tree(pid);
-        }
+        // The tree first, while the leader still holds it together.
+        self.tree.kill();
         let _ = self.child.start_kill();
         if let Some(reader) = self.stderr_reader.take() {
             reader.abort();
@@ -302,7 +378,8 @@ pub(crate) fn kill_tree(pid: u32) {
     signal_group(pid, GroupSignal::Kill);
 }
 
-/// Kills the probe's process tree without blocking.
+/// Kills the probe's process tree without blocking: the fallback for a child
+/// that could not be put in a job (see [`TreeGuard`]).
 ///
 /// `Drop` runs on an async worker, so `taskkill` is started and not waited
 /// for (dropping a `std::process::Child` neither kills nor blocks on it), and
@@ -323,21 +400,18 @@ pub(crate) fn kill_tree(pid: u32) {
 #[cfg(not(any(unix, windows)))]
 pub(crate) fn kill_tree(_pid: u32) {}
 
-/// The command that runs `program`, going through `cmd /C` for a Windows
-/// `.cmd`/`.bat` shim (npm installs CLIs that way).
+/// The command that runs a harness CLI found at `program`. Every spawn of
+/// one goes through here: probes, sign-ins and sessions.
+///
+/// On Windows the CLI is often a `.cmd` shim (npm, Antigravity), which only
+/// `cmd.exe` can run. The standard library already does that (Rust 1.77.2
+/// and later): for a `.cmd`/`.bat` program it starts
+/// `cmd.exe /e:ON /v:OFF /d /c "…"` with the whole line quoted for `cmd`, and
+/// refuses an argument it cannot pass through safely. An earlier hand-built
+/// `cmd /C <path> <args>` broke on a path with spaces next to a quoted or
+/// empty argument (Antigravity always passes `-p ""`): with more than two
+/// quotes on the line, `cmd` strips the first and the last.
 pub(crate) fn command_for(program: &Path) -> std::process::Command {
-    #[cfg(windows)]
-    {
-        let extension = program
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .map(str::to_ascii_lowercase);
-        if matches!(extension.as_deref(), Some("cmd" | "bat")) {
-            let mut command = std::process::Command::new("cmd");
-            command.arg("/C").arg(program);
-            return command;
-        }
-    }
     std::process::Command::new(program)
 }
 
@@ -1313,6 +1387,36 @@ fn text(value: &Value, key: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// A `.cmd` shim in a folder with a space in its name, as npm puts one
+    /// under `C:\Users\First Last\AppData\Roaming\npm`, that echoes its
+    /// first two arguments.
+    #[cfg(windows)]
+    fn windows_cmd_shim() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let folder = dir.path().join("First Last");
+        std::fs::create_dir(&folder).expect("folder");
+        let shim = folder.join("agent.cmd");
+        std::fs::write(&shim, "@echo off\r\necho [%~1] [%~2]\r\n").expect("shim");
+        (dir, shim)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_cmd_shim_gets_its_arguments_through_a_path_with_spaces() {
+        let (_dir, shim) = windows_cmd_shim();
+        let output = command_for(&shim)
+            .args(["a b", ""])
+            .output()
+            .expect("the shim runs");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{stdout} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(stdout.trim(), "[a b] []");
+    }
+
     fn claude_reply(models: Value) -> Value {
         json!({
             "type": "control_response",
@@ -1965,7 +2069,7 @@ read config
     #[tokio::test]
     async fn dropping_a_probe_kills_its_child() {
         let child = ProbeChild::spawn(Path::new("sleep"), &["30"], &[], &[]).expect("spawn");
-        let pid = child.pid.expect("pid");
+        let pid = child.child.id().expect("pid");
         drop(child);
         // A killed child is gone or a zombie awaiting tokio's orphan reaper.
         for _ in 0..100 {

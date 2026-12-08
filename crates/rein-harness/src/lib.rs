@@ -39,7 +39,9 @@ mod fake;
 mod homes;
 pub mod models;
 mod opencode;
+pub mod process_job;
 pub mod registry;
+pub mod setup;
 pub mod stats;
 #[cfg(test)]
 mod test_scripts;

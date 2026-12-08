@@ -50,7 +50,10 @@
     "title": "General",
     "lead": "How rein starts and where it keeps its local state.",
     "daemon": "Daemon",
-    "dataDirectory": "Data directory"
+    "dataDirectory": "Data directory",
+    "welcome": "Welcome page",
+    "welcomeHint": "Set up agents, your phone and projects again",
+    "welcomeOpen": "Open"
   },
   "startup": {
     "title": "Startup",

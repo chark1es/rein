@@ -52,7 +52,10 @@
     "title": "General",
     "lead": "Cómo se inicia rein y dónde guarda su estado local.",
     "daemon": "Daemon",
-    "dataDirectory": "Directorio de datos"
+    "dataDirectory": "Directorio de datos",
+    "welcome": "Página de bienvenida",
+    "welcomeHint": "Vuelve a configurar agentes, tu teléfono y proyectos",
+    "welcomeOpen": "Abrir"
   },
   "startup": {
     "title": "Inicio",

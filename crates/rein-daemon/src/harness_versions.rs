@@ -175,6 +175,13 @@ impl HarnessVersionService {
         listing
     }
 
+    /// Detects every CLI again, past the cache, and updates the host list:
+    /// a harness was just installed (ADR-116).
+    pub async fn reread_into(&self, hosts: &HostInventory) {
+        self.invalidate().await;
+        let _ = self.list_into(hosts).await;
+    }
+
     /// Clears the cached listing for the next caller.
     async fn invalidate(&self) {
         let mut cache = self.cache.lock().await;

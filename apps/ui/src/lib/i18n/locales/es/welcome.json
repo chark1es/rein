@@ -1,0 +1,57 @@
+{
+  "label": "Bienvenida",
+  "title": "Te damos la bienvenida a rein",
+  "lead": "Configura un agente en este equipo, lleva rein a tu teléfono y trae los proyectos en los que ya trabajas. Puedes volver aquí desde Ajustes → General.",
+  "start": "Empezar a usar rein",
+  "startWithout": "Empezar sin agente",
+  "startWithoutHint": "Puedes configurar uno más tarde en Ajustes → Harnesses.",
+  "retry": "Reintentar",
+  "cancel": "Cancelar",
+  "copied": "Copiado",
+  "agents": {
+    "title": "Agentes",
+    "lead": "rein ejecuta los agentes de programación instalados en este equipo. Instala al menos uno e inicia sesión. Cada uno usa el instalador y el inicio de sesión de su proveedor, y ves exactamente qué se ejecuta.",
+    "setUpAll": "Configurar todos",
+    "settingUpAll": "Configurando…",
+    "loading": "Comprobando qué agentes están instalados",
+    "none": "Este rein no puede ejecutar ningún agente aquí.",
+    "installing": "Instalando…",
+    "signingIn": "Iniciando sesión…",
+    "notInstalled": "No instalado",
+    "signedOut": "Sin sesión iniciada",
+    "ready": "Listo",
+    "installed": "Instalado",
+    "install": "Instalar",
+    "signIn": "Iniciar sesión",
+    "runs": "Ejecutando",
+    "output": "Salida del comando",
+    "noInstaller": "rein no conoce un instalador para este sistema. Instálalo con las instrucciones del proveedor y vuelve a abrir esta página.",
+    "terminalSignIn": "Este agente inicia sesión desde una terminal en este equipo. Ejecuta:",
+    "terminalUnknown": "rein no puede saber si este agente tiene la sesión iniciada. Si no la tiene, ejecuta esto en una terminal:"
+  },
+  "signIn": {
+    "enterCode": "Escribe este código en la página de inicio de sesión:",
+    "copyCode": "Copiar código",
+    "open": "Abrir la página de inicio de sesión",
+    "waiting": "rein termina solo cuando lo apruebes en el navegador.",
+    "pasteLabel": "Luego pega el código que muestra la página:",
+    "finish": "Terminar"
+  },
+  "phone": {
+    "title": "Tu teléfono",
+    "lead": "Sigue a tus agentes y respóndeles desde el teléfono. Inicia sesión con la misma cuenta aquí y en el teléfono, y el teléfono llegará a este equipo sin código.",
+    "qrLabel": "Código QR para descargar la app de rein para Android",
+    "android": "Android:",
+    "androidBody": "descarga la app de la última versión.",
+    "androidLink": "Abrir la página de descarga",
+    "iphone": "iPhone:",
+    "iphoneBody": "la app aún no está en el App Store. Usa rein en Safari:",
+    "signedIn": "Sesión iniciada como {{name}}",
+    "signedInBody": "Inicia sesión con esta cuenta en tu teléfono y elige este equipo.",
+    "signInFirst": "Inicia sesión aquí primero para que tu teléfono encuentre este equipo."
+  },
+  "projects": {
+    "title": "Proyectos",
+    "lead": "Trae los proyectos y las conversaciones recientes que tus agentes ya tienen en este equipo."
+  }
+}
