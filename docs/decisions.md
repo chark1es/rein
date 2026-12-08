@@ -7227,7 +7227,22 @@ reaches the computer through the account cannot install software or change the C
 Progress is `HarnessSetupEvent` (`started`, `output`, `prompt`, `finished`) on the `hosts` topic,
 not replayed. One step runs per harness; different harnesses run side by side. Every step ends in
 exactly one `finished`: the end of a run and a cancel take the same lock to remove the step and
-send the event, so a race produces one.
+send the event, so a race produces one. A cancel stops the command at once but sends its
+`finished` only after re-reading the harness, with the row as it now is (an installer that had
+already finished counts), and holds the harness's slot until then.
+
+**Who gets which event.** The topic alone would hand a sign-in's device code or code-page link to
+every paired device, including a view-only one, which could then finish the sign-in with its own
+account and undo the `admin` gate on `SignInHarness`. So each event carries an audience that the
+connection's forwarder checks against that device's scopes at the moment it forwards, and a
+relayed session is checked by the key its Noise handshake authenticated, exactly like a direct
+one. `started` and `finished` reach everyone; `output` (installer logs can carry links and codes)
+reaches `admin` connections; `prompt` reaches only the connection that started the step, while it
+holds `admin`. When that connection closes, the daemon hands the prompt to every `admin`
+connection (a `prompt` event at once, and in `GetHarnessSetup`), so a reloaded page can finish the
+sign-in. `GetHarnessSetup` stays `view` but leaves the prompt out for anyone the event would not
+reach. We chose any-admin takeover over cancelling the step on disconnect: a page reload must not
+throw away a half-finished sign-in, and `admin` is already the bar for starting one.
 
 **Set up all** (client side) installs every missing harness at once, then signs in the ones that
 need it one at a time, because each needs the person.

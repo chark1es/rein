@@ -55,6 +55,23 @@ CLI's exit status and the CLI's own answer (`claude auth status --json`, `codex 
 Installing and signing in need the `admin` permission on the computer, so a phone that reaches it
 through your account (which has no `admin`, ADR-097) can't install software there.
 
+### Who sees a sign-in's code
+
+A sign-in's link and code (Codex's device code, Claude's code page) are enough to finish that
+sign-in with someone else's account, so they go to as few places as possible:
+
+| | Started / finished | Installer and sign-in output | Sign-in link and code |
+|---|---|---|---|
+| The window or device that pressed **Sign in** | Yes | Yes | Yes |
+| Another window or device with `admin` | Yes | Yes | Only once the one that started it has closed |
+| A device without `admin` (view only, or linked through your account) | Yes | No | Never |
+
+This holds for a device on the LAN and one coming through the relay alike, and for a page opened
+later (the list it loads leaves the code out the same way). If the window that started a sign-in
+closes or reloads, any window with `admin` can finish it. **Cancel** stops the step for everyone,
+and the row then shows the agent as it really is: a Cancel pressed after the installer had already
+finished still shows the agent installed.
+
 ## Your phone
 
 - **Android:** the QR code opens the latest release, which carries the APK. There is no Play Store
