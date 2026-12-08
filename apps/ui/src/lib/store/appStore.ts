@@ -3005,7 +3005,6 @@ export async function rewindThread(
   }
 }
 
-/** Marks one restored prompt as adopted by its composer. */
 /**
  * Adds `text` below a thread's draft, through the same hand-off a rewind uses:
  * its composer adopts it once, focused with the caret after it. "Quote in
@@ -3018,6 +3017,7 @@ export function appendToComposer(threadId: ThreadId, text: string): void {
   });
 }
 
+/** Marks one restored prompt as adopted by its composer. */
 export function consumeComposerRestore(token: number): void {
   const state = getState();
   if (state.ui.composerRestore?.token !== token) return;
