@@ -7429,7 +7429,18 @@ async fn a_daemon_without_admin_still_cannot_remove_or_rename_another_device() {
     let second =
         actor_with_subject(&state, ConnectDeviceKind::Daemon, Some("second"), &subject).await;
     // A daemon is a computer, not the person: removing devices is not an
-    // account action for it, and it holds no `admin` on another machine.
+    // account action for it. The first computer is paired with the second
+    // with `view` only, so it holds no `admin` there.
+    sqlx::query(
+        "INSERT INTO machine_devices (machine_id, device_id, scopes, origin)
+         VALUES ($1, $2, $3, 'pairing')",
+    )
+    .bind(second.device.machine_id.expect("a daemon has a machine"))
+    .bind(first.device.id)
+    .bind(vec!["view".to_string()])
+    .execute(state.store.pool())
+    .await
+    .unwrap();
     let path = format!("/v1/devices/{}", second.device.id);
     let (status, body) = send(&state, request(Method::DELETE, &path, Some(&first), None)).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
