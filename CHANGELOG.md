@@ -85,6 +85,10 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **A prompt sent after a recalled one is not offered again.** With an earlier prompt recalled
+  with `↑`, opening a queued message to edit it and cancelling left the composer in recall mode,
+  so sending the restored draft kept it in the box and storage, ready to be sent twice. Any change
+  to the box other than `↑`/`↓` themselves now makes it the draft again.
 - **Opening a thread on the phone no longer leaves a black screen.** If a thread failed to draw,
   the whole app disappeared and left the dark background. The thread screen now shows its header,
   what went wrong and **Retry**. A thread whose list had not been given a size yet also drew nothing

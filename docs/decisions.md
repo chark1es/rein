@@ -7047,6 +7047,14 @@ storage and send. It exposes `insertText` (for quoting into the composer) and an
 that runs before the send keys (for a send-and-go-next); both toolbars hold the dictation button
 (ADR-111) before the stash button.
 
+**Recall closes on any other change.** Recall shows an earlier prompt without touching the stored
+draft, so a send in recall mode keeps that draft. Anything else that changes the box (typing, a
+rewound prompt, a quote, dictation, a stash, a queued message opened or closed, a draft loaded)
+makes the box the draft again; if recall stayed open, the send would keep the sent words in storage
+and offer them again. `useComposerBox` holds the box's text and the recall state together: its
+`show` is the only way to set the text and always closes recall, and only recall's own steps use
+`showRecalled`. The raw state setter never leaves the hook, so a new caller cannot forget.
+
 **Commands come from the harness.** `list_harness_commands` (scope `approve`: the reply reads files
 the agent could read anyway) answers with what the thread's live session advertised (an ACP
 `available_commands_update`, kept in memory by the thread manager and never journalled), then
