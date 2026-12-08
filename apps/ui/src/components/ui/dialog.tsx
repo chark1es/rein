@@ -15,7 +15,7 @@ import { useTranslation } from "react-i18next";
 
 import { useIsPhone } from "@/hooks/use-media-query";
 import { useOpenAfterMount } from "@/hooks/use-open-after-mount";
-import { skipReducedSheetMotion } from "@/lib/sheet-motion";
+import { sheetSurfaceRef } from "@/lib/sheet-motion";
 import { cn } from "@/lib/utils";
 
 const DialogSheetContext = React.createContext(false);
@@ -114,7 +114,7 @@ function DialogContent({
       if (typeof ref === "function") ref(node);
       else if (ref) ref.current = node;
       // React 19 calls a ref's returned cleanup instead of calling it with null.
-      const stop = skipReducedSheetMotion(node);
+      const stop = sheetSurfaceRef(node);
       return () => {
         content.current = null;
         if (typeof ref === "function") ref(null);

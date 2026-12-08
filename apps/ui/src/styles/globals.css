@@ -1,4 +1,4 @@
-/* biome-ignore-all lint/complexity/noImportantStyles: shiki, reduced-motion and the closing sheet's inline style must lose the cascade */
+/* biome-ignore-all lint/complexity/noImportantStyles: shiki + reduced-motion overrides must win the cascade */
 @layer ui-sdk;
 
 @import "tailwindcss";
@@ -254,14 +254,6 @@ button {
   [data-slot="dropdown-menu-content"][data-state="open"] {
     animation: rein-pop-in var(--duration-popup) var(--ease-enter);
   }
-}
-
-/* A sheet that is leaving lets taps through. UI SDK keeps the sheet's
-   full-screen viewport until its spring settles, about 0.35 s after the sheet
-   is out of sight, so the next tap on the thread did nothing. Its touch
-   driver sets pointer-events inline, hence !important. */
-[data-slot="drawer-viewport"][data-closed] {
-  pointer-events: none !important;
 }
 
 /* Sonner's own stylesheet is unlayered, so its motion is retimed here with a

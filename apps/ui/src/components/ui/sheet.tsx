@@ -11,7 +11,7 @@ import type * as React from "react";
 
 import { modalSurfaceClassName, SheetGrabber } from "@/components/ui/dialog";
 import { useOpenAfterMount } from "@/hooks/use-open-after-mount";
-import { skipReducedSheetMotion } from "@/lib/sheet-motion";
+import { sheetSurfaceRef } from "@/lib/sheet-motion";
 import { cn } from "@/lib/utils";
 
 /**
@@ -40,7 +40,7 @@ function SheetContent({ className, size = "auto", children, ...props }: SheetCon
     <>
       <DrawerBackdropPrimitive className="fixed inset-0 bg-scrim" />
       <DrawerContentPrimitive
-        ref={skipReducedSheetMotion}
+        ref={sheetSurfaceRef}
         data-size={size}
         className={cn(
           modalSurfaceClassName,
