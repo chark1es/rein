@@ -394,6 +394,12 @@ by hand says to update it on that machine, and a build without
 version again is not installed from elsewhere a second time; run `reind update`
 on that machine.
 
+Turns running on that machine no longer have to be stopped first when it
+continues threads after restarts (ADR-117, on by default): the update pauses
+them, and the restarted daemon continues each one whose agent can resume its
+conversation. The others wait for **Continue**. With the setting off, the commit
+still refuses with `active_turns` until the person agrees to stop them.
+
 ## 4. Repository secrets and variables
 
 Set these under **Settings → Secrets and variables → Actions**. Names are used

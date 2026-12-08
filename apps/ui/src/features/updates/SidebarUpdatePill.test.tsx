@@ -191,6 +191,25 @@ describe("SidebarUpdatePill", () => {
     expect(active.install).not.toHaveBeenCalled();
   });
 
+  it("says running turns pause when this computer continues them", async () => {
+    const active = bridge();
+    connectAppUpdateBridgeForTests(active);
+    applyUpdateState(ready);
+    listThreads.mockResolvedValueOnce({
+      type: "threads",
+      threads: [{ active_turn_id: "turn_a" }, { active_turn_id: "turn_b" }],
+    } as never);
+    store.setState({ ...store.getState(), continueAfterRestart: true });
+    render(<AppUpdateRestartDialog />);
+    await act(() => requestAppRestart());
+    expect(
+      screen.getByText(
+        "2 threads are running. They pause while rein restarts. On 1.1.0, most continue on their own; the rest wait for you to press Continue.",
+      ),
+    ).toBeTruthy();
+    expect(active.install).not.toHaveBeenCalled();
+  });
+
   it("words the not-installed notice in every language", async () => {
     connectAppUpdateBridgeForTests(bridge());
     applyUpdateState(state({ notAppliedVersion: "1.1.0" }));

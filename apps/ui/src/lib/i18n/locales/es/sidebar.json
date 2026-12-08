@@ -211,7 +211,8 @@
     "snoozeCustom": "Personalizado…",
     "moveUp": "Subir",
     "moveDown": "Bajar",
-    "arrange": "Ordenar hilos…"
+    "arrange": "Ordenar hilos…",
+    "continueAfterRestart": "Continuar tras reinicios"
   },
   "snooze": {
     "inMinutes_one": "En {{count, number}} minuto",

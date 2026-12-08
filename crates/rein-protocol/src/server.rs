@@ -287,6 +287,15 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         connect_sign_in: bool,
+        /// Whether turns running when this daemon restarts continue
+        /// afterwards (ADR-117): the machine's **Continue threads after
+        /// restarts** setting. Present only from a daemon that keeps such
+        /// turns and answers `ContinueThread` and
+        /// `SetThreadContinueAfterRestart`; an older daemon omits it, and its
+        /// turns stop with it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        continue_after_restart: Option<bool>,
         /// Whether the daemon answers `SearchThreads` (ADR-110).
         ///
         /// Omitted (`false`) by a daemon that predates it; a client then

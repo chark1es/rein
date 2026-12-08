@@ -1232,6 +1232,8 @@ mod tests {
             chat: false,
             start_id: None,
             waits: Vec::new(),
+            restart_interrupted: None,
+            continue_after_restart: true,
         }
     }
 

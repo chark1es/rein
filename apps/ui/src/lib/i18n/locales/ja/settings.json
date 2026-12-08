@@ -272,6 +272,12 @@
       "reset": "デフォルトに戻す",
       "updateDaemon": "スヌーズの選択肢を選ぶには、このマシンの rein をアップデートしてください。それまでは、1 時間後、3 時間後、今晩、明日、来週がメニューに表示されます。",
       "failed": "スヌーズの選択肢は変更されませんでした"
+    },
+    "restarts": {
+      "title": "再起動",
+      "continue": "再起動後にスレッドを続行",
+      "continueHint": "アップデート、クラッシュ、再起動で rein が中断したターンは、エージェントが会話を再開できる場合に自動で続行します。それ以外は「続行」を押すまで待ちます。",
+      "updateDaemon": "再起動後にスレッドを続行するには、このコンピューターの rein をアップデートしてください。"
     }
   },
   "schedules": {
@@ -1485,7 +1491,9 @@
     "confirmBody": "アップデートすると {{machines}} の rein が再起動し、実行中のターンは停止します。",
     "confirmMachine_other": "{{name}}（{{count, number}} 件実行中）",
     "confirmMachineUnknown": "{{name}}",
-    "confirmAction": "アップデートして再起動"
+    "confirmAction": "アップデートして再起動",
+    "confirmTitleContinue": "アップデートして再起動しますか？",
+    "confirmBodyContinue": "アップデートすると {{machines}} の rein が再起動します。実行中のターンは一時停止します。戻ったあと、ほとんどは自動で続行し、残りは「続行」を押すまで待機します。"
   },
   "voice": {
     "title": "音声",

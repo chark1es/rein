@@ -1,4 +1,5 @@
-//! Thread settlement, pins, order and visits (ADR-056).
+//! Thread settlement, pins, order and visits (ADR-056), and continuing
+//! turns a restart cut short (ADR-117).
 //!
 //! Each request maps onto one [`crate::threads::ThreadManager`] command; the
 //! manager writes the stored event and fires the settle hooks (guest links,
@@ -21,6 +22,8 @@ pub(super) fn matches(request: &ClientRequest) -> bool {
             | ClientRequest::ReorderPinnedThread { .. }
             | ClientRequest::ReorderActiveThread { .. }
             | ClientRequest::SetThreadAutoSettle { .. }
+            | ClientRequest::ContinueThread { .. }
+            | ClientRequest::SetThreadContinueAfterRestart { .. }
             | ClientRequest::VisitThread { .. }
             | ClientRequest::GetThreadLifecycleSettings
             | ClientRequest::SetThreadLifecycleSettings { .. }
@@ -110,6 +113,14 @@ pub(super) async fn handle(
         ClientRequest::SetThreadAutoSettle { thread_id, enabled } => {
             ack(manager.set_thread_auto_settle(&thread_id, enabled).await)
         }
+        ClientRequest::ContinueThread { thread_id, turn_id } => manager
+            .continue_thread(&thread_id, &turn_id)
+            .await
+            .map(|_| ResponseBody::Ack)
+            .map_err(ManagerError::into_proto),
+        ClientRequest::SetThreadContinueAfterRestart { thread_id, enabled } => ack(manager
+            .set_thread_continue_after_restart(&thread_id, enabled)
+            .await),
         ClientRequest::VisitThread { thread_id } => ack(manager.visit_thread(&thread_id).await),
         ClientRequest::GetThreadLifecycleSettings => Ok(ResponseBody::ThreadLifecycleSettings {
             settings: manager.thread_lifecycle_settings().await,
