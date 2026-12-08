@@ -1037,6 +1037,9 @@ jobs:
     env:
       TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
       TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+      # The key the store builds compile in; the publish script refuses a
+      # signature that does not verify against it.
+      REIN_UPDATER_PUBKEY: ${{ secrets.REIN_UPDATER_PUBKEY || secrets.H4RN_UPDATER_PUBKEY }}
     steps:
       - uses: actions/checkout@v4
         if: env.TAURI_SIGNING_PRIVATE_KEY != ''

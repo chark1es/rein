@@ -141,7 +141,10 @@ draws counts as a failed start. The next publish (a newer id) is taken again.
 
 Both use `packaging/scripts/ota-publish.sh` (`build`, then `upload`), and the
 same `bun run --cwd apps/ui build` the phone build runs before embedding the
-interface.
+interface. Before uploading, the script verifies the signed manifest against
+`REIN_UPDATER_PUBKEY` (`packaging/scripts/ota-verify.mjs`), so a signing key
+that is not the pair of the key the phones carry fails the publish instead of
+every phone's check.
 
 **One-time setting for `ota.yml`.** The signing key lives in the `release`
 environment, whose deployment rule currently allows only `v*` tags, so the
@@ -159,8 +162,12 @@ its secrets, which is already true of anyone who can push workflows to `main`.
 
 **Testing the script.** `packaging/scripts/test-ota-publish.sh` makes a
 throwaway key, publishes a small bundle into a temp folder and verifies it with
-the phone's own verifier (`a_published_fixture_verifies`). CI runs it in the
-Tauri crate job.
+the phone's own verifier (`a_published_fixture_verifies`). It also checks that
+the publish verifier refuses another key and a changed manifest, and that a
+mismatched `REIN_UPDATER_PUBKEY` stops the publish. CI runs it in the Tauri
+crate job after building the interface, with `REIN_OTA_REAL_DIST=apps/ui/dist`,
+so the real interface is packed, size-capped, signed and verified on every
+change.
 
 ## Store policy
 

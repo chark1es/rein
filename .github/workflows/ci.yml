@@ -113,6 +113,8 @@ jobs:
               # phone crate's verifier (ADR-120).
               - 'scripts/ota-fingerprint.mjs'
               - 'packaging/scripts/*ota*'
+              # The real interface is published and verified in this job.
+              - 'apps/ui/**'
               - 'rust-toolchain.toml'
               - '.cargo/**'
             android:
@@ -387,7 +389,13 @@ jobs:
         with:
           bun-version: 1.4.4
       - run: bun install --frozen-lockfile
+      # Also publish and verify the real interface the phone embeds, so the
+      # inline-script check and the 50 MB cap see the actual build.
+      - name: Build the interface
+        run: bun run --cwd apps/ui build
       - run: bash packaging/scripts/test-ota-publish.sh
+        env:
+          REIN_OTA_REAL_DIST: apps/ui/dist
 
   mobile-android:
     name: Android APKs build and unit tests

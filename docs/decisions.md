@@ -7306,7 +7306,9 @@ so expo-updates and EAS Update do not apply, and Tauri's updater plugin is deskt
   manifest, so app commands are allowed to the app's own window; listing four of them in
   capabilities would mean moving all of the shell's commands to an app manifest at once, which is
   out of scope here.
-- **Publishing.** `packaging/scripts/ota-publish.sh` builds, signs and uploads. A stable `v*` tag
+- **Publishing.** `packaging/scripts/ota-publish.sh` builds, signs, verifies the signature against
+  `REIN_UPDATER_PUBKEY` when set (a node minisign verifier, so the runner needs no Rust), and
+  uploads. A stable `v*` tag
   publishes after the release is published; an rc tag never does. `ota.yml` publishes main on
   demand and needs the `release` environment to allow `main` (one owner setting, documented).
 

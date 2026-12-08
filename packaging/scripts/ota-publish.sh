@@ -19,6 +19,10 @@
 # Environment:
 #   REIN_TAURI_SIGNER   command that runs the Tauri CLI
 #                       (default: bun run --cwd apps/desktop tauri)
+#   REIN_UPDATER_PUBKEY the public key phones are built with. When set, the
+#                       signed manifest is verified against it after signing
+#                       and again before upload, so a private key that does
+#                       not match fails here instead of on every phone.
 
 set -euo pipefail
 
@@ -63,6 +67,18 @@ read_env() {
 # (apps/mobile/src-tauri/src/ota/archive.rs `inline_script`).
 check_html() {
   node "${REPO_ROOT}/packaging/scripts/ota-html-check.mjs" "$1"
+}
+
+# The manifest must verify against the key the phones carry.
+check_key() {
+  local dir="$1"
+  if [[ -z "${REIN_UPDATER_PUBKEY:-}" ]]; then
+    echo "ota-publish: REIN_UPDATER_PUBKEY is unset; not checking the key pair" >&2
+    return 0
+  fi
+  node "${REPO_ROOT}/packaging/scripts/ota-verify.mjs" \
+    "${dir}/manifest.json" "${dir}/manifest.json.sig" "${REIN_UPDATER_PUBKEY}" \
+    || die "the signature does not verify against REIN_UPDATER_PUBKEY: TAURI_SIGNING_PRIVATE_KEY is not its pair, and phones would refuse this update"
 }
 
 sign() {
@@ -122,6 +138,7 @@ build() {
       process.stdout.write(`${JSON.stringify(manifest, null, 2)}\n`);
     ' >"${out}/manifest.json"
   sign "${out}/manifest.json"
+  check_key "${out}"
   echo "ota-publish: ${REIN_OTA_EMBEDDED_ID} for ${REIN_OTA_TAG} (${size} bytes)"
 }
 
@@ -135,6 +152,7 @@ upload() {
   fingerprint="$(node -p 'require(process.argv[1]).fingerprint' "${out}/manifest.json")"
   [[ "${fingerprint}" == "${REIN_OTA_RUNTIME}" ]] \
     || die "${out}/manifest.json is for another fingerprint than this checkout"
+  check_key "${out}"
   if ! gh release view "${tag}" >/dev/null 2>&1; then
     gh release create "${tag}" \
       --prerelease \
