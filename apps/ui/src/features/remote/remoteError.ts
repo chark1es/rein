@@ -99,6 +99,16 @@ export function remoteErrorText(error: RemoteError): string {
   }
 }
 
+/**
+ * The line a signed-in page shows for the store's error. A failed account
+ * read means rein-connect couldn't be reached; a sign-in that could not be
+ * saved says so in its own words (ADR-100).
+ */
+export function signedInErrorText(error: RemoteError, connectUrl: string): string {
+  if (error.kind === "signInNotSaved") return remoteErrorText(error);
+  return i18n.t("settings:hosts.cantReach", { target: connectUrl });
+}
+
 /** A failure the client raises itself; it carries its kind to the store. */
 export class RemoteFailure extends Error {
   readonly remote: RemoteError;

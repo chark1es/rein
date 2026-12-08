@@ -4,6 +4,7 @@ import {
   deleteSecret,
   getSecretStrict,
   onSecretNotSaved,
+  onSecretSaved,
   peekSecret,
   prepareSecrets,
   resetSecretStoreForTests,
@@ -752,5 +753,106 @@ describe("a write the store refuses (ADR-100)", () => {
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(notSaved).toEqual([]);
     expect(keychain.size).toBe(0);
+  });
+});
+
+describe("the browser store's wrapping key when it can't be read (ADR-100)", () => {
+  /** IndexedDB whose `meta` store throws while `failing.on` is set. */
+  function flakyMeta(idb: FakeIndexedDb, failing: { on: boolean }): IDBFactory {
+    const wrapDatabase = (database: IDBDatabase) =>
+      new Proxy(database, {
+        get(target, property, receiver) {
+          if (property !== "transaction") {
+            const value = Reflect.get(target, property, receiver);
+            return typeof value === "function" ? value.bind(target) : value;
+          }
+          return (stores: string | string[], mode?: IDBTransactionMode) => {
+            const names = Array.isArray(stores) ? stores : [stores];
+            if (failing.on && names.includes("meta")) {
+              throw new DOMException("The database is busy", "InvalidStateError");
+            }
+            return target.transaction(stores, mode);
+          };
+        },
+      });
+    return new Proxy(idb.factory, {
+      get(target, property, receiver) {
+        if (property !== "open") return Reflect.get(target, property, receiver);
+        return (name: string, version?: number) => {
+          const request = target.open(name, version);
+          return new Proxy(request, {
+            get(inner, key) {
+              const value = Reflect.get(inner, key);
+              return key === "result" && value ? wrapDatabase(value as IDBDatabase) : value;
+            },
+            set(inner, key, value) {
+              return Reflect.set(inner, key, value);
+            },
+          });
+        };
+      },
+    });
+  }
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("is asked for again, so a strict read recovers without a reload", async () => {
+    const idb = fakeIndexedDb();
+    const failing = { on: false };
+    vi.stubGlobal("indexedDB", flakyMeta(idb, failing));
+    stubWindow();
+    await setSecret("rein.secure.identity", "the-device-key");
+
+    // A new page load whose wrapping-key read fails.
+    resetSecretStoreForTests();
+    failing.on = true;
+    await prepareSecrets();
+    expect(peekSecret("rein.secure.identity")).toBeNull();
+    vi.useFakeTimers();
+    const read = getSecretStrict("rein.secure.identity").catch((error: unknown) => error);
+    await vi.runAllTimersAsync();
+    expect(await read).toBeInstanceOf(SecretUnreadableError);
+
+    // The key is readable again: the same page reads the secret, and the
+    // records were never sealed under a new key.
+    failing.on = false;
+    const again = getSecretStrict("rein.secure.identity");
+    await vi.runAllTimersAsync();
+    await expect(again).resolves.toBe("the-device-key");
+  });
+});
+
+describe("a secret reported not saved", () => {
+  it("is reported saved once a later write lands", async () => {
+    const refuse = { on: true };
+    const keychain = new Map<string, string>();
+    stubWindow({
+      __TAURI_INTERNALS__: {
+        invoke: async (command: string, args: Record<string, string>) => {
+          const id = `${args.service}/${args.account}`;
+          if (command === "keychain_get") return keychain.get(id) ?? null;
+          if (command === "keychain_set") {
+            if (refuse.on) throw new Error("the keychain is locked");
+            keychain.set(id, args.secret ?? "");
+          }
+          return null;
+        },
+      },
+      navigator: { userAgent: "Mozilla/5.0 (Windows NT 10.0)" },
+      location: { href: "tauri://localhost/" },
+      history: { replaceState: () => undefined },
+    });
+    setSaveRetryForTests([0]);
+    const events: string[] = [];
+    onSecretNotSaved((key) => events.push(`not saved ${key}`));
+    onSecretSaved((key) => events.push(`saved ${key}`));
+
+    await setSecret("rein.remote.credentials", "first");
+    await vi.waitFor(() => expect(events).toEqual(["not saved rein.remote.credentials"]));
+    refuse.on = false;
+    await setSecret("rein.remote.credentials", "second");
+    expect(events).toEqual(["not saved rein.remote.credentials", "saved rein.remote.credentials"]);
   });
 });

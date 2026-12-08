@@ -91,9 +91,18 @@ const generations = new Map<string, number>();
 let webStoreFailed = false;
 /** Notified when a secret could not be saved after every retry (ADR-100). */
 const notSavedListeners = new Set<(key: string) => void>();
+/** Notified when a key reported not saved is saved after all. */
+const savedListeners = new Set<(key: string) => void>();
+/** Keys reported not saved, until a later write of them lands. */
+const unsavedKeys = new Set<string>();
 let prepared: Promise<void> | null = null;
 let webDb: Promise<IDBDatabase | null> | null = null;
-let webKey: Promise<CryptoKey | null> | null = null;
+/**
+ * The browser store's wrapping key: the key, `null` when there is none and
+ * none could be made, or `undefined` when it could not be read. That last
+ * one is never kept, so the next read asks again (ADR-100).
+ */
+let webKey: Promise<CryptoKey | null | undefined> | null = null;
 /**
  * The `?pair=` the hosted web app was opened with, stripped from the address
  * bar and not yet stored: `preparePlatform` decodes it in full first.
@@ -225,6 +234,16 @@ export function onSecretNotSaved(listener: (key: string) => void): () => void {
 }
 
 /**
+ * Calls `listener` with the key of a secret reported not saved
+ * (`onSecretNotSaved`) once a later write of it lands. Returns the
+ * unsubscribe.
+ */
+export function onSecretSaved(listener: (key: string) => void): () => void {
+  savedListeners.add(listener);
+  return () => savedListeners.delete(listener);
+}
+
+/**
  * Reads one secret from the store itself, past this page's cache, and
  * caches what it finds. Another tab or window of the same build may have
  * written it since this page loaded (a rotated rein-connect session, ADR-100).
@@ -283,6 +302,8 @@ export function resetSecretStoreForTests(): void {
   webStoreFailed = false;
   saveRetryMs = SAVE_RETRY_MS;
   notSavedListeners.clear();
+  savedListeners.clear();
+  unsavedKeys.clear();
   generations.clear();
   prepared = null;
   webDb = null;
@@ -557,7 +578,10 @@ async function persist(key: string, value: string): Promise<void> {
   if (hostedLeavesAlone(key)) return;
   // Synchronously, before any await, so a later delete supersedes this write.
   const own = nextGeneration(key);
-  if (await writeOnce(key, value, own)) return;
+  if (await writeOnce(key, value, own)) {
+    noteSaved(key);
+    return;
+  }
   // The cache still serves this page load, but a value that never reaches
   // the store is gone at the next start: a rotated sign-in lost that way
   // signs the app out (ADR-100). The store gets a few more tries in the
@@ -568,11 +592,21 @@ async function persist(key: string, value: string): Promise<void> {
 async function retrySave(key: string, value: string, own: number): Promise<void> {
   for (const wait of saveRetryMs) {
     await new Promise((resolve) => setTimeout(resolve, wait));
-    if (await writeOnce(key, value, own)) return;
+    if (await writeOnce(key, value, own)) {
+      noteSaved(key);
+      return;
+    }
   }
   if (generation(key) !== own) return;
   console.warn(`rein: the secure storage did not store ${key}`);
+  unsavedKeys.add(key);
   for (const listener of notSavedListeners) listener(key);
+}
+
+/** A write of `key` landed: one reported not saved is saved now. */
+function noteSaved(key: string): void {
+  if (!unsavedKeys.delete(key)) return;
+  for (const listener of savedListeners) listener(key);
 }
 
 async function erase(key: string): Promise<void> {
@@ -907,7 +941,14 @@ async function wrappingKey(database: IDBDatabase): Promise<CryptoKey | null> {
   const cryptoApi = browserCrypto();
   if (!cryptoApi?.subtle) return null;
   webKey ??= readOrCreateWrappingKey(database, cryptoApi);
-  return webKey;
+  const reading = webKey;
+  const key = await reading;
+  if (key === undefined) {
+    // Unreadable now, not missing: the next read asks the database again.
+    if (webKey === reading) webKey = null;
+    return null;
+  }
+  return key;
 }
 
 /** The stored wrapping key, `null` when there is none, `undefined` when it can't be read. */
@@ -923,16 +964,20 @@ async function readWrappingKey(database: IDBDatabase): Promise<CryptoKey | null 
   }
 }
 
+/**
+ * The stored wrapping key, or a new one when none is stored; `null` when one
+ * could not be made, `undefined` when the stored one could not be read.
+ */
 function readOrCreateWrappingKey(
   database: IDBDatabase,
   cryptoApi: Crypto,
-): Promise<CryptoKey | null> {
+): Promise<CryptoKey | null | undefined> {
   return (async () => {
     const existing = await readWrappingKey(database);
     if (existing) return existing;
     // A key that could not be read is not a missing key: a new one would
     // leave every record sealed under the old one unreadable for good.
-    if (existing === undefined) return null;
+    if (existing === undefined) return undefined;
     try {
       const key = await cryptoApi.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, [
         "encrypt",

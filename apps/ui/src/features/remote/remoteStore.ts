@@ -52,7 +52,7 @@ import {
 } from "@/lib/platform/hosted";
 import { parsePairingUrl } from "@/lib/platform/pairingUrl";
 import { takeConnectPair, takeOidcCallback } from "@/lib/platform/pending";
-import { onSecretNotSaved } from "@/lib/platform/secrets";
+import { onSecretNotSaved, onSecretSaved } from "@/lib/platform/secrets";
 import {
   readSessionState,
   removeSessionState,
@@ -399,11 +399,37 @@ onActiveRemoteChange((active) => {
 onSecretNotSaved((key) => {
   if (key === CREDENTIALS_SECRET) noteSignInNotSaved();
 });
+onSecretSaved((key) => {
+  if (key === CREDENTIALS_SECRET) noteSignInSaved();
+});
+
+/** Errors that end or replace the session: a save warning never hides them. */
+const SESSION_ENDING_ERRORS = new Set<RemoteError["kind"]>([
+  "sessionEnded",
+  "deviceRemoved",
+  "revokedDuringSignIn",
+]);
+
+/** A later save of the sign-in landed: its warning goes (ADR-100). */
+export function noteSignInSaved(): void {
+  if (remoteStore.getState().error?.kind === "signInNotSaved") patch({ error: null });
+}
+
+/**
+ * What a successful account read leaves in `error`: nothing, except the
+ * warning that the sign-in could not be saved, which holds until a save
+ * lands, whatever the relay says.
+ */
+function errorAfterRead(): RemoteError | null {
+  const error = remoteStore.getState().error;
+  return error?.kind === "signInNotSaved" ? error : null;
+}
 
 /** Says that this device's sign-in could not be saved (ADR-100). */
 export function noteSignInNotSaved(): void {
   const state = remoteStore.getState();
   if (state.phase !== "signed_in" || state.error?.kind === "signInNotSaved") return;
+  if (state.error && SESSION_ENDING_ERRORS.has(state.error.kind)) return;
   patch({ error: { kind: "signInNotSaved" } });
   pushToast({
     variant: "error",
@@ -1086,7 +1112,7 @@ export async function refresh(): Promise<boolean> {
       pairings,
       activeMachineId: remoteStore.getState().activeMachineId,
       lastSyncAt: Date.now(),
-      error: null,
+      error: errorAfterRead(),
       ...reachabilityFrom(read, true),
     });
     if (fresh) leaveSwitchedOffMachine();

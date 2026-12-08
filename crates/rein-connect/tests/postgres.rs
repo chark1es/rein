@@ -7378,6 +7378,20 @@ async fn names_people_gave_before_the_upgrade_survive_and_made_up_ones_are_repla
     let renamed = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
     let automatic = actor_with_subject(&state, ConnectDeviceKind::Desktop, None, &subject).await;
     let older = actor_with_subject(&state, ConnectDeviceKind::Web, None, &subject).await;
+    // Two computers: one a person renamed in 2.3.0, one still named after its
+    // machine.
+    let renamed_pc =
+        actor_with_subject(&state, ConnectDeviceKind::Daemon, Some("studio"), &subject).await;
+    let plain_pc =
+        actor_with_subject(&state, ConnectDeviceKind::Daemon, Some("garage"), &subject).await;
+    for (actor, name) in [(&renamed_pc, "Studio desk"), (&plain_pc, "garage")] {
+        sqlx::query("UPDATE devices SET name = $2, name_set_by_person = false WHERE id = $1")
+            .bind(actor.device.id)
+            .bind(name)
+            .execute(state.store.pool())
+            .await
+            .unwrap();
+    }
     // As a relay before 0013 left them: no mark on any of them.
     for (actor, name) in [
         (&renamed, "Work phone"),
@@ -7417,6 +7431,41 @@ async fn names_people_gave_before_the_upgrade_survive_and_made_up_ones_are_repla
         let listed = listed_device(&state, &renamed, &actor.device.id.to_string()).await;
         assert_eq!(listed["name"], expected, "{listed}");
     }
+
+    // The next `reind login` of each computer: the renamed one keeps its name,
+    // the other takes the name its daemon registers with.
+    for (actor, machine) in [(&renamed_pc, "studio"), (&plain_pc, "garage")] {
+        let proof = SigningKey::from_bytes(&actor.seed)
+            .verifying_key()
+            .as_bytes()
+            .to_vec();
+        state
+            .store
+            .complete_login(
+                "test",
+                "https://idp.test",
+                &subject,
+                None,
+                true,
+                None,
+                None,
+                serde_json::json!({"sub": subject}),
+                rein_connect::store::NewDevice {
+                    kind: ConnectDeviceKind::Daemon,
+                    name: format!("{machine}-host"),
+                    proof_public_key: proof,
+                    noise_static_public_key: None,
+                    platform: Some("windows".to_string()),
+                    machine_name: Some(machine.to_string()),
+                },
+            )
+            .await
+            .unwrap_or_else(|error| panic!("log the computer in again: {error:?}"));
+    }
+    let listed = listed_device(&state, &renamed, &renamed_pc.device.id.to_string()).await;
+    assert_eq!(listed["name"], "Studio desk", "{listed}");
+    let listed = listed_device(&state, &renamed, &plain_pc.device.id.to_string()).await;
+    assert_eq!(listed["name"], "garage-host", "{listed}");
 }
 
 #[tokio::test]

@@ -62,6 +62,7 @@ import {
 } from "./pairingScopes";
 import { QrCode } from "./QrCode";
 import { RelayLinkRow } from "./RelayLinkRow";
+import { type RemoteError, signedInErrorText } from "./remoteError";
 import {
   activateMachine,
   createPairing,
@@ -114,11 +115,12 @@ function signedIn(user: unknown): boolean {
  * A quiet line instead of an unexplained empty list: signed in, but the relay
  * is unreachable, so the machine count says nothing about the world.
  */
-function RelayUnreachable({ connectUrl }: { connectUrl: string }) {
-  const { t } = useTranslation(["settings", "common"]);
+function RelayUnreachable({ connectUrl, error }: { connectUrl: string; error: RemoteError }) {
+  // Subscribes to the language so the line follows a switch.
+  useTranslation(["settings", "common"]);
   return (
     <p className="q-muted text-xs mt-0 mx-0 mb-2.5" role="status">
-      {t("hosts.cantReach", { target: connectUrl })}
+      {signedInErrorText(error, connectUrl)}
     </p>
   );
 }
@@ -499,7 +501,7 @@ export function LiveHostsForm({ pairing: pairFirst = false }: { pairing?: boolea
       {isSignedIn ? (
         machines.length > 0 ? (
           <>
-            {error ? <RelayUnreachable connectUrl={connectUrl} /> : null}
+            {error ? <RelayUnreachable connectUrl={connectUrl} error={error} /> : null}
             <MachineRows
               machines={machines}
               activeId={activeId}
@@ -512,7 +514,7 @@ export function LiveHostsForm({ pairing: pairFirst = false }: { pairing?: boolea
           <div className="q-group">
             <h2>{t("hosts.machines")}</h2>
             {error ? (
-              <RelayUnreachable connectUrl={connectUrl} />
+              <RelayUnreachable connectUrl={connectUrl} error={error} />
             ) : (
               <p className="desc">
                 <Trans
@@ -1379,7 +1381,7 @@ export function LiveAccountForm() {
               <div className="ctl">
                 {error ? (
                   <span className="q-muted text-xs" role="status">
-                    {t("hosts.cantReach", { target: connectUrl })}
+                    {signedInErrorText(error, connectUrl)}
                   </span>
                 ) : (
                   <span className="q-muted q-num">

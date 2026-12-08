@@ -168,3 +168,41 @@ describe("a sign-in the secure storage refused to save", () => {
     expect(host.toasts.at(-1)?.title).toMatch(/signed out when you restart/);
   });
 });
+
+describe("the save warning beside other account errors", () => {
+  it("never hides an error that ended the session", async () => {
+    const { noteSignInNotSaved } = await import("./remoteStore");
+    signedInPhone({});
+    remoteStore.setState({ ...getRemoteState(), error: { kind: "deviceRemoved" } });
+    noteSignInNotSaved();
+    expect(getRemoteState().error).toEqual({ kind: "deviceRemoved" });
+    remoteStore.setState({ ...getRemoteState(), error: { kind: "sessionEnded" } });
+    noteSignInNotSaved();
+    expect(getRemoteState().error).toEqual({ kind: "sessionEnded" });
+  });
+
+  it("holds through a successful account read, until a save lands", async () => {
+    const { noteSignInNotSaved, noteSignInSaved } = await import("./remoteStore");
+    signedInPhone({
+      me: vi.fn(async () => ({ user: { id: "user-1" }, devices: [phone] })),
+      machines: vi.fn(async () => []),
+      linkedMachines: vi.fn(async () => ({ supported: true, machines: [] })),
+      listPairings: vi.fn(async () => []),
+    });
+    noteSignInNotSaved();
+    await expect(refresh()).resolves.toBe(true);
+    expect(getRemoteState().error).toEqual({ kind: "signInNotSaved" });
+    noteSignInSaved();
+    expect(getRemoteState().error).toBeNull();
+  });
+
+  it("is worded as itself where the account shows its error, not as rein-connect unreachable", async () => {
+    const { signedInErrorText } = await import("./remoteError");
+    expect(signedInErrorText({ kind: "signInNotSaved" }, "https://relay.test")).toMatch(
+      /couldn't save your sign-in/,
+    );
+    expect(
+      signedInErrorText({ kind: "connectStatus", params: { status: 502 } }, "https://relay.test"),
+    ).toMatch(/relay\.test/);
+  });
+});
