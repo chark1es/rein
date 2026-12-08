@@ -1,3 +1,4 @@
+import type { ThreadSummary } from "@/gen";
 import type { ThreadLog } from "@/lib/store/projection";
 
 /**
@@ -80,4 +81,40 @@ export function caretOnFirstLine(
   if (selectionStart !== selectionEnd) return false;
   if (selectionStart <= 0) return true;
   return value.lastIndexOf("\n", selectionStart - 1) === -1;
+}
+
+/** Most prompts a new-thread draft recalls. */
+export const MAX_DRAFT_PROMPTS = 50;
+
+/**
+ * Prompts a new-thread draft recalls with ArrowUp: those sent in the threads
+ * of the same folder on the same host whose history this device has loaded,
+ * oldest first by each thread's last activity, without repeats. A chat draft
+ * (no folder) recalls none.
+ */
+export function draftPrompts(
+  threads: readonly ThreadSummary[],
+  logs: Readonly<Record<string, ThreadLog | undefined>>,
+  host: string,
+  workspace: string | null,
+): string[] {
+  if (!workspace) return [];
+  const folder = workspace.replace(/[\\/]+$/, "");
+  const ordered = threads
+    .filter(
+      (thread) =>
+        thread.host === host &&
+        !thread.chat &&
+        thread.workspace_path.replace(/[\\/]+$/, "") === folder,
+    )
+    .sort((left, right) => left.last_activity.localeCompare(right.last_activity));
+  const prompts: string[] = [];
+  for (const thread of ordered) {
+    for (const prompt of sentPrompts(logs[thread.thread_id])) {
+      const at = prompts.indexOf(prompt);
+      if (at >= 0) prompts.splice(at, 1);
+      prompts.push(prompt);
+    }
+  }
+  return prompts.slice(-MAX_DRAFT_PROMPTS);
 }

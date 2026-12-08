@@ -1,0 +1,541 @@
+//! ADR-117 on a real manager: a turn a restart cut short continues exactly
+//! once after the daemon comes back, for each harness family, after a planned
+//! stop or a crash, and never where the harness cannot resume on its own.
+
+use rein_harness::SentPrompts;
+
+use super::*;
+use crate::journal::RestartCause;
+use crate::thread_lifecycle::ThreadLifecycleSettingsStore;
+
+/// The ACP agent the tests run, and whether its probe says it resumes.
+const AGENT: &str = "demo";
+
+/// A fake for `kind` whose turns run until the daemon stops under them.
+fn running_fake(kind: HarnessKind, resumes: bool) -> FakeHarness {
+    with_family(FakeHarness::with_events(running_script()), kind, resumes)
+}
+
+/// A fake for `kind` whose turns finish at once.
+fn finishing_fake(kind: HarnessKind, resumes: bool) -> FakeHarness {
+    with_family(FakeHarness::new(), kind, resumes)
+}
+
+fn with_family(fake: FakeHarness, kind: HarnessKind, resumes: bool) -> FakeHarness {
+    let fake = fake.with_kind(kind);
+    if kind != HarnessKind::Acp {
+        return fake;
+    }
+    let fake = fake.with_instance(AGENT);
+    if resumes {
+        fake.with_resumable_sessions()
+    } else {
+        fake
+    }
+}
+
+/// Opens a manager on `journal`, with the ACP agent's probe answering
+/// `resumes` the way a configured agent's does after a restart.
+async fn reopen(fake: FakeHarness, stopped: &Stopped, resumes: bool) -> ThreadManager {
+    let manager =
+        open_test_manager_with_journal(fake, stopped.host.clone(), Arc::clone(&stopped.journal))
+            .await;
+    manager.set_reported_efforts(Arc::new(AgentProbe {
+        levels: Vec::new(),
+        resumes: Some(resumes),
+    }));
+    manager
+}
+
+/// A daemon that stopped while a thread's turn ran.
+struct Stopped {
+    journal: Arc<dyn Journal>,
+    host: HostId,
+    thread_id: ThreadId,
+    /// The turn the stop cut short.
+    turn_id: TurnId,
+    /// The provider session the turn ran in.
+    resume_id: Option<String>,
+    _workspace: tempfile::TempDir,
+}
+
+/// Starts a thread on `kind`, lets its turn run, then stops the daemon under
+/// it: gracefully (an update, a quit) or by dropping it (a crash).
+async fn cut_short(kind: HarnessKind, resumes: bool, crash: bool) -> Stopped {
+    cut_short_with(kind, resumes, crash, None).await
+}
+
+/// [`cut_short`], with `queued` waiting behind the running turn.
+async fn cut_short_with(
+    kind: HarnessKind,
+    resumes: bool,
+    crash: bool,
+    queued: Option<&str>,
+) -> Stopped {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let journal: Arc<dyn Journal> = Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+    let host = HostId::new("host_test");
+    let first = open_test_manager_with_journal(
+        running_fake(kind, resumes),
+        host.clone(),
+        Arc::clone(&journal),
+    )
+    .await;
+    let mut events = first.subscribe();
+    let mut request = new_thread(host.clone(), workspace.path(), "build the parser");
+    request.harness = kind;
+    if kind == HarnessKind::Acp {
+        request.agent_id = Some(AGENT.into());
+    }
+    let created = first.create_thread(request).await.expect("create");
+    wait_for_running_turn(&mut events).await;
+    if let Some(text) = queued {
+        first
+            .send_message(&created.thread_id, text.into(), Vec::new())
+            .await
+            .expect("queue behind the running turn");
+    }
+    let resume_id = first
+        .inner
+        .handle(&created.thread_id)
+        .await
+        .expect("handle")
+        .lock()
+        .await
+        .meta
+        .resume_id
+        .clone();
+    if crash {
+        // Nothing settles the turn: the next start finds it still open.
+        drop(first);
+    } else {
+        first.shutdown().await;
+        drop(first);
+    }
+    Stopped {
+        journal,
+        host,
+        thread_id: created.thread_id,
+        turn_id: created.turn_id,
+        resume_id,
+        _workspace: workspace,
+    }
+}
+
+/// The continuations in what a harness was sent.
+fn continuations(prompts: &SentPrompts) -> usize {
+    prompts
+        .get()
+        .iter()
+        .filter(|text| text.contains(RESTART_CONTINUE_PROMPT))
+        .count()
+}
+
+async fn summary(manager: &ThreadManager, thread_id: &ThreadId) -> ThreadSummary {
+    manager
+        .get_thread(thread_id, 0)
+        .await
+        .expect("thread")
+        .summary
+}
+
+/// A planned stop under a running turn continues it once on the next start,
+/// in the same provider conversation, and never again: not on a second pass,
+/// not on the person's Continue for the same turn, not after another restart.
+async fn a_stop_mid_turn_continues_once(kind: HarnessKind) {
+    let stopped = cut_short(kind, true, false).await;
+    let meta = persisted_meta(&stopped.journal, &stopped.thread_id).await;
+    let mark = meta.restart.interrupted.expect("the stop marked the turn");
+    assert_eq!(mark.turn_id, stopped.turn_id);
+    assert_eq!(mark.cause, RestartCause::Stopped);
+    assert_eq!(mark.chain, 1);
+    assert!(stopped.resume_id.is_some(), "the turn ran in a session");
+
+    let (fake, starts) = finishing_fake(kind, true).with_session_starts();
+    let (fake, prompts) = fake.with_sent_prompts();
+    let second = reopen(fake, &stopped, true).await;
+    let shown = summary(&second, &stopped.thread_id)
+        .await
+        .restart_interrupted
+        .expect("the client is told what was cut short");
+    assert_eq!(shown.turn_id, stopped.turn_id);
+    assert!(shown.native_resume);
+
+    let mut events = second.subscribe();
+    assert_eq!(second.continue_restarted_threads().await, 1);
+    let (continuation, status) =
+        tokio::time::timeout(Duration::from_secs(10), next_turn_completion(&mut events))
+            .await
+            .expect("the continuation finished");
+    assert_eq!(status, TurnStatus::Completed);
+    assert_ne!(continuation, stopped.turn_id);
+    assert_eq!(
+        starts.get().first().map(|start| start.resume_id.clone()),
+        Some(stopped.resume_id.clone()),
+        "the continuation resumed the conversation the turn ran in"
+    );
+    assert_eq!(continuations(&prompts), 1);
+    assert!(
+        summary(&second, &stopped.thread_id)
+            .await
+            .restart_interrupted
+            .is_none()
+    );
+
+    // Every later ask is the same continuation, never a second one.
+    assert_eq!(second.continue_restarted_threads().await, 0);
+    let again = second
+        .continue_thread(&stopped.thread_id, &stopped.turn_id)
+        .await
+        .expect("a second Continue answers with the first");
+    assert_eq!(again.turn_id, continuation);
+    assert_eq!(continuations(&prompts), 1);
+    second.shutdown().await;
+    drop(second);
+
+    let (fake, later) = finishing_fake(kind, true).with_sent_prompts();
+    let third = reopen(fake, &stopped, true).await;
+    assert_eq!(third.continue_restarted_threads().await, 0);
+    assert!(later.get().is_empty(), "a finished continuation stays done");
+    let meta = persisted_meta(&stopped.journal, &stopped.thread_id).await;
+    assert!(meta.restart.interrupted.is_none());
+    third.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_claude_turn_cut_short_by_a_stop_continues_once() {
+    a_stop_mid_turn_continues_once(HarnessKind::ClaudeCode).await;
+}
+
+#[tokio::test]
+async fn a_codex_turn_cut_short_by_a_stop_continues_once() {
+    a_stop_mid_turn_continues_once(HarnessKind::Codex).await;
+}
+
+#[tokio::test]
+async fn an_acp_turn_cut_short_by_a_stop_continues_once() {
+    a_stop_mid_turn_continues_once(HarnessKind::Acp).await;
+}
+
+/// A crash leaves the turn open in the journal; the next start records it as
+/// interrupted and continues it.
+#[tokio::test]
+async fn a_turn_cut_short_by_a_crash_continues_once() {
+    let stopped = cut_short(HarnessKind::ClaudeCode, true, true).await;
+    let (fake, prompts) = finishing_fake(HarnessKind::ClaudeCode, true).with_sent_prompts();
+    let second = reopen(fake, &stopped, true).await;
+    let meta = persisted_meta(&stopped.journal, &stopped.thread_id).await;
+    let mark = meta
+        .restart
+        .interrupted
+        .expect("the restart marked the turn");
+    assert_eq!(mark.turn_id, stopped.turn_id);
+    assert_eq!(mark.cause, RestartCause::Crashed);
+
+    let mut events = second.subscribe();
+    assert_eq!(second.continue_restarted_threads().await, 1);
+    let (_, status) =
+        tokio::time::timeout(Duration::from_secs(10), next_turn_completion(&mut events))
+            .await
+            .expect("the continuation finished");
+    assert_eq!(status, TurnStatus::Completed);
+    assert_eq!(continuations(&prompts), 1);
+    second.shutdown().await;
+}
+
+/// The daemon dies after it recorded the continuation and before any harness
+/// took it. The next start must not send the original turn's continuation
+/// again; it continues the continuation, one restart further along.
+#[tokio::test]
+async fn a_crash_while_the_continuation_starts_never_sends_it_twice() {
+    let stopped = cut_short(HarnessKind::ClaudeCode, true, false).await;
+    let (fake, gate) = finishing_fake(HarnessKind::ClaudeCode, true).with_start_gate();
+    let (fake, held) = fake.with_sent_prompts();
+    let second = reopen(fake, &stopped, true).await;
+    assert_eq!(second.continue_restarted_threads().await, 1);
+    let meta = persisted_meta(&stopped.journal, &stopped.thread_id).await;
+    assert!(meta.restart.interrupted.is_none(), "cleared with the send");
+    let continued = meta
+        .restart
+        .continued
+        .expect("the continuation is recorded");
+    assert_eq!(continued.chain, 1);
+    // The session never started, so nothing reached a harness.
+    assert!(held.get().is_empty());
+    drop(second);
+    drop(gate);
+
+    let (fake, prompts) = finishing_fake(HarnessKind::ClaudeCode, true).with_sent_prompts();
+    let third = reopen(fake, &stopped, true).await;
+    let meta = persisted_meta(&stopped.journal, &stopped.thread_id).await;
+    let mark = meta
+        .restart
+        .interrupted
+        .expect("the continuation itself was cut short");
+    assert_eq!(mark.turn_id, continued.turn_id);
+    assert_eq!(mark.cause, RestartCause::Crashed);
+    assert_eq!(mark.chain, 2, "the same work, one restart further along");
+
+    // The first turn's continuation is spent; asking again sends nothing.
+    let spent = third
+        .continue_thread(&stopped.thread_id, &stopped.turn_id)
+        .await
+        .expect("the first continuation answers");
+    assert_eq!(spent.turn_id, continued.turn_id);
+    assert!(prompts.get().is_empty());
+
+    let mut events = third.subscribe();
+    assert_eq!(third.continue_restarted_threads().await, 1);
+    let (_, status) =
+        tokio::time::timeout(Duration::from_secs(10), next_turn_completion(&mut events))
+            .await
+            .expect("the continuation finished");
+    assert_eq!(status, TurnStatus::Completed);
+    assert_eq!(
+        prompts.get().len(),
+        1,
+        "exactly one prompt: the new continuation"
+    );
+    assert_eq!(continuations(&prompts), 1);
+    third.shutdown().await;
+}
+
+/// An agent that cannot resume its conversation is never sent "continue" on
+/// its own: the turn waits for the person's Continue, which hands the fresh
+/// session the thread's history.
+#[tokio::test]
+async fn a_harness_without_resume_waits_for_continue() {
+    let stopped = cut_short(HarnessKind::Acp, false, false).await;
+    let (fake, prompts) = finishing_fake(HarnessKind::Acp, false).with_sent_prompts();
+    let second = reopen(fake, &stopped, false).await;
+    let shown = summary(&second, &stopped.thread_id)
+        .await
+        .restart_interrupted
+        .expect("the turn waits for Continue");
+    assert!(!shown.native_resume);
+    assert_eq!(second.continue_restarted_threads().await, 0);
+    assert!(prompts.get().is_empty(), "nothing was sent on its own");
+
+    let mut events = second.subscribe();
+    second
+        .continue_thread(&stopped.thread_id, &stopped.turn_id)
+        .await
+        .expect("the person's Continue");
+    let (_, status) =
+        tokio::time::timeout(Duration::from_secs(10), next_turn_completion(&mut events))
+            .await
+            .expect("the continuation finished");
+    assert_eq!(status, TurnStatus::Completed);
+    let sent = prompts.get();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].contains(RESTART_CONTINUE_PROMPT));
+    assert!(
+        sent[0].contains("build the parser"),
+        "the fresh session gets the thread's history: {}",
+        sent[0]
+    );
+    second.shutdown().await;
+}
+
+/// A message queued behind the turn the restart cut short runs after the
+/// continuation, once, in order.
+#[tokio::test]
+async fn a_message_queued_during_the_restart_runs_after_the_continuation() {
+    let stopped = cut_short_with(
+        HarnessKind::Codex,
+        true,
+        false,
+        Some("QUEUED-THEN-RESTARTED"),
+    )
+    .await;
+    let meta = persisted_meta(&stopped.journal, &stopped.thread_id).await;
+    assert_eq!(meta.queued.len(), 1, "the queue survived the stop");
+
+    let (fake, prompts) = finishing_fake(HarnessKind::Codex, true).with_sent_prompts();
+    let second = reopen(fake, &stopped, true).await;
+    let mut events = second.subscribe();
+    assert_eq!(second.continue_restarted_threads().await, 1);
+    for _ in 0..2 {
+        let (_, status) =
+            tokio::time::timeout(Duration::from_secs(10), next_turn_completion(&mut events))
+                .await
+                .expect("both turns finished");
+        assert_eq!(status, TurnStatus::Completed);
+    }
+    let sent = prompts.get();
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(sent[0].contains(RESTART_CONTINUE_PROMPT), "{sent:?}");
+    assert!(sent[1].contains("QUEUED-THEN-RESTARTED"), "{sent:?}");
+    second.shutdown().await;
+}
+
+/// Nothing continues on its own when the machine's setting is off or the
+/// thread opted out; Continue still works, and a message the person sends
+/// instead clears the turn for good.
+#[tokio::test]
+async fn the_setting_and_a_thread_opt_out_leave_it_to_the_person() {
+    let stopped = cut_short(HarnessKind::ClaudeCode, true, false).await;
+    let (fake, prompts) = finishing_fake(HarnessKind::ClaudeCode, true).with_sent_prompts();
+    let second = reopen(fake, &stopped, true).await;
+    second.set_lifecycle_settings_store(Arc::new(ThreadLifecycleSettingsStore::in_memory(
+        rein_protocol::ThreadLifecycleSettings {
+            continue_after_restart: false,
+            ..Default::default()
+        },
+    )));
+    assert_eq!(second.continue_restarted_threads().await, 0);
+
+    second.set_lifecycle_settings_store(Arc::new(ThreadLifecycleSettingsStore::in_memory(
+        rein_protocol::ThreadLifecycleSettings::default(),
+    )));
+    let opted_out = second
+        .set_thread_continue_after_restart(&stopped.thread_id, false)
+        .await
+        .expect("opt out");
+    assert!(!opted_out.continue_after_restart);
+    assert!(
+        persisted_meta(&stopped.journal, &stopped.thread_id)
+            .await
+            .restart
+            .opt_out
+    );
+    assert_eq!(second.continue_restarted_threads().await, 0);
+    assert!(prompts.get().is_empty());
+
+    // The person writes their own message instead: the cut-short turn no
+    // longer waits, and no continuation can follow it.
+    let mut events = second.subscribe();
+    second
+        .send_message(&stopped.thread_id, "do something else".into(), Vec::new())
+        .await
+        .expect("send");
+    tokio::time::timeout(Duration::from_secs(10), next_turn_completion(&mut events))
+        .await
+        .expect("the turn finished");
+    assert!(
+        summary(&second, &stopped.thread_id)
+            .await
+            .restart_interrupted
+            .is_none()
+    );
+    let refused = second
+        .continue_thread(&stopped.thread_id, &stopped.turn_id)
+        .await
+        .expect_err("the thread moved on");
+    assert!(matches!(refused, ManagerError::Conflict(_)), "{refused:?}");
+    assert_eq!(continuations(&prompts), 0);
+    second.shutdown().await;
+}
+
+/// A turn that keeps getting cut short stops continuing on its own after
+/// three restarts in a row (T3 Code's limit), so a turn that crashes the
+/// daemon cannot restart it forever.
+#[tokio::test]
+async fn a_turn_cut_short_again_and_again_stops_continuing_on_its_own() {
+    let stopped = cut_short(HarnessKind::ClaudeCode, true, false).await;
+    for chain in 1..=MAX_RESTART_CHAIN {
+        let meta = persisted_meta(&stopped.journal, &stopped.thread_id).await;
+        assert_eq!(meta.restart.interrupted.expect("cut short").chain, chain);
+        // The continuation runs until the daemon stops under it again.
+        let manager = reopen(running_fake(HarnessKind::ClaudeCode, true), &stopped, true).await;
+        let mut events = manager.subscribe();
+        assert_eq!(manager.continue_restarted_threads().await, 1);
+        wait_for_running_turn(&mut events).await;
+        manager.shutdown().await;
+    }
+    let meta = persisted_meta(&stopped.journal, &stopped.thread_id).await;
+    let mark = meta.restart.interrupted.expect("cut short once more");
+    assert_eq!(mark.chain, MAX_RESTART_CHAIN + 1);
+
+    let (fake, prompts) = finishing_fake(HarnessKind::ClaudeCode, true).with_sent_prompts();
+    let manager = reopen(fake, &stopped, true).await;
+    assert_eq!(manager.continue_restarted_threads().await, 0);
+    assert!(prompts.get().is_empty());
+    assert!(
+        summary(&manager, &stopped.thread_id)
+            .await
+            .restart_interrupted
+            .is_some(),
+        "it waits for Continue"
+    );
+    manager.shutdown().await;
+}
+
+/// Each condition that must wait for the person's Continue keeps the
+/// automatic pass from sending anything, and a subagent's child thread is
+/// never marked at all: its parent decides (ADR-117).
+#[tokio::test]
+async fn the_conditions_that_wait_for_continue_block_the_automatic_pass() {
+    let stopped = cut_short(HarnessKind::Codex, true, false).await;
+    let (fake, prompts) = finishing_fake(HarnessKind::Codex, true).with_sent_prompts();
+    let second = reopen(fake, &stopped, true).await;
+    let settings = second.inner.options.settings;
+    let now = second.now();
+    let handle = second
+        .inner
+        .handle(&stopped.thread_id)
+        .await
+        .expect("handle");
+    {
+        let mut record = handle.lock().await;
+        let mark = record
+            .meta
+            .restart
+            .interrupted
+            .clone()
+            .expect("the stop left a mark");
+        let block = |record: &ThreadRecord| automatic_continue_block(record, true, &settings, now);
+        assert_eq!(block(&record), None, "nothing holds this one back");
+
+        if let Some(waiting) = record.meta.restart.interrupted.as_mut() {
+            waiting.awaiting_person = true;
+        }
+        assert_eq!(
+            block(&record),
+            Some("it was waiting for an approval or an answer")
+        );
+        record.meta.restart.interrupted = Some(mark.clone());
+
+        let phase = record.state.phase.clone();
+        record.state.phase = rein_core::Phase::RateLimited;
+        assert_eq!(block(&record), Some("a usage limit paused it"));
+        record.state.phase = phase;
+
+        record.state.snoozed_until = Some(now + chrono::Duration::hours(1));
+        assert_eq!(block(&record), Some("the thread is snoozed or settled"));
+        record.state.snoozed_until = None;
+
+        record.closed = true;
+        assert_eq!(block(&record), Some("the thread is closed"));
+        record.closed = false;
+        assert_eq!(block(&record), None);
+
+        // A stop while an approval is pending leaves a mark that waits.
+        record.state.pending_approval = true;
+        let held = restart_mark(&record, &mark.turn_id, RestartCause::Stopped, now)
+            .expect("a top-level thread is marked");
+        assert!(held.awaiting_person);
+        record.state.pending_approval = false;
+
+        // A subagent's child is never marked.
+        record.meta.parent_thread_id = Some(ThreadId::new("th_parent"));
+        assert!(restart_mark(&record, &mark.turn_id, RestartCause::Stopped, now).is_none());
+        assert!(restart_mark(&record, &mark.turn_id, RestartCause::Crashed, now).is_none());
+        record.meta.parent_thread_id = None;
+
+        // Leave it waiting on an approval for the real pass below.
+        if let Some(waiting) = record.meta.restart.interrupted.as_mut() {
+            waiting.awaiting_person = true;
+        }
+    }
+    assert_eq!(second.continue_restarted_threads().await, 0);
+    assert!(prompts.get().is_empty(), "nothing was sent on its own");
+    assert!(
+        summary(&second, &stopped.thread_id)
+            .await
+            .restart_interrupted
+            .is_some(),
+        "the turn still offers Continue"
+    );
+    second.shutdown().await;
+}

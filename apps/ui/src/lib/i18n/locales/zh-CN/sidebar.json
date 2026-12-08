@@ -199,7 +199,8 @@
     "snoozeCustom": "自定义…",
     "moveUp": "上移",
     "moveDown": "下移",
-    "arrange": "排列对话…"
+    "arrange": "排列对话…",
+    "continueAfterRestart": "重启后继续"
   },
   "snooze": {
     "inMinutes_other": "{{count, number}} 分钟后",

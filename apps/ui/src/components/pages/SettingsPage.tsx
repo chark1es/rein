@@ -64,6 +64,7 @@ import { SnoozeOptionsSettings } from "@/features/threads/SnoozeOptionsSettings"
 import {
   AutoSettleSettings,
   NewThreadDefaults,
+  RestartSettings,
   SidebarThreadSettings,
 } from "@/features/threads/ThreadSettings";
 import { AboutSettings } from "@/features/updates/AboutSettings";
@@ -1010,6 +1011,7 @@ const FORMS: Record<string, () => React.ReactNode> = {
     <ThreadSettings>
       <NewThreadDefaults />
       <AutoSettleSettings />
+      <RestartSettings />
       <SnoozeOptionsSettings />
       <SidebarThreadSettings />
     </ThreadSettings>

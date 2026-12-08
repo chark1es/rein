@@ -161,6 +161,28 @@ impl Harness for CodexHarness {
         crate::models::probe_codex(&install.path, SCRUBBED_ENV).await
     }
 
+    async fn list_commands(
+        &self,
+        _install: &HarnessInstall,
+        workspace: Option<&std::path::Path>,
+    ) -> Result<Vec<rein_protocol::HarnessCommand>, HarnessError> {
+        let home = crate::commands::user_home().and_then(|home| {
+            crate::homes::harness_home(HarnessKind::Codex, &home)
+                .ok()
+                .flatten()
+        });
+        let roots = crate::commands::codex_roots(home.as_deref(), workspace);
+        let lists = tokio::task::spawn_blocking(move || {
+            roots
+                .iter()
+                .map(|root| crate::commands::skills_in(root, '$'))
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
+        Ok(crate::commands::merge(lists))
+    }
+
     async fn read_account_limits(
         &self,
         install: &HarnessInstall,

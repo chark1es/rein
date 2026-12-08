@@ -7030,6 +7030,87 @@ device); Web Speech inside the apps (it does not work there); the desktop's OS s
 (macOS `SFSpeechRecognizer` needs a native plugin and a device to test on; a later change can add
 it as a third engine behind the same choice).
 
+## ADR-119: One composer, with the harness's commands, references and a prompt stash
+
+**Status:** Accepted
+
+The new-thread draft had a plain textarea: only `⌘↵` started, the "Enter sends" setting did not
+apply, and it had no `@` or `/` menu and no recall, though the first message is where context
+matters most. The `/` menu offered rein's six actions and none of the harness's own commands or
+skills, so `/compact` and skills were typed blind. A message could only point at a file, not at
+another thread or a pull request. T3 Code has all of these.
+
+**One editor.** `useComposerEditor` holds the composer's editing behaviour: the `@`, `/` and `#`
+menus, the send keys and the setting, ArrowUp recall, paste-to-file, chips and the stash chord.
+The thread composer and the new-thread draft both use it and keep their own layout, draft
+storage and send. It exposes `insertText` (for quoting into the composer) and an `onKeyDown` hook
+that runs before the send keys (for a send-and-go-next); both toolbars hold the dictation button
+(ADR-111) before the stash button.
+
+**Recall closes on any other change.** Recall shows an earlier prompt without touching the stored
+draft, so a send in recall mode keeps that draft. Anything else that changes the box (typing, a
+rewound prompt, a quote, dictation, a stash, a queued message opened or closed, a draft loaded)
+makes the box the draft again; if recall stayed open, the send would keep the sent words in storage
+and offer them again. `useComposerBox` holds the box's text and the recall state together: its
+`show` is the only way to set the text and always closes recall, and only recall's own steps use
+`showRecalled`. The raw state setter never leaves the hook, so a new caller cannot forget.
+
+**Commands come from the harness.** `list_harness_commands` (scope `approve`: the reply reads files
+the agent could read anyway) answers with what the thread's live session advertised (an ACP
+`available_commands_update`, kept in memory by the thread manager and never journalled), then
+what `Harness::list_commands` reads, cached for a minute per harness and folder:
+
+- Claude Code: its built-in commands from the SDK `initialize` reply, read with `--safe-mode` like
+  the model probe so no hook, plugin or MCP server runs; its custom commands
+  (`commands/**/*.md`) and skills (`skills/<name>/SKILL.md`) from its config folder and the
+  project's `.claude`, read from disk (with `--safe-mode` the CLI leaves them out). All run as
+  `/name`.
+- Codex: skills from `$CODEX_HOME/skills` (and `.system`) and the project's `.agents/skills`,
+  inserted as `$name`, which Codex parses as a skill mention. Its slash commands belong to its
+  terminal UI, not the app-server, so none are listed.
+- An ACP agent: what its session advertised. A draft with no session yet uses the newest list any
+  session of that agent advertised since the daemon started.
+- OpenCode runs commands through a separate API rein does not call: none.
+
+Nothing is added that the harness did not name. Choosing a harness command inserts it, so
+arguments can follow; rein's own actions still run.
+
+**References are chips, sent as text.** A thread (from `@`, a pasted rein link or a sidebar drop)
+or a pull request (from `#`) becomes a chip kept with the draft in local storage. A harness takes
+only text, so on send each chip becomes a line after the message: a thread's title, id, harness
+and folder, plus an excerpt of its latest reply when this device has its history; a pull request's
+number, title and address. In-thread agents cannot read other threads through rein's MCP tools
+(those are the outside-agent tools, ADR-046), so the excerpt is what makes a thread reference
+useful. Projects and models are inserted as text (a folder mention, a model id).
+
+**Start in background.** `⌘⌥↵` in the draft starts the thread with `background: true`: the client
+does not open it and does not close the draft, which empties at once and keeps its project, host,
+harness, workspace mode and branch. The start keeps its client start id (ADR-062); it is not saved
+as the slot's pending start, so the slot is free for the next draft. A refusal is a toast and puts
+the text, files and chips back if nothing new was typed; otherwise they go onto that slot's stash
+(under its text if the stash is full), so a refused prompt this window hears is never dropped. A
+reload before the answer loses only that answer: a thread that started shows in the sidebar, but a
+refusal is not put back (a deliberate limit, so the slot stays free). The chord does nothing
+in a thread's composer. Starting a recalled prompt (Start or the background chord) sends the text
+on screen and leaves the slot's stored draft alone, as a thread's composer does.
+
+**Prompt stash.** `⌘S` stashes text, committed files (by upload, so nothing uploads again) and
+chips per draft in local storage; `⌘S` in an empty composer restores the newest. Each draft keeps a
+list of up to 20 (T3 keeps 100 across all drafts): a second stash never replaces the first, and a
+full list refuses with a notice rather than dropping the oldest. Push and restore read storage at
+the moment they run, so another tab's stash is not overwritten.
+
+**Picker chords.** T3's `⌘⇧M/E/G/X/H` where free: effort `⌘⇧E`, branch `⌘⇧G` (web `⌘⌥⇧G`, Find
+Previous), workspace mode `⌘⇧X`; model `⌘⌥M` (`⌘⇧M` is Tools) and host `⌘⌥⇧H` (`⌘⇧H` is the inbox,
+`⌘⌥H` hides other apps). The dispatcher asks the composer on screen through a window event; a
+picker that cannot answer leaves the key alone. All are rebindable and in the shortcuts sheet.
+
+**Rejected:** a fixed list of well-known commands per harness (it goes stale and lies about
+custom ones); probing Claude without `--safe-mode` to get skills from the CLI (it runs the person's
+`SessionStart` hooks on every menu open); inline chip tokens in the textarea text (a textarea
+cannot render them, and raw tokens would reach the agent if anything slipped); `$` as a separate
+skills trigger (`$` starts too much ordinary text; skills are in `/`).
+
 ## ADR-113: Connect at once on a cold start, and race a replacement socket on resume
 
 **Status:** Accepted
@@ -7158,6 +7239,79 @@ Highlighting by wrapping text in `<mark>`: it changes the Markdown DOM that Reac
 for the reverse focus cycle: it collides with the terminal's exit chord. T3's multi-select panel
 tabs and Cmd+Shift+T to reopen a closed tab: rein's panel tabs are fixed (nothing closes), and the
 chord is browser-reserved.
+
+## ADR-117: Turns a restart cuts short continue afterwards
+
+**Status:** Accepted
+
+**The problem.** A daemon that stopped under a running turn (an update, a quit, a reboot) settled
+it as interrupted, and one that crashed left it for the next start to mark with "the daemon
+restarted while this turn was running". The work stayed stopped until the person noticed and sent
+something. Remote updates (ADR-095) therefore asked the person to agree to stop running turns, and
+the desktop's **Restart to update** warned that turns would stop. T3 Code's **Continue threads
+after restarts** (on by default) resumes such turns on its own.
+
+**The mark.** The thread row keeps a `RestartRecord` (`restart_json`): the turn a restart cut short
+(`interrupted`: turn, time, `stopped` or `crashed`, a chain count, and whether an approval or a
+question was waiting), the newest continuation rein started (`continued`), and the thread's own
+opt-out. A graceful stop writes the mark with the turn's interrupted settlement, in the same
+append; the harness is then stopped the way a quit stops it (each adapter's CLI saves its
+conversation on SIGTERM). A crash leaves the turn open, and restore writes the mark with the
+interruption it already recorded. A usage-limit pause that parks its turn is left exactly as it
+was (it never gets a mark; its schedule delivers the parked prompt), and a subagent's child is
+never marked: its parent hears that it stopped and decides.
+
+**Continuing it.** Once the daemon is assembled it continues every marked thread it may, once.
+The continuation is a message rein sends on the owner's behalf (T3's wording: continue where you
+left off, and check whether the last action took effect before repeating anything that changes
+state), started like any send, with three differences:
+
+- It names the turn it continues (`SendWork::restart_of`). Under the record lock, in the append
+  that starts it, the record must still name that turn and be idle; otherwise it is refused, never
+  queued. Every new turn clears the mark in its own append, so a message the person sends first,
+  a promoted queue row, or a second continuation can never be followed by a stale one.
+- It goes ahead of a queue the restart left: that queue was waiting for the turn it continues, so
+  the queued messages run after it, in order, through the ordinary settlement promotion.
+- It is sent under the client message id `restart-continue-<turn>` (ADR-093), so its receipt is
+  committed with it. The person's **Continue** (`ContinueThread {thread_id, turn_id}`), a resend of
+  it, or the automatic pass all answer with that one continuation.
+
+A crash after the continuation was recorded but before a harness took it leaves the continuation
+open; the next start marks it, one restart further along (`continued.chain + 1`), and continues it.
+Its undelivered claim is dropped by the existing claim recovery, so the text is not sent twice.
+
+rein continues a thread on its own only when the machine setting is on (`ThreadLifecycleSettings::
+continue_after_restart`, default on), the thread has not opted out, nothing was waiting on the
+person, fewer than four restarts in a row cut the same work short (T3 stops after three), no usage
+limit holds it, it is not snoozed or settled, and its harness resumes its own conversation: a
+stored provider session, and a harness that resumes one (Claude Code `--resume`, Codex
+`thread/resume`, OpenCode, Antigravity; an ACP agent only when it advertised `session/load` or
+`session/resume`, as its sessions or its probe reported; unknown counts as no). Otherwise the
+thread shows **Continue**. For a harness that cannot resume, Continue also sets `handoff_pending`,
+so the fresh session gets the thread's history with the continuation, as after a harness switch.
+
+**Clients.** `ThreadSummary` carries `restart_interrupted` (turn, time, `native_resume`) and
+`continue_after_restart`; `hello.continue_after_restart` is the machine setting, absent from an
+older daemon. The thread shows a slim strip above the composer with **Continue**; the thread menu
+has **Continue after restarts**; Settings → Threads → Restarts has the machine switch. A remote
+update no longer refuses with `active_turns` when the machine continues turns, and both update
+questions say the running turns pause instead of stop, and that most
+continue on their own while the rest wait for **Continue** (a thread that
+opted out, or a harness that cannot resume, waits).
+
+Tests: for Claude Code, Codex and a resuming ACP agent, a stop mid-turn continues exactly once in
+the same provider session, and neither a second pass, the person's Continue, nor another restart
+sends it again; a crash mid-turn continues once; a crash after the continuation was recorded sends
+only the new continuation, once, at chain 2; an agent that cannot resume waits and its Continue
+carries the history; a message queued behind the cut-short turn runs after the continuation; the
+setting and the opt-out leave it to the person, and a message the person sends clears it; three
+restarts in a row stop the automatic continuation. Taking out the queue bypass or the mark's
+clearing fails six of them.
+
+Rejected: interrupting each harness over its protocol before stopping it (the pump would settle
+the turn and promote the queue while the daemon shuts down; SIGTERM already lets each CLI save its
+conversation); sending the original prompt again (it repeats work the turn already did); a lifecycle
+event for the opt-out (an older daemon could not read the log back).
 
 ## ADR-118: Phone niceties: quote on touch, share a reply, a gesture image viewer, and the iPhone's widget and Live Activity
 

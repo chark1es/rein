@@ -1,0 +1,137 @@
+// @vitest-environment jsdom
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { Attachment } from "@/gen";
+import {
+  MAX_STASHES,
+  parseStashes,
+  popStash,
+  pushStash,
+  readStashes,
+  resetStashMemory,
+  stashAction,
+  stashKey,
+} from "@/lib/promptStash";
+
+const file = { id: "blob_1", name: "a.png", mime: "image/png", size: 10 } as Attachment;
+const entry = (text: string, at = 1) => ({ text, attachments: [], references: [], at });
+
+describe("prompt stash", () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+    resetStashMemory();
+  });
+
+  it("round-trips text, files and chips through storage", () => {
+    const key = stashKey("thread", "h", "thr_1");
+    const stash = {
+      text: "half a thought",
+      attachments: [file],
+      references: [{ kind: "thread" as const, threadId: "thr_2", host: "h", title: "Other" }],
+      at: 1,
+    };
+    expect(pushStash(key, stash)).toBe(true);
+    resetStashMemory();
+    expect(readStashes(key)).toEqual([stash]);
+    expect(popStash(key)).toEqual(stash);
+    resetStashMemory();
+    expect(readStashes(key)).toEqual([]);
+    expect(window.localStorage.getItem(key)).toBeNull();
+  });
+
+  it("keeps a second stash beside the first and brings back the newest first", () => {
+    const key = stashKey("thread", "h", "thr_1");
+    pushStash(key, entry("first", 1));
+    pushStash(key, entry("second", 2));
+    expect(readStashes(key).map((stash) => stash.text)).toEqual(["first", "second"]);
+    expect(popStash(key)?.text).toBe("second");
+    expect(popStash(key)?.text).toBe("first");
+    expect(popStash(key)).toBeNull();
+  });
+
+  it("refuses a stash past the limit instead of dropping the oldest", () => {
+    const key = stashKey("thread", "h", "thr_1");
+    for (let index = 0; index < MAX_STASHES; index += 1) {
+      expect(pushStash(key, entry(`prompt ${index}`))).toBe(true);
+    }
+    expect(pushStash(key, entry("one too many"))).toBe(false);
+    expect(readStashes(key)).toHaveLength(MAX_STASHES);
+    expect(readStashes(key)[0]?.text).toBe("prompt 0");
+  });
+
+  it("works from what storage holds now, so another tab's stash is kept", () => {
+    const key = stashKey("thread", "h", "thr_1");
+    pushStash(key, entry("this tab"));
+    // Another tab adds its own after this one read the list.
+    window.localStorage.setItem(
+      key,
+      JSON.stringify({ entries: [entry("this tab"), entry("other tab")] }),
+    );
+    pushStash(key, entry("this tab again"));
+    expect(readStashes(key).map((stash) => stash.text)).toEqual([
+      "this tab",
+      "other tab",
+      "this tab again",
+    ]);
+  });
+
+  it("keeps a stash storage refuses for this page, and pops what this page holds", () => {
+    const key = stashKey("thread", "h", "thr_1");
+    pushStash(key, entry("saved"));
+    const realSetItem = Storage.prototype.setItem;
+    const quota = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (
+      this: Storage,
+      itemKey: string,
+      value: string,
+    ) {
+      if (itemKey === key) throw new DOMException("full", "QuotaExceededError");
+      realSetItem.call(this, itemKey, value);
+    });
+    try {
+      expect(pushStash(key, entry("unsaved"))).toBe(true);
+      expect(readStashes(key).map((stash) => stash.text)).toEqual(["saved", "unsaved"]);
+      expect(popStash(key)?.text).toBe("unsaved");
+      expect(popStash(key)?.text).toBe("saved");
+      expect(popStash(key)).toBeNull();
+    } finally {
+      quota.mockRestore();
+    }
+  });
+
+  it("refuses a stash it can't read back", () => {
+    const key = stashKey("thread", "h", "thr_1");
+    const getItem = vi.spyOn(Storage.prototype, "getItem").mockReturnValue(null);
+    try {
+      expect(pushStash(key, entry("lost"))).toBe(false);
+    } finally {
+      getItem.mockRestore();
+    }
+  });
+
+  it("keeps one list per draft", () => {
+    pushStash(stashKey("thread", "h", "a"), entry("a"));
+    expect(readStashes(stashKey("thread", "h", "b"))).toEqual([]);
+    expect(readStashes(stashKey("new-thread", "h", "a"))).toEqual([]);
+  });
+
+  it("stashes a composer with anything in it and restores into an empty one", () => {
+    expect(stashAction({ text: "draft", attachments: [], references: [] }, 0)).toBe("stash");
+    expect(stashAction({ text: " ", attachments: [file], references: [] }, 1)).toBe("stash");
+    expect(stashAction({ text: "  ", attachments: [], references: [] }, 2)).toBe("restore");
+    expect(stashAction({ text: "", attachments: [], references: [] }, 0)).toBe("none");
+  });
+
+  it("reads empty or malformed entries as none, and a single stash as a list of one", () => {
+    expect(parseStashes('{"text":"  ","attachments":[],"references":[]}')).toEqual([]);
+    expect(parseStashes('{"text":5}')).toEqual([]);
+    expect(parseStashes("{")).toEqual([]);
+    expect(
+      parseStashes('{"text":"ok","attachments":[{"id":1}],"references":[{"kind":"x"}]}'),
+    ).toEqual([{ text: "ok", attachments: [], references: [], at: 0 }]);
+    expect(
+      parseStashes(JSON.stringify({ entries: [entry("a"), { text: 3 }, entry("b")] })).map(
+        (stash) => stash.text,
+      ),
+    ).toEqual(["a", "b"]);
+  });
+});

@@ -52,6 +52,7 @@ import type { GitSettings } from "./GitSettings";
 import type { GitThreadStatus } from "./GitThreadStatus";
 import type { GuestSettings } from "./GuestSettings";
 import type { GuestSharing } from "./GuestSharing";
+import type { HarnessCommand } from "./HarnessCommand";
 import type { HarnessModelCatalog } from "./HarnessModelCatalog";
 import type { HarnessVersionInfo } from "./HarnessVersionInfo";
 import type { HostId } from "./HostId";
@@ -274,6 +275,15 @@ self_update?: SelfUpdate,
  * it, so a client checks this before asking.
  */
 connect_sign_in?: boolean, 
+/**
+ * Whether turns running when this daemon restarts continue
+ * afterwards (ADR-117): the machine's **Continue threads after
+ * restarts** setting. Present only from a daemon that keeps such
+ * turns and answers `ContinueThread` and
+ * `SetThreadContinueAfterRestart`; an older daemon omits it, and its
+ * turns stop with it.
+ */
+continue_after_restart?: boolean, 
 /**
  * Whether the daemon answers `SearchThreads` (ADR-110).
  *
@@ -1187,4 +1197,8 @@ catalogs: Array<HarnessModelCatalog>,
  * rein 1.2.0 clients that read only this flat list. Empty when no
  * single harness was requested.
  */
-models: Array<string>, } | { "type": "ack" };
+models: Array<string>, } | { "type": "harness_commands", 
+/**
+ * Every entry, without duplicates by invocation.
+ */
+commands: Array<HarnessCommand>, } | { "type": "ack" };

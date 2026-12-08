@@ -50,6 +50,21 @@ A user could point one harness at a directory this table does not know about.
 That is not guessed at. The trait-shaped installer and the availability payload
 leave room for an instructions-file fallback later, but none is needed today.
 
+## Skills in the composer
+
+The composer's `/` menu lists skills for two harnesses, next to their own commands
+([ADR-119](decisions.md#adr-119-one-composer-with-the-harnesss-commands-references-and-a-prompt-stash)):
+
+- **Claude Code**: skills from its user folder above and the project's `.claude/skills`, inserted as
+  `/name`.
+- **Codex**: skills from its user folder above and the project's `.agents/skills`, inserted as
+  `$name`.
+
+OpenCode and Antigravity list none of these skills in the menu, though they still load the
+skills rein installs for them. Antigravity, like any ACP agent, shows only the commands its session
+advertises; OpenCode shows none. A skill rein installs shows up in the menu once its managed copy is in place,
+like any other.
+
 ## Installing and ownership
 
 An install copies the bundle to `<user-root>/<skill-dir-name>` and writes

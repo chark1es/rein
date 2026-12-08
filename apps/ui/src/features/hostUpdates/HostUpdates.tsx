@@ -34,7 +34,7 @@ import {
   updateMachine,
   useHostUpdates,
 } from "./hostUpdateStore";
-import { confirmText, runText, skipText } from "./hostUpdateText";
+import { confirmText, confirmTitle, runText, skipText } from "./hostUpdateText";
 
 /**
  * The machines as the update logic sees them, kept in step with the relay's
@@ -281,7 +281,7 @@ export function HostUpdateConfirm() {
   return (
     <ConfirmDialog
       open={confirm !== null}
-      title={t("hostUpdate.confirmTitle")}
+      title={confirm ? confirmTitle(confirm.machines) : t("hostUpdate.confirmTitle")}
       description={confirm ? confirmText(confirm.machines) : ""}
       confirmLabel={t("hostUpdate.confirmAction")}
       onOpenChange={(open) => {

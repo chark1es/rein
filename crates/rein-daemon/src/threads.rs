@@ -616,6 +616,14 @@ struct SendWork {
     /// The client's id for this message (ADR-093). Its answer is committed
     /// as a receipt with the append that accepts it.
     client_message_id: Option<String>,
+    /// This send continues the turn a restart cut short (ADR-117).
+    ///
+    /// It starts only while the thread is idle and its record still names
+    /// that turn, checked under the record lock in the append that starts
+    /// it: a turn that started meanwhile refuses it rather than queuing a
+    /// stale "continue". It goes ahead of a queue left by the restart, which
+    /// was waiting for the turn it continues.
+    restart_of: Option<TurnId>,
 }
 
 /// Result of one queue change or read.
@@ -883,6 +891,11 @@ struct Inner {
     /// a thread on a model another thread already ran has a window before
     /// its own first report. Seeded from the persisted readings at restore.
     learned_windows: std::sync::Mutex<HashMap<(HarnessKind, String), u64>>,
+    /// The slash commands each thread's live session advertised (an ACP
+    /// `available_commands_update`), newest last, for the composer's `/`
+    /// menu (ADR-119). In memory only: a session advertises them again when
+    /// it starts.
+    advertised_commands: std::sync::Mutex<AdvertisedCommands>,
     /// Told when a thread settles (guest links, pull-request watches).
     settle_hooks: std::sync::RwLock<Vec<Arc<dyn SettleHook>>>,
     /// The machine's auto-settle settings (ADR-056).
@@ -1729,6 +1742,7 @@ struct StartSnapshot {
     transport_error_reported: Option<TurnId>,
     transport_report: Option<TransportReport>,
     branch: Option<String>,
+    restart: crate::journal::RestartRecord,
 }
 
 /// The thread's harness session, or the fact that one is being started.
@@ -1862,6 +1876,95 @@ enum DeliveryClaim {
 }
 
 /// The one row a turn shows when its outside grant was revoked before it ran.
+/// What a continuation tells the agent after a restart cut its turn short
+/// (ADR-117). T3 Code's wording: the turn's last action may or may not have
+/// happened, so the agent checks before it repeats anything that changes
+/// state.
+pub(crate) const RESTART_CONTINUE_PROMPT: &str = "rein restarted while you were working, \
+     so your last turn was cut short. Continue where you left off. A command or other \
+     action that turn started may have finished or may still be running: before you \
+     repeat one that changes state, confirm it did not take effect and is not still \
+     running; if you cannot tell, say so instead of repeating it.";
+
+/// How many restarts in a row may cut the same work short before rein stops
+/// continuing it on its own (T3 Code's limit): a turn that crashes the daemon
+/// would otherwise restart it forever.
+const MAX_RESTART_CHAIN: u32 = 3;
+
+/// A continuation for a turn the thread has already moved past.
+const RESTART_CONTINUE_SUPERSEDED: &str =
+    "another turn started since the restart; nothing was sent";
+
+/// The client message id a continuation is sent under, one per cut-short
+/// turn: its receipt is what makes every ask after the first a no-op.
+fn restart_continue_id(turn_id: &TurnId) -> String {
+    format!("restart-continue-{turn_id}")
+}
+
+/// The mark a restart leaves on the turn it cut short (ADR-117), or `None`
+/// for a subagent's child thread: its parent hears that the child stopped and
+/// decides, so the child is never continued behind its back.
+fn restart_mark(
+    record: &ThreadRecord,
+    turn_id: &TurnId,
+    cause: crate::journal::RestartCause,
+    at: DateTime<Utc>,
+) -> Option<crate::journal::InterruptedTurn> {
+    if record.meta.parent_thread_id.is_some() {
+        return None;
+    }
+    // A continuation that is itself cut short is the same work, one restart
+    // further along.
+    let chain = match record.meta.restart.continued.as_ref() {
+        Some(continued) if &continued.turn_id == turn_id => continued.chain.saturating_add(1),
+        _ => 1,
+    };
+    Some(crate::journal::InterruptedTurn {
+        turn_id: turn_id.clone(),
+        at,
+        cause,
+        chain,
+        awaiting_person: record.state.pending_approval || record.state.pending_question,
+    })
+}
+
+/// Why rein does not continue a cut-short turn on its own, or `None` when it
+/// does (ADR-117). The person's **Continue** ignores all of these.
+fn automatic_continue_block(
+    record: &ThreadRecord,
+    enabled: bool,
+    settings: &LifecycleSettings,
+    now: DateTime<Utc>,
+) -> Option<&'static str> {
+    let mark = record.meta.restart.interrupted.as_ref()?;
+    if !enabled {
+        Some("Continue threads after restarts is off")
+    } else if record.meta.restart.opt_out {
+        Some("the thread opted out")
+    } else if record.closed {
+        Some("the thread is closed")
+    } else if record.active.is_some() {
+        Some("another turn is running")
+    } else if mark.awaiting_person {
+        Some("it was waiting for an approval or an answer")
+    } else if mark.chain > MAX_RESTART_CHAIN {
+        Some("restarts cut it short too many times in a row")
+    } else if !record.resumes_natively() {
+        Some("its harness cannot resume the conversation")
+    } else if record.meta.parked.is_some()
+        || record.scheduled_limit.is_some()
+        || record.state.phase == rein_core::Phase::RateLimited
+    {
+        Some("a usage limit paused it")
+    } else if is_snoozed(&record.state, now)
+        || tab_for(&record.state, now, settings) == ThreadTab::Settled
+    {
+        Some("the thread is snoozed or settled")
+    } else {
+        None
+    }
+}
+
 const REVOKED_GRANT_MESSAGE: &str =
     "the outside agent's access was revoked before this turn could run";
 /// Where the person re-approves the agent, when they still want the work.
@@ -2167,6 +2270,21 @@ enum StartFailure {
     /// A native copy outlived its deadline. Its result is fenced, and the fork
     /// continues on the handoff.
     Expired,
+}
+
+/// Commands advertised by live sessions, by thread.
+#[derive(Default)]
+struct AdvertisedCommands {
+    /// Bumped on every list, so the newest list for a harness can be found.
+    serial: u64,
+    by_thread: HashMap<ThreadId, AdvertisedEntry>,
+}
+
+struct AdvertisedEntry {
+    harness: HarnessKind,
+    agent_id: Option<String>,
+    commands: Vec<rein_protocol::HarnessCommand>,
+    serial: u64,
 }
 
 /// Whether a native fork's first output shows that its copy is done.
@@ -3451,6 +3569,52 @@ impl ThreadRecord {
             active_turn_id: self.active.as_ref().map(|active| active.turn_id.clone()),
             steer: rein_harness::capabilities(self.meta.harness).steer,
             waits: self.waits.current().to_vec(),
+            restart_interrupted: self
+                .meta
+                .restart
+                .interrupted
+                .as_ref()
+                .filter(|_| self.active.is_none())
+                .map(|mark| rein_protocol::RestartInterruption {
+                    turn_id: mark.turn_id.clone(),
+                    at: mark.at,
+                    native_resume: self.resumes_natively(),
+                }),
+            continue_after_restart: !self.meta.restart.opt_out,
+        }
+    }
+
+    /// Whether the thread's next session continues its own conversation
+    /// (ADR-117): it has a provider session to resume, and its harness
+    /// resumes one. An ACP agent resumes only when it advertised
+    /// `session/load` or `session/resume`, as its live sessions or its probe
+    /// reported; one never seen is taken as not resuming, so rein never
+    /// sends "continue" to a session that has no idea what came before.
+    fn resumes_natively(&self) -> bool {
+        if self.meta.resume_id.is_none() {
+            return false;
+        }
+        if self.meta.harness != HarnessKind::Acp {
+            return true;
+        }
+        let Some(agent_id) = self.meta.agent_id.as_deref() else {
+            return false;
+        };
+        let revision = self
+            .efforts_source
+            .get()
+            .and_then(|source| source.agent_revision(agent_id));
+        match self
+            .agent_facts
+            .as_ref()
+            .filter(|facts| facts.agent_id == agent_id && facts.revision == revision)
+        {
+            Some(facts) => facts.resumes,
+            None => self
+                .efforts_source
+                .get()
+                .and_then(|source| source.agent_resumes(agent_id))
+                .unwrap_or(false),
         }
     }
 
@@ -3643,6 +3807,11 @@ impl ThreadRecord {
         // and the ceiling the paused turn carried no longer describe the thread.
         self.resume_at = None;
         self.limit = None;
+        // Whatever this turn is (the continuation, the person's own message,
+        // a promoted queue row), the turn a restart cut short is no longer
+        // waiting: it is cleared in the append that records this one, so no
+        // continuation can follow it (ADR-117).
+        self.meta.restart.interrupted = None;
         self.transport_error_reported = None;
         self.transport_report = None;
         self.branch = crate::fs::git::branch(std::path::Path::new(&self.meta.workspace_path));
@@ -3987,6 +4156,7 @@ impl ThreadRecord {
             transport_error_reported: self.transport_error_reported.clone(),
             transport_report: self.transport_report.take(),
             branch: self.branch.clone(),
+            restart: self.meta.restart.clone(),
         }
     }
 
@@ -4006,6 +4176,7 @@ impl ThreadRecord {
         self.transport_error_reported = snapshot.transport_error_reported;
         self.transport_report = snapshot.transport_report;
         self.branch = snapshot.branch;
+        self.meta.restart = snapshot.restart;
     }
 
     /// Allocates the next session generation for a startup.
@@ -4858,6 +5029,7 @@ impl ThreadManager {
             managed_root: std::sync::OnceLock::new(),
             reported_efforts: Arc::new(std::sync::OnceLock::new()),
             learned_windows: std::sync::Mutex::new(HashMap::new()),
+            advertised_commands: std::sync::Mutex::new(AdvertisedCommands::default()),
             settle_hooks: std::sync::RwLock::new(Vec::new()),
             lifecycle_settings: std::sync::RwLock::new(Arc::new(
                 crate::thread_lifecycle::ThreadLifecycleSettingsStore::in_memory(
@@ -5024,6 +5196,39 @@ impl ThreadManager {
             None => dirs::home_dir()?.join(crate::projects::MANAGED_DIR),
         };
         Some(crate::chats::chats_root(&managed))
+    }
+
+    /// The commands `thread_id`'s live session last advertised, when it
+    /// advertised any (ADR-119).
+    pub fn advertised_commands(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Option<Vec<rein_protocol::HarnessCommand>> {
+        self.inner
+            .advertised_commands
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .by_thread
+            .get(thread_id)
+            .map(|entry| entry.commands.clone())
+    }
+
+    /// The newest list any session of `harness` (and, for `acp`, of
+    /// `agent_id`) advertised, for a composer whose thread has none yet.
+    pub fn latest_advertised_commands(
+        &self,
+        harness: HarnessKind,
+        agent_id: Option<&str>,
+    ) -> Option<Vec<rein_protocol::HarnessCommand>> {
+        self.inner
+            .advertised_commands
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .by_thread
+            .values()
+            .filter(|entry| entry.harness == harness && entry.agent_id.as_deref() == agent_id)
+            .max_by_key(|entry| entry.serial)
+            .map(|entry| entry.commands.clone())
     }
 
     /// Installs the detected model lists whose effort levels a thread may
@@ -6131,6 +6336,7 @@ impl ThreadManager {
             switch_generation: 0,
             chat: request.chat,
             start_id: request.start_id.clone(),
+            restart: Default::default(),
         };
         meta.worktree_identity =
             crate::worktrees::git::linked_identity(std::path::Path::new(&meta.workspace_path));
@@ -6363,6 +6569,7 @@ impl ThreadManager {
             switch_generation: 0,
             chat: false,
             start_id: None,
+            restart: Default::default(),
         };
         let mut state = ThreadState::new(created_at);
         state.last_activity = last_active;
@@ -6728,6 +6935,7 @@ impl ThreadManager {
             // A fork runs in its source's folder, so a chat's fork is a chat too.
             chat: meta.chat,
             start_id: None,
+            restart: Default::default(),
         };
         let mut state = ThreadState::new(created_at);
         state.last_activity = last_active;
@@ -7962,6 +8170,7 @@ impl ThreadManager {
             automatic,
             hold_attachments,
             client_message_id,
+            restart_of,
         } = work;
         // The answer this send gives, committed with its accepting append.
         let receipt = |turn_id: &TurnId, queued: Option<&QueuedMessageId>| {
@@ -8368,6 +8577,9 @@ impl ThreadManager {
         }
 
         let now = self.now();
+        if restart_of.is_some() && record.active.is_some() {
+            return Err(ManagerError::Conflict(RESTART_CONTINUE_SUPERSEDED.into()));
+        }
         if let Some(active_turn_id) = record.active.as_ref().map(|active| active.turn_id.clone()) {
             // A turn is running: the message waits its turn, and the thread
             // stays Working. `MessageReceived` records the user activity. Any
@@ -8459,6 +8671,9 @@ impl ThreadManager {
                 "thread {thread_id} is closed"
             )));
         }
+        if record.active.is_some() && restart_of.is_some() {
+            return Err(ManagerError::Conflict(RESTART_CONTINUE_SUPERSEDED.into()));
+        }
         if record.active.is_some() {
             // A settlement promoted queued work while this send waited for the
             // gate. Queue this message behind it, exactly as if it had arrived
@@ -8483,16 +8698,37 @@ impl ThreadManager {
             .await;
         }
 
+        // A continuation needs the record to still name the turn it
+        // continues; the chain and whether the harness resumes are read under
+        // this same lock (ADR-117).
+        let continuation = match restart_of.as_ref() {
+            Some(turn_id) => match record
+                .meta
+                .restart
+                .interrupted
+                .as_ref()
+                .filter(|mark| &mark.turn_id == turn_id)
+            {
+                Some(mark) => Some((mark.chain, record.resumes_natively())),
+                None => {
+                    return Err(ManagerError::Conflict(RESTART_CONTINUE_SUPERSEDED.into()));
+                }
+            },
+            None => None,
+        };
+
         // A queue older than this message (left by a restart) goes first, so
         // its oldest entry becomes the turn and this one waits behind it. A
         // row that may already have been delivered is the person's decision to
         // resend, so it never starts automatically: this send starts instead
-        // and the uncertain row stays for them.
-        if record
-            .meta
-            .queued
-            .first()
-            .is_some_and(|front| !front.message.delivery_unknown)
+        // and the uncertain row stays for them. A continuation is the
+        // exception: that queue was waiting for the very turn it continues.
+        if continuation.is_none()
+            && record
+                .meta
+                .queued
+                .first()
+                .is_some_and(|front| !front.message.delivery_unknown)
         {
             let snapshot = record.start_snapshot();
             let queued = QueuedMessage {
@@ -8622,6 +8858,22 @@ impl ThreadManager {
             grant,
         );
         let turn_id = dispatch.turn_id.clone();
+        let previous_handoff = record.meta.handoff_pending;
+        if let Some((chain, native)) = continuation {
+            // Recorded with the turn, so a restart that cuts this one short
+            // too counts it as the same work (ADR-117).
+            record.meta.restart.continued = Some(crate::journal::ContinuedTurn {
+                turn_id: turn_id.clone(),
+                chain,
+                at: now,
+            });
+            // A harness that cannot resume its conversation starts a fresh
+            // session; it gets the thread's history with the continuation,
+            // as after a harness switch.
+            if !native {
+                record.meta.handoff_pending = true;
+            }
+        }
         // A guest request sent straight into an idle thread keeps the item id
         // its request named; the marker acceptance clears must be that same id.
         let item_id = item_id.clone().unwrap_or_else(|| user_item_id(&turn_id));
@@ -8693,7 +8945,7 @@ impl ThreadManager {
             Ok(emitted) => emitted,
             Err(error) => {
                 record.restore_start(snapshot);
-
+                record.meta.handoff_pending = previous_handoff;
                 return Err(error);
             }
         };
@@ -10434,6 +10686,134 @@ impl ThreadManager {
         self.emit_placement(thread_id, domain).await
     }
 
+    /// Sets whether one thread continues on its own after a restart
+    /// (ADR-117). Stored on the thread's row; nothing else changes.
+    pub async fn set_thread_continue_after_restart(
+        &self,
+        thread_id: &ThreadId,
+        enabled: bool,
+    ) -> Result<ThreadSummary, ManagerError> {
+        let handle = self.inner.handle(thread_id).await?;
+        let mut record = handle.lock().await;
+        if record.meta.restart.opt_out == !enabled {
+            return Ok(record.summary(&self.inner.options.settings, self.now()));
+        }
+        record.meta.restart.opt_out = !enabled;
+        match self.inner.emit(&mut record, Vec::new(), Vec::new()).await {
+            Ok((summary, _)) => Ok(summary),
+            Err(error) => {
+                record.meta.restart.opt_out = enabled;
+                Err(error)
+            }
+        }
+    }
+
+    /// The person's **Continue** for a turn a restart cut short (ADR-117).
+    ///
+    /// Works whatever kept rein from continuing it on its own: an opt-out,
+    /// the setting, a harness that cannot resume (whose fresh session gets
+    /// the thread's history instead), or a chain of restarts. A second ask
+    /// for the same turn, or one after rein's own continuation, answers with
+    /// that continuation instead of sending another.
+    pub async fn continue_thread(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+    ) -> Result<AcceptedMessage, ManagerError> {
+        self.send_continuation(thread_id, turn_id, false).await
+    }
+
+    /// Continues, once, every turn the last restart cut short where rein may
+    /// do so on its own (ADR-117). Run once the daemon is assembled; returns
+    /// how many it continued.
+    pub async fn continue_restarted_threads(&self) -> usize {
+        let enabled = self
+            .thread_lifecycle_settings()
+            .await
+            .continue_after_restart;
+        let handles: Vec<ThreadHandle> = {
+            let threads = self.inner.threads.lock().await;
+            threads.values().cloned().collect()
+        };
+        let mut continued = 0;
+        for handle in handles {
+            let (thread_id, turn_id) = {
+                let record = handle.lock().await;
+                let Some(mark) = record.meta.restart.interrupted.as_ref() else {
+                    continue;
+                };
+                let now = self.now();
+                if let Some(reason) =
+                    automatic_continue_block(&record, enabled, &self.inner.options.settings, now)
+                {
+                    tracing::info!(
+                        thread_id = %record.meta.thread_id,
+                        reason,
+                        "a turn a restart cut short waits for Continue"
+                    );
+                    continue;
+                }
+                (record.meta.thread_id.clone(), mark.turn_id.clone())
+            };
+            match self.send_continuation(&thread_id, &turn_id, true).await {
+                Ok(_) => {
+                    tracing::info!(%thread_id, %turn_id, "continued a turn a restart cut short");
+                    continued += 1;
+                }
+                // The person (or their message) got there first.
+                Err(ManagerError::Conflict(_)) => {}
+                Err(error) => {
+                    tracing::warn!(%thread_id, %error, "could not continue a turn a restart cut short");
+                }
+            }
+        }
+        continued
+    }
+
+    /// Sends the continuation for `turn_id` exactly once (ADR-117).
+    ///
+    /// The send itself checks, under the record lock, that the thread is idle
+    /// and still names `turn_id`, and the append that starts the
+    /// continuation clears that mark and records its receipt: whichever ask
+    /// comes second finds the receipt here, or the mark gone.
+    async fn send_continuation(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        automatic: bool,
+    ) -> Result<AcceptedMessage, ManagerError> {
+        let client_message_id = restart_continue_id(turn_id);
+        if let Some(accepted) = self
+            .client_message_receipt(thread_id, &client_message_id)
+            .await?
+        {
+            return Ok(accepted);
+        }
+        let sent = self
+            .send_message_with_work(
+                thread_id,
+                RESTART_CONTINUE_PROMPT.to_owned(),
+                Vec::new(),
+                SendWork {
+                    mode: SendMode::Queue,
+                    item_id: Some(client_item_id(&client_message_id)),
+                    automatic,
+                    client_message_id: Some(client_message_id.clone()),
+                    restart_of: Some(turn_id.clone()),
+                    ..SendWork::default()
+                },
+            )
+            .await;
+        match sent {
+            // Two asks raced: the other one's continuation is the answer.
+            Err(ManagerError::Conflict(message)) => self
+                .client_message_receipt(thread_id, &client_message_id)
+                .await?
+                .ok_or(ManagerError::Conflict(message)),
+            other => other,
+        }
+    }
+
     /// Records that the person opened the thread, which clears `unread`.
     ///
     /// Nothing is written when nothing happened since the last visit, so
@@ -12141,7 +12521,19 @@ impl ThreadManager {
                     && let Some(turn_id) =
                         record.active.as_ref().map(|active| active.turn_id.clone())
                 {
-                    let _ = self
+                    // The turn ends here, but the work is not over: the mark
+                    // is written with the settlement, and the next start
+                    // continues it (ADR-117). The harness is stopped below
+                    // with the same signal a quit sends it, which every
+                    // adapter's CLI handles by saving its conversation.
+                    let before = record.meta.restart.interrupted.clone();
+                    record.meta.restart.interrupted = restart_mark(
+                        &record,
+                        &turn_id,
+                        crate::journal::RestartCause::Stopped,
+                        self.now(),
+                    );
+                    let settled = self
                         .inner
                         .settle_turn_locked(
                             &mut record,
@@ -12149,6 +12541,11 @@ impl ThreadManager {
                             TurnEnd::new(TurnStatus::Interrupted, Usage::default()),
                         )
                         .await;
+                    // Another path ended the turn first (it finished): there
+                    // is nothing to continue.
+                    if !settled {
+                        record.meta.restart.interrupted = before;
+                    }
                 }
                 let thread_id = record.meta.thread_id.clone();
                 // `detach_session` is the one place that stops the pump.
@@ -13327,6 +13724,29 @@ impl Inner {
         open
     }
 
+    /// Keeps the commands a thread's session just advertised.
+    fn remember_advertised_commands(
+        &self,
+        meta: &ThreadMeta,
+        commands: Vec<rein_protocol::HarnessCommand>,
+    ) {
+        let mut advertised = self
+            .advertised_commands
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        advertised.serial += 1;
+        let serial = advertised.serial;
+        advertised.by_thread.insert(
+            meta.thread_id.clone(),
+            AdvertisedEntry {
+                harness: meta.harness,
+                agent_id: meta.agent_id.clone(),
+                commands,
+                serial,
+            },
+        );
+    }
+
     /// Remembers the window `harness` reported for `model`.
     fn learn_context_window(&self, harness: HarnessKind, model: &str, window: u64) {
         self.learned_windows
@@ -13547,11 +13967,22 @@ impl Inner {
                     }
                 };
                 let now = self.now();
+                // The turn can still continue (ADR-117): the mark is written
+                // with the interruption below.
+                let mark = interrupted.as_ref().and_then(|turn_id| {
+                    restart_mark(&record, turn_id, crate::journal::RestartCause::Crashed, now)
+                });
+                let hint = if mark.is_some() {
+                    "Continue picks up where it left off"
+                } else {
+                    "Send the message again to resume the work"
+                };
+                record.meta.restart.interrupted = mark;
                 let mut domain = Vec::new();
                 let mut wire = vec![Event::Error {
                     thread_id: Some(record.meta.thread_id.clone()),
                     message: "the daemon restarted while this turn was running".into(),
-                    hint: Some("Send the message again to resume the work".into()),
+                    hint: Some(hint.into()),
                     retryable: true,
                 }];
                 if let Some(turn_id) = interrupted {
@@ -17138,6 +17569,12 @@ impl Inner {
             // A result of a turn the provider started by itself settles only
             // that turn (ADR-078). When it ran inside a turn of rein's, whose
             // prompt waits behind it in the provider, that turn goes on.
+            // Advertised commands describe the session, not a turn: kept for
+            // the composer's menu and never journalled.
+            if let HarnessEvent::CommandsAdvertised { commands } = event {
+                self.remember_advertised_commands(&record.meta, commands);
+                continue;
+            }
             let event = match event {
                 HarnessEvent::ProviderTurnCompleted { status, usage } => {
                     match record.active.as_mut() {
@@ -17453,6 +17890,8 @@ impl Inner {
             }
 
             match event {
+                // Taken out above, before any turn bookkeeping.
+                HarnessEvent::CommandsAdvertised { .. } => {}
                 HarnessEvent::ControlsChanged => {
                     // The agent changed what this session offers on its own
                     // (an ACP `config_option_update`). Read the controls again
@@ -20767,6 +21206,7 @@ fn expand_home(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     mod lifecycle;
+    mod restart_resume;
 
     use rein_harness::FakeHarness;
 
@@ -37128,6 +37568,55 @@ mod tests {
                 .and_then(|started| started.reasoning_effort.clone()),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn advertised_commands_are_kept_for_the_thread_and_its_harness() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let (harness, injector) = FakeHarness::new()
+            .with_kind(HarnessKind::Codex)
+            .with_event_injector();
+        let host = HostId::new("host_test");
+        let manager = open_test_manager(harness, host.clone()).await;
+        let mut request = new_thread(host, workspace.path(), "first");
+        request.harness = HarnessKind::Codex;
+        let created = manager.create_thread(request).await.expect("create");
+        wait_for_idle(&manager, &created.thread_id).await;
+        assert_eq!(manager.advertised_commands(&created.thread_id), None);
+
+        let plan = rein_protocol::HarnessCommand {
+            name: "plan".into(),
+            kind: rein_protocol::HarnessCommandKind::Command,
+            invocation: "/plan".into(),
+            description: Some("Make a plan".into()),
+            argument_hint: None,
+        };
+        injector.emit(HarnessEvent::CommandsAdvertised {
+            commands: vec![plan.clone()],
+        });
+        assert!(
+            wait_until(|| manager.advertised_commands(&created.thread_id).is_some()).await,
+            "the session's list is kept"
+        );
+        assert_eq!(
+            manager.advertised_commands(&created.thread_id),
+            Some(vec![plan.clone()])
+        );
+        // A draft on the same harness starts from the newest list.
+        assert_eq!(
+            manager.latest_advertised_commands(HarnessKind::Codex, None),
+            Some(vec![plan])
+        );
+        assert_eq!(
+            manager.latest_advertised_commands(HarnessKind::ClaudeCode, None),
+            None
+        );
+        // Nothing about it reaches the thread's history.
+        let log = manager
+            .get_thread(&created.thread_id, 0)
+            .await
+            .expect("thread");
+        assert!(!format!("{:?}", log.events).contains("/plan"));
     }
 
     #[tokio::test]

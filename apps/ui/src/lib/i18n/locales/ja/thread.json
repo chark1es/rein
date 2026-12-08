@@ -427,6 +427,12 @@
     "more": "{{what}} +{{count, number}}",
     "title": "待機中: {{what}}"
   },
+  "restart": {
+    "cutShort": "このターンの実行中に rein が再起動しました。",
+    "noResume": "このエージェントは会話を再開できないため、「続行」はここまでのスレッドを送ります。",
+    "continue": "続行",
+    "continuing": "続行しています…"
+  },
   "message": {
     "copy": "メッセージをコピー",
     "copied": "コピーしました",
