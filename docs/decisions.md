@@ -7030,6 +7030,87 @@ device); Web Speech inside the apps (it does not work there); the desktop's OS s
 (macOS `SFSpeechRecognizer` needs a native plugin and a device to test on; a later change can add
 it as a third engine behind the same choice).
 
+## ADR-119: One composer, with the harness's commands, references and a prompt stash
+
+**Status:** Accepted
+
+The new-thread draft had a plain textarea: only `⌘↵` started, the "Enter sends" setting did not
+apply, and it had no `@` or `/` menu and no recall, though the first message is where context
+matters most. The `/` menu offered rein's six actions and none of the harness's own commands or
+skills, so `/compact` and skills were typed blind. A message could only point at a file, not at
+another thread or a pull request. T3 Code has all of these.
+
+**One editor.** `useComposerEditor` holds the composer's editing behaviour: the `@`, `/` and `#`
+menus, the send keys and the setting, ArrowUp recall, paste-to-file, chips and the stash chord.
+The thread composer and the new-thread draft both use it and keep their own layout, draft
+storage and send. It exposes `insertText` (for quoting into the composer) and an `onKeyDown` hook
+that runs before the send keys (for a send-and-go-next); both toolbars hold the dictation button
+(ADR-111) before the stash button.
+
+**Recall closes on any other change.** Recall shows an earlier prompt without touching the stored
+draft, so a send in recall mode keeps that draft. Anything else that changes the box (typing, a
+rewound prompt, a quote, dictation, a stash, a queued message opened or closed, a draft loaded)
+makes the box the draft again; if recall stayed open, the send would keep the sent words in storage
+and offer them again. `useComposerBox` holds the box's text and the recall state together: its
+`show` is the only way to set the text and always closes recall, and only recall's own steps use
+`showRecalled`. The raw state setter never leaves the hook, so a new caller cannot forget.
+
+**Commands come from the harness.** `list_harness_commands` (scope `approve`: the reply reads files
+the agent could read anyway) answers with what the thread's live session advertised (an ACP
+`available_commands_update`, kept in memory by the thread manager and never journalled), then
+what `Harness::list_commands` reads, cached for a minute per harness and folder:
+
+- Claude Code: its built-in commands from the SDK `initialize` reply, read with `--safe-mode` like
+  the model probe so no hook, plugin or MCP server runs; its custom commands
+  (`commands/**/*.md`) and skills (`skills/<name>/SKILL.md`) from its config folder and the
+  project's `.claude`, read from disk (with `--safe-mode` the CLI leaves them out). All run as
+  `/name`.
+- Codex: skills from `$CODEX_HOME/skills` (and `.system`) and the project's `.agents/skills`,
+  inserted as `$name`, which Codex parses as a skill mention. Its slash commands belong to its
+  terminal UI, not the app-server, so none are listed.
+- An ACP agent: what its session advertised. A draft with no session yet uses the newest list any
+  session of that agent advertised since the daemon started.
+- OpenCode runs commands through a separate API rein does not call: none.
+
+Nothing is added that the harness did not name. Choosing a harness command inserts it, so
+arguments can follow; rein's own actions still run.
+
+**References are chips, sent as text.** A thread (from `@`, a pasted rein link or a sidebar drop)
+or a pull request (from `#`) becomes a chip kept with the draft in local storage. A harness takes
+only text, so on send each chip becomes a line after the message: a thread's title, id, harness
+and folder, plus an excerpt of its latest reply when this device has its history; a pull request's
+number, title and address. In-thread agents cannot read other threads through rein's MCP tools
+(those are the outside-agent tools, ADR-046), so the excerpt is what makes a thread reference
+useful. Projects and models are inserted as text (a folder mention, a model id).
+
+**Start in background.** `⌘⌥↵` in the draft starts the thread with `background: true`: the client
+does not open it and does not close the draft, which empties at once and keeps its project, host,
+harness, workspace mode and branch. The start keeps its client start id (ADR-062); it is not saved
+as the slot's pending start, so the slot is free for the next draft. A refusal is a toast and puts
+the text, files and chips back if nothing new was typed; otherwise they go onto that slot's stash
+(under its text if the stash is full), so a refused prompt this window hears is never dropped. A
+reload before the answer loses only that answer: a thread that started shows in the sidebar, but a
+refusal is not put back (a deliberate limit, so the slot stays free). The chord does nothing
+in a thread's composer. Starting a recalled prompt (Start or the background chord) sends the text
+on screen and leaves the slot's stored draft alone, as a thread's composer does.
+
+**Prompt stash.** `⌘S` stashes text, committed files (by upload, so nothing uploads again) and
+chips per draft in local storage; `⌘S` in an empty composer restores the newest. Each draft keeps a
+list of up to 20 (T3 keeps 100 across all drafts): a second stash never replaces the first, and a
+full list refuses with a notice rather than dropping the oldest. Push and restore read storage at
+the moment they run, so another tab's stash is not overwritten.
+
+**Picker chords.** T3's `⌘⇧M/E/G/X/H` where free: effort `⌘⇧E`, branch `⌘⇧G` (web `⌘⌥⇧G`, Find
+Previous), workspace mode `⌘⇧X`; model `⌘⌥M` (`⌘⇧M` is Tools) and host `⌘⌥⇧H` (`⌘⇧H` is the inbox,
+`⌘⌥H` hides other apps). The dispatcher asks the composer on screen through a window event; a
+picker that cannot answer leaves the key alone. All are rebindable and in the shortcuts sheet.
+
+**Rejected:** a fixed list of well-known commands per harness (it goes stale and lies about
+custom ones); probing Claude without `--safe-mode` to get skills from the CLI (it runs the person's
+`SessionStart` hooks on every menu open); inline chip tokens in the textarea text (a textarea
+cannot render them, and raw tokens would reach the agent if anything slipped); `$` as a separate
+skills trigger (`$` starts too much ordinary text; skills are in `/`).
+
 ## ADR-113: Connect at once on a cold start, and race a replacement socket on resume
 
 **Status:** Accepted
@@ -7090,6 +7171,74 @@ Rejected: closing the old socket at 150 ms and re-dialing it (a slow but live so
 thrown away); a second `SecureTransport` beside the first (two sessions for one device, and
 `ReinClient` would have to choose); arming the race on every focus event (a window switch on a
 desktop is not a resume, and costs a socket each time).
+
+## ADR-110: Work through threads like an inbox: search, next, find, quote
+
+**Status:** Accepted (2026-12-07). Parity with T3 Code's thread flow
+(`docs/user/thread-sidebar.md`, `keybindings.md`, `keyboard-focus.md`).
+
+**Problem.** Finding an older thread meant leaving the palette for a filter that matched titles
+only (the palette listed five recent threads); nothing searched message text, branches or linked
+pull requests. Sending a reply or settling a thread left the person on it, so clearing a list took
+an extra step per thread. A long thread had no find (the stream is virtualized and tool output
+folded, so the browser's find misses most of it), replies had no Copy, and quoting a reply meant
+copying, pasting and typing `>` by hand.
+
+**Decision.**
+
+- **One search language.** `lib/threadSearch.ts` parses words (all must appear, any order) and
+  `"exact phrases"` (words together), ignoring case and Latin accents. Cmd+K and the list filter
+  use it over every thread's title, branch, project, host, model and harness. Recent searches are
+  kept per device in `localStorage` (eight, newest first), offered while the palette is empty and
+  remembered when a result is opened.
+- **Message text and pull requests on the daemon.** The client does not hold unloaded threads'
+  messages, so `SearchThreads { query, before_seq, limit }` asks the daemon, behind
+  `hello.thread_search`; an older daemon gives title-and-fields search only. The daemon walks
+  completed messages newest first through a partial index (`idx_daemon_wire_events_messages`, on
+  `seq` where the event is a completed message), matches in Rust with the same rules (case and
+  accents on Latin letters ignored, as the client's `fold` does), keeps each thread's newest
+  match, and stops at `limit` threads (default 20, at most 50) or 5,000 messages, answering with
+  `next_before_seq` to continue. System messages and child threads are left out. Linked pull
+  requests match by `#123`, `123`, `owner/repo#123` or the repository name. The palette follows
+  the cursor on its own for up to four answers (20,000 messages), listing each thread once, and
+  then offers **Search older messages** for the rest. Hits belong to the query they answer and
+  are dropped the moment it changes. A palette row found by a message opens the thread with find
+  on a literal term from the query: quotes dropped, the words as typed when they occur together
+  in the match, else the first word or phrase that does.
+- **Next thread.** `features/threads/flow.ts` plans the next thread from the list as rendered
+  (`renderedThreadOrder`, which already drives Cmd+Alt+Down) at the moment of the action, skipping
+  settled and snoozed threads, and checks again when the action lands. Settling the open thread
+  (every path) wraps from the bottom; Cmd+Enter in an idle thread does not wrap and opens a new
+  draft in the same project after the last thread. While a turn runs, Cmd+Enter keeps its old
+  meaning (the opposite of Enter). With Enter set to insert lines, the chord is Cmd+Shift+Enter.
+  The phone layout does not advance, for settling or for sending (`advancesHere`). A sweep moves
+  on once the daemon accepts the open thread's settle, not when its new summary arrives, which
+  comes in a separate frame.
+- **Find in thread** matches the thread's data, not the DOM: each match names a stream row, an
+  item and the occurrence within it. The stream scrolls the row into view, then the bar marks
+  matches with the CSS Custom Highlight API (no DOM changes) and centres the current one. A
+  webview without that API (older WebKitGTK) shows the current match as the page selection
+  instead; typing in the field takes the caret back. A match
+  in a tool call shows that call (open, and listed even with tool calls hidden) only while find is
+  on it.
+- **Copy and quote.** A Copy button on every message copies its Markdown source. Selecting text
+  in one reply or plan offers **Quote in composer**, which hands a `>` quote to the composer
+  through the existing rewind hand-off (`appendToComposer`): below the draft, caret after it.
+- **Keyboard.** Chords only, all rebindable: Find in thread `mod+f` (hosted web `mod+shift+f`),
+  Back and Forward `mod+alt+←/→` (hosted web `mod+alt+[` and `]`), focus areas `mod+f6` and
+  `mod+f7` (sidebar, conversation, composer, right panel; `mod+shift+f6` already leaves the
+  terminal), maximize the right panel `mod+alt+e`, which opens it first if closed. Arrow keys move
+  between sidebar rows without opening them.
+- **Files panel.** Each file row has a menu: Preview (HTML and Markdown), Copy path, Copy relative
+  path, Download. Markdown files render in the Preview tab with the thread's Markdown renderer.
+
+**Rejected.** An FTS5 index over message text: the bounded, index-backed scan answers within one
+page for typical journals, needs no trigger or backfill migration, and keeps CJK substring
+matches that a word tokenizer would miss; revisit if search on very large journals is slow.
+Highlighting by wrapping text in `<mark>`: it changes the Markdown DOM that React owns. Shift+F6
+for the reverse focus cycle: it collides with the terminal's exit chord. T3's multi-select panel
+tabs and Cmd+Shift+T to reopen a closed tab: rein's panel tabs are fixed (nothing closes), and the
+chord is browser-reserved.
 
 ## ADR-117: Turns a restart cuts short continue afterwards
 

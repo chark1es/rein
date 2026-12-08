@@ -1,0 +1,140 @@
+// @vitest-environment jsdom
+import { beforeEach, describe, expect, it } from "vitest";
+import { threadSummary as thread } from "@/test/threadSummary";
+import { matchesQuery } from "./inbox";
+import {
+  clearSearchHistory,
+  findTextForHit,
+  parseSearchQuery,
+  readSearchHistory,
+  rememberQuery,
+  rememberSearch,
+  resetSearchHistoryCache,
+  searchThreads,
+  threadMatches,
+} from "./threadSearch";
+
+describe("parseSearchQuery", () => {
+  it("splits words and quoted phrases, folding case", () => {
+    expect(parseSearchQuery('Fix "Login Page"  now')).toEqual({
+      words: ["fix", "now"],
+      phrases: ["login page"],
+    });
+  });
+
+  it("runs an unclosed quote to the end and accepts typographic quotes", () => {
+    expect(parseSearchQuery('"fix the')).toEqual({ words: [], phrases: ["fix the"] });
+    expect(parseSearchQuery("“exact words”")).toEqual({ words: [], phrases: ["exact words"] });
+  });
+
+  it("drops accents on Latin letters only", () => {
+    expect(parseSearchQuery("Configuración").words).toEqual(["configuracion"]);
+  });
+});
+
+describe("threadMatches", () => {
+  const base = thread({
+    title: "Fix the login page",
+    branch: "feat/oauth-callback",
+    workspace_path: "/work/rein/.worktrees/w1",
+    project_path: "/work/rein",
+  });
+
+  it("needs every word, in any order and any field", () => {
+    expect(threadMatches(base, parseSearchQuery("login fix"))).toBe(true);
+    expect(threadMatches(base, parseSearchQuery("login oauth"))).toBe(true);
+    expect(threadMatches(base, parseSearchQuery("login signup"))).toBe(false);
+  });
+
+  it("matches a quoted phrase only with its words together", () => {
+    expect(threadMatches(base, parseSearchQuery('"login page"'))).toBe(true);
+    expect(threadMatches(base, parseSearchQuery('"fix login"'))).toBe(false);
+  });
+
+  it("finds a thread by its branch, project and host name", () => {
+    expect(threadMatches(base, parseSearchQuery("oauth-callback"))).toBe(true);
+    expect(threadMatches(base, parseSearchQuery("rein"))).toBe(true);
+    expect(threadMatches(base, parseSearchQuery("build box"), "Build box")).toBe(true);
+    expect(threadMatches(base, parseSearchQuery("build box"))).toBe(false);
+  });
+
+  it("does not let a phrase span two fields", () => {
+    expect(threadMatches(base, parseSearchQuery('"page feat"'))).toBe(false);
+  });
+
+  it("is what the list filter uses", () => {
+    expect(matchesQuery(base, '"login page" oauth')).toBe(true);
+    expect(matchesQuery(base, "   ")).toBe(true);
+  });
+});
+
+describe("searchThreads", () => {
+  it("finds every thread, not only recent ones, title matches first", () => {
+    const threads = Array.from({ length: 30 }, (_, index) =>
+      thread({
+        thread_id: `t${index}`,
+        title: index === 29 ? "Old deploy notes" : `Thread ${index}`,
+        ...(index === 3 ? { branch: "deploy-fix" } : {}),
+        last_activity: new Date(Date.UTC(2026, 0, 1, 0, index)).toISOString(),
+      }),
+    );
+    // The oldest by activity still turns up, and its title match outranks
+    // a newer thread that matches only by branch.
+    const found = searchThreads(threads, "deploy").map((item) => item.thread_id);
+    expect(found).toEqual(["t29", "t3"]);
+  });
+
+  it("orders equal matches by most recent activity and leaves out subagents", () => {
+    const threads = [
+      thread({ thread_id: "a", title: "Bug one", last_activity: "2026-01-01T00:00:00Z" }),
+      thread({ thread_id: "b", title: "Bug two", last_activity: "2026-01-02T00:00:00Z" }),
+      thread({ thread_id: "c", title: "Bug child", parent_thread_id: "b" }),
+    ];
+    expect(searchThreads(threads, "bug").map((item) => item.thread_id)).toEqual(["b", "a"]);
+  });
+});
+
+describe("findTextForHit", () => {
+  it("drops quote syntax so find opens on a literal match", () => {
+    expect(findTextForHit('"login page"', "…the Login page is broken…")).toBe("login page");
+    expect(findTextForHit("“login page”", "the login page")).toBe("login page");
+  });
+
+  it("uses the words as typed when they occur together", () => {
+    expect(findTextForHit("login page", "fix the login page now")).toBe("login page");
+  });
+
+  it("falls back to the first term present when the words are apart", () => {
+    // Words in any order match the search, but find wants one literal string.
+    expect(findTextForHit("page login", "the login form, then the next page")).toBe("page");
+    expect(findTextForHit('deploy "staging box"', "on the staging box today")).toBe("staging box");
+    expect(findTextForHit("Configuracion", "Abre la Configuración")).toBe("configuracion");
+  });
+});
+
+describe("recent searches", () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+    resetSearchHistoryCache();
+  });
+
+  it("puts the newest first without repeats and keeps eight", () => {
+    let history: string[] = [];
+    for (let index = 0; index < 10; index += 1) history = rememberQuery(history, `q${index}`);
+    history = rememberQuery(history, "  Q5 ");
+    expect(history[0]).toBe("Q5");
+    expect(history).toHaveLength(8);
+    expect(history.filter((entry) => entry.toLowerCase() === "q5")).toHaveLength(1);
+  });
+
+  it("persists per device and survives broken storage", () => {
+    rememberSearch("deploy");
+    resetSearchHistoryCache();
+    expect(readSearchHistory()).toEqual(["deploy"]);
+    window.localStorage.setItem("rein.threadSearchHistory", "{not json");
+    resetSearchHistoryCache();
+    expect(readSearchHistory()).toEqual([]);
+    clearSearchHistory();
+    expect(readSearchHistory()).toEqual([]);
+  });
+});

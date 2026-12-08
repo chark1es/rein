@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 
-import type { MessageRole } from "@/gen";
+import type { MessageRole, ThreadSummary } from "@/gen";
 import type { StreamTurn, ThreadLog, TurnItem } from "@/lib/store/projection";
-import { caretOnFirstLine, sentPrompts, stepPromptHistory } from "./composerHistory";
+import { caretOnFirstLine, draftPrompts, sentPrompts, stepPromptHistory } from "./composerHistory";
 
 function message(role: MessageRole, text: string): TurnItem {
   return {
@@ -168,5 +168,43 @@ describe("caretOnFirstLine", () => {
 
   it("rejects any selection", () => {
     expect(caretOnFirstLine("hello", 1, 3)).toBe(false);
+  });
+});
+
+describe("draftPrompts", () => {
+  const log = (texts: string[]) =>
+    ({
+      turns: [{ items: texts.map((text) => ({ kind: "message", role: "user", text })) }],
+      pending: [],
+    }) as unknown as ThreadLog;
+  const thread = (id: string, workspace: string, at: string, extra = {}) =>
+    ({
+      thread_id: id,
+      host: "h",
+      workspace_path: workspace,
+      last_activity: at,
+      ...extra,
+    }) as ThreadSummary;
+
+  it("recalls the folder's prompts, oldest thread first, without repeats", () => {
+    const prompts = draftPrompts(
+      [
+        thread("b", "/code/api", "2026-12-02"),
+        thread("a", "/code/api/", "2026-12-01"),
+        thread("c", "/code/web", "2026-12-03"),
+        thread("d", "/code/api", "2026-12-04", { chat: true }),
+      ],
+      { a: log(["one", "two"]), b: log(["two", "three"]), c: log(["web"]), d: log(["chat"]) },
+      "h",
+      "/code/api",
+    );
+    expect(prompts).toEqual(["one", "two", "three"]);
+  });
+
+  it("recalls nothing for a chat or another host", () => {
+    const threads = [thread("a", "/code/api", "2026-12-01")];
+    const logs = { a: log(["one"]) };
+    expect(draftPrompts(threads, logs, "h", null)).toEqual([]);
+    expect(draftPrompts(threads, logs, "other", "/code/api")).toEqual([]);
   });
 });

@@ -211,6 +211,17 @@
     "openPreviewOf": "Open preview of {{name}}",
     "agentChanges": "Agent changes",
     "inThisTurn_one": "{{count, number}} file in this turn",
-    "inThisTurn_other": "{{count, number}} files in this turn"
+    "inThisTurn_other": "{{count, number}} files in this turn",
+    "fileActions": "Actions for {{name}}",
+    "copyPath": "Copy path",
+    "copyRelativePath": "Copy relative path",
+    "download": "Download",
+    "pathCopied": "Path copied",
+    "copyFailed": "The clipboard refused the copy.",
+    "downloadTooLarge": "{{name}} is too large to download here.",
+    "downloadFailed": "{{name}} did not download.",
+    "markdownLoading": "Loading the file",
+    "markdownTooLarge": "This file is too large to preview.",
+    "markdownFailed": "The file did not load."
   }
 }

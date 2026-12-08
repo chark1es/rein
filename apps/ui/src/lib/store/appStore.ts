@@ -138,7 +138,6 @@ export type UiState = {
   addProjectOpen: boolean;
   /** The queued message currently open in the composer for editing. */
   queuedEdit: { threadId: ThreadId; messageId: string } | null;
-  focusSearchNonce: number;
   focusComposerNonce: number;
   focusFilesNonce: number;
   pendingIdePath: string | null;
@@ -148,6 +147,11 @@ export type UiState = {
   preview: { threadId: ThreadId; path: string } | null;
   /** The preview is open full-width in the main area instead of the panel. */
   previewExpanded: boolean;
+  /**
+   * The right panel fills the window in place of the conversation (T3's
+   * Cmd+Alt+E, ADR-110). Not saved: a new window starts beside the thread.
+   */
+  panelMaximized: boolean;
   /**
    * A prompt a rewind returned, waiting for its composer to adopt it.
    *
@@ -413,13 +417,13 @@ function createInitialState(): AppState {
       newThreadPreset: null,
       addProjectOpen: false,
       queuedEdit: null,
-      focusSearchNonce: 0,
       focusComposerNonce: 0,
       focusFilesNonce: 0,
       pendingIdePath: null,
       ideActivePath: null,
       preview: null,
       previewExpanded: false,
+      panelMaximized: false,
       composerRestore: null,
       pendingRouteFocus: true,
       layout: {
@@ -770,10 +774,6 @@ export function closeNewThread(): void {
   setUi({ newThreadOpen: false });
 }
 
-export function requestSearchFocus(): void {
-  setUi({ focusSearchNonce: getState().ui.focusSearchNonce + 1 });
-}
-
 export function requestComposerFocus(): void {
   setUi({ focusComposerNonce: getState().ui.focusComposerNonce + 1 });
 }
@@ -855,7 +855,25 @@ export function setSidebarWidth(width: number): void {
 }
 
 export function togglePanel(): void {
-  setLayout({ panelOpen: !getState().ui.layout.panelOpen });
+  const state = getState();
+  if (state.ui.panelMaximized) setUi({ panelMaximized: false });
+  setLayout({ panelOpen: !state.ui.layout.panelOpen });
+}
+
+/**
+ * Fills the window with the right panel, opening it first when it is closed;
+ * again puts it back beside the conversation (ADR-110).
+ */
+export function togglePanelMaximized(): void {
+  const state = getState();
+  if (state.ui.panelMaximized) {
+    setUi({ panelMaximized: false });
+    return;
+  }
+  // Full width needs no room beside the thread, so the panel opens as it is.
+  const layout: LayoutState = { ...state.ui.layout, panelOpen: true };
+  writeLayout(layout);
+  setState({ ...state, ui: { ...state.ui, panelMaximized: true, previewExpanded: false, layout } });
 }
 
 export function setPanelTab(panelTab: PanelTab): void {
@@ -2525,15 +2543,19 @@ export async function settleThread(threadId: ThreadId): Promise<boolean> {
 /**
  * Settles several threads, as the range action does (T3's `settleThreads`),
  * and offers one Undo for all of them once they are done, rather than a
- * notice that recounts with every row.
+ * notice that recounts with every row. Resolves to the threads the daemon
+ * accepted the settle for; their projections arrive separately.
  */
-export async function settleThreads(threadIds: readonly ThreadId[]): Promise<void> {
+export async function settleThreads(threadIds: readonly ThreadId[]): Promise<Set<ThreadId>> {
   const undos: UndoEntry[] = [];
+  const settled = new Set<ThreadId>();
   for (const threadId of threadIds) {
-    const { undo } = await sendSettle(threadId);
+    const { ok, undo } = await sendSettle(threadId);
+    if (ok) settled.add(threadId);
     if (undo) undos.push(undo);
   }
   showUndoNotices(undos);
+  return settled;
 }
 
 /** Settles one thread; on success, the Undo entry that puts it back. */
@@ -3139,6 +3161,18 @@ export async function rewindThread(
       pendingActions: { ...current.pendingActions, [threadId]: undefined },
     });
   }
+}
+
+/**
+ * Adds `text` below a thread's draft, through the same hand-off a rewind uses:
+ * its composer adopts it once, focused with the caret after it. "Quote in
+ * composer" puts a quoted selection there this way (ADR-110).
+ */
+export function appendToComposer(threadId: ThreadId, text: string): void {
+  composerRestoreToken += 1;
+  setUi({
+    composerRestore: { threadId, token: composerRestoreToken, prompt: text, attachments: [] },
+  });
 }
 
 /** Marks one restored prompt as adopted by its composer. */
@@ -4200,6 +4234,12 @@ export type CreateThreadInput = {
    */
   fromDraft?: boolean;
   /**
+   * Started with "start in background" from the draft (ADR-119): the view
+   * stays where it is and the draft stays open for the next task. A refusal
+   * is a toast, never a jump.
+   */
+  background?: boolean;
+  /**
    * Client start id (ADR-062). A draft passes the one it saved, so a start
    * sent again after a reload or a reopen is the same start. Generated here
    * when absent and the daemon supports it.
@@ -4449,7 +4489,7 @@ async function runStart(
       { tempId, prompt: input.prompt, at: Date.now(), ...(startId ? { startId } : {}) },
     ],
   });
-  navigate({ kind: "thread", threadId: tempId }, keep);
+  if (!input.background) navigate({ kind: "thread", threadId: tempId }, keep);
 
   const hostName = () => getState().hosts[input.host]?.name ?? input.host;
   let warned = false;
@@ -4465,7 +4505,11 @@ async function runStart(
     });
   };
   const done = (): StartThreadResult => {
-    if (input.fromDraft && sameNewThreadTarget(getState().ui.newThreadPreset, draftTarget)) {
+    if (
+      input.fromDraft &&
+      !input.background &&
+      sameNewThreadTarget(getState().ui.newThreadPreset, draftTarget)
+    ) {
       setUi({ newThreadOpen: false });
     }
     return { ok: true };
@@ -4535,8 +4579,8 @@ function failStart(
   // draft again. Drop the memory-only text typed into it rather than leaving
   // it under a temporary id that another session could reuse.
   drafts.clearThreadDraft(input.host, tempId);
-  navigate({ kind: "inbox" }, keep);
-  if (!(input.fromDraft && proto.code === "origin_unavailable")) {
+  if (!input.background) navigate({ kind: "inbox" }, keep);
+  if (!(input.fromDraft && !input.background && proto.code === "origin_unavailable")) {
     pushToast({
       variant: "error",
       title: i18n.t("shell:start.failed", {

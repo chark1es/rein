@@ -273,6 +273,19 @@ export function ThreadStream({
     return () => window.removeEventListener("rein:turn", handler);
   }, [realTurns, virtualizer]);
 
+  // Find in thread brings its current match's row on screen; the bar then
+  // marks and centres the match itself (ADR-110).
+  useEffect(() => {
+    const handler = (event: Event) => {
+      const detail = (event as CustomEvent<{ threadId: string; row: number }>).detail;
+      if (!detail || detail.threadId !== threadId) return;
+      atBottom.current = false;
+      virtualizer.scrollToIndex(detail.row, { align: "center" });
+    };
+    window.addEventListener("rein:find-row", handler);
+    return () => window.removeEventListener("rein:find-row", handler);
+  }, [threadId, virtualizer]);
+
   return (
     <div
       ref={scrollRef}

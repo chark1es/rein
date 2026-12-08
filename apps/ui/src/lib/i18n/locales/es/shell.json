@@ -360,6 +360,10 @@
       "message": "Este daemon no tiene memoria.",
       "hint": "Actualiza rein en esa máquina para usar la memoria compartida entre agentes."
     },
+    "threadSearchUnsupported": {
+      "message": "Este daemon no puede buscar en los mensajes.",
+      "hint": "Actualiza rein en esa máquina para buscar en el texto de los mensajes y en las pull requests vinculadas."
+    },
     "unsupportedVersion": {
       "message": "Esta app y el daemon no comparten una versión del protocolo.",
       "hint": "Actualiza rein en ambos lados y vuelve a conectar."

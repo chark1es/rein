@@ -82,7 +82,20 @@ device: DeviceInfo, } | { "type": "list_hosts" } | { "type": "list_threads",
 /**
  * Filter to apply.
  */
-filter: ThreadFilter, } | { "type": "get_thread", 
+filter: ThreadFilter, } | { "type": "search_threads", 
+/**
+ * What the person typed: words that must all appear, and
+ * `"exact phrases"` in double quotes.
+ */
+query: string, 
+/**
+ * Continue with messages older than this sequence.
+ */
+before_seq?: number, 
+/**
+ * Most threads to return; the daemon caps it.
+ */
+limit?: number, } | { "type": "get_thread", 
 /**
  * Thread to fetch.
  */
@@ -1885,7 +1898,29 @@ harness: HarnessKind | null,
  * With `harness` omitted or `acp`, limit the reply (and any refresh)
  * to this one configured ACP agent.
  */
-agent_id?: string, } | { "type": "update_harness", 
+agent_id?: string, } | { "type": "list_harness_commands", 
+/**
+ * Host whose harness to read; it must be this daemon's own host.
+ * Omitted means this daemon's host.
+ */
+host?: HostId, 
+/**
+ * The harness to ask.
+ */
+harness: HarnessKind, 
+/**
+ * With `acp`, the configured agent.
+ */
+agent_id?: string, 
+/**
+ * The folder the prompt will run in, so project commands and skills
+ * are included.
+ */
+workspace_path?: string, 
+/**
+ * The thread the composer belongs to, when there is one.
+ */
+thread_id?: ThreadId, } | { "type": "update_harness", 
 /**
  * Harness to update.
  */

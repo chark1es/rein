@@ -24,7 +24,7 @@
     "drop": "ドロップしてファイルを添付",
     "count_other": "{{count, number}} 件を添付"
   },
-  "mention": "ファイルをメンション",
+  "mention": "ファイル、スレッド、プロジェクト、モデルをメンション",
   "menu": {
     "files": "ファイル",
     "commands": "コマンド",
@@ -33,6 +33,7 @@
     "noFilesMatch": "「{{query}}」に一致するファイルはありません。",
     "noCommandsMatch": "「{{query}}」に一致するコマンドはありません。",
     "noFiles": "{{workspace}} にファイルはありません。",
+    "noFilesNoFolder": "このチャットにはプロジェクトフォルダがないため、参照できるファイルはありません。",
     "noCommands": "このスレッドで使えるコマンドはありません。",
     "capped_other": "最初の {{count, number}} 件のファイルを表示しています。",
     "cappedUnknown": "インデックスが到達できたファイルのみを表示しています。",
@@ -44,6 +45,21 @@
     "errors": {
       "unexpected": "デーモンがファイル一覧の要求に別の応答を返しました。",
       "unreadable": "ワークスペースを読み込めませんでした。"
+    },
+    "mentions": "メンション",
+    "pulls": "プルリクエスト",
+    "noPullsMatch": "「{{query}}」に一致するオープンなプルリクエストはありません。",
+    "noPulls": "{{workspace}} にオープンなプルリクエストはありません。",
+    "noPullsNoFolder": "このチャットにはプロジェクトフォルダがないため、参照できるプルリクエストはありません。",
+    "groups": {
+      "files": "ファイル",
+      "threads": "スレッド",
+      "projects": "プロジェクト",
+      "models": "モデル",
+      "actions": "rein",
+      "commands": "コマンド",
+      "harnessCommands": "{{harness}} のコマンド",
+      "skills": "スキル"
     }
   },
   "commands": {
@@ -228,6 +244,26 @@
     "noFavoritesHere": "ここにはまだお気に入りがありません。",
     "loadingModels": "{{provider}} のモデルを読み込み中",
     "useProvider": "{{provider}} を使う"
+  },
+  "references": {
+    "label": "参照するスレッドとプルリクエスト",
+    "remove": "{{name}} を外す",
+    "threadGone": "このスレッドはもうこのデバイスにありません。",
+    "threadMeta": "{{project}} · {{harness}}",
+    "chat": "チャット",
+    "sent": {
+      "thread": "参照スレッド「{{title}}」（rein スレッド {{id}}、{{workspace}} の {{harness}}）。",
+      "threadBare": "参照スレッド「{{title}}」（rein スレッド {{id}}）。",
+      "threadLatest": "最新の返信: {{text}}",
+      "pr": "参照プルリクエスト #{{number}}「{{title}}」: {{url}}"
+    }
+  },
+  "stash": {
+    "stashed": "退避中",
+    "restoreTitle": "退避したプロンプトを戻す",
+    "stashedCount": "退避中 · {{count, number}}",
+    "full": "ここにはすでに {{count, number}} 件のプロンプトを退避しています。新しく退避する前に 1 件戻してください。",
+    "failed": "このプロンプトを退避できなかったため、入力欄に残しています。"
   },
   "dictation": {
     "start": "音声入力",

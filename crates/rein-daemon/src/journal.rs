@@ -863,6 +863,19 @@ pub struct WireEvent {
     pub event: Event,
 }
 
+/// One completed message, as thread search reads it (ADR-110).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JournaledMessage {
+    /// Daemon-global sequence of the `item_completed` event.
+    pub seq: u64,
+    /// Owning thread.
+    pub thread_id: ThreadId,
+    /// Who wrote it.
+    pub role: rein_protocol::MessageRole,
+    /// The message text.
+    pub text: String,
+}
+
 /// The size of a stretch of the global journal.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GlobalGap {
@@ -1416,6 +1429,45 @@ pub trait Journal: Send + Sync {
         number: u32,
     ) -> Result<Vec<PrLinkRecord>, JournalError>;
 
+    /// Every PR link, for thread search (ADR-110).
+    ///
+    /// A journal without links (a test double) has none.
+    async fn all_pr_links(&self) -> Result<Vec<PrLinkRecord>, JournalError> {
+        Ok(Vec::new())
+    }
+
+    /// Completed messages older than `before` (every message when `None`),
+    /// newest first, at most `limit` of them: one page of thread search
+    /// (ADR-110). The SQL journal walks a partial index; a journal without SQL
+    /// reads the whole log.
+    async fn messages_before(
+        &self,
+        before: Option<u64>,
+        limit: u32,
+    ) -> Result<Vec<JournaledMessage>, JournalError> {
+        let mut messages: Vec<JournaledMessage> = self
+            .read_wire_since_global(0)
+            .await?
+            .into_iter()
+            .filter(|entry| before.is_none_or(|before| entry.seq < before))
+            .filter_map(|entry| match entry.event {
+                Event::ItemCompleted {
+                    item: Item::Message { role, text, .. },
+                    ..
+                } => Some(JournaledMessage {
+                    seq: entry.seq,
+                    thread_id: entry.thread_id,
+                    role,
+                    text,
+                }),
+                _ => None,
+            })
+            .collect();
+        messages.sort_by_key(|message| std::cmp::Reverse(message.seq));
+        messages.truncate(limit as usize);
+        Ok(messages)
+    }
+
     /// Replaces every persisted PR watch with `watches`.
     ///
     /// One snapshot, written in one transaction, so a watcher that ended by
@@ -1718,6 +1770,19 @@ impl SqliteJournal {
             "CREATE INDEX IF NOT EXISTS idx_daemon_wire_events_item
              ON daemon_wire_events (json_extract(event_json, '$.item.item_id'))
              WHERE json_extract(event_json, '$.type') = 'item_completed'",
+        )
+        .execute(&self.pool)
+        .await?;
+
+        // Thread search (ADR-110) walks completed messages newest first. Only
+        // a small share of wire events are completed messages (most are
+        // streamed deltas), so a partial index on the sequence lets a search
+        // step through just those, in order, and stop early.
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_daemon_wire_events_messages
+             ON daemon_wire_events (seq)
+             WHERE json_extract(event_json, '$.type') = 'item_completed'
+               AND json_extract(event_json, '$.item.kind') = 'message'",
         )
         .execute(&self.pool)
         .await?;
@@ -3643,6 +3708,62 @@ impl Journal for SqliteJournal {
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter().map(pr_link_from_row).collect()
+    }
+
+    async fn all_pr_links(&self) -> Result<Vec<PrLinkRecord>, JournalError> {
+        let rows = sqlx::query(
+            "SELECT thread_id, account_id, forge, base_url, owner, repo, number, linked_at,
+                    state, merged_at, closed_at, checked_at
+             FROM daemon_pr_links
+             ORDER BY linked_at DESC, rowid DESC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(pr_link_from_row).collect()
+    }
+
+    async fn messages_before(
+        &self,
+        before: Option<u64>,
+        limit: u32,
+    ) -> Result<Vec<JournaledMessage>, JournalError> {
+        // The two `json_extract` terms repeat the partial index's condition,
+        // which is what lets SQLite walk `idx_daemon_wire_events_messages`.
+        let rows = sqlx::query(
+            "SELECT seq, thread_id,
+                    json_extract(event_json, '$.item.role') AS role,
+                    json_extract(event_json, '$.item.text') AS text
+             FROM daemon_wire_events
+             WHERE json_extract(event_json, '$.type') = 'item_completed'
+               AND json_extract(event_json, '$.item.kind') = 'message'
+               AND seq < ?
+             ORDER BY seq DESC
+             LIMIT ?",
+        )
+        .bind(before.map_or(i64::MAX, |before| before.min(i64::MAX as u64) as i64))
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await?;
+        let mut messages = Vec::with_capacity(rows.len());
+        for row in rows {
+            let seq: i64 = row.try_get("seq")?;
+            let thread_id: String = row.try_get("thread_id")?;
+            let role: Option<String> = row.try_get("role")?;
+            let text: Option<String> = row.try_get("text")?;
+            let role = match role.as_deref() {
+                Some("user") => rein_protocol::MessageRole::User,
+                Some("assistant") => rein_protocol::MessageRole::Assistant,
+                Some("system") => rein_protocol::MessageRole::System,
+                _ => continue,
+            };
+            messages.push(JournaledMessage {
+                seq: seq as u64,
+                thread_id: ThreadId::new(thread_id),
+                role,
+                text: text.unwrap_or_default(),
+            });
+        }
+        Ok(messages)
     }
 
     async fn replace_pr_watches(&self, watches: &[StoredPrWatch]) -> Result<(), JournalError> {

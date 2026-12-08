@@ -26,6 +26,7 @@ import { useTranslation } from "react-i18next";
 import type { ToolCall } from "@/gen";
 import { toolStatsLabel } from "@/lib/format";
 import { formatDuration } from "@/lib/i18n";
+import { toolFindKey } from "@/lib/threadFind";
 import { cn } from "@/lib/utils";
 import { inputFields, type ToolKind, toolKind, toolLabel, toolSummary } from "./toolPresentation";
 
@@ -221,18 +222,22 @@ function ToolDetail({
 export function ToolCard({
   toolCall,
   scope = "",
+  reveal = false,
 }: {
   toolCall: ToolCall;
   /** The thread and turn the call belongs to, so its open state is its own. */
   scope?: string;
+  /** Find in thread has its current match here: shown open while it does. */
+  reveal?: boolean;
 }) {
-  const [open, toggle] = useOpenRow(callKey(scope, toolCall));
+  const [remembered, toggle] = useOpenRow(callKey(scope, toolCall));
+  const open = remembered || reveal;
   const rowId = useId();
   const detailId = useId();
   const failed = isFailed(toolCall);
   const summary = toolSummary(toolCall);
   return (
-    <div className="q-tool-item">
+    <div className="q-tool-item" data-find-item={toolFindKey(toolCall.tool_call_id)}>
       <button
         type="button"
         id={rowId}
@@ -294,25 +299,29 @@ function mostUsed(calls: ToolCall[]): string {
 export function ToolGroup({
   calls,
   scope = "",
+  reveal = null,
 }: {
   calls: ToolCall[];
   /** The thread and turn the calls belong to, so their open state is their own. */
   scope?: string;
+  /** The call find in thread is showing; its fold opens while it does. */
+  reveal?: string | null;
 }) {
   const { t } = useTranslation("thread");
   // A lone call the person opened stays open when the next call arrives and
   // folds it: the fold starts open until the person closes it.
-  const [expanded, toggle] = useOpenRow(
+  const [folded, toggle] = useOpenRow(
     `${scope}|group|${calls[0]?.tool_call_id ?? ""}`,
     () => calls.length > 1 && calls.some((call) => openRows.get(callKey(scope, call)) === true),
   );
   const listId = useId();
+  const expanded = folded || calls.some((call) => call.tool_call_id === reveal);
 
   const only = calls.length === 1 ? calls[0] : undefined;
   if (only) {
     return (
       <div className="q-tools">
-        <ToolCard toolCall={only} scope={scope} />
+        <ToolCard toolCall={only} scope={scope} reveal={only.tool_call_id === reveal} />
       </div>
     );
   }
@@ -348,7 +357,12 @@ export function ToolGroup({
       {expanded ? (
         <div className="q-tool-list" id={listId}>
           {calls.map((call) => (
-            <ToolCard key={call.tool_call_id} toolCall={call} scope={scope} />
+            <ToolCard
+              key={call.tool_call_id}
+              toolCall={call}
+              scope={scope}
+              reveal={call.tool_call_id === reveal}
+            />
           ))}
         </div>
       ) : null}

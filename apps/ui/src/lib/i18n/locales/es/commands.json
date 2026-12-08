@@ -23,7 +23,8 @@
       "pin": "Fijar o desfijar el hilo",
       "steerQueuedMessage": "Dirigir el mensaje en cola más antiguo",
       "editQueuedMessage": "Editar el mensaje en cola más reciente",
-      "undo": "Deshacer la última acción del hilo"
+      "undo": "Deshacer la última acción del hilo",
+      "find": "Buscar en el hilo"
     },
     "settings": {
       "open": "Ajustes"
@@ -36,7 +37,9 @@
       "pulls": "Ir a los pull requests",
       "issues": "Ir a los issues",
       "usage": "Ir al uso",
-      "tools": "Ir a los servidores MCP y skills"
+      "tools": "Ir a los servidores MCP y skills",
+      "back": "Atrás",
+      "forward": "Adelante"
     },
     "approval": {
       "approve": "Aprobar la acción pendiente",
@@ -52,6 +55,13 @@
     },
     "composer": {
       "attach": "Adjuntar archivos",
+      "stash": "Guardar aparte o recuperar el prompt",
+      "startInBackground": "Iniciar el hilo nuevo y redactar otro",
+      "modelPicker": "Elegir el modelo",
+      "effortPicker": "Elegir el esfuerzo de razonamiento",
+      "branch": "Elegir la rama del hilo nuevo",
+      "workspaceMode": "Cambiar entre local y un worktree nuevo",
+      "hostPicker": "Elegir el host del hilo nuevo",
       "dictate": "Dictar"
     },
     "sidebar": {
@@ -61,7 +71,8 @@
       "toggle": "Alternar panel derecho",
       "changes": "Mostrar cambios",
       "subagents": "Mostrar subagentes",
-      "files": "Buscar un archivo"
+      "files": "Buscar un archivo",
+      "maximize": "Maximizar el panel derecho"
     },
     "view": {
       "toggle": "Cambiar entre hilo e IDE"
@@ -69,6 +80,10 @@
     "terminal": {
       "toggle": "Alternar terminal",
       "focusControls": "Enfocar los controles de la terminal"
+    },
+    "focus": {
+      "next": "Enfocar el área siguiente",
+      "previous": "Enfocar el área anterior"
     }
   },
   "palette": {
@@ -76,11 +91,15 @@
     "description": "Busca hilos, ejecuta un comando o muévete por rein.",
     "placeholder": "Busca hilos, hosts, archivos o comandos",
     "empty": "Ningún comando coincide. Prueba con el título de un hilo, el nombre de un host o un comando.",
+    "searchOlder": "Buscar en mensajes más antiguos",
+    "searchedNewest": "Solo se buscó en los mensajes más recientes",
     "groups": {
       "thisThread": "Este hilo",
       "threads": "Hilos",
       "goTo": "Navegación",
-      "view": "Vista"
+      "view": "Vista",
+      "recentSearches": "Búsquedas recientes",
+      "inMessages": "En los mensajes"
     },
     "items": {
       "switchHarness": "Cambiar de harness…",

@@ -23,7 +23,8 @@
       "pin": "スレッドをピン留め／ピン留めを外す",
       "steerQueuedMessage": "キュー内で最も古いメッセージをステア",
       "editQueuedMessage": "キュー内で最新のメッセージを編集",
-      "undo": "直前のスレッド操作を元に戻す"
+      "undo": "直前のスレッド操作を元に戻す",
+      "find": "スレッド内を検索"
     },
     "settings": {
       "open": "設定"
@@ -36,7 +37,9 @@
       "pulls": "プルリクエストへ移動",
       "issues": "Issue へ移動",
       "usage": "使用量へ移動",
-      "tools": "MCP サーバーとスキルへ移動"
+      "tools": "MCP サーバーとスキルへ移動",
+      "back": "戻る",
+      "forward": "進む"
     },
     "approval": {
       "approve": "保留中の操作を承認",
@@ -52,6 +55,13 @@
     },
     "composer": {
       "attach": "ファイルを添付",
+      "stash": "プロンプトを退避または戻す",
+      "startInBackground": "新しいスレッドを開始して次を書く",
+      "modelPicker": "モデルを選ぶ",
+      "effortPicker": "推論の強さを選ぶ",
+      "branch": "新しいスレッドのブランチを選ぶ",
+      "workspaceMode": "ローカルと新しいワークツリーを切り替える",
+      "hostPicker": "新しいスレッドのホストを選ぶ",
       "dictate": "音声入力"
     },
     "sidebar": {
@@ -61,7 +71,8 @@
       "toggle": "右パネルを切り替え",
       "changes": "変更を表示",
       "subagents": "サブエージェントを表示",
-      "files": "ファイルを検索"
+      "files": "ファイルを検索",
+      "maximize": "右パネルを最大化"
     },
     "view": {
       "toggle": "スレッドと IDE を切り替え"
@@ -69,6 +80,10 @@
     "terminal": {
       "toggle": "ターミナルを切り替え",
       "focusControls": "ターミナルの操作にフォーカス"
+    },
+    "focus": {
+      "next": "次の領域にフォーカス",
+      "previous": "前の領域にフォーカス"
     }
   },
   "palette": {
@@ -76,11 +91,15 @@
     "description": "スレッドの検索、コマンドの実行、rein 内の移動ができます。",
     "placeholder": "スレッド、ホスト、ファイル、コマンドを検索",
     "empty": "一致するコマンドはありません。スレッドのタイトル、ホスト名、コマンドで試してください。",
+    "searchOlder": "古いメッセージも検索",
+    "searchedNewest": "新しいメッセージのみ検索しました",
     "groups": {
       "thisThread": "このスレッド",
       "threads": "スレッド",
       "goTo": "ナビゲーション",
-      "view": "表示"
+      "view": "表示",
+      "recentSearches": "最近の検索",
+      "inMessages": "メッセージ内"
     },
     "items": {
       "switchHarness": "harness を切り替え…",

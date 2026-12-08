@@ -42,8 +42,12 @@ vi.mock("@/lib/store/appStore", () => ({
   setThreadRuntimeMode: mock.actions.setThreadRuntimeMode,
   switchThreadHarness: mock.actions.switchThreadHarness,
   pushToast: mock.actions.pushToast,
-  useApp: (selector: (state: { threads: Record<string, never> }) => unknown) =>
-    selector({ threads: {} }),
+  useApp: (
+    selector: (state: {
+      threads: Record<string, never>;
+      ui: { newThreadOpen: boolean };
+    }) => unknown,
+  ) => selector({ threads: {}, ui: { newThreadOpen: false } }),
 }));
 
 vi.mock("@/features/harnesses/harnessStore", () => ({

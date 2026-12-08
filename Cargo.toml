@@ -78,6 +78,7 @@ sqlx = { version = "0.8.6", default-features = false, features = [
     "tls-rustls",
 ] }
 subtle = "2.6.1"
+unicode-normalization = "0.1.26"
 url = "2.5.8"
 tempfile = "3.27.0"
 thiserror = "2.0.21"

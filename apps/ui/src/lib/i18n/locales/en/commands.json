@@ -23,7 +23,8 @@
       "pin": "Pin or unpin thread",
       "steerQueuedMessage": "Steer the oldest queued message",
       "editQueuedMessage": "Edit the newest queued message",
-      "undo": "Undo the last thread action"
+      "undo": "Undo the last thread action",
+      "find": "Find in thread"
     },
     "settings": {
       "open": "Settings"
@@ -36,7 +37,9 @@
       "pulls": "Go to pull requests",
       "issues": "Go to issues",
       "usage": "Go to usage",
-      "tools": "Go to MCP servers and skills"
+      "tools": "Go to MCP servers and skills",
+      "back": "Back",
+      "forward": "Forward"
     },
     "approval": {
       "approve": "Approve pending action",
@@ -52,6 +55,13 @@
     },
     "composer": {
       "attach": "Attach files",
+      "stash": "Stash or bring back the prompt",
+      "startInBackground": "Start the new thread and draft another",
+      "modelPicker": "Choose the model",
+      "effortPicker": "Choose the reasoning effort",
+      "branch": "Choose the new thread’s branch",
+      "workspaceMode": "Switch between local and a new worktree",
+      "hostPicker": "Choose the new thread’s host",
       "dictate": "Dictate"
     },
     "sidebar": {
@@ -61,7 +71,8 @@
       "toggle": "Toggle right panel",
       "changes": "Show changes",
       "subagents": "Show subagents",
-      "files": "Find a file"
+      "files": "Find a file",
+      "maximize": "Maximize right panel"
     },
     "view": {
       "toggle": "Switch thread and IDE"
@@ -69,6 +80,10 @@
     "terminal": {
       "toggle": "Toggle terminal",
       "focusControls": "Focus terminal controls"
+    },
+    "focus": {
+      "next": "Focus next area",
+      "previous": "Focus previous area"
     }
   },
   "palette": {
@@ -76,11 +91,15 @@
     "description": "Search threads, run a command, or move around rein.",
     "placeholder": "Search threads, hosts, files, or commands",
     "empty": "No commands match that. Try a thread title, a host name, or a command.",
+    "searchOlder": "Search older messages",
+    "searchedNewest": "Only the newest messages were searched",
     "groups": {
       "thisThread": "This thread",
       "threads": "Threads",
       "goTo": "Navigate",
-      "view": "View"
+      "view": "View",
+      "recentSearches": "Recent searches",
+      "inMessages": "In messages"
     },
     "items": {
       "switchHarness": "Switch harness…",

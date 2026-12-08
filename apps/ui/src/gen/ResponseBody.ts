@@ -52,6 +52,7 @@ import type { GitSettings } from "./GitSettings";
 import type { GitThreadStatus } from "./GitThreadStatus";
 import type { GuestSettings } from "./GuestSettings";
 import type { GuestSharing } from "./GuestSharing";
+import type { HarnessCommand } from "./HarnessCommand";
 import type { HarnessModelCatalog } from "./HarnessModelCatalog";
 import type { HarnessVersionInfo } from "./HarnessVersionInfo";
 import type { HostId } from "./HostId";
@@ -126,6 +127,7 @@ import type { ThreadId } from "./ThreadId";
 import type { ThreadIssue } from "./ThreadIssue";
 import type { ThreadLifecycleSettings } from "./ThreadLifecycleSettings";
 import type { ThreadPullRequest } from "./ThreadPullRequest";
+import type { ThreadSearchHit } from "./ThreadSearchHit";
 import type { ThreadSummary } from "./ThreadSummary";
 import type { TrackedWorktree } from "./TrackedWorktree";
 import type { TurnId } from "./TurnId";
@@ -281,7 +283,14 @@ connect_sign_in?: boolean,
  * `SetThreadContinueAfterRestart`; an older daemon omits it, and its
  * turns stop with it.
  */
-continue_after_restart?: boolean, } | { "type": "host_update", 
+continue_after_restart?: boolean, 
+/**
+ * Whether the daemon answers `SearchThreads` (ADR-110).
+ *
+ * Omitted (`false`) by a daemon that predates it; a client then
+ * searches only the thread fields it already holds.
+ */
+thread_search?: boolean, } | { "type": "host_update", 
 /**
  * Why the request was refused; absent when it was accepted.
  */
@@ -293,7 +302,17 @@ hosts: Array<HostSummary>, } | { "type": "threads",
 /**
  * Matching threads.
  */
-threads: Array<ThreadSummary>, } | { "type": "thread", 
+threads: Array<ThreadSummary>, } | { "type": "thread_search", 
+/**
+ * One entry per thread: its pull request, or else its newest matching
+ * message.
+ */
+hits: Array<ThreadSearchHit>, 
+/**
+ * Older messages remain unsearched: ask again with this as
+ * `before_seq`. Absent when the whole journal was searched.
+ */
+next_before_seq?: number, } | { "type": "thread", 
 /**
  * Current projection.
  */
@@ -1178,4 +1197,8 @@ catalogs: Array<HarnessModelCatalog>,
  * rein 1.2.0 clients that read only this flat list. Empty when no
  * single harness was requested.
  */
-models: Array<string>, } | { "type": "ack" };
+models: Array<string>, } | { "type": "harness_commands", 
+/**
+ * Every entry, without duplicates by invocation.
+ */
+commands: Array<HarnessCommand>, } | { "type": "ack" };

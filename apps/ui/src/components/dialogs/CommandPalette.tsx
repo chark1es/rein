@@ -11,9 +11,11 @@ import {
   FileDiffIcon,
   GitForkIcon,
   GitPullRequestIcon,
+  HistoryIcon,
   KeyboardIcon,
   LibraryIcon,
   LinkIcon,
+  MessageSquareTextIcon,
   PanelLeftIcon,
   PanelRightIcon,
   PinIcon,
@@ -21,7 +23,6 @@ import {
   PlusIcon,
   RefreshCwIcon,
   RotateCcwIcon,
-  SearchIcon,
   ServerIcon,
   SettingsIcon,
   Share2Icon,
@@ -34,7 +35,14 @@ import {
   WorkflowIcon,
   XIcon,
 } from "lucide-react";
-import { type KeyboardEvent, type ReactNode, useEffect, useMemo, useState } from "react";
+import {
+  type KeyboardEvent,
+  type ReactNode,
+  useEffect,
+  useMemo,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { useTranslation } from "react-i18next";
 import { AgentGlyph } from "@/components/agent/AgentGlyph";
 import { snoozeLabelText, snoozeWhen } from "@/components/inbox/snoozeText";
@@ -51,8 +59,12 @@ import {
 import { ESC, Kbd, KbdGroup } from "@/components/ui/kbd";
 import { openGuestShare } from "@/features/guest/guestStore";
 import { useMemoryOn } from "@/features/memory/store";
+import { openThreadFind } from "@/features/threadFind/store";
 import { openCustomSnooze } from "@/features/threads/customSnooze";
+import { toggleSettleAndAdvance } from "@/features/threads/flow";
 import { useSnoozePresets } from "@/features/threads/lifecycleSettings";
+import type { ThreadSummary } from "@/gen";
+import { useMessageSearch } from "@/hooks/use-message-search";
 import { glyphForThread, isTurnRunning } from "@/lib/agent";
 import { harnessLabel } from "@/lib/entities";
 import { latestForkableTurn } from "@/lib/fork";
@@ -74,7 +86,6 @@ import {
   openShortcuts,
   openThread,
   pendingApprovalIn,
-  requestSearchFocus,
   respondApproval,
   setPanelTab,
   setThreadAutoSettle,
@@ -82,7 +93,6 @@ import {
   threadLifecycleSupported,
   togglePanel,
   togglePin,
-  toggleSettle,
   toggleSidebar,
   toggleTerminal,
   toggleTheme,
@@ -92,8 +102,22 @@ import {
 } from "@/lib/store/appStore";
 import type { StreamTurn } from "@/lib/store/projection";
 import { threadMenuModel } from "@/lib/threadMenu";
+import {
+  findTextForHit,
+  readSearchHistory,
+  rememberSearch,
+  searchThreads,
+  subscribeSearchHistory,
+} from "@/lib/threadSearch";
 
 const NO_TURNS: StreamTurn[] = [];
+
+/** Threads a search lists by their own fields. */
+const THREAD_RESULTS = 12;
+/** Further threads listed for a match in their messages or pull requests. */
+const MESSAGE_RESULTS = 8;
+/** Recent searches offered while the box is empty. */
+const RECENT_SEARCHES = 3;
 
 type PaletteItemKey = keyof (typeof englishResources)["commands"]["palette"]["items"];
 
@@ -122,6 +146,12 @@ type PaletteRow = {
   trailing?: ReactNode;
   command?: CommandId | undefined;
   disabled?: boolean | undefined;
+  /**
+   * Already matched and ordered by the thread search, which knows fields
+   * and phrases the palette's own scoring does not: kept as is, ahead of the
+   * group's other rows.
+   */
+  preRanked?: boolean;
   onSelect: () => void;
 };
 
@@ -180,13 +210,18 @@ export function rankGroups(groups: PaletteGroup[], query: string): PaletteGroup[
   if (!query.trim()) return groups;
   return groups
     .map((group) => {
+      const kept = group.rows.filter((row) => row.preRanked);
       const shown = group.rows
+        .filter((row) => !row.preRanked)
         .map((row) => ({ row, score: paletteScore(row.value, query, row.keywords) }))
         .filter((entry) => entry.score > 0);
       const rows = [
-        ...shown.filter((entry) => entry.row.disabled),
-        ...shown.filter((entry) => !entry.row.disabled).sort((a, b) => b.score - a.score),
-      ].map((entry) => entry.row);
+        ...kept,
+        ...[
+          ...shown.filter((entry) => entry.row.disabled),
+          ...shown.filter((entry) => !entry.row.disabled).sort((a, b) => b.score - a.score),
+        ].map((entry) => entry.row),
+      ];
       return { ...group, rows };
     })
     .filter((group) => group.rows.length > 0);
@@ -232,14 +267,54 @@ export function CommandPalette() {
 
   const searching = query.trim().length > 0;
 
-  const recent = useMemo(
-    () =>
-      Object.values(threads)
-        .filter((thread) => thread.thread_id !== currentId)
+  // At rest, the two most recently active threads. Searching, every thread
+  // whose title, branch, project, host or model matches (ADR-110), best
+  // first; the daemon adds threads whose messages or linked pull requests
+  // match.
+  const found = useMemo(() => {
+    const all = Object.values(threads);
+    if (!searching) {
+      return all
+        .filter((thread) => thread.thread_id !== currentId && !thread.parent_thread_id)
         .sort((a, b) => Date.parse(b.last_activity) - Date.parse(a.last_activity))
-        .slice(0, searching ? 5 : 2),
-    [threads, currentId, searching],
+        .slice(0, 2);
+    }
+    // A search lists the open thread too: leaving it out reads as "no match".
+    return searchThreads(all, query, (thread) => hosts[thread.host]?.name).slice(0, THREAD_RESULTS);
+  }, [threads, hosts, currentId, searching, query]);
+  const messages = useMessageSearch(query, open && searching);
+  const messageHits = useMemo(() => {
+    const listed = new Set(found.map((thread) => thread.thread_id));
+    return messages.hits
+      .filter((hit) => !listed.has(hit.thread_id) && threads[hit.thread_id])
+      .slice(0, MESSAGE_RESULTS);
+  }, [messages.hits, found, threads]);
+  const history = useSyncExternalStore(
+    subscribeSearchHistory,
+    readSearchHistory,
+    readSearchHistory,
   );
+
+  /** Opens a thread a search found, remembering the search. */
+  const openFound = (threadId: string, findText?: string) =>
+    close(() => {
+      rememberSearch(query);
+      openThread(threadId);
+      if (findText !== undefined) openThreadFind(threadId, findText);
+    });
+
+  const threadRow = (thread: ThreadSummary): PaletteRow => ({
+    key: `thread:${thread.thread_id}`,
+    value: `${thread.title} ${thread.host} ${harnessLabel(thread.harness)}`,
+    preRanked: searching,
+    label: thread.title,
+    icon: (
+      <AgentGlyph glyph={glyphForThread(thread, hosts[thread.host]?.online ?? false)} size={14} />
+    ),
+    trailing: `${hosts[thread.host]?.name ?? thread.host} · ${harnessLabel(thread.harness)}`,
+    onSelect: () =>
+      searching ? openFound(thread.thread_id) : close(() => openThread(thread.thread_id)),
+  });
 
   const close = (action: () => void) => {
     closePalette();
@@ -272,6 +347,19 @@ export function CommandPalette() {
   // fit the resting list exactly. The long tail appears once the person starts
   // typing.
   const groups: PaletteGroup[] = [];
+  if (!searching && history.length > 0) {
+    groups.push({
+      key: "recentSearches",
+      heading: t("palette.groups.recentSearches"),
+      rows: history.slice(0, RECENT_SEARCHES).map((entry) => ({
+        key: `recentSearch:${entry}`,
+        value: entry,
+        label: entry,
+        icon: <HistoryIcon aria-hidden />,
+        onSelect: () => setQuery(entry),
+      })),
+    });
+  }
   if (current) {
     groups.push({
       key: "thread",
@@ -375,7 +463,7 @@ export function CommandPalette() {
               <CircleCheckIcon aria-hidden />
             ),
           command: "thread.settle",
-          onSelect: () => close(() => toggleSettle(current.thread_id)),
+          onSelect: () => close(() => toggleSettleAndAdvance(current.thread_id)),
         }),
         // Snooze offers T3's presets, as the thread menu does; Wake replaces
         // them while the thread is snoozed.
@@ -469,21 +557,7 @@ export function CommandPalette() {
     key: "threads",
     heading: t("palette.groups.threads"),
     rows: [
-      ...recent.map(
-        (thread): PaletteRow => ({
-          key: `thread:${thread.thread_id}`,
-          value: `${thread.title} ${thread.host} ${harnessLabel(thread.harness)}`,
-          label: thread.title,
-          icon: (
-            <AgentGlyph
-              glyph={glyphForThread(thread, hosts[thread.host]?.online ?? false)}
-              size={14}
-            />
-          ),
-          trailing: `${hosts[thread.host]?.name ?? thread.host} · ${harnessLabel(thread.harness)}`,
-          onSelect: () => close(() => openThread(thread.thread_id)),
-        }),
-      ),
+      ...found.map(threadRow),
       paletteRow({
         key: "new",
         row: named("thread.new"),
@@ -493,23 +567,56 @@ export function CommandPalette() {
         command: "thread.new",
         onSelect: () => close(openNewThread),
       }),
-      ...(searching
-        ? [
-            paletteRow({
-              key: "search",
-              row: item("searchThreads"),
-              synonyms: "search threads find",
-              icon: <SearchIcon aria-hidden />,
-              onSelect: () =>
-                close(() => {
-                  navigate({ kind: "inbox" });
-                  requestSearchFocus();
-                }),
-            }),
-          ]
-        : []),
     ],
   });
+  const messageRows = (): PaletteRow[] =>
+    messageHits.flatMap((hit): PaletteRow[] => {
+      const thread = threads[hit.thread_id];
+      if (!thread) return [];
+      const pull = hit.kind === "pull_request";
+      return [
+        {
+          key: `message:${hit.thread_id}`,
+          value: `${thread.title} ${hit.snippet}`,
+          preRanked: true,
+          label: (
+            <>
+              {thread.title}
+              <span className="ms-2 text-muted-foreground">{hit.snippet}</span>
+            </>
+          ),
+          icon: pull ? <GitPullRequestIcon aria-hidden /> : <MessageSquareTextIcon aria-hidden />,
+          // A message match opens find on it, as T3 does, with a term
+          // find can match in that message.
+          onSelect: () =>
+            openFound(hit.thread_id, pull ? undefined : findTextForHit(query, hit.snippet)),
+        },
+      ];
+    });
+  if (messageHits.length > 0 || messages.more) {
+    groups.push({
+      key: "messages",
+      heading: t("palette.groups.inMessages"),
+      rows: [
+        ...messageRows(),
+        ...(messages.more
+          ? [
+              {
+                key: "messages:older",
+                value: query,
+                preRanked: true,
+                label: t("palette.searchOlder"),
+                icon: <HistoryIcon aria-hidden />,
+                trailing: t("palette.searchedNewest"),
+                disabled: messages.loading,
+                // Stays open: the older matches join this list.
+                onSelect: messages.searchOlder,
+              } satisfies PaletteRow,
+            ]
+          : []),
+      ],
+    });
+  }
   groups.push({
     key: "goTo",
     heading: t("palette.groups.goTo"),

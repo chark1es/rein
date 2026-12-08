@@ -354,6 +354,10 @@
       "message": "此守护进程没有记忆功能。",
       "hint": "请更新该机器上的 rein，以使用跨代理共享的记忆。"
     },
+    "threadSearchUnsupported": {
+      "message": "此守护进程无法搜索消息。",
+      "hint": "请更新该机器上的 rein，以搜索消息文本和关联的拉取请求。"
+    },
     "unsupportedVersion": {
       "message": "此应用与守护进程没有共同的协议版本。",
       "hint": "请在两端都更新 rein，然后重新连接。"

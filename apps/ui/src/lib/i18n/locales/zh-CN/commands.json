@@ -23,7 +23,8 @@
       "pin": "置顶或取消置顶对话",
       "steerQueuedMessage": "引导最早排队的消息",
       "editQueuedMessage": "编辑最新排队的消息",
-      "undo": "撤消上一个对话操作"
+      "undo": "撤消上一个对话操作",
+      "find": "在线程中查找"
     },
     "settings": {
       "open": "设置"
@@ -36,7 +37,9 @@
       "pulls": "前往拉取请求",
       "issues": "前往议题",
       "usage": "前往用量",
-      "tools": "前往 MCP 服务器和技能"
+      "tools": "前往 MCP 服务器和技能",
+      "back": "后退",
+      "forward": "前进"
     },
     "approval": {
       "approve": "批准待处理的操作",
@@ -52,6 +55,13 @@
     },
     "composer": {
       "attach": "附加文件",
+      "stash": "暂存或取回提示",
+      "startInBackground": "启动新线程并继续起草下一个",
+      "modelPicker": "选择模型",
+      "effortPicker": "选择推理强度",
+      "branch": "选择新线程的分支",
+      "workspaceMode": "在本地与新工作树之间切换",
+      "hostPicker": "选择新线程的主机",
       "dictate": "语音输入"
     },
     "sidebar": {
@@ -61,7 +71,8 @@
       "toggle": "切换右侧面板",
       "changes": "显示更改",
       "subagents": "显示子智能体",
-      "files": "查找文件"
+      "files": "查找文件",
+      "maximize": "最大化右侧面板"
     },
     "view": {
       "toggle": "在对话和 IDE 之间切换"
@@ -69,6 +80,10 @@
     "terminal": {
       "toggle": "切换终端",
       "focusControls": "聚焦终端控件"
+    },
+    "focus": {
+      "next": "聚焦下一个区域",
+      "previous": "聚焦上一个区域"
     }
   },
   "palette": {
@@ -76,11 +91,15 @@
     "description": "搜索对话、运行命令，或在 rein 中跳转。",
     "placeholder": "搜索对话、主机、文件或命令",
     "empty": "没有匹配的命令。试试对话标题、主机名或命令。",
+    "searchOlder": "搜索更早的消息",
+    "searchedNewest": "仅搜索了最新的消息",
     "groups": {
       "thisThread": "当前对话",
       "threads": "对话",
       "goTo": "导航",
-      "view": "视图"
+      "view": "视图",
+      "recentSearches": "最近的搜索",
+      "inMessages": "消息中"
     },
     "items": {
       "switchHarness": "切换 harness…",

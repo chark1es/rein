@@ -121,6 +121,8 @@ pub struct AppState {
     pub harness_versions: Arc<crate::harness_versions::HarnessVersionService>,
     /// Cached harness model lists and their detection.
     pub harness_models: Arc<crate::harness_models::HarnessModelService>,
+    /// Harness commands and skills for the composer's `/` menu (ADR-119).
+    pub harness_commands: Arc<crate::harness_commands::HarnessCommandService>,
     /// Updates of this machine asked for from another rein (ADR-095).
     pub host_updates: Arc<crate::host_update::HostUpdateService>,
     /// Account limits for the Usage page (ADR-064).
@@ -1904,6 +1906,7 @@ impl Connection {
                                     .await
                                     .continue_after_restart,
                             ),
+                            thread_search: true,
                         })
                     }
                 }
@@ -1965,6 +1968,26 @@ impl Connection {
                 ClientRequest::ListThreads { filter } => Ok(ResponseBody::Threads {
                     threads: self.state.manager.list_threads(&filter).await,
                 }),
+                ClientRequest::SearchThreads {
+                    query,
+                    before_seq,
+                    limit,
+                } => match self
+                    .state
+                    .manager
+                    .search_threads(&query, before_seq, limit)
+                    .await
+                {
+                    Ok(page) => Ok(ResponseBody::ThreadSearch {
+                        hits: page.hits,
+                        next_before_seq: page.next_before_seq,
+                    }),
+                    Err(error) => Err(ProtoError::new(
+                        ProtoErrorCode::Internal,
+                        format!("the journal could not be searched: {error}"),
+                        "Try again; if it keeps failing, check the daemon log",
+                    )),
+                },
                 ClientRequest::GetThread {
                     thread_id,
                     since_seq,

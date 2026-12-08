@@ -18,6 +18,7 @@ pub(super) mod connect_sign_in;
 pub(super) mod forge;
 pub(super) mod git_actions;
 pub(super) mod guest;
+pub(super) mod harness_commands;
 pub(super) mod harness_models;
 pub(super) mod harness_versions;
 pub(super) mod host_update;
@@ -99,6 +100,7 @@ declare_services! {
     HarnessVersions => harness_versions,
     HostUpdate => host_update,
     HarnessModels => harness_models,
+    HarnessCommands => harness_commands,
     AcpAgents => acp_agents,
     Worktrees => worktrees,
     Projects => projects,
