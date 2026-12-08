@@ -1,0 +1,769 @@
+//! Child processes that never share the daemon's standard input, and that end
+//! with everything they started (ADR-099).
+//!
+//! The desktop app keeps the bundled daemon's stdin as its control channel
+//! (ADR-095), and the daemon keeps a blocking read pending on it for as long
+//! as it runs. A child spawned without an explicit stdin inherits that handle.
+//! On Windows the pipe is synchronous: a child that queries its stdin at
+//! startup (Git for Windows' MSYS2 runtime does) waits behind the daemon's
+//! pending read, which never finishes, so the child never starts. On Unix a
+//! child reading stdin would take the app's control lines instead.
+//!
+//! [`take_stdin`] moves the channel to a private handle and leaves an empty
+//! stdin in its place, so every child spawned afterwards inherits nothing.
+//! [`ChildTree`] runs a child so that a timeout ends its whole tree: on
+//! Windows `git` is a launcher that starts the real `git.exe`, and killing the
+//! launcher alone left the real one running forever.
+
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io;
+use std::process::{Child, Command};
+#[cfg(windows)]
+use std::sync::Arc;
+use std::sync::Mutex;
+
+/// Takes this process's standard input and leaves an empty one in its place.
+///
+/// Returns the original input as a file that no child inherits. Every child
+/// spawned afterwards with an inherited stdin reads end-of-file at once.
+///
+/// # Safety
+///
+/// Changes the process-wide standard handles: call it before any other
+/// thread exists, as `main` does.
+pub unsafe fn take_stdin() -> io::Result<File> {
+    // SAFETY: forwarded from the caller.
+    unsafe { imp::take_stdin() }
+}
+
+/// The trees still running, so a daemon that stops ends them (ADR-099).
+///
+/// A tree leads its own process group or job, so the desktop app's stop
+/// (a signal to the daemon's group, or ending its job) no longer reaches a
+/// git that is still waiting; the daemon ends them itself on the way out.
+pub(crate) struct Registry {
+    inner: Mutex<RegistryInner>,
+}
+
+struct RegistryInner {
+    /// Set by [`Registry::close`]; no tree starts after it.
+    closed: bool,
+    next: u64,
+    live: BTreeMap<u64, Killer>,
+}
+
+/// Ends one registered tree from any thread.
+#[derive(Clone)]
+struct Killer {
+    #[cfg(unix)]
+    group: libc::pid_t,
+    #[cfg(windows)]
+    job: Option<Arc<imp::Job>>,
+}
+
+impl Killer {
+    /// Called with the registry locked: an owner removes its entry under the
+    /// same lock when it reaps its child, so a registered group's leader is
+    /// never reaped yet and its id names no other process.
+    fn kill(&self) {
+        #[cfg(unix)]
+        // SAFETY: killpg takes an integer group id: the tree's own group,
+        // whose leader is not reaped (see above).
+        unsafe {
+            libc::killpg(self.group, libc::SIGKILL)
+        };
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            job.terminate();
+        }
+    }
+}
+
+impl Registry {
+    pub(crate) const fn new() -> Self {
+        Self {
+            inner: Mutex::new(RegistryInner {
+                closed: false,
+                next: 0,
+                live: BTreeMap::new(),
+            }),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, RegistryInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Ends every tree still running and refuses new ones from now on.
+    pub(crate) fn close(&self) -> usize {
+        let mut inner = self.lock();
+        inner.closed = true;
+        let killers = std::mem::take(&mut inner.live);
+        // Under the lock, so no owner reaps a child in between.
+        for killer in killers.values() {
+            killer.kill();
+        }
+        killers.len()
+    }
+
+    fn is_closed(&self) -> bool {
+        self.lock().closed
+    }
+
+    /// Registers a tree; `None` when the registry closed meanwhile.
+    fn register(&self, killer: Killer) -> Option<u64> {
+        let mut inner = self.lock();
+        if inner.closed {
+            return None;
+        }
+        inner.next += 1;
+        let id = inner.next;
+        inner.live.insert(id, killer);
+        Some(id)
+    }
+
+    fn remove(&self, id: u64) {
+        self.lock().live.remove(&id);
+    }
+}
+
+/// How often [`ChildTree::wait`] looks again.
+#[cfg(all(test, unix))]
+const WAIT_POLL: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// Every tree this daemon runs.
+static RUNNING: Registry = Registry::new();
+
+/// Ends every child tree still running and starts no more: the last step of
+/// the daemon's shutdown. Returns how many it ended.
+pub fn end_running_trees() -> usize {
+    RUNNING.close()
+}
+
+/// A child process and, where the platform has one, the group or job that
+/// holds every process it starts.
+pub(crate) struct ChildTree {
+    child: Child,
+    registry: &'static Registry,
+    id: Option<u64>,
+    #[cfg(windows)]
+    job: Option<Arc<imp::Job>>,
+}
+
+impl ChildTree {
+    /// Spawns `command` with `spawn` as the leader of its own process group
+    /// (Unix) or inside its own job object (Windows), so [`Self::kill`]
+    /// reaches every process it starts. It is registered until dropped, so
+    /// the daemon's shutdown ends it too; once that began, it is refused.
+    ///
+    /// On Windows this sets `command`'s creation flags: the child starts
+    /// suspended and windowless, joins the job, then runs. Nothing can start
+    /// a process outside the job in between.
+    pub(crate) fn spawn(
+        command: &mut Command,
+        spawn: impl FnMut(&mut Command) -> io::Result<Child>,
+    ) -> io::Result<Self> {
+        Self::spawn_in(&RUNNING, command, spawn)
+    }
+
+    fn spawn_in(
+        registry: &'static Registry,
+        command: &mut Command,
+        #[cfg_attr(not(windows), allow(unused_mut))] mut spawn: impl FnMut(
+            &mut Command,
+        ) -> io::Result<Child>,
+    ) -> io::Result<Self> {
+        let stopping = || io::Error::other("the daemon is stopping");
+        if registry.is_closed() {
+            return Err(stopping());
+        }
+        #[cfg(unix)]
+        let mut tree = {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+            Self {
+                child: spawn(command)?,
+                registry,
+                id: None,
+            }
+        };
+        #[cfg(windows)]
+        let mut tree = {
+            let (child, job) = imp::spawn_in_job(command, &mut spawn)?;
+            Self {
+                child,
+                registry,
+                id: None,
+                job: job.map(Arc::new),
+            }
+        };
+        #[cfg(not(any(unix, windows)))]
+        let mut tree = Self {
+            child: spawn(command)?,
+            registry,
+            id: None,
+        };
+        let killer = Killer {
+            #[cfg(unix)]
+            group: libc::pid_t::try_from(tree.child.id()).unwrap_or(0),
+            #[cfg(windows)]
+            job: tree.job.clone(),
+        };
+        #[cfg(unix)]
+        if killer.group <= 0 {
+            // Never `killpg(0)`, which would signal the daemon's own group.
+            return Ok(tree);
+        }
+        match registry.register(killer) {
+            Some(id) => tree.id = Some(id),
+            None => {
+                tree.kill();
+                return Err(stopping());
+            }
+        }
+        Ok(tree)
+    }
+
+    /// The child itself, for its pipes. Wait through [`Self::try_wait`],
+    /// never on the child: it leaves the registry as it reaps the child, so
+    /// a closing registry never signals a reused id.
+    pub(crate) fn child(&mut self) -> &mut Child {
+        &mut self.child
+    }
+
+    /// [`Child::try_wait`], leaving the registry when the child is reaped.
+    pub(crate) fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
+        // Under the registry's lock: a close cannot signal the group between
+        // the reap and the removal. `try_wait` does not block.
+        let mut inner = self.registry.lock();
+        let status = self.child.try_wait()?;
+        if status.is_some()
+            && let Some(id) = self.id.take()
+        {
+            inner.live.remove(&id);
+        }
+        Ok(status)
+    }
+
+    /// Waits for the child to exit, leaving the registry as it is reaped.
+    #[cfg(all(test, unix))]
+    pub(crate) fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
+        loop {
+            if let Some(status) = self.try_wait()? {
+                return Ok(status);
+            }
+            std::thread::sleep(WAIT_POLL);
+        }
+    }
+
+    /// Ends the child and every process it started, then reaps the child.
+    pub(crate) fn kill(&mut self) {
+        // Leave the registry first, while the child is not reaped yet.
+        if let Some(id) = self.id.take() {
+            self.registry.remove(id);
+        }
+        #[cfg(unix)]
+        if let Ok(pid) = libc::pid_t::try_from(self.child.id())
+            && pid > 0
+        {
+            // SAFETY: killpg takes an integer group id. The group is the
+            // child's own (`process_group(0)`), and the child is not reaped
+            // yet, so the id cannot name another group.
+            unsafe { libc::killpg(pid, libc::SIGKILL) };
+        }
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            job.terminate();
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for ChildTree {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            self.registry.remove(id);
+        }
+    }
+}
+
+#[cfg(unix)]
+mod imp {
+    use std::fs::File;
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    pub(super) unsafe fn take_stdin() -> io::Result<File> {
+        // A private copy, closed on exec so no child inherits it.
+        // SAFETY: fcntl on fd 0 with an integer argument.
+        let private = unsafe { libc::fcntl(libc::STDIN_FILENO, libc::F_DUPFD_CLOEXEC, 3) };
+        if private < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `private` is a fresh descriptor this function owns.
+        let private = unsafe { File::from_raw_fd(private) };
+        let empty = File::open("/dev/null")?;
+        // SAFETY: both are valid descriptors; dup2 replaces fd 0 atomically.
+        if unsafe { libc::dup2(empty.as_raw_fd(), libc::STDIN_FILENO) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(private)
+    }
+}
+
+#[cfg(windows)]
+mod imp {
+    use std::fs::{File, OpenOptions};
+    use std::io;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle, RawHandle};
+    use std::os::windows::process::CommandExt;
+    use std::process::{Child, Command};
+
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::System::Console::{GetStdHandle, STD_INPUT_HANDLE, SetStdHandle};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, TerminateJobObject,
+    };
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NO_WINDOW, CREATE_SUSPENDED, GetCurrentProcess, OpenThread, ResumeThread,
+        THREAD_SUSPEND_RESUME,
+    };
+
+    pub(super) unsafe fn take_stdin() -> io::Result<File> {
+        // SAFETY: plain Win32 calls on this process's own handles; the
+        // caller guarantees no other thread spawns meanwhile.
+        unsafe {
+            let current = GetStdHandle(STD_INPUT_HANDLE);
+            if current.is_null() || current == INVALID_HANDLE_VALUE {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "this process has no standard input",
+                ));
+            }
+            // A private, non-inheritable copy for the reader.
+            let mut private: HANDLE = std::ptr::null_mut();
+            let process = GetCurrentProcess();
+            if DuplicateHandle(
+                process,
+                current,
+                process,
+                &mut private,
+                0,
+                0,
+                DUPLICATE_SAME_ACCESS,
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            let private = File::from_raw_handle(private as RawHandle);
+            let empty = OpenOptions::new().read(true).open("NUL")?;
+            if SetStdHandle(STD_INPUT_HANDLE, empty.as_raw_handle() as HANDLE) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // The standard handle now owns it for the life of the process.
+            let _ = empty.into_raw_handle();
+            // The original was inheritable: close it so no child holds the
+            // pipe, even as a stray handle.
+            CloseHandle(current);
+            Ok(private)
+        }
+    }
+
+    /// A job object that holds one child and everything it starts.
+    ///
+    /// Not kill-on-close: a child that finished normally may leave a detached
+    /// helper behind on purpose (`git gc --auto`). A timeout or the daemon's
+    /// exit ends them ([`super::end_running_trees`]); a normal finish does
+    /// not.
+    pub(super) struct Job(HANDLE);
+
+    // SAFETY: a job handle is a kernel handle, usable from any thread.
+    unsafe impl Send for Job {}
+    // SAFETY: as above; TerminateJobObject is thread-safe.
+    unsafe impl Sync for Job {}
+
+    impl Job {
+        pub(super) fn terminate(&self) {
+            // SAFETY: a valid job handle this value owns.
+            unsafe { TerminateJobObject(self.0, 1) };
+        }
+    }
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            // SAFETY: closed once, here.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    /// How many times a resume that found no thread is tried.
+    const RESUME_ATTEMPTS: u32 = 3;
+
+    /// Spawns `command` suspended, puts it into a new job, then resumes it.
+    ///
+    /// Standard Rust cannot create a process straight into a job
+    /// (`PROC_THREAD_ATTRIBUTE_JOB_LIST` needs `raw_attribute`, which is not
+    /// stable), hence the suspended start. The job is `None` when it could
+    /// not be made or joined: the child then runs alone and a kill reaches it
+    /// alone, as before. A child that cannot be resumed never ran; it is
+    /// ended and spawned again without a job, so the call still works.
+    pub(super) fn spawn_in_job(
+        command: &mut Command,
+        spawn: &mut impl FnMut(&mut Command) -> io::Result<Child>,
+    ) -> io::Result<(Child, Option<Job>)> {
+        command.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
+        let mut child = spawn(command)?;
+        // SAFETY: Win32 calls on handles owned by `child` and the new job.
+        let joined = unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            let job = (!job.is_null()).then(|| Job(job));
+            job.filter(|job| AssignProcessToJobObject(job.0, child.as_raw_handle() as HANDLE) != 0)
+        };
+        let mut resumed = resume(child.id());
+        for attempt in 1..RESUME_ATTEMPTS {
+            if resumed.is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10 * u64::from(attempt)));
+            resumed = resume(child.id());
+        }
+        if let Err(error) = resumed {
+            tracing::warn!(%error, "could not start a child in its own job; running it without one");
+            if let Some(job) = &joined {
+                job.terminate();
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            command.creation_flags(CREATE_NO_WINDOW);
+            return Ok((spawn(command)?, None));
+        }
+        Ok((child, joined))
+    }
+
+    /// Resumes the one thread of a process created suspended.
+    ///
+    /// Standard Rust does not hand out a child's main thread handle yet, so
+    /// the thread is found by its owner in a snapshot. A process created
+    /// suspended has exactly that one thread until it runs.
+    fn resume(pid: u32) -> io::Result<()> {
+        // SAFETY: a thread snapshot read into a zeroed, sized entry; every
+        // handle opened here is closed here.
+        unsafe {
+            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if snapshot == INVALID_HANDLE_VALUE {
+                return Err(io::Error::last_os_error());
+            }
+            let mut entry: THREADENTRY32 = std::mem::zeroed();
+            entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+            let mut resumed = 0;
+            let mut more = Thread32First(snapshot, &mut entry) != 0;
+            while more {
+                if entry.th32OwnerProcessID == pid {
+                    let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
+                    if !thread.is_null() {
+                        if ResumeThread(thread) != u32::MAX {
+                            resumed += 1;
+                        }
+                        CloseHandle(thread);
+                    }
+                }
+                more = Thread32Next(snapshot, &mut entry) != 0;
+            }
+            CloseHandle(snapshot);
+            if resumed == 0 {
+                return Err(io::Error::other("could not resume the new process"));
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+mod imp {
+    use std::fs::File;
+    use std::io;
+
+    pub(super) unsafe fn take_stdin() -> io::Result<File> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "standard input cannot be moved on this platform",
+        ))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::io::{BufRead, Read, Write};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    /// Set in a re-run of this test binary that plays the daemon.
+    const CHILD_ENV: &str = "REIN_PROCESS_TREE_TEST_CHILD";
+
+    /// A shell that reports whether its stdin has anything to read.
+    const PROBE: &str = "if IFS= read -r line; then echo \"read:$line\"; else echo eof; fi";
+
+    /// Runs `test` (this module's test of that name) in a fresh copy of this
+    /// binary whose stdin is a pipe the parent keeps open and never writes
+    /// to until `send` — the desktop app's control channel. Returns its
+    /// stdout, or fails after `limit`.
+    fn run_as_daemon(test: &str, send: &[u8], limit: Duration) -> String {
+        let mut child = Command::new(std::env::current_exe().expect("test binary"))
+            .args([test, "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD_ENV, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("re-run the test binary");
+        let mut stdin = child.stdin.take().expect("stdin");
+        let mut stdout = std::io::BufReader::new(child.stdout.take().expect("stdout"));
+        let (lines, received) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            while stdout.read_line(&mut line).unwrap_or(0) > 0 {
+                let _ = lines.send(std::mem::take(&mut line));
+            }
+        });
+        let deadline = Instant::now() + limit;
+        let mut output = String::new();
+        let mut sent = false;
+        loop {
+            let wait = deadline.saturating_duration_since(Instant::now());
+            match received.recv_timeout(wait) {
+                Ok(line) => {
+                    // The probes ran; now the control line the reader waits for.
+                    if line.starts_with("probes-done") && !sent {
+                        stdin.write_all(send).expect("write the control line");
+                        stdin.flush().expect("flush");
+                        sent = true;
+                    }
+                    output.push_str(&line);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("the daemon stand-in hung; output so far:\n{output}");
+                }
+            }
+        }
+        drop(stdin);
+        let status = child.wait().expect("wait");
+        assert!(status.success(), "the stand-in failed:\n{output}");
+        output
+    }
+
+    /// The daemon side of
+    /// [`children_never_read_the_control_channel_and_its_reader_still_does`].
+    #[test]
+    fn daemon_stand_in_with_a_control_channel() {
+        if std::env::var_os(CHILD_ENV).is_none() {
+            return;
+        }
+        // Before stdin is taken: the git helper names an empty stdin itself.
+        let dir = tempfile::tempdir().expect("dir");
+        let fake = dir.path().join("git");
+        std::fs::write(&fake, format!("#!/bin/sh\n{PROBE}\n")).expect("fake git");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+        crate::worktrees::git::GIT_PROGRAM.with(|slot| *slot.borrow_mut() = Some(fake));
+        let answer = crate::worktrees::git::run_with_timeout(
+            dir.path(),
+            ["rev-parse", "--git-dir"],
+            Duration::from_secs(10),
+        );
+        crate::worktrees::git::GIT_PROGRAM.with(|slot| *slot.borrow_mut() = None);
+        println!("git-helper {}", answer.unwrap_or_else(|error| error));
+        // SAFETY: the test harness runs this one test on its own; the
+        // harness thread that started it is not spawning anything.
+        let control = unsafe { take_stdin() }.expect("take stdin");
+        // The desktop channel's reader: a blocking read, pending for as long
+        // as the probes run.
+        let (lines, received) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            let mut reader = std::io::BufReader::new(control);
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                let _ = lines.send(std::mem::take(&mut line));
+            }
+        });
+        // A default spawn, as every helper that does not name a stdin.
+        let inherited = Command::new("sh")
+            .args(["-c", PROBE])
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn")
+            .wait_with_output()
+            .expect("probe");
+        println!(
+            "inherited {}",
+            String::from_utf8_lossy(&inherited.stdout).trim()
+        );
+        let mut tree = ChildTree::spawn(
+            Command::new("sh")
+                .args(["-c", PROBE])
+                .stdout(Stdio::piped()),
+            Command::spawn,
+        )
+        .expect("spawn a tree");
+        let mut tree_out = String::new();
+        tree.child()
+            .stdout
+            .take()
+            .expect("stdout")
+            .read_to_string(&mut tree_out)
+            .expect("read");
+        tree.wait().expect("wait");
+        println!("tree {}", tree_out.trim());
+        println!("probes-done");
+        let line = received
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the control line reached the reader");
+        println!("control {}", line.trim());
+    }
+
+    #[test]
+    fn children_never_read_the_control_channel_and_its_reader_still_does() {
+        let output = run_as_daemon(
+            "process_tree::tests::daemon_stand_in_with_a_control_channel",
+            b"{\"type\":\"hello\"}\n",
+            Duration::from_secs(30),
+        );
+        assert!(output.contains("git-helper eof"), "{output}");
+        assert!(output.contains("inherited eof"), "{output}");
+        assert!(output.contains("tree eof"), "{output}");
+        assert!(output.contains("control {\"type\":\"hello\"}"), "{output}");
+    }
+
+    #[test]
+    fn closing_the_registry_ends_running_trees_and_refuses_new_ones() {
+        static REGISTRY: Registry = Registry::new();
+        let dir = tempfile::tempdir().expect("dir");
+        let marker = dir.path().join("grandchild.pid");
+        let script = format!(
+            "sleep 30 & echo $! > '{}'; wait",
+            marker.to_str().expect("utf-8 path")
+        );
+        let mut tree = ChildTree::spawn_in(
+            &REGISTRY,
+            Command::new("sh")
+                .args(["-c", &script])
+                .stdin(Stdio::null()),
+            Command::spawn,
+        )
+        .expect("spawn");
+        let grandchild = wait_for_pid(&marker);
+        assert_eq!(REGISTRY.close(), 1, "the running tree was ended");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while tree.try_wait().expect("try_wait").is_none() {
+            assert!(Instant::now() < deadline, "the child survived the close");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        wait_gone(grandchild);
+        let refused = ChildTree::spawn_in(
+            &REGISTRY,
+            Command::new("true").stdin(Stdio::null()),
+            Command::spawn,
+        );
+        assert!(refused.is_err(), "no tree starts after the close");
+        drop(tree);
+        assert!(REGISTRY.lock().live.is_empty());
+    }
+
+    #[test]
+    fn a_finished_tree_leaves_the_registry() {
+        static REGISTRY: Registry = Registry::new();
+        let mut tree = ChildTree::spawn_in(
+            &REGISTRY,
+            Command::new("true").stdin(Stdio::null()),
+            Command::spawn,
+        )
+        .expect("spawn");
+        assert_eq!(REGISTRY.lock().live.len(), 1);
+        tree.wait().expect("wait");
+        // Gone as soon as it is reaped, before the tree is dropped: a close
+        // now must not signal a group id that may already be reused.
+        assert!(REGISTRY.lock().live.is_empty());
+        assert_eq!(REGISTRY.close(), 0);
+        drop(tree);
+    }
+
+    /// The pid a test script wrote to `marker`.
+    fn wait_for_pid(marker: &std::path::Path) -> libc::pid_t {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(pid) = std::fs::read_to_string(marker)
+                .ok()
+                .and_then(|text| text.trim().parse::<libc::pid_t>().ok())
+            {
+                return pid;
+            }
+            assert!(Instant::now() < deadline, "the grandchild never started");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Waits until `pid` no longer exists.
+    fn wait_gone(pid: libc::pid_t) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        // SAFETY: signal 0 only checks that the pid exists.
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            assert!(Instant::now() < deadline, "the grandchild survived");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn a_killed_tree_takes_its_grandchildren_with_it() {
+        let dir = tempfile::tempdir().expect("dir");
+        let marker = dir.path().join("grandchild.pid");
+        // The child starts a grandchild that outlives it unless killed, as
+        // Git for Windows' launcher starts the real git.
+        let script = format!(
+            "sleep 30 & echo $! > '{}'; wait",
+            marker.to_str().expect("utf-8 path")
+        );
+        let mut tree = ChildTree::spawn(
+            Command::new("sh")
+                .args(["-c", &script])
+                .stdin(Stdio::null()),
+            Command::spawn,
+        )
+        .expect("spawn");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let grandchild = loop {
+            if let Some(pid) = std::fs::read_to_string(&marker)
+                .ok()
+                .and_then(|text| text.trim().parse::<libc::pid_t>().ok())
+            {
+                break pid;
+            }
+            assert!(Instant::now() < deadline, "the grandchild never started");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        tree.kill();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        // SAFETY: signal 0 only checks that the pid exists.
+        while unsafe { libc::kill(grandchild, 0) } == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the grandchild survived the kill"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}

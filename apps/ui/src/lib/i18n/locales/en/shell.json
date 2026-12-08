@@ -382,7 +382,8 @@
     "unavailable": "Secure storage is not available in this browser.",
     "requestFailed": "The IndexedDB request failed.",
     "writeFailed": "The IndexedDB write failed.",
-    "writeAborted": "The IndexedDB write was aborted."
+    "writeAborted": "The IndexedDB write was aborted.",
+    "readFailed": "This device's secure storage didn't answer. Try again in a moment."
   },
   "undo": {
     "settled_one": "Settled {{count, number}} thread",

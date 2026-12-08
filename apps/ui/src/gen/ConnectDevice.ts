@@ -70,4 +70,11 @@ account_trusted?: boolean,
  * the relay. Absent from older relays and on pairings, which do not
  * lapse this way.
  */
-link_expires_at?: string, };
+link_expires_at?: string, 
+/**
+ * The computer this client app runs on (ADR-100): set on a desktop app
+ * that approved its own computer's sign-in (ADR-096), so device lists
+ * show the app and that computer's daemon as one computer. It grants
+ * nothing. Absent from older relays and on every other device.
+ */
+host_machine_id?: string, };
