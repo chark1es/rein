@@ -889,6 +889,9 @@ impl DaemonBuilder {
             Arc::clone(&manager) as Arc<dyn crate::harness_versions::TurnBusy>,
         ));
 
+        let harness_commands = Arc::new(crate::harness_commands::HarnessCommandService::new(
+            Arc::clone(&catalog),
+        ));
         let harness_models = Arc::new(crate::harness_models::HarnessModelService::new(
             Arc::clone(&catalog),
             Some(Arc::clone(&proxy)),
@@ -945,6 +948,7 @@ impl DaemonBuilder {
             acp_agents,
             harness_versions,
             harness_models,
+            harness_commands,
             account_limits,
             host_updates,
             projects,
@@ -1026,6 +1030,7 @@ pub struct Daemon {
     meter: Arc<rein_meter::MeterHub>,
     harness_versions: Arc<crate::harness_versions::HarnessVersionService>,
     harness_models: Arc<crate::harness_models::HarnessModelService>,
+    harness_commands: Arc<crate::harness_commands::HarnessCommandService>,
     account_limits: Arc<crate::account_limits::AccountLimitService>,
     /// Updates of this machine asked for from another rein (ADR-095).
     host_updates: Arc<crate::host_update::HostUpdateService>,
@@ -1335,6 +1340,7 @@ impl Daemon {
             meter: Arc::clone(&self.meter),
             harness_versions: Arc::clone(&self.harness_versions),
             harness_models: Arc::clone(&self.harness_models),
+            harness_commands: Arc::clone(&self.harness_commands),
             account_limits: Arc::clone(&self.account_limits),
             host_updates: Arc::clone(&self.host_updates),
             acp_agents: Arc::clone(&self.acp_agents),

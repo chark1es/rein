@@ -9,6 +9,7 @@ import {
   phoneSheetGeometry,
   placePopover,
   rankCommands,
+  rankEntities,
   rankFilePaths,
   splitPath,
   stepSelection,
@@ -422,5 +423,48 @@ describe("menu helpers", () => {
 
   it("identifies a dismissed trigger by kind and start", () => {
     expect(triggerKey({ kind: "file", query: "src", start: 4, end: 7 })).toBe("file:4");
+  });
+});
+
+describe("the # pull request trigger", () => {
+  it("opens at the start of a word", () => {
+    expect(detectComposerTrigger("#", 1)).toEqual({ kind: "pr", query: "", start: 0, end: 1 });
+    expect(detectComposerTrigger("see #42", 7)).toEqual({
+      kind: "pr",
+      query: "42",
+      start: 4,
+      end: 7,
+    });
+    expect(detectComposerTrigger("fix (#1", 7)?.kind).toBe("pr");
+  });
+
+  it("leaves a # inside a word or a heading's second mark alone", () => {
+    expect(detectComposerTrigger("a#b", 3)).toBeNull();
+    expect(detectComposerTrigger("##", 2)).toBeNull();
+    expect(detectComposerTrigger("# Title", 7)).toBeNull();
+  });
+});
+
+describe("rankEntities", () => {
+  const items = [
+    { label: "Fix login redirect", keywords: "api claude_code" },
+    { label: "Billing retries", keywords: "billing codex" },
+    { label: "Login page copy", keywords: "web" },
+  ];
+  it("needs every word, preferring label matches at a word start", () => {
+    expect(rankEntities(items, "login", 5).map((item) => item.label)).toEqual([
+      "Login page copy",
+      "Fix login redirect",
+    ]);
+    expect(rankEntities(items, "login api", 5).map((item) => item.label)).toEqual([
+      "Fix login redirect",
+    ]);
+    expect(rankEntities(items, "lgn", 5)).toEqual([]);
+  });
+  it("keeps the given order with nothing typed, capped", () => {
+    expect(rankEntities(items, "  ", 2).map((item) => item.label)).toEqual([
+      "Fix login redirect",
+      "Billing retries",
+    ]);
   });
 });

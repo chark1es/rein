@@ -1290,6 +1290,13 @@ pub enum ResponseBody {
         #[serde(default)]
         models: Vec<String>,
     },
+    /// The commands and skills a harness offers, answering
+    /// [`crate::ClientRequest::ListHarnessCommands`], commands first and then
+    /// skills, each in the harness's own order.
+    HarnessCommands {
+        /// Every entry, without duplicates by invocation.
+        commands: Vec<crate::HarnessCommand>,
+    },
     /// A request with no payload completed successfully.
     Ack,
 }

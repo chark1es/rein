@@ -1,9 +1,11 @@
 // @vitest-environment jsdom
 
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { useRef, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-
+import { useComposerBox, useComposerEditor } from "@/components/thread/useComposerEditor";
 import type { ThreadSummary } from "@/gen";
+import type { ComposerReference } from "@/lib/composerReferences";
 import { getState, store } from "@/lib/store/appStore";
 
 const actions = vi.hoisted(() => ({
@@ -689,5 +691,94 @@ describe("Move up and Move down", () => {
     renderList();
     await openMenu("a2");
     expect(screen.queryByRole("menuitem", { name: "Move up" })).toBeNull();
+  });
+});
+
+/** A composer as the app builds one, holding its chips in state. */
+function DropComposer({ threadId, online }: { threadId: string | null; online: boolean }) {
+  const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const rootRef = useRef<HTMLFieldSetElement | null>(null);
+  const [references, setReferences] = useState<ComposerReference[]>([]);
+  const box = useComposerBox("");
+  const editor = useComposerEditor({
+    box,
+    onTextChange: () => undefined,
+    inputRef,
+    prompts: () => [],
+    menusEnabled: online,
+    isPhone: false,
+    listId: "drop-menu",
+    workspace: null,
+    commandTarget: null,
+    actions: [],
+    currentThreadId: threadId,
+    references,
+    onReferencesChange: setReferences,
+    attachments: { addFiles: () => undefined, addPastedText: () => false },
+    onSubmit: () => undefined,
+    dropRoot: rootRef,
+  });
+  return (
+    <fieldset ref={rootRef} data-testid="composer" {...editor.dropTargetProps}>
+      <textarea ref={inputRef} />
+      <output data-testid="chips">
+        {references.map((reference) => (reference.kind === "thread" ? reference.threadId : ""))}
+      </output>
+    </fieldset>
+  );
+}
+
+describe("dropping a sidebar thread on a composer (ADR-119)", () => {
+  /** The composer sits right of the sidebar: x ≥ 400 is over it. */
+  function renderWithComposer(threadId: string | null, online = true) {
+    renderList();
+    const extra = render(<DropComposer threadId={threadId} online={online} />);
+    const composer = extra.getByTestId("composer");
+    vi.spyOn(document, "elementFromPoint").mockImplementation((x: number) =>
+      x >= 400 ? composer : null,
+    );
+    return { composer, chips: () => extra.getByTestId("chips").textContent };
+  }
+
+  beforeEach(() => {
+    // jsdom has no hit testing; each test stubs it after rendering.
+    if (!document.elementFromPoint) {
+      Object.defineProperty(document, "elementFromPoint", {
+        configurable: true,
+        value: () => null,
+      });
+    }
+  });
+
+  it("outlines the composer while held over it, and the drop makes a chip there", () => {
+    const { composer, chips } = renderWithComposer("thr_here");
+    press(row("a2") as HTMLElement, 75);
+    moveTo(75, 450);
+    expect(composer.classList.contains("q-drop-ref")).toBe(true);
+    release(75, 450);
+    expect(composer.classList.contains("q-drop-ref")).toBe(false);
+    expect(chips()).toBe("a2");
+    // The list itself stays as it was.
+    expect(actions.dropThread).not.toHaveBeenCalled();
+  });
+
+  it("does not offer a thread to its own composer", () => {
+    const { composer, chips } = renderWithComposer("a2");
+    press(row("a2") as HTMLElement, 75);
+    moveTo(75, 450);
+    expect(composer.classList.contains("q-drop-ref")).toBe(false);
+    release(75, 450);
+    expect(chips()).toBe("");
+    expect(actions.dropThread).not.toHaveBeenCalled();
+  });
+
+  it("does not take a drop while offline, and shows no outline", () => {
+    const { composer, chips } = renderWithComposer("thr_here", false);
+    press(row("a2") as HTMLElement, 75);
+    moveTo(75, 450);
+    expect(composer.classList.contains("q-drop-ref")).toBe(false);
+    release(75, 450);
+    expect(chips()).toBe("");
+    expect(actions.dropThread).not.toHaveBeenCalled();
   });
 });

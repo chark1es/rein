@@ -10,6 +10,7 @@ const mock = vi.hoisted(() => {
     hosts: Record<string, HostSummary>;
     localHostId: string | null;
     threads: Record<string, unknown>;
+    logs: Record<string, unknown>;
     ui: {
       newThreadOpen: boolean;
       newThreadChooserOpen?: boolean;
@@ -22,6 +23,7 @@ const mock = vi.hoisted(() => {
     hosts: {},
     localHostId: null,
     threads: {},
+    logs: {},
     ui: { newThreadOpen: true, newThreadPreset: null, route: { kind: "thread" } },
   };
   const harness: {
@@ -59,6 +61,7 @@ const mock = vi.hoisted(() => {
     remove: () => undefined,
     retry: () => undefined,
     clear: () => undefined,
+    restore: (_attachments: unknown[]) => undefined,
     /** What Start captures and confirms; null when the check found a file gone. */
     prepareSubmit: async (): Promise<Submission | null> => submissionOf(attachments.attachments),
   };
@@ -74,6 +77,7 @@ const mock = vi.hoisted(() => {
     startError: { code: "conflict", message: "refused", hint: null } as Record<string, unknown>,
     closeNewThread: vi.fn(),
     openNewThread: vi.fn(),
+    pushToast: vi.fn(),
     request: vi.fn(async (_body: unknown): Promise<unknown> => undefined),
     /** Whether the daemon takes start ids (`thread_lifecycle` 5). */
     startIds: true,
@@ -99,6 +103,8 @@ vi.mock("@/features/projects/store", async (importOriginal) => ({
 
 vi.mock("@/lib/store/appStore", () => ({
   getClient: () => ({ request: mock.request }),
+  getState: () => mock.state,
+  pushToast: mock.pushToast,
   useApp: (selector: (state: unknown) => unknown) => selector(mock.state),
   startThread: async (input: Record<string, unknown>) => {
     const startId = typeof input.startId === "string" ? input.startId : null;
@@ -138,6 +144,24 @@ vi.mock("@/hooks/use-media-query", () => ({
   useIsPhone: () => mock.phone,
 }));
 
+// Dictation stands in as a button that adds spoken words after the box's text,
+// the way a finished transcript lands through the button's onChange.
+vi.mock("@/features/voice/DictationButton", () => ({
+  DictationButton: ({
+    target,
+    onChange,
+  }: {
+    target: { current: HTMLTextAreaElement | null };
+    onChange: (value: string) => void;
+  }) => (
+    <button
+      type="button"
+      aria-label="Test dictation"
+      onClick={() => onChange(`${target.current?.value ?? ""} spoken words`)}
+    />
+  ),
+}));
+
 vi.mock("@/features/attachments/use-attachments", () => ({
   // One tray stands in for all of them; it remembers which key it is showing.
   useAttachmentDrafts: (key: string) => {
@@ -157,6 +181,14 @@ vi.mock("@/features/attachments/use-attachments", () => ({
 import { newThreadTrayKey } from "@/features/attachments/persistence";
 import { applyCatalog, resetModelStoreForTests } from "@/features/models/modelStore";
 import { setDefaultPermissionMode } from "@/features/threads/settings";
+import { setMultilineEnter } from "@/lib/chatSettings";
+import { requestComposerPicker } from "@/lib/composerPickers";
+import {
+  readReferences,
+  referencesKey,
+  resetReferenceMemory,
+  writeReferences,
+} from "@/lib/composerReferences";
 import {
   DEFAULT_NEW_THREAD_WORKSPACE,
   flushDrafts,
@@ -164,6 +196,7 @@ import {
   writeNewThreadDraft,
 } from "@/lib/drafts";
 import { readPendingDraftStart, writePendingDraftStart } from "@/lib/pendingStarts";
+import { MAX_STASHES, pushStash, readStashes, stashKey } from "@/lib/promptStash";
 import { installPopupStubs } from "@/test/popups";
 import { NewThreadView } from "./NewThreadView";
 import { readHomeTarget } from "./prefs";
@@ -362,6 +395,9 @@ describe("NewThreadView drafts", () => {
     mock.state.hosts = {};
     mock.state.localHostId = null;
     mock.state.threads = {};
+    mock.state.logs = {};
+    mock.pushToast.mockReset();
+    setMultilineEnter(false);
     mock.state.ui.newThreadOpen = true;
     mock.state.ui.newThreadChooserOpen = false;
     mock.state.ui.route = { kind: "thread" };
@@ -2314,5 +2350,472 @@ describe("NewThreadView drafts", () => {
     await waitFor(() => expect(textarea().disabled).toBe(false));
     fireEvent.keyDown(window, { key: "Escape" });
     expect(mock.closeNewThread).toHaveBeenCalled();
+  });
+
+  describe("the same composer as a thread (ADR-119)", () => {
+    const ready = async () => {
+      mock.state.hosts = { host_a: host("host_a", "atlas") };
+      mock.state.localHostId = "host_a";
+      render(<NewThreadView />);
+      await waitFor(() => expect(textarea().disabled).toBe(false));
+    };
+
+    it("starts on Enter when Enter sends, and keeps Shift+Enter a newline", async () => {
+      mock.createThread.mockResolvedValue(true);
+      await ready();
+      fireEvent.change(textarea(), { target: { value: "build it" } });
+      fireEvent.keyDown(textarea(), { key: "Enter", shiftKey: true });
+      expect(mock.createThread).not.toHaveBeenCalled();
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+      await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+      expect(mock.createThread.mock.calls[0]?.[0]).toMatchObject({ prompt: "build it" });
+    });
+
+    it("starts only on Cmd/Ctrl+Enter when Enter makes a new line", async () => {
+      setMultilineEnter(true);
+      mock.createThread.mockResolvedValue(true);
+      await ready();
+      fireEvent.change(textarea(), { target: { value: "build it" } });
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+      await act(async () => undefined);
+      expect(mock.createThread).not.toHaveBeenCalled();
+      fireEvent.keyDown(textarea(), { key: "Enter", ctrlKey: true });
+      await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+    });
+
+    it("recalls the folder's earlier prompts with ArrowUp", async () => {
+      mock.state.threads = {
+        t1: {
+          thread_id: "t1",
+          host: "host_a",
+          workspace_path: DEFAULT_NEW_THREAD_WORKSPACE,
+          last_activity: "2026-12-01T00:00:00Z",
+        },
+      };
+      mock.state.logs = {
+        t1: {
+          turns: [{ items: [{ kind: "message", role: "user", text: "run the tests" }] }],
+          pending: [],
+        },
+      };
+      await ready();
+      fireEvent.keyDown(textarea(), { key: "ArrowUp" });
+      expect(textarea().value).toBe("run the tests");
+    });
+
+    const earlierPrompt = () => {
+      mock.state.threads = {
+        t1: {
+          thread_id: "t1",
+          host: "host_a",
+          workspace_path: DEFAULT_NEW_THREAD_WORKSPACE,
+          last_activity: "2026-12-01T00:00:00Z",
+        },
+      };
+      mock.state.logs = {
+        t1: {
+          turns: [{ items: [{ kind: "message", role: "user", text: "run the tests" }] }],
+          pending: [],
+        },
+      };
+    };
+
+    it("starts the recalled prompt from an empty draft", async () => {
+      earlierPrompt();
+      mock.createThread.mockResolvedValue(true);
+      await ready();
+      fireEvent.keyDown(textarea(), { key: "ArrowUp" });
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+      await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+      expect(mock.createThread.mock.calls[0]?.[0]).toMatchObject({ prompt: "run the tests" });
+    });
+
+    it("starts the recalled prompt and keeps the saved draft", async () => {
+      earlierPrompt();
+      mock.createThread.mockResolvedValue(true);
+      await ready();
+      fireEvent.change(textarea(), { target: { value: "half-written idea" } });
+      fireEvent.keyDown(textarea(), { key: "ArrowUp" });
+      expect(textarea().value).toBe("run the tests");
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+      await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+      expect(mock.createThread.mock.calls[0]?.[0]).toMatchObject({ prompt: "run the tests" });
+      await waitFor(() => expect(textarea().value).toBe("half-written idea"));
+      flushDrafts();
+      expect(readNewThreadDraft("host_a", DEFAULT_NEW_THREAD_WORKSPACE)).toBe("half-written idea");
+    });
+
+    it("starts in the background with Cmd/Ctrl+Alt+Enter and clears the draft for the next task", async () => {
+      let finish: (ok: boolean) => void = () => undefined;
+      mock.createThread.mockImplementation(
+        () =>
+          new Promise<boolean>((resolve) => {
+            finish = resolve;
+          }),
+      );
+      await ready();
+      fireEvent.change(textarea(), { target: { value: "first task" } });
+      fireEvent.keyDown(textarea(), { key: "Enter", code: "Enter", ctrlKey: true, altKey: true });
+      await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+      expect(mock.createThread.mock.calls[0]?.[0]).toMatchObject({
+        prompt: "first task",
+        background: true,
+        fromDraft: true,
+      });
+      // The draft is free at once: empty, Start not busy, still open.
+      expect(textarea().value).toBe("");
+      expect(screen.queryByRole("button", { name: "Starting…" })).toBeNull();
+      expect(mock.closeNewThread).not.toHaveBeenCalled();
+      // A background start is not saved with the slot, which stays free.
+      expect(readPendingDraftStart("host_a", DEFAULT_NEW_THREAD_WORKSPACE)).toBeNull();
+
+      fireEvent.change(textarea(), { target: { value: "second task" } });
+      await act(async () => finish(true));
+      expect(textarea().value).toBe("second task");
+      expect(mock.pushToast).toHaveBeenCalledWith(
+        expect.objectContaining({ variant: "info", title: expect.stringContaining("first task") }),
+      );
+    });
+
+    it("puts a refused background start back into an empty draft", async () => {
+      mock.createThread.mockResolvedValue(false);
+      await ready();
+      fireEvent.change(textarea(), { target: { value: "first task" } });
+      fireEvent.keyDown(textarea(), { key: "Enter", code: "Enter", ctrlKey: true, altKey: true });
+      await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(textarea().value).toBe("first task"));
+      expect(mock.pushToast).not.toHaveBeenCalled();
+    });
+
+    it("offers the local branch when a background start cannot reach the remote", async () => {
+      mock.createThread.mockResolvedValueOnce(false);
+      mock.startError = {
+        code: "origin_unavailable",
+        message: "could not reach the remote `origin`: offline",
+        hint: null,
+      };
+      await ready();
+      fireEvent.change(textarea(), { target: { value: "first task" } });
+      fireEvent.keyDown(textarea(), { key: "Enter", code: "Enter", ctrlKey: true, altKey: true });
+      await waitFor(() => expect(textarea().value).toBe("first task"));
+      const alert = await screen.findByRole("alert");
+      expect(alert.textContent).toContain("could not reach the remote `origin`: offline");
+
+      mock.createThread.mockResolvedValueOnce(true);
+      fireEvent.click(screen.getByRole("button", { name: "Start from local branch" }));
+      await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(2));
+      expect(mock.createThread.mock.calls[1]?.[0]).toMatchObject({
+        prompt: "first task",
+        startFromOrigin: false,
+      });
+    });
+
+    it("closes a recall opened while a refused background start comes back into the empty draft", async () => {
+      earlierPrompt();
+      let finish: (ok: boolean) => void = () => undefined;
+      mock.createThread.mockImplementation(
+        () =>
+          new Promise<boolean>((resolve) => {
+            finish = resolve;
+          }),
+      );
+      await ready();
+      fireEvent.change(textarea(), { target: { value: "first task" } });
+      fireEvent.keyDown(textarea(), { key: "Enter", code: "Enter", ctrlKey: true, altKey: true });
+      await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+      fireEvent.keyDown(textarea(), { key: "ArrowUp" });
+      expect(textarea().value).toBe("run the tests");
+
+      await act(async () => finish(false));
+      expect(textarea().value).toBe("first task");
+      // A retry starts the restored draft and clears it, so a second press
+      // cannot start the same thread again.
+      mock.createThread.mockResolvedValue(true);
+      fireEvent.keyDown(textarea(), { key: "Enter", code: "Enter", ctrlKey: true, altKey: true });
+      await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(2));
+      expect(mock.createThread.mock.calls[1]?.[0]).toMatchObject({ prompt: "first task" });
+      await waitFor(() => expect(textarea().value).toBe(""));
+    });
+
+    it("starts dictated words added during a recall and clears the draft", async () => {
+      earlierPrompt();
+      mock.createThread.mockResolvedValue(true);
+      await ready();
+      fireEvent.change(textarea(), { target: { value: "half-written idea" } });
+      fireEvent.keyDown(textarea(), { key: "ArrowUp" });
+      expect(textarea().value).toBe("run the tests");
+      // The words land in the recalled prompt: the box is the draft again.
+      fireEvent.click(screen.getByRole("button", { name: "Test dictation" }));
+      expect(textarea().value).toBe("run the tests spoken words");
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+      await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+      expect(mock.createThread.mock.calls[0]?.[0]).toMatchObject({
+        prompt: "run the tests spoken words",
+      });
+      // Nothing is offered again: the box and the slot's draft are empty.
+      await waitFor(() => expect(textarea().value).toBe(""));
+      flushDrafts();
+      expect(readNewThreadDraft("host_a", DEFAULT_NEW_THREAD_WORKSPACE)).toBe("");
+    });
+
+    it("stashes a refused background start when the draft already has new text", async () => {
+      let finish: (ok: boolean) => void = () => undefined;
+      mock.createThread.mockImplementation(
+        () =>
+          new Promise<boolean>((resolve) => {
+            finish = resolve;
+          }),
+      );
+      await ready();
+      fireEvent.change(textarea(), { target: { value: "first task" } });
+      fireEvent.keyDown(textarea(), { key: "Enter", code: "Enter", ctrlKey: true, altKey: true });
+      await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+      fireEvent.change(textarea(), { target: { value: "second task" } });
+      await act(async () => finish(false));
+      // The newer text stays; the refused prompt waits in the stash.
+      expect(textarea().value).toBe("second task");
+      expect(mock.pushToast).toHaveBeenCalledWith(
+        expect.objectContaining({ title: expect.stringContaining("first task") }),
+      );
+      expect(
+        readStashes(stashKey("new-thread", "host_a", DEFAULT_NEW_THREAD_WORKSPACE)).map(
+          (stash) => stash.text,
+        ),
+      ).toEqual(["first task"]);
+      fireEvent.change(textarea(), { target: { value: "" } });
+      fireEvent.keyDown(textarea(), { key: "s", code: "KeyS", ctrlKey: true });
+      expect(textarea().value).toBe("first task");
+    });
+
+    it("puts a refused background start's chips back once each", async () => {
+      resetReferenceMemory();
+      const key = referencesKey("new-thread", "host_a", DEFAULT_NEW_THREAD_WORKSPACE);
+      const chip = { kind: "thread" as const, threadId: "thr_a", host: "host_a", title: "Alpha" };
+      writeReferences(key, [chip]);
+      let finish: (ok: boolean) => void = () => undefined;
+      mock.createThread.mockImplementation(
+        () =>
+          new Promise<boolean>((resolve) => {
+            finish = resolve;
+          }),
+      );
+      await ready();
+      fireEvent.change(textarea(), { target: { value: "first task" } });
+      fireEvent.keyDown(textarea(), { key: "Enter", code: "Enter", ctrlKey: true, altKey: true });
+      await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(readReferences(key)).toEqual([]));
+      // The same thread is referenced again while the start runs.
+      act(() => writeReferences(key, [chip]));
+      await act(async () => finish(false));
+      await waitFor(() => expect(textarea().value).toBe("first task"));
+      expect(readReferences(key)).toEqual([chip]);
+    });
+
+    it("starts with the chips there when the file check ends, not the ones the press rendered", async () => {
+      resetReferenceMemory();
+      mock.createThread.mockResolvedValue(true);
+      const key = referencesKey("new-thread", "host_a", DEFAULT_NEW_THREAD_WORKSPACE);
+      const chip = (threadId: string, title: string) => ({
+        kind: "thread" as const,
+        threadId,
+        host: "host_a",
+        title,
+      });
+      writeReferences(key, [chip("thr_gone", "Removed meanwhile")]);
+      let answer: () => void = () => undefined;
+      const prepareSubmit = vi.fn(async () => {
+        await new Promise<void>((resolve) => {
+          answer = resolve;
+        });
+        return mock.submissionOf([]);
+      });
+      mock.attachments.prepareSubmit = prepareSubmit;
+      await ready();
+      fireEvent.change(textarea(), { target: { value: "look at these" } });
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+      await waitFor(() => expect(prepareSubmit).toHaveBeenCalledTimes(1));
+
+      // During the check one chip is removed and another is added.
+      act(() => writeReferences(key, [chip("thr_new", "Added meanwhile")]));
+      await act(async () => answer());
+
+      await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+      const prompt = String(mock.createThread.mock.calls[0]?.[0]?.prompt ?? "");
+      expect(prompt).toContain("Added meanwhile");
+      expect(prompt).not.toContain("Removed meanwhile");
+      await waitFor(() => expect(readReferences(key)).toEqual([]));
+    });
+
+    it("shows a refused recalled background start under the draft when the stash is full", async () => {
+      earlierPrompt();
+      const key = stashKey("new-thread", "host_a", DEFAULT_NEW_THREAD_WORKSPACE);
+      for (let index = 0; index < MAX_STASHES; index += 1) {
+        pushStash(key, { text: `kept ${index}`, attachments: [], references: [], at: index });
+      }
+      let finish: (ok: boolean) => void = () => undefined;
+      mock.createThread.mockImplementation(
+        () =>
+          new Promise<boolean>((resolve) => {
+            finish = resolve;
+          }),
+      );
+      await ready();
+      fireEvent.change(textarea(), { target: { value: "half-written idea" } });
+      fireEvent.keyDown(textarea(), { key: "ArrowUp" });
+      expect(textarea().value).toBe("run the tests");
+      fireEvent.keyDown(textarea(), { key: "Enter", code: "Enter", ctrlKey: true, altKey: true });
+      await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(textarea().value).toBe("half-written idea"));
+      await act(async () => finish(false));
+      // What the toast promises is what the box shows.
+      expect(textarea().value).toBe("half-written idea\n\nrun the tests");
+      flushDrafts();
+      expect(readNewThreadDraft("host_a", DEFAULT_NEW_THREAD_WORKSPACE)).toBe(
+        "half-written idea\n\nrun the tests",
+      );
+    });
+
+    it("closes a recall opened while a refused background start lands under a full stash", async () => {
+      earlierPrompt();
+      const key = stashKey("new-thread", "host_a", DEFAULT_NEW_THREAD_WORKSPACE);
+      for (let index = 0; index < MAX_STASHES; index += 1) {
+        pushStash(key, { text: `kept ${index}`, attachments: [], references: [], at: index });
+      }
+      let finish: (ok: boolean) => void = () => undefined;
+      mock.createThread.mockImplementation(
+        () =>
+          new Promise<boolean>((resolve) => {
+            finish = resolve;
+          }),
+      );
+      await ready();
+      fireEvent.change(textarea(), { target: { value: "first task" } });
+      fireEvent.keyDown(textarea(), { key: "Enter", code: "Enter", ctrlKey: true, altKey: true });
+      await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+      fireEvent.change(textarea(), { target: { value: "next idea" } });
+      fireEvent.keyDown(textarea(), { key: "ArrowUp" });
+      expect(textarea().value).toBe("run the tests");
+
+      await act(async () => finish(false));
+      expect(textarea().value).toBe("next idea\n\nfirst task");
+      // Typing now edits the merged draft, never a recall that replaces it.
+      fireEvent.change(textarea(), { target: { value: "next idea\n\nfirst task, again" } });
+      flushDrafts();
+      expect(readNewThreadDraft("host_a", DEFAULT_NEW_THREAD_WORKSPACE)).toBe(
+        "next idea\n\nfirst task, again",
+      );
+    });
+
+    it("attaches files dropped on the draft", async () => {
+      const before = mock.attachments.addFiles;
+      const added = vi.fn();
+      mock.attachments.addFiles = added;
+      try {
+        await ready();
+        const box = screen.getByRole("group", { name: "New thread message" });
+        const file = new File(["hello"], "notes.txt", { type: "text/plain" });
+        const dataTransfer = { types: ["Files"], files: [file], dropEffect: "none" };
+        fireEvent.dragEnter(box, { dataTransfer });
+        expect(screen.getByText("Drop files to attach")).toBeTruthy();
+        fireEvent.dragOver(box, { dataTransfer });
+        fireEvent.drop(box, { dataTransfer });
+        expect(added).toHaveBeenCalledWith([file]);
+        expect(screen.queryByText("Drop files to attach")).toBeNull();
+      } finally {
+        mock.attachments.addFiles = before;
+      }
+    });
+
+    it("stashes the draft with Cmd/Ctrl+S and brings it back", async () => {
+      await ready();
+      fireEvent.change(textarea(), { target: { value: "later" } });
+      fireEvent.keyDown(textarea(), { key: "s", code: "KeyS", ctrlKey: true });
+      expect(textarea().value).toBe("");
+      expect(screen.getByRole("button", { name: "Bring back the stashed prompt" })).toBeTruthy();
+      fireEvent.keyDown(textarea(), { key: "s", code: "KeyS", ctrlKey: true });
+      expect(textarea().value).toBe("later");
+    });
+
+    it("stashes a recalled prompt and keeps the saved draft", async () => {
+      earlierPrompt();
+      await ready();
+      fireEvent.change(textarea(), { target: { value: "half-written idea" } });
+      fireEvent.keyDown(textarea(), { key: "ArrowUp" });
+      expect(textarea().value).toBe("run the tests");
+      fireEvent.keyDown(textarea(), { key: "s", code: "KeyS", ctrlKey: true });
+      expect(textarea().value).toBe("half-written idea");
+      flushDrafts();
+      expect(readNewThreadDraft("host_a", DEFAULT_NEW_THREAD_WORKSPACE)).toBe("half-written idea");
+    });
+
+    it("stashes a recalled prompt alone and leaves the draft's files and chips", async () => {
+      earlierPrompt();
+      resetReferenceMemory();
+      const refsKey = referencesKey("new-thread", "host_a", DEFAULT_NEW_THREAD_WORKSPACE);
+      const chip = { kind: "thread" as const, threadId: "thr_a", host: "host_a", title: "Alpha" };
+      writeReferences(refsKey, [chip]);
+      const file = { id: "blob_draft", name: "draft.png", mime: "image/png", size: 4 };
+      const before = { files: mock.attachments.attachments, clear: mock.attachments.clear };
+      const clear = vi.fn();
+      mock.attachments.attachments = [file];
+      mock.attachments.clear = clear;
+      try {
+        await ready();
+        fireEvent.change(textarea(), { target: { value: "half-written idea" } });
+        fireEvent.keyDown(textarea(), { key: "ArrowUp" });
+        expect(textarea().value).toBe("run the tests");
+        fireEvent.keyDown(textarea(), { key: "s", code: "KeyS", ctrlKey: true });
+
+        expect(textarea().value).toBe("half-written idea");
+        expect(clear).not.toHaveBeenCalled();
+        expect(readReferences(refsKey)).toEqual([chip]);
+        const [stashed] = readStashes(
+          stashKey("new-thread", "host_a", DEFAULT_NEW_THREAD_WORKSPACE),
+        );
+        expect(stashed).toMatchObject({ text: "run the tests", attachments: [], references: [] });
+      } finally {
+        mock.attachments.attachments = before.files;
+        mock.attachments.clear = before.clear;
+      }
+    });
+
+    it("keeps a waiting stash when another prompt is stashed", async () => {
+      await ready();
+      const stash = () => fireEvent.keyDown(textarea(), { key: "s", code: "KeyS", ctrlKey: true });
+      fireEvent.change(textarea(), { target: { value: "first" } });
+      stash();
+      fireEvent.change(textarea(), { target: { value: "second" } });
+      stash();
+      expect(textarea().value).toBe("");
+      stash();
+      expect(textarea().value).toBe("second");
+      fireEvent.change(textarea(), { target: { value: "" } });
+      stash();
+      expect(textarea().value).toBe("first");
+    });
+
+    it("toggles Local and New worktree with the workspace mode chord on a git project", async () => {
+      mock.projects = [{ host: "host_a", path: DEFAULT_NEW_THREAD_WORKSPACE, git: true }];
+      await ready();
+      const where = screen.getByRole("radiogroup", { name: /Where/ });
+      const checked = () =>
+        within(where)
+          .getAllByRole("radio")
+          .find((radio) => radio.getAttribute("aria-checked") === "true")?.textContent;
+      expect(checked()).toBe("Local");
+      // What the shortcut dispatcher sends for Cmd/Ctrl+Shift+X.
+      let handled = false;
+      act(() => {
+        handled = requestComposerPicker("workspaceMode");
+      });
+      expect(handled).toBe(true);
+      expect(checked()).toBe("New worktree");
+    });
+
+    it("leaves the chord alone where there is nothing to switch", async () => {
+      await ready();
+      expect(requestComposerPicker("workspaceMode")).toBe(false);
+      expect(requestComposerPicker("branch")).toBe(false);
+    });
   });
 });

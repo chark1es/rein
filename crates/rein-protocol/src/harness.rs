@@ -223,3 +223,37 @@ pub struct HarnessModelCatalog {
     #[ts(type = "number")]
     pub revision: u64,
 }
+
+/// What kind of entry a harness command is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessCommandKind {
+    /// A slash command the harness runs (`/compact`, a custom command file).
+    Command,
+    /// A skill the harness can be asked to use.
+    Skill,
+}
+
+/// One command or skill a harness offers, for the composer's `/` menu.
+///
+/// Only what the harness itself reports (its own command list, an ACP
+/// agent's `available_commands`, or a skill or command file it reads) is
+/// listed; rein never adds a command a harness did not name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct HarnessCommand {
+    /// The name without its prefix (`compact`, `release-notes`).
+    pub name: String,
+    /// Whether it is a command or a skill.
+    pub kind: HarnessCommandKind,
+    /// What the composer inserts to run it: `/compact` for Claude Code,
+    /// `$release-notes` for a Codex skill.
+    pub invocation: String,
+    /// The harness's own description, when it gives one.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub description: Option<String>,
+    /// The arguments it takes, as the harness spells them (`<model>`).
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub argument_hint: Option<String>,
+}
