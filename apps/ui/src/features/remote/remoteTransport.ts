@@ -1,12 +1,19 @@
 import { RelayMintError, remoteSessionKey, SecureTransport } from "@/lib/client/secure";
 import type { TransportFactory } from "@/lib/client/types";
 
-import { onActiveRemoteChange, pathsFor, readActiveRemote } from "./active";
+import {
+  onActiveRemoteChange,
+  onRemoteDescriptorChange,
+  pathsFor,
+  readActiveRemote,
+  remoteDescriptor,
+} from "./active";
 import { mintRelayUrlFor } from "./session";
 import { machineAdmitted, machineAdmittedNow, noteMachineRefused } from "./switchGate";
 
 /**
- * Builds the secure transport for the machine selected in Settings → Hosts.
+ * Builds the secure transport for one machine on the account: the machine in
+ * use, or another one kept connected beside it (ADR-115).
  *
  * The direct/tailnet addresses come from `/v1/machines` and are read again on
  * every re-dial (`latestPaths`), so a refresh that learns a new address is
@@ -17,9 +24,16 @@ import { machineAdmitted, machineAdmittedNow, noteMachineRefused } from "./switc
  * device's last answer, and the relay URL is minted while the direct paths
  * are already dialing.
  */
-export function createRemoteTransportFactory(): TransportFactory {
+export function createRemoteTransportFactory(boundMachineId?: string): TransportFactory {
+  // A client is built for one machine (ADR-115). Without an id it is the
+  // machine in use when the first dial is made, and it stays that one: a
+  // computer brought to the front later has its own client, so this one
+  // never reads another machine's descriptor.
+  let machineId = boundMachineId ?? null;
   return (context) => {
-    const active = readActiveRemote();
+    machineId ??= readActiveRemote()?.machineId ?? null;
+    const bound = machineId;
+    const active = bound === null ? null : remoteDescriptor(bound);
     return new SecureTransport(context, {
       remote: active
         ? {
@@ -28,15 +42,21 @@ export function createRemoteTransportFactory(): TransportFactory {
             paths: pathsFor(active),
             sessionKey: remoteSessionKey(active.machineId),
             latestPaths: () => {
-              const current = readActiveRemote();
-              return current?.machineId === active.machineId ? pathsFor(current) : null;
+              const current = remoteDescriptor(active.machineId);
+              return current ? pathsFor(current) : null;
             },
             // A machine-list refresh that changes this machine's addresses
             // reaches the running session at once (`refreshActiveAddresses`).
-            watchPaths: (listener) =>
-              onActiveRemoteChange((current) => {
+            watchPaths: (listener) => {
+              const stopActive = onActiveRemoteChange((current) => {
                 if (current?.machineId === active.machineId) listener();
-              }),
+              });
+              const stopKnown = onRemoteDescriptorChange(active.machineId, () => listener());
+              return () => {
+                stopActive();
+                stopKnown();
+              };
+            },
           }
         : null,
       // A machine switched off for the account is never dialed, not even on
@@ -60,7 +80,7 @@ export function createRemoteTransportFactory(): TransportFactory {
           }
         : null,
       mintRelayUrl: async () => {
-        const current = readActiveRemote();
+        const current = bound === null ? null : remoteDescriptor(bound);
         if (!current?.relay) return null;
         let url: string | null;
         try {

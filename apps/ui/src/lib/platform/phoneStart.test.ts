@@ -15,6 +15,7 @@ function config(overrides: Partial<BootConfig> = {}): BootConfig {
     relay: null,
     connectUrl: null,
     remote: false,
+    localSecure: false,
     ...overrides,
   };
 }

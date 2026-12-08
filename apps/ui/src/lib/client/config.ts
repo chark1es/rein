@@ -28,6 +28,11 @@ export type BootConfig = {
   connectUrl: string | null;
   /** Whether a machine selected through connect is the active transport. */
   remote: boolean;
+  /**
+   * Whether this device's own way in (not a computer on the account) uses
+   * Noise: a direct pairing waiting or pinned, or `?secure=1` (ADR-115).
+   */
+  localSecure: boolean;
 };
 
 /**
@@ -52,6 +57,7 @@ export function readBootConfig(): BootConfig {
       relay: null,
       connectUrl: null,
       remote: false,
+      localSecure: false,
     };
   }
 
@@ -73,6 +79,7 @@ export function readBootConfig(): BootConfig {
       relay: null,
       connectUrl: null,
       remote: false,
+      localSecure: false,
     };
   }
   // The hosted web app (ADR-098) selects only a pairing in the store, which
@@ -86,6 +93,7 @@ export function readBootConfig(): BootConfig {
       (uri) => uri !== null && !hostedRefusesPairing(uri),
     ) ?? null;
   const active = readActiveRemote();
+  const localSecure = Boolean(pairing) || params.get("secure") === "1" || hasStoredSecurity();
   return {
     mock: MOCK_ALLOWED && params.get("mock") === "1",
     scenario: params.get("scenario") ?? "default",
@@ -100,12 +108,12 @@ export function readBootConfig(): BootConfig {
         : null,
     // A pairing link or a previously pinned daemon selects Noise. Plain
     // `?daemon=` stays on the loopback WebSocket for backwards compatibility.
-    secure:
-      Boolean(pairing) || params.get("secure") === "1" || hasStoredSecurity() || active !== null,
+    secure: localSecure || active !== null,
     pairing,
     relay: params.get("relay"),
     connectUrl: params.get("connect"),
     remote: active !== null,
+    localSecure,
   };
 }
 
@@ -203,17 +211,38 @@ export function createClientFromEnv(): ReinClient {
   }
 
   if (config.remote) {
-    return new ReinClient({
-      url: config.daemonUrl ?? DEFAULT_WS_URL,
-      token: null,
-      transportLabel: "encrypted",
-      transportFactory: createRemoteTransportFactory(),
-      requestTimeoutMs: 10_000,
-      reconnect: { baseMs: 400, maxMs: 8_000, jitter: 0.2, maxAttempts: 10 },
-    });
+    const machineId = readActiveRemote()?.machineId;
+    if (machineId) return createMachineClient(machineId);
   }
 
-  if (config.secure) {
+  return createLocalClient(config);
+}
+
+/**
+ * A client for one computer on the account (ADR-115), dialed directly, over
+ * Tailscale or through the relay. Its transport reads that machine's
+ * descriptor on every dial, whichever computer is in use.
+ */
+export function createMachineClient(machineId: string): ReinClient {
+  const config = readBootConfig();
+  return new ReinClient({
+    url: config.daemonUrl ?? DEFAULT_WS_URL,
+    token: null,
+    transportLabel: "encrypted",
+    transportFactory: createRemoteTransportFactory(machineId),
+    requestTimeoutMs: 10_000,
+    reconnect: { baseMs: 400, maxMs: 8_000, jitter: 0.2, maxAttempts: 10 },
+  });
+}
+
+/**
+ * The client for this device's own way in, whatever computer on the account
+ * is in use: the desktop's local daemon, a direct pairing, or a daemon URL
+ * and token (ADR-115). The desktop keeps it connected beside the account's
+ * other computers.
+ */
+export function createLocalClient(config: BootConfig = readBootConfig()): ReinClient {
+  if (config.localSecure) {
     return new ReinClient({
       url: config.daemonUrl ?? DEFAULT_WS_URL,
       token: null,

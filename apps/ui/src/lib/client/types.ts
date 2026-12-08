@@ -78,6 +78,12 @@ export type ReadyInfo = {
    * it and which cannot answer `continue_thread`.
    */
   continueAfterRestart?: boolean | null;
+  /**
+   * Whether the machine is usually on (ADR-115), from its `hello`: `false`
+   * for one that is often offline (a laptop that sleeps), `null` while the
+   * daemon has not measured two days yet or is older than the field.
+   */
+  alwaysOn?: boolean | null;
   serverVersion: string;
   /**
    * How another rein can update this daemon's machine, and whether this

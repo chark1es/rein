@@ -1,0 +1,264 @@
+/**
+ * Every computer this device keeps connected (ADR-115).
+ *
+ * The app holds one live connection per computer: on the desktop its own
+ * daemon and every enabled computer on the account, on the phone and the web
+ * every enabled computer on the account. One of them is in front: its threads,
+ * logs and hosts fill the app store's usual fields, so every screen that shows
+ * one thread keeps reading them as it always did. The others keep their own
+ * connection and their own copy of those fields (`MachineSlice`), which their
+ * events keep current. Bringing one to the front swaps the copies; nothing is
+ * dropped, no handshake is redone and nothing is read again.
+ *
+ * Thread ids are unique per daemon, not across them. The merged list names a
+ * thread of a computer that is not in front by a scoped id (`thread@@machine`)
+ * so two computers can never share a row, a selection or a pending action.
+ *
+ * This module is pure: types, keys and the merge. The store owns the clients.
+ */
+
+import type { HostSummary, ThreadSummary } from "@/gen";
+
+/** `local` for this device's own way in, `machine:<id>` for a computer on the account. */
+export type MachineKey = string;
+
+/** The desktop's own daemon, or the phone's direct pairing or daemon URL. */
+export const LOCAL_MACHINE: MachineKey = "local";
+
+export function machineKeyFor(machineId: string): MachineKey {
+  return `machine:${machineId}`;
+}
+
+/** The rein-connect machine id a key names, or null for this device's own way in. */
+export function machineIdOf(key: MachineKey | null): string | null {
+  return key?.startsWith("machine:") ? key.slice("machine:".length) : null;
+}
+
+/** What the app shows about one connected computer. */
+export type MachineInfo = {
+  key: MachineKey;
+  /** Connect's name for it; for `local`, the daemon's own host name once known. */
+  name: string;
+  kind: "local" | "account";
+  /** The rein-connect machine id, when it has one. */
+  machineId: string | null;
+  /**
+   * Whether it is usually on (its daemon's `hello`, remembered on this
+   * device): `false` for a computer that is often offline, `null` unknown.
+   */
+  alwaysOn: boolean | null;
+};
+
+// ---------------------------------------------------------------------------
+// Scoped thread ids
+// ---------------------------------------------------------------------------
+
+const SCOPE = "@@";
+
+/** A thread of a computer not in front, as the merged list names it. */
+export function scopedThreadId(machine: MachineKey, threadId: string): string {
+  return `${threadId}${SCOPE}${machine}`;
+}
+
+/**
+ * Splits a merged-list id. A plain id names a thread of the computer in front
+ * (`machine` null); a scoped one names its computer.
+ */
+export function splitThreadId(id: string): { machine: MachineKey | null; threadId: string } {
+  const at = id.indexOf(SCOPE);
+  if (at < 0) return { machine: null, threadId: id };
+  return { machine: id.slice(at + SCOPE.length), threadId: id.slice(0, at) };
+}
+
+/** A host of a computer not in front, as the merged list names it. */
+export function scopedHostId(machine: MachineKey, hostId: string): string {
+  return `${hostId}${SCOPE}${machine}`;
+}
+
+// ---------------------------------------------------------------------------
+// The merged list
+// ---------------------------------------------------------------------------
+
+/** One computer's threads and hosts, as the merge reads them. */
+export type MachineRows = {
+  key: MachineKey;
+  threads: Record<string, ThreadSummary>;
+  hosts: Record<string, HostSummary>;
+};
+
+/**
+ * Each summary's scoped copy, kept by identity: a summary that did not change
+ * keeps its copy, so the merged list keeps its rows' identity too and a row
+ * redraws only when its own thread changes (ADR-114).
+ */
+const scopedCopies = new Map<MachineKey, WeakMap<ThreadSummary, ThreadSummary>>();
+const scopedHosts = new Map<MachineKey, WeakMap<HostSummary, HostSummary>>();
+
+function scopedSummary(machine: MachineKey, summary: ThreadSummary): ThreadSummary {
+  let copies = scopedCopies.get(machine);
+  if (!copies) {
+    copies = new WeakMap();
+    scopedCopies.set(machine, copies);
+  }
+  const known = copies.get(summary);
+  if (known) return known;
+  const copy: ThreadSummary = {
+    ...summary,
+    thread_id: scopedThreadId(machine, summary.thread_id),
+    host: scopedHostId(machine, summary.host),
+    parent_thread_id:
+      summary.parent_thread_id === null
+        ? null
+        : scopedThreadId(machine, summary.parent_thread_id),
+  };
+  copies.set(summary, copy);
+  return copy;
+}
+
+function scopedHost(machine: MachineKey, host: HostSummary): HostSummary {
+  let copies = scopedHosts.get(machine);
+  if (!copies) {
+    copies = new WeakMap();
+    scopedHosts.set(machine, copies);
+  }
+  const known = copies.get(host);
+  if (known) return known;
+  const copy: HostSummary = { ...host, host_id: scopedHostId(machine, host.host_id) };
+  copies.set(host, copy);
+  return copy;
+}
+
+/**
+ * The computer in front's threads under their own ids, and every other
+ * computer's under scoped ids, in one map; their hosts likewise. With no
+ * other computer the input comes back as it is.
+ */
+export function mergeMachineRows(
+  front: { threads: Record<string, ThreadSummary>; hosts: Record<string, HostSummary> },
+  others: readonly MachineRows[],
+): { threads: Record<string, ThreadSummary>; hosts: Record<string, HostSummary> } {
+  if (others.length === 0) return front;
+  const threads: Record<string, ThreadSummary> = { ...front.threads };
+  const hosts: Record<string, HostSummary> = { ...front.hosts };
+  for (const other of others) {
+    for (const summary of Object.values(other.threads)) {
+      const copy = scopedSummary(other.key, summary);
+      threads[copy.thread_id] = copy;
+    }
+    for (const host of Object.values(other.hosts)) {
+      const copy = scopedHost(other.key, host);
+      hosts[copy.host_id] = copy;
+    }
+  }
+  return { threads, hosts };
+}
+
+/**
+ * The computer a merged-list row belongs to: its scope, or the one in front
+ * for a plain id.
+ */
+export function machineOfRow(id: string, front: MachineKey | null): MachineKey | null {
+  return splitThreadId(id).machine ?? front;
+}
+
+// ---------------------------------------------------------------------------
+// Often offline (T3's rule)
+// ---------------------------------------------------------------------------
+
+/** How a computer's state is shown. */
+export type MachinePresence = "online" | "connecting" | "asleep" | "offline";
+
+/**
+ * How to show one computer. One that is often offline (`alwaysOn: false`)
+ * and not answering while another computer is up is `asleep`: its normal
+ * state, shown quietly, never as a problem (T3's `isExpectedOffline`).
+ */
+export function machinePresence(
+  status: "connecting" | "online" | "offline",
+  alwaysOn: boolean | null,
+  anotherOnline: boolean,
+): MachinePresence {
+  if (status === "online") return "online";
+  if (alwaysOn === false && anotherOnline) return "asleep";
+  return status;
+}
+
+// ---------------------------------------------------------------------------
+// Remembered on this device
+// ---------------------------------------------------------------------------
+
+const ALWAYS_ON_KEY = "rein.machines.always-on";
+const LAST_NEW_THREAD_KEY = "rein.machines.new-thread";
+
+function storage(): Storage | null {
+  try {
+    return typeof window === "undefined" ? null : window.localStorage;
+  } catch {
+    return null;
+  }
+}
+
+function readRecord(key: string): Record<string, unknown> {
+  try {
+    const raw = storage()?.getItem(key);
+    const parsed: unknown = raw ? JSON.parse(raw) : {};
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+/** The last answer each computer gave about being usually on. */
+export function readAlwaysOn(): Record<MachineKey, boolean> {
+  const out: Record<MachineKey, boolean> = {};
+  for (const [key, value] of Object.entries(readRecord(ALWAYS_ON_KEY))) {
+    if (typeof value === "boolean") out[key] = value;
+  }
+  return out;
+}
+
+/** Remembers a computer's answer; `null` forgets it. */
+export function writeAlwaysOn(key: MachineKey, alwaysOn: boolean | null): void {
+  const record = readAlwaysOn();
+  if (alwaysOn === null) delete record[key];
+  else record[key] = alwaysOn;
+  try {
+    storage()?.setItem(ALWAYS_ON_KEY, JSON.stringify(record));
+  } catch {
+    // The answer is asked again at the next hello.
+  }
+}
+
+/** The computer the last new thread was started on, on this device. */
+export function readLastNewThreadMachine(): MachineKey | null {
+  try {
+    return storage()?.getItem(LAST_NEW_THREAD_KEY) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function writeLastNewThreadMachine(key: MachineKey): void {
+  try {
+    storage()?.setItem(LAST_NEW_THREAD_KEY, key);
+  } catch {
+    // The picker falls back on this computer.
+  }
+}
+
+/**
+ * The computer a new thread starts on: the one the last thread was started
+ * on while it is still connected, else this device's own daemon, else the
+ * one in front.
+ */
+export function defaultNewThreadMachine(
+  connected: readonly MachineKey[],
+  front: MachineKey | null,
+  last: MachineKey | null = readLastNewThreadMachine(),
+): MachineKey | null {
+  if (last !== null && connected.includes(last)) return last;
+  if (connected.includes(LOCAL_MACHINE)) return LOCAL_MACHINE;
+  return front ?? connected[0] ?? null;
+}

@@ -27,7 +27,13 @@ const fake = vi.hoisted(() => {
   });
   const seeds: Array<Promise<unknown>> = [];
   const cursor = { journalId: "jrn_a" as string | null, seq: 0 };
-  const config = { remote: true, secure: false, mock: false, pairing: null as string | null };
+  const config = {
+    remote: true,
+    secure: false,
+    localSecure: false,
+    mock: false,
+    pairing: null as string | null,
+  };
   const active: { current: { machineId: string } | null } = { current: { machineId: "m_1" } };
   const pinned: { current: string | null } = { current: null };
   const client = {
@@ -207,6 +213,7 @@ beforeEach(() => {
   fake.cursor.seq = 0;
   fake.config.remote = true;
   fake.config.secure = false;
+  fake.config.localSecure = false;
   fake.config.pairing = null;
   fake.active.current = { machineId: "m_1" };
   fake.pinned.current = null;
@@ -278,6 +285,7 @@ describe("boot from saved threads", () => {
   it("binds a direct pairing's saved threads to its pinned daemon key", async () => {
     fake.config.remote = false;
     fake.config.secure = true;
+    fake.config.localSecure = true;
     fake.active.current = null;
     fake.pinned.current = "key_a";
     const shown = await boot(await savedCache("paired:key_a"));
@@ -655,6 +663,7 @@ describe("identity edges (round 2)", () => {
   it("trusts no pin while a pairing link is being used", async () => {
     fake.config.remote = false;
     fake.config.secure = true;
+    fake.config.localSecure = true;
     fake.config.pairing = "rein://pair?new";
     fake.active.current = null;
     fake.pinned.current = "key_a";
@@ -667,6 +676,7 @@ describe("identity edges (round 2)", () => {
     vi.useFakeTimers();
     fake.config.remote = false;
     fake.config.secure = true;
+    fake.config.localSecure = true;
     fake.active.current = null;
     // Boot: the pairing is still pending, so there is no trusted pin yet.
     fake.pinned.current = null;
