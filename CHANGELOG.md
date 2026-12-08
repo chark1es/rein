@@ -5,6 +5,19 @@ All notable changes to rein are recorded here. The format follows
 
 ## Unreleased
 
+### Added
+
+- **Running threads survive updates, crashes and reboots.** A turn rein cut short by a restart now
+  continues on its own once rein is back, in the same conversation, where the agent can resume it
+  (Claude Code, Codex, OpenCode, Antigravity, and ACP agents that can load a session). The others,
+  and threads that were waiting on you, show **Continue** above the composer; for an agent that
+  cannot resume, Continue sends it the thread so far. It continues exactly once whoever asks, a
+  message queued behind the turn runs after it, and a turn that keeps getting cut short stops
+  continuing on its own after three restarts. Turn it off for the machine under Settings → Threads
+  → Restarts, or for one thread from its menu (**Continue after restarts**). Updating another
+  machine no longer asks you to stop its running turns, and **Restart to update** says they pause
+  and continue (ADR-117).
+
 ### Changed
 
 - **The docs are current and have an index.** [docs/README.md](docs/README.md) lists every guide by

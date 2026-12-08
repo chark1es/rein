@@ -6979,3 +6979,74 @@ Rejected: closing the old socket at 150 ms and re-dialing it (a slow but live so
 thrown away); a second `SecureTransport` beside the first (two sessions for one device, and
 `ReinClient` would have to choose); arming the race on every focus event (a window switch on a
 desktop is not a resume, and costs a socket each time).
+
+## ADR-117: Turns a restart cuts short continue afterwards
+
+**Status:** Accepted
+
+**The problem.** A daemon that stopped under a running turn (an update, a quit, a reboot) settled
+it as interrupted, and one that crashed left it for the next start to mark with "the daemon
+restarted while this turn was running". The work stayed stopped until the person noticed and sent
+something. Remote updates (ADR-095) therefore asked the person to agree to stop running turns, and
+the desktop's **Restart to update** warned that turns would stop. T3 Code's **Continue threads
+after restarts** (on by default) resumes such turns on its own.
+
+**The mark.** The thread row keeps a `RestartRecord` (`restart_json`): the turn a restart cut short
+(`interrupted`: turn, time, `stopped` or `crashed`, a chain count, and whether an approval or a
+question was waiting), the newest continuation rein started (`continued`), and the thread's own
+opt-out. A graceful stop writes the mark with the turn's interrupted settlement, in the same
+append; the harness is then stopped the way a quit stops it (each adapter's CLI saves its
+conversation on SIGTERM). A crash leaves the turn open, and restore writes the mark with the
+interruption it already recorded. A usage-limit pause that parks its turn is left exactly as it
+was (it never gets a mark; its schedule delivers the parked prompt), and a subagent's child is
+never marked: its parent hears that it stopped and decides.
+
+**Continuing it.** Once the daemon is assembled it continues every marked thread it may, once.
+The continuation is a message rein sends on the owner's behalf (T3's wording: continue where you
+left off, and check whether the last action took effect before repeating anything that changes
+state), started like any send, with three differences:
+
+- It names the turn it continues (`SendWork::restart_of`). Under the record lock, in the append
+  that starts it, the record must still name that turn and be idle; otherwise it is refused, never
+  queued. Every new turn clears the mark in its own append, so a message the person sends first,
+  a promoted queue row, or a second continuation can never be followed by a stale one.
+- It goes ahead of a queue the restart left: that queue was waiting for the turn it continues, so
+  the queued messages run after it, in order, through the ordinary settlement promotion.
+- It is sent under the client message id `restart-continue-<turn>` (ADR-093), so its receipt is
+  committed with it. The person's **Continue** (`ContinueThread {thread_id, turn_id}`), a resend of
+  it, or the automatic pass all answer with that one continuation.
+
+A crash after the continuation was recorded but before a harness took it leaves the continuation
+open; the next start marks it, one restart further along (`continued.chain + 1`), and continues it.
+Its undelivered claim is dropped by the existing claim recovery, so the text is not sent twice.
+
+rein continues a thread on its own only when the machine setting is on (`ThreadLifecycleSettings::
+continue_after_restart`, default on), the thread has not opted out, nothing was waiting on the
+person, fewer than four restarts in a row cut the same work short (T3 stops after three), no usage
+limit holds it, it is not snoozed or settled, and its harness resumes its own conversation: a
+stored provider session, and a harness that resumes one (Claude Code `--resume`, Codex
+`thread/resume`, OpenCode, Antigravity; an ACP agent only when it advertised `session/load` or
+`session/resume`, as its sessions or its probe reported; unknown counts as no). Otherwise the
+thread shows **Continue**. For a harness that cannot resume, Continue also sets `handoff_pending`,
+so the fresh session gets the thread's history with the continuation, as after a harness switch.
+
+**Clients.** `ThreadSummary` carries `restart_interrupted` (turn, time, `native_resume`) and
+`continue_after_restart`; `hello.continue_after_restart` is the machine setting, absent from an
+older daemon. The thread shows a slim strip above the composer with **Continue**; the thread menu
+has **Continue after restarts**; Settings → Threads → Restarts has the machine switch. A remote
+update no longer refuses with `active_turns` when the machine continues turns, and both update
+questions say the running turns pause and continue instead of stop.
+
+Tests: for Claude Code, Codex and a resuming ACP agent, a stop mid-turn continues exactly once in
+the same provider session, and neither a second pass, the person's Continue, nor another restart
+sends it again; a crash mid-turn continues once; a crash after the continuation was recorded sends
+only the new continuation, once, at chain 2; an agent that cannot resume waits and its Continue
+carries the history; a message queued behind the cut-short turn runs after the continuation; the
+setting and the opt-out leave it to the person, and a message the person sends clears it; three
+restarts in a row stop the automatic continuation. Taking out the queue bypass or the mark's
+clearing fails six of them.
+
+Rejected: interrupting each harness over its protocol before stopping it (the pump would settle
+the turn and promote the queue while the daemon shuts down; SIGTERM already lets each CLI save its
+conversation); sending the original prompt again (it repeats work the turn already did); a lifecycle
+event for the opt-out (an older daemon could not read the log back).

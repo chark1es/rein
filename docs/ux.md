@@ -414,6 +414,27 @@ the per-machine policy is Settings → Auto-resume.
 - **App-closed resume works.** The daemon resumes even if every client is closed; on return the thread is Working or Active with a timeline entry (“Resumed automatically at 14:32”).
 - **One retry after a reset.** If the automatic resume fails (credential expired, model removed), rein retries once, then returns to Active with the actual reason and a `Retry` action. It never leaves a thread “Working” forever with no timer.
 
+### (c) Continue after a restart (ADR-117)
+
+**Goal:** an update, a crash or a reboot pauses work instead of ending it, like T3 Code's
+**Continue threads after restarts**.
+
+**Rules**
+
+- **On by default, per machine and per thread.** Settings → Threads → Restarts holds the switch; a
+  thread opts out from its menu (**Continue after restarts**).
+- **It continues on its own only when that is safe:** the agent resumes its own conversation, nothing
+  waited on the person, no usage limit holds the thread, it is not snoozed or settled, and fewer than
+  four restarts in a row cut the same work short. The continuation is a short message from rein in
+  the transcript, never a repeat of the person's prompt.
+- **Otherwise it waits for Continue.** A strip above the composer says rein restarted while the turn
+  ran, with **Continue**. For an agent that cannot resume, it says Continue sends the thread so far.
+- **Once.** Whoever continues first (rein, any device) wins; every other ask answers with that
+  continuation. A message the person sends instead clears it.
+- **Queued messages wait for the continuation,** then run in order.
+- **Updates say turns pause.** Remote updates and **Restart to update** say the running turns pause
+  and continue, instead of asking to stop them, when the machine continues them.
+
 ---
 
 ## 6. Settings that shape the frame
