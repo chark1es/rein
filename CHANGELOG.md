@@ -9,9 +9,10 @@ All notable changes to rein are recorded here. The format follows
 
 - **The new thread's box is the full composer.** `↵` starts the thread (or `⌘↵`, if Enter makes a
   new line in Settings → Chat), `@`, `/` and `#` work, `↑` recalls prompts from threads in the same
-  folder, and pasted files attach. **Start in background** (`⌘⌥↵` / `Ctrl+Alt+Enter`) starts the
-  thread without leaving the draft, which empties for the next task and keeps the project, host,
-  harness, workspace mode and branch.
+  folder, and pasted or dropped files attach. **Start in background** (`⌘⌥↵` / `Ctrl+Alt+Enter`)
+  starts the thread without leaving the draft, which empties for the next task and keeps the
+  project, host, harness, workspace mode and branch. A start the computer refuses comes back into
+  the draft, or onto its stash if you already typed the next task.
 - **Your harness's commands and skills in the `/` menu.** Claude Code's own commands (`/compact`,
   `/context`…), its custom commands and skills, Codex skills (`$name`) and an ACP agent's
   advertised commands are listed with their descriptions, filtered as you type, beside rein's own
@@ -22,7 +23,8 @@ All notable changes to rein are recorded here. The format follows
   the sidebar onto the composer does the same. Chips stay with the draft and are sent as plain
   lines the agent can read.
 - **Prompt stash.** `⌘S` / `Ctrl+S` puts the draft (text, files and chips) aside; press it again in
-  an empty composer to bring it back.
+  an empty composer to bring back the newest. Each draft keeps up to 20, so a second stash never
+  replaces the first.
 - **Picker shortcuts.** Model `⌘⌥M`, reasoning effort `⌘⇧E`, and for a new thread branch `⌘⇧G`,
   local or new worktree `⌘⇧X` and host `⌘⌥⇧H`. All can be changed in Settings → Shortcuts.
 

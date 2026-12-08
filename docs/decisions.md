@@ -6725,10 +6725,16 @@ useful. Projects and models are inserted as text (a folder mention, a model id).
 does not open it and does not close the draft, which empties at once and keeps its project, host,
 harness, workspace mode and branch. The start keeps its client start id (ADR-062); it is not saved
 as the slot's pending start, so the slot is free for the next draft. A refusal is a toast and puts
-the text, files and chips back if nothing new was typed.
+the text, files and chips back if nothing new was typed; otherwise they go onto that slot's stash
+(under its text if the stash is full), so a refused prompt is never dropped. The chord does nothing
+in a thread's composer. Starting a recalled prompt (Start or the background chord) sends the text
+on screen and leaves the slot's stored draft alone, as a thread's composer does.
 
 **Prompt stash.** `⌘S` stashes text, committed files (by upload, so nothing uploads again) and
-chips per draft in local storage; `⌘S` in an empty composer restores them.
+chips per draft in local storage; `⌘S` in an empty composer restores the newest. Each draft keeps a
+list of up to 20 (T3 keeps 100 across all drafts): a second stash never replaces the first, and a
+full list refuses with a notice rather than dropping the oldest. Push and restore read storage at
+the moment they run, so another tab's stash is not overwritten.
 
 **Picker chords.** T3's `⌘⇧M/E/G/X/H` where free: effort `⌘⇧E`, branch `⌘⇧G` (web `⌘⌥⇧G`, Find
 Previous), workspace mode `⌘⇧X`; model `⌘⌥M` (`⌘⇧M` is Tools) and host `⌘⌥⇧H` (`⌘⇧H` is the inbox,

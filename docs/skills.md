@@ -60,9 +60,9 @@ The composer's `/` menu lists skills for two harnesses, next to their own comman
 - **Codex**: skills from its user folder above and the project's `.agents/skills`, inserted as
   `$name`.
 
-OpenCode and Antigravity list none in the menu, though they still load the skills rein installs
-for them. An ACP agent lists only what its session advertises, which may include skills if the
-agent chooses to. A skill rein installs shows up in the menu once its managed copy is in place,
+OpenCode and Antigravity list none of these skills in the menu, though they still load the
+skills rein installs for them. Antigravity, like any ACP agent, shows only the commands its session
+advertises; OpenCode shows none. A skill rein installs shows up in the menu once its managed copy is in place,
 like any other.
 
 ## Installing and ownership
