@@ -200,6 +200,17 @@
     "openPreview": "プレビューを開く",
     "openPreviewOf": "{{name}} のプレビューを開く",
     "agentChanges": "エージェントの変更",
-    "inThisTurn_other": "このターンの {{count, number}} 件のファイル"
+    "inThisTurn_other": "このターンの {{count, number}} 件のファイル",
+    "fileActions": "{{name}} の操作",
+    "copyPath": "パスをコピー",
+    "copyRelativePath": "相対パスをコピー",
+    "download": "ダウンロード",
+    "pathCopied": "パスをコピーしました",
+    "copyFailed": "クリップボードへのコピーが拒否されました。",
+    "downloadTooLarge": "{{name}} は大きすぎるため、ここではダウンロードできません。",
+    "downloadFailed": "{{name}} をダウンロードできませんでした。",
+    "markdownLoading": "ファイルを読み込み中",
+    "markdownTooLarge": "このファイルは大きすぎるためプレビューできません。",
+    "markdownFailed": "ファイルを読み込めませんでした。"
   }
 }

@@ -3,7 +3,7 @@
  * finds "Configuración". Other scripts keep their marks: Japanese voiced
  * kana (が) must not match their plain form (か).
  */
-function fold(text: string): string {
+export function fold(text: string): string {
   return text
     .toLowerCase()
     .normalize("NFD")

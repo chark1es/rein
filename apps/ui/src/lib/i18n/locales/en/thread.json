@@ -245,7 +245,9 @@
     "subagents": "Subagents",
     "needsYou": "needs you",
     "close": "Close panel",
-    "resize": "Resize panel"
+    "resize": "Resize panel",
+    "maximize": "Maximize panel",
+    "restore": "Restore panel"
   },
   "changes": {
     "compare": "Compare",
@@ -436,5 +438,19 @@
     "wakeup": "wakes {{time}}",
     "more": "{{what}} +{{count, number}}",
     "title": "Waiting on {{what}}"
+  },
+  "message": {
+    "copy": "Copy message",
+    "copied": "Copied",
+    "quote": "Quote in composer"
+  },
+  "find": {
+    "label": "Find in thread",
+    "placeholder": "Find in thread",
+    "count": "{{current}} of {{total}}",
+    "none": "No matches",
+    "previous": "Previous match",
+    "next": "Next match",
+    "close": "Close find"
   }
 }
