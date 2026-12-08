@@ -10,11 +10,23 @@ import {
 import type * as React from "react";
 
 import { modalSurfaceClassName, SheetGrabber } from "@/components/ui/dialog";
-import { skipReducedSheetMotion } from "@/lib/sheet-motion";
+import { useOpenAfterMount } from "@/hooks/use-open-after-mount";
+import { sheetSurfaceRef } from "@/lib/sheet-motion";
 import { cn } from "@/lib/utils";
 
-/** A bottom sheet for phone-only surfaces. Dialogs become sheets on their own. */
-const Sheet = DrawerPrimitive;
+/**
+ * A bottom sheet for phone-only surfaces. Dialogs become sheets on their own.
+ * One that mounts open (`<Sheet defaultOpen>`) still rises in.
+ */
+function Sheet({
+  open,
+  defaultOpen,
+  onOpenChange,
+  ...props
+}: React.ComponentProps<typeof DrawerPrimitive>) {
+  const openProps = useOpenAfterMount({ open, defaultOpen, onOpenChange });
+  return <DrawerPrimitive {...props} {...openProps} />;
+}
 const SheetTrigger = DrawerTriggerPrimitive;
 const SheetClose = DrawerClosePrimitive;
 
@@ -28,7 +40,7 @@ function SheetContent({ className, size = "auto", children, ...props }: SheetCon
     <>
       <DrawerBackdropPrimitive className="fixed inset-0 bg-scrim" />
       <DrawerContentPrimitive
-        ref={skipReducedSheetMotion}
+        ref={sheetSurfaceRef}
         data-size={size}
         className={cn(
           modalSurfaceClassName,

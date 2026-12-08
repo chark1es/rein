@@ -417,10 +417,12 @@ function safeAreaStyle(): void {
 
   const style = document.createElement("style");
   style.dataset.rein = "mobile-safe-area";
-  // The page behind the app follows the system light/dark preference because
-  // the Android status bar icons follow it too (MainActivity enables
-  // edge-to-edge with the platform default styles), so the clock never
-  // disappears into the background before the theme applies.
+  // The page behind the app follows the system light/dark preference, as the
+  // Android status bar icons do (MainActivity enables edge-to-edge with the
+  // platform default styles), until a theme is on the document. Then it
+  // takes the app's theme: theme-boot.js sets it before the first paint, so
+  // a light app over a dark system (or the reverse) never shows the other
+  // colour around the app or behind an overscroll while it starts.
   // i18n-ignore-next-line: the CSS of a <style> element, not words
   style.textContent = `
     :root {
@@ -435,6 +437,14 @@ function safeAreaStyle(): void {
       :root {
         --rein-page-bg: oklch(0.995 0.0015 260);
       }
+    }
+    :root.dark {
+      --rein-page-bg: oklch(0.19 0.004 260);
+      color-scheme: dark;
+    }
+    :root.light {
+      --rein-page-bg: oklch(0.995 0.0015 260);
+      color-scheme: light;
     }
     html, body { background: var(--rein-page-bg); }
     html { -webkit-text-size-adjust: 100%; }
