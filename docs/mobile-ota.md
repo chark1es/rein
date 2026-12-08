@@ -1,0 +1,188 @@
+# Phone interface updates (over the air)
+
+The Android and iOS apps can update their **interface** without a new store
+build, the way Expo apps get updates. The phone downloads a signed build of the
+web interface (`apps/ui/dist`) in the background and runs it from the next
+time the app starts. Decision record: [ADR-120](decisions.md#adr-120-the-phone-updates-its-interface-over-the-air-from-signed-bundles).
+
+The desktop app has its own full updater ([release.md §3](release.md#3-update-signing-tauri-updater)),
+and the hosted web app updates when the relay serves a new build, so neither
+uses this.
+
+## What can and cannot ship this way
+
+| Ships over the air | Needs a store build |
+| --- | --- |
+| Anything in `apps/ui`: screens, copy, translations, styles, client logic, protocol handling the daemon already supports | Rust in `apps/mobile/src-tauri` (commands, the OTA code itself) |
+| | Tauri plugins and their versions (`apps/mobile/package.json`, `Cargo.lock`) |
+| | `apps/mobile/native/**`: the Android overlay, Swift packages, the notification extension |
+| | Capabilities, `tauri.conf.json`, `Info.plist`, permissions, icons |
+
+An interface update must keep calling only the native commands the installed
+build has. The fingerprint below enforces that.
+
+## The fingerprint (Expo's runtimeVersion)
+
+`scripts/ota-fingerprint.mjs` prints a SHA-256 over everything native the
+interface talks to:
+
+- every tracked file under `apps/mobile/src-tauri` except `icons/`;
+- every tracked file under `apps/mobile/native`;
+- `apps/mobile/package.json`;
+- `scripts/mobile-android.sh` and `scripts/mobile-ios-notifications.sh`, which
+  shape the generated native projects.
+
+Only tracked files count, so `gen/`, `target/` and other generated files never
+do. The app version in `tauri.conf.json`, `Cargo.toml`, `Cargo.lock` and
+`package.json` is left out: a release bumps it without changing anything
+native, and a phone that has not taken a store update yet keeps getting
+interface updates.
+
+The release jobs compile the fingerprint into the store builds
+(`REIN_OTA_RUNTIME`), with the built-in bundle's id (`REIN_OTA_EMBEDDED_ID`) and
+the updater public key (`REIN_UPDATER_PUBKEY`). **A build without all three
+never checks and always runs its built-in interface**: local, emulator and dry
+run builds are like that. A phone only takes a bundle whose fingerprint equals
+its own. Changing any native file gives a new fingerprint, so phones on older
+store builds keep their interface until they install the new build.
+
+CI checks that the script runs and gives the same value twice.
+
+## Where bundles live
+
+Each fingerprint has one rolling GitHub pre-release, tagged `ota-` plus the
+fingerprint's first 16 hex digits (64 bits). It holds three files, replaced on
+every publish:
+
+- `bundle.tar.gz`: the interface, packed reproducibly;
+- `manifest.json`: schema, `id`, `createdAt`, `fingerprint`, `uiVersion`,
+  `archiveSha256`, `archiveSize`, `commit` and optional `notes`;
+- `manifest.json.sig`: a minisign signature over the exact manifest bytes,
+  made with the same key that signs the desktop updater and `SHA256SUMS`.
+
+The phone reads
+`https://github.com/chark1es/rein/releases/download/ota-<fp16>/manifest.json`.
+The base URL is one constant in `apps/mobile/src-tauri/src/ota/runtime.rs`; a
+test build can override it with `REIN_OTA_BASE_URL`.
+
+A bundle's `id` is `<createdAt>-<commit first 12>`, where `createdAt` is the
+source commit's time. Bundles order by it. A bundle built from the same commit
+as a store build has the same id as that build's interface, so the phone does
+not download its own interface again.
+
+These releases are never drafts and never `latest`, and the publish script
+checks that after every upload. The desktop updater endpoint
+(`releases/latest/download/latest.json`), `reind update`
+(`releases/latest`, or `releases/tags/v<version>`) and the website's download
+links all follow the latest release or a `v` tag, which GitHub never resolves
+to a pre-release, so none of them can pick an `ota-*` release.
+
+## What the phone does
+
+1. **Check.** At launch and when the app comes back to the foreground, at most
+   once an hour, and whenever **Settings → About → Check for updates** is
+   tapped. The work runs on a background thread.
+2. **Verify.** The signature is checked over the manifest bytes before any
+   field is read, then the fingerprint, then that the bundle is newer than the
+   built-in, active and staged ones and has not been blocked. The archive is
+   capped at 50 MB and hashed while it streams; a wrong size or SHA-256 stops it.
+3. **Unpack.** Only plain files and folders with relative paths are allowed;
+   absolute paths, `..`, symlinks, hard links and device entries refuse the
+   whole bundle. It is unpacked into a scratch folder, must have `index.html`
+   and no inline `<script>` or `<style>` (those need CSP hashes only the
+   built-in bundle gets), and is then renamed into `ota/bundles/<id>` in app
+   data.
+4. **Stage.** The bundle becomes `pending`, and the app shows one toast, "An
+   update is ready", with **Restart**. It is not shown again for that update.
+5. **Apply.** The next cold start runs it. **Restart** runs it at once: the
+   shell switches the folder it serves and reloads the page.
+6. **Confirm.** A new bundle is on probation until the app shell has rendered
+   (`ota_mark_healthy`, called from the app's first render).
+
+The app serves files through its own asset provider (`ota/assets.rs`), so a
+downloaded interface has the same origin, IPC, capabilities and
+Content-Security-Policy as the built-in one. If anything about the downloaded
+bundle is unusable, the built-in interface is served.
+
+State is a small JSON file (`ota/state.json` in app data) holding the active,
+previous and pending bundles and the blocked ids. It is replaced atomically.
+
+## Rollback
+
+- If the app starts while the active bundle is still on probation, the last
+  start crashed or hung before drawing its first screen. That bundle is
+  **blocked for good** and the phone goes back to the previous confirmed
+  bundle, or to the built-in one. About says "An update didn't start, so the
+  previous interface is back."
+- A store update changes the fingerprint: everything downloaded for the old
+  one is dropped.
+- A built-in interface at least as new as a downloaded one wins.
+- At most the active, previous and pending bundles are kept on disk.
+
+Opening and closing the app within the second or two before the first screen
+draws counts as a failed start. The next publish (a newer id) is taken again.
+
+## Publishing
+
+- **With a release.** Every stable `v*` tag publishes the interface of that
+  commit after the release is published (the `ota` job in
+  `.github/workflows/release.yml`). A pre-release tag (`v1.2.3-rc.1`) never
+  does, so an rc's interface never reaches store users. Without
+  `TAURI_SIGNING_PRIVATE_KEY` the job only says so.
+- **On demand from main.** Actions → **Phone interface update** → Run workflow
+  on `main` (`.github/workflows/ota.yml`), with optional notes. It builds the
+  interface, computes main's fingerprint, signs and uploads. Phones on a store
+  build with that fingerprint get it; if main's native files changed since the
+  last store build, no phone has that fingerprint yet and nothing happens.
+
+Both use `packaging/scripts/ota-publish.sh` (`build`, then `upload`), and the
+same `bun run --cwd apps/ui build` the phone build runs before embedding the
+interface.
+
+**One-time setting for `ota.yml`.** The signing key lives in the `release`
+environment, whose deployment rule currently allows only `v*` tags, so the
+workflow cannot read it from `main`. The owner adds `main` once, under
+Settings → Environments → release → Deployment branches and tags → Add
+deployment branch or tag rule → Branch, `main`, or:
+
+```sh
+gh api -X POST repos/chark1es/rein/environments/release/deployment-branch-policies \
+  -f name=main -f type=branch
+```
+
+This lets any workflow job on `main` that names the `release` environment read
+its secrets, which is already true of anyone who can push workflows to `main`.
+
+**Testing the script.** `packaging/scripts/test-ota-publish.sh` makes a
+throwaway key, publishes a small bundle into a temp folder and verifies it with
+the phone's own verifier (`a_published_fixture_verifies`). CI runs it in the
+Tauri crate job.
+
+## Store policy
+
+Both stores allow this, within limits:
+
+- **Apple** (App Review Guideline 3.3.2 and the Developer Program License):
+  an app may download interpreted code such as JavaScript run by WebKit, as
+  long as it does not change the app's primary purpose, create a storefront for
+  other code, or bypass signing, sandbox or OS features.
+- **Google Play** (Device and Network Abuse policy): an app may not update
+  itself outside Play with executable native code (dex, JAR, .so), but code
+  run in a WebView is exempt.
+
+rein's interface updates are JavaScript, HTML and CSS for the same app,
+running in the same WebView sandbox, with no new native code and no new
+permissions. Anything that changes what the app is for, or needs a new
+permission, ships through the stores.
+
+## Needs a device test
+
+Interface updates have not been tried on a phone yet:
+
+1. Install a store build (TestFlight or Play internal) made from a `v*` tag.
+2. Run **Phone interface update** from `main` with a visible interface change.
+3. Open the app: the toast appears; About shows "An update is downloaded".
+4. Close and reopen: the change is there; About shows "Update <commit> (<date>)".
+5. Publish a deliberately broken bundle (for example one whose script throws
+   before React mounts), relaunch twice, and check the app is back on the
+   previous interface and About says so.

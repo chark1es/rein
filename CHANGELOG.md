@@ -7,6 +7,12 @@ All notable changes to rein are recorded here. The format follows
 
 ### Added
 
+- **The phone app updates its interface without a store update.** A fix to rein's screens no
+  longer waits for App Store or Play review: the phone downloads a signed newer interface in the
+  background and uses it from the next start, or at once with **Restart** in the "An update is
+  ready" notice. Settings → About shows which interface is running and has **Check for updates**.
+  An update that fails to start is rolled back on the next launch and never tried again. Native
+  changes still come through the stores (ADR-120, [docs/mobile-ota.md](docs/mobile-ota.md)).
 - **Cmd/Ctrl+K finds any thread, and what was said in it.** The palette searched only the five
   most recent threads. It now searches every thread by title, branch, project, host and model,
   and, on an updated daemon, the text of every message and linked pull requests (`#123`). Words
