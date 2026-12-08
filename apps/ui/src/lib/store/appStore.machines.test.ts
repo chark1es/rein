@@ -844,6 +844,128 @@ describe("each computer streams only its own open threads (ADR-114, ADR-115)", (
     await settle();
     expect(listCount("laptop")).toBe(2);
   });
+
+  describe("a thread started here whose computer then went to the back", () => {
+    /** `get_thread` requests for `threadId` a client sent. */
+    function reads(name: string, threadId: string): number {
+      return clientNamed(name).requests.filter(
+        (body) => body.type === "get_thread" && body.thread_id === threadId,
+      ).length;
+    }
+
+    /**
+     * Starts a thread on the desktop whose `create_thread` stays unanswered
+     * until `answer` is called, then brings the laptop to the front.
+     */
+    async function startThenLeave() {
+      store.store.setState({ ...store.getState(), threadLifecycle: 5 });
+      const summary = thread("t_new", "host_desk", "Fix the build");
+      fake.lists.local = [...(fake.lists.local ?? []), summary];
+      const local = clientNamed("local");
+      const answerLocal = fake.answerFor("local");
+      let reply: (body: unknown) => void = () => undefined;
+      (local.request as ReturnType<typeof vi.fn>).mockImplementation(async (body: Body) => {
+        local.requests.push(body);
+        if (body.type === "create_thread") return new Promise((resolve) => (reply = resolve));
+        return answerLocal(body);
+      });
+      const started = store.startThread({
+        host: "host_desk" as never,
+        harness: "claude_code",
+        workspacePath: "~/code",
+        model: "claude-sonnet-4-5",
+        prompt: "Fix the build",
+      });
+      await settle();
+      const tempId = Object.keys(store.getState().threads).find((id) =>
+        id.startsWith("local-thread-"),
+      );
+      if (!tempId) throw new Error("no optimistic row");
+      expect(store.openedThreadsForTests()).toContain(tempId);
+      const create = local.requests.find((body) => body.type === "create_thread");
+      const startId = create?.start_id as string | undefined;
+      if (!startId) throw new Error("the start carried no start id");
+      store.focusMachine(LAPTOP);
+      await settle();
+      const upsert = () => {
+        for (const listener of local.handlers.event)
+          listener({
+            seq: 50,
+            event: { type: "thread_upserted", ...summary, start_id: startId },
+          } as EventEnvelope);
+      };
+      const answer = async () => {
+        reply({ type: "thread_created", thread_id: "t_new", summary });
+        await started;
+        await settle();
+      };
+      return { tempId, upsert, answer };
+    }
+
+    it("reads a start its summary adopted in the back on its own computer, once in front", async () => {
+      const { upsert, answer } = await startThenLeave();
+      upsert();
+      await settle();
+      expect(store.getState().elsewhere.local?.logs.t_new).toBeDefined();
+      // The laptop's `t_new`, if any, is another thread: it is never read.
+      expect(reads("laptop", "t_new")).toBe(0);
+      expect(reads("local", "t_new")).toBe(0);
+
+      store.focusMachine("local");
+      await settle();
+      expect(reads("local", "t_new")).toBe(1);
+      expect(reads("laptop", "t_new")).toBe(0);
+      await answer();
+    });
+
+    it("reads a start its reply adopted in the back on its own computer, once in front", async () => {
+      const { answer } = await startThenLeave();
+      await answer();
+      expect(store.getState().elsewhere.local?.logs.t_new).toBeDefined();
+      expect(reads("laptop", "t_new")).toBe(0);
+      expect(reads("local", "t_new")).toBe(0);
+
+      store.focusMachine("local");
+      await settle();
+      expect(reads("local", "t_new")).toBe(1);
+      expect(reads("laptop", "t_new")).toBe(0);
+    });
+
+    it("asks the start's own connection, not the one in front, whether to read it again", async () => {
+      // An older daemon in front follows every thread; the desktop in the
+      // back follows only its own, so its adopted start must be read again.
+      const { upsert, answer } = await startThenLeave();
+      clientNamed("laptop").threadWatch = false;
+      upsert();
+      await settle();
+      expect(reads("laptop", "t_new")).toBe(0);
+      store.focusMachine("local");
+      await settle();
+      expect(reads("local", "t_new")).toBe(1);
+      await answer();
+    });
+
+    it.each(["summary", "reply"] as const)(
+      "keeps the start's place in its own computer's opened order (adopted by its %s)",
+      async (adopt) => {
+        const { tempId, upsert, answer } = await startThenLeave();
+        if (adopt === "summary") upsert();
+        else await answer();
+        await settle();
+        // The laptop's opened order is its own; nothing of the desktop's lands in it.
+        expect(store.openedThreadsForTests()).not.toContain("t_new");
+        expect(store.openedThreadsForTests()).not.toContain(tempId);
+
+        store.focusMachine("local");
+        await settle();
+        // The new thread kept its place under its real id, so the cap does
+        // not drop it first as a log the person never opened.
+        expect(store.openedThreadsForTests()).toContain("t_new");
+        expect(store.openedThreadsForTests()).not.toContain(tempId);
+        if (adopt === "summary") await answer();
+      },
+    );
+  });
 });
 
 describe("a computer that is often offline, at start (T3's rule)", () => {

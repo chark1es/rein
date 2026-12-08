@@ -750,14 +750,21 @@ function markOpened(threadId: ThreadId): void {
 /**
  * A thread started here took its real id: it keeps the place its temporary
  * id had in the opened order, so the newest thread is not the first dropped.
+ * The order is that of the start's computer (`key`): the front's own, or the
+ * one kept with a computer in the back (ADR-115), which takes it with it
+ * when it comes to the front again.
  */
-function renameOpened(tempId: ThreadId, threadId: ThreadId): void {
-  forgetWarm(tempId);
-  const index = openedOrder.indexOf(tempId);
+function renameOpened(tempId: ThreadId, threadId: ThreadId, key: MachineKey | null = null): void {
+  const entry = key === null ? undefined : background.get(key);
+  const opened = entry ? entry.opened : openedOrder;
+  const warm = entry ? entry.warm : warmOnly;
+  const read = warm.indexOf(tempId);
+  if (read >= 0) warm.splice(read, 1);
+  const index = opened.indexOf(tempId);
   if (index < 0) return;
-  const existing = openedOrder.indexOf(threadId);
-  if (existing >= 0) openedOrder.splice(existing, 1);
-  openedOrder[openedOrder.indexOf(tempId)] = threadId;
+  const existing = opened.indexOf(threadId);
+  if (existing >= 0) opened.splice(existing, 1);
+  opened[opened.indexOf(tempId)] = threadId;
 }
 
 /**
@@ -1411,7 +1418,13 @@ export function flushEvents(): void {
     if (key === undefined || !slice || background.get(key)?.client !== app) continue;
     const composed = { ...next, ...slice };
     const mark = adoptedStarts.length;
-    const applied = applyEvent(composed, envelope);
+    let applied: AppState;
+    foldingFor = key;
+    try {
+      applied = applyEvent(composed, envelope);
+    } finally {
+      foldingFor = null;
+    }
     // A start adopted on a computer in the back is read on that computer,
     // once it is in front, never on the front's by the same id.
     for (const threadId of adoptedStarts.splice(mark)) rereadInFront(key, threadId);
@@ -1433,6 +1446,14 @@ export function flushEvents(): void {
 
 /** New threads this client started whose logs a flush moved to their real id. */
 const adoptedStarts: ThreadId[] = [];
+
+/**
+ * The computer in the back whose event {@link applyEvent} is folding into
+ * its own copy, or null for the front's. What the fold does beyond the state
+ * (renaming a start in the opened order, asking whether its connection
+ * follows only its threads) is that computer's, not the front's (ADR-115).
+ */
+let foldingFor: MachineKey | null = null;
 
 function enqueueEvent(envelope: EventEnvelope, app: ReinClient | null = null): void {
   eventQueue.push({ envelope, app });
@@ -3235,12 +3256,15 @@ export function applyEvent(state: AppState, envelope: EventEnvelope): AppState {
         // A connection that follows only its threads' transcripts did not
         // name this one until now, so detail written before the next watch
         // update may be missing: it is read once more, whole (ADR-114).
-        if (optimisticLog && client?.threadWatch) adoptedStarts.push(summary.thread_id);
+        // The event's own connection decides: a newer computer in the back
+        // can sit behind an older one in front, or the other way round.
+        const source = foldingFor === null ? client : background.get(foldingFor)?.client;
+        if (optimisticLog && source?.threadWatch) adoptedStarts.push(summary.thread_id);
         pendingCreates = pendingCreates.filter((pending) => pending.tempId !== consumed.tempId);
         // Text typed while the thread was still optimistic belongs to the
         // real id now; the temp id is never written to storage.
         moveLocalThreadDraft(summary.host, consumed.tempId, summary.thread_id);
-        renameOpened(consumed.tempId, summary.thread_id);
+        renameOpened(consumed.tempId, summary.thread_id, foldingFor);
         if (ui.route.kind === "thread" && ui.route.threadId === consumed.tempId) {
           ui = {
             ...ui,
@@ -5560,6 +5584,7 @@ function reconcileCreatedThread(
     // As in front below: its computer followed none of it by this id yet.
     if (adopted) rereadInFront(key, threadId);
     moveLocalThreadDraft(created.host, tempId, threadId);
+    renameOpened(tempId, threadId, key);
     return;
   }
   const state = getState();
