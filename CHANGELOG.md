@@ -28,7 +28,10 @@ All notable changes to rein are recorded here. The format follows
 - **Know when a new device signs in.** Your phone gets an alert and the apps show a notice with
   **Remove**. **Require approval for new devices** (Settings → Account & relay) makes a new device
   wait, showing a code, until you approve it from one you already use. While it waits it sees
-  nothing of your account but its own code.
+  nothing of your account but its own code. A computer set up with `reind up` waits the same way:
+  it prints its code and finishes once you approve it, and a desktop that waits makes its computer
+  reachable as soon as you do. A computer approved by its code from your phone raises the same
+  alert, and guessing codes is now limited per network address as well as per account.
 - **Regenerate a thread's title.** **Regenerate title** in the thread menu or the palette asks the
   title model again; the title shimmers in the sidebar while it writes, and a rename you make
   meanwhile wins ([docs/thread-extras.md](docs/thread-extras.md), ADR-112).
