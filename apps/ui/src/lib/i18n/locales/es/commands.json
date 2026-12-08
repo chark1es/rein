@@ -51,7 +51,8 @@
       "share": "Compartir con un invitado"
     },
     "composer": {
-      "attach": "Adjuntar archivos"
+      "attach": "Adjuntar archivos",
+      "dictate": "Dictar"
     },
     "sidebar": {
       "toggle": "Alternar barra lateral"

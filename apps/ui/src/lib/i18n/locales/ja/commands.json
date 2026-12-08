@@ -51,7 +51,8 @@
       "share": "ゲストと共有"
     },
     "composer": {
-      "attach": "ファイルを添付"
+      "attach": "ファイルを添付",
+      "dictate": "音声入力"
     },
     "sidebar": {
       "toggle": "サイドバーを切り替え"

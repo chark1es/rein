@@ -51,7 +51,8 @@
       "share": "Share with guest"
     },
     "composer": {
-      "attach": "Attach files"
+      "attach": "Attach files",
+      "dictate": "Dictate"
     },
     "sidebar": {
       "toggle": "Toggle sidebar"

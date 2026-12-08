@@ -3,6 +3,10 @@
 //! Generator keys travel only into the daemon; every response reports whether
 //! a key exists. Writes and tests need the `admin` scope, listing is `view`.
 //! Renaming a thread is the owner's action and needs `approve`.
+//!
+//! Dictation settings live here too: they name a text generator. A
+//! transcription is the owner's action (`approve`) and, like a Test, runs off
+//! the connection's request loop.
 
 use rein_protocol::{ClientRequest, ProtoError, ResponseBody};
 use tokio::task::JoinHandle;
@@ -21,6 +25,10 @@ pub(super) fn matches(request: &ClientRequest) -> bool {
             | ClientRequest::GetTextGenerationSettings
             | ClientRequest::SetTextGenerationSettings { .. }
             | ClientRequest::RenameThread { .. }
+            | ClientRequest::GetDictationSettings
+            | ClientRequest::SetDictationSettings { .. }
+            | ClientRequest::TranscribeAudio { .. }
+            | ClientRequest::DiscardRecording { .. }
     )
 }
 
@@ -82,7 +90,7 @@ pub(super) async fn handle(
             );
             Ok(ResponseBody::Ack)
         }
-        // The read loop defers this request to [`test_off_loop`]; reaching it
+        // The read loop defers this request to [`off_loop`]; reaching it
         // here means a caller asked for it directly, which is the same work.
         ClientRequest::TestTextGenerator {
             generator_id,
@@ -105,6 +113,35 @@ pub(super) async fn handle(
                 }),
             );
             Ok(ResponseBody::TextGenerationSettings { settings })
+        }
+        ClientRequest::GetDictationSettings => Ok(ResponseBody::DictationSettings {
+            settings: conn.state.text_generation.dictation_settings().await,
+        }),
+        ClientRequest::SetDictationSettings { settings } => {
+            let settings = conn
+                .state
+                .text_generation
+                .set_dictation_settings(settings)
+                .await?;
+            conn.audit(
+                "dictation.settings_changed",
+                Some("setting"),
+                Some("dictation"),
+                serde_json::json!({
+                    "generator_id": settings.generator_id,
+                    "model": settings.model,
+                    "language": settings.language,
+                }),
+            );
+            Ok(ResponseBody::DictationSettings { settings })
+        }
+        ClientRequest::DiscardRecording { blob } => {
+            discard_recording(&conn.state, &blob).await?;
+            Ok(ResponseBody::Ack)
+        }
+        // Deferred by the read loop like a Test; the same work if called here.
+        request @ ClientRequest::TranscribeAudio { .. } => {
+            off_loop(&conn.state, &conn.origin, request).await
         }
         ClientRequest::RenameThread { thread_id, title } => {
             let summary = conn
@@ -159,23 +196,113 @@ async fn test(
     run_test(&conn.state, &conn.origin, generator_id, model).await
 }
 
-/// Runs a Test without holding the connection's request loop.
+/// Whether the read loop answers this request from its own task.
+pub(crate) fn runs_off_loop(request: &ClientRequest) -> bool {
+    matches!(
+        request,
+        ClientRequest::TestTextGenerator { .. } | ClientRequest::TranscribeAudio { .. }
+    )
+}
+
+/// Runs a Test or a transcription without holding the connection's request
+/// loop.
 ///
 /// A provider can take the whole HTTP timeout to answer, and the person may be
 /// using the same connection for anything else meanwhile.
-pub(crate) async fn test_off_loop(
+pub(crate) async fn off_loop(
     state: &AppState,
     origin: &SessionOrigin,
     request: ClientRequest,
 ) -> Result<ResponseBody, ProtoError> {
-    let ClientRequest::TestTextGenerator {
-        generator_id,
-        model,
-    } = request
-    else {
-        return Err(crate::server::not_implemented(&request));
+    match request {
+        ClientRequest::TestTextGenerator {
+            generator_id,
+            model,
+        } => run_test(state, origin, generator_id, model).await,
+        ClientRequest::TranscribeAudio { blob } => transcribe(state, origin, blob).await,
+        other => Err(crate::server::not_implemented(&other)),
+    }
+}
+
+/// Transcribes one uploaded recording, then deletes it unless something else
+/// uses the same bytes. The audio is never kept once its text is back, and a
+/// failed attempt deletes it too: the device still has it and can send again.
+async fn transcribe(
+    state: &AppState,
+    origin: &SessionOrigin,
+    blob: rein_protocol::AttachmentId,
+) -> Result<ResponseBody, ProtoError> {
+    use crate::blobs::BlobError;
+    use crate::text_generation::{DictationError, MAX_RECORDING_BYTES};
+
+    // The recorded size is checked first: an oversized blob is never read
+    // into memory.
+    let (size, result) = match state
+        .blobs
+        .read_at_most(&blob, MAX_RECORDING_BYTES as u64)
+        .await
+    {
+        Ok((info, bytes)) => (
+            info.size,
+            state
+                .text_generation
+                .transcribe(&bytes, &info.mime)
+                .await
+                .map_err(ProtoError::from),
+        ),
+        Err(BlobError::TooLarge { size, max }) => (
+            size,
+            Err(DictationError::InvalidAudio(format!(
+                "the recording is larger than {} MiB",
+                max / (1024 * 1024)
+            ))
+            .into()),
+        ),
+        Err(error) => return Err(error.into_proto()),
     };
-    run_test(state, origin, generator_id, model).await
+    if let Err(error) = state.blobs.discard_if_unused(&blob).await {
+        tracing::warn!(%error, "could not delete a dictation recording; the sweep will");
+    }
+    crate::server::record_audit(
+        state,
+        origin,
+        "dictation.transcribed",
+        Some("dictation"),
+        None,
+        serde_json::json!({
+            "ok": result.is_ok(),
+            "bytes": size,
+        }),
+    );
+    let text = result?;
+    Ok(ResponseBody::Transcription { text })
+}
+
+/// Deletes a recording the person discarded after its upload finished but
+/// before it was transcribed. Only audio goes, and only when nothing else uses
+/// the same bytes; a blob already gone is not an error.
+async fn discard_recording(
+    state: &AppState,
+    blob: &rein_protocol::AttachmentId,
+) -> Result<(), ProtoError> {
+    let info = match state.blobs.info(blob).await {
+        Ok(info) => info,
+        Err(crate::blobs::BlobError::NotFound(_)) => return Ok(()),
+        Err(error) => return Err(error.into_proto()),
+    };
+    if crate::text_generation::audio_extension(&info.mime).is_none() {
+        return Err(ProtoError::new(
+            rein_protocol::ProtoErrorCode::InvalidRequest,
+            "only a dictation recording can be discarded this way",
+            "Remove other attachments from the composer instead.",
+        ));
+    }
+    state
+        .blobs
+        .discard_if_unused(blob)
+        .await
+        .map_err(crate::blobs::BlobError::into_proto)?;
+    Ok(())
 }
 
 /// Settings live in files and renames arrive as normal thread upserts, so the

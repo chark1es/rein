@@ -17,6 +17,19 @@ All notable changes to rein are recorded here. The format follows
   → Restarts, or for one thread from its menu (**Continue after restarts**). Updating another
   machine no longer asks you to stop its running turns, and **Restart to update** says they pause
   and continue (ADR-117).
+- **Draw on an image before you send it.** Click an image in the composer's tray to mark it up
+  with a pen, arrows, boxes and text, in a few calm colors, with undo and redo. Save swaps the
+  attachment for the drawn-on PNG; the original stays with it until you send, so you can keep
+  editing or restore it. A drawing too large to send keeps the editor open with your marks instead
+  of breaking the attachment. Works with touch on the phone.
+- **Dictate into the composer.** A microphone button (and `⌘⌥V` / `Ctrl+Alt+V`; `Esc` discards)
+  puts what you say into the draft at the cursor. In a browser it can use the browser's own speech
+  recognition; anywhere, the computer can transcribe it with an OpenAI-compatible text generator
+  you pick in Settings → Voice, using the key it already stores, and it deletes the recording as
+  soon as the text is back. Switching threads, or Esc, throws a recording away, releases the
+  microphone and deletes anything already uploaded; a missing microphone or a recording that stops
+  by itself says so instead of adding nothing. The button stays hidden until one of them works. The desktop and phone
+  apps now ask for the microphone the first time you press it (ADR-111, [docs/voice.md](docs/voice.md)).
 
 ### Changed
 
@@ -28,9 +41,20 @@ All notable changes to rein are recorded here. The format follows
   routes that are gone; `docs/ux.md` is a third of its old length, and its HTML preview,
   notification and composer sections moved to their own pages. CI now fails on a Markdown link to a
   missing file or heading (`scripts/check-doc-links.mjs`).
+- **Threads open faster from your phone and the browser.** Opening a thread that lives on another
+  computer sends about a fifth of the data it did: the daemon leaves out the copies of the thread's
+  summary that made up most of the history (on a real thread, 2.6 MB in 11 round trips through
+  rein-connect became 546 KB in 3). A thread saved on this device is drawn while the live copy
+  loads, instead of first being read and then fetched. Pressing, focusing or hovering a thread
+  starts loading it before it opens. Needs a daemon from this release; an older one still works,
+  just without the smaller history.
 
 ### Fixed
 
+- **Opening a thread on the phone no longer leaves a black screen.** If a thread failed to draw,
+  the whole app disappeared and left the dark background. The thread screen now shows its header,
+  what went wrong and **Retry**. A thread whose list had not been given a size yet also drew nothing
+  until something resized it; it now draws its newest turns at once.
 - **Reopening the desktop app keeps you signed in to rein-connect.** On Windows the saved session was
   larger than one Credential Manager entry holds, so it was never saved and every start was signed
   out. It is now split over several entries. On the phone, a secure-storage hiccup at start no

@@ -1190,7 +1190,7 @@ impl Connection {
         let tx = self.tx.clone();
         let frame_limit = self.frame_limit();
         tokio::spawn(async move {
-            let result = handlers::text_generation::test_off_loop(&state, &origin, request).await;
+            let result = handlers::text_generation::off_loop(&state, &origin, request).await;
             let frame = match result {
                 Ok(body) => response_frame(id, body, frame_limit),
                 Err(error) => error_frame(id, error),
@@ -1734,10 +1734,10 @@ impl Connection {
             return Some(error_frame(id, error));
         }
 
-        // A provider Test can take tens of seconds. Run it in its own task so
+        // A provider Test or a transcription can take tens of seconds. Run it in its own task so
         // this connection keeps answering everything else, and send the framed
         // reply when it finishes.
-        if matches!(&body, ClientRequest::TestTextGenerator { .. }) {
+        if handlers::text_generation::runs_off_loop(&body) {
             self.spawn_text_generator_test(id, body);
             return None;
         }
@@ -1968,6 +1968,7 @@ impl Connection {
                 ClientRequest::GetThread {
                     thread_id,
                     since_seq,
+                    skip_summaries,
                 } => {
                     // A paired transport refuses a frame over 512 KiB and
                     // closes the session. A long replay therefore comes in
@@ -1983,7 +1984,13 @@ impl Connection {
                                 since_seq,
                                 THREAD_PAGE_EVENTS,
                                 THREAD_PAGE_BYTES,
+                                skip_summaries,
                             )
+                            .await
+                    } else if skip_summaries {
+                        self.state
+                            .manager
+                            .get_thread_transcript(&thread_id, since_seq)
                             .await
                     } else {
                         self.state.manager.get_thread(&thread_id, since_seq).await
