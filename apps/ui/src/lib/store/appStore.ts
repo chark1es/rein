@@ -1558,8 +1558,11 @@ function wireClient(app: ReinClient): void {
   app.onStatus((connection) => {
     if (app !== client) {
       patchBackground(app, () => ({ connection }));
+      const key = clientKeys.get(app);
+      if (connection.status === "online" && key !== undefined) leaveSleepingFront(key);
       return;
     }
+    if (connection.status === "online") frontSettled = true;
     setState({ ...getState(), connection });
     // The daemon refused this device (a revoked pairing or token): what was
     // saved from it is forgotten, and no longer shown.
@@ -1670,6 +1673,34 @@ function noteMachineHello(app: ReinClient, info: ReadyInfo): void {
 }
 
 /** Changes one background computer's copy of the connection fields. */
+/**
+ * Whether the start is over: the computer in front answered once, or the
+ * person moved to another one. Until then a computer that is often offline
+ * does not hold the app (T3's rule, ADR-115).
+ */
+let frontSettled = false;
+
+/**
+ * At start, the computer in front may be one that is often offline (a laptop
+ * that sleeps) and is not answering. The first other computer that does comes
+ * to the front instead, so the app opens on threads that are live, unless the
+ * person is reading one of the sleeping computer's threads.
+ */
+function leaveSleepingFront(answered: MachineKey): void {
+  if (frontSettled) return;
+  const state = getState();
+  const front = state.focus;
+  if (front === null || front === answered) return;
+  if (state.connection.status === "online") {
+    frontSettled = true;
+    return;
+  }
+  if (state.machines[front]?.alwaysOn !== false) return;
+  if (state.ui.route.kind === "thread" || state.ui.newThreadOpen) return;
+  frontSettled = true;
+  focusMachine(answered);
+}
+
 function patchBackground(
   app: ReinClient,
   patch: (slice: MachineSlice) => Partial<MachineSlice> | null,
@@ -1986,7 +2017,25 @@ export function focusMachine(key: MachineKey): boolean {
   client = entry.client;
   frontReady = entry.ready;
   entry.client.setBackground(false);
-  setState({ ...state, ...incoming, elsewhere, focus: key });
+  // A thread id held for the computer that left names nothing here (ids are
+  // per daemon): the selection, a queued edit, a preview and an unpin
+  // question go with it. Opening a thread selects it again.
+  setState({
+    ...state,
+    ...incoming,
+    elsewhere,
+    focus: key,
+    noComputer: false,
+    ui: {
+      ...state.ui,
+      selectedThreadId: null,
+      unpinConfirm: null,
+      queuedEdit: null,
+      preview: null,
+      previewExpanded: false,
+    },
+  });
+  frontSettled ||= incoming.connection.status === "online";
   adoptKeptSession(key, entry);
   writeFrontRecord(key);
   for (const listener of [...clientListeners]) listener(entry.client);
@@ -2064,6 +2113,7 @@ export function chooseNewThreadMachine(key: MachineKey): boolean {
 export function resetMachinesForTests(): void {
   for (const key of [...background.keys()]) dropBackground(key);
   frontReady = null;
+  frontSettled = false;
 }
 
 // ---------------------------------------------------------------------------

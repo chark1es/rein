@@ -200,6 +200,7 @@ const LAPTOP = "machine:m_laptop";
 describe("every computer at once (ADR-115)", () => {
   beforeEach(async () => {
     window.localStorage.clear();
+    window.history.replaceState(null, "", "/");
     fake.made.length = 0;
     vi.resetModules();
     store = await import("./appStore");
@@ -267,6 +268,32 @@ describe("every computer at once (ADR-115)", () => {
     await settle();
     expect(store.getState().threads.t_1?.title).toBe("On the desktop");
     expect(store.getState().elsewhere[LAPTOP]?.threads.t_1?.title).toBe("Laptop, renamed");
+  });
+
+  it("draws nothing for a background computer's streamed tokens", async () => {
+    const laptop = clientNamed("laptop");
+    let updates = 0;
+    const stop = store.store.subscribe(() => {
+      updates += 1;
+    });
+    // 200 tokens of a thread nobody here has open: no list row changes.
+    for (let index = 0; index < 200; index += 1) {
+      laptop.handlers.event.forEach((listener) =>
+        listener({
+          seq: 100 + index,
+          event: {
+            type: "message_delta",
+            thread_id: "t_1",
+            turn_id: "turn_1",
+            item_id: "item_1",
+            text: "x",
+          },
+        } as unknown as EventEnvelope),
+      );
+    }
+    await settle();
+    stop();
+    expect(updates).toBe(0);
   });
 
   it("opens another computer's thread with no new handshake or list", async () => {
@@ -339,5 +366,39 @@ describe("every computer at once (ADR-115)", () => {
       machine: LAPTOP,
       threadId: "t_9",
     });
+  });
+});
+
+describe("a computer that is often offline, at start (T3's rule)", () => {
+  beforeEach(async () => {
+    window.localStorage.clear();
+    window.history.replaceState(null, "", "/");
+    // The desktop's daemon said before that it is often offline.
+    window.localStorage.setItem("rein.machines.always-on", JSON.stringify({ local: false }));
+    fake.made.length = 0;
+    fake.lists.laptop = [thread("t_9", "host_laptop", "On the laptop")];
+    vi.resetModules();
+    store = await import("./appStore");
+    store.startConnection();
+    store.keepMachine(LAPTOP, { name: "Laptop" }, () =>
+      fake.makeClient("laptop", fake.answerFor("laptop")) as unknown as ReinClient,
+    );
+  });
+
+  it("does not hold the app: the first computer that answers comes to the front", async () => {
+    const laptop = clientNamed("laptop");
+    laptop.handlers.status.forEach((listener) => listener(online()));
+    laptop.handlers.ready.forEach((listener) => listener(ready("host_laptop", "m_laptop")));
+    await settle();
+    expect(store.getState().focus).toBe(LAPTOP);
+    expect(store.getState().threads.t_9?.title).toBe("On the laptop");
+  });
+
+  it("stays while the person reads one of its threads", async () => {
+    store.navigate({ kind: "thread", threadId: "t_1" });
+    const laptop = clientNamed("laptop");
+    laptop.handlers.status.forEach((listener) => listener(online()));
+    await settle();
+    expect(store.getState().focus).toBe("local");
   });
 });

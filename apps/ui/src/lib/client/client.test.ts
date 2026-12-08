@@ -2731,3 +2731,68 @@ describe("a failed latency measurement (council r3)", () => {
     }
   });
 });
+
+describe("a connection kept in the background (ADR-115)", () => {
+  /** Frames sent over `window` ms of a quiet, healthy link after the handshake. */
+  async function idleFrames(background: boolean, window: number): Promise<number> {
+    const { client, transports } = harness(() => new FakeTransport(), {
+      reconnect: { baseMs: 4_000, jitter: 0, maxAttempts: 4 },
+    });
+    client.setBackground(background);
+    client.start();
+    await vi.advanceTimersByTimeAsync(1);
+    const first = transports[0];
+    const before = first?.sent.length ?? 0;
+    await vi.advanceTimersByTimeAsync(window);
+    const sent = (first?.sent.length ?? 0) - before;
+    expect(first?.closed).toBe(false);
+    client.stop();
+    return sent;
+  }
+
+  it("costs a sixth of the idle traffic of the computer in front", async () => {
+    vi.useFakeTimers();
+    try {
+      const hour = 60 * 60_000;
+      const front = await idleFrames(false, hour);
+      const kept = await idleFrames(true, hour);
+      // The front probes a quiet link every 10 s; a computer in the
+      // background every 60 s and never refreshes its latency. Three
+      // computers kept behind the front cost half of one more front.
+      expect(front).toBe(360);
+      expect(kept).toBe(60);
+      expect(3 * kept).toBeLessThanOrEqual(front / 2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("asks once when brought to the front after a long quiet, and keeps its session", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, transports } = harness(() => new FakeTransport(), {
+        reconnect: { baseMs: 4_000, jitter: 0, maxAttempts: 4 },
+      });
+      client.setBackground(true);
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      const first = transports[0];
+      // Quiet for longer than the front would call dead, shorter than a
+      // background probe.
+      await vi.advanceTimersByTimeAsync(40_000);
+      const before = first?.sent.filter((frame) => frame.body.type === "list_hosts").length ?? 0;
+      client.setBackground(false);
+      await vi.advanceTimersByTimeAsync(1);
+      const after = first?.sent.filter((frame) => frame.body.type === "list_hosts").length ?? 0;
+      expect(after - before).toBe(1);
+      await vi.advanceTimersByTimeAsync(5_000);
+      // Answered: the same socket, no new handshake.
+      expect(first?.closed).toBe(false);
+      expect(transports.length).toBe(1);
+      expect(client.isBackground()).toBe(false);
+      client.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
