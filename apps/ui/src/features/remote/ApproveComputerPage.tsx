@@ -7,7 +7,9 @@ import { MonitorIcon } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { PhoneBackButton } from "@/components/shell/PhoneNav";
 import type { DeviceGrantLookupResponse } from "@/gen";
+import { useIsPhone } from "@/hooks/use-media-query";
 import { useNow } from "@/hooks/use-now";
 import { navigate } from "@/lib/store/appStore";
 import {
@@ -32,7 +34,8 @@ type Step =
   | { kind: "approved"; name: string };
 
 export function ApproveComputerPage() {
-  const { t } = useTranslation("pairing");
+  const { t } = useTranslation(["pairing", "settings"]);
+  const isPhone = useIsPhone();
   const phase = useRemote((state) => state.phase);
   const user = useRemote((state) => state.user);
   const [code, setCode] = useState(() =>
@@ -85,6 +88,20 @@ export function ApproveComputerPage() {
 
   return (
     <main className="q-main" aria-label={t("approve.title")}>
+      {/* On a phone this is a pushed screen with no tab bar under it, opened
+          from Account & relay (or a link); it goes back there. */}
+      {isPhone ? (
+        <div className="q-ph-nav">
+          <PhoneBackButton
+            label={t("settings:nav.sections.account")}
+            onClick={() =>
+              navigate({ kind: "placeholder", surface: "settings", path: "/settings/account" })
+            }
+          />
+          <span className="ttl" />
+          <span className="q-ph-nav-actions" />
+        </div>
+      ) : null}
       <div className="q-page">
         <div className="q-form q-approve">
           <h1>{t("approve.title")}</h1>
