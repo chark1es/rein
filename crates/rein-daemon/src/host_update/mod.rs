@@ -485,7 +485,8 @@ pub const DESKTOP_CONTROL_STDIO: &str = "stdio";
 static LAUNCH: OnceLock<LaunchEnv> = OnceLock::new();
 
 /// Reads the launch variables once and removes the two rein sets, so the
-/// harnesses this daemon starts do not inherit them.
+/// harnesses this daemon starts do not inherit them. With the desktop app's
+/// control channel, it also takes stdin away from every future child.
 ///
 /// # Safety
 ///
@@ -501,6 +502,14 @@ pub unsafe fn capture_launch_env() {
     unsafe {
         std::env::remove_var(DESKTOP_CONTROL_ENV);
         std::env::remove_var(crate::service::WINDOWS_LAUNCHER_ENV);
+    }
+    if env.desktop_control {
+        // The channel's stdin moves to a handle only its reader holds, and
+        // every child gets an empty stdin instead (ADR-099). On Windows a
+        // child that inherited the pipe waited behind the reader's pending
+        // read and never started.
+        // SAFETY: the caller guarantees no other thread exists yet.
+        desktop::keep_control_input(unsafe { crate::process_tree::take_stdin() });
     }
     let _ = LAUNCH.set(env);
 }
