@@ -713,6 +713,14 @@ mod tests {
             })))
             .mount(&server)
             .await;
+        // Its session went with it, so the refresh after that 401 is refused.
+        Mock::given(method("POST"))
+            .and(path("/v1/auth/refresh"))
+            .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
+                "code": "invalid_grant", "message": "refresh token revoked", "hint": null,
+            })))
+            .mount(&server)
+            .await;
         Mock::given(method("POST"))
             .and(path("/v1/auth/logout"))
             .respond_with(ResponseTemplate::new(401))
@@ -721,10 +729,14 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let client = signed_in_computer(dir.path(), &server.uri());
 
-        let error =
-            super::wait_for_approval(&client, std::time::Duration::from_millis(10), |_, _| {})
-                .await
-                .expect_err("lapsed");
+        // Noticed at the first refusal, not at the request's deadline.
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            super::wait_for_approval(&client, std::time::Duration::from_millis(10), |_, _| {}),
+        )
+        .await
+        .expect("noticed at once")
+        .expect_err("lapsed");
         assert!(error.to_string().contains("reind up"), "{error}");
         assert!(!client.is_logged_in());
     }
