@@ -4484,6 +4484,11 @@ function reconcileCreatedThread(
   }
 
   setState({ ...state, threads, logs, pendingCreates, ui });
+  // The reply beat the first summary: as when the summary adopts the log
+  // (`adoptedStarts`), a connection that follows only its threads did not
+  // name this one until now, so it is read once more, whole (ADR-114). The
+  // `setState` above already sent the set with the real id.
+  if (!known && client?.threadWatch) void loadThread(threadId, 0, { fresh: true });
   if (ui.route.kind === "thread" && ui.route.threadId === threadId) ensureThread(threadId);
 }
 

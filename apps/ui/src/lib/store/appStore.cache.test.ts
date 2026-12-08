@@ -1201,6 +1201,9 @@ describe("following only the threads on this device (ADR-114)", () => {
       logs: { ...app.getState().logs, tmp_1: { ...createThreadLog(), loaded: true } },
       pendingCreates: [{ tempId: "tmp_1", prompt: "Plan it", at: Date.now() }],
     });
+    // Opened under its temporary id, as a start does (ADR-114 bounded logs).
+    app.openThread("tmp_1");
+    await flush();
     fake.request.mockClear();
 
     app.enqueueEventForTests({
@@ -1214,5 +1217,81 @@ describe("following only the threads on this device (ADR-114)", () => {
     ]);
     const types = order();
     expect(types.indexOf("watch_threads")).toBeLessThan(types.indexOf("get_thread"));
+    // The real id takes the temporary one's place in both the opened order
+    // and the followed set; the temporary id is never followed again.
+    expect([...app.openedThreadsForTests()]).toEqual(["t_new"]);
+    expect(sent("watch_threads").at(-1)).toEqual({ type: "watch_threads", thread_ids: ["t_new"] });
+  });
+
+  it("reads a thread it just started once more when the start's reply comes first", async () => {
+    fake.client.threadWatch = true;
+    fake.answers.set("create_thread", () => ({
+      type: "thread_created",
+      thread_id: "t_new",
+      summary: summary("t_new", "Plan it"),
+    }));
+    const app = await boot(new ThreadCache(memoryBackend()));
+    connect(ready({ resumedFrom: null }));
+    await flush();
+    fake.request.mockClear();
+
+    await app.startThread({
+      host: "host_a",
+      harness: "codex",
+      workspacePath: "/w",
+      model: "gpt",
+      prompt: "Plan it",
+      startId: "start_1",
+    } as Parameters<AppStore["startThread"]>[0]);
+    await flush();
+    expect(sent("get_thread")).toEqual([
+      { type: "get_thread", thread_id: "t_new", since_seq: 0, skip_summaries: true },
+    ]);
+    const types = order();
+    expect(types.lastIndexOf("watch_threads", types.indexOf("get_thread"))).toBeGreaterThan(
+      types.indexOf("create_thread"),
+    );
+    expect(sent("watch_threads").at(-1)).toEqual({ type: "watch_threads", thread_ids: ["t_new"] });
+    expect([...app.openedThreadsForTests()]).toEqual(["t_new"]);
+  });
+
+  it("stops following a thread whose log the cap dropped, but never a pinned one", async () => {
+    fake.client.threadWatch = true;
+    const ids = Array.from({ length: 20 }, (_, index) => `w${index}`);
+    const needsYou = { ...summary("w0"), needs_attention: true } as ThreadSummary;
+    fake.answers.set("list_threads", () => ({
+      type: "threads",
+      threads: ids.map((id) => (id === "w0" ? needsYou : summary(id))),
+    }));
+    fake.answers.set("get_thread", (body) => {
+      const threadId = String(body.thread_id);
+      const answer = page(threadId, [{ seq: 41, event: started(threadId, "u1") }], 42);
+      return threadId === "w0" ? { ...answer, summary: needsYou } : answer;
+    });
+    const app = await boot(new ThreadCache(memoryBackend()));
+    connect(ready({ resumedFrom: null }));
+    await flush();
+
+    for (const id of ids) {
+      app.openThread(id);
+      await flush();
+    }
+    const followed = sent("watch_threads").at(-1)?.thread_ids as string[];
+    // The set is exactly the logs held: the cap's drops leave it, the thread
+    // that needs the person stays however old.
+    expect(followed).toEqual(Object.keys(app.getState().logs).sort());
+    expect(followed).toHaveLength(app.OPEN_LOGS_MAX);
+    expect(followed).toContain("w0");
+    expect(followed).not.toContain("w1");
+
+    // A read-ahead log trimmed by its own cap leaves the set too.
+    for (const id of ["w1", "w2", "w3", "w4", "w5", "w6", "w7"]) {
+      app.prefetchThread(id);
+      await flush();
+    }
+    const after = sent("watch_threads").at(-1)?.thread_ids as string[];
+    expect(after).toEqual(Object.keys(app.getState().logs).sort());
+    expect(after).not.toContain("w1");
+    expect(after).toContain("w7");
   });
 });
