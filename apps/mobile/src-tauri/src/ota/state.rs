@@ -400,7 +400,11 @@ mod tests {
         let launch = plan_launch(Some(state), FP, &embedded(), &only_a);
         assert_eq!(launch.source, Source::Ota(bundle("200-a")));
         assert!(launch.state.active_confirmed);
-        assert!(launch.state.blocked.is_empty(), "{:?}", launch.state.blocked);
+        assert!(
+            launch.state.blocked.is_empty(),
+            "{:?}",
+            launch.state.blocked
+        );
         assert_eq!(launch.rolled_back, None);
         assert_eq!(launch.state.newest(&embedded()).id, "200-a");
     }

@@ -457,9 +457,15 @@ pub(crate) mod tests {
 
     #[test]
     fn the_inline_check_matches_what_vite_writes() {
-        assert_eq!(inline_script(std::str::from_utf8(INDEX).expect("utf8")), None);
+        assert_eq!(
+            inline_script(std::str::from_utf8(INDEX).expect("utf8")),
+            None
+        );
         // The UI's own source page: external scripts only.
-        assert_eq!(inline_script(include_str!("../../../../ui/index.html")), None);
+        assert_eq!(
+            inline_script(include_str!("../../../../ui/index.html")),
+            None
+        );
     }
 
     /// The same cases the publish check runs (`ota-html-check.mjs --self-test`),
