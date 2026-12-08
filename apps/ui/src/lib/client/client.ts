@@ -1098,6 +1098,18 @@ export class ReinClient {
   }
 
   /**
+   * Tells every ready listener about a handshake that already happened
+   * (ADR-115): a connection kept in the background comes to the front
+   * already connected, and what binds to the front's client (memory, usage,
+   * workspace watches) reads its daemon then, as after a handshake. It is
+   * no reconnect: nothing was missed on this connection.
+   */
+  replayReady(info: ReadyInfo): void {
+    const replay: ReadyInfo = { ...info, reconnected: false, snapshotRequired: false };
+    for (const listener of [...this.readyListeners]) listener(replay);
+  }
+
+  /**
    * Whether the daemon last reached deduplicates a resent message by its
    * client message id (ADR-093). `false` before the first hello.
    */

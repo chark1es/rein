@@ -29,7 +29,7 @@ import type {
 import { toProtoError } from "@/lib/client/errors";
 import { i18n } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
-import { getClient, getState, pushToast } from "@/lib/store/appStore";
+import { getClient, getState, onClientChange, pushToast } from "@/lib/store/appStore";
 
 export type McpState = {
   servers: McpServerView[];
@@ -550,18 +550,26 @@ export async function respondMcpApproval(
 
 let unsubscribe: (() => void) | null = null;
 let unsubscribeReady: (() => void) | null = null;
+let unsubscribeClient: (() => void) | null = null;
 
 /** Subscribes to hub events once; call from the surface's first mount. */
 export function ensureMcpEvents(): void {
   if (unsubscribe) return;
-  const client = getClient();
-  unsubscribe = client.onEvent(({ event }) => applyMcpEvent(event));
-  // Approvals are transient. Re-read them after every handshake so a reconnect
-  // never loses a call that is still waiting; before the first handshake the
-  // ready callback does the read.
-  unsubscribeReady = client.onReady(() => {
-    void loadMcpApprovals();
-  });
+  const attach = (client: ReturnType<typeof getClient>) => {
+    unsubscribe?.();
+    unsubscribeReady?.();
+    unsubscribe = client.onEvent(({ event }) => applyMcpEvent(event));
+    // Approvals are transient. Re-read them after every handshake so a
+    // reconnect never loses a call that is still waiting; before the first
+    // handshake the ready callback does the read.
+    unsubscribeReady = client.onReady(() => {
+      void loadMcpApprovals();
+    });
+  };
+  attach(getClient());
+  // The hub is the computer in front's (ADR-115): another computer coming to
+  // the front brings its own servers and approvals, read on its handshake.
+  unsubscribeClient = onClientChange(attach);
   if (getState().connection.status === "online") void loadMcpApprovals();
 }
 
@@ -570,6 +578,8 @@ export function stopMcpEvents(): void {
   unsubscribe = null;
   unsubscribeReady?.();
   unsubscribeReady = null;
+  unsubscribeClient?.();
+  unsubscribeClient = null;
 }
 
 /** Applies one event; exported so tests do not need a socket. */

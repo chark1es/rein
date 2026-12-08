@@ -1585,6 +1585,9 @@ function wireClient(app: ReinClient): void {
   });
 
   app.onReady((info) => {
+    // A replay for the features bound to the front (`focusMachine`): this
+    // connection already answered, and its list is already here.
+    if (replayingReady) return;
     noteMachineHello(app, info);
     if (app !== client) {
       backgroundReady(app, info);
@@ -2035,8 +2038,21 @@ export function focusMachine(key: MachineKey): boolean {
   adoptKeptSession(key, entry);
   writeFrontRecord(key);
   for (const listener of [...clientListeners]) listener(entry.client);
+  // What binds to the front's client waits for a handshake; this one
+  // already had its own, so it is told again.
+  if (entry.ready) {
+    replayingReady = true;
+    try {
+      entry.client.replayReady(entry.ready);
+    } finally {
+      replayingReady = false;
+    }
+  }
   return true;
 }
+
+/** True while `focusMachine` replays a kept connection's hello. */
+let replayingReady = false;
 
 /** The saved-copy bookkeeping for a computer that was kept in the background. */
 function adoptKeptSession(key: MachineKey, entry: BackgroundMachine): void {

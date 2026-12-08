@@ -57,6 +57,9 @@ const fake = vi.hoisted(() => {
       },
       seedCursor: () => undefined,
       cursor: () => ({ journalId: null, seq: 0 }),
+      replayReady(info: ReadyInfo) {
+        for (const listener of handlers.ready) listener(info);
+      },
       setBackground(on: boolean) {
         client.background = on;
       },
@@ -319,6 +322,9 @@ describe("every computer at once (ADR-115)", () => {
     expect(laptop.requests.filter((body) => body.type === "list_threads").length).toBe(listsBefore);
     expect(laptop.background).toBe(false);
     expect(local.background).toBe(true);
+    // Its hello was replayed for the features bound to the front, and the
+    // store did not read its list again for it.
+    expect(laptop.requests.filter((body) => body.type === "list_threads").length).toBe(listsBefore);
     // The thread's own log is read on its own computer, by its own id.
     expect(
       laptop.requests.some((body) => body.type === "get_thread" && body.thread_id === "t_1"),
