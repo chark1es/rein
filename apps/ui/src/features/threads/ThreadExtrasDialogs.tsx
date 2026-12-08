@@ -52,9 +52,12 @@ function MoveThreadForm({ thread }: { thread: ThreadSummary }) {
   const choices = projects.filter(
     (project) => project.host === thread.host && !sameFolder(project.path, thread.workspace_path),
   );
-  // Undo can only move back to a project folder; a worktree or chat folder
-  // the thread leaves is no longer its own.
-  const undoTo = projects.some((project) => sameFolder(project.path, thread.workspace_path))
+  // Undo can only move back to a project folder on the thread's computer; a
+  // worktree or chat folder the thread leaves is no longer its own, and the
+  // same path on another computer is a different project.
+  const undoTo = projects.some(
+    (project) => project.host === thread.host && sameFolder(project.path, thread.workspace_path),
+  )
     ? thread.workspace_path
     : null;
 

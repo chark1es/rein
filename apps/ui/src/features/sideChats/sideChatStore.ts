@@ -42,7 +42,9 @@ export function useSelectedSideChat(parentId: string): string | null | undefined
 }
 
 function onPhone(): boolean {
-  return typeof window !== "undefined" && window.matchMedia?.("(max-width: 639px)").matches === true;
+  return (
+    typeof window !== "undefined" && window.matchMedia?.("(max-width: 639px)").matches === true
+  );
 }
 
 function viewportWidth(): number {
