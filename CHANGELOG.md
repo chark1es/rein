@@ -5,6 +5,19 @@ All notable changes to rein are recorded here. The format follows
 
 ## Unreleased
 
+### Added
+
+- **Draw on an image before you send it.** Click an image in the composer's tray to mark it up
+  with a pen, arrows, boxes and text, in a few calm colors, with undo and redo. Save swaps the
+  attachment for the drawn-on PNG; the original stays with it until you send, so you can keep
+  editing or restore it. Works with touch on the phone.
+- **Dictate into the composer.** A microphone button (and `⌘⌥V` / `Ctrl+Alt+V`; `Esc` discards)
+  puts what you say into the draft at the cursor. In a browser it can use the browser's own speech
+  recognition; anywhere, the computer can transcribe it with an OpenAI-compatible text generator
+  you pick in Settings → Voice, using the key it already stores, and it deletes the recording as
+  soon as the text is back. The button stays hidden until one of them works. The desktop and phone
+  apps now ask for the microphone the first time you press it (ADR-111, [docs/voice.md](docs/voice.md)).
+
 ### Changed
 
 - **The docs are current and have an index.** [docs/README.md](docs/README.md) lists every guide by

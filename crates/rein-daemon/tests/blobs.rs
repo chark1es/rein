@@ -612,3 +612,99 @@ async fn display_names_cannot_traverse_out_of_the_thread_directory() {
             .ends_with("passwd")
     );
 }
+
+#[tokio::test]
+async fn a_dictation_recording_is_transcribed_on_the_host_and_then_deleted() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let provider = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/audio/transcriptions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "text": "ship it"
+        })))
+        .expect(1)
+        .mount(&provider)
+        .await;
+
+    let daemon = boot().await;
+    let mut client = Client::connect(&daemon).await;
+    client.hello().await;
+
+    // A browser's recording: WebM, which the store names by its bytes.
+    let mut audio = vec![0x1a, 0x45, 0xdf, 0xa3];
+    audio.extend_from_slice(b"\x9f\x42\x82\x84webm");
+    audio.extend(std::iter::repeat_n(7u8, 4096));
+    let upload = client
+        .upload("dictation.webm", Some("audio/webm"), &audio)
+        .await;
+    let blob = client
+        .commit(&upload, &content_hash(&audio))
+        .await
+        .expect("commit");
+
+    // Off until a generator is picked: nothing is sent anywhere.
+    let off = client
+        .request(ClientRequest::TranscribeAudio {
+            blob: blob.id.clone(),
+        })
+        .await
+        .expect_err("dictation is off");
+    assert_eq!(off.code, ProtoErrorCode::Unsupported);
+
+    let ResponseBody::TextGenerator { generator } = client
+        .request(ClientRequest::AddTextGenerator {
+            generator: rein_protocol::TextGeneratorDraft {
+                name: "Speech".into(),
+                kind: rein_protocol::TextGeneratorKind::OpenAiCompatible,
+                base_url: format!("{}/v1", provider.uri()),
+                model: "chat-model".into(),
+                api_key: None,
+            },
+        })
+        .await
+        .expect("add generator")
+    else {
+        panic!("unexpected AddTextGenerator response");
+    };
+    let ResponseBody::DictationSettings { settings } = client
+        .request(ClientRequest::SetDictationSettings {
+            settings: rein_protocol::DictationSettings {
+                generator_id: Some(generator.id.clone()),
+                model: Some("speech-model".into()),
+                language: None,
+            },
+        })
+        .await
+        .expect("save dictation")
+    else {
+        panic!("unexpected SetDictationSettings response");
+    };
+    assert!(settings.enabled());
+
+    let answer = client
+        .request(ClientRequest::TranscribeAudio {
+            blob: blob.id.clone(),
+        })
+        .await
+        .expect("transcribe");
+    assert_eq!(
+        answer,
+        ResponseBody::Transcription {
+            text: "ship it".into()
+        }
+    );
+
+    // The recording is gone once its text is back.
+    let gone = client
+        .request(ClientRequest::GetBlob {
+            id: blob.id.clone(),
+            range: None,
+            thumbnail: false,
+        })
+        .await
+        .expect_err("deleted");
+    assert_eq!(gone.code, ProtoErrorCode::NotFound);
+    daemon.stop().await;
+}
