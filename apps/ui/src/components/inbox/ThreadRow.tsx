@@ -14,6 +14,7 @@ import { useTranslation } from "react-i18next";
 import { AgentGlyph } from "@/components/agent/AgentGlyph";
 import { ThreadMenuItems } from "@/components/inbox/ThreadMenu";
 import { snoozeWakeLabel } from "@/components/shell/snoozeWake";
+import { HarnessIcon } from "@/components/thread/HarnessIcon";
 import { Menu, MenuContent, MenuContextTrigger, MenuTrigger } from "@/components/ui/menu";
 import { Tip } from "@/components/ui/tooltip";
 import { settleAndAdvance } from "@/features/threads/flow";
@@ -164,13 +165,10 @@ export function ThreadRow({
       ? t("row.resumes", { time: absoluteTime(resumeAt) })
       : t(`row.status.${status.key}`, { rate: status.rate, what: status.what });
   const model = threadMenuModel(thread, { now, lifecycle });
-  const meta = [
-    context,
-    showHost ? (host?.name ?? thread.host) : null,
-    harnessLabel(thread.harness),
-  ]
-    .filter(Boolean)
-    .join(" · ");
+  // The harness shows as its logo at the end of line 2, so its name no longer
+  // crowds out the project and branch.
+  const meta = [context, showHost ? (host?.name ?? thread.host) : null].filter(Boolean).join(" · ");
+  const harness = harnessLabel(thread.harness);
 
   const shortcut = (command: CommandId) => (selected ? command : undefined);
   // No hover action while the daemon would refuse it (a running turn).
@@ -261,7 +259,7 @@ export function ThreadRow({
               <span className="q-row-time q-num">{formatAge(thread.last_activity, now)}</span>
             </span>
             <span className="q-row-l2">
-              <span className="q-row-meta">{meta}</span>
+              {meta ? <span className="q-row-meta">{meta}</span> : null}
               {thread.branch ? (
                 <span className="q-row-branch" title={thread.branch}>
                   <GitBranchIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
@@ -285,6 +283,9 @@ export function ThreadRow({
                   {statusText}
                 </span>
               )}
+              <span className="q-row-harness" role="img" aria-label={harness} title={harness}>
+                <HarnessIcon harness={thread.harness} className="size-full" />
+              </span>
             </span>
           </span>
         </MenuContextTrigger>

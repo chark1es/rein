@@ -52,6 +52,7 @@ jobs:
       ios: ${{ steps.gate.outputs.ios }}
       packaging: ${{ steps.gate.outputs.packaging }}
       docker: ${{ steps.gate.outputs.docker }}
+      docs: ${{ steps.gate.outputs.docs }}
     steps:
       # On pull_request the filter lists the PR's files through the API, so no
       # checkout is needed.
@@ -143,6 +144,11 @@ jobs:
               - 'rustfmt.toml'
               - 'deploy/Dockerfile'
               - '.dockerignore'
+            # Markdown anywhere, and the link check itself.
+            docs:
+              - *ci
+              - '**/*.md'
+              - 'scripts/check-doc-links.mjs'
       - name: Resolve the job gates
         id: gate
         env:
@@ -150,7 +156,7 @@ jobs:
           OUTCOME: ${{ steps.filter.outcome }}
           FILTERS: ${{ toJSON(steps.filter.outputs) }}
         run: |
-          for gate in rust bindings wasm ui desktop android ios packaging docker; do
+          for gate in rust bindings wasm ui desktop android ios packaging docker docs; do
             value=true
             if [[ "${EVENT}" == "pull_request" && "${OUTCOME}" == "success" ]]; then
               value="$(jq -r --arg gate "${gate}" '.[$gate] // "true"' <<<"${FILTERS}")"
@@ -525,6 +531,17 @@ jobs:
           cache-from: type=gha,scope=connect-amd64
           cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=connect-amd64' || '' }}
 
+  docs:
+    name: Docs links
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.docs != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      # Node ships on the runner image; the script has no dependencies.
+      - run: node scripts/check-doc-links.mjs
+
   # Branch protection requires this job by its name, `Check`. It fails when any
   # other job fails, is cancelled, or is skipped although `changes` said it was
   # needed, so adding or splitting jobs needs no ruleset change: add every new
@@ -548,6 +565,7 @@ jobs:
       - mobile-ios
       - packaging
       - docker
+      - docs
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -572,7 +590,8 @@ jobs:
                 "mobile-android": "android",
                 "mobile-ios": "ios",
                 "packaging": "packaging",
-                "docker": "docker"
+                "docker": "docker",
+                "docs": "docs"
               } as $gate_of
             | all(to_entries[];
                 .value.result == "success"

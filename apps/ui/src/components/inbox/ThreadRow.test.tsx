@@ -103,6 +103,12 @@ describe("ThreadRow branch", () => {
     renderRow(null);
     expect(document.querySelector(".q-row-branch")).toBeNull();
   });
+
+  it("names the harness by its logo, not in the meta text", () => {
+    renderRow("rein/fix-the-login-loop");
+    expect(screen.getByRole("img", { name: "Claude Code" })).not.toBeNull();
+    expect(document.querySelector(".q-row-meta")?.textContent ?? "").not.toContain("Claude Code");
+  });
 });
 
 const host: HostSummary = {
