@@ -2378,6 +2378,48 @@ describe("NewThreadView drafts", () => {
       expect(textarea().value).toBe("run the tests");
     });
 
+    const earlierPrompt = () => {
+      mock.state.threads = {
+        t1: {
+          thread_id: "t1",
+          host: "host_a",
+          workspace_path: DEFAULT_NEW_THREAD_WORKSPACE,
+          last_activity: "2026-12-01T00:00:00Z",
+        },
+      };
+      mock.state.logs = {
+        t1: {
+          turns: [{ items: [{ kind: "message", role: "user", text: "run the tests" }] }],
+          pending: [],
+        },
+      };
+    };
+
+    it("starts the recalled prompt from an empty draft", async () => {
+      earlierPrompt();
+      mock.createThread.mockResolvedValue(true);
+      await ready();
+      fireEvent.keyDown(textarea(), { key: "ArrowUp" });
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+      await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+      expect(mock.createThread.mock.calls[0]?.[0]).toMatchObject({ prompt: "run the tests" });
+    });
+
+    it("starts the recalled prompt and keeps the saved draft", async () => {
+      earlierPrompt();
+      mock.createThread.mockResolvedValue(true);
+      await ready();
+      fireEvent.change(textarea(), { target: { value: "half-written idea" } });
+      fireEvent.keyDown(textarea(), { key: "ArrowUp" });
+      expect(textarea().value).toBe("run the tests");
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+      await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+      expect(mock.createThread.mock.calls[0]?.[0]).toMatchObject({ prompt: "run the tests" });
+      await waitFor(() => expect(textarea().value).toBe("half-written idea"));
+      flushDrafts();
+      expect(readNewThreadDraft("host_a", DEFAULT_NEW_THREAD_WORKSPACE)).toBe("half-written idea");
+    });
+
     it("starts in the background with Cmd/Ctrl+Alt+Enter and clears the draft for the next task", async () => {
       let finish: (ok: boolean) => void = () => undefined;
       mock.createThread.mockImplementation(

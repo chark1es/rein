@@ -37,6 +37,11 @@ export type NewThreadDraftSubmission = {
   /** The slot the visible text belongs to. */
   slotWorkspace: string;
   revision: DraftRevision | null;
+  /**
+   * The text sent was a recalled prompt, not the slot's draft: a successful
+   * start leaves the draft where it is (ADR-111).
+   */
+  keepDraft?: boolean;
 };
 
 export type NewThreadDraftOptions = {

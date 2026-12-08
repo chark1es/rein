@@ -690,6 +690,9 @@ export function NewThreadView() {
     onBackground: () => void submit({ background: true }),
     dropRoot: rootRef,
   });
+  /** Recall's place, for a start that settles after the press. */
+  const editorHistory = editor.history;
+  const resetEditorHistory = editor.resetHistory;
   // Another slot is another draft: recall starts over there.
   // biome-ignore lint/correctness/useExhaustiveDependencies: runs when the slot changes.
   useEffect(() => {
@@ -802,16 +805,30 @@ export function NewThreadView() {
     [],
   );
 
-  /** Clears what a successful start sent, unless newer text replaced it. */
+  /**
+   * Clears what a successful start sent, unless newer text replaced it. A
+   * recalled prompt (`keepDraft`) leaves the slot's draft alone, and the box
+   * shows that draft again. `historyIndex` is where recall stood at the press:
+   * a newer recall the person made while it ran stays on screen.
+   */
   const settleStarted = useCallback(
-    (submission: PendingDraftStart["submission"], isChat: boolean, sentKeys: readonly string[]) => {
+    (
+      submission: PendingDraftStart["submission"],
+      isChat: boolean,
+      sentKeys: readonly string[],
+      historyIndex = -1,
+    ) => {
       const session = sessionRef.current;
       if (session) {
         // Only the text's own slot, and only while it still holds the
         // revision that was sent: newer text from another tab survives.
-        session.clearSubmitted(submission);
-        setPrompt(session.snapshot().text);
-      } else {
+        if (!submission.keepDraft) session.clearSubmitted(submission);
+        const recalledNow = editorHistory.current.index;
+        if (recalledNow < 0 || recalledNow === historyIndex) {
+          resetEditorHistory();
+          setPrompt(session.snapshot().text);
+        }
+      } else if (!submission.keepDraft) {
         drafts.clearNewThreadDraftIfRevision(
           submission.host,
           submission.slotWorkspace,
@@ -827,7 +844,7 @@ export function NewThreadView() {
         sentKeys,
       );
     },
-    [],
+    [editorHistory, resetEditorHistory],
   );
 
   /**
@@ -878,8 +895,17 @@ export function NewThreadView() {
     const draft = session.submission(target() || CHAT_DRAFT_SLOT);
     if (!draft || !hostEligible(draft.host)) return;
     if (!model.trim() && !agentPicksModel) return;
+    // Send what is on screen. A recalled prompt is shown without touching the
+    // slot's draft (recall never writes it), so the slot keeps the person's
+    // in-progress text and a successful start must not clear it.
+    const historyIndex = editor.history.current.index;
+    const recalled = historyIndex >= 0;
+    const typed = recalled ? prompt : draft.text;
+    const submission: PendingDraftStart["submission"] = recalled
+      ? { ...draft, text: typed, keepDraft: true }
+      : draft;
     const sentReferences = references;
-    if (!draft.text.trim() && attachments.attachments.length === 0 && sentReferences.length === 0)
+    if (!typed.trim() && attachments.attachments.length === 0 && sentReferences.length === 0)
       return;
     // The press's snapshot: the slot (`draft`, above) and the tray's chips,
     // confirmed with the daemon (awaited: a draft left idle past the recheck
@@ -894,7 +920,7 @@ export function NewThreadView() {
       preparing.current = false;
     }
     if (sent === null) return;
-    if (!draft.text.trim() && sent.attachments.length === 0 && sentReferences.length === 0) return;
+    if (!typed.trim() && sent.attachments.length === 0 && sentReferences.length === 0) return;
     const origin = options.fromOrigin ?? fromOrigin;
     const input: PendingDraftStart["input"] = {
       host: draft.host,
@@ -916,7 +942,7 @@ export function NewThreadView() {
               isNativeList(catalogs[catalogKey(harness, harness === "acp" ? agentId : null)]),
             ),
       // Chips go along as plain lines after the text (ADR-111).
-      prompt: composerMessage(draft.text.trim(), sentReferences).trim(),
+      prompt: composerMessage(typed.trim(), sentReferences).trim(),
       attachments: sent.attachments,
       runtimeMode,
       reasoningEffort: effortPicked ? reasoningEffort : null,
@@ -926,7 +952,7 @@ export function NewThreadView() {
       chat,
     };
     if (options.background) {
-      await startInBackground(input, draft, sent, sentReferences);
+      await startInBackground(input, submission, sent, sentReferences, historyIndex);
       return;
     }
     // Saved with the draft's slot before it is sent, so a lost answer is
@@ -935,7 +961,7 @@ export function NewThreadView() {
       ? {
           startId: newStartId(),
           input,
-          submission: draft,
+          submission,
           attachmentKeys: sent.keys,
           at: Date.now(),
         }
@@ -943,7 +969,7 @@ export function NewThreadView() {
     if (pending) writePendingDraftStart(pending);
     const result = await runStart(pending, input, pending?.startId ?? "local");
     if (result.ok) {
-      settleStarted(draft, chat, sent.keys);
+      settleStarted(submission, chat, sent.keys, historyIndex);
       clearSentReferences(draftReferencesKey(draft), sentReferences);
       return;
     }
@@ -963,9 +989,10 @@ export function NewThreadView() {
     draft: PendingDraftStart["submission"],
     sent: { attachments: PendingDraftStart["input"]["attachments"]; keys: string[] },
     sentReferences: readonly ComposerReference[],
+    historyIndex: number,
   ) => {
     const refsKey = draftReferencesKey(draft);
-    settleStarted(draft, input.chat === true, sent.keys);
+    settleStarted(draft, input.chat === true, sent.keys, historyIndex);
     clearSentReferences(refsKey, sentReferences);
     textareaRef.current?.focus();
     const result = await startThread({ ...input, fromDraft: true, background: true });
