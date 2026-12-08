@@ -172,6 +172,8 @@ export function useThreadDrag(input: {
   const latest = useRef(input);
   latest.current = input;
   const session = useRef<Session | null>(null);
+  /** The composer a drag is held over, outlined while it would take the thread. */
+  const heldOver = useRef<HTMLElement | null>(null);
   const sweepSession = useRef<DragSession | null>(null);
 
   const clearSlides = (current: Session) => {
@@ -372,13 +374,11 @@ export function useThreadDrag(input: {
     current.frame = requestAnimationFrame(tick);
   }
 
-  /** The composer a drag is held over, outlined while it would take the thread. */
-  let heldOver: HTMLElement | null = null;
   function holdOver(target: HTMLElement | null): void {
-    if (heldOver === target) return;
-    heldOver?.classList.remove("q-drop-ref");
-    heldOver = target;
-    heldOver?.classList.add("q-drop-ref");
+    if (heldOver.current === target) return;
+    heldOver.current?.classList.remove("q-drop-ref");
+    heldOver.current = target;
+    target?.classList.add("q-drop-ref");
   }
 
   function end(current: Session, commit: boolean): void {
