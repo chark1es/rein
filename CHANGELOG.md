@@ -15,8 +15,9 @@ All notable changes to rein are recorded here. The format follows
   were. **Undo** moves it back only to a project on the same computer. Its side chats and
   subagents move with it, including one asked as the move starts. Refused while a turn runs in the
   thread or in any of them, each time saying why. Only a project on the thread's own computer is a
-  destination, and an imported or forked thread is grouped under its new project. A chat's folder can become a project in place and shows in the sidebar at once;
-  a side chat or a chat on another host cannot, and a failed attempt leaves no stray project.
+  destination, and an imported or forked thread is grouped under its new project. A chat's folder
+  can become a project in place and shows in the sidebar at once; a side chat or a chat on another
+  host cannot, and a failed attempt leaves no stray project.
 - **Side chats.** Send `/btw <question>` (or `/side`) to ask about a thread without adding to it.
   The answer appears in the right panel's **Side chat** tab, and **Add to chat** quotes it into the
   thread's composer. Side chats never clutter the sidebar or the palette's recent threads, stay
