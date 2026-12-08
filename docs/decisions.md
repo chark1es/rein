@@ -7090,3 +7090,81 @@ Rejected: closing the old socket at 150 ms and re-dialing it (a slow but live so
 thrown away); a second `SecureTransport` beside the first (two sessions for one device, and
 `ReinClient` would have to choose); arming the race on every focus event (a window switch on a
 desktop is not a resume, and costs a socket each time).
+
+## ADR-114: Copy-on-write projection, rows that redraw only when they change, and budgets that keep it so
+
+**Status:** Accepted
+
+**Context.** A code read against T3 Code (2026-12-07) found that rein does work proportional to
+the whole thread, or the whole app, for every event. `foldEvent` copied every turn and its items on
+every event (`cloneLog`), so a replay cost O(events × turns) and every turn got a new identity on
+each flush; it also edited a streaming message's text in place on an item shared with the previous
+state. `applyEvent` copied the thread's summary and the whole `threads` map for every
+thread-scoped event, so every streamed token, of any thread, redrew the sidebar, the phone inbox
+and the 19 components that read `state.threads`; the sidebar and the phone inbox also read the
+whole state. No row was memoised, `Markdown` parsed the whole message on every flush and Shiki
+highlighted every code block again for every token, with no cache. `IdePane` (CodeMirror),
+`TerminalPanel` (xterm and WebGL), `UsagePage` and the diff grammars were in the startup bundle.
+`ThreadStream` was reused across threads, so its "at the end" flag and scroll offset carried from
+one thread into the next. Opened logs stayed in memory forever. Nothing measured any of this.
+ADR-101 (fix batch C) had already cut what a thread open reads; this ADR is the rendering half.
+
+**Decision.**
+
+- **The fold is copy-on-write.** `foldEvent` works on a draft: the log and its `turns` array are
+  copied on the first change, a turn on the first event that touches it, and items are replaced,
+  never edited. An event that changes nothing returns the input log itself. `foldEvents` folds a
+  batch (a `get_thread` page, the events held during a load) into one draft, so each turn is
+  copied at most once per batch. Lookups search from the newest row, where almost every event
+  lands.
+- **The store keeps identities.** `applyEvent` builds the summary patch an event implies and copies
+  the summary, and the `threads` map, only when a field actually changes; a log is replaced only
+  when the fold or the cursor changed it. The sidebar and the phone inbox read the inbox's inputs
+  field by field (`useInboxInput`) instead of the whole state. The daemon publishes a summary only
+  when its signature changes (never per token), so the list is quiet while an agent streams.
+- **Rows are memoised.** `TurnBlock` is `memo` with a comparator that ignores the `turns` array
+  except for the one answer it reads from it (whether the row can be forked from), and
+  `ThreadPane` passes a stable edit callback. React Compiler was not adopted: with Vite 8 and
+  `@vitejs/plugin-react` 6 (which no longer runs Babel) it needs `@rolldown/plugin-babel`,
+  `@babel/core` and `babel-plugin-react-compiler`, a Babel pass over every file, and a check that
+  no component silently bails out; the targeted memo plus the store's identities already meet the
+  render budget. It stays an option if a later budget needs it.
+- **A streaming reply parses only its open tail.** `splitMarkdownBlocks` cuts the text at blank
+  lines that close every open block (not inside a fence, not before indented or list content), and
+  keeps the text whole when it uses syntax that ties blocks together (link definitions, footnotes,
+  HTML blocks); forge Markdown with raw HTML is never cut. Each block is a memoised render. Code in
+  the block still being written is left plain until the reply stops changing, and highlighted HTML
+  is kept in a least-recently-used cache (400 entries, 8 M characters) that a remount reads
+  synchronously. The idea follows T3's `markdownStreamBlocks.ts`.
+- **Large screens load on first use.** `lazyPanes.tsx` wraps the editor, Usage and the terminal in
+  `React.lazy`; `useDiffTokens` imports its grammar module (`highlightGrammar.ts`) on first use,
+  where plain text was already drawn first.
+- **One stream per thread.** `ThreadPane` keys `ThreadStream` by thread. A thread never seen opens
+  at its end before the first paint (`initialOffset` past the end, then `scrollToIndex` in a layout
+  effect); leaving a thread remembers whether it was at the end, its offset and the virtualizer's
+  measurements (40 threads, least recently used first), and going back restores them.
+- **Opened logs are bounded.** The 16 most recently opened threads keep their logs in memory
+  (`OPEN_LOGS_MAX`); past that the least recently opened is dropped unless it is on screen,
+  selected, loading or has unconfirmed messages. Opening it again draws the saved copy and reads
+  the live one beside it (ADR-101). T3 uses a 5-minute idle TTL; a count is deterministic and
+  bounds memory directly.
+- **Budgets fail CI** (`docs/performance.md`): a fold time ceiling and exact identity checks for the
+  projection, a render-count test for streaming (no sidebar commit, one message body per token),
+  an equivalence test for the Markdown split at every prefix of tricky samples, and a startup
+  bundle budget (`bundle-budget.json`, gzip of what `index.html` loads) checked after the CI build.
+
+Measured (desktop, Node 24 and jsdom):
+
+| | Before | After |
+| --- | --- | --- |
+| Fold a 400-turn journal (32,000 events) | 1,141 ms | 63 ms |
+| One streamed token into that thread | 75 µs | 2 µs |
+| Sidebar commits while 20 tokens stream | 20 | 0 |
+| Message bodies redrawn for 20 tokens, 4 turns on screen | 80 | 20 |
+| Render per flush, 15.6 KB reply streaming | 40 ms | 3.3 ms |
+| Startup bundle, gzip (raw) | 1,100.6 KB (3,860 KB) | 843.7 KB (2,923 KB) |
+
+Rejected: React Compiler (above); a time-to-live for opened logs (non-deterministic in tests, and a
+count bounds memory directly); highlighting a streaming block on every token with a debounce
+(still Shiki per pause, and the colours would flicker); virtualising per timeline entry instead of
+per turn (a larger change of the stream's layout, left for later).
