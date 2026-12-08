@@ -74,7 +74,7 @@ export function ReferenceChips({
             )}
             <Tip label={card} type="description" side="top">
               {/* biome-ignore lint/a11y/noNoninteractiveTabindex: the chip is focusable so its card shows from the keyboard. */}
-              <span className="min-w-0 truncate" tabIndex={0}>
+              <span className="min-w-0 truncate" role="note" tabIndex={0} aria-label={label}>
                 {label}
               </span>
             </Tip>
