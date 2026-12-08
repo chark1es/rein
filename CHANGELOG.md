@@ -18,6 +18,20 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **"Couldn't reach the daemon" on Windows.** The desktop app's daemon could stop answering a few
+  minutes after it started: every `git` it ran hung before doing anything, dozens piled up, and the
+  thread list timed out. The daemon reads the desktop app's control channel on its stdin, and on
+  Windows a program that inherited that stdin waited forever behind the daemon's own read. Nothing
+  the daemon starts shares its stdin any more; a `git` that runs out of time is ended along with
+  the real `git.exe` that Git for Windows' launcher starts, and any still running when the daemon
+  exits; and listing or clearing worktrees, saving their settings or reading a thread's git status
+  no longer holds the thread list behind it. After updating, the stuck `git` processes go away
+  when the app restarts the daemon; if any are left, they can be ended in Task Manager.
+- **After an update the app always runs its own daemon.** A daemon left running by an earlier
+  launch of the app (after a crash, or an update that could not stop it) kept being used, at its
+  old version and without the app's control channel. Like T3 Code, the app now replaces it when it
+  starts: at once when no turn runs, otherwise as soon as the last one finishes, or once it has
+  stopped answering for a minute. A daemon from another install is left alone.
 - **Smoother, calmer motion on desktop and phone.** One set of timings and one fast-start curve
   everywhere, and nothing makes you wait on an animation (ADR-102). Picking a thread, switching
   views and changing phone tabs happen at once instead of fading in. Phone sheets now rise when they

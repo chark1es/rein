@@ -35,6 +35,7 @@ mod remote_updates;
 mod settings;
 mod shutdown;
 mod stall;
+mod takeover;
 mod tray;
 mod update_machine;
 mod updates;

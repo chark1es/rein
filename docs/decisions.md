@@ -6607,6 +6607,93 @@ page on the origin reaches the real APIs); a CSP `<meta>` in the build (cannot c
 offline (nothing safe to cache); a camera QR decoder (a new dependency for a flow same-account
 computers no longer need).
 
+## ADR-099: Children never share the daemon's stdin, and the app replaces a daemon it did not start
+
+**Status:** Accepted
+
+**The hang.** ADR-095 made the bundled daemon's stdin the desktop app's control channel, and the
+daemon keeps a blocking read pending on it for its whole life. A child the daemon spawned without
+naming a stdin (Rust's `Command::spawn` and `status` inherit it) got that pipe. On Windows the pipe
+is synchronous: Git for Windows' launcher and its MSYS2 runtime query their stdin handle when they
+start, and that query waits behind the daemon's pending read, which never finishes. Every `git`
+the worktree listing ran (`rev-parse --git-dir`, `--git-common-dir`) hung at 0 % CPU; the
+timeout killed only the launcher (`cmd\git.exe`), so the real `mingw64\bin\git.exe` stayed
+behind, and on one machine 48 piled up. The listing ran on the connection's receive loop, so the
+thread list sent after it on the same socket timed out and the app said it could not reach the
+daemon. On Unix the same inheritance would have let a child read the app's control lines.
+
+**The fix, at the root.**
+
+- When the app starts the daemon with the control channel, `capture_launch_env` (in `main`,
+  before any thread exists) moves stdin to a private, non-inheritable handle that only the
+  channel's reader holds, and puts an empty stdin in its place: `NUL` through `SetStdHandle` on
+  Windows (the inheritable original is closed), `/dev/null` with `dup2` on Unix (the copy is
+  close-on-exec). Every later child, in this crate or any other (harnesses, `gh`, the proxy),
+  inherits nothing. If the move fails the reader falls back to the real stdin and says so.
+- The daemon's own helpers name an empty stdin anyway: the git builders (`git_command`, the
+  bounded runner), the untracked-files listing, the supervisor's `kill`/`taskkill`.
+- A bounded git call runs as its own process tree (`process_tree::ChildTree`): its own process
+  group on Unix, its own job object on Windows. Standard Rust cannot create a process straight
+  into a job (`PROC_THREAD_ATTRIBUTE_JOB_LIST` needs `CommandExt::raw_attribute`, not stable), so
+  the child is created suspended, joins the job, then its one thread is resumed (found in a thread
+  snapshot, since `main_thread_handle` is not stable either). A resume that fails is retried
+  twice; then the never-run child is ended and spawned again without a job, with a warning, so the
+  git call still works. A timeout ends the whole tree. The job is not kill-on-close, so a helper
+  git detaches on purpose after a normal exit (`gc --auto`) keeps running.
+- Every tree is registered while it runs. A tree leads its own group or job, so the desktop app's
+  stop (a signal to the daemon's group, or ending its job) no longer reaches it; when `reind`
+  exits, `main` (and the restart-for-update exit, which skips `main`'s) ends every tree still
+  registered and refuses new ones. The registry is process-wide, so this runs there, not in the
+  daemon's own shutdown (tests run several daemons in one process). A tree leaves the registry
+  under its lock as its child is reaped, so a closing registry never signals a reused id.
+- `ListWorktrees`, `ClearWorktrees`, `SetWorktreeSettings` (which runs git in every project to
+  check the location) and `GitStatus` answer from their own task, like commits and pushes already
+  did. A settings save takes a ticket on the receive loop; a save that finishes after a later one
+  applied changes nothing, so the result is the same as saving in order. Saves write one at a
+  time under their own lock, so taking a ticket never waits on a write's fsync.
+
+Tests: a re-run of the test binary plays the daemon, with its stdin a pipe the test holds open and
+a reader blocked on it; a probe through the git helper, a default spawn and a `ChildTree` must all
+see end-of-file at once, and the reader must still get the next control line. Without the fix the
+stand-in hangs. A killed tree takes a grandchild with it, and closing the registry ends a running
+tree and refuses the next. An integration test makes `.git/HEAD` a FIFO so every git on that
+repository blocks; with a worktree listing and a git status of that checkout in flight, the thread
+list must answer first.
+
+**The update.** The install side already did what T3 Code does: stop the backend, verify, install
+silently, relaunch, restart the backend if the install failed. The gap was the start: the shell
+used whatever answered on port 47800. T3 Code never reuses a backend it did not start; it ends one
+an earlier desktop left and starts its own. So before the first start of a launch the shell reads
+`/healthz` (version, running turns) and counts the processes that run this install's bundled
+`reind` but were not started by this launch (`leftovers`, the identity check the update stop
+uses). The identity also matches the names `reind update` moves the binary aside to in the same
+folder (`reind.old.exe`, `reind.failed.exe`, `reind.previous.exe`; no extension on Unix). Which
+name a running daemon reports after such a rename depends on the system: Linux's
+`/proc/<pid>/exe` and macOS's `proc_pidpath` follow the file to its new name, while Windows'
+`QueryFullProcessImageNameW` usually keeps the path the process started from. Matching both is
+right either way, as matching a replaced Linux binary's ` (deleted)` link already was. Whether a
+manual installer run over a live `reind` leaves any other name is for the Windows device test.
+The leftovers are found by executable, so a daemon that holds the port but does not answer
+`/healthz` is still looked for; a process list that cannot be read is logged and the takeover
+skipped, never taken for "none".
+`takeover::decide`:
+
+- a leftover is stopped and this app's own daemon started: at once with no turn running, else in
+  the background once the last turn finishes (polled every 15 s), so a restart never stops a
+  turn; the old daemon is used meanwhile. A missed answer is never taken for idle, at the first
+  check or later: only an idle answer, a free port, or four silent checks in a row with the port
+  still held (wedged) lets it go ahead. It is done once per launch, so a bundled binary that is itself old
+  cannot cause a loop;
+- with no leftover, the daemon belongs to another install (`reind` on `PATH`, a service): it is
+  kept, and a different version is logged. Stopping it would fight whatever manages it; it updates
+  itself through its own updater (ADR-095).
+
+**Rejected:** killing a child's tree by walking descendants after the fact (racy, and the
+launcher's child is already orphaned); a kill-on-close job (ends `gc --auto` after every normal
+run); `PROC_THREAD_ATTRIBUTE_JOB_LIST` (needs an unstable standard-library API); asking before
+replacing a leftover (no turn is ever stopped, so there is nothing to ask); restarting another
+install's daemon.
+
 ## ADR-102: One motion system, and navigation that never waits on it
 
 **Status:** Accepted
