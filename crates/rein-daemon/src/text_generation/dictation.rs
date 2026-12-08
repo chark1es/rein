@@ -106,7 +106,9 @@ impl From<DictationError> for ProtoError {
 }
 
 /// Trims the free-text fields and turns an empty one into `None`.
-pub(super) fn normalize(settings: DictationSettings) -> Result<DictationSettings, TextGenerationError> {
+pub(super) fn normalize(
+    settings: DictationSettings,
+) -> Result<DictationSettings, TextGenerationError> {
     fn field(value: Option<String>, label: &str) -> Result<Option<String>, TextGenerationError> {
         let Some(value) = value.map(|value| value.trim().to_owned()) else {
             return Ok(None);
@@ -250,7 +252,9 @@ impl TextGenerationService {
     /// answer: the recording held no speech.
     pub async fn transcribe(&self, audio: &[u8], mime: &str) -> Result<String, DictationError> {
         if audio.is_empty() {
-            return Err(DictationError::InvalidAudio("the recording is empty".into()));
+            return Err(DictationError::InvalidAudio(
+                "the recording is empty".into(),
+            ));
         }
         if audio.len() > MAX_RECORDING_BYTES {
             return Err(DictationError::InvalidAudio(format!(
@@ -277,10 +281,7 @@ impl TextGenerationService {
                 "only an OpenAI-compatible text generator can transcribe".into(),
             ));
         }
-        let key = key
-            .as_deref()
-            .map(str::trim)
-            .filter(|key| !key.is_empty());
+        let key = key.as_deref().map(str::trim).filter(|key| !key.is_empty());
         let boundary = format!("rein-{:032x}", rand::random::<u128>());
         let body = multipart_body(
             &boundary,
@@ -314,15 +315,19 @@ impl TextGenerationService {
                 if error.is_timeout() {
                     DictationError::Timeout
                 } else {
-                    failed(format!("could not reach the transcription service: {error}"))
+                    failed(format!(
+                        "could not reach the transcription service: {error}"
+                    ))
                 }
             })?;
         let status = response.status();
-        let (bytes, truncated) =
-            tokio::time::timeout(TRANSCRIBE_TIMEOUT, read_response_capped(&mut response, REPLY_MAX_BYTES))
-                .await
-                .map_err(|_| DictationError::Timeout)?
-                .map_err(|error| failed(format!("read the transcription reply: {error}")))?;
+        let (bytes, truncated) = tokio::time::timeout(
+            TRANSCRIBE_TIMEOUT,
+            read_response_capped(&mut response, REPLY_MAX_BYTES),
+        )
+        .await
+        .map_err(|_| DictationError::Timeout)?
+        .map_err(|error| failed(format!("read the transcription reply: {error}")))?;
         let body = String::from_utf8_lossy(&bytes).into_owned();
         if !status.is_success() {
             let detail = excerpt(&redact_secrets(body.trim(), key));
@@ -573,10 +578,7 @@ mod tests {
             .expect("reopen")
             .with_file_keys()
             .expect("file keys");
-        assert_eq!(
-            reopened.dictation_settings().await,
-            settings(&id, "speech")
-        );
+        assert_eq!(reopened.dictation_settings().await, settings(&id, "speech"));
         reopened.remove_generator(&id).await.expect("remove");
         assert!(!reopened.dictation_settings().await.enabled());
     }

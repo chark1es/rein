@@ -1,5 +1,6 @@
 import type { TFunction } from "i18next";
-import { CircleAlertIcon, FileTextIcon, RotateCcwIcon, XIcon } from "lucide-react";
+import { CircleAlertIcon, FileTextIcon, PencilIcon, RotateCcwIcon, XIcon } from "lucide-react";
+import { useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
@@ -7,6 +8,7 @@ import { Tip } from "@/components/ui/tooltip";
 import { formatNumber, i18n } from "@/lib/i18n";
 import { useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
+import { ImageAnnotator } from "./ImageAnnotator";
 import { describeUploadFailure, formatBytes } from "./upload";
 import type { AttachmentDraft } from "./use-attachments";
 import { useBlobUrl } from "./use-blob";
@@ -67,17 +69,49 @@ function RestoredThumbnail({ id }: { id: string }) {
   return <img src={url} alt="" />;
 }
 
+/**
+ * Whether a chip's image can be drawn on: its bytes are here (picked or
+ * pasted on this device, not a reference a reload or rewind brought back)
+ * and it is an image the webview can decode.
+ */
+export function canAnnotate(task: AttachmentDraft): boolean {
+  return (
+    !task.restored &&
+    !task.invalid &&
+    task.previewUrl !== null &&
+    task.file.size > 0 &&
+    /^image\/(png|jpeg|webp|gif)$/.test(task.file.type)
+  );
+}
+
 function Chip({ task, onRemove }: { task: AttachmentDraft; onRemove: () => void }) {
   const { t } = useTranslation(["composer", "common"]);
+  const [editing, setEditing] = useState(false);
   const failed = Boolean(task.failure) && (task.invalid || task.snapshot.phase === "failed");
   const percent = progressPercent(task);
   const busy = !task.invalid && task.snapshot.phase !== "done" && task.snapshot.phase !== "failed";
+  const editable = canAnnotate(task);
 
   return (
     <div
       className={cn("q-att", failed && "bad")}
       title={`${task.file.name} · ${formatBytes(task.restored?.size ?? task.file.size)}`}
     >
+      {editable && task.previewUrl ? (
+        <Tip label={t("attachments.annotate.open", { name: task.file.name })}>
+          <button
+            type="button"
+            className="q-att-ic q-att-edit"
+            onClick={() => setEditing(true)}
+            aria-label={t("attachments.annotate.open", { name: task.file.name })}
+          >
+            <img src={task.previewUrl} alt="" />
+            <span className="q-att-edit-badge" aria-hidden>
+              <PencilIcon className="q-icon s12" strokeWidth={2} />
+            </span>
+          </button>
+        </Tip>
+      ) : (
       <span className="q-att-ic" aria-hidden>
         {task.previewUrl ? (
           <img src={task.previewUrl} alt="" />
@@ -89,6 +123,16 @@ function Chip({ task, onRemove }: { task: AttachmentDraft; onRemove: () => void 
           <FileTextIcon className="q-icon s14" strokeWidth={1.5} />
         )}
       </span>
+      )}
+      {editing ? (
+        <ImageAnnotator
+          itemKey={task.key}
+          original={task.annotation?.original ?? task.file}
+          initialMarks={task.annotation?.marks ?? []}
+          annotated={Boolean(task.annotation)}
+          onClose={() => setEditing(false)}
+        />
+      ) : null}
       <span className="q-att-tx">
         <span className="q-att-nm">{task.file.name}</span>
         {task.snapshot.phase === "hashing" && !task.invalid ? (

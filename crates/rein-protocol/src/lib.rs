@@ -178,10 +178,10 @@ pub use terminal::{
 };
 pub use text_generation::{
     DictationSettings, MAX_DICTATION_FIELD_CHARS, MAX_SOURCE_CONTROL_INSTRUCTIONS,
-    SourceControlModelMode, SourceControlModelSetting,
-    TextGenerationSettings, TextGenerationSettingsUpdate, TextGenerator, TextGeneratorDraft,
-    TextGeneratorId, TextGeneratorKind, TextGeneratorPatch, TextGeneratorTestReport,
-    TitleModelMode, TitleModelSetting,
+    SourceControlModelMode, SourceControlModelSetting, TextGenerationSettings,
+    TextGenerationSettingsUpdate, TextGenerator, TextGeneratorDraft, TextGeneratorId,
+    TextGeneratorKind, TextGeneratorPatch, TextGeneratorTestReport, TitleModelMode,
+    TitleModelSetting,
 };
 pub use transport::{
     TransportPathKind, TransportPathState, TransportPathStatus, TransportSessionState,
