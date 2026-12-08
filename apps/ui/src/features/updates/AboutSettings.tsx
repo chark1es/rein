@@ -13,6 +13,7 @@ import {
   setAutoCheck,
   useAppUpdate,
 } from "./appUpdateStore";
+import { PhoneInterfaceRows } from "./PhoneInterface";
 
 function checkedLabel(checkedAtMs: number, now = Date.now()): string {
   if (now - checkedAtMs < 60_000) return i18n.t("settings:about.justNow");
@@ -85,6 +86,8 @@ export function AboutSettings() {
     return (
       <div className="q-group">
         <h2>{t("about.title")}</h2>
+        {/* The phone's own version and interface updates (ADR-120). */}
+        {shell === "mobile" ? <PhoneInterfaceRows /> : null}
         <div className="q-field">
           <div className="lab">
             <div className="t">{t("about.daemonVersion")}</div>

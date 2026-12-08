@@ -158,6 +158,12 @@
     "confirmBodyUnknown": "Los agentes en ejecución en este equipo se detendrán y rein volverá con la versión {{version}}.",
     "confirmAction": "Reiniciar"
   },
+  "ota": {
+    "ready": "Hay una actualización lista",
+    "readyBody": "Se usará la próxima vez que abras rein.",
+    "restart": "Reiniciar",
+    "applyFailed": "No se pudo reiniciar con la actualización."
+  },
   "errors": {
     "notConnected": {
       "message": "El daemon no está conectado.",

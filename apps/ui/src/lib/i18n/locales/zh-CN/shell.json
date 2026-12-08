@@ -154,6 +154,12 @@
     "confirmBodyUnknown": "这台电脑上正在运行的智能体将会停止，rein 将以 {{version}} 重新启动。",
     "confirmAction": "重启"
   },
+  "ota": {
+    "ready": "更新已就绪",
+    "readyBody": "下次打开 rein 时生效。",
+    "restart": "重启",
+    "applyFailed": "无法重启并应用更新。"
+  },
   "errors": {
     "notConnected": {
       "message": "守护进程未连接。",

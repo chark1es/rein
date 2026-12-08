@@ -154,6 +154,12 @@
     "confirmBodyUnknown": "このコンピューターで実行中のエージェントは停止し、rein は {{version}} で再起動します。",
     "confirmAction": "再起動"
   },
+  "ota": {
+    "ready": "アップデートの準備ができました",
+    "readyBody": "次に rein を開いたときに使われます。",
+    "restart": "再起動",
+    "applyFailed": "アップデートで再起動できませんでした。"
+  },
   "errors": {
     "notConnected": {
       "message": "デーモンに接続されていません。",

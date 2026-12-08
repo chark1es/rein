@@ -83,7 +83,20 @@
     "checkAutomaticallyLabel": "Check for updates automatically",
     "ready": "rein {{version}} is downloaded and ready to install",
     "disabled": "This build can't update itself.",
-    "retryDownload": "Retry download"
+    "retryDownload": "Retry download",
+    "ota": {
+      "interface": "Interface",
+      "builtIn": "Built in",
+      "update": "Update {{id}} ({{date}})",
+      "updateNoDate": "Update {{id}}",
+      "ready": "An update is downloaded. Restart to use it.",
+      "restart": "Restart",
+      "restarting": "Restarting…",
+      "rolledBack": "An update didn't start, so the previous interface is back.",
+      "failed": "Couldn't check for updates.",
+      "checked": "Checked {{when}}",
+      "checkedJustNow": "Checked just now"
+    }
   },
   "appearance": {
     "title": "Appearance",

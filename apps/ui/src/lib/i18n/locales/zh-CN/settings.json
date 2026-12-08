@@ -81,7 +81,20 @@
     "checkAutomaticallyLabel": "自动检查更新",
     "ready": "rein {{version}} 已下载，可以安装",
     "disabled": "此版本无法自行更新。",
-    "retryDownload": "重新下载"
+    "retryDownload": "重新下载",
+    "ota": {
+      "interface": "界面",
+      "builtIn": "内置",
+      "update": "更新 {{id}}（{{date}}）",
+      "updateNoDate": "更新 {{id}}",
+      "ready": "更新已下载。重启后即可使用。",
+      "restart": "重启",
+      "restarting": "正在重启…",
+      "rolledBack": "有一个更新未能启动，已恢复为之前的界面。",
+      "failed": "无法检查更新。",
+      "checked": "{{when}}检查过",
+      "checkedJustNow": "刚刚检查过"
+    }
   },
   "appearance": {
     "title": "外观",

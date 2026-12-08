@@ -171,6 +171,8 @@ impl Dirs {
 #[serde(rename_all = "camelCase")]
 pub struct OtaStatus {
     pub enabled: bool,
+    /// The installed app's version (the store build).
+    pub app_version: &'static str,
     pub fingerprint: Option<String>,
     /// `embedded` or `ota`.
     pub source: &'static str,
@@ -182,6 +184,9 @@ pub struct OtaStatus {
     pub last_check_at: Option<u64>,
     pub last_error: Option<String>,
     pub checking: bool,
+    /// A downloaded bundle this start rolled back because the last start
+    /// never drew its first screen.
+    pub rolled_back: Option<String>,
 }
 
 /// What a check ended with.
@@ -209,6 +214,8 @@ pub struct Ota {
     /// One check at a time.
     check_lock: Mutex<()>,
     checking: AtomicBool,
+    /// Set by `launch` when it rolled a bundle back.
+    rolled_back: OnceLock<String>,
 }
 
 impl Ota {
@@ -221,6 +228,7 @@ impl Ota {
             state: Mutex::new(OtaState::new(&fingerprint)),
             check_lock: Mutex::new(()),
             checking: AtomicBool::new(false),
+            rolled_back: OnceLock::new(),
         }
     }
 
@@ -267,6 +275,9 @@ impl Ota {
         let launch = state::plan_launch(stored, &fingerprint, &self.config.embedded, &|id| {
             dirs.has_bundle(id)
         });
+        if let Some(id) = launch.rolled_back {
+            let _ = self.rolled_back.set(id);
+        }
         let mut guard = self.lock_state();
         *guard = launch.state;
         self.set_serving(&dirs, launch.source);
@@ -306,6 +317,8 @@ impl Ota {
             last_check_at: state.last_check_ms,
             last_error: state.last_error.clone(),
             checking: self.checking.load(Ordering::SeqCst),
+            rolled_back: self.rolled_back.get().cloned(),
+            app_version: env!("CARGO_PKG_VERSION"),
         }
     }
 
@@ -664,6 +677,7 @@ mod tests {
             Some("1800000000-bbbbbbbbbbbb")
         );
         assert!(fifth.status().last_error.is_some());
+        assert_eq!(fifth.status().rolled_back.as_deref(), Some("1900000000-cccccccccccc"));
         // The blocked bundle is never downloaded again.
         assert_eq!(fifth.check(&newer, false), Outcome::UpToDate);
         assert!(
@@ -733,6 +747,8 @@ mod tests {
             "lastCheckAt",
             "lastError",
             "checking",
+            "rolledBack",
+            "appVersion",
         ] {
             assert!(json.get(key).is_some(), "{key}");
         }

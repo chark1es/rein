@@ -85,7 +85,20 @@
     "checkAutomaticallyLabel": "Buscar actualizaciones automáticamente",
     "ready": "rein {{version}} está descargada y lista para instalar",
     "disabled": "Esta versión no puede actualizarse sola.",
-    "retryDownload": "Reintentar descarga"
+    "retryDownload": "Reintentar descarga",
+    "ota": {
+      "interface": "Interfaz",
+      "builtIn": "Integrada",
+      "update": "Actualización {{id}} ({{date}})",
+      "updateNoDate": "Actualización {{id}}",
+      "ready": "Hay una actualización descargada. Reinicia para usarla.",
+      "restart": "Reiniciar",
+      "restarting": "Reiniciando…",
+      "rolledBack": "Una actualización no se inició, así que volvió la interfaz anterior.",
+      "failed": "No se pudo buscar actualizaciones.",
+      "checked": "Comprobado {{when}}",
+      "checkedJustNow": "Comprobado hace un momento"
+    }
   },
   "appearance": {
     "title": "Apariencia",

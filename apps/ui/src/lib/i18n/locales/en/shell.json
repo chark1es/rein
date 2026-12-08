@@ -156,6 +156,12 @@
     "confirmBodyUnknown": "Running agents on this computer will stop, and rein comes back on {{version}}.",
     "confirmAction": "Restart"
   },
+  "ota": {
+    "ready": "An update is ready",
+    "readyBody": "It's used the next time rein opens.",
+    "restart": "Restart",
+    "applyFailed": "Couldn't restart into the update."
+  },
   "errors": {
     "notConnected": {
       "message": "The daemon is not connected.",
