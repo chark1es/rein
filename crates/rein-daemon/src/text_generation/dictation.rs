@@ -251,6 +251,20 @@ impl TextGenerationService {
     /// `mime` is the blob's sniffed type. An empty transcript is a valid
     /// answer: the recording held no speech.
     pub async fn transcribe(&self, audio: &[u8], mime: &str) -> Result<String, DictationError> {
+        self.transcribe_within(audio, mime, TRANSCRIBE_TIMEOUT)
+            .await
+    }
+
+    /// [`Self::transcribe`] with one deadline, `budget` from now, for the
+    /// whole provider call: sending the recording and reading the reply share
+    /// it, so a slow provider never gets the budget twice.
+    async fn transcribe_within(
+        &self,
+        audio: &[u8],
+        mime: &str,
+        budget: Duration,
+    ) -> Result<String, DictationError> {
+        let deadline = tokio::time::Instant::now() + budget;
         if audio.is_empty() {
             return Err(DictationError::InvalidAudio(
                 "the recording is empty".into(),
@@ -298,7 +312,7 @@ impl TextGenerationService {
         let mut request = self
             .http
             .post(&url)
-            .timeout(TRANSCRIBE_TIMEOUT)
+            .timeout(budget)
             .header(
                 "content-type",
                 format!("multipart/form-data; boundary={boundary}"),
@@ -308,7 +322,7 @@ impl TextGenerationService {
             request = request.bearer_auth(key);
         }
         let failed = |message: String| DictationError::Provider(redact_secrets(&message, key));
-        let mut response = tokio::time::timeout(TRANSCRIBE_TIMEOUT, request.send())
+        let mut response = tokio::time::timeout_at(deadline, request.send())
             .await
             .map_err(|_| DictationError::Timeout)?
             .map_err(|error| {
@@ -321,13 +335,19 @@ impl TextGenerationService {
                 }
             })?;
         let status = response.status();
-        let (bytes, truncated) = tokio::time::timeout(
-            TRANSCRIBE_TIMEOUT,
+        let (bytes, truncated) = tokio::time::timeout_at(
+            deadline,
             read_response_capped(&mut response, REPLY_MAX_BYTES),
         )
         .await
         .map_err(|_| DictationError::Timeout)?
-        .map_err(|error| failed(format!("read the transcription reply: {error}")))?;
+        .map_err(|error| {
+            if error.is_timeout() {
+                DictationError::Timeout
+            } else {
+                failed(format!("read the transcription reply: {error}"))
+            }
+        })?;
         let body = String::from_utf8_lossy(&bytes).into_owned();
         if !status.is_success() {
             let detail = excerpt(&redact_secrets(body.trim(), key));
@@ -635,6 +655,56 @@ mod tests {
             service.transcribe(&webm_bytes(), "video/webm").await,
             Err(DictationError::Unauthorized)
         ));
+    }
+
+    #[tokio::test]
+    async fn sending_and_reading_share_one_deadline() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // A provider that answers its headers after 300 ms and its body
+        // 400 ms later: each half fits a 500 ms budget, the whole does not.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut buffer = vec![0u8; 64 * 1024];
+            let _ = socket.read(&mut buffer).await;
+            let body = br#"{"text":"too late"}"#;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
+                body.len()
+            );
+            let _ = socket.write_all(head.as_bytes()).await;
+            let _ = socket.flush().await;
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            let _ = socket.write_all(body).await;
+            let _ = socket.flush().await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+
+        let (_dir, service) = service();
+        let id = add_generator(
+            &service,
+            TextGeneratorKind::OpenAiCompatible,
+            &format!("http://{address}"),
+            None,
+        )
+        .await;
+        service
+            .set_dictation_settings(settings(&id, "speech"))
+            .await
+            .expect("save");
+        let result = service
+            .transcribe_within(&webm_bytes(), "video/webm", Duration::from_millis(500))
+            .await;
+        assert!(
+            matches!(result, Err(DictationError::Timeout)),
+            "a provider slower than the budget is a timeout, got {result:?}"
+        );
+        server.abort();
     }
 
     #[test]
