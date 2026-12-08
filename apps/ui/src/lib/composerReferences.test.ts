@@ -1,0 +1,146 @@
+// @vitest-environment jsdom
+import { beforeEach, describe, expect, it } from "vitest";
+
+import type { ThreadSummary } from "@/gen";
+import {
+  addReference,
+  type ComposerReference,
+  latestReply,
+  MAX_REFERENCES,
+  parseReferences,
+  readReferences,
+  referencesKey,
+  resetReferenceMemory,
+  serializeMessage,
+  threadIdFromLink,
+  writeReferences,
+} from "@/lib/composerReferences";
+import type { ThreadLog } from "@/lib/store/projection";
+
+const threadRef: ComposerReference = {
+  kind: "thread",
+  threadId: "thr_1",
+  host: "h",
+  title: "Old title",
+};
+const prRef: ComposerReference = {
+  kind: "pr",
+  number: 7,
+  title: "Add retries",
+  url: "https://github.com/o/r/pull/7",
+  repo: "o/r",
+};
+
+const words = {
+  thread: (v: { title: string; id: string; harness: string; workspace: string }) =>
+    `Thread "${v.title}" ${v.id} ${v.harness} ${v.workspace}`.trim(),
+  threadLatest: (v: { text: string }) => `Latest: ${v.text}`,
+  pr: (v: { number: number; title: string; url: string }) => `PR #${v.number} ${v.title} ${v.url}`,
+};
+
+function logWith(texts: string[]): ThreadLog {
+  return {
+    turns: [
+      {
+        items: texts.map((text) => ({ kind: "message", role: "assistant", text })),
+      },
+    ],
+  } as unknown as ThreadLog;
+}
+
+describe("serializeMessage", () => {
+  it("sends plain text unchanged when there are no chips", () => {
+    expect(
+      serializeMessage("hello", [], words, {
+        thread: () => undefined,
+        log: () => undefined,
+        harnessName: () => "",
+      }),
+    ).toBe("hello");
+  });
+
+  it("adds a line per chip after the text, with the live title and latest reply", () => {
+    const summary = {
+      thread_id: "thr_1",
+      title: "Live title",
+      workspace_path: "/code/api",
+      harness: "codex",
+    } as ThreadSummary;
+    const text = serializeMessage("Look at these  \n", [threadRef, prRef], words, {
+      thread: (id) => (id === "thr_1" ? summary : undefined),
+      log: () => logWith(["first", "the   latest\nreply"]),
+      harnessName: () => "Codex",
+    });
+    expect(text).toBe(
+      [
+        "Look at these",
+        "",
+        'Thread "Live title" thr_1 Codex /code/api',
+        "Latest: the latest reply",
+        "PR #7 Add retries https://github.com/o/r/pull/7",
+      ].join("\n"),
+    );
+  });
+
+  it("keeps the chip's own title for a thread this device no longer has", () => {
+    const text = serializeMessage("", [threadRef], words, {
+      thread: () => undefined,
+      log: () => undefined,
+      harnessName: () => "",
+    });
+    expect(text).toBe('Thread "Old title" thr_1');
+  });
+});
+
+describe("latestReply", () => {
+  it("is the newest assistant text, clipped", () => {
+    expect(latestReply(logWith(["a", "b"]))).toBe("b");
+    expect(latestReply(logWith(["x".repeat(2000)]))?.length).toBeLessThanOrEqual(600);
+    expect(latestReply(undefined)).toBeNull();
+  });
+});
+
+describe("threadIdFromLink", () => {
+  const known = (id: string) => id === "thr_1";
+  it("reads Copy link's address, with or without a serving base", () => {
+    expect(threadIdFromLink("https://relay.example/app/t/thr_1", known)).toBe("thr_1");
+    expect(threadIdFromLink("http://localhost:5173/t/thr_1/", known)).toBe("thr_1");
+  });
+  it("leaves other text and unknown threads alone", () => {
+    expect(threadIdFromLink("https://relay.example/app/t/thr_2", known)).toBeNull();
+    expect(threadIdFromLink("see https://relay.example/t/thr_1", known)).toBeNull();
+    expect(threadIdFromLink("thr_1", known)).toBeNull();
+    expect(threadIdFromLink("javascript:alert(1)//t/thr_1", known)).toBeNull();
+  });
+});
+
+describe("chips with the draft", () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+    resetReferenceMemory();
+  });
+
+  it("adds each reference once, up to the limit", () => {
+    let list = addReference([], threadRef);
+    list = addReference(list, { ...threadRef, title: "again" });
+    expect(list).toEqual([threadRef]);
+    for (let index = 0; index < MAX_REFERENCES + 3; index += 1) {
+      list = addReference(list, { ...prRef, number: index, url: `u${index}` });
+    }
+    expect(list).toHaveLength(MAX_REFERENCES);
+  });
+
+  it("survive a reload", () => {
+    const key = referencesKey("thread", "h", "thr_9");
+    writeReferences(key, [threadRef, prRef]);
+    resetReferenceMemory();
+    expect(readReferences(key)).toEqual([threadRef, prRef]);
+    writeReferences(key, []);
+    expect(window.localStorage.getItem(key)).toBeNull();
+  });
+
+  it("drop anything malformed from storage", () => {
+    expect(parseReferences('[{"kind":"thread","threadId":1},{"kind":"other"}]')).toEqual([]);
+    expect(parseReferences("not json")).toEqual([]);
+  });
+});

@@ -43,6 +43,8 @@ import {
 import {
   addReference,
   type ComposerReference,
+  REFERENCE_THREAD_EVENT,
+  type ReferenceThreadDetail,
   removeReference,
   threadIdFromLink,
 } from "@/lib/composerReferences";
@@ -137,10 +139,6 @@ export function caretAnchor(
 
 /** Prompt recall's place: -1 while the in-progress text is showing. */
 export type HistoryState = { index: number; draft: string };
-
-/** Dropped from the sidebar onto a composer (`useThreadDrag` sends it). */
-export const REFERENCE_THREAD_EVENT = "rein:reference-thread";
-export type ReferenceThreadDetail = { threadId: string; target: Element | null };
 
 export type ComposerEditorOptions = {
   text: string;

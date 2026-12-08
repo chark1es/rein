@@ -110,6 +110,29 @@ describe("keybindings", () => {
     expect(bindingFor("thread.pin")).toBe("mod+alt+p");
     expect(bindingFor("thread.undo")).toBe("mod+z");
   });
+
+  it("binds the composer's picker chords, stash and start in background (ADR-111)", () => {
+    // T3's Cmd+Shift+E/G/X; M and H are rein's Tools and inbox, so they move.
+    const expected = {
+      "composer.modelPicker": "mod+alt+m",
+      "composer.effortPicker": "mod+shift+e",
+      "composer.branch": "mod+shift+g",
+      "composer.workspaceMode": "mod+shift+x",
+      "composer.hostPicker": "mod+shift+alt+h",
+      "composer.stash": "mod+s",
+      "composer.startInBackground": "mod+alt+enter",
+    } as const;
+    for (const [id, binding] of Object.entries(expected)) {
+      expect(bindingFor(id as keyof typeof expected)).toBe(binding);
+    }
+    expect(bindingFor("nav.tools")).toBe("mod+shift+m");
+    expect(bindingFor("nav.inbox")).toBe("mod+shift+h");
+    const chord = chordFromEvent(press("Enter", "Enter", { altKey: true }));
+    expect(chord && matchCommand(chord)).toBe("composer.startInBackground");
+    // Plain Cmd/Ctrl+Enter is still Approve (and the composer's send).
+    const send = chordFromEvent(press("Enter", "Enter"));
+    expect(send && matchCommand(send)).toBe("approval.approve");
+  });
 });
 
 describe("a saved binding on a chord that became another command's default", () => {
@@ -250,6 +273,8 @@ describe("shortcuts in the hosted web app (ADR-098)", () => {
     expect(keys.bindingFor("panel.subagents")).toBe("mod+\\");
     expect(keys.bindingFor("terminal.toggle")).toBe("mod+shift+.");
     expect(keys.bindingFor("panel.toggle")).toBe("mod+shift+alt+b");
+    // Find Previous in a browser.
+    expect(keys.bindingFor("composer.branch")).toBe("mod+shift+alt+g");
   });
 
   it("keeps the desktop's defaults in the desktop shell and in a build served at the root", async () => {

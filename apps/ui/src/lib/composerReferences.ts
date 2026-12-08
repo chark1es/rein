@@ -156,6 +156,16 @@ export function threadIdFromLink(text: string, known: (id: string) => boolean): 
   return known(id) ? id : null;
 }
 
+/** A sidebar thread dropped on a composer (`useThreadDrag` sends it). */
+export const REFERENCE_THREAD_EVENT = "rein:reference-thread";
+export type ReferenceThreadDetail = { threadId: string; target: Element | null };
+
+/** The composer under a point, when one takes dropped threads. */
+export function composerDropTarget(x: number, y: number): HTMLElement | null {
+  if (typeof document === "undefined" || !document.elementFromPoint) return null;
+  return document.elementFromPoint(x, y)?.closest<HTMLElement>("[data-composer-drop]") ?? null;
+}
+
 // ---------------------------------------------------------------------------
 // Storage
 // ---------------------------------------------------------------------------

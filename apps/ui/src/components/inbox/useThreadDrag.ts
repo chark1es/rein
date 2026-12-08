@@ -23,6 +23,7 @@
  * nothing. Every exit but a release (Escape, blur, a hidden page, a lost
  * pointer, unmounting) cancels, through the shared drag session.
  */
+
 import {
   type PointerEvent as ReactPointerEvent,
   type RefObject,
@@ -31,8 +32,12 @@ import {
   useRef,
   useState,
 } from "react";
-
 import type { ThreadSection, ThreadSummary } from "@/gen";
+import {
+  composerDropTarget,
+  REFERENCE_THREAD_EVENT,
+  type ReferenceThreadDetail,
+} from "@/lib/composerReferences";
 import { type DragSession, startDragSession } from "@/lib/dragSession";
 import type { InboxPartition } from "@/lib/inbox";
 import { dropInFlight, dropThread } from "@/lib/store/appStore";
@@ -367,7 +372,17 @@ export function useThreadDrag(input: {
     current.frame = requestAnimationFrame(tick);
   }
 
+  /** The composer a drag is held over, outlined while it would take the thread. */
+  let heldOver: HTMLElement | null = null;
+  function holdOver(target: HTMLElement | null): void {
+    if (heldOver === target) return;
+    heldOver?.classList.remove("q-drop-ref");
+    heldOver = target;
+    heldOver?.classList.add("q-drop-ref");
+  }
+
   function end(current: Session, commit: boolean): void {
+    holdOver(null);
     current.exit?.stop();
     if (session.current === current) session.current = null;
     if (current.frame !== null) cancelAnimationFrame(current.frame);
@@ -408,12 +423,26 @@ export function useThreadDrag(input: {
       }
       event.preventDefault();
       update(current);
+      // Held over a composer, the drop makes a reference chip there (ADR-111).
+      holdOver(composerDropTarget(event.clientX, event.clientY));
     };
     current.exit = startDragSession({
       pointerId: current.pointerId,
       target: current.row,
       onMove: move,
       onRelease: (event) => {
+        // Released on a composer: the thread becomes a reference chip there,
+        // and the list stays as it was.
+        const composer = current.started ? composerDropTarget(event.clientX, event.clientY) : null;
+        if (composer) {
+          window.dispatchEvent(
+            new CustomEvent<ReferenceThreadDetail>(REFERENCE_THREAD_EVENT, {
+              detail: { threadId: current.key, target: composer },
+            }),
+          );
+          end(current, false);
+          return;
+        }
         // The drop goes where the pointer is released, which may be outside.
         if (current.started) {
           current.clientX = event.clientX;
