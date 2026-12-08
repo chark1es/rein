@@ -67,8 +67,8 @@ impl<R: Runtime> Assets<R> for OtaAssets<R> {
     /// HTML and must not be applied to other HTML. A downloaded bundle needs
     /// none: staging refuses HTML with inline scripts (`archive::inline_script`),
     /// inline styles are allowed by `style-src 'unsafe-inline'`, and the hashes
-    /// Tauri adds for external
-    /// `.js` files are already allowed by `script-src 'self'`.
+    /// Tauri adds for external `.js` files are already allowed by
+    /// `script-src 'self'`.
     fn csp_hashes(&self, html_path: &AssetKey) -> Box<dyn Iterator<Item = CspHash<'_>> + '_> {
         if self.ota.serving_dir().is_some() {
             Box::new(std::iter::empty())

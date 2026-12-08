@@ -16,6 +16,9 @@
 #       and `reind update` (which follow the latest release) never see it.
 #       Needs GH_TOKEN with contents: write.
 #
+# Runs on Linux (the CI runners): `build` needs GNU tar (--sort, --mtime) and
+# sha256sum for a reproducible archive. On macOS, run it in a Linux container.
+#
 # Environment:
 #   REIN_TAURI_SIGNER   command that runs the Tauri CLI
 #                       (default: bun run --cwd apps/desktop tauri)

@@ -167,7 +167,8 @@ the publish verifier refuses another key and a changed manifest, and that a
 mismatched `REIN_UPDATER_PUBKEY` stops the publish. CI runs it in the Tauri
 crate job after building the interface, with `REIN_OTA_REAL_DIST=apps/ui/dist`,
 so the real interface is packed, size-capped, signed and verified on every
-change.
+change. The script needs GNU tar and `sha256sum`, so run it on Linux (or in a
+Linux container on a Mac).
 
 ## Store policy
 
