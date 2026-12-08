@@ -7,7 +7,12 @@
          with this permission; the person can still turn it off. -->
     <uses-permission android:name="android.permission.POST_PROMOTED_NOTIFICATIONS" />
     <!-- Dictation records in the webview; Android asks the first time the
-         microphone button is pressed (wry requests it at runtime). -->
+         microphone button is pressed. wry's RustWebChromeClient answers the
+         webview's audio request by asking for RECORD_AUDIO and
+         MODIFY_AUDIO_SETTINGS together and grants the microphone only when
+         both are granted, so dropping MODIFY_AUDIO_SETTINGS (an install-time
+         permission, never prompted) would deny every recording. Checked
+         against wry 0.57.2; mobilePermissions.test.ts guards it. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
 
