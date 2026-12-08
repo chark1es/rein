@@ -243,6 +243,8 @@
     "escDiscards": "Esc descarta",
     "failed": "No se pudo transcribir",
     "micDenied": "rein no puede usar el micrófono. Permítelo en la configuración del navegador o del sistema.",
+    "noMicrophone": "No hay ningún micrófono disponible. Conecta uno o comprueba que ninguna otra app lo esté usando.",
+    "interrupted": "La grabación se detuvo antes de que terminaras, así que no se añadió nada. Revisa el micrófono e inténtalo de nuevo.",
     "serviceDown": "El servicio de voz de este navegador no respondió. Elige El host en Ajustes → Voz.",
     "unavailable": "El dictado no está configurado en este dispositivo",
     "openSettings": "Ajustes de voz"

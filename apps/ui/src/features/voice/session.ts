@@ -12,11 +12,22 @@ import {
 /** Longest a recording may run; T3 Code stops at the same mark. */
 export const MAX_RECORDING_MS = 5 * 60 * 1000;
 
+/**
+ * How long the client waits for the host's transcript: the host gives the
+ * provider one 120 s deadline for the whole call, plus a little for reading
+ * and deleting the recording, so a slow provider's text still arrives.
+ */
+export const HOST_TRANSCRIBE_TIMEOUT_MS = 130_000;
+
 export type DictationPhase = "starting" | "listening" | "transcribing";
 
 export type DictationFailure =
   /** The person or the OS refused the microphone. */
   | { kind: "permission" }
+  /** This device has no microphone to record from. */
+  | { kind: "noMicrophone" }
+  /** The recording stopped by itself (the microphone went away). */
+  | { kind: "interrupted" }
   /** The browser's speech service did not answer. */
   | { kind: "service" }
   /** The host could not transcribe; its own words say why. */
@@ -106,6 +117,8 @@ function startBrowserSession(language: string, callbacks: DictationCallbacks): D
   recognition.onerror = (event) => {
     if (event.error === "not-allowed" || event.error === "service-not-allowed") {
       out.fail({ kind: "permission" });
+    } else if (event.error === "audio-capture") {
+      out.fail({ kind: "noMicrophone" });
     } else if (event.error === "network" || event.error === "language-not-supported") {
       // The page has the API but nothing answers it; Auto moves on to the
       // host for the rest of this session.
@@ -158,6 +171,21 @@ export function recordingMimeType(
   return null;
 }
 
+/** Why `getUserMedia` refused: no microphone at all, or no permission. */
+export function microphoneFailure(error: unknown): DictationFailure {
+  const name = error instanceof Error || error instanceof DOMException ? error.name : "";
+  return name === "NotFoundError" || name === "OverconstrainedError" || name === "NotReadableError"
+    ? { kind: "noMicrophone" }
+    : { kind: "permission" };
+}
+
+/** Asks the host to delete a recording nobody will transcribe. */
+function discardOnHost(blob: string): void {
+  void getClient()
+    .request({ type: "discard_recording", blob })
+    .catch(() => undefined);
+}
+
 function startHostSession(callbacks: DictationCallbacks): DictationSession {
   const out = guard(callbacks);
   let stream: MediaStream | null = null;
@@ -186,7 +214,13 @@ function startHostSession(callbacks: DictationCallbacks): DictationSession {
     uploader = new AttachmentUploader(client, file);
     try {
       const blob = await uploader.start();
-      if (out.over) return;
+      if (out.over) {
+        // Discarded while the upload was finishing: the host has the
+        // recording now and nothing will ask it to transcribe, so tell it to
+        // delete it rather than leave it for the daily sweep.
+        if (blob) discardOnHost(blob.id);
+        return;
+      }
       if (!blob) {
         const failure = uploader.getSnapshot().failure;
         const described = failure ? describeUploadFailure(failure, file.name) : null;
@@ -199,8 +233,7 @@ function startHostSession(callbacks: DictationCallbacks): DictationSession {
       }
       const response = await client.request(
         { type: "transcribe_audio", blob: blob.id },
-        // The host waits up to two minutes on the provider.
-        { timeoutMs: 130_000 },
+        { timeoutMs: HOST_TRANSCRIBE_TIMEOUT_MS },
       );
       out.text(response.type === "transcription" ? response.text : "");
     } catch (error) {
@@ -216,29 +249,60 @@ function startHostSession(callbacks: DictationCallbacks): DictationSession {
     else release();
   };
 
+  // The recorder failed, or stopped without being asked (the microphone was
+  // unplugged, the OS took it): a part-recording is never sent as if the
+  // person had finished; the session ends with a message instead.
+  const interrupted = () => {
+    release();
+    out.fail({ kind: "interrupted" });
+  };
+
   void (async () => {
     try {
       stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    } catch {
-      out.fail({ kind: "permission" });
+    } catch (error) {
+      out.fail(microphoneFailure(error));
       return;
     }
-    if (out.over || stopRequested) {
+    if (out.over) {
       release();
+      return;
+    }
+    if (stopRequested) {
+      // Stopped before the microphone opened: nothing was said.
+      release();
+      out.text("");
       return;
     }
     const mimeType = recordingMimeType();
-    recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
-    recorder.ondataavailable = (event) => {
+    const active = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+    recorder = active;
+    active.ondataavailable = (event) => {
       if (event.data.size > 0) chunks.push(event.data);
     };
-    recorder.onstop = () => {
-      const type = recorder?.mimeType || mimeType || "audio/webm";
+    active.onerror = () => {
+      if (out.over) return;
+      // Ends the session first, so the stop event that follows sends nothing.
+      interrupted();
+      if (active.state !== "inactive") {
+        try {
+          active.stop();
+        } catch {
+          // Already stopped.
+        }
+      }
+    };
+    active.onstop = () => {
+      const type = active.mimeType || mimeType || "audio/webm";
       release();
       if (out.over) return;
+      if (!stopRequested) {
+        interrupted();
+        return;
+      }
       void transcribe(new Blob(chunks, { type }));
     };
-    recorder.start(1000);
+    active.start(1000);
     out.phase("listening");
     timer = setTimeout(stop, MAX_RECORDING_MS);
   })();

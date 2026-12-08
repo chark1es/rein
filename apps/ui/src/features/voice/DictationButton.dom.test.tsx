@@ -66,7 +66,33 @@ function Composer({ initial = "" }: { initial?: string }) {
         value={text}
         onChange={(e) => setText(e.target.value)}
       />
-      <DictationButton target={ref} onChange={setText} disabled={false} active />
+      <DictationButton scope="thread-a" target={ref} onChange={setText} disabled={false} active />
+    </>
+  );
+}
+
+/**
+ * One box whose draft follows the open thread, like the real composer: the
+ * same textarea shows another thread's text after a switch.
+ */
+function ThreadComposer({ thread }: { thread: "a" | "b" }) {
+  const ref = useRef<HTMLTextAreaElement | null>(null);
+  const [drafts, setDrafts] = useState({ a: "draft a", b: "draft b" });
+  return (
+    <>
+      <textarea
+        aria-label="draft"
+        ref={ref}
+        value={drafts[thread]}
+        onChange={(e) => setDrafts({ ...drafts, [thread]: e.target.value })}
+      />
+      <DictationButton
+        scope={`host/${thread}`}
+        target={ref}
+        onChange={(value) => setDrafts((current) => ({ ...current, [thread]: value }))}
+        disabled={false}
+        active
+      />
     </>
   );
 }
@@ -133,6 +159,75 @@ describe("dictation in the composer", () => {
     expect(mocks.toast).toHaveBeenCalledWith(
       expect.objectContaining({ title: "Dictation isn't set up on this device" }),
     );
+  });
+
+  it("throws away a recording when the thread changes under it", () => {
+    const view = render(<ThreadComposer thread="a" />);
+    fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+    const recognition = FakeRecognition.last;
+    act(() => recognition?.say("meant for a"));
+
+    view.rerender(<ThreadComposer thread="b" />);
+
+    expect(recognition?.aborted).toBe(true);
+    const draft = screen.getByLabelText<HTMLTextAreaElement>("draft");
+    expect(draft.value).toBe("draft b");
+    // Back on thread A, nothing was added there either, and the button is idle.
+    view.rerender(<ThreadComposer thread="a" />);
+    expect(screen.getByLabelText<HTMLTextAreaElement>("draft").value).toBe("draft a");
+    expect(screen.getByRole("button", { name: "Dictate" })).toBeTruthy();
+  });
+
+  it("releases the microphone when the thread changes while the host engine records", async () => {
+    const track = { stopped: false, stop: () => (track.stopped = true) };
+    const getUserMedia = vi.fn(async () => ({ getTracks: () => [track] }));
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: { getUserMedia },
+    });
+    class Recorder {
+      static isTypeSupported = () => true;
+      state = "inactive";
+      mimeType = "audio/webm";
+      ondataavailable: unknown = null;
+      onstop: (() => void) | null = null;
+      onerror: unknown = null;
+      start() {
+        this.state = "recording";
+      }
+      stop() {
+        this.state = "inactive";
+        this.onstop?.();
+      }
+    }
+    (globalThis as { MediaRecorder?: unknown }).MediaRecorder = Recorder;
+    setDictationPreference("host");
+    resetHostDictationForTests({
+      loaded: true,
+      settings: { generator_id: "gen-1", model: "speech", language: null },
+    });
+    try {
+      const view = render(<ThreadComposer thread="a" />);
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+      });
+      expect(getUserMedia).toHaveBeenCalled();
+
+      await act(async () => {
+        view.rerender(<ThreadComposer thread="b" />);
+      });
+
+      expect(track.stopped).toBe(true);
+      expect(screen.getByLabelText<HTMLTextAreaElement>("draft").value).toBe("draft b");
+      // Nothing was uploaded or sent for transcription.
+      expect(mocks.request).not.toHaveBeenCalledWith(
+        expect.objectContaining({ type: "transcribe_audio" }),
+        expect.anything(),
+      );
+      expect(screen.getByRole("button", { name: "Dictate" })).toBeTruthy();
+    } finally {
+      delete (globalThis as { MediaRecorder?: unknown }).MediaRecorder;
+    }
   });
 
   it("explains a refused microphone instead of failing silently", () => {

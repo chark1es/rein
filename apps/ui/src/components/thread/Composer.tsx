@@ -1034,6 +1034,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
             <PlusIcon className="q-icon s22" strokeWidth={1.5} aria-hidden />
           </button>
           <DictationButton
+            scope={`${summary.host}/${summary.thread_id}`}
             target={ref}
             onChange={(value) => {
               update(value);
@@ -1161,6 +1162,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
             <AtSignIcon className="q-icon" strokeWidth={1.5} aria-hidden />
           </button>
           <DictationButton
+            scope={`${summary.host}/${summary.thread_id}`}
             target={ref}
             onChange={(value) => {
               update(value);

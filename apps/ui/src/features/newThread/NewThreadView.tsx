@@ -1293,6 +1293,9 @@ export function NewThreadView() {
                   </button>
                 </Tip>
                 <DictationButton
+                  // The box follows the host and folder slot; a recording
+                  // started for one slot never lands in another.
+                  scope={open ? `${boundHost}/${workspace}` : ""}
                   target={textareaRef}
                   onChange={(value) => {
                     setPrompt(value);

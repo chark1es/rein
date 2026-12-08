@@ -6702,7 +6702,12 @@ why; a picked engine is never silently replaced by the other one.
 (`GetDictationSettings` view, `SetDictationSettings` admin, `TranscribeAudio` approve) rather than a
 field of `TextGenerationSettings`, so no title or source-control write path changes. The
 transcription model is required: rein never names a model (the chat model is never a speech model).
-`TranscribeAudio` runs off the connection's read loop like a provider Test, with a 120 s budget.
+`TranscribeAudio` runs off the connection's read loop like a provider Test, with one 120 s deadline
+for the whole provider call (send and reply); the client waits 130 s. A blob over 25 MiB is refused
+from its recorded size before it is read. `DiscardRecording { blob }` (approve) deletes an unused
+audio blob at once: a recording discarded after its upload committed but before `TranscribeAudio`
+went out would otherwise sit on the host until the sweep. It refuses anything that is not audio, so
+it is not a general delete.
 
 **Shortcut.** `mod+alt+v` (V for voice), because rein binds `mod+shift+d` to the Changes panel and
 moving an existing chord would break muscle memory. It is free in every browser and OS rein runs
@@ -6710,14 +6715,19 @@ on, rebindable, and shown in the shortcuts dialog.
 
 **Switching threads discards a recording**, including one waiting for its transcript, instead of
 following its thread as T3 does: the composer that started it is gone, and writing into a draft the
-person is not looking at would surprise them. The same happens when the host goes offline.
+person is not looking at would surprise them. The same happens when the host goes offline. The
+composer reuses one text box across threads, so the button takes a `scope` (host and thread, or the
+new-thread draft's host and folder slot) and discards when it changes; a transcript arriving in
+between is dropped because its scope no longer matches. A recorder that errors or stops by itself
+ends the session with a message and sends nothing.
 
 **Drawing.** Marks live in the image's pixel space (an SVG over the `<img>`), so they line up at
 any size and flatten 1:1 onto a canvas; the flattened file is always a PNG, scaled down only past
 16.7 megapixels or 8192 px a side (the iOS canvas limit). Save swaps the chip's file in place
 (`replaceAttachmentFile`, same item id) and uploads the new bytes; the picked file and the marks
 stay on the chip in memory until it is sent, so the editor reopens on them and Restore puts the
-original back. Tools are buttons only: T3's single-letter tool keys would break rein's chord-only
+original back. A flattened PNG over the 50 MiB attachment limit is not swapped in (the chip would be
+unsendable and lose Restore); the editor stays open with the marks and says why. Tools are buttons only: T3's single-letter tool keys would break rein's chord-only
 rule (docs/ux.md).
 
 Rejected: a client-side API key for a transcription provider (it would put a secret on every

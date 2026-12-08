@@ -51,6 +51,14 @@ function reportFailure(failure: DictationFailure): void {
     pushToast({ variant: "error", title: t("failed"), description: t("micDenied") });
     return;
   }
+  if (failure.kind === "noMicrophone") {
+    pushToast({ variant: "error", title: t("failed"), description: t("noMicrophone") });
+    return;
+  }
+  if (failure.kind === "interrupted") {
+    pushToast({ variant: "error", title: t("failed"), description: t("interrupted") });
+    return;
+  }
   if (failure.kind === "service") {
     pushToast({ variant: "error", title: t("failed"), description: t("serviceDown") });
     return;
@@ -76,10 +84,13 @@ function elapsedLabel(ms: number): string {
  * never sent by itself. Hidden when this device has no engine; Settings →
  * Voice says why.
  *
- * Switching threads, or the host going offline, discards a recording in
- * progress: a transcript never lands in a draft the person is not looking at.
+ * Switching threads (a new `scope`), or the host going offline, discards a
+ * recording in progress: the microphone is released, the host deletes any
+ * upload, and a transcript never lands in a draft the person is not looking
+ * at.
  */
 export function DictationButton({
+  scope,
   target,
   onChange,
   disabled,
@@ -87,6 +98,12 @@ export function DictationButton({
   className,
   size,
 }: {
+  /**
+   * Whose draft the box shows now (a thread, or a new-thread slot). The box
+   * is reused when the draft behind it changes; a new value discards a
+   * recording started for the old one.
+   */
+  scope: string;
   /** The text box the transcript goes into. */
   target: RefObject<HTMLTextAreaElement | null>;
   /** Saves the new draft text; the button puts the cursor back after it. */
@@ -103,11 +120,18 @@ export function DictationButton({
   const [startedAt, setStartedAt] = useState(0);
   const [now, setNow] = useState(0);
   const session = useRef<DictationSession | null>(null);
+  /** The scope the running session was started for. */
+  const sessionScope = useRef<string | null>(null);
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
+  // Read during render: a callback arriving between a scope change and the
+  // effect that discards it still sees the new scope and drops its text.
+  const scopeRef = useRef(scope);
+  scopeRef.current = scope;
 
   const end = useCallback(() => {
     session.current = null;
+    sessionScope.current = null;
     setPhase(null);
   }, []);
 
@@ -118,7 +142,9 @@ export function DictationButton({
 
   const insert = useCallback(
     (text: string) => {
+      const sameDraft = sessionScope.current === scopeRef.current;
       end();
+      if (!sameDraft) return;
       const box = target.current;
       if (!box || !text.trim()) return;
       const next = insertTranscript(box.value, box.selectionStart, box.selectionEnd, text);
@@ -151,6 +177,7 @@ export function DictationButton({
     setPhase("starting");
     const language =
       (typeof navigator !== "undefined" && navigator.language) || i18n.language || "en";
+    sessionScope.current = scope;
     session.current = startDictation(choice.engine, language, {
       onPhase: setPhase,
       onText: insert,
@@ -159,7 +186,7 @@ export function DictationButton({
         reportFailure(failure);
       },
     });
-  }, [choice.engine, disabled, end, insert, phase, t]);
+  }, [choice.engine, disabled, end, insert, phase, scope, t]);
 
   // The shortcut reaches only the composer that owns the screen.
   useEffect(() => {
@@ -193,6 +220,9 @@ export function DictationButton({
   useEffect(() => {
     if (disabled && session.current) discard();
   }, [disabled, discard]);
+  useEffect(() => {
+    if (session.current && sessionScope.current !== scope) discard();
+  }, [scope, discard]);
   useEffect(() => () => session.current?.discard(), []);
 
   if (!choice.engine && !phase) return null;

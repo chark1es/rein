@@ -237,6 +237,8 @@
     "escDiscards": "按 Esc 放弃",
     "failed": "无法转写",
     "micDenied": "rein 无法使用麦克风。请在浏览器或系统设置中允许。",
+    "noMicrophone": "没有可用的麦克风。请连接一个麦克风，或确认没有其他应用正在使用它。",
+    "interrupted": "录音在你说完之前就停止了，因此没有添加任何内容。请检查麦克风后重试。",
     "serviceDown": "此浏览器的语音服务没有响应。请在 设置 → 语音 中选择“主机”。",
     "unavailable": "此设备尚未设置语音输入",
     "openSettings": "语音设置"
