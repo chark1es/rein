@@ -19,6 +19,19 @@ All notable changes to rein are recorded here. The format follows
   reach the window that started it (or another admin window once that one closes or loses
   `admin`), never a device without `admin`; what a CLI printed as its sign-in failed shows only in
   admin windows. See [docs/welcome.md](docs/welcome.md).
+- **Set up a headless computer with one command, and approve it from your phone.**
+  `curl -fsSL https://rein.spwnd.dev/install.sh | sh` installs `reind` (checksum-checked, no
+  `sudo`) and runs the new `reind up`, which signs the computer in to the hosted relay (or the one
+  you name) and installs the background service. It prints a link and QR code: open it on any
+  device signed in to your account, check the code, and approve. Any app can now approve a
+  computer, not just the desktop.
+- **Know when a new device signs in.** Your phone gets an alert and the apps show a notice with
+  **Remove**. **Require approval for new devices** (Settings → Account & relay) makes a new device
+  wait, showing a code, until you approve it from one you already use. While it waits it sees
+  nothing of your account but its own code. A computer set up with `reind up` waits the same way:
+  it prints its code and finishes once you approve it, and a desktop that waits makes its computer
+  reachable as soon as you do. A computer approved by its code from your phone raises the same
+  alert, and guessing codes is now limited per network address as well as per account.
 - **Regenerate a thread's title.** **Regenerate title** in the thread menu or the palette asks the
   title model again; the title shimmers in the sidebar while it writes, and a rename you make
   meanwhile wins ([docs/thread-extras.md](docs/thread-extras.md), ADR-112).

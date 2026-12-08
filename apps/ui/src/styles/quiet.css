@@ -10902,3 +10902,149 @@ button.q-upd-notes {
   border-top: 1px solid var(--line);
   flex: none;
 }
+
+/* New-device alerts and approvals (ADR-121). The notice sits above the app
+   like the offline banner; the waiting screen replaces it. */
+.q-device-notice {
+  display: grid;
+  gap: 1px;
+  border-bottom: 1px solid var(--line);
+  background: var(--line);
+}
+.q-device-notice-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 8px 16px;
+  background: var(--bg-raised);
+  font-size: 13px;
+  line-height: 18px;
+}
+.q-device-notice .q-device-notice-row > .q-icon {
+  flex: none;
+  color: var(--accent-tx);
+}
+.q-device-notice-text {
+  flex: 1 1 240px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.q-device-notice-actions {
+  display: flex;
+  gap: 6px;
+}
+.q-approval-wait {
+  display: grid;
+  justify-items: center;
+  gap: 12px;
+  max-width: 420px;
+  padding: 24px 16px;
+  text-align: center;
+}
+.q-approval-wait h1 {
+  margin: 0;
+  font-size: 20px;
+  line-height: 28px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+}
+.q-main .q-approval-wait p {
+  margin: 0;
+  color: var(--fg-2);
+}
+.q-approval-code {
+  font-size: 32px;
+  line-height: 40px;
+  font-weight: 500;
+  letter-spacing: 0.12em;
+  font-variant-numeric: tabular-nums;
+}
+.q-approval-meta {
+  font-size: 12px;
+}
+/* Approve a computer (`reind up`'s link). */
+.q-approve-signin,
+.q-approve-enter {
+  display: grid;
+  gap: 8px;
+}
+.q-approve-row {
+  display: flex;
+  gap: 8px;
+  max-width: 420px;
+}
+.q-approve .q-approve-row > .q-input {
+  flex: 1;
+  min-width: 0;
+  letter-spacing: 0.06em;
+}
+.q-approve-card {
+  display: grid;
+  gap: 12px;
+  max-width: 520px;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--bg-raised);
+}
+.q-approve-who {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.q-approve .q-approve-who > .q-icon {
+  color: var(--fg-3);
+}
+.q-approve-name {
+  display: block;
+  font-size: 15px;
+  line-height: 20px;
+  font-weight: 600;
+}
+.q-approve-meta {
+  display: block;
+  font-size: 12px;
+  color: var(--fg-2);
+}
+.q-approve-code {
+  display: grid;
+  gap: 4px;
+}
+.q-approve-code > code {
+  font-size: 24px;
+  line-height: 32px;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+}
+.q-approve-note {
+  margin: 0;
+  font-size: 13px;
+  color: var(--fg-2);
+}
+.q-approve-warn {
+  margin: 0;
+  font-size: 12px;
+  color: var(--warn);
+}
+.q-approve-error {
+  margin: 0;
+  font-size: 12px;
+  color: var(--danger);
+}
+.q-approve-done {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+.q-approve-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+@media (max-width: 639px) {
+  .q-approve-actions .q-btn,
+  .q-device-notice-actions .q-btn {
+    min-height: 44px;
+  }
+}

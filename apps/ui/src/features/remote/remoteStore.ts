@@ -23,6 +23,7 @@ import type {
   ConnectDevice,
   ConnectDeviceKind,
   ConnectUser,
+  DeviceApproval,
   DeviceRegistration,
   MachineSummary,
   PairingInfo,
@@ -178,6 +179,10 @@ export type RemoteState = {
   user: ConnectUser | null;
   device: ConnectDevice | null;
   devices: ConnectDevice[];
+  /** Devices of the account waiting for approval, this one included (ADR-121). */
+  waiting: DeviceApproval[];
+  /** The account asks for new devices to be approved (ADR-121). */
+  requireDeviceApproval: boolean;
   machines: MachineSummary[];
   /** The machines this device is linked to (or runs), for presence rows. */
   linkedMachines: MachineSummary[];
@@ -338,6 +343,8 @@ function createInitialState(): RemoteState {
     user: null,
     device: null,
     devices: [],
+    waiting: [],
+    requireDeviceApproval: false,
     machines: [],
     linkedMachines: [],
     linkedSupported: null,
@@ -1081,8 +1088,8 @@ export async function refresh(): Promise<boolean> {
   }
   const read = startMachineRead();
   try {
-    const [me, machines, linked, pairings] = await Promise.all([
-      client.me(),
+    const mePromise = client.me();
+    const rest = Promise.all([
       client.machines(),
       // This device's links decide which machines can appear in presence
       // rows; the full list feeds the machine picker. Presence is an extra: a
@@ -1090,12 +1097,37 @@ export async function refresh(): Promise<boolean> {
       client.linkedMachines().catch(() => null as LinkedMachines | null),
       client.listPairings().catch(() => [] as PairingInfo[]),
     ]);
+    // `/v1/me` may fail first (a revoked device), or say this device waits for
+    // approval; either way `rest` is never awaited, and its own refusal must
+    // not surface as an unhandled rejection. Awaiting it below still throws.
+    rest.catch(() => undefined);
+    const me = await mePromise;
     // The session ended while these were in flight (a revocation noticed by
     // one of them, or a sign-out). Writing this answer now would put a
     // signed-out store back to signed in with no credentials behind it.
     if (currentConnectClient() !== client) return false;
     const device =
       me.devices.find((candidate) => candidate.id === client.device.id) ?? client.device;
+    const waiting = me.waiting ?? [];
+    const requireDeviceApproval = me.require_device_approval === true;
+    if (waiting.some((entry) => entry.device_id === client.device.id)) {
+      // This device waits for approval (ADR-121): the relay refuses
+      // everything but `/v1/me` until another device lets it in.
+      noteReadSettled();
+      patch({
+        phase: "signed_in",
+        user: me.user,
+        device,
+        devices: me.devices,
+        waiting,
+        requireDeviceApproval,
+        lastSyncAt: Date.now(),
+        error: null,
+      });
+      return true;
+    }
+    const [machines, linked, pairings] = await rest;
+    if (currentConnectClient() !== client) return false;
     const fresh = machineReadIsFresh(read);
     if (fresh) {
       noteMachines(machines);
@@ -1108,6 +1140,8 @@ export async function refresh(): Promise<boolean> {
       user: me.user,
       device,
       devices: me.devices,
+      waiting,
+      requireDeviceApproval,
       ...(fresh ? machinesPatch(machines, linked, read) : {}),
       pairings,
       activeMachineId: remoteStore.getState().activeMachineId,
@@ -2991,6 +3025,52 @@ export async function revokeDevice(id: string): Promise<boolean> {
       variant: "error",
       title: i18n.t("settings:devices.toasts.revokeFailed"),
       description: remoteErrorText(remote),
+    });
+    return false;
+  }
+}
+
+/** Lets a device waiting for approval in (ADR-121). */
+export async function approveWaitingDevice(id: string): Promise<boolean> {
+  if (mockFixtures) return true;
+  const client = await loadConnectClient();
+  if (!client) return false;
+  try {
+    await client.approveWaitingDevice(id);
+    patch({ waiting: getRemoteState().waiting.filter((entry) => entry.device_id !== id) });
+    pushToast({ variant: "success", title: i18n.t("settings:devices.toasts.approved") });
+    void refresh();
+    return true;
+  } catch (error) {
+    pushToast({
+      variant: "error",
+      title: i18n.t("settings:devices.toasts.approveFailed"),
+      description: remoteErrorText(deviceActionError(error)),
+    });
+    void refresh();
+    return false;
+  }
+}
+
+/** The account's "require approval for new devices" (ADR-121). */
+export async function setRequireDeviceApproval(on: boolean): Promise<boolean> {
+  const before = getRemoteState().requireDeviceApproval;
+  patch({ requireDeviceApproval: on });
+  if (mockFixtures) return true;
+  const client = await loadConnectClient();
+  if (!client) {
+    patch({ requireDeviceApproval: before });
+    return false;
+  }
+  try {
+    await client.setRequireDeviceApproval(on);
+    return true;
+  } catch (error) {
+    patch({ requireDeviceApproval: before });
+    pushToast({
+      variant: "error",
+      title: i18n.t("settings:devices.toasts.settingFailed"),
+      description: remoteErrorText(deviceActionError(error)),
     });
     return false;
   }

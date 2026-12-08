@@ -726,7 +726,10 @@
       "pairingFailed": "ペアリングを作成できませんでした。",
       "renameFailed": "デバイスの名前を変更できませんでした。",
       "revoked": "デバイスを取り消しました。次のリクエストから失敗します。",
-      "revokeFailed": "デバイスを取り消せませんでした。"
+      "revokeFailed": "デバイスを取り消せませんでした。",
+      "approved": "デバイスを承認しました。",
+      "approveFailed": "デバイスを承認できませんでした。",
+      "settingFailed": "設定を変更できませんでした。"
     },
     "errors": {
       "removeRefused": "この rein-connect は古いため、ここからデバイスを管理できません。コンピューターの rein アプリを使うか、rein-connect を更新してください。"
@@ -738,6 +741,24 @@
       "androidPhone": "Android スマートフォン",
       "windowsPc": "Windows PC",
       "computer": "コンピューター"
+    },
+    "approval": {
+      "region": "アカウントの新しいデバイス",
+      "unnamed": "新しいデバイス",
+      "waitingTitle": "承認待ち",
+      "waitingBody": "アカウント {{account}} では新しいデバイスの承認が必要です。すでにサインインしているデバイスで rein を開き、このデバイスを承認してください。このコードが表示されているか確認してください:",
+      "expires": "あと {{time}} で期限切れ",
+      "cancel": "キャンセルしてサインアウト",
+      "waitingRow": "{{name}} がアカウントへの参加を求めています。コード {{code}}（残り {{time}}）。",
+      "signedInRow": "{{name}} がアカウントにサインインしました。",
+      "approve": "承認",
+      "remove": "削除",
+      "itsMe": "自分です",
+      "require": "新しいデバイスに承認を求める",
+      "requireHint": "新しいサインインは、サインイン済みのデバイスから承認されるまで最大 10 分間待機します。",
+      "approveComputer": "コンピューターを承認",
+      "approveComputerHint": "reind up で設定したコンピューターを、表示されたコードで参加させます。",
+      "approveComputerOpen": "コードを入力"
     }
   },
   "account": {

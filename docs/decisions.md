@@ -7801,3 +7801,94 @@ would all differ from the built-in interface. Per-file fallback to embedded asse
 hashed chunks from two builds. A channel per release or staged rollouts: one stable rolling tag
 per fingerprint is enough for now. Updating the desktop or hosted web app this way: both already
 update themselves.
+
+## ADR-121: A headless computer in one command, approved from any device; new-device alerts and approval
+
+**Status:** Accepted. Amends ADR-096 (who may approve a computer's sign-in) and ADR-097 (which
+devices an account vouches for).
+
+Setting up a server or a second machine without the desktop app meant downloading the daemon by
+hand, `reind login --connect <URL>` (no default), finishing the identity provider's device code in
+a browser, then `reind service install`. `POST /v1/auth/device/approve` accepted only a desktop
+device, so a phone could not let a headless computer in. And after ADR-097 any device signed in to
+the account reaches every computer with `files` and `terminal`, and nothing told the person when a
+new one signed in. T3 Code covers all three: `curl … | sh` then `t3 up`, approval from any
+signed-in device, and an alert (with optional approval) for new devices.
+
+**One command.** `curl -fsSL https://rein.spwnd.dev/install.sh | sh` (served by `apps/site` from
+`public/install.sh`) picks the release archive for the OS and architecture (`universal-apple-darwin`,
+`x86_64`/`aarch64` Linux, the static musl build where there is no glibc), checks it against the
+release's `.sha256`, installs `reind` into `~/.local/bin` with no `sudo`, and runs `reind up`
+(arguments after `--` go to it; `REIN_NO_UP=1` stops after the install). `reind up` signs the
+computer in to rein-connect, by default the hosted relay (`DEFAULT_CONNECT_URL`, which a build for
+another deployment sets with `REIN_DEFAULT_CONNECT_URL`; `--connect` or `REIN_CONNECT_URL`
+override it), then installs and starts the background service (`--no-service` skips it). A
+computer already signed in skips straight to the service. Windows has no shell installer; it gets
+the desktop app.
+
+**Approval from any device.** `reind up` starts the same device grant as `reind login` and prints,
+first, a link to `<relay>/app/approve?code=<code>` with a QR code, and second, the identity
+provider's own link as before. The web app's **Approve a computer** page (also in Settings →
+Account & relay) asks `POST /v1/auth/device/lookup { user_code }`, which names the pending,
+unexpired computer grant with that code (its machine name and platform), shows a card with the
+name, the code to compare, what approving grants and a warning to approve only a computer the
+person just set up, and approves with `POST /v1/auth/device/approve { user_code }` (no
+`grant_id`). Both need a signed-in app device (`desktop`, `mobile` or `web`, else `app_required`)
+and share the approval's rate limit, per account and, beside it, per client address (so accounts
+one guesser makes share their address's budget); codes compare as before (case, dashes and spaces
+ignored) and an unknown, expired or wrong code all read `grant_not_found`. The approval then runs
+exactly as ADR-096's, except that only the desktop app approving the grant it named records itself
+as running on that computer (`host_machine_id`, ADR-100): a phone approving by code runs elsewhere.
+The identity provider's codes are long enough (the reference one has eight characters of a
+32-letter alphabet, 40 bits) that guessing one within the rate limits is hopeless; a deployment
+whose provider issues shorter codes is not safe for this, and `docs/self-hosting.md` states the
+40-bit minimum. The risk that remains is
+the device-code one: someone persuading the person to approve the attacker's code. The card's
+warning says so, and the new-device alert below fires for it.
+
+We did not copy T3's `--for you@example.com`, which makes the request wait on the account so it
+appears on its devices without a code: binding a request to an email lets anyone put approval
+cards on someone's devices, and the code entry costs one step. The grant's lifetime is the
+provider's device-code lifetime (minutes), not T3's seven days.
+
+**New-device alerts.** When a device signs in through the identity provider to an account that
+already has devices, or a computer is approved by its code from another device, and its key is
+new to rein-connect, the store queues a `NewSignIn` after the commit (the desktop app approving
+the daemon on its own computer, ADR-096, does not: its own sign-in alerted already) and one relay task sends the account's other phones a push: "New sign-in to your rein
+account. <name> signed in. If it wasn't you, remove it in rein under Settings → Devices." The
+payload carries the device's id, name (no control characters, at most 64 characters) and kind,
+`rein_alert: device`, and no thread, so current phones show the English title and body as sent.
+In the apps, a notice above the app lists devices that signed in since this app last looked
+(`created_at` against a per-account mark in local storage, set to "now" the first time so a fresh
+install alerts nothing), with **It's me** and **Remove** (the account removal of ADR-100). Signed-in
+apps read the account every two minutes for it.
+
+**Require approval for new devices.** An account setting (`users.require_device_approval`, off by
+default; `PUT /v1/account/settings`, Settings → Account & relay). While it is on, a new device that
+signs in to an account with devices gets a `device_approvals` row (migration `0015`): a six-digit
+code and a ten-minute expiry. The device holds a session but every request except `GET /v1/me`
+and sign-out is refused with `device_approval_pending`, the relay socket included, and the
+account-link rule leaves it out (and leaves out a computer whose daemon waits), so no computer
+admits it. `/v1/me` lists the account's waiting devices (`waiting`) and the setting, by audience:
+an app device that is in gets every waiting device and code; a waiting device gets only its own
+entry, and `devices` holds only itself, so an unapproved sign-in cannot list the account or read
+another waiting device's code; a computer (`daemon`) gets no `waiting` at all, since it cannot
+approve. Approving is an account action like revoking (any app device, a `view`-only phone
+included), not a computer permission, so it does not take `admin`. The waiting
+device shows its code and the time left and asks again every three seconds; the account's other
+apps show it in the notice with **Approve** (`POST /v1/devices/{id}/approve`, any app device of the
+account) and **Remove**, and the push names the code. A device not approved in time is removed: at
+its next request, or by the retention sweep. Signing in again while waiting gets a fresh code. A
+computer approved by code (above) is already approved by a person and never waits.
+
+A computer that signs in through the identity provider can wait like any device: `reind up` reads
+`/v1/me` after the sign-in, and while the computer waits it prints the code, says it waits for
+approval from one of the person's apps, asks every three seconds, and only then publishes its
+hosts and installs the service; a request that lapses forgets the local session and says to run
+`reind up` again. A running daemon's relay link treats `device_approval_pending` as a refusal to
+retry, so it comes online within one backoff of the approval. A desktop app that waits does not
+sign its computer in (ADR-096) until it is let in; the approval starts that sign-in afresh.
+
+Rejected: a desktop-only approval (a headless host has no desktop); a seven-day request bound to
+an email (approval-card spam); alerting on every sign-in of a known key (refreshes and re-sign-ins
+would cry wolf); hiding a waiting device's code (it is a comparison aid, not a secret).

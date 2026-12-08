@@ -744,7 +744,10 @@
       "pairingFailed": "No se pudo crear la vinculación.",
       "renameFailed": "No se pudo cambiar el nombre del dispositivo.",
       "revoked": "Dispositivo revocado. Su próxima solicitud fallará.",
-      "revokeFailed": "No se pudo revocar el dispositivo."
+      "revokeFailed": "No se pudo revocar el dispositivo.",
+      "approved": "Dispositivo aprobado.",
+      "approveFailed": "No se pudo aprobar el dispositivo.",
+      "settingFailed": "No se pudo cambiar el ajuste."
     },
     "errors": {
       "removeRefused": "Esta versión de rein-connect es demasiado antigua para gestionar dispositivos desde aquí. Usa la app de rein en tu computadora o actualiza rein-connect."
@@ -756,6 +759,24 @@
       "androidPhone": "Teléfono Android",
       "windowsPc": "PC con Windows",
       "computer": "Computadora"
+    },
+    "approval": {
+      "region": "Dispositivos nuevos en tu cuenta",
+      "unnamed": "Un dispositivo nuevo",
+      "waitingTitle": "Esperando aprobación",
+      "waitingBody": "Tu cuenta {{account}} pide aprobar los dispositivos nuevos. Abre rein en un dispositivo que ya tenga la sesión iniciada y aprueba este. Comprueba que muestre este código:",
+      "expires": "Caduca en {{time}}",
+      "cancel": "Cancelar y cerrar sesión",
+      "waitingRow": "{{name}} quiere unirse a tu cuenta, código {{code}} (quedan {{time}}).",
+      "signedInRow": "{{name}} inició sesión en tu cuenta.",
+      "approve": "Aprobar",
+      "remove": "Quitar",
+      "itsMe": "Soy yo",
+      "require": "Pedir aprobación para dispositivos nuevos",
+      "requireHint": "Un nuevo inicio de sesión espera hasta 10 minutos a que lo apruebes desde un dispositivo que ya tenga la sesión iniciada.",
+      "approveComputer": "Aprobar un equipo",
+      "approveComputerHint": "Deja entrar un equipo configurado con reind up con el código que mostró.",
+      "approveComputerOpen": "Escribir código"
     }
   },
   "account": {

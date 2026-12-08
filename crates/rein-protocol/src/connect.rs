@@ -545,8 +545,41 @@ pub struct ConnectSessionTokens {
 pub struct ConnectMeResponse {
     /// The signed-in user.
     pub user: ConnectUser,
-    /// The caller's devices.
+    /// The caller's devices. A device still waiting for approval (ADR-121)
+    /// gets only itself.
     pub devices: Vec<ConnectDevice>,
+    /// Devices of the account waiting for approval (ADR-121), with their
+    /// codes. An app already in gets all of them; a waiting device gets only
+    /// its own; a computer that is already in gets none. Absent from older relays.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<DeviceApproval>>", optional)]
+    pub waiting: Vec<DeviceApproval>,
+    /// Whether the account asks for new devices to be approved by an
+    /// existing one (ADR-121). Absent (false) from older relays.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub require_device_approval: bool,
+}
+
+/// A device waiting for another device of the account to approve it
+/// (ADR-121).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct DeviceApproval {
+    /// The waiting device.
+    pub device_id: String,
+    /// The code both screens show, so the person can tell which device it
+    /// is. Not a secret.
+    pub code: String,
+    /// When the request lapses and the device is removed.
+    #[ts(type = "string")]
+    pub expires_at: DateTime<Utc>,
+}
+
+/// `PUT /v1/account/settings` (ADR-121).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct AccountSettingsRequest {
+    /// Ask for new devices to be approved by an existing one.
+    pub require_device_approval: bool,
 }
 
 /// Whether a machine host is the primary OS or a WSL distribution.
@@ -1126,14 +1159,47 @@ pub struct DeviceGrantStartResponse {
 ///
 /// A signed-in desktop approves the device grant its own computer's daemon
 /// started, so signing in on the desktop also makes the computer reachable
-/// without a second trip through the browser. Only a `desktop` device may
-/// call it, and only for a pending `daemon` grant whose code matches.
+/// without a second trip through the browser, and lets any signed-in app
+/// approve a headless computer by the code it printed (ADR-121). Only a
+/// pending `daemon` grant whose code matches can be approved.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct DeviceGrantApproveRequest {
-    /// Connect-side grant id from the daemon's `device/start`.
-    pub grant_id: String,
-    /// The user code the same start returned.
+    /// Connect-side grant id from the daemon's `device/start`. The desktop
+    /// app approving its own computer names it (ADR-096). Omitted when a
+    /// person approves a computer by the code it printed (ADR-121): the
+    /// relay finds the pending computer sign-in with that code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub grant_id: Option<String>,
+    /// The user code the same start returned, or the one the computer
+    /// printed.
     pub user_code: String,
+}
+
+/// `POST /v1/auth/device/lookup`: which computer is waiting with this code
+/// (ADR-121). Any signed-in app of the account may ask, before it approves.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct DeviceGrantLookupRequest {
+    /// The code the computer printed.
+    pub user_code: String,
+}
+
+/// The computer waiting for approval with a code (ADR-121).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct DeviceGrantLookupResponse {
+    /// Connect-side grant id, passed back to approve.
+    pub grant_id: String,
+    /// The name the computer gives itself (its host name).
+    #[serde(default)]
+    pub machine_name: Option<String>,
+    /// Its platform label (`linux`, `macos`, `windows`), when it said.
+    #[serde(default)]
+    pub platform: Option<String>,
+    /// The code, as the computer shows it.
+    pub user_code: String,
+    /// When the request lapses.
+    #[ts(type = "string")]
+    pub expires_at: DateTime<Utc>,
 }
 
 /// Response to `POST /v1/auth/device/approve`.

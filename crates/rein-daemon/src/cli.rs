@@ -85,6 +85,35 @@ pub enum Command {
         #[arg(long, value_name = "NAME")]
         name: Option<String>,
     },
+    /// Set this computer up in one step: sign it in to rein-connect and run
+    /// reind as a background service (ADR-121).
+    ///
+    /// Prints a link and code you approve from any device signed in to your
+    /// rein account (or in a browser), waits for it, then installs the
+    /// service. Run it again any time; a signed-in computer skips the sign-in.
+    Up {
+        /// rein-connect to sign in to. Defaults to the hosted relay.
+        #[arg(
+            long,
+            value_name = "URL",
+            env = "REIN_CONNECT_URL",
+            default_value = crate::DEFAULT_CONNECT_URL
+        )]
+        connect: String,
+        /// OIDC provider id configured on the deployment, for the browser
+        /// sign-in.
+        #[arg(long, default_value = "orbitid", value_name = "ID")]
+        provider: String,
+        /// Machine name shown to other devices (default: the host name).
+        #[arg(long, value_name = "NAME")]
+        name: Option<String>,
+        /// Sign in only; don't install the background service.
+        #[arg(long)]
+        no_service: bool,
+        /// Whether `--data-dir`/`REIN_DATA_DIR` named the data directory.
+        #[arg(skip)]
+        explicit_data_dir: bool,
+    },
     /// Revoke this daemon's connect session and forget it locally.
     Logout,
     /// Pair a new device: over connect by default, or directly over LAN/tailnet.
@@ -183,6 +212,9 @@ impl Cli {
                 crate::service::ServiceCommand::Install {
                     explicit_data_dir, ..
                 },
+        }
+        | Command::Up {
+            explicit_data_dir, ..
         } = &mut command
         {
             *explicit_data_dir = data_dir_named;
@@ -194,6 +226,58 @@ impl Cli {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_approve_link_opens_the_web_app_on_the_same_relay() {
+        assert_eq!(
+            crate::approve_link("https://rein.spwnd.dev/", "G795-S6KT"),
+            "https://rein.spwnd.dev/app/approve?code=G795-S6KT"
+        );
+        // Nothing but the code's own characters reaches the query.
+        assert_eq!(
+            crate::approve_link("https://r.example", "AB&x=1 CD"),
+            "https://r.example/app/approve?code=ABx1CD"
+        );
+    }
+
+    #[test]
+    fn up_defaults_to_the_hosted_relay_and_can_be_pointed_elsewhere() {
+        let cli = Cli::try_parse_from(["reind", "up"]).expect("parse");
+        let (_, command) = cli.into_parts().expect("parts");
+        let Command::Up {
+            connect,
+            no_service,
+            ..
+        } = command
+        else {
+            panic!("up");
+        };
+        assert_eq!(connect, crate::DEFAULT_CONNECT_URL);
+        assert!(!no_service);
+        let cli = Cli::try_parse_from([
+            "reind",
+            "--data-dir",
+            "/tmp/x",
+            "up",
+            "--connect",
+            "https://relay.example.com",
+            "--no-service",
+        ])
+        .expect("parse");
+        let (_, command) = cli.into_parts().expect("parts");
+        let Command::Up {
+            connect,
+            no_service,
+            explicit_data_dir,
+            ..
+        } = command
+        else {
+            panic!("up");
+        };
+        assert_eq!(connect, "https://relay.example.com");
+        assert!(no_service);
+        assert!(explicit_data_dir);
+    }
 
     #[test]
     fn global_flags_apply_to_every_subcommand() {

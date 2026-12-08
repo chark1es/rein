@@ -1659,6 +1659,7 @@ async fn upgrade_inner(
         user,
         device,
         session,
+        approval,
     } = state.store.authenticate(&claims).await?;
     let public_key = crate::crypto::b64(&device.proof_public_key);
     crate::dpop::verify_proof(
@@ -1682,6 +1683,10 @@ async fn upgrade_inner(
             "this proof was already used",
         ));
     }
+    // A device waiting for approval (ADR-121) reaches no computer.
+    if approval.is_some() {
+        return Err(crate::api::approval_pending_error());
+    }
     let scopes = state.store.device_scopes(device.id).await?;
     let authed = Authed {
         claims,
@@ -1689,6 +1694,7 @@ async fn upgrade_inner(
         device,
         session,
         scopes,
+        approval: None,
     };
     // A current daemon promises a hello on this socket. The marker is part of
     // the connection, so a build that predates hellos (no marker) keeps the
@@ -2773,6 +2779,7 @@ mod tests {
             device,
             session,
             scopes: Vec::new(),
+            approval: None,
         }
     }
 

@@ -21,6 +21,7 @@ const SURFACES: Record<string, string> = {
   memory: "memory",
   add: "add",
   welcome: "welcome",
+  approve: "approve",
 };
 
 /** The Add a computer screen (ADR-083): rein-connect, a QR, or a link or code. */

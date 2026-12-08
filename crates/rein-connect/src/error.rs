@@ -80,6 +80,15 @@ impl AppError {
         Self::new(StatusCode::NOT_FOUND, code, message, None)
     }
 
+    /// `404` with a hint.
+    pub fn not_found_hint(
+        code: impl Into<String>,
+        message: impl Into<String>,
+        hint: impl Into<String>,
+    ) -> Self {
+        Self::new(StatusCode::NOT_FOUND, code, message, Some(hint.into()))
+    }
+
     /// `409`.
     pub fn conflict(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self::new(StatusCode::CONFLICT, code, message, None)

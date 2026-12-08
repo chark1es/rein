@@ -174,5 +174,32 @@
       "enterUrl": "请输入守护进程 URL。",
       "badScheme": "守护进程 URL 必须是 ws:// 或 wss://（http/https 也可以）。"
     }
+  },
+  "approve": {
+    "title": "批准一台电脑",
+    "lead": "一台用 reind up 设置的电脑正在等待你允许它加入你的 rein 账号。请确认它是你的，然后批准。",
+    "signInFirst": "请先登录你的 rein 账号。",
+    "codeLabel": "这台电脑显示的代码：",
+    "codePlaceholder": "ABCD-1234",
+    "find": "查找电脑",
+    "unnamed": "一台电脑",
+    "matchCode": "它的代码——请确认与那台电脑上显示的一致：",
+    "consequence": "批准后，它会加入 {{account}}，登录该账号的所有设备都能访问它，包括它的终端和文件。",
+    "warning": "只批准你刚刚亲自设置的电脑。如果是别人发给你的代码，请不要批准。",
+    "expires": "剩余 {{time}}",
+    "approve": "批准 {{name}}",
+    "reject": "不是我的",
+    "done": "已批准 {{name}}",
+    "doneBody": "它已加入 {{account}}，稍后会出现在你的电脑列表中。",
+    "close": "完成",
+    "errors": {
+      "notFound": "没有电脑在使用这个代码等待。请检查代码，或重新运行 reind up：代码只在几分钟内有效。",
+      "expired": "该请求已过期。请在那台电脑上重新运行 reind up。",
+      "alreadyApproved": "那台电脑已经批准过了。",
+      "otherAccount": "那台电脑已登录到另一个账号。",
+      "notApp": "请在手机、桌面或浏览器中的 rein 应用里批准。",
+      "rateLimited": "尝试次数过多。请等一分钟后再试。",
+      "other": "rein 无法连接到你的账号。请重试。"
+    }
   }
 }

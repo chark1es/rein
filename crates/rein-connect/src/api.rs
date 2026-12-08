@@ -27,15 +27,16 @@ use rein_protocol::skills::{
 use rein_protocol::{
     ACCOUNT_DELETE_CONFIRMATION, AccountDeleteRequest, AuditEntry, AuditIngestRequest, AuditPage,
     ConnectDevice, ConnectMeResponse, ConnectPushStatus, ConnectSessionTokens,
-    DeviceGrantApproveRequest, DeviceGrantApproveResponse, DeviceGrantPollRequest,
-    DeviceGrantPollResponse, DeviceGrantStartRequest, DeviceGrantStartResponse, DeviceGrantStatus,
-    DeviceRegistration, DeviceRenameRequest, GuestHttpRequest, LoginCompleteRequest,
-    LoginCompleteResponse, LoginStartRequest, LoginStartResponse, LogoutRequest,
-    MachineAddressesUpdate, MachineHost, MachineHostEnabledUpdate, MachineHostsUpdate,
-    MachineSummary, PairScope, PairingClaimCodeRequest, PairingClaimRequest, PairingClaimResponse,
-    PairingCreateRequest, PairingCreateResponse, PairingInfo, ProviderInfo, PushDeviceRegistration,
-    RefreshRequest, RelayFrame, RelayFrameKind, RelayServerEvent, UsageBucket, UsageGroupBy,
-    UsageReport, UsageScope, UsageSyncRequest, UsageSyncResponse,
+    DeviceGrantApproveRequest, DeviceGrantApproveResponse, DeviceGrantLookupRequest,
+    DeviceGrantLookupResponse, DeviceGrantPollRequest, DeviceGrantPollResponse,
+    DeviceGrantStartRequest, DeviceGrantStartResponse, DeviceGrantStatus, DeviceRegistration,
+    DeviceRenameRequest, GuestHttpRequest, LoginCompleteRequest, LoginCompleteResponse,
+    LoginStartRequest, LoginStartResponse, LogoutRequest, MachineAddressesUpdate, MachineHost,
+    MachineHostEnabledUpdate, MachineHostsUpdate, MachineSummary, PairScope,
+    PairingClaimCodeRequest, PairingClaimRequest, PairingClaimResponse, PairingCreateRequest,
+    PairingCreateResponse, PairingInfo, ProviderInfo, PushDeviceRegistration, RefreshRequest,
+    RelayFrame, RelayFrameKind, RelayServerEvent, UsageBucket, UsageGroupBy, UsageReport,
+    UsageScope, UsageSyncRequest, UsageSyncResponse,
 };
 use rein_skills::SkillBundle;
 use tower_http::cors::{Any, CorsLayer};
@@ -120,6 +121,7 @@ pub async fn build_state(config: Config) -> Result<AppState> {
     let relay = Arc::new(RelayHub::new());
     // Lives as long as the runtime: a relay has one.
     let _resync = spawn_link_resync(store.clone(), Arc::clone(&relay));
+    let _sign_ins = spawn_sign_in_alerts(store.clone(), Arc::clone(&alerts));
     Ok(AppState {
         config,
         store,
@@ -148,12 +150,15 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/auth/device/start", post(device_start))
         .route("/v1/auth/device/poll", post(device_poll))
         .route("/v1/auth/device/approve", post(device_approve))
+        .route("/v1/auth/device/lookup", post(device_lookup))
         .route("/v1/auth/refresh", post(refresh))
         .route("/v1/auth/logout", post(logout))
         .route("/v1/me", get(me).delete(delete_account))
         .route("/v1/devices", get(list_devices))
         .route("/v1/devices/{id}", patch(rename_device))
         .route("/v1/devices/{id}", delete(revoke_device))
+        .route("/v1/devices/{id}/approve", post(approve_waiting_device))
+        .route("/v1/account/settings", put(put_account_settings))
         .route("/v1/push/devices", put(register_push_device))
         .route("/v1/push/devices/{id}", delete(deregister_push_device))
         .route("/v1/push/status", get(push_status))
@@ -299,6 +304,24 @@ pub struct Authed {
     /// Scopes the device holds right now, read from the database rather than
     /// the token so a re-pairing or revocation takes effect immediately.
     pub scopes: Vec<PairScope>,
+    /// Set while the device waits for another device's approval (ADR-121).
+    pub approval: Option<crate::store::PendingApproval>,
+}
+
+/// What a device waiting for approval may still do: read its own account (to
+/// learn it was let in) and sign out.
+fn allowed_while_waiting(method: &axum::http::Method, path: &str) -> bool {
+    (method == axum::http::Method::GET && path == "/v1/me")
+        || (method == axum::http::Method::POST && path == "/v1/auth/logout")
+}
+
+/// Refusal for a device that is still waiting for approval.
+pub fn approval_pending_error() -> AppError {
+    AppError::forbidden_hint(
+        "device_approval_pending",
+        "this device is waiting for approval",
+        "Approve it from another device signed in to your rein account.",
+    )
 }
 
 impl Authed {
@@ -426,6 +449,7 @@ impl FromRequestParts<AppState> for Authed {
             user,
             device,
             session,
+            approval,
         } = state.store.authenticate(&claims).await?;
         let public_key = b64(&device.proof_public_key);
         crate::dpop::verify_proof(
@@ -449,6 +473,11 @@ impl FromRequestParts<AppState> for Authed {
                 "this proof was already used",
             ));
         }
+        // A device waiting for approval (ADR-121) may only read its own
+        // account, to learn when it is let in, and sign out.
+        if approval.is_some() && !allowed_while_waiting(&parts.method, parts.uri.path()) {
+            return Err(approval_pending_error());
+        }
         let scopes = state.store.device_scopes(device.id).await?;
         Ok(Authed {
             claims,
@@ -456,6 +485,7 @@ impl FromRequestParts<AppState> for Authed {
             device,
             session,
             scopes,
+            approval,
         })
     }
 }
@@ -716,6 +746,21 @@ async fn auth_complete(
         )
         .await?;
     Ok(Json(finish_login(&state, &flow, login).await?))
+}
+
+/// Tells the account's other phones when a new device signs in (ADR-121),
+/// for as long as the relay runs.
+pub fn spawn_sign_in_alerts(
+    store: Store,
+    alerts: Arc<crate::alerts::AlertService>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            for sign_in in store.new_sign_ins().next().await {
+                alerts.notify_new_sign_in(&sign_in).await;
+            }
+        }
+    })
 }
 
 /// Sends each machine whose account links changed (ADR-097) a fresh
@@ -1205,27 +1250,38 @@ async fn finish_grant(
 async fn device_approve(
     State(state): State<AppState>,
     authed: Authed,
+    client: ClientIp,
     Json(request): Json<DeviceGrantApproveRequest>,
 ) -> Result<Json<DeviceGrantApproveResponse>> {
-    state.rate.check(
-        "device_approve",
-        &authed.user.id.to_string(),
-        state.config.rate_limits.auth_per_minute,
-        Duration::from_secs(60),
-    )?;
+    check_computer_code_budget(&state, &authed, &client, request.grant_id.is_none())?;
     // Every refusal past the rate limit is audited against the caller, the
     // checks before the grant is read included. (A rate-limited request is
     // not: writing a row for each would undo the limit.)
     let approval = async {
-        if authed.device.kind != rein_protocol::ConnectDeviceKind::Desktop.as_str() {
-            return Err(AppError::forbidden_hint(
-                "desktop_required",
-                "only the desktop app can sign its computer in",
-                "Sign the computer in from the rein desktop app, or run `reind login` on it.",
-            ));
-        }
-        let grant_id = Uuid::parse_str(&request.grant_id)
-            .map_err(|_| AppError::bad_request("grant_invalid", "grant_id is not a UUID"))?;
+        // Any app the person signed in to may approve a computer (ADR-121):
+        // the desktop for its own computer (ADR-096), and the phone, browser
+        // or desktop for a headless one by its code. A computer may not.
+        require_app_device(&authed)?;
+        let desktop = authed.device.kind == rein_protocol::ConnectDeviceKind::Desktop.as_str();
+        let (grant_id, on_this_computer) = match request.grant_id.as_deref() {
+            Some(id) => (
+                Uuid::parse_str(id).map_err(|_| {
+                    AppError::bad_request("grant_invalid", "grant_id is not a UUID")
+                })?,
+                // Naming the grant is the desktop app approving the daemon it
+                // reaches over loopback.
+                desktop,
+            ),
+            None => (
+                state
+                    .store
+                    .pending_daemon_grant_by_code(&request.user_code)
+                    .await?
+                    .ok_or_else(no_grant_with_code)?
+                    .id,
+                false,
+            ),
+        };
         state
             .store
             .approve_grant_for_user(
@@ -1233,16 +1289,26 @@ async fn device_approve(
                 &state.envelope,
                 grant_id,
                 &request.user_code,
-                authed.user.id,
-                authed.device.id,
+                crate::store::GrantApprover {
+                    user_id: authed.user.id,
+                    device_id: authed.device.id,
+                    on_this_computer,
+                },
             )
             .await
     };
     let device = match approval.await {
         Ok(device) => device,
         Err(error) => {
-            // A malformed id is kept only as far as an id could reach.
-            let target: String = request.grant_id.chars().take(64).collect();
+            // A malformed id is kept only as far as an id could reach; a
+            // code is never written down.
+            let target: String = request
+                .grant_id
+                .as_deref()
+                .unwrap_or("by_code")
+                .chars()
+                .take(64)
+                .collect();
             state
                 .store
                 .audit(
@@ -1258,7 +1324,7 @@ async fn device_approve(
             return Err(error);
         }
     };
-    let grant_id = request.grant_id.as_str();
+    let grant_id = request.grant_id.as_deref().unwrap_or("by_code");
     state
         .store
         .audit(
@@ -1276,6 +1342,97 @@ async fn device_approve(
         .ok();
     Ok(Json(DeviceGrantApproveResponse {
         device: device.to_wire(),
+    }))
+}
+
+/// Fails unless the caller is an app the person signed in to (`desktop`,
+/// `mobile`, `web`): a computer cannot approve another one.
+fn require_app_device(authed: &Authed) -> Result<()> {
+    let kind = rein_protocol::ConnectDeviceKind::parse(&authed.device.kind);
+    if matches!(
+        kind,
+        Some(
+            rein_protocol::ConnectDeviceKind::Desktop
+                | rein_protocol::ConnectDeviceKind::Mobile
+                | rein_protocol::ConnectDeviceKind::Web
+        )
+    ) {
+        Ok(())
+    } else {
+        Err(AppError::forbidden_hint(
+            "app_required",
+            "only an app you signed in to can approve a computer",
+            "Approve it from the rein app on your phone, desktop or browser.",
+        ))
+    }
+}
+
+/// No computer is waiting with the code; a wrong code and an expired one
+/// read the same.
+fn no_grant_with_code() -> AppError {
+    AppError::not_found_hint(
+        "grant_not_found",
+        "no computer is waiting with that code",
+        "Check the code `reind up` printed, or run it again: a code lasts a few minutes.",
+    )
+}
+
+/// The budget for asking about computer sign-in codes (ADR-121), shared by
+/// looking one up and approving one. A code names a pending computer of any
+/// account, so guessing is limited per account and, beside it, per address:
+/// many accounts made by one guesser share the address's budget.
+/// The per-account budget covers every approval and look-up. The per-address
+/// one covers only what is asked by code (`by_code`): a code is what can be
+/// guessed across many accounts, while a desktop approving its own computer
+/// names a grant id it read over loopback. Keeping that path off the
+/// per-address budget means wrong codes from one address, or every client
+/// behind a proxy that hides addresses, can't stall desktop sign-ins.
+fn check_computer_code_budget(
+    state: &AppState,
+    authed: &Authed,
+    client: &ClientIp,
+    by_code: bool,
+) -> Result<()> {
+    let limit = state.config.rate_limits.auth_per_minute;
+    state.rate.check(
+        "device_approve",
+        &authed.user.id.to_string(),
+        limit,
+        Duration::from_secs(60),
+    )?;
+    if by_code {
+        state.rate.check(
+            "device_approve_ip",
+            &client.0,
+            limit,
+            Duration::from_secs(60),
+        )?;
+    }
+    Ok(())
+}
+
+/// Names the computer waiting with a code, so the approving app can show
+/// what it is about to let in (ADR-121).
+async fn device_lookup(
+    State(state): State<AppState>,
+    authed: Authed,
+    client: ClientIp,
+    Json(request): Json<DeviceGrantLookupRequest>,
+) -> Result<Json<DeviceGrantLookupResponse>> {
+    // The same budget as approving: a code is only guessable by asking.
+    check_computer_code_budget(&state, &authed, &client, true)?;
+    require_app_device(&authed)?;
+    let grant = state
+        .store
+        .pending_daemon_grant_by_code(&request.user_code)
+        .await?
+        .ok_or_else(no_grant_with_code)?;
+    Ok(Json(DeviceGrantLookupResponse {
+        grant_id: grant.id.to_string(),
+        machine_name: grant.machine_name.clone(),
+        platform: grant.platform.clone(),
+        user_code: grant.user_code.clone(),
+        expires_at: grant.expires_at,
     }))
 }
 
@@ -1459,11 +1616,95 @@ async fn logout(
 }
 
 async fn me(State(state): State<AppState>, authed: Authed) -> Result<Json<ConnectMeResponse>> {
-    let devices = device_wires(&state, authed.user.id).await?;
+    // Who is told what (ADR-121): an app already in sees every waiting device
+    // and its code, since it can approve them. A device still waiting learns
+    // only about itself, so a sign-in nobody approved cannot list the account
+    // or the other codes. A computer cannot approve, so it gets no codes.
+    let own = authed.device.id.to_string();
+    let waiting_self = authed.approval.is_some();
+    let mut devices = device_wires(&state, authed.user.id).await?;
+    if waiting_self {
+        devices.retain(|device| device.id == own);
+    }
+    let waiting = state
+        .store
+        .pending_approvals(authed.user.id)
+        .await?
+        .into_iter()
+        .filter(|waiting| {
+            if waiting_self {
+                waiting.device_id == authed.device.id
+            } else {
+                authed.is_person_app()
+            }
+        })
+        .map(|waiting| rein_protocol::DeviceApproval {
+            device_id: waiting.device_id.to_string(),
+            code: waiting.code,
+            expires_at: waiting.expires_at,
+        })
+        .collect();
     Ok(Json(ConnectMeResponse {
         user: user_to_wire(&authed.user),
         devices,
+        waiting,
+        require_device_approval: state.store.require_device_approval(authed.user.id).await?,
     }))
+}
+
+/// `POST /v1/devices/{id}/approve`: lets a device waiting for approval in
+/// (ADR-121). Any app of the account that is not itself waiting may.
+async fn approve_waiting_device(
+    State(state): State<AppState>,
+    authed: Authed,
+    Path(id): Path<String>,
+) -> Result<StatusCode> {
+    require_app_device(&authed)?;
+    let device_id = Uuid::parse_str(&id)
+        .map_err(|_| AppError::bad_request("device_invalid", "device id is not a UUID"))?;
+    state
+        .store
+        .approve_waiting_device(authed.user.id, device_id)
+        .await?;
+    state
+        .store
+        .audit(
+            Some(authed.user.id),
+            Some(authed.device.id),
+            "device.approved",
+            Some("device"),
+            Some(&device_id.to_string()),
+            serde_json::json!({}),
+        )
+        .await
+        .ok();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `PUT /v1/account/settings`: the account's approval setting (ADR-121).
+async fn put_account_settings(
+    State(state): State<AppState>,
+    authed: Authed,
+    Json(request): Json<rein_protocol::AccountSettingsRequest>,
+) -> Result<StatusCode> {
+    require_app_device(&authed)?;
+    state
+        .store
+        .set_require_device_approval(authed.user.id, request.require_device_approval)
+        .await?;
+    state
+        .store
+        .audit(
+            Some(authed.user.id),
+            Some(authed.device.id),
+            "account.settings",
+            None,
+            None,
+            serde_json::json!({"require_device_approval": request.require_device_approval}),
+        )
+        .await
+        .ok();
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// `DELETE /v1/me`: deletes the caller's account and everything Connect keeps

@@ -726,7 +726,10 @@
       "pairingFailed": "无法创建配对。",
       "renameFailed": "无法重命名设备。",
       "revoked": "设备已撤销。它的下一个请求将失败。",
-      "revokeFailed": "无法撤销设备。"
+      "revokeFailed": "无法撤销设备。",
+      "approved": "已批准该设备。",
+      "approveFailed": "无法批准该设备。",
+      "settingFailed": "无法更改此设置。"
     },
     "errors": {
       "removeRefused": "此 rein-connect 版本过旧，无法在这里管理设备。请在电脑上的 rein 应用中操作，或更新 rein-connect。"
@@ -738,6 +741,24 @@
       "androidPhone": "Android 手机",
       "windowsPc": "Windows 电脑",
       "computer": "电脑"
+    },
+    "approval": {
+      "region": "你账号上的新设备",
+      "unnamed": "一台新设备",
+      "waitingTitle": "等待批准",
+      "waitingBody": "你的账号 {{account}} 要求批准新设备。请在已登录的设备上打开 rein 并批准这台设备。请确认它显示的是这个代码：",
+      "expires": "{{time}} 后过期",
+      "cancel": "取消并退出登录",
+      "waitingRow": "{{name}} 想加入你的账号，代码 {{code}}（剩余 {{time}}）。",
+      "signedInRow": "{{name}} 登录了你的账号。",
+      "approve": "批准",
+      "remove": "移除",
+      "itsMe": "是我",
+      "require": "新设备需要批准",
+      "requireHint": "新的登录最多等待 10 分钟，由你在已登录的设备上批准。",
+      "approveComputer": "批准一台电脑",
+      "approveComputerHint": "用 reind up 显示的代码，让设置好的电脑加入。",
+      "approveComputerOpen": "输入代码"
     }
   },
   "account": {
