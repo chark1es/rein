@@ -894,6 +894,13 @@ export class ReinClient {
    * (`hello.connect_sign_in`, ADR-096).
    */
   private connectSignInSupported = false;
+  /**
+   * Whether the daemon filters other threads' transcript detail on request
+   * (`hello.thread_watch`, ADR-114).
+   */
+  private threadWatchSupported = false;
+  /** A watermark that arrived while a subscribe replay was held. */
+  private heldWatermark = 0;
   private snapshot: ConnectionSnapshot;
   private readonly transportFactory: (context: {
     url: string;
@@ -1070,6 +1077,15 @@ export class ReinClient {
   onReady(listener: (info: ReadyInfo) => void): () => void {
     this.readyListeners.add(listener);
     return () => this.readyListeners.delete(listener);
+  }
+
+  /**
+   * Whether the daemon last reached can leave out the transcript detail of
+   * threads this client does not follow (`watch_threads`, ADR-114). `false`
+   * before the first hello and for an older daemon, which sends everything.
+   */
+  get threadWatch(): boolean {
+    return this.threadWatchSupported;
   }
 
   /**
@@ -1276,6 +1292,7 @@ export class ReinClient {
         // stopped.
         this.replaying = true;
         this.replayBuffer = [];
+        this.heldWatermark = 0;
         void this.performHello();
       },
       onMessage: (data) => {
@@ -1337,6 +1354,7 @@ export class ReinClient {
       this.usageModelMergesSupported = hello.usage_model_merges ?? false;
       this.clientMessageIdsSupported = hello.client_message_ids ?? false;
       this.connectSignInSupported = hello.connect_sign_in ?? false;
+      this.threadWatchSupported = hello.thread_watch ?? false;
 
       const reconnected = this.everReady;
       this.everReady = true;
@@ -1698,6 +1716,16 @@ export class ReinClient {
       return;
     }
 
+    // The daemon left out transcript detail of threads this client does not
+    // follow; the cursor moves past it so a resume does not ask for it
+    // (ADR-114). Held during a replay: moving `lastSeq` then would drop the
+    // replayed frames below it.
+    if (frame.kind === "watermark") {
+      if (this.replaying) this.heldWatermark = Math.max(this.heldWatermark, frame.seq);
+      else this.lastSeq = Math.max(this.lastSeq, frame.seq);
+      return;
+    }
+
     if (frame.kind === "event") {
       if (isTransientEvent(frame.event)) {
         // File-watch hints and streamed search batches reuse the current
@@ -1764,6 +1792,8 @@ export class ReinClient {
     if (replayThrough !== null) {
       this.ackSeq = Math.max(this.ackSeq, replayThrough);
     }
+    this.lastSeq = Math.max(this.lastSeq, this.heldWatermark);
+    this.heldWatermark = 0;
   }
 
   /** Closes the replay window with the subscribe answer's boundary. */
@@ -1815,6 +1845,7 @@ export class ReinClient {
     // the same range with a boundary instead of this client guessing at their
     // provenance.
     this.replayBuffer = [];
+    this.heldWatermark = 0;
     this.subscribeId = null;
     this.subscribeSince = null;
     // A transport that knows why it closed names a kind, so a request still

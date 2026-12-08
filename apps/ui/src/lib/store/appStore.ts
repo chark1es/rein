@@ -1111,6 +1111,7 @@ export function flushEvents(): void {
     next = applyEvent(next, envelope);
   }
   setState(next);
+  for (const threadId of adoptedStarts.splice(0)) void loadThread(threadId, 0, { fresh: true });
   if (routePath(before.ui.route) !== routePath(next.ui.route)) replaceRoute(next.ui.route);
   // The summary only counts the queue; it never carries the rows, because a
   // full queue can be larger than a paired transport's frame.
@@ -1119,9 +1120,48 @@ export function flushEvents(): void {
   }
 }
 
+/** New threads this client started whose logs a flush moved to their real id. */
+const adoptedStarts: ThreadId[] = [];
+
+/** The thread set last sent with `watch_threads`; `null` before one on this connection. */
+let watchedKey: string | null = null;
+
+/**
+ * Tells the daemon which threads' transcripts this client follows: exactly
+ * the threads whose logs it holds (ADR-114). Every other thread's
+ * `message_delta`, `tool_call`, `item_completed` and `plan` stay on the
+ * computer; their summaries, turn starts and ends, approvals and alerts
+ * still arrive. It runs on every store change, so the set is sent before the
+ * `get_thread` of a log that was just added (`loadThread` adds it first), and
+ * the daemon applies requests in order. An older daemon is never asked and
+ * keeps sending everything.
+ */
+function syncThreadWatch(): void {
+  const app = client;
+  if (!app?.threadWatch) return;
+  const state = getState();
+  if (state.connection.status !== "online") return;
+  const threadIds = Object.keys(state.logs).sort();
+  const key = threadIds.join("\u0000");
+  if (key === watchedKey) return;
+  watchedKey = key;
+  void app.request({ type: "watch_threads", thread_ids: threadIds }).catch(() => {
+    // Not applied: the next change sends the set again. Until then the
+    // daemon follows the set it had, or every thread on a new connection.
+    if (watchedKey === key) watchedKey = null;
+  });
+}
+
+store.subscribe(syncThreadWatch);
+
 function enqueueEvent(envelope: EventEnvelope): void {
   eventQueue.push(envelope);
   scheduleFlush();
+}
+
+/** Queues a live event as the client's listener does; for tests. */
+export function enqueueEventForTests(envelope: EventEnvelope): void {
+  eventQueue.push(envelope);
 }
 
 /**
@@ -1200,6 +1240,19 @@ export function startConnection(): void {
   });
 
   app.onReady((info) => {
+    // A new connection follows every thread until it is told otherwise.
+    watchedKey = null;
+    // The list on screen is this daemon's own, and the subscribe replayed
+    // every event since it was read, every summary change included: a warm
+    // resume keeps it instead of reading up to 1,000 summaries again
+    // (ADR-114). A cold start, a skipped gap or another computer reads it.
+    const keepList =
+      info.resumedFrom !== null &&
+      !info.snapshotRequired &&
+      getState().savedData === null &&
+      listedHostKey !== null &&
+      listedHostKey === liveHostKey &&
+      hostKeyFor(info.journalId ?? null, info.daemonMachineId) === liveHostKey;
     adoptLiveHost(info);
     const state = getState();
     setState({
@@ -1226,7 +1279,8 @@ export function startConnection(): void {
     // list; the list is re-seeded now, so it is withdrawn rather than replayed
     // over whatever the daemon says the threads look like.
     resetThreadUndo();
-    void loadThreads().then(() => {
+    syncThreadWatch();
+    void (keepList ? keepThreadList() : loadThreads()).then(() => {
       const current = getState();
       for (const [threadId, log] of Object.entries(current.logs)) {
         // The daemon skipped the gap: no log on screen can follow on from its
@@ -1714,6 +1768,22 @@ function installCacheSaving(): void {
 // Loading
 // ---------------------------------------------------------------------------
 
+/**
+ * A warm resume's list: the one on screen, already brought up to date by the
+ * replayed summaries. Only what a reconnect resets is read again: the queue
+ * rows (ADR-114).
+ */
+async function keepThreadList(): Promise<void> {
+  const state = getState();
+  setState({ ...state, loadingThreads: false, threadsError: null, lastSyncAt: Date.now() });
+  // Still this daemon's own list, as `loadThreads` would mark it.
+  listedHostKey = liveHostKey;
+  viewHostKey = liveHostKey;
+  for (const summary of Object.values(state.threads)) {
+    if (summary.queued_count > 0) void loadThreadQueue(summary.thread_id);
+  }
+}
+
 export async function loadThreads(): Promise<void> {
   // The identity this list is asked of; it counts as that host's own list only
   // if the same connection and host are still current when it arrives.
@@ -2077,6 +2147,10 @@ export function applyEvent(state: AppState, envelope: EventEnvelope): AppState {
         delete threads[consumed.tempId];
         delete logs[consumed.tempId];
         if (optimisticLog) logs[summary.thread_id] = optimisticLog;
+        // A connection that follows only its threads' transcripts did not
+        // name this one until now, so detail written before the next watch
+        // update may be missing: it is read once more, whole (ADR-114).
+        if (optimisticLog && client?.threadWatch) adoptedStarts.push(summary.thread_id);
         pendingCreates = pendingCreates.filter((pending) => pending.tempId !== consumed.tempId);
         // Text typed while the thread was still optimistic belongs to the
         // real id now; the temp id is never written to storage.

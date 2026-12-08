@@ -31,6 +31,8 @@ const fake = vi.hoisted(() => {
   const active: { current: { machineId: string } | null } = { current: { machineId: "m_1" } };
   const pinned: { current: string | null } = { current: null };
   const client = {
+    /** `hello.thread_watch` of the daemon reached (ADR-114). */
+    threadWatch: false,
     request,
     onStatus: (listener: (snapshot: unknown) => void) => {
       handlers.status = listener;
@@ -210,6 +212,8 @@ beforeEach(() => {
   fake.config.pairing = null;
   fake.active.current = { machineId: "m_1" };
   fake.pinned.current = null;
+  fake.client.threadWatch = false;
+  fake.answers.set("watch_threads", () => ({ type: "ack" }));
   fake.answers.set("list_threads", () => ({
     type: "threads",
     threads: [summary("t1", "Live one"), summary("t3", "Live three")],
@@ -995,5 +999,86 @@ describe("reading ahead (ADR-101, round 1)", () => {
     expect(sent("get_thread")).toEqual([
       { type: "get_thread", thread_id: "t3", since_seq: 47, skip_summaries: true },
     ]);
+  });
+});
+
+describe("following only the threads on this device (ADR-114)", () => {
+  /** Request types in the order they were sent. */
+  function order(): string[] {
+    return fake.request.mock.calls.map(([body]) => String((body as { type: string }).type));
+  }
+
+  it("names a thread to the daemon before reading it, and only the threads it holds", async () => {
+    fake.client.threadWatch = true;
+    const app = await boot(new ThreadCache(memoryBackend()));
+    connect(ready({ resumedFrom: null }));
+    await flush();
+
+    app.openThread("t1");
+    await flush();
+    const types = order();
+    const read = types.indexOf("get_thread");
+    const watch = types.lastIndexOf("watch_threads", read);
+    expect(watch).toBeGreaterThanOrEqual(0);
+    expect(watch).toBeLessThan(read);
+    expect(sent("watch_threads").at(-1)).toEqual({ type: "watch_threads", thread_ids: ["t1"] });
+
+    // Nothing changed: nothing is sent again.
+    const before = sent("watch_threads").length;
+    app.setQuery("x");
+    await flush();
+    expect(sent("watch_threads")).toHaveLength(before);
+  });
+
+  it("asks nothing of a daemon that does not filter", async () => {
+    const app = await boot(new ThreadCache(memoryBackend()));
+    connect(ready({ resumedFrom: null }));
+    await flush();
+    app.openThread("t1");
+    await flush();
+    expect(sent("watch_threads")).toEqual([]);
+  });
+
+  it("keeps the list on a warm resume, and reads it after a skipped gap", async () => {
+    const app = await boot(new ThreadCache(memoryBackend()));
+    connect(ready({ resumedFrom: null }));
+    await flush();
+    expect(sent("list_threads")).toHaveLength(1);
+
+    // The subscribe replayed every summary change since the cursor.
+    connect(ready({ reconnected: true, resumedFrom: 52 }));
+    await flush();
+    expect(sent("list_threads")).toHaveLength(1);
+    expect(app.getState().lastSyncAt).not.toBeNull();
+
+    connect(ready({ reconnected: true, resumedFrom: null, snapshotRequired: true }));
+    await flush();
+    expect(sent("list_threads")).toHaveLength(2);
+  });
+
+  it("reads a thread it just started once more when the daemon filters", async () => {
+    fake.client.threadWatch = true;
+    const app = await boot(new ThreadCache(memoryBackend()));
+    connect(ready({ resumedFrom: null }));
+    await flush();
+    app.store.setState({
+      ...app.getState(),
+      threads: { ...app.getState().threads, tmp_1: summary("tmp_1", "Plan it") },
+      logs: { ...app.getState().logs, tmp_1: { ...createThreadLog(), loaded: true } },
+      pendingCreates: [{ tempId: "tmp_1", prompt: "Plan it", at: Date.now() }],
+    });
+    fake.request.mockClear();
+
+    app.enqueueEventForTests({
+      seq: 60,
+      event: { type: "thread_upserted", ...summary("t_new", "Plan it") } as Event,
+    });
+    app.flushEvents();
+    await flush();
+    expect(sent("get_thread")).toEqual([
+      { type: "get_thread", thread_id: "t_new", since_seq: 0, skip_summaries: true },
+    ]);
+    const types = order();
+    expect(types.indexOf("watch_threads")).toBeLessThan(types.indexOf("get_thread"));
   });
 });

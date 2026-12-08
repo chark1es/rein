@@ -1400,6 +1400,80 @@ describe("ReinClient", () => {
     expect(subscribe?.body).toMatchObject({ type: "subscribe", since_seq: 5 });
   });
 
+  it("resumes past the detail the daemon left out, named by a watermark (ADR-114)", async () => {
+    const { client, events, transports } = harness();
+
+    client.start();
+    await settle();
+
+    transports[0]?.emit(5, { type: "agent_state_changed", thread_id: "t1", state: "thinking" });
+    transports[0]?.frame({ kind: "watermark", seq: 9 });
+    expect(events.map((envelope) => envelope.seq)).toEqual([5]);
+    expect(client.cursor().seq).toBe(9);
+    // An event at or below the watermark is one this client already passed.
+    transports[0]?.emit(8, { type: "agent_state_changed", thread_id: "t1", state: "idle" });
+    expect(events).toHaveLength(1);
+    transports[0]?.drop();
+
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await settle();
+
+    const subscribe = transports[1]?.sent.find((frame) => frame.body.type === "subscribe");
+    expect(subscribe?.body).toMatchObject({ type: "subscribe", since_seq: 9 });
+  });
+
+  it("holds a watermark that arrives during a replay until the replay is delivered", async () => {
+    vi.useFakeTimers();
+    try {
+      let answerSubscribe: Reply | null = null;
+      const { client, events, transports } = harness(
+        () =>
+          new FakeTransport((frame, reply) => {
+            if (frame.body.type !== "subscribe") return false;
+            answerSubscribe = reply;
+            return true;
+          }),
+      );
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      const transport = transports[0];
+      if (!transport) throw new Error("transport was not created");
+      transport.emit(4, { type: "agent_state_changed", thread_id: "t1", state: "thinking" });
+      transport.frame({ kind: "watermark", seq: 6 });
+      (answerSubscribe as Reply | null)?.({ type: "subscribed", replay_through: 4 });
+      await settle();
+
+      // The frame held for the replay is delivered, not dropped below the mark.
+      expect(events.map((envelope) => envelope.seq)).toEqual([4]);
+      expect(client.cursor().seq).toBe(6);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reports whether the daemon filters other threads' detail", async () => {
+    const transport = new FakeTransport((frame, reply) => {
+      if (frame.body.type !== "hello") return false;
+      reply({
+        type: "hello",
+        protocol_version: 1,
+        server_version: "test",
+        device_id: "dev_test",
+        daemon_machine_id: null,
+        local_host: "host_test",
+        hosts: [],
+        daemon_timezone: "",
+        thread_watch: true,
+      });
+      return true;
+    });
+    const { client } = harness(() => transport);
+    expect(client.threadWatch).toBe(false);
+    client.start();
+    await settle();
+    expect(client.threadWatch).toBe(true);
+  });
+
   it("resumes a first connect from the head its reply acknowledged", async () => {
     vi.useFakeTimers();
     try {
