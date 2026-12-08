@@ -171,9 +171,7 @@
     "enterNewLineOn": "Cmd/Ctrl+Enter sends; add Shift for the other follow-up action.",
     "enterNewLineOff": "Enter sends; Cmd/Ctrl+Enter uses the other follow-up action.",
     "toolCalls": "Tool calls",
-    "showToolCalls": "Show tool calls",
-    "showToolCallsOn": "Each run of tool calls sits folded under one line; open it to see the calls, and click a call for its input and output.",
-    "showToolCallsOff": "Only what the agent says is shown. The live line still names the tool that is running."
+    "toolCallsInChat": "Tool calls in chat"
   },
   "shortcuts": {
     "title": "Shortcuts",

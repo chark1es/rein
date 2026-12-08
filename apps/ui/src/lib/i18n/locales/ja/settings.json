@@ -169,9 +169,7 @@
     "enterNewLineOn": "Cmd/Ctrl+Enter で送信。Shift を加えるともう一方のフォローアップ操作になります。",
     "enterNewLineOff": "Enter で送信。Cmd/Ctrl+Enter でもう一方のフォローアップ操作になります。",
     "toolCalls": "ツール呼び出し",
-    "showToolCalls": "ツール呼び出しを表示",
-    "showToolCallsOn": "連続したツール呼び出しは 1 行にまとめて折りたたみます。開くと一覧が表示され、呼び出しをクリックすると入力と出力を確認できます。",
-    "showToolCallsOff": "エージェントの発言だけを表示します。実行中のツール名はライブ行に引き続き表示されます。"
+    "toolCallsInChat": "チャット内のツール呼び出し"
   },
   "shortcuts": {
     "title": "ショートカット",

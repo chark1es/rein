@@ -67,10 +67,8 @@ import { useIsPhone } from "@/hooks/use-media-query";
 import {
   setFollowUpBehavior,
   setMultilineEnter,
-  setShowToolCalls,
   useFollowUpBehavior,
   useMultilineEnter,
-  useShowToolCalls,
 } from "@/lib/chatSettings";
 import {
   i18n,
@@ -108,6 +106,13 @@ import { deviceAlertsShell } from "@/lib/platform/push";
 import { secretShell } from "@/lib/platform/secrets";
 import { setTheme, setUi, type Theme, useApp } from "@/lib/store/appStore";
 import { setTerminalMatchesApp, useTerminalMatchesApp } from "@/lib/terminalTheme";
+import {
+  setToolCallMode,
+  TOOL_CALL_MODES,
+  type ToolCallMode,
+  toolCallModeKey,
+  useToolCallMode,
+} from "@/lib/toolCallMode";
 
 function Toggle({
   checked,
@@ -360,10 +365,14 @@ export function StartupSettings() {
 }
 
 function ChatForm() {
-  const { t } = useTranslation(["settings", "common"]);
+  const { t } = useTranslation(["settings", "common", "thread"]);
   const followUp = useFollowUpBehavior();
   const multiline = useMultilineEnter();
-  const showTools = useShowToolCalls();
+  const toolCalls = useToolCallMode();
+  const toolCallOptions = TOOL_CALL_MODES.map((mode) => ({
+    value: mode,
+    label: t(`thread:toolCallModes.${toolCallModeKey(mode)}`),
+  }));
   return (
     <div className="q-form">
       <h1>{t("chat.title")}</h1>
@@ -410,16 +419,15 @@ function ChatForm() {
         <h2>{t("chat.toolCalls")}</h2>
         <div className="q-field">
           <div className="lab">
-            <div className="t">{t("chat.showToolCalls")}</div>
-            <div className="s">
-              {showTools ? t("chat.showToolCallsOn") : t("chat.showToolCallsOff")}
-            </div>
+            <div className="t">{t("chat.toolCallsInChat")}</div>
+            <div className="s">{t(`thread:toolCallModes.${toolCallModeKey(toolCalls)}Hint`)}</div>
           </div>
           <div className="ctl">
-            <Toggle
-              checked={showTools}
-              label={t("chat.showToolCalls")}
-              onChange={setShowToolCalls}
+            <ChipSelect<ToolCallMode>
+              label={t("chat.toolCallsInChat")}
+              value={toolCalls}
+              options={toolCallOptions}
+              onChange={setToolCallMode}
             />
           </div>
         </div>

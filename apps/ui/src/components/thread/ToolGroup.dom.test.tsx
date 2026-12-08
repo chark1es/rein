@@ -3,8 +3,8 @@ import { cleanup, fireEvent, render, screen, within } from "@testing-library/rea
 import { afterEach, describe, expect, it } from "vitest";
 
 import type { ThreadSummary, ToolCall } from "@/gen";
-import { setShowToolCalls } from "@/lib/chatSettings";
 import type { StreamTurn, TurnItem } from "@/lib/store/projection";
+import { setToolCallMode } from "@/lib/toolCallMode";
 import { resetOpenRows } from "./ToolCard";
 import { TurnBlock } from "./TurnBlock";
 
@@ -110,7 +110,7 @@ function show(value: StreamTurn, threadId = "thread_1") {
 afterEach(() => {
   cleanup();
   resetOpenRows();
-  setShowToolCalls(true);
+  setToolCallMode("all");
 });
 
 describe("tool calls in a turn", () => {
@@ -224,7 +224,7 @@ describe("tool calls in a turn", () => {
   });
 
   it("leaves only the agent's words when tool calls are hidden", () => {
-    setShowToolCalls(false);
+    setToolCallMode("hide-all");
     const { container } = show(
       turn([say("m1", "First."), call("t1", "Read"), call("t2", "Bash"), say("m2", "Second.")]),
     );

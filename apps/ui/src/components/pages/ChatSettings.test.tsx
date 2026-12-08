@@ -8,9 +8,8 @@ import {
   multilineEnter,
   setFollowUpBehavior,
   setMultilineEnter,
-  setShowToolCalls,
-  showsToolCalls,
 } from "@/lib/chatSettings";
+import { setToolCallMode, toolCallMode } from "@/lib/toolCallMode";
 
 import { SettingsPage } from "./SettingsPage";
 
@@ -18,14 +17,14 @@ beforeEach(() => {
   window.localStorage.clear();
   setFollowUpBehavior("queue");
   setMultilineEnter(false);
-  setShowToolCalls(true);
+  setToolCallMode("all");
 });
 
 afterEach(() => {
   cleanup();
   setFollowUpBehavior("queue");
   setMultilineEnter(false);
-  setShowToolCalls(true);
+  setToolCallMode("all");
 });
 
 describe("chat settings", () => {
@@ -52,13 +51,12 @@ describe("chat settings", () => {
     expect(toggle.getAttribute("aria-checked")).toBe("true");
   });
 
-  it("hides tool calls on this device when the switch is off", () => {
+  it("picks how much of the agent's work this device shows", async () => {
     render(<SettingsPage section="chat" />);
 
-    const toggle = screen.getByRole("switch", { name: "Show tool calls" });
-    expect(toggle.getAttribute("aria-checked")).toBe("true");
-    fireEvent.click(toggle);
-    expect(showsToolCalls()).toBe(false);
-    expect(window.localStorage.getItem("rein.chat.showToolCalls")).toBe("false");
+    fireEvent.click(screen.getByRole("combobox", { name: /Tool calls in chat: Show all/ }));
+    fireEvent.click(await screen.findByRole("option", { name: "Zen" }));
+    expect(toolCallMode()).toBe("zen");
+    expect(window.localStorage.getItem("rein.chat.toolCalls")).toBe("zen");
   });
 });

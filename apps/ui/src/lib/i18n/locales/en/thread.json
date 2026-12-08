@@ -432,5 +432,17 @@
     "wakeup": "wakes {{time}}",
     "more": "{{what}} +{{count, number}}",
     "title": "Waiting on {{what}}"
+  },
+  "toolCallModes": {
+    "all": "Show all",
+    "allHint": "Every tool call, folded under one line per run. Open a run to see its calls.",
+    "hideSuccessful": "Hide successful",
+    "hideSuccessfulHint": "A call shows while it runs and stays only if it fails.",
+    "hideAll": "Hide all",
+    "hideAllHint": "Only what the agent says is shown. The live line still names the tool that is running.",
+    "zen": "Zen",
+    "zenHint": "Only your prompt and the agent's final reply once the turn ends. Approvals and errors still show.",
+    "label": "Tool calls in this thread",
+    "followDevice": "Use the device setting ({{mode}})"
   }
 }

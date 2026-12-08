@@ -448,5 +448,17 @@
     "wakeup": "despierta a las {{time}}",
     "more": "{{what}} +{{count, number}}",
     "title": "Esperando: {{what}}"
+  },
+  "toolCallModes": {
+    "all": "Mostrar todo",
+    "allHint": "Todas las llamadas a herramientas, plegadas en una línea por serie. Abre una serie para verlas.",
+    "hideSuccessful": "Ocultar las correctas",
+    "hideSuccessfulHint": "Una llamada se muestra mientras se ejecuta y solo se queda si falla.",
+    "hideAll": "Ocultar todo",
+    "hideAllHint": "Solo se muestra lo que dice el agente. La línea en vivo sigue indicando la herramienta en marcha.",
+    "zen": "Zen",
+    "zenHint": "Solo tu mensaje y la respuesta final del agente cuando termina el turno. Las aprobaciones y los errores se siguen mostrando.",
+    "label": "Llamadas a herramientas en este hilo",
+    "followDevice": "Usar el ajuste del dispositivo ({{mode}})"
   }
 }

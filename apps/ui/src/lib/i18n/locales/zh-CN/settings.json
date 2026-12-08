@@ -169,9 +169,7 @@
     "enterNewLineOn": "Cmd/Ctrl+Enter 发送；加按 Shift 执行另一种后续操作。",
     "enterNewLineOff": "Enter 发送；Cmd/Ctrl+Enter 执行另一种后续操作。",
     "toolCalls": "工具调用",
-    "showToolCalls": "显示工具调用",
-    "showToolCallsOn": "连续的工具调用会折叠为一行；展开即可查看，点击某个调用可查看其输入和输出。",
-    "showToolCallsOff": "只显示智能体说的话。实时状态行仍会显示正在运行的工具。"
+    "toolCallsInChat": "聊天中的工具调用"
   },
   "shortcuts": {
     "title": "快捷键",

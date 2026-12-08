@@ -21,7 +21,6 @@ import { ChangeSetCard } from "@/features/changes/ChangeSetCard";
 import type { PlanStep, ThreadSummary } from "@/gen";
 import { useSmoothText } from "@/hooks/use-smooth-text";
 import { agentStateIsActive, glyphForAgentState } from "@/lib/agent";
-import { useShowToolCalls } from "@/lib/chatSettings";
 import { harnessLabel, harnessSeed } from "@/lib/entities";
 import { forkableTurn } from "@/lib/fork";
 import { absoluteTime } from "@/lib/format";
@@ -37,6 +36,7 @@ import type {
   TurnItem,
 } from "@/lib/store/projection";
 import { localizeThreadError } from "@/lib/threadErrors";
+import { useThreadToolCallMode, visibleTurnItems } from "@/lib/toolCallMode";
 import { stoppedNotice } from "@/lib/turn";
 import { cn } from "@/lib/utils";
 import { Markdown } from "./Markdown";
@@ -289,7 +289,7 @@ export function TurnBlock({
   staleAt?: number | null;
 }) {
   const { t } = useTranslation("thread");
-  const showToolCalls = useShowToolCalls();
+  const toolCallMode = useThreadToolCallMode(threadId);
   const userItems = turn.items.filter(
     (item): item is MessageItem => item.kind === "message" && item.role === "user",
   );
@@ -374,11 +374,11 @@ export function TurnBlock({
       />,
     );
   };
-  for (const item of turn.items) {
+  // Hidden calls leave the agent's messages next to each other; the live line
+  // still names the tool that is running (lib/toolCallMode.ts).
+  for (const item of visibleTurnItems(turn.items, toolCallMode, turn.status)) {
     if (item.kind === "tool") {
-      // Hidden calls leave the agent's messages next to each other; the live
-      // line still names the tool that is running.
-      if (showToolCalls) toolGroup.push(item);
+      toolGroup.push(item);
       continue;
     }
     // An approval renders nothing here (it has its own card), and neither
