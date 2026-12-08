@@ -20,6 +20,71 @@
   padding-top: env(safe-area-inset-top, 0px);
 }
 
+/* Touch. A tap gets no grey WebView box (Android paints one over whatever
+   was tapped); controls answer with their own pressed state instead. Every
+   hover colour in this file sits under @media (hover: hover), so a tapped
+   control does not stay lit after the finger lifts (a tap sets :hover and
+   keeps it). Hover rules that reveal an action (row tools, a group's + and
+   ⋯) stay ungated on purpose: on touch that tap is how they appear. */
+html {
+  -webkit-tap-highlight-color: transparent;
+  /* No double-tap zoom to wait for, so a tap acts at once. */
+  touch-action: manipulation;
+}
+/* The shell never scrolls as a whole: a list pulled past its end stops
+   there instead of dragging the tab bar along or reloading the page. */
+html,
+body {
+  overscroll-behavior-y: none;
+}
+@media (hover: none) {
+  .q-btn.secondary:active,
+  .q-btn.ghost:active,
+  .q-ibtn:active,
+  .q-row:active,
+  .q-shelf:active,
+  .q-shelf-more:active,
+  .q-ph-pg-h:active,
+  .q-badge.q-pr-badge:active,
+  .q-pr-pick:active,
+  .q-rewind-choice:active,
+  .q-tool:active,
+  .q-diff-file:active,
+  .q-model:active,
+  .q-harness-switch:active,
+  .q-node:active,
+  .q-chip:active,
+  .q-tchip:active,
+  .q-mrow:active,
+  .q-fr:active,
+  .q-agentchg:active,
+  .q-nav:active,
+  .q-set-subrow:active,
+  .q-hero-pick:active,
+  .q-merge-item:active,
+  .q-addp-mode:active,
+  .q-pg-empty:active,
+  .q-imp-row:active,
+  .q-fb-row:active {
+    background: var(--hover);
+  }
+  .q-issue-row:active {
+    background: var(--bg-sunk);
+  }
+  .q-btn.primary:active {
+    background: var(--accent-hi);
+  }
+  .q-btn.danger:active {
+    background: var(--danger-soft);
+  }
+  /* Bare text and icon buttons in the nav bar and tab bar dim, as the
+     platform's do. */
+  .q-ph-nav .navbtn:active,
+  .q-ph-tab:active {
+    opacity: 0.5;
+  }
+}
+
 .q-muted {
   color: var(--fg-2);
 }
@@ -34,8 +99,10 @@
   color: var(--accent);
   cursor: pointer;
 }
-.q-link:hover {
-  text-decoration: underline;
+@media (hover: hover) {
+  .q-link:hover {
+    text-decoration: underline;
+  }
 }
 .q-num {
   font-variant-numeric: tabular-nums;
@@ -147,8 +214,10 @@
   background: var(--accent);
   color: var(--accent-fg);
 }
-.q-btn.primary:hover {
-  background: var(--accent-hi);
+@media (hover: hover) {
+  .q-btn.primary:hover {
+    background: var(--accent-hi);
+  }
 }
 .q-btn.secondary {
   background: var(--bg-raised);
@@ -156,15 +225,19 @@
     inset 0 0 0 1px var(--line-2),
     0 1px 0 oklch(0.2 0.01 260 / 0.04);
 }
-.q-btn.secondary:hover {
-  background: var(--hover);
+@media (hover: hover) {
+  .q-btn.secondary:hover {
+    background: var(--hover);
+  }
 }
 .q-btn.ghost {
   color: var(--fg-2);
 }
-.q-btn.ghost:hover {
-  background: var(--hover);
-  color: var(--fg);
+@media (hover: hover) {
+  .q-btn.ghost:hover {
+    background: var(--hover);
+    color: var(--fg);
+  }
 }
 /* An inline action: a text-only button that starts or ends a column. Its 6px
    hover pad hangs past that edge so the label lines up with the text and
@@ -185,8 +258,10 @@
   box-shadow: inset 0 0 0 1px var(--line-2);
   background: var(--bg-raised);
 }
-.q-btn.danger:hover {
-  background: var(--danger-soft);
+@media (hover: hover) {
+  .q-btn.danger:hover {
+    background: var(--danger-soft);
+  }
 }
 .q-btn[disabled] {
   opacity: 0.45;
@@ -211,9 +286,11 @@
     background var(--duration-micro),
     box-shadow var(--duration-micro);
 }
-.q-keybind:hover {
-  background: var(--hover);
-  box-shadow: inset 0 0 0 1px var(--line);
+@media (hover: hover) {
+  .q-keybind:hover {
+    background: var(--hover);
+    box-shadow: inset 0 0 0 1px var(--line);
+  }
 }
 .q-keybind.on {
   justify-content: center;
@@ -261,9 +338,11 @@
     height: max(100%, 2.75rem);
   }
 }
-.q-ibtn:hover {
-  background: var(--hover);
-  color: var(--fg);
+@media (hover: hover) {
+  .q-ibtn:hover {
+    background: var(--hover);
+    color: var(--fg);
+  }
 }
 .q-ibtn.on {
   background: var(--fill);
@@ -357,8 +436,10 @@
   font-size: 12px;
   font-weight: 500;
 }
-.q-badge.q-pr-badge:hover {
-  background: var(--hover);
+@media (hover: hover) {
+  .q-badge.q-pr-badge:hover {
+    background: var(--hover);
+  }
 }
 .q-pr-more {
   color: var(--fg-3);
@@ -394,8 +475,10 @@
   text-align: left;
   cursor: pointer;
 }
-.q-pr-pick:hover {
-  background: var(--hover);
+@media (hover: hover) {
+  .q-pr-pick:hover {
+    background: var(--hover);
+  }
 }
 .q-pr-pick-title {
   flex: 1;
@@ -603,9 +686,11 @@
   width: 100%;
   text-align: left;
 }
-.q-nav:hover {
-  background: var(--hover);
-  color: var(--fg);
+@media (hover: hover) {
+  .q-nav:hover {
+    background: var(--hover);
+    color: var(--fg);
+  }
 }
 .q-nav[aria-current="page"] {
   background: var(--fill-2);
@@ -673,9 +758,11 @@
   font-size: 13px;
   text-align: left;
 }
-.q-set-subrow:hover {
-  background: var(--hover);
-  color: var(--fg);
+@media (hover: hover) {
+  .q-set-subrow:hover {
+    background: var(--hover);
+    color: var(--fg);
+  }
 }
 .q-set-subrow[aria-current="true"] {
   background: var(--fill-2);
@@ -720,8 +807,10 @@
   transition: background var(--duration-micro);
   text-align: left;
 }
-.q-pg-tog:hover {
-  background: var(--hover);
+@media (hover: hover) {
+  .q-pg-tog:hover {
+    background: var(--hover);
+  }
 }
 .q-pg-tog .nm {
   font-weight: 600;
@@ -773,8 +862,10 @@
 .q-pg-h:focus-within .q-pg-add {
   opacity: 1;
 }
-.q-pg-add:hover {
-  background: var(--hover);
+@media (hover: hover) {
+  .q-pg-add:hover {
+    background: var(--hover);
+  }
 }
 .q-pmono {
   width: 16px;
@@ -837,11 +928,13 @@
 .q-side .q-row + .q-row::before {
   display: none;
 }
-.q-row:hover {
-  background: var(--hover);
-}
-.q-side .q-row:hover {
-  background: var(--hover);
+@media (hover: hover) {
+  .q-row:hover {
+    background: var(--hover);
+  }
+  .q-side .q-row:hover {
+    background: var(--hover);
+  }
 }
 .q-row.sel {
   background: var(--sel);
@@ -875,8 +968,10 @@
   font-size: 13px;
   text-align: left;
 }
-.q-side .q-snoozed:hover {
-  background: var(--hover);
+@media (hover: hover) {
+  .q-side .q-snoozed:hover {
+    background: var(--hover);
+  }
 }
 .q-snoozed span:nth-child(2) {
   flex: 1;
@@ -907,10 +1002,15 @@
   white-space: nowrap;
   text-align: left;
 }
-.q-hostbtn:hover,
 .q-hostbtn.on {
   background: var(--hover);
   color: var(--fg);
+}
+@media (hover: hover) {
+  .q-hostbtn:hover {
+    background: var(--hover);
+    color: var(--fg);
+  }
 }
 .q-hostbtn span:nth-child(2) {
   flex: 1;
@@ -953,10 +1053,14 @@
   right: 6px;
 }
 .q-row.sel::before,
-.q-row.sel + .q-row::before,
-.q-row:hover::before,
-.q-row:hover + .q-row::before {
+.q-row.sel + .q-row::before {
   opacity: 0;
+}
+@media (hover: hover) {
+  .q-row:hover::before,
+  .q-row:hover + .q-row::before {
+    opacity: 0;
+  }
 }
 .q-rows [data-index]:not(:first-child) > .q-row::before {
   content: "";
@@ -968,10 +1072,14 @@
   background: var(--line);
 }
 .q-rows [data-index]:not(:first-child) > .q-row.sel::before,
-.q-rows [data-index]:not(:first-child) > .q-row:hover::before,
-.q-rows [data-index]:has(> .q-row.sel) + [data-index] > .q-row::before,
-.q-rows [data-index]:has(> .q-row:hover) + [data-index] > .q-row::before {
+.q-rows [data-index]:has(> .q-row.sel) + [data-index] > .q-row::before {
   opacity: 0;
+}
+@media (hover: hover) {
+  .q-rows [data-index]:not(:first-child) > .q-row:hover::before,
+  .q-rows [data-index]:has(> .q-row:hover) + [data-index] > .q-row::before {
+    opacity: 0;
+  }
 }
 .q-row-main {
   flex: 1;
@@ -1340,10 +1448,10 @@
   display: none;
 }
 @container q-head (max-width: 1019px) {
-  .q-th-actions .q-pr-badge .q-cshort {
+  .q-th-head .q-pr-badge .q-cshort {
     display: inline;
   }
-  .q-th-actions .q-pr-badge .q-clabel {
+  .q-th-head .q-pr-badge .q-clabel {
     position: absolute;
     width: 1px;
     height: 1px;
@@ -1526,8 +1634,10 @@
   color: var(--fg-3);
   gap: 4px;
 }
-.q-edit-here:hover {
-  color: var(--fg);
+@media (hover: hover) {
+  .q-edit-here:hover {
+    color: var(--fg);
+  }
 }
 .q-rewind-choices {
   margin: 0;
@@ -1548,8 +1658,10 @@
 .q-rewind-choice + .q-rewind-choice {
   border-top: 1px solid var(--line);
 }
-.q-rewind-choice:hover {
-  background: var(--hover);
+@media (hover: hover) {
+  .q-rewind-choice:hover {
+    background: var(--hover);
+  }
 }
 .q-rewind-choice.on {
   background: var(--sel);
@@ -1728,9 +1840,11 @@ button.q-att-edit:focus-visible .q-att-edit-badge {
     background var(--duration-micro),
     color var(--duration-micro);
 }
-.q-att-x:hover {
-  background: var(--fill-2);
-  color: var(--fg);
+@media (hover: hover) {
+  .q-att-x:hover {
+    background: var(--fill-2);
+    color: var(--fg);
+  }
 }
 .q-att-x:focus-visible {
   outline: 2px solid var(--focus);
@@ -1789,10 +1903,12 @@ button.q-att-edit:focus-visible .q-att-edit-badge {
 .q-fork-link span {
   color: var(--fg-2);
 }
-.q-fork-link:hover {
-  color: var(--fg-2);
-  text-decoration: underline;
-  text-underline-offset: 2px;
+@media (hover: hover) {
+  .q-fork-link:hover {
+    color: var(--fg-2);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
 }
 .q-turn-menu {
   margin-left: auto;
@@ -1814,9 +1930,11 @@ button.q-att-edit:focus-visible .q-att-edit-badge {
 .q-turn-menu:focus-visible {
   opacity: 1;
 }
-.q-turn-menu:hover {
-  background: var(--hover);
-  color: var(--fg);
+@media (hover: hover) {
+  .q-turn-menu:hover {
+    background: var(--hover);
+    color: var(--fg);
+  }
 }
 @media (hover: none) {
   .q-turn-menu {
@@ -1863,8 +1981,10 @@ button.q-att-edit:focus-visible .q-att-edit-badge {
   text-align: left;
   transition: background-color var(--duration-micro);
 }
-.q-tool:hover {
-  background: var(--hover);
+@media (hover: hover) {
+  .q-tool:hover {
+    background: var(--hover);
+  }
 }
 .q-tool .st {
   width: 16px;
@@ -1900,8 +2020,10 @@ button.q-att-edit:focus-visible .q-att-edit-badge {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.q-tool:hover .tgt {
-  color: var(--fg);
+@media (hover: hover) {
+  .q-tool:hover .tgt {
+    color: var(--fg);
+  }
 }
 .q-tool .m {
   font-size: 12px;
@@ -2318,8 +2440,10 @@ dl.q-tool-io-in {
   text-align: left;
   cursor: pointer;
 }
-.q-diff-file:hover {
-  background: var(--hover);
+@media (hover: hover) {
+  .q-diff-file:hover {
+    background: var(--hover);
+  }
 }
 .q-diff-file.sel {
   background: var(--sel);
@@ -2756,10 +2880,15 @@ dl.q-tool-io-in {
   font-size: 12px;
   font-weight: 500;
 }
-.q-model:hover,
 .q-model[data-open] {
   background: var(--hover);
   color: var(--fg-1);
+}
+@media (hover: hover) {
+  .q-model:hover {
+    background: var(--hover);
+    color: var(--fg-1);
+  }
 }
 .q-model:disabled {
   opacity: 0.45;
@@ -2792,9 +2921,11 @@ dl.q-tool-io-in {
   font-size: 12px;
   font-weight: 500;
 }
-.q-harness-switch:hover {
-  background: var(--hover);
-  color: var(--fg-1);
+@media (hover: hover) {
+  .q-harness-switch:hover {
+    background: var(--hover);
+    color: var(--fg-1);
+  }
 }
 /* The picker's hover pad hangs into the gaps on both sides, so its label
    keeps the same spacing to the separators as plain text. */
@@ -2946,13 +3077,15 @@ dl.q-tool-io-in {
   background: var(--fill-2);
   overflow: hidden;
 }
+/* The fill is the track's full width, slid left so only --ctx-fill of it
+   shows (at least 2 px): transform moves on the compositor, width did not. */
 .q-ctxbar i {
   display: block;
   height: 100%;
-  min-width: 2px;
   border-radius: inherit;
   background: var(--ctx-tone, var(--fg-3));
-  transition: width 240ms ease-out;
+  transform: translateX(max(calc(var(--ctx-fill, 0%) - 100%), calc(2px - 100%)));
+  transition: transform var(--duration-modal) var(--ease-enter);
 }
 @media (prefers-reduced-motion: reduce) {
   .q-ctxbar i {
@@ -3035,8 +3168,10 @@ dl.q-tool-io-in {
   bottom: 0;
   border-left: 1px solid var(--line-2);
 }
-.q-node:hover {
-  background: var(--hover);
+@media (hover: hover) {
+  .q-node:hover {
+    background: var(--hover);
+  }
 }
 .q-node.sel {
   background: var(--sel);
@@ -3230,8 +3365,10 @@ dl.q-tool-io-in {
   border-radius: 6px;
   transition: background var(--duration-micro);
 }
-.q-ttab-row:hover {
-  background: var(--hover);
+@media (hover: hover) {
+  .q-ttab-row:hover {
+    background: var(--hover);
+  }
 }
 .q-ttab-row.sel {
   background: var(--sel);
@@ -3269,15 +3406,17 @@ dl.q-tool-io-in {
   border-radius: 4px;
   color: var(--fg-3);
   opacity: 0;
-  transition: opacity 120ms ease;
+  transition: opacity var(--duration-micro) var(--ease-enter);
 }
 :where(.q-ttab-wrap):hover .q-ttab-x,
 :where(.q-ttab-wrap):focus-within .q-ttab-x {
   opacity: 1;
 }
-.q-ttab-x:hover {
-  background: var(--hover);
-  color: var(--fg);
+@media (hover: hover) {
+  .q-ttab-x:hover {
+    background: var(--hover);
+    color: var(--fg);
+  }
 }
 /* The active terminal always shows its close control. */
 .sel > .q-ttab-x {
@@ -3500,8 +3639,10 @@ dl.q-tool-io-in {
 .q-tbl th.r {
   text-align: right;
 }
-.q-tbl tr.hov:hover td {
-  background: var(--hover);
+@media (hover: hover) {
+  .q-tbl tr.hov:hover td {
+    background: var(--hover);
+  }
 }
 /* A table cell's inline field: as tall as the row's buttons and as wide as
    the name it replaces could be, so editing does not move the columns. */
@@ -3608,8 +3749,10 @@ dl.q-tool-io-in {
   text-decoration: underline dotted transparent;
   text-underline-offset: 3px;
 }
-.q-usage-cost:hover {
-  text-decoration-color: var(--fg-3);
+@media (hover: hover) {
+  .q-usage-cost:hover {
+    text-decoration-color: var(--fg-3);
+  }
 }
 .q-usage-cost:focus-visible {
   outline: 2px solid var(--ring);
@@ -3629,10 +3772,15 @@ dl.q-tool-io-in {
   height: 24px;
   color: var(--fg-3);
 }
-.q-usage-menu:hover,
 .q-usage-menu[aria-expanded="true"] {
   background: var(--hover);
   color: var(--fg);
+}
+@media (hover: hover) {
+  .q-usage-menu:hover {
+    background: var(--hover);
+    color: var(--fg);
+  }
 }
 @media (hover: hover) and (min-width: 721px) {
   .q-usage-tbl .q-usage-menu {
@@ -3665,10 +3813,15 @@ dl.q-tool-io-in {
   padding: 1px 4px;
   margin: -1px -4px;
 }
-.q-usage-hidden-trigger:hover,
 .q-usage-hidden-trigger[aria-expanded="true"] {
   background: var(--hover);
   color: var(--fg);
+}
+@media (hover: hover) {
+  .q-usage-hidden-trigger:hover {
+    background: var(--hover);
+    color: var(--fg);
+  }
 }
 .q-usage-hidden-trigger:focus-visible {
   outline: 2px solid var(--ring);
@@ -3702,8 +3855,10 @@ dl.q-tool-io-in {
   border-radius: 4px;
   cursor: default;
 }
-.q-merge-item:hover {
-  background: var(--hover);
+@media (hover: hover) {
+  .q-merge-item:hover {
+    background: var(--hover);
+  }
 }
 .q-merge-id {
   min-width: 0;
@@ -4101,9 +4256,11 @@ dl.q-tool-io-in {
   color: var(--fg);
   font-weight: 500;
 }
-.q-hero-pick:hover {
-  background: var(--hover);
-  color: var(--fg);
+@media (hover: hover) {
+  .q-hero-pick:hover {
+    background: var(--hover);
+    color: var(--fg);
+  }
 }
 .q-hero-project {
   font: inherit;
@@ -4112,8 +4269,10 @@ dl.q-tool-io-in {
   border-bottom: 1px dotted var(--line-strong);
   cursor: pointer;
 }
-.q-hero-project:hover {
-  border-bottom-color: var(--fg-3);
+@media (hover: hover) {
+  .q-hero-project:hover {
+    border-bottom-color: var(--fg-3);
+  }
 }
 .q-hero-pick:focus-visible,
 .q-hero-project:focus-visible {
@@ -4155,8 +4314,10 @@ dl.q-tool-io-in {
   white-space: nowrap;
   max-width: 220px;
 }
-.q-chip:hover {
-  background: var(--hover);
+@media (hover: hover) {
+  .q-chip:hover {
+    background: var(--hover);
+  }
 }
 .q-ch-diffhead {
   position: sticky;
@@ -4207,6 +4368,14 @@ dl.q-tool-io-in {
 @keyframes q-fade {
   from {
     opacity: 0;
+  }
+}
+/* A dialog's entrance: a short rise on `translate`, so it composes with any
+   centring `transform` the dialog already has. */
+@keyframes q-dialog-in {
+  from {
+    opacity: 0;
+    translate: 0 8px;
   }
 }
 .q-pal-kbd {
@@ -4381,8 +4550,10 @@ dl.q-tool-io-in {
   min-height: 0;
   height: 100%;
 }
-.q-hover-row:hover {
-  background: var(--hover);
+@media (hover: hover) {
+  .q-hover-row:hover {
+    background: var(--hover);
+  }
 }
 
 /* Usage */
@@ -4864,9 +5035,11 @@ dl.q-tool-io-in {
   color: var(--fg-2);
   white-space: nowrap;
 }
-.q-resume-act:hover:not(:disabled) {
-  background: color-mix(in oklch, var(--fg) 7%, transparent);
-  color: var(--fg);
+@media (hover: hover) {
+  .q-resume-act:hover:not(:disabled) {
+    background: color-mix(in oklch, var(--fg) 7%, transparent);
+    color: var(--fg);
+  }
 }
 .q-resume-act.primary {
   color: var(--accent);
@@ -4889,8 +5062,10 @@ dl.q-tool-io-in {
   align-items: flex-start;
   text-align: left;
 }
-.q-mrow:hover {
-  background: var(--hover);
+@media (hover: hover) {
+  .q-mrow:hover {
+    background: var(--hover);
+  }
 }
 .q-mrow.sel {
   background: var(--sel);
@@ -5026,9 +5201,11 @@ dl.q-tool-io-in {
   color: inherit;
   cursor: pointer;
 }
-.q-crumb-link:hover {
-  color: var(--fg);
-  text-decoration: underline;
+@media (hover: hover) {
+  .q-crumb-link:hover {
+    color: var(--fg);
+    text-decoration: underline;
+  }
 }
 .q-quote {
   margin: 4px 0 12px;
@@ -5125,9 +5302,11 @@ dl.q-tool-io-in {
   text-decoration: none;
   flex: none;
 }
-.q-commit-sha:hover {
-  color: var(--fg);
-  text-decoration: underline;
+@media (hover: hover) {
+  .q-commit-sha:hover {
+    color: var(--fg);
+    text-decoration: underline;
+  }
 }
 .q-side-sec {
   padding: 0 0 18px;
@@ -5516,22 +5695,14 @@ dl.q-tool-io-in {
   color: var(--fg-muted);
   font-size: 13px;
 }
+/* Still: waiting on you is not work happening, so it does not pulse
+   (DESIGN.md, Motion). */
 .q-sas-waiting::before {
   content: "";
   width: 7px;
   height: 7px;
   border-radius: 50%;
   background: var(--accent);
-  animation: q-sas-pulse 1.4s ease-in-out infinite;
-}
-@keyframes q-sas-pulse {
-  0%,
-  100% {
-    opacity: 0.35;
-  }
-  50% {
-    opacity: 1;
-  }
 }
 .q-sas-host {
   margin-top: 14px;
@@ -6129,7 +6300,8 @@ dl.q-tool-io-in {
   border: 0;
   padding: 0;
   background: var(--scrim);
-  animation: q-fade var(--duration-popup) var(--ease-enter);
+  /* The scrim and the sheet over it move as one: same time, same curve. */
+  animation: q-fade var(--duration-modal) var(--ease-enter);
 }
 .q-ph-sheet-cmd {
   margin: 14px 16px 4px;
@@ -6874,8 +7046,10 @@ html.q-scanning #root {
   flex: 0 1 auto;
   transition: background var(--duration-micro);
 }
-.q-tchip:hover {
-  background: var(--hover);
+@media (hover: hover) {
+  .q-tchip:hover {
+    background: var(--hover);
+  }
 }
 
 /* One right panel, scoped to the selected thread */
@@ -6946,8 +7120,10 @@ html.q-scanning #root {
   color: var(--fg-3);
   text-align: left;
 }
-.q-fr:hover {
-  background: var(--hover);
+@media (hover: hover) {
+  .q-fr:hover {
+    background: var(--hover);
+  }
 }
 .q-fr.sel {
   background: var(--sel);
@@ -7103,8 +7279,10 @@ html.q-scanning #root {
   text-align: left;
   transition: background var(--duration-micro);
 }
-.q-agentchg:hover {
-  background: var(--hover);
+@media (hover: hover) {
+  .q-agentchg:hover {
+    background: var(--hover);
+  }
 }
 
 .q-sub-empty {
@@ -7409,8 +7587,7 @@ html.q-scanning #root {
     opacity: 0.7;
   }
   .q-caret,
-  .q-term-cur,
-  .q-sas-waiting::before {
+  .q-term-cur {
     animation: none;
   }
 }
@@ -7463,8 +7640,10 @@ html.q-scanning #root {
   font: inherit;
   cursor: pointer;
 }
-.q-node.q-sub-node:hover {
-  background: var(--hover);
+@media (hover: hover) {
+  .q-node.q-sub-node:hover {
+    background: var(--hover);
+  }
 }
 .q-node.q-sub-node.sel {
   background: var(--sel);
@@ -7875,8 +8054,10 @@ button.q-upd-notes {
   text-underline-offset: 3px;
   cursor: pointer;
 }
-button.q-upd-notes:hover {
-  text-decoration-color: var(--fg-3);
+@media (hover: hover) {
+  button.q-upd-notes:hover {
+    text-decoration-color: var(--fg-3);
+  }
 }
 .q-upd-btn {
   flex: none;
@@ -7895,7 +8076,8 @@ button.q-upd-notes:hover {
   display: block;
   height: 100%;
   background: var(--fg-3);
-  transition: width var(--duration-micro) var(--ease-enter);
+  transform: translateX(calc(var(--upd-fill, 0%) - 100%));
+  transition: transform var(--duration-micro) var(--ease-enter);
 }
 .q-upd-pop-h {
   margin-bottom: 6px;
@@ -7930,8 +8112,10 @@ button.q-upd-notes:hover {
 .q-pg-more[data-state="open"] {
   opacity: 1;
 }
-.q-pg-more:hover {
-  background: var(--hover);
+@media (hover: hover) {
+  .q-pg-more:hover {
+    background: var(--hover);
+  }
 }
 /* Projects heading: sort menu and Add project sit at its trailing edge. */
 .q-proj-h {
@@ -7945,9 +8129,13 @@ button.q-upd-notes:hover {
 .q-proj-acts .q-ibtn {
   color: var(--fg-3);
 }
-.q-proj-acts .q-ibtn:hover,
 .q-proj-acts .q-ibtn[data-state="open"] {
   color: var(--fg);
+}
+@media (hover: hover) {
+  .q-proj-acts .q-ibtn:hover {
+    color: var(--fg);
+  }
 }
 /* Drag to reorder: the target shows a line where the project will land. */
 .q-pg-h[draggable="true"] {
@@ -7977,9 +8165,11 @@ button.q-upd-notes:hover {
   color: var(--fg-3);
   text-align: left;
 }
-.q-pg-empty:hover {
-  background: var(--hover);
-  color: var(--fg-2);
+@media (hover: hover) {
+  .q-pg-empty:hover {
+    background: var(--hover);
+    color: var(--fg-2);
+  }
 }
 /* Phone: in line with the folder name, with a full-size tap target. */
 .q-ph-pg .q-pg-empty {
@@ -8009,8 +8199,10 @@ button.q-upd-notes:hover {
     background var(--duration-micro),
     box-shadow var(--duration-micro);
 }
-.q-addp-mode:hover {
-  background: var(--hover);
+@media (hover: hover) {
+  .q-addp-mode:hover {
+    background: var(--hover);
+  }
 }
 .q-addp-mode[aria-checked="true"] {
   background: var(--accent-soft);
@@ -8099,10 +8291,15 @@ button.q-upd-notes:hover {
   color: var(--fg-2);
   text-align: left;
 }
-.q-fb-row:hover,
 .q-fb-row:focus-visible {
   background: var(--hover);
   color: var(--fg);
+}
+@media (hover: hover) {
+  .q-fb-row:hover {
+    background: var(--hover);
+    color: var(--fg);
+  }
 }
 .q-fb-nm {
   flex: 1;
@@ -8179,15 +8376,16 @@ button.q-upd-notes:hover {
 }
 .q-clone-bar.indeterminate .q-clone-fill {
   width: 30%;
-  transform: none;
   animation: q-clone-slide 1.4s var(--ease-enter) infinite;
 }
+/* From just off the left edge to just off the right one; a percentage in
+   translate is of the fill's own 30%. */
 @keyframes q-clone-slide {
   from {
-    left: -30%;
+    transform: translateX(-100%);
   }
   to {
-    left: 100%;
+    transform: translateX(calc(100% / 0.3));
   }
 }
 .q-clone-meta {
@@ -8210,8 +8408,8 @@ button.q-upd-notes:hover {
     transition: none;
   }
   .q-clone-bar.indeterminate .q-clone-fill {
-    left: 0;
     width: 100%;
+    transform: none;
     opacity: 0.35;
     animation: none;
   }
@@ -8245,10 +8443,15 @@ button.q-upd-notes:hover {
   font-size: 12px;
 }
 
-.q-imp-link:hover,
 .q-imp-link:focus-visible {
   background: var(--hover);
   color: var(--fg);
+}
+@media (hover: hover) {
+  .q-imp-link:hover {
+    background: var(--hover);
+    color: var(--fg);
+  }
 }
 
 .q-imp-link.on {
@@ -8284,9 +8487,11 @@ button.q-upd-notes:hover {
   cursor: pointer;
 }
 
-.q-imp-row:hover {
-  background: var(--hover);
-  color: var(--fg);
+@media (hover: hover) {
+  .q-imp-row:hover {
+    background: var(--hover);
+    color: var(--fg);
+  }
 }
 
 .q-imp-row.done {
@@ -8524,11 +8729,15 @@ button.q-upd-notes:hover {
   box-shadow: inset 1px 0 0 var(--line-2);
   color: var(--fg-3);
 }
-.q-git-part:not(:disabled, [aria-disabled="true"]):hover {
-  background: var(--hover);
+@media (hover: hover) {
+  .q-git-part:not(:disabled, [aria-disabled="true"]):hover {
+    background: var(--hover);
+  }
 }
-.q-git-part.menu:not(:disabled):hover {
-  color: var(--fg);
+@media (hover: hover) {
+  .q-git-part.menu:not(:disabled):hover {
+    color: var(--fg);
+  }
 }
 .q-git-part.off {
   color: var(--fg-3);
@@ -8633,8 +8842,10 @@ button.q-upd-notes:hover {
   text-align: left;
   cursor: pointer;
 }
-.q-issue-row:hover {
-  background: var(--bg-sunk);
+@media (hover: hover) {
+  .q-issue-row:hover {
+    background: var(--bg-sunk);
+  }
 }
 .q-issue-row[aria-current="true"] {
   background: var(--sel);
@@ -8797,8 +9008,10 @@ button.q-upd-notes:hover {
   font-size: 13px;
   text-decoration: none;
 }
-.q-issue-pr:hover {
-  text-decoration: underline;
+@media (hover: hover) {
+  .q-issue-pr:hover {
+    text-decoration: underline;
+  }
 }
 .q-issue-comment {
   padding: 10px 0;
@@ -8873,14 +9086,16 @@ button.q-upd-notes:hover {
   border: 0;
   padding: 0;
   background: var(--scrim);
-  animation: q-fade var(--duration-popup) var(--ease-enter);
+  animation: q-fade var(--duration-modal) var(--ease-enter);
 }
+/* Rises with its scrim, as every dialog does (dialog.tsx). */
 .q-switch-dialog {
   position: fixed;
   z-index: 22;
   left: 50%;
   top: 14vh;
   transform: translateX(-50%);
+  animation: q-dialog-in var(--duration-modal) var(--ease-enter);
   width: min(420px, calc(100vw - 32px));
   max-height: min(72dvh, calc(100dvh - 120px));
   display: flex;
@@ -8894,6 +9109,14 @@ button.q-upd-notes:hover {
 }
 .q-switch-dialog:focus {
   outline: none;
+}
+/* Reduced motion: the dialog and its scrim simply appear, as UI SDK dialogs do.
+   It sits after both rules so it wins over their animation shorthand. */
+@media (prefers-reduced-motion: reduce) {
+  .q-switch-dialog,
+  .q-switch-scrim {
+    animation: none;
+  }
 }
 .q-switch-sheet {
   max-height: min(72dvh, calc(100dvh - 64px));
@@ -9693,9 +9916,11 @@ button.q-upd-notes:hover {
   text-align: left;
   transition: background var(--duration-micro);
 }
-.q-shelf:hover {
-  background: var(--hover);
-  color: var(--fg-2);
+@media (hover: hover) {
+  .q-shelf:hover {
+    background: var(--hover);
+    color: var(--fg-2);
+  }
 }
 .q-shelf-ct {
   font-weight: 400;
@@ -9721,9 +9946,11 @@ button.q-upd-notes:hover {
   color: var(--fg-3);
   text-align: left;
 }
-.q-shelf-more:hover {
-  background: var(--hover);
-  color: var(--fg-2);
+@media (hover: hover) {
+  .q-shelf-more:hover {
+    background: var(--hover);
+    color: var(--fg-2);
+  }
 }
 .q-row-pin {
   flex: none;
@@ -9895,6 +10122,31 @@ button.q-upd-notes:hover {
 }
 .q-home-status-sub {
   color: var(--fg-2);
+}
+/* A passing status in the nav bar's middle ("Connecting to atlas" over
+   "showing saved threads from 13:58"): quiet, two short lines inside the
+   bar's fixed 44 px. */
+.q-ph-nav .q-nav-status {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  font-size: 13px;
+  line-height: 16px;
+  font-weight: 500;
+}
+.q-nav-status .q-home-status-head {
+  color: var(--fg-2);
+}
+.q-nav-status .q-home-status-head,
+.q-nav-status .q-home-status-sub {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.q-nav-status .q-home-status-sub {
+  color: var(--fg-3);
+  font-size: 12px;
+  font-weight: 400;
 }
 .q-home-status-acts {
   display: flex;

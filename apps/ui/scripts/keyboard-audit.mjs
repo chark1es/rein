@@ -632,6 +632,69 @@ for (const reducedMotion of [true, false]) {
   );
 }
 
+/**
+ * A sheet that starts to close lets the next tap reach the page (ADR-102):
+ * every presentation (Drawer, Dialog sheet, Menu sheet, Select sheet) sits in
+ * a full-screen viewport UI SDK keeps until its spring settles.
+ */
+const throughClosingSheet = [
+  {
+    name: "Drawer",
+    path: "/t/thr_a",
+    open: (page) => page.getByRole("button", { name: "Review" }).tap(),
+  },
+  {
+    name: "Dialog sheet",
+    path: "/t/thr_a",
+    open: async (page) => {
+      await page
+        .getByRole("button", { name: /More|Thread actions/ })
+        .first()
+        .tap();
+      await page.waitForTimeout(600);
+      await page.getByRole("menuitem", { name: /Rename/ }).tap();
+    },
+  },
+  {
+    name: "Menu sheet",
+    path: "/t/thr_a",
+    open: (page) =>
+      page
+        .getByRole("button", { name: /More|Thread actions/ })
+        .first()
+        .tap(),
+  },
+  {
+    name: "Select sheet",
+    path: "/settings/appearance",
+    open: (page) =>
+      page
+        .getByRole("combobox", { name: /Interface language/ })
+        .first()
+        .tap(),
+  },
+];
+for (const sheet of throughClosingSheet) {
+  await check(
+    `${sheet.name} lets taps through while closing (touch)`,
+    "Phone, touch: open, Esc, then 250 ms later hit-test the page under the sheet",
+    { path: sheet.path, touch: true, phone: true },
+    async (page, notes) => {
+      await sheet.open(page);
+      await page.waitForTimeout(700);
+      await page.keyboard.press("Escape");
+      await page.waitForTimeout(250);
+      const hit = await page.evaluate(() => {
+        const at = document.elementFromPoint(195, 200);
+        const viewport = at?.closest('[data-slot$="-viewport"]');
+        return viewport ? viewport.getAttribute("data-slot") : null;
+      });
+      if (hit) notes.push(`a tap 250 ms after closing hit ${hit}`);
+      return hit === null;
+    },
+  );
+}
+
 await check(
   "SuggestInput (New thread model)",
   "New thread, Tab to Model, ArrowDown ×2, Esc, Esc",
