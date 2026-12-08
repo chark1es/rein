@@ -167,6 +167,8 @@ const SYNC_DELAY_MS = 1_000;
 /** Well inside the extension's 30-minute staleness limit. */
 const REFRESH_MS = 5 * 60_000;
 
+let warnedSyncFailure = false;
+
 /**
  * Keeps the shell's snapshot in step with the connected machine's threads.
  * Only on iOS, only when the build has the extension, and never in demo mode
@@ -194,7 +196,13 @@ export function startGlance(): void {
       const key = JSON.stringify({ ...snapshot, at: 0, liveActivity });
       if (!force && key === lastSent) return;
       lastSent = key;
-      void shell.invoke("glance_sync", { snapshot, liveActivity }).catch(() => undefined);
+      void shell.invoke("glance_sync", { snapshot, liveActivity }).catch((error: unknown) => {
+        // The widget just keeps its last snapshot; nothing for the person to
+        // do. Say why once for whoever reads the log, not on every write.
+        if (warnedSyncFailure) return;
+        warnedSyncFailure = true;
+        console.warn("rein: the glance snapshot was not written", error);
+      });
     };
     const schedule = () => {
       const { threads } = store.getState();
