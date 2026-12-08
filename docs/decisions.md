@@ -6640,7 +6640,10 @@ conservative per-entry limit: 1,280 UTF-16 units on Windows, 8,192 elsewhere.
 - A refused write is no longer silent. The secret store tries again in the background (after 1,
   4 and 15 seconds, unless a newer write or a delete superseded it). If every try fails it says
   so: for the saved session, the account shows "rein couldn't save your sign-in on this device.
-  You may be signed out when you restart rein." and a toast says it once. The page keeps working
+  You may be signed out when you restart rein." where Settings shows the account's state (in
+  place of "Can't reach …"), and a toast says it once. The warning holds through later account
+  reads until a save of the session lands, and never replaces an error that ended the session
+  (`sessionEnded`, `deviceRemoved`). The page keeps working
   on the session it holds; what it can't do is keep it across a restart, whose refresh token
   rein-connect already retired, so the next start signs in again.
 
@@ -6663,7 +6666,9 @@ fixed:
   it couldn't open or read at start is not an empty one, and strict reads ask it again and throw
   rather than answer "none". Reading the browser store's wrapping key failing is no longer taken
   as "no key" either: a new one would leave every record sealed under the old one unreadable. A
-  page with no IndexedDB at all (the demo's opaque origin) keeps secrets in memory by design.
+  page with no IndexedDB at all (the demo's opaque origin) keeps secrets in memory by design. A
+  wrapping key that could not be read is not remembered either, so a strict read later in the same
+  page recovers once the database answers.
 
 **What signs a device out.** Only rein-connect refusing the refresh token for good (`invalid_grant`:
 expired, rotated away, revoked) or revoking the device (`device_revoked`). A start with no network,
@@ -6720,7 +6725,9 @@ minutes, with no new sign-in. rein-connect takes a reported name unless a person
 (`devices.name_set_by_person`, set by a rename); after that only another rename changes it, at a
 refresh or a sign-in. A rename before this left no mark, so migration
 `0014_device_names_set_by_people.sql` marks every app device whose name is not one an app made up
-(`rein · …`, 1.x's `h4rn · …`) as named by a person; only the made-up names are replaced. A blank or over-long name changes nothing, and a daemon's name (its machine's)
+(`rein · …`, 1.x's `h4rn · …`) as named by a person, and every computer's daemon whose name differs
+from its machine's (a daemon registers under its machine's name, so the difference is a rename);
+only the made-up names are replaced, by a refresh or by the next `reind login`. A blank or over-long name changes nothing, and a daemon's name (its machine's)
 never changes this way. Older clients and daemons send no name, and older relays ignore it.
 
 **Removing devices is an account action.** Since ADR-097 a phone reaches the account's computers
