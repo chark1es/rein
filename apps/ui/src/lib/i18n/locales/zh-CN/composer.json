@@ -233,6 +233,7 @@
     "stashed": "已暂存",
     "restoreTitle": "取回暂存的提示",
     "stashedCount": "已暂存 · {{count, number}}",
-    "full": "这里已暂存 {{count, number}} 条提示。请先取回一条，再暂存新的。"
+    "full": "这里已暂存 {{count, number}} 条提示。请先取回一条，再暂存新的。",
+    "failed": "无法暂存这条提示，它仍留在输入框中。"
   }
 }

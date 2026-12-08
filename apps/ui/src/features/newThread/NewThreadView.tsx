@@ -1088,9 +1088,15 @@ export function NewThreadView() {
         references: [...references],
         at: Date.now(),
       });
-      // A full list refuses the stash and leaves the draft as it was.
+      // A full list, or a stash that can't be read back, leaves the draft as it was.
       if (!kept) {
-        pushToast({ variant: "error", title: t("composer:stash.full", { count: MAX_STASHES }) });
+        const full = readStashes(draftStashKey).length >= MAX_STASHES;
+        pushToast({
+          variant: "error",
+          title: full
+            ? t("composer:stash.full", { count: MAX_STASHES })
+            : t("composer:stash.failed"),
+        });
         return;
       }
       // A recalled prompt was on screen, not the draft: the draft recall

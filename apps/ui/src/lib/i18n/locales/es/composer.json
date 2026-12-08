@@ -239,6 +239,7 @@
     "stashed": "Guardado aparte",
     "restoreTitle": "Recuperar el prompt guardado aparte",
     "stashedCount": "Guardados aparte · {{count, number}}",
-    "full": "Ya hay {{count, number}} prompts guardados aparte aquí. Recupera uno antes de guardar otro."
+    "full": "Ya hay {{count, number}} prompts guardados aparte aquí. Recupera uno antes de guardar otro.",
+    "failed": "No se pudo guardar aparte este prompt, así que sigue en el cuadro."
   }
 }

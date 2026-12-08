@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Attachment } from "@/gen";
 import {
@@ -73,6 +73,39 @@ describe("prompt stash", () => {
       "other tab",
       "this tab again",
     ]);
+  });
+
+  it("keeps a stash storage refuses for this page, and pops what this page holds", () => {
+    const key = stashKey("thread", "h", "thr_1");
+    pushStash(key, entry("saved"));
+    const realSetItem = Storage.prototype.setItem;
+    const quota = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (
+      this: Storage,
+      itemKey: string,
+      value: string,
+    ) {
+      if (itemKey === key) throw new DOMException("full", "QuotaExceededError");
+      realSetItem.call(this, itemKey, value);
+    });
+    try {
+      expect(pushStash(key, entry("unsaved"))).toBe(true);
+      expect(readStashes(key).map((stash) => stash.text)).toEqual(["saved", "unsaved"]);
+      expect(popStash(key)?.text).toBe("unsaved");
+      expect(popStash(key)?.text).toBe("saved");
+      expect(popStash(key)).toBeNull();
+    } finally {
+      quota.mockRestore();
+    }
+  });
+
+  it("refuses a stash it can't read back", () => {
+    const key = stashKey("thread", "h", "thr_1");
+    const getItem = vi.spyOn(Storage.prototype, "getItem").mockReturnValue(null);
+    try {
+      expect(pushStash(key, entry("lost"))).toBe(false);
+    } finally {
+      getItem.mockRestore();
+    }
   });
 
   it("keeps one list per draft", () => {

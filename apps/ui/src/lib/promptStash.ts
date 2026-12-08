@@ -31,8 +31,15 @@ export const MAX_STASHES = 20;
 const PREFIX = "rein.prompt-stash.v1.";
 const NONE: readonly PromptStash[] = Object.freeze([]);
 const listeners = new Map<string, Set<() => void>>();
-/** Used when the browser keeps no storage (a private window, a test). */
-const memory = new Map<string, string>();
+/**
+ * This page's copy of every list it wrote. Read instead of storage when the
+ * browser keeps none (a private window) or when the last write to storage
+ * failed (full or blocked), so a stash the page could not save still comes
+ * back here.
+ */
+const memory = new Map<string, string | null>();
+/** Keys whose last write to storage failed: memory holds their truth. */
+const unsaved = new Set<string>();
 /** The last parse of each key, so a render sees the same array until it changes. */
 const parsed = new Map<string, { raw: string | null; value: readonly PromptStash[] }>();
 
@@ -102,6 +109,7 @@ export function isEmptyStash(stash: Pick<PromptStash, "text" | "attachments" | "
 }
 
 function readRaw(key: string): string | null {
+  if (unsaved.has(key)) return memory.get(key) ?? null;
   try {
     const store = storage();
     if (store) return store.getItem(key);
@@ -112,13 +120,16 @@ function readRaw(key: string): string | null {
 }
 
 function writeRaw(key: string, raw: string | null): void {
-  if (raw === null) memory.delete(key);
-  else memory.set(key, raw);
+  memory.set(key, raw);
   try {
-    if (raw === null) storage()?.removeItem(key);
-    else storage()?.setItem(key, raw);
+    const store = storage();
+    if (!store) return;
+    if (raw === null) store.removeItem(key);
+    else store.setItem(key, raw);
+    unsaved.delete(key);
   } catch {
     // Storage full or blocked: the list still holds for this page.
+    unsaved.add(key);
   }
 }
 
@@ -142,14 +153,20 @@ function write(key: string, entries: readonly PromptStash[]): void {
 
 /**
  * Puts a prompt aside. Returns false, keeping everything as it was, when it is
- * empty or the list is already full.
+ * empty, the list is already full, or the stash can't be read back (so a
+ * caller only clears the composer when the prompt is safe).
  */
 export function pushStash(key: string, stash: PromptStash): boolean {
   if (isEmptyStash(stash)) return false;
   const entries = readStashes(key);
   if (entries.length >= MAX_STASHES) return false;
   write(key, [...entries, stash]);
-  return true;
+  const after = readStashes(key);
+  const newest = after[after.length - 1];
+  if (after.length === entries.length + 1 && newest && newest.text === stash.text) return true;
+  // Not readable back: put the list back as it was.
+  write(key, entries);
+  return false;
 }
 
 /** Takes the newest stashed prompt out of the list. */
@@ -208,5 +225,6 @@ export function stashAction(
 /** Test hook. */
 export function resetStashMemory(): void {
   memory.clear();
+  unsaved.clear();
   parsed.clear();
 }

@@ -2563,6 +2563,32 @@ describe("Composer harness commands, references and stash (ADR-111)", () => {
     expect(screen.queryByRole("button", { name: "Bring back the stashed prompt" })).toBeNull();
   });
 
+  it("keeps a stash this page can't save to storage, and brings it back", async () => {
+    const realSetItem = Storage.prototype.setItem;
+    const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (
+      this: Storage,
+      key: string,
+      value: string,
+    ) {
+      if (key.startsWith("rein.prompt-stash.")) {
+        throw new DOMException("The quota has been exceeded.", "QuotaExceededError");
+      }
+      realSetItem.call(this, key, value);
+    });
+    try {
+      renderComposer();
+      const input = textarea();
+      typeInto(input, "half a thought");
+      fireEvent.keyDown(input, { key: "s", code: "KeyS", ctrlKey: true });
+      expect(input.value).toBe("");
+      expect(screen.getByRole("button", { name: "Bring back the stashed prompt" })).toBeTruthy();
+      fireEvent.keyDown(input, { key: "s", code: "KeyS", ctrlKey: true });
+      expect(input.value).toBe("half a thought");
+    } finally {
+      setItem.mockRestore();
+    }
+  });
+
   it("stashes a recalled prompt and keeps the draft recall preserved", async () => {
     mock.state.logs[THREAD] = log(["an earlier prompt"]);
     renderComposer();

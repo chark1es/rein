@@ -236,6 +236,7 @@
     "stashed": "Stashed",
     "restoreTitle": "Bring back the stashed prompt",
     "stashedCount": "Stashed · {{count, number}}",
-    "full": "{{count, number}} prompts are already stashed here. Bring one back before stashing another."
+    "full": "{{count, number}} prompts are already stashed here. Bring one back before stashing another.",
+    "failed": "This prompt couldn't be stashed, so it stays in the box."
   }
 }
