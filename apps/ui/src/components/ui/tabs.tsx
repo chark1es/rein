@@ -33,9 +33,9 @@ const tabsListVariants = cva("group/tabs relative isolate flex min-w-0 shrink-0 
 
 const tabsIndicatorVariants = cva(
   [
-    // Placed by translate, so the slide runs on the compositor.
+    // Slides by translate on the compositor; its width changes at once.
     "pointer-events-none absolute left-0 translate-x-(--active-tab-left) w-(--active-tab-width)",
-    "transition-[translate,width] duration-popup ease-enter motion-reduce:transition-none data-[activation-direction=none]:transition-none",
+    "transition-[translate] duration-popup ease-enter motion-reduce:transition-none data-[activation-direction=none]:transition-none",
   ],
   {
     variants: {

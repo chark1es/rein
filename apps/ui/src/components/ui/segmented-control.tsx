@@ -44,9 +44,9 @@ function SegmentedControl({ className, size, width, children, ...props }: Segmen
       <SegmentedControlIndicator
         className={cn(
           "absolute -z-10 rounded-sm bg-card shadow-[inset_0_0_0_1px_var(--input)]",
-          // Placed by translate, so the slide runs on the compositor.
+          // Slides by translate on the compositor; its width changes at once.
           "top-(--segmented-control-indicator-top) left-0 translate-x-(--segmented-control-indicator-left) h-(--segmented-control-indicator-height) w-(--segmented-control-indicator-width)",
-          "transition-[translate,width] duration-popup ease-enter motion-reduce:transition-none data-[activation-direction=none]:transition-none",
+          "transition-[translate] duration-popup ease-enter motion-reduce:transition-none data-[activation-direction=none]:transition-none",
         )}
       />
       {children}

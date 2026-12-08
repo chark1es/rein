@@ -265,8 +265,9 @@ Every command is ⌘ (Ctrl on Windows and Linux) plus a key, with optional ⇧ o
 - **Navigation and selection change at once** (ADR-102). Picking a thread, switching Thread and IDE, opening a settings page or a phone tab, and pushing or popping a phone screen never fade or slide. Motion is for surfaces that come from somewhere: menus, popovers, dialogs and sheets. Panels and the sidebar open and close at once too.
 - Only `transform`/`translate`/`scale` and `opacity` move. A surface and its scrim share one duration and curve, so they move as one plane. Every transition can be interrupted by the next action.
 - A dialog or sheet rises the same way whether a button opened it or it was rendered open, and once it starts leaving it no longer catches taps.
+- Tab and segment indicators slide by translate; their width changes at once.
 - Something that arrives late (a connection status, a linked PR) takes room that does not move what is already there.
-- Touch: no tap highlight from the WebView; buttons and rows show a pressed state on touch, and hover colours apply only where a pointer hovers.
+- Touch: no tap highlight from the WebView; buttons, rows and chips show a pressed state on touch, and every hover colour applies only where a pointer hovers. A hover that reveals an action (row tools) still answers a tap.
 
 - One authored moment: **resolving an approval**. The card fades and drops 6 px over 180 ms, then collapses to a one-line receipt with Undo. Nothing else on the screen moves.
 - Live motion is limited to the orb (1.4 s orbit), the streaming caret (1 s blink), the skeleton pulse (1.6 s, opacity only), and a running tool call's word sweep (a 4.5 rem highlight crossing the label in 30 steps over 2.2 s). The orb means the agent; a tool call never uses it.

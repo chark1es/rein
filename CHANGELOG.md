@@ -21,16 +21,16 @@ All notable changes to rein are recorded here. The format follows
 - **Smoother, calmer motion on desktop and phone.** One set of timings and one fast-start curve
   everywhere, and nothing makes you wait on an animation (ADR-102). Picking a thread, switching
   views and changing phone tabs happen at once instead of fading in. Phone sheets now rise when they
-  open (several popped in), and a sheet that is closing no longer swallows your next tap. The
-  palette opens as quickly as a menu. Bars and tab indicators slide without relayout, and the
+  open (several popped in), and no closing sheet, dialog, menu or picker swallows your next tap. The
+  palette opens as quickly as a menu. Bars and tab indicators slide instead of animating their size, and the
   waiting-subagent dot no longer pulses forever.
 - **No flash of the wrong theme.** When rein's theme differs from your system's, the app no longer
   paints the other one for a moment while it starts, and the phone's status bar matches it.
 - **Nothing jumps as it loads.** On the phone, "Connecting to …" sits in the top bar, so the inbox
   no longer jumps up once the connection is made. On the desktop the linked-PR badge no longer
   pushes the thread's status and buttons sideways when it appears.
-- **Taps feel native on the phone.** No grey box flashes over what you tap; buttons and rows show a
-  pressed state instead, and a tapped button no longer stays highlighted.
+- **Taps feel native on the phone.** No grey box flashes over what you tap; buttons, rows and chips
+  show a pressed state instead, and nothing you tap stays highlighted afterwards.
 
 - **The phone's Settings tab opens Settings.** On a phone the Settings and Hosts tabs both opened
   Hosts & devices, and no other Settings page could be reached. Settings now opens a grouped list

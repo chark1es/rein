@@ -6638,20 +6638,29 @@ mostly tokenised but uneven, and several real glitches with measured causes:
    `cubic-bezier(0.4, 0, 1, 1)`. Only `transform`/`translate`/`scale` and `opacity` move; a
    surface and its scrim share one duration and curve.
 2. **Navigation and selection are instant.** No crossfade between views (the `useViewFade` hook is
-   gone). Motion explains where a surface came from or went: popovers, dialogs and sheets.
+   gone), and that includes the phone's thread screen as it mounts: the thread view keeps no fade
+   of its own, and its loading states (header, then content, a skeleton or an error) belong to the
+   thread-open work (brief C, a separate PR). Motion explains where a surface came from or went:
+   popovers, dialogs and sheets. Tab and segment indicators slide by `translate`; their width
+   changes at once.
 3. **Theme before the first paint.** `public/theme-boot.js` is a blocking classic script in
    `<head>` (a file, because the CSP allows only `'self'` scripts) that applies the saved or
    `?theme=` theme, using the sub-path's storage key (ADR-098), and colours `theme-color`.
    `applyTheme` sets the same things, including the hosted build's light/dark `theme-color` pair.
 4. **Sheets.** `useOpenAfterMount` renders a dialog or sheet that starts open closed for one pass
-   and opens it in a layout effect, before paint, so it enters like any other. A closing drawer's
-   viewport lets pointer events through.
+   and opens it in a layout effect, before paint, so it enters like any other. Every sheet
+   presentation (Drawer, Dialog sheet, Menu and Select sheets) shares one surface ref,
+   `sheetSurfaceRef`: when the sheet starts closing it turns its `*-viewport`'s pointer events off,
+   and it gives the SDK's value back when the sheet opens again.
 5. **Things that arrive late take their room without moving what is there.** The phone's
    connecting status lives in the nav bar's fixed-height middle; a connection problem (rare, with
    an action) stays under the title. The PR badge sits before the state word, taking its room from
    the title.
-6. **Touch.** No WebView tap highlight; controls show a pressed state on touch; hover colours apply
-   only where a pointer hovers; `touch-action: manipulation`; the root never overscrolls.
+6. **Touch.** No WebView tap highlight; controls show a pressed state on touch; every hover colour
+   sits under `@media (hover: hover)`, so a tap (which sets `:hover` and keeps it) leaves nothing
+   lit. Hover rules that reveal an action (row tools, a project group's + and ⋯) stay ungated,
+   because on touch that tap is how they appear. `touch-action: manipulation`; the root never
+   overscrolls.
 7. **Continuous motion** stays limited to DESIGN.md's list (orb, streaming caret, skeleton pulse,
    a running tool call's words), each of which stops under reduced motion; the orbs also stop when
    hidden or off screen.
