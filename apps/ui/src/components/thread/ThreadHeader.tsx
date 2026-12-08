@@ -325,7 +325,7 @@ export function ThreadHeader({
               label={hostName}
               size={16}
             />
-            <span>{hostName}</span>
+            <span className="q-ph-th-host">{hostName}</span>
             <span className="q-sep">·</span>
             <EntityAvatar
               seed={harnessSeed(summary.host, summary.harness, summary.agent_id)}
@@ -334,11 +334,14 @@ export function ThreadHeader({
               size={14}
             />
             <HarnessSwitch summary={summary} />
-            <span className="grow" />
-            <ThreadPullRequestBadge threadId={summary.thread_id} />
-            <span className={cn("q-th-state", summary.needs_attention && "q-accent")}>
-              <AgentGlyph glyph={glyph} size={14} />
-              <span title={stateLabel}>{stateLabel}</span>
+            {/* The pull request and the state stay together at the trailing
+                edge, and move to a second line together when they don't fit. */}
+            <span className="q-ph-th-status">
+              <ThreadPullRequestBadge threadId={summary.thread_id} />
+              <span className={cn("q-th-state", summary.needs_attention && "q-accent")}>
+                <AgentGlyph glyph={glyph} size={14} />
+                <span title={stateLabel}>{stateLabel}</span>
+              </span>
             </span>
           </div>
         </div>

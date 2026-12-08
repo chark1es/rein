@@ -6227,22 +6227,32 @@ dl.q-tool-io-in {
   }
   .q-ph-th-meta {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 6px;
+    gap: 4px 6px;
     font-size: 14px;
     color: var(--fg-2);
     margin-top: 4px;
     min-width: 0;
   }
-  /* Nothing on the meta line wraps. The harness name and the state word
-     share the squeeze; each ellipsizes and its title has the full text. */
-  .q-ph-th-meta > :not(.grow) {
+  /* Each item on the meta line is whole: when the line runs out of room the
+     next item moves to a second line instead of cutting a word ("Ne…"). Only
+     a host name too long for the whole line ellipsizes. */
+  .q-ph-th-meta > * {
     flex: none;
     white-space: nowrap;
   }
-  .q-ph-th-meta > .q-harness-switch {
+  .q-ph-th-meta > .q-ph-th-host {
     flex: 0 1 auto;
-    min-width: 4.5rem;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .q-ph-th-status {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-left: auto;
   }
   .q-th-state {
     font-size: 14px;
@@ -6250,19 +6260,6 @@ dl.q-tool-io-in {
   .q-ph-th-meta .q-th-state {
     font-size: 14px;
     padding-right: 0;
-  }
-  /* The state word gives way first on a narrow phone (a long translation, or
-     a long harness name); the orb's title still carries the whole label. */
-  .q-ph-th-meta > span.q-th-state {
-    flex: 0 1 auto;
-    min-width: 0;
-  }
-  .q-ph-th-meta > span.q-th-state > span:last-child {
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .q-ph-th-meta .grow {
-    flex: 1;
   }
   .q-th-titles h1 {
     font-size: 20px;
