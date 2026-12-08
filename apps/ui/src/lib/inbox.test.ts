@@ -96,6 +96,12 @@ function state(threads: ThreadSummary[], overrides: Partial<AppState> = {}): App
 }
 
 describe("needsAttention", () => {
+  it("never counts a side chat, which has no row to find (ADR-112)", () => {
+    expect(
+      needsAttention(thread({ agent_state: "awaiting_approval", side_chat_of: "parent" }), NOW),
+    ).toBe(false);
+  });
+
   it("treats approvals, errors and unpinned rate limits as attention", () => {
     expect(needsAttention(thread({ agent_state: "awaiting_approval" }), NOW)).toBe(true);
     expect(needsAttention(thread({ agent_state: "error" }), NOW)).toBe(true);

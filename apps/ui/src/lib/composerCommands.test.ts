@@ -42,6 +42,16 @@ describe("composerCommands", () => {
     expect(newThread?.hint).toBe("Start one in rein");
   });
 
+  it("offers Ask a side question only when the daemon answers it, and not in a side chat", () => {
+    const ids = (extra: object, thread: ThreadSummary = summary) =>
+      composerCommands(thread, { ...options, ...extra }).map((command) => command.id);
+    expect(ids({ sideChats: false })).not.toContain("thread.sideChat");
+    expect(ids({})).not.toContain("thread.sideChat");
+    expect(ids({ sideChats: true })).toContain("thread.sideChat");
+    const side = { ...summary, side_chat_of: "th_parent" } as ThreadSummary;
+    expect(ids({ sideChats: true }, side)).not.toContain("thread.sideChat");
+  });
+
   it("follows the active language, and an English word still finds a command", async () => {
     await setLocalePreference("zh-CN");
     const commands = composerCommands(summary, { ...options, terminalOpen: true });

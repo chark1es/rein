@@ -368,6 +368,17 @@ describe("finished-turn notifications", () => {
     ).toBeNull();
   });
 
+  it("stays quiet for a side chat, whose answer shows in its parent's panel", () => {
+    expect(
+      finishedDraft(wasIn(), summary(THREAD, { tab: "done", side_chat_of: OTHER }), {
+        settings: settings(),
+        focus: focus(),
+        lastTurn: lastTurn("completed"),
+        liveCompletion: true,
+      }),
+    ).toBeNull();
+  });
+
   it("keeps a mid-turn error that is not a failed turn quiet", () => {
     expect(
       finished(
@@ -934,6 +945,28 @@ describe("host offline", () => {
         focus({ windowFocused: true }),
       ),
     ).toEqual([]);
+  });
+
+  it("is already visible when the side chat shows in the open thread's panel", () => {
+    const draft = {
+      key: "thread:side_1",
+      kind: "approval" as const,
+      title: "why is CI red?",
+      body: "",
+      threadId: "side_1",
+    };
+    expect(
+      alreadyVisible(
+        draft,
+        focus({ windowFocused: true, openThreadId: "parent", openSideChatId: "side_1" }),
+      ),
+    ).toBe(true);
+    expect(
+      alreadyVisible(
+        draft,
+        focus({ windowFocused: true, openThreadId: "parent", openSideChatId: null }),
+      ),
+    ).toBe(false);
   });
 
   it("is already visible when the hosts page is open", () => {

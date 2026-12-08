@@ -186,9 +186,7 @@
     "enterNewLineOn": "Cmd/Ctrl+Enter sends. Add Shift for the other follow-up action while a turn runs, or to send and go to the next thread when none does.",
     "enterNewLineOff": "Enter sends. Cmd/Ctrl+Enter uses the other follow-up action while a turn runs, or sends and goes to the next thread when none does.",
     "toolCalls": "Tool calls",
-    "showToolCalls": "Show tool calls",
-    "showToolCallsOn": "Each run of tool calls sits folded under one line; open it to see the calls, and click a call for its input and output.",
-    "showToolCallsOff": "Only what the agent says is shown. The live line still names the tool that is running."
+    "toolCallsInChat": "Tool calls in chat"
   },
   "shortcuts": {
     "title": "Shortcuts",
@@ -1518,6 +1516,14 @@
     "confirmAction": "Update and restart",
     "confirmTitleContinue": "Update and restart?",
     "confirmBodyContinue": "Updating restarts rein on {{machines}}. Running turns pause. When it’s back, most continue on their own; the rest wait for you to press Continue."
+  },
+  "threadRows": {
+    "title": "Thread rows",
+    "lead": "What each sidebar row shows under its title, on this device. The status always shows.",
+    "project": "Project",
+    "branch": "Branch",
+    "pullRequest": "Pull request and checks",
+    "provider": "Earlier providers after a switch"
   },
   "voice": {
     "title": "Voice",
