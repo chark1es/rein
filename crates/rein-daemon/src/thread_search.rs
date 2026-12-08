@@ -184,7 +184,7 @@ pub async fn search(
             }
         }
         let mut links: Vec<PrLinkRecord> = by_thread.into_values().collect();
-        links.sort_by(|a, b| b.linked_at.cmp(&a.linked_at));
+        links.sort_by_key(|link| std::cmp::Reverse(link.linked_at));
         for link in links.into_iter().take(limit) {
             seen.insert(link.thread_id.clone());
             page.hits.push(ThreadSearchHit {

@@ -1351,7 +1351,7 @@ pub trait Journal: Send + Sync {
                 _ => None,
             })
             .collect();
-        messages.sort_by(|a, b| b.seq.cmp(&a.seq));
+        messages.sort_by_key(|message| std::cmp::Reverse(message.seq));
         messages.truncate(limit as usize);
         Ok(messages)
     }
