@@ -472,6 +472,89 @@ async fn a_side_chat_without_a_turn_starts_from_the_latest_finished_one() {
     manager.shutdown().await;
 }
 
+fn upserts(events: &mut broadcast::Receiver<WireEvent>, thread_id: &ThreadId) -> usize {
+    let mut count = 0;
+    while let Ok(wire) = events.try_recv() {
+        if &wire.thread_id == thread_id && matches!(wire.event, Event::ThreadUpserted(_)) {
+            count += 1;
+        }
+    }
+    count
+}
+
+fn brief(
+    number: u32,
+    state: Option<rein_protocol::ForgePrState>,
+) -> rein_protocol::ThreadPullRequestBrief {
+    rein_protocol::ThreadPullRequestBrief {
+        number,
+        repo: "rein/api".into(),
+        state,
+        checks: state.map(|_| rein_protocol::ForgeChecksState::Passing),
+        web_url: state.map(|_| format!("https://github.com/rein/api/pull/{number}")),
+    }
+}
+
+#[tokio::test]
+async fn a_pull_request_chip_republishes_only_when_it_changes() {
+    use rein_protocol::ForgePrState;
+    let workspace = tempfile::tempdir().expect("workspace");
+    let host = HostId::new("host_extras");
+    let manager = open_test_manager(FakeHarness::new(), host.clone()).await;
+    let created = finished_thread(&manager, &host, workspace.path(), "first").await;
+    let id = &created.thread_id;
+    // The row is published once more as the first turn ends.
+    wait_for_idle(&manager, id).await;
+    let mut events = manager.subscribe();
+    let shown = |summary: ThreadSummary| summary.pull_request.map(|brief| *brief);
+
+    manager
+        .set_thread_pull_request(id, Some(brief(7, Some(ForgePrState::Open))))
+        .await;
+    assert_eq!(
+        upserts(&mut events, id),
+        1,
+        "a new link publishes the row"
+    );
+    assert_eq!(
+        shown(manager.thread_summary(id).await.expect("summary")),
+        Some(brief(7, Some(ForgePrState::Open)))
+    );
+
+    manager
+        .set_thread_pull_request(id, Some(brief(7, Some(ForgePrState::Open))))
+        .await;
+    assert_eq!(upserts(&mut events, id), 0, "the same read publishes nothing");
+
+    // A brief with no read (a re-link, an unlink of another PR) keeps what
+    // the earlier read of the same PR said, and so changes nothing.
+    manager.set_thread_pull_request(id, Some(brief(7, None))).await;
+    assert_eq!(upserts(&mut events, id), 0);
+    assert_eq!(
+        shown(manager.thread_summary(id).await.expect("summary")),
+        Some(brief(7, Some(ForgePrState::Open))),
+        "the earlier state is kept"
+    );
+
+    manager
+        .set_thread_pull_request(id, Some(brief(7, Some(ForgePrState::Merged))))
+        .await;
+    assert_eq!(upserts(&mut events, id), 1, "a changed state republishes");
+
+    // A read-less brief of another PR does not borrow #7's state.
+    manager.set_thread_pull_request(id, Some(brief(8, None))).await;
+    assert_eq!(upserts(&mut events, id), 1);
+    assert_eq!(
+        shown(manager.thread_summary(id).await.expect("summary")),
+        Some(brief(8, None))
+    );
+
+    manager.set_thread_pull_request(id, None).await;
+    assert_eq!(upserts(&mut events, id), 1);
+    assert_eq!(shown(manager.thread_summary(id).await.expect("summary")), None);
+    manager.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_switch_remembers_the_earlier_provider() {
     let workspace = tempfile::tempdir().expect("workspace");

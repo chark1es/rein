@@ -2892,6 +2892,8 @@ mod tests {
         /// The next wake held between its start and this test's release, so a
         /// re-watch can complete while delivery is in flight.
         gated_wake: Mutex<Option<GatedWake>>,
+        /// Every row brief published, in order (ADR-112).
+        briefs: Mutex<Vec<(String, Option<ThreadPullRequestBrief>)>>,
     }
 
     struct GatedWake {
@@ -2916,6 +2918,16 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .remove(thread_id.as_str());
+        }
+
+        fn last_brief(&self, thread_id: &ThreadId) -> Option<Option<ThreadPullRequestBrief>> {
+            self.briefs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .iter()
+                .rev()
+                .find(|(id, _)| id == thread_id.as_str())
+                .map(|(_, brief)| brief.clone())
         }
 
         fn wakes(&self) -> Vec<(String, String)> {
@@ -2970,6 +2982,17 @@ mod tests {
 
     #[async_trait]
     impl PrWakeSink for MockSink {
+        async fn pull_request_state(
+            &self,
+            thread_id: &ThreadId,
+            brief: Option<ThreadPullRequestBrief>,
+        ) {
+            self.briefs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push((thread_id.as_str().to_owned(), brief));
+        }
+
         async fn thread_title(&self, thread_id: &ThreadId) -> Option<String> {
             self.titles
                 .lock()
@@ -3049,6 +3072,59 @@ mod tests {
         let sink = Arc::new(MockSink::default());
         let service = PrLinkService::new(journal, source.clone(), sink.clone());
         (service, source, sink)
+    }
+
+    #[tokio::test]
+    async fn a_link_publishes_the_newest_pr_with_the_reads_state() {
+        let (service, _source, sink) = service().await;
+        let thread_id = thread("thr_row");
+        sink.add(&thread_id);
+
+        service
+            .link_known(&thread_id, "acct_1", &repo(), 7)
+            .await
+            .expect("link known");
+        let unread = sink
+            .last_brief(&thread_id)
+            .flatten()
+            .expect("the row shows the link");
+        assert_eq!(unread.number, 7);
+        assert_eq!(unread.repo, "rein/api");
+        assert_eq!(unread.state, None, "no read was made, so no state is shown");
+
+        service
+            .link(&thread_id, Some("acct_1"), &repo(), 7)
+            .await
+            .expect("link");
+        let read = sink.last_brief(&thread_id).flatten().expect("brief");
+        assert_eq!(read.state, Some(ForgePrState::Open), "the read's state");
+        assert_eq!(read.checks, Some(ForgeChecksState::Unknown));
+        assert_eq!(
+            read.web_url.as_deref(),
+            Some("https://github.com/rein/api/pull/7")
+        );
+
+        // A newer link is the one the row shows; the read of #7 says nothing
+        // about it.
+        service
+            .link_known(&thread_id, "acct_1", &repo(), 8)
+            .await
+            .expect("link newer");
+        let newest = sink.last_brief(&thread_id).flatten().expect("brief");
+        assert_eq!(newest.number, 8);
+        assert_eq!(newest.state, None);
+
+        service
+            .unlink(&thread_id, &repo(), 8)
+            .await
+            .expect("unlink newer");
+        let back = sink.last_brief(&thread_id).flatten().expect("brief");
+        assert_eq!(back.number, 7, "the remaining link shows again");
+        service
+            .unlink(&thread_id, &repo(), 7)
+            .await
+            .expect("unlink");
+        assert_eq!(sink.last_brief(&thread_id), Some(None), "no link, no chip");
     }
 
     async fn watched(service: &Arc<PrLinkService>, sink: &Arc<MockSink>, thread_id: &ThreadId) {
