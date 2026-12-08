@@ -2487,6 +2487,29 @@ describe("NewThreadView drafts", () => {
       expect(mock.pushToast).not.toHaveBeenCalled();
     });
 
+    it("offers the local branch when a background start cannot reach the remote", async () => {
+      mock.createThread.mockResolvedValueOnce(false);
+      mock.startError = {
+        code: "origin_unavailable",
+        message: "could not reach the remote `origin`: offline",
+        hint: null,
+      };
+      await ready();
+      fireEvent.change(textarea(), { target: { value: "first task" } });
+      fireEvent.keyDown(textarea(), { key: "Enter", code: "Enter", ctrlKey: true, altKey: true });
+      await waitFor(() => expect(textarea().value).toBe("first task"));
+      const alert = await screen.findByRole("alert");
+      expect(alert.textContent).toContain("could not reach the remote `origin`: offline");
+
+      mock.createThread.mockResolvedValueOnce(true);
+      fireEvent.click(screen.getByRole("button", { name: "Start from local branch" }));
+      await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(2));
+      expect(mock.createThread.mock.calls[1]?.[0]).toMatchObject({
+        prompt: "first task",
+        startFromOrigin: false,
+      });
+    });
+
     it("closes a recall opened while a refused background start comes back into the empty draft", async () => {
       earlierPrompt();
       let finish: (ok: boolean) => void = () => undefined;

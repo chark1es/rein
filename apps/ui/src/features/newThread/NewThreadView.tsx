@@ -1048,6 +1048,9 @@ export function NewThreadView() {
       showText(draft.text);
       attachments.restore(sent.attachments ?? []);
       writeReferences(refsKey, mergeReferences(sentReferences, readReferences(refsKey)));
+      // The refused prompt is back in the box, so the offer to start it from
+      // the local branch starts this prompt, as it does after a plain Start.
+      if (result.error.code === "origin_unavailable") setOriginError(result.error);
       return;
     }
     const title = draft.text.trim().split("\n")[0]?.slice(0, 56) ?? "";
