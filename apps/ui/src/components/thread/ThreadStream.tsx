@@ -1,6 +1,6 @@
 import { observeElementRect, useVirtualizer } from "@tanstack/react-virtual";
 import { CircleCheckIcon, RotateCcwIcon, XIcon } from "lucide-react";
-import { useEffect, useLayoutEffect, useMemo, useRef } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 
@@ -14,7 +14,12 @@ import { isSettled, isWorking } from "@/lib/inbox";
 import { discardUnsentMessage, retryUnsentMessage, useApp } from "@/lib/store/appStore";
 import type { MessageItem, PendingMessage, StreamTurn } from "@/lib/store/projection";
 import { isRealTurn } from "@/lib/store/projection";
-import { recallPlace, rememberPlace, restoredOffset } from "@/lib/store/streamPlaces";
+import {
+  placesGeneration,
+  recallPlace,
+  rememberPlace,
+  restoredOffset,
+} from "@/lib/store/streamPlaces";
 import { cn } from "@/lib/utils";
 import { QueuedTurn } from "./QueuedTurn";
 import { measuredOrViewport } from "./streamRect";
@@ -224,13 +229,17 @@ export function ThreadStream({
 
   // Where the first frame rests: the reader's place when its row is still
   // in the log, else the end. Read once, like `place`.
-  const restoreAt = useRef(
+  // Computed in an initializer so a streamed token never pays for the scan.
+  const [restoreAt] = useState(() =>
     restoredOffset(
       rows.map((row) => row.key),
       place,
       { paddingStart, paddingEnd: STREAM_PADDING_END, estimate: ROW_ESTIMATE },
     ),
-  ).current;
+  );
+  // A switch to another computer forgets every place; this stream's place
+  // belongs to the set it mounted in and is not saved into the new one.
+  const [mountedIn] = useState(placesGeneration);
   const atBottom = useRef(restoreAt === null);
   // The turn Previous and Next Turn step from: the newest at the end, or the
   // one the reader had reached. Set before the first paint, so a shortcut
@@ -301,7 +310,7 @@ export function ThreadStream({
         anchorDelta: anchor ? offset - anchor.start : 0,
         focusTurn: focusTurn.current,
         measurements: virtualizer.takeSnapshot(),
-      });
+      }, mountedIn);
     };
   }, []);
 

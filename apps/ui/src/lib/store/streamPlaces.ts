@@ -28,12 +28,26 @@ export type StreamPlace = {
 /** How many threads' places are kept; the oldest is forgotten first. */
 const PLACES_MAX = 40;
 const places = new Map<string, StreamPlace>();
+/** Bumped by each forget: a stream mounted before it must not save into the new set. */
+let generation = 0;
+
+/** The set's generation now; a stream reads it when it mounts. */
+export function placesGeneration(): number {
+  return generation;
+}
 
 function placeKey(host: string, threadId: string): string {
   return `${host}\u0000${threadId}`;
 }
 
-export function rememberPlace(host: string, threadId: string, place: StreamPlace): void {
+export function rememberPlace(
+  host: string,
+  threadId: string,
+  place: StreamPlace,
+  /** The generation the stream mounted in; a place from before a forget is dropped. */
+  mountedIn: number = generation,
+): void {
+  if (mountedIn !== generation) return;
   const key = placeKey(host, threadId);
   places.delete(key);
   places.set(key, place);
@@ -50,6 +64,7 @@ export function recallPlace(host: string, threadId: string): StreamPlace | undef
 /** Forgets every place: another computer's threads are about to show. */
 export function forgetStreamPlaces(): void {
   places.clear();
+  generation += 1;
 }
 
 /**

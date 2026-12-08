@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import {
   forgetStreamPlaces,
+  placesGeneration,
   recallPlace,
   rememberPlace,
   restoredOffset,
@@ -30,6 +31,18 @@ describe("stream places (ADR-114)", () => {
     expect(recallPlace("host_2", "a")).toBeUndefined();
     forgetStreamPlaces();
     expect(recallPlace("host_1", "a")).toBeUndefined();
+  });
+
+  it("never saves a place from a stream mounted before the places were forgotten", () => {
+    const mountedIn = placesGeneration();
+    // The person switches computers while the stream is still mounted; the
+    // stream unmounts afterwards and tries to save where it was.
+    forgetStreamPlaces();
+    rememberPlace("host_1", "a", place(), mountedIn);
+    expect(recallPlace("host_1", "a")).toBeUndefined();
+    // A stream mounted after the switch saves as usual.
+    rememberPlace("host_1", "a", place(), placesGeneration());
+    expect(recallPlace("host_1", "a")).toMatchObject({ anchorKey: "t2" });
   });
 
   it("puts the anchor row back at the top, using measured heights", () => {

@@ -639,6 +639,19 @@ function markOpened(threadId: ThreadId): void {
 }
 
 /**
+ * A thread started here took its real id: it keeps the place its temporary
+ * id had in the opened order, so the newest thread is not the first dropped.
+ */
+function renameOpened(tempId: ThreadId, threadId: ThreadId): void {
+  forgetWarm(tempId);
+  const index = openedOrder.indexOf(tempId);
+  if (index < 0) return;
+  const existing = openedOrder.indexOf(threadId);
+  if (existing >= 0) openedOrder.splice(existing, 1);
+  openedOrder[openedOrder.indexOf(tempId)] = threadId;
+}
+
+/**
  * `threadId` leaves the read-ahead set without being opened: its log was
  * dropped, so it joins neither set.
  */
@@ -2186,6 +2199,7 @@ export function applyEvent(state: AppState, envelope: EventEnvelope): AppState {
         // Text typed while the thread was still optimistic belongs to the
         // real id now; the temp id is never written to storage.
         moveLocalThreadDraft(summary.host, consumed.tempId, summary.thread_id);
+        renameOpened(consumed.tempId, summary.thread_id);
         if (ui.route.kind === "thread" && ui.route.threadId === consumed.tempId) {
           ui = {
             ...ui,
@@ -4325,6 +4339,7 @@ function reconcileCreatedThread(
   const pendingCreates = state.pendingCreates.filter((pending) => pending.tempId !== tempId);
 
   moveLocalThreadDraft(created.host, tempId, threadId);
+  renameOpened(tempId, threadId);
 
   let ui = state.ui;
   if (ui.route.kind === "thread" && ui.route.threadId === tempId) {
