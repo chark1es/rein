@@ -142,6 +142,28 @@ describe("where a side chat starts and what it shows", () => {
     expect(latestFinishedTurn(turns)).toBe("t1");
   });
 
+  it("starts from the turn before a move or provider-switch divider", () => {
+    const turns = [
+      turn("cue:a", [say("u1", "first", "user")], { forkTurnId: "t1" }),
+      turn("t1", [say("a1", "done")]),
+      turn(
+        "moved:/work/api:2026-01-01T10:01:00.000Z",
+        [{ kind: "thread_moved", itemId: "m", from: "/work/rein", to: "/work/api" }],
+        { divider: true },
+      ),
+    ];
+    expect(latestFinishedTurn(turns)).toBe("t1");
+    const switched = [
+      ...turns,
+      turn(
+        "switch:claude_code:codex:2026-01-01T10:02:00.000Z",
+        [{ kind: "harness_switch", itemId: "s", from: "claude_code", to: "codex" }],
+        { divider: true },
+      ),
+    ];
+    expect(latestFinishedTurn(switched)).toBe("t1");
+  });
+
   it("has no start before any turn finished", () => {
     const turns = [
       turn("cue:a", [say("u1", "first", "user")], { forkTurnId: "t1" }),
