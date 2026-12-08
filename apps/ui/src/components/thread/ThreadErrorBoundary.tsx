@@ -1,6 +1,7 @@
-import { ChevronLeftIcon, CircleAlertIcon, RefreshCwIcon } from "lucide-react";
+import { ChevronLeftIcon, CircleAlertIcon, CopyIcon, RefreshCwIcon } from "lucide-react";
 import { Component, type ErrorInfo, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { navigate, retryThread, useApp } from "@/lib/store/appStore";
 
@@ -56,7 +57,7 @@ export function ThreadDrawFailed({
           <h3 style={{ fontSize: 16, lineHeight: "24px", marginTop: 10 }}>
             {t("pane.drawFailed")}
           </h3>
-          <p className="m-0">{t("pane.drawFailedBody", { message: error.message })}</p>
+          <p className="m-0">{t("pane.drawFailedBody")}</p>
           <div className="flex gap-2">
             <button type="button" className="q-btn primary" onClick={onRetry}>
               <RefreshCwIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
@@ -68,6 +69,34 @@ export function ThreadDrawFailed({
               </button>
             )}
           </div>
+          {/* The raw failure is for a bug report, not the person: behind the
+              same disclosure as a thread that failed to load. */}
+          <Collapsible className="self-stretch text-xs text-muted-foreground">
+            <CollapsibleTrigger className="text-xs">{t("pane.details")}</CollapsibleTrigger>
+            <CollapsiblePanel>
+              <dl className="q-kv" style={{ marginTop: 10, textAlign: "left" }}>
+                <dt>{t("pane.thread")}</dt>
+                <dd className="q-num">{threadId}</dd>
+                <dt>{t("pane.error")}</dt>
+                <dd>{error.message}</dd>
+              </dl>
+              <button
+                type="button"
+                className="q-btn ghost"
+                style={{ marginTop: 8, marginLeft: -10 }}
+                onClick={() => {
+                  void navigator.clipboard?.writeText(
+                    [`thread: ${threadId}`, `error: ${error.message}`, error.stack ?? ""]
+                      .join("\n")
+                      .trim(),
+                  );
+                }}
+              >
+                <CopyIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+                {t("pane.copyDiagnostics")}
+              </button>
+            </CollapsiblePanel>
+          </Collapsible>
         </div>
       </div>
     </main>

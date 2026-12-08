@@ -4,7 +4,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import type { ThreadSummary } from "@/gen";
 import { installPopupStubs } from "@/test/popups";
-import { HOVER_INTENT_MS, ThreadRow } from "./ThreadRow";
+import { HOVER_INTENT_MS, PRESS_INTENT_MS, ThreadRow } from "./ThreadRow";
 
 const thread = {
   thread_id: "thread_1",
@@ -52,11 +52,33 @@ afterEach(() => {
 });
 
 describe("ThreadRow intent", () => {
-  it("says so on a press, before the click opens it", () => {
+  it("says so on a touch press held a moment, before the tap opens it", () => {
+    vi.useFakeTimers();
     const onIntent = vi.fn();
     const row = renderRow(onIntent);
-    fireEvent.pointerDown(row, { pointerType: "touch" });
+    fireEvent.pointerDown(row, { pointerType: "touch", button: 0 });
+    act(() => vi.advanceTimersByTime(PRESS_INTENT_MS));
     expect(onIntent).toHaveBeenCalledTimes(1);
+  });
+
+  it("reads nothing when a scroll takes the touch over", () => {
+    vi.useFakeTimers();
+    const onIntent = vi.fn();
+    const row = renderRow(onIntent);
+    fireEvent.pointerDown(row, { pointerType: "touch", button: 0 });
+    fireEvent.pointerCancel(row, { pointerType: "touch" });
+    act(() => vi.advanceTimersByTime(PRESS_INTENT_MS * 4));
+    expect(onIntent).not.toHaveBeenCalled();
+  });
+
+  it("takes neither a mouse press (a drag may start there) nor another button for an open", () => {
+    vi.useFakeTimers();
+    const onIntent = vi.fn();
+    const row = renderRow(onIntent);
+    fireEvent.pointerDown(row, { pointerType: "mouse", button: 0 });
+    fireEvent.pointerDown(row, { pointerType: "pen", button: 2 });
+    act(() => vi.advanceTimersByTime(PRESS_INTENT_MS * 4));
+    expect(onIntent).not.toHaveBeenCalled();
   });
 
   it("says so on keyboard focus", () => {

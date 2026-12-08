@@ -152,27 +152,44 @@ function statusFor(thread: ThreadSummary): {
 export const HOVER_INTENT_MS = 120;
 
 /**
- * Calls `onIntent` once a mouse has rested on the row for
- * {@link HOVER_INTENT_MS}, so sweeping across the list reads nothing. Touch
- * and pen have no hover; a press says it for them.
+ * How long a finger (or pen) stays down on a row before it counts. A scroll
+ * that starts on the row cancels the pointer first, so flicking through the
+ * list reads nothing.
  */
-function useHoverIntent(onIntent: (() => void) | undefined) {
+export const PRESS_INTENT_MS = 50;
+
+/**
+ * Calls `onIntent` when the person is about to open the row: a mouse resting
+ * on it for {@link HOVER_INTENT_MS}, or a primary touch or pen press held for
+ * {@link PRESS_INTENT_MS}. A mouse press says nothing more than its hover
+ * did, and in the sidebar it may be the start of a drag; another button
+ * (a right-click for the menu) is not an open either.
+ */
+function useOpenIntent(onIntent: (() => void) | undefined) {
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const clear = useCallback(() => {
     if (timer.current !== null) clearTimeout(timer.current);
     timer.current = null;
   }, []);
   useEffect(() => clear, [clear]);
+  const after = (ms: number) => {
+    if (!onIntent) return;
+    clear();
+    timer.current = setTimeout(() => {
+      timer.current = null;
+      onIntent();
+    }, ms);
+  };
   return {
-    enter: (event: ReactPointerEvent) => {
-      if (!onIntent || event.pointerType !== "mouse") return;
-      clear();
-      timer.current = setTimeout(() => {
-        timer.current = null;
-        onIntent();
-      }, HOVER_INTENT_MS);
+    onPointerEnter: (event: ReactPointerEvent) => {
+      if (event.pointerType === "mouse") after(HOVER_INTENT_MS);
     },
-    leave: clear,
+    onPointerDown: (event: ReactPointerEvent) => {
+      if (event.pointerType === "mouse" || event.button !== 0) return;
+      after(PRESS_INTENT_MS);
+    },
+    onPointerLeave: clear,
+    onPointerCancel: clear,
   };
 }
 
@@ -191,7 +208,7 @@ export function ThreadRow({
   drag,
 }: ThreadRowProps) {
   const { t } = useTranslation("sidebar");
-  const hover = useHoverIntent(onIntent);
+  const intent = useOpenIntent(onIntent);
   const lifecycle = useApp((state) => threadLifecycleSupported(state));
   const hostOnline = host?.online ?? false;
   const glyph = glyphForThread(thread, hostOnline);
@@ -271,9 +288,7 @@ export function ThreadRow({
             onFocus?.();
             onIntent?.();
           }}
-          onPointerDown={() => onIntent?.()}
-          onPointerEnter={hover.enter}
-          onPointerLeave={hover.leave}
+          {...intent}
           onKeyDown={(event) => {
             if (event.key === "Enter" || event.key === " ") {
               event.preventDefault();

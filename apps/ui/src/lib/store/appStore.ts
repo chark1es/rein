@@ -560,7 +560,10 @@ export function navigate(
       layout,
     },
   });
-  if (route.kind === "thread") void ensureThread(route.threadId);
+  if (route.kind === "thread") {
+    markOpened(route.threadId);
+    void ensureThread(route.threadId);
+  }
 }
 
 export function openThread(threadId: ThreadId): void {
@@ -596,8 +599,63 @@ const visitsInFlight = new Set<ThreadId>();
  * failing is left alone, and a saved copy is looked up once (ADR-101).
  */
 export function prefetchThread(threadId: ThreadId): void {
-  if (!getState().threads[threadId]) return;
+  const state = getState();
+  if (!state.threads[threadId]) return;
+  const route = state.ui.route;
+  const onScreen = route.kind === "thread" && route.threadId === threadId;
+  // Only a thread with nothing in memory yet becomes "read ahead"; one opened
+  // before keeps its place.
+  if (!state.logs[threadId] && !onScreen && !warmOnly.includes(threadId)) {
+    warmOnly.push(threadId);
+  }
   ensureThread(threadId);
+  trimWarm();
+}
+
+/** Most threads kept in memory that were read ahead but never opened. */
+export const WARM_PREFETCH_MAX = 6;
+
+/**
+ * Threads read ahead by {@link prefetchThread} and not opened since, oldest
+ * first. They are capped at {@link WARM_PREFETCH_MAX} and never written to
+ * the device's saved copy.
+ */
+const warmOnly: ThreadId[] = [];
+
+/** The person opened `threadId`: it is no longer only read ahead. */
+function markOpened(threadId: ThreadId): void {
+  const index = warmOnly.indexOf(threadId);
+  if (index >= 0) warmOnly.splice(index, 1);
+}
+
+/**
+ * Drops the oldest read-ahead logs past the cap. A read still under way or
+ * the thread on screen is left for a later trim; a dropped thread is read
+ * again if it is opened.
+ */
+function trimWarm(): void {
+  if (warmOnly.length <= WARM_PREFETCH_MAX) return;
+  const state = getState();
+  const route = state.ui.route;
+  const logs = { ...state.logs };
+  let dropped = false;
+  for (const threadId of [...warmOnly]) {
+    if (warmOnly.length <= WARM_PREFETCH_MAX) break;
+    if (route.kind === "thread" && route.threadId === threadId) {
+      markOpened(threadId);
+      continue;
+    }
+    if (logs[threadId]?.loading) continue;
+    delete logs[threadId];
+    markOpened(threadId);
+    dropped = true;
+  }
+  if (dropped) setState({ ...state, logs });
+}
+
+/** The read-ahead set, oldest first; for tests. */
+export function warmThreadsForTests(): readonly ThreadId[] {
+  return warmOnly;
 }
 
 export function setQuery(query: string): void {
@@ -1337,6 +1395,7 @@ export function cacheTarget(): string | null {
  * by the host and target its connection named), so only a forget fences one.
  */
 function dropShownView(): void {
+  warmOnly.length = 0;
   viewGeneration += 1;
   viewHostKey = null;
   lastLiveHostKey = null;
@@ -1613,6 +1672,9 @@ async function saveToCache(): Promise<void> {
     // A log left from a computer this app switched away from is not this
     // daemon's: only threads in its own list are saved under its key.
     if (!state.threads[threadId]) continue;
+    // Read ahead but never opened: it must not take the place of a thread
+    // the person did open in the device's bounded copy (ADR-101).
+    if (warmOnly.includes(threadId)) continue;
     if (savedLogRefs.get(threadId) === log) continue;
     savedLogRefs.set(threadId, log);
     logs.push({ threadId, log });

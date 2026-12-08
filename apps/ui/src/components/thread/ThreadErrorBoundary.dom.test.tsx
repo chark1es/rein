@@ -45,7 +45,14 @@ describe("ThreadErrorBoundary", () => {
       // Not a blank window: where the person is, what happened, a way on.
       expect(screen.getAllByText(title).length).toBeGreaterThan(0);
       expect(screen.getByRole("alert").textContent).toContain("This thread couldn’t be shown");
+      // The raw failure is not body copy; it sits behind Details for a report.
+      expect(screen.getByRole("alert").textContent).toContain("The thread itself is fine");
+      const details = screen.getByRole("button", { name: "Details" });
+      await act(async () => {
+        fireEvent.click(details);
+      });
       expect(screen.getByRole("alert").textContent).toContain("item.attachments is undefined");
+      expect(screen.getByRole("button", { name: "Copy diagnostics" })).toBeTruthy();
       expect(screen.getByRole("button", { name: "Back to inbox" })).toBeTruthy();
 
       broken.now = false;
