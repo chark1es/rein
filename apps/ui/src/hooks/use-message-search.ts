@@ -38,6 +38,11 @@ type Request = (request: {
  * `want` threads are found, the journal is exhausted, `pages` answers were
  * read, or `live()` turns false (the query changed or the palette closed).
  * A thread already in `seen` (from an earlier page or call) is listed once.
+ *
+ * A page that fails ends the walk without losing what the earlier pages
+ * found: `failed` is set and `next` is the failed page's own cursor, so
+ * going on asks for that page again rather than one already merged. When
+ * the very first page fails, `next` is `before` as given.
  */
 export async function collectMessageHits(
   request: Request,
@@ -49,7 +54,7 @@ export async function collectMessageHits(
     pages?: number;
     live?: () => boolean;
   } = {},
-): Promise<{ hits: ThreadSearchHit[]; next: number | undefined }> {
+): Promise<{ hits: ThreadSearchHit[]; next: number | undefined; failed: boolean }> {
   const want = options.want ?? MESSAGE_SEARCH_LIMIT;
   const pages = options.pages ?? MESSAGE_SEARCH_PAGES;
   const live = options.live ?? (() => true);
@@ -57,12 +62,17 @@ export async function collectMessageHits(
   const hits: ThreadSearchHit[] = [];
   let next = options.before;
   for (let page = 0; page < pages; page += 1) {
-    const response = await request({
-      type: "search_threads",
-      query,
-      limit: MESSAGE_SEARCH_LIMIT,
-      ...(next !== undefined ? { before_seq: next } : {}),
-    });
+    let response: Awaited<ReturnType<Request>>;
+    try {
+      response = await request({
+        type: "search_threads",
+        query,
+        limit: MESSAGE_SEARCH_LIMIT,
+        ...(next !== undefined ? { before_seq: next } : {}),
+      });
+    } catch {
+      return { hits, next, failed: true };
+    }
     for (const hit of response.hits) {
       if (seen.has(hit.thread_id)) continue;
       seen.add(hit.thread_id);
@@ -71,7 +81,7 @@ export async function collectMessageHits(
     next = response.next_before_seq ?? undefined;
     if (next === undefined || hits.length >= want || !live()) break;
   }
-  return { hits, next };
+  return { hits, next, failed: false };
 }
 
 type State = Omit<MessageSearch, "searchOlder"> & { next: number | undefined };
@@ -80,9 +90,10 @@ const NONE: State = { query: "", hits: [], loading: false, more: false, next: un
 
 /**
  * Message text and linked pull requests matching `query`, from the daemon's
- * `search_threads` (ADR-110). A daemon that predates it, or a failed read,
- * gives no hits: the palette still lists threads matched by their own
- * fields, so nothing is claimed that was not searched.
+ * `search_threads` (ADR-110). A daemon that predates it gives no hits, and a
+ * failed read keeps only the pages read before it (with `more` set to try
+ * the failed page again): the palette still lists threads matched by their
+ * own fields, so nothing is claimed that was not searched.
  *
  * Hits belong to one query: when the query changes they are dropped at once,
  * never shown under the new one. The daemon's cursor is followed for

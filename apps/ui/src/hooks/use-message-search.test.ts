@@ -74,6 +74,19 @@ describe("collectMessageHits", () => {
     expect(result.hits.map((h) => h.thread_id)).toEqual(["th_b"]);
     expect(result.next).toBe(7);
   });
+
+  it("keeps the hits of the pages read before one fails, and resumes at the failed page", async () => {
+    const request = vi
+      .fn()
+      .mockResolvedValueOnce({ hits: [hit("th_a")], next_before_seq: 800 })
+      .mockResolvedValueOnce({ hits: [hit("th_b")], next_before_seq: 500 })
+      .mockRejectedValueOnce(new Error("socket closed"));
+    const result = await collectMessageHits(request, "deploy");
+    expect(result.hits.map((h) => h.thread_id)).toEqual(["th_a", "th_b"]);
+    expect(result.failed).toBe(true);
+    // The failed page asked for messages before 500: that is where to go on.
+    expect(result.next).toBe(500);
+  });
 });
 
 describe("useMessageSearch", () => {
@@ -118,6 +131,50 @@ describe("useMessageSearch", () => {
     });
     expect(mock.request).toHaveBeenCalledWith(expect.objectContaining({ before_seq: 900 }));
     expect(result.current.hits.map((h) => h.thread_id)).toEqual(["th_new", "th_old"]);
+    expect(result.current.more).toBe(false);
+  });
+
+  it("shows the hits found before a page fails", async () => {
+    mock.request
+      .mockResolvedValueOnce({ hits: [hit("th_a")], next_before_seq: 800 })
+      .mockRejectedValueOnce(new Error("socket closed"));
+    const { result } = renderHook(() => useMessageSearch("deploy", true));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(MESSAGE_SEARCH_DELAY_MS);
+    });
+    expect(result.current.hits.map((h) => h.thread_id)).toEqual(["th_a"]);
+    expect(result.current.loading).toBe(false);
+    expect(result.current.more).toBe(true);
+  });
+
+  it("after a failed older search, goes on from the last page it merged", async () => {
+    mock.request.mockResolvedValueOnce({ hits: [hit("th_new")], next_before_seq: 900 });
+    mock.request.mockResolvedValue({ hits: [], next_before_seq: 900 });
+    const { result } = renderHook(() => useMessageSearch("deploy", true));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(MESSAGE_SEARCH_DELAY_MS);
+    });
+    mock.request.mockReset();
+    mock.request
+      .mockResolvedValueOnce({ hits: [hit("th_mid")], next_before_seq: 400 })
+      .mockRejectedValueOnce(new Error("socket closed"));
+    await act(async () => {
+      result.current.searchOlder();
+      await vi.runAllTimersAsync();
+    });
+    // The page that answered is kept; the one that failed is the next to ask.
+    expect(result.current.hits.map((h) => h.thread_id)).toEqual(["th_new", "th_mid"]);
+    expect(result.current.more).toBe(true);
+    expect(result.current.loading).toBe(false);
+
+    mock.request.mockReset();
+    mock.request.mockResolvedValue({ hits: [hit("th_old")] });
+    await act(async () => {
+      result.current.searchOlder();
+      await vi.runAllTimersAsync();
+    });
+    expect(mock.request.mock.calls.map(([call]) => call.before_seq)).toEqual([400]);
+    expect(result.current.hits.map((h) => h.thread_id)).toEqual(["th_new", "th_mid", "th_old"]);
     expect(result.current.more).toBe(false);
   });
 });
