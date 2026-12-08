@@ -1274,6 +1274,36 @@ pub struct ThreadFilter {
     pub include_children: bool,
 }
 
+/// What a [`crate::ClientRequest::SearchThreads`] hit matched (ADR-110).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadSearchHitKind {
+    /// A message in the thread's conversation.
+    Message,
+    /// A pull request linked to the thread.
+    PullRequest,
+}
+
+/// One thread a search found, with the first thing in it that matched.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ThreadSearchHit {
+    /// Thread that matched.
+    pub thread_id: ThreadId,
+    /// What matched.
+    pub kind: ThreadSearchHitKind,
+    /// Who wrote the matching message; absent for a pull request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub role: Option<MessageRole>,
+    /// A short excerpt around the match, or the pull request's
+    /// `owner/repo#number`.
+    pub snippet: String,
+    /// Journal sequence of the matching message; absent for a pull request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub seq: Option<u64>,
+}
+
 /// Percent (0-100) of a context `window` that `used` tokens fill, rounded
 /// down; `None` unless both are known.
 ///

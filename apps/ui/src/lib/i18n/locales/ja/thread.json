@@ -241,7 +241,9 @@
     "subagents": "サブエージェント",
     "needsYou": "対応待ち",
     "close": "パネルを閉じる",
-    "resize": "パネルのサイズを変更"
+    "resize": "パネルのサイズを変更",
+    "maximize": "パネルを最大化",
+    "restore": "パネルを元に戻す"
   },
   "changes": {
     "compare": "比較",
@@ -420,5 +422,19 @@
     "wakeup": "{{time}} に再開",
     "more": "{{what}} +{{count, number}}",
     "title": "待機中: {{what}}"
+  },
+  "message": {
+    "copy": "メッセージをコピー",
+    "copied": "コピーしました",
+    "quote": "入力欄に引用"
+  },
+  "find": {
+    "label": "スレッド内を検索",
+    "placeholder": "スレッド内を検索",
+    "count": "{{current}} / {{total}}",
+    "none": "一致なし",
+    "previous": "前の一致",
+    "next": "次の一致",
+    "close": "検索を閉じる"
   }
 }

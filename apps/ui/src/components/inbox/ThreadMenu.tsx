@@ -29,6 +29,7 @@ import {
 import { openGuestShare } from "@/features/guest/guestStore";
 import { openArrange } from "@/features/threads/arrange";
 import { openCustomSnooze } from "@/features/threads/customSnooze";
+import { settleAndAdvance } from "@/features/threads/flow";
 import { useSnoozePresets } from "@/features/threads/lifecycleSettings";
 import { useThreadSettings } from "@/features/threads/settings";
 import type { ThreadSummary } from "@/gen";
@@ -42,7 +43,6 @@ import {
   pinThread,
   requestUnpin,
   setThreadAutoSettle,
-  settleThread,
   snoozeThread,
   threadArrangeSupported,
   threadLifecycleSupported,
@@ -181,7 +181,7 @@ export function ThreadMenuItems({
           <MenuItem
             icon={<CircleCheckIcon />}
             command={shortcut("thread.settle")}
-            onSelect={() => void settleThread(id)}
+            onSelect={() => void settleAndAdvance(id)}
           >
             {t("menu.settle")}
           </MenuItem>

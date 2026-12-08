@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { closeThreadFind, getThreadFind } from "@/features/threadFind/store";
 import {
   reloadThreadSettings,
   setGroupByProject,
@@ -297,5 +298,121 @@ describe("Next and Previous thread", () => {
 
     act(() => showMoreSettled());
     expect(order()).toHaveLength(13);
+  });
+});
+
+describe("flow commands (ADR-110)", () => {
+  let saved: ReturnType<typeof getState>;
+  const inThread = (patch: { view?: "thread" | "ide"; panelOpen?: boolean } = {}) => {
+    const state = getState();
+    store.setState({
+      ...state,
+      threads: { ...state.threads, t1: row("t1", {}) },
+      ui: {
+        ...state.ui,
+        route: { kind: "thread", threadId: "t1" },
+        paletteOpen: false,
+        shortcutsOpen: false,
+        panelMaximized: false,
+        layout: {
+          ...state.ui.layout,
+          view: patch.view ?? "thread",
+          panelOpen: patch.panelOpen ?? false,
+        },
+      },
+    });
+  };
+
+  beforeEach(() => {
+    saved = getState();
+    closeThreadFind();
+  });
+  afterEach(() => {
+    store.setState(saved);
+    closeThreadFind();
+    vi.restoreAllMocks();
+    document.body.innerHTML = "";
+  });
+
+  it("opens find on the open thread", () => {
+    inThread();
+    expect(runCommand("thread.find")).toBe(true);
+    expect(getThreadFind()).toMatchObject({ open: true, threadId: "t1" });
+  });
+
+  it("leaves Cmd+F to the IDE's editor, and to the palette and shortcuts list", () => {
+    inThread({ view: "ide" });
+    expect(runCommand("thread.find")).toBe(false);
+    inThread();
+    store.setState({ ...getState(), ui: { ...getState().ui, paletteOpen: true } });
+    expect(runCommand("thread.find")).toBe(false);
+    store.setState({
+      ...getState(),
+      ui: { ...getState().ui, paletteOpen: false, shortcutsOpen: true },
+    });
+    expect(runCommand("thread.find")).toBe(false);
+    expect(getThreadFind().open).toBe(false);
+  });
+
+  it("has no find without an open thread", () => {
+    store.setState({ ...getState(), ui: { ...getState().ui, route: { kind: "inbox" } } });
+    expect(runCommand("thread.find")).toBe(false);
+  });
+
+  it("goes back and forward through visited pages", () => {
+    const back = vi.spyOn(window.history, "back").mockImplementation(() => undefined);
+    const forward = vi.spyOn(window.history, "forward").mockImplementation(() => undefined);
+    expect(runCommand("nav.back")).toBe(true);
+    expect(runCommand("nav.forward")).toBe(true);
+    expect(back).toHaveBeenCalledTimes(1);
+    expect(forward).toHaveBeenCalledTimes(1);
+  });
+
+  it("is Cmd/Ctrl+Alt+Left and Right from the keyboard", () => {
+    const back = vi.spyOn(window.history, "back").mockImplementation(() => undefined);
+    const { getByLabelText } = render(<Shortcuts />);
+    fireEvent.keyDown(getByLabelText("composer").ownerDocument.body, {
+      key: "ArrowLeft",
+      code: "ArrowLeft",
+      ctrlKey: true,
+      altKey: true,
+    });
+    expect(back).toHaveBeenCalledTimes(1);
+  });
+
+  it("maximizes the right panel even when it is closed, and restores it", () => {
+    inThread({ panelOpen: false });
+    expect(runCommand("panel.maximize")).toBe(true);
+    expect(getState().ui.panelMaximized).toBe(true);
+    expect(getState().ui.layout.panelOpen).toBe(true);
+    expect(runCommand("panel.maximize")).toBe(true);
+    expect(getState().ui.panelMaximized).toBe(false);
+  });
+
+  it("has no panel to maximize outside a thread", () => {
+    store.setState({ ...getState(), ui: { ...getState().ui, route: { kind: "inbox" } } });
+    expect(runCommand("panel.maximize")).toBe(false);
+    expect(getState().ui.panelMaximized).toBe(false);
+  });
+
+  it("moves focus between areas with Cmd/Ctrl+F6 and F7", () => {
+    render(<Shortcuts />);
+    const side = document.createElement("nav");
+    side.className = "q-side";
+    side.innerHTML = '<div role="option" tabindex="0" data-thread-id="t1">One</div>';
+    const dock = document.createElement("div");
+    dock.className = "q-dock";
+    dock.innerHTML = '<textarea aria-label="dock"></textarea>';
+    document.body.append(side, dock);
+    const rowEl = side.querySelector<HTMLElement>('[role="option"]') as HTMLElement;
+    rowEl.focus();
+    fireEvent.keyDown(rowEl, { key: "F6", code: "F6", ctrlKey: true });
+    expect(document.activeElement?.getAttribute("aria-label")).toBe("dock");
+    fireEvent.keyDown(document.activeElement as HTMLElement, {
+      key: "F7",
+      code: "F7",
+      ctrlKey: true,
+    });
+    expect(document.activeElement).toBe(rowEl);
   });
 });
