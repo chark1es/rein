@@ -31,7 +31,11 @@ describe("findMatches", () => {
   it("finds every occurrence across all rows, in reading order", () => {
     // 400 rows: far more than a virtualized stream ever renders at once.
     const turns = Array.from({ length: 400 }, (_, index) =>
-      message(`t${index}`, index % 2 ? "assistant" : "user", index === 7 || index === 390 ? "Needle and needle" : "hay"),
+      message(
+        `t${index}`,
+        index % 2 ? "assistant" : "user",
+        index === 7 || index === 390 ? "Needle and needle" : "hay",
+      ),
     );
     const matches = findMatches(turns, "NEEDLE");
     expect(matches.map((match) => [match.row, match.occurrence])).toEqual([

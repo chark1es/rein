@@ -216,7 +216,7 @@ export function ThreadFindBar({
           type="button"
           className="q-ibtn"
           aria-label={t("find.previous")}
-          disabled={matches.length === 0}
+          aria-disabled={matches.length === 0}
           onClick={() => step(-1)}
         >
           <ChevronUpIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
@@ -227,7 +227,7 @@ export function ThreadFindBar({
           type="button"
           className="q-ibtn"
           aria-label={t("find.next")}
-          disabled={matches.length === 0}
+          aria-disabled={matches.length === 0}
           onClick={() => step(1)}
         >
           <ChevronDownIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />

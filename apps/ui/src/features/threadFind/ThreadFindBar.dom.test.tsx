@@ -72,7 +72,8 @@ describe("ThreadFindBar", () => {
     const rows = recordRows();
     // Only the first rows are in the DOM, as in a virtualized stream.
     const root = document.createElement("div");
-    root.innerHTML = '<div class="q-stream"><div data-find-item="m2">the needle is here</div></div>';
+    root.innerHTML =
+      '<div class="q-stream"><div data-find-item="m2">the needle is here</div></div>';
     document.body.append(root);
     render(<ThreadFindBar threadId="th" turns={turns} root={root} />);
     act(() => openThreadFind("th", "needle"));

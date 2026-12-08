@@ -1855,11 +1855,16 @@
   }
 }
 ::highlight(rein-find) {
-  background-color: color-mix(in oklch, var(--warn, oklch(0.8 0.15 85)) 35%, transparent);
+  background-color: color-mix(in oklch, var(--warn) 22%, transparent);
 }
 ::highlight(rein-find-current) {
-  background-color: color-mix(in oklch, var(--warn, oklch(0.8 0.15 85)) 75%, transparent);
+  background-color: color-mix(in oklch, var(--warn) 45%, transparent);
   color: var(--fg);
+  text-decoration: underline 2px var(--warn);
+  text-underline-offset: 3px;
+}
+.q-find .q-ibtn[aria-disabled="true"] {
+  opacity: 0.4;
 }
 /* "Quote in composer", under a selection in a reply or plan. */
 .q-cite {

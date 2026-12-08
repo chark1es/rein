@@ -271,17 +271,15 @@ export function CommandPalette() {
   // first; the daemon adds threads whose messages or linked pull requests
   // match.
   const found = useMemo(() => {
-    const others = Object.values(threads).filter((thread) => thread.thread_id !== currentId);
+    const all = Object.values(threads);
     if (!searching) {
-      return others
-        .filter((thread) => !thread.parent_thread_id)
+      return all
+        .filter((thread) => thread.thread_id !== currentId && !thread.parent_thread_id)
         .sort((a, b) => Date.parse(b.last_activity) - Date.parse(a.last_activity))
         .slice(0, 2);
     }
-    return searchThreads(others, query, (thread) => hosts[thread.host]?.name).slice(
-      0,
-      THREAD_RESULTS,
-    );
+    // A search lists the open thread too: leaving it out reads as "no match".
+    return searchThreads(all, query, (thread) => hosts[thread.host]?.name).slice(0, THREAD_RESULTS);
   }, [threads, hosts, currentId, searching, query]);
   const messages = useMessageSearch(query, open && searching);
   const messageHits = useMemo(() => {
