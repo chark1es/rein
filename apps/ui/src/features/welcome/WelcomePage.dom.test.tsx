@@ -21,8 +21,11 @@ import { WelcomePage } from "./WelcomePage";
 beforeAll(installPopupStubs);
 afterEach(cleanup);
 
-function row(overrides: Partial<HarnessSetupInfo> = {}): HarnessSetupInfo {
-  return {
+/** A row as the daemon sends it; an override of `undefined` leaves the field out. */
+type Overrides = { [K in keyof HarnessSetupInfo]?: HarnessSetupInfo[K] | undefined };
+
+function row(overrides: Overrides = {}): HarnessSetupInfo {
+  const merged: Record<string, unknown> = {
     harness: "claude_code",
     installed: true,
     version: "2.1.0",
@@ -31,6 +34,10 @@ function row(overrides: Partial<HarnessSetupInfo> = {}): HarnessSetupInfo {
     sign_in: { kind: "in_app" },
     ...overrides,
   };
+  for (const key of Object.keys(merged)) {
+    if (merged[key] === undefined) delete merged[key];
+  }
+  return merged as HarnessSetupInfo;
 }
 
 beforeEach(() => {
