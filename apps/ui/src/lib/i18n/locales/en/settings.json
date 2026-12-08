@@ -36,7 +36,8 @@
       "labs": "Labs",
       "account": "Account & relay",
       "access": "Sharing & access",
-      "memory": "Memory"
+      "memory": "Memory",
+      "voice": "Voice"
     },
     "addMcp": "Add MCP server",
     "mcpServers": "MCP servers",
@@ -1495,5 +1496,40 @@
     "confirmMachine_other": "{{name}} ({{count, number}} running)",
     "confirmMachineUnknown": "{{name}}",
     "confirmAction": "Update and restart"
+  },
+  "voice": {
+    "title": "Voice",
+    "lead": "Dictate into the composer with the microphone button or its shortcut. The text goes into your draft at the cursor; nothing is sent until you send it.",
+    "deviceGroup": "On this device",
+    "engine": "Transcribe with",
+    "engines": {
+      "auto": "Automatic",
+      "browser": "This browser",
+      "host": "The host",
+      "off": "Off"
+    },
+    "status": {
+      "browser": "Using this browser's speech recognition; your browser's maker processes the audio. Saved on this device.",
+      "host": "Recording here and transcribing on the host with {{generator}}. The audio is deleted once the text is back.",
+      "off": "Dictation is off on this device; the microphone button is hidden.",
+      "browserUnsupported": "This browser or app has no working speech recognition. Pick The host, or use Chrome, Edge or Safari.",
+      "hostNotSetUp": "The host has no dictation generator yet. Pick one below to show the microphone button.",
+      "recorderUnsupported": "This app can't record audio here, so the host can't transcribe for it.",
+      "nothing": "Nothing here can turn speech into text yet. Set up a generator on the host below."
+    },
+    "shortcut": "Shortcut",
+    "escHint": "Press it again to stop. Esc discards a recording; so does switching threads.",
+    "hostGroup": "On the host",
+    "hostLead": "The host sends recordings to an OpenAI-compatible text generator's /audio/transcriptions endpoint, with the key it stores; the key never leaves the host. Add generators in Settings → Providers.",
+    "generator": "Generator",
+    "generatorNone": "None (host dictation off)",
+    "noGenerators": "No OpenAI-compatible text generator on this host yet.",
+    "model": "Transcription model",
+    "modelHint": "The provider's speech-to-text model id, not its chat model.",
+    "needsModel": "Name the transcription model to save.",
+    "language": "Language",
+    "languageHint": "A two-letter code such as en or ja. Leave it empty to detect the language.",
+    "offline": "Connect to the host to see and change its dictation settings.",
+    "loadFailed": "Couldn't read the host's dictation settings."
   }
 }

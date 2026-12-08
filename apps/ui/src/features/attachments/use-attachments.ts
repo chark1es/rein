@@ -9,6 +9,7 @@ import {
 import { formatNumber, i18n } from "@/lib/i18n";
 import { getClient } from "@/lib/store/appStore";
 
+import type { Mark } from "./annotation";
 import { MAX_ATTACHMENTS, pastedTextName, TEXT_ATTACHMENT_THRESHOLD } from "./chunker";
 import { blobExists } from "./download";
 import {
@@ -59,6 +60,12 @@ type DraftTask = {
   checking?: Promise<void> | null;
   /** Whether the daemon made a thumbnail; false skips asking for one. */
   thumbnail?: boolean;
+  /**
+   * An image drawn on before sending: the file as it was picked and the
+   * marks over it. Reopening the editor starts from these, and Restore puts
+   * the original back. Kept in memory only, until the send.
+   */
+  annotation?: { original: File; marks: Mark[] };
 };
 
 export type AttachmentDraft = DraftTask & {
@@ -373,6 +380,43 @@ async function prepareSubmission(trayKey: string): Promise<AttachmentSubmission 
     submission.attachments.push(attachment);
   }
   return submission;
+}
+
+/**
+ * Replaces one chip's file in place (same item id, same position): the
+ * drawn-on image after Save, or the original after Restore. The new bytes
+ * upload like any file; the old upload stops. `annotation` is what the editor
+ * reopens with, or null when the original is back.
+ */
+export function replaceAttachmentFile(
+  itemKey: string,
+  file: File,
+  annotation: { original: File; marks: Mark[] } | null,
+): boolean {
+  for (const [trayKey, tasks] of draftsByThread) {
+    const index = tasks.findIndex((task) => task.key === itemKey);
+    if (index < 0) continue;
+    const previous = tasks[index];
+    if (!previous) return false;
+    // A file that could never upload (too large, empty) would leave an
+    // invalid chip and lose the one that works; the chip stays as it is.
+    if (validateFile(file)) return false;
+    previous.uploader.cancel();
+    if (previous.previewUrl) URL.revokeObjectURL(previous.previewUrl);
+    const next = uploadTask(file, undefined, itemKey);
+    if (annotation) next.annotation = annotation;
+    const replaced = [...tasks];
+    replaced[index] = next;
+    draftsByThread.set(trayKey, replaced);
+    if (!next.invalid) {
+      void next.uploader.start();
+      keepBytes(next);
+    }
+    schedulePersist(trayKey);
+    notifyTrays();
+    return true;
+  }
+  return false;
 }
 
 /**
