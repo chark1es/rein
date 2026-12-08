@@ -51,7 +51,14 @@
       "share": "Compartir con un invitado"
     },
     "composer": {
-      "attach": "Adjuntar archivos"
+      "attach": "Adjuntar archivos",
+      "stash": "Guardar aparte o recuperar el prompt",
+      "startInBackground": "Iniciar el hilo nuevo y redactar otro",
+      "modelPicker": "Elegir el modelo",
+      "effortPicker": "Elegir el esfuerzo de razonamiento",
+      "branch": "Elegir la rama del hilo nuevo",
+      "workspaceMode": "Cambiar entre local y un worktree nuevo",
+      "hostPicker": "Elegir el host del hilo nuevo"
     },
     "sidebar": {
       "toggle": "Alternar barra lateral"
@@ -68,14 +75,7 @@
     "terminal": {
       "toggle": "Alternar terminal",
       "focusControls": "Enfocar los controles de la terminal"
-    },
-    "composer.stash": "Guardar aparte o recuperar el prompt",
-    "composer.startInBackground": "Iniciar el hilo nuevo y redactar otro",
-    "composer.modelPicker": "Elegir el modelo",
-    "composer.effortPicker": "Elegir el esfuerzo de razonamiento",
-    "composer.branch": "Elegir la rama del hilo nuevo",
-    "composer.workspaceMode": "Cambiar entre local y un worktree nuevo",
-    "composer.hostPicker": "Elegir el host del hilo nuevo"
+    }
   },
   "palette": {
     "title": "Paleta de comandos",
