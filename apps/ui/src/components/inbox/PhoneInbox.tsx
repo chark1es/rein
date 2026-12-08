@@ -29,6 +29,7 @@ import {
   useProjects,
 } from "@/features/projects/store";
 import { useThreadSettings } from "@/features/threads/settings";
+import { useInboxInput } from "@/hooks/use-inbox-input";
 import { useInboxNow } from "@/hooks/use-now";
 import { problemAction } from "@/lib/client/connectionStatus";
 import { monogram } from "@/lib/grouping";
@@ -152,24 +153,28 @@ function LineBreak() {
  */
 export function PhoneInbox() {
   const { t, i18n } = useTranslation(["sidebar", "common"]);
-  const state = useApp((s) => s);
-  const noComputer = state.noComputer;
+  const inboxInput = useInboxInput();
+  const { threads, hosts } = inboxInput;
+  const noComputer = useApp((state) => state.noComputer);
+  const loading = useApp((state) => state.loadingThreads);
+  const localHostId = useApp((state) => state.localHostId);
+  const selectedId = useApp((state) => state.ui.selectedThreadId);
+  const route = useApp((state) => state.ui.route);
+  const closedProjects = useApp((state) => state.ui.layout.closedProjects);
   const settings = useThreadSettings();
   // Advances the moment a snooze wakes, so the thread leaves Snoozed on time.
-  const now = useInboxNow(Object.values(state.threads));
-  const loading = state.loadingThreads;
+  const now = useInboxNow(Object.values(threads));
   const grouped = settings.groupByProject;
   const parts = useMemo(
     () =>
-      inboxForState(state, now, {
+      inboxForState(inboxInput, now, {
         workingSection: settings.workingSection,
         groupByProject: grouped,
       }),
-    [state, now, settings.workingSection, grouped],
+    [inboxInput, now, settings.workingSection, grouped],
   );
   const projects = useProjects((value) => value.projects);
   const prefs = useProjects((value) => value.prefs);
-  const localHostId = state.localHostId;
   useEffect(() => {
     if (localHostId) void loadProjects();
   }, [localHostId]);
@@ -181,22 +186,21 @@ export function PhoneInbox() {
       grouped && language
         ? sidebarProjects({
             visible: parts.active,
-            all: Object.values(state.threads),
+            all: Object.values(threads),
             projects,
             prefs,
           })
         : [],
-    [grouped, parts.active, state.threads, projects, prefs, language],
+    [grouped, parts.active, threads, projects, prefs, language],
   );
   const showHost = useMemo(
-    () => new Set(Object.values(state.threads).map((thread) => thread.host)).size > 1,
-    [state.threads],
+    () => new Set(Object.values(threads).map((thread) => thread.host)).size > 1,
+    [threads],
   );
-  const allEmpty = Object.keys(state.threads).length === 0 && projects.length === 0 && !loading;
-  const selectedId = state.ui.selectedThreadId;
+  const allEmpty = Object.keys(threads).length === 0 && projects.length === 0 && !loading;
   // Back on the Inbox nothing is open, so a closed section or folder reveals
   // nothing; the selection alone only highlights a row that already shows.
-  const revealId = routeThreadId(state.ui.route, selectedId);
+  const revealId = routeThreadId(route, selectedId);
 
   return (
     <>
@@ -221,7 +225,7 @@ export function PhoneInbox() {
       <div className="q-ph-body">
         {noComputer ? (
           <NoComputer />
-        ) : loading && Object.keys(state.threads).length === 0 ? (
+        ) : loading && Object.keys(threads).length === 0 ? (
           <LoadingState label={t("loadingThreads")} bodyClassName="q-ph-pg">
             {[68, 52, 76, 60].map((width) => (
               <div key={width} className="q-row">
@@ -248,7 +252,7 @@ export function PhoneInbox() {
           <ThreadSections
             variant="phone"
             parts={parts}
-            hosts={state.hosts}
+            hosts={hosts}
             selectedId={selectedId}
             revealId={revealId}
             now={now}
@@ -256,7 +260,7 @@ export function PhoneInbox() {
             folders={
               grouped
                 ? groups.map((group) => {
-                    const closed = state.ui.layout.closedProjects[group.key] === true;
+                    const closed = closedProjects[group.key] === true;
                     // A closed folder still shows the open thread, as T3 keeps it.
                     const shown = shelfRows(group.threads, !closed, revealId);
                     const you = group.threads.some((thread) => needsAttention(thread, now));
@@ -266,7 +270,7 @@ export function PhoneInbox() {
                         key={group.key}
                         aria-label={t("projects.groupLabel", {
                           name: group.name,
-                          host: state.hosts[group.host]?.name ?? group.host,
+                          host: hosts[group.host]?.name ?? group.host,
                         })}
                       >
                         <button
@@ -283,7 +287,7 @@ export function PhoneInbox() {
                             )}
                           </span>
                           <span className="nm">{group.name}</span>
-                          <span className="hn">{state.hosts[group.host]?.name ?? group.host}</span>
+                          <span className="hn">{hosts[group.host]?.name ?? group.host}</span>
                           <span className="grow" />
                           {closed ? (
                             <>
@@ -310,7 +314,7 @@ export function PhoneInbox() {
                               className="q-pg-empty"
                               aria-label={t("projects.newThreadInLabel", {
                                 name: group.name,
-                                host: state.hosts[group.host]?.name ?? group.host,
+                                host: hosts[group.host]?.name ?? group.host,
                               })}
                               onClick={newThreadHere}
                             >
@@ -320,7 +324,7 @@ export function PhoneInbox() {
                         ) : closed && shown.length === 0 ? null : (
                           <ThreadRows
                             threads={shown}
-                            hosts={state.hosts}
+                            hosts={hosts}
                             selectedId={selectedId}
                             now={now}
                             withProject={false}
