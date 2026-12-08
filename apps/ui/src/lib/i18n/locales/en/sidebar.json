@@ -81,7 +81,6 @@
       "unreachableMobile": "<b>{{name}}</b> is unreachable. Disconnect to stop using it.",
       "none": "No hosts yet. Run <code>{{command}}</code> on a machine."
     },
-    "disconnect": "Disconnect from {{name}}",
     "signIn": "Sign in to rein-connect…",
     "pair": "Pair a device…",
     "manage": "Manage hosts",

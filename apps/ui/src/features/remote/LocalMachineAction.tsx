@@ -5,13 +5,14 @@
  * comes from the relay. Offline, that list is empty, so any affordance that
  * read the machine name from `machines` disappeared exactly when it was
  * needed. The stored descriptor always has the name; this action reads it and
- * forgets the remote using the same path as Disconnect.
+ * brings this computer's own daemon to the front, keeping the remote one
+ * connected (ADR-115), or removes the remote one from this device.
  */
 
 import { useTranslation } from "react-i18next";
 import { hasLocalDaemon } from "@/lib/platform/phoneStart";
 import { cn } from "@/lib/utils";
-import { forgetMachine, useRemote } from "./remoteStore";
+import { bringThisComputerToFront, forgetMachine, useRemote } from "./remoteStore";
 
 /** The stored remote's name, independent of whether `machines` has loaded. */
 export function useStoredRemoteName(): string | null {
@@ -22,7 +23,7 @@ export function UseThisMachineButton({
   machineName,
   verb = "use",
   compact = false,
-  onUseLocal = forgetMachine,
+  onUseLocal,
   className,
 }: {
   /** Defaults to the stored active remote; renders nothing when neither exists. */
@@ -44,6 +45,10 @@ export function UseThisMachineButton({
   // offline until another machine is picked.
   const mobile = !hasLocalDaemon();
   const disconnect = mobile || verb === "disconnect";
+  // The desktop keeps every computer connected (ADR-115): using this one
+  // brings it to the front and leaves the other connected; disconnecting
+  // removes the other from this device.
+  const act = onUseLocal ?? (disconnect ? forgetMachine : bringThisComputerToFront);
   const label = mobile
     ? t("disconnect")
     : verb === "disconnect"
@@ -66,7 +71,7 @@ export function UseThisMachineButton({
       style={{ height: 24 }}
       title={mobile ? t("mobileTitle", { name }) : t("desktopTitle", { name })}
       aria-label={ariaLabel}
-      onClick={onUseLocal}
+      onClick={act}
     >
       {label}
     </button>

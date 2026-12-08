@@ -17,6 +17,7 @@ import { formatNumber } from "@/lib/i18n";
 import { needsAttention } from "@/lib/inbox";
 import { type Route, SETTINGS_ROUTE } from "@/lib/router";
 import { navigate, useApp } from "@/lib/store/appStore";
+import { everyThreadScoped } from "@/lib/store/machines";
 
 /**
  * The phone's tab bar. Each tab uses the name its destination has in the
@@ -75,7 +76,8 @@ function active(route: Route, key: string): boolean {
 export function PhoneNav() {
   const { t } = useTranslation("sidebar");
   const route = useApp((state) => state.ui.route);
-  const threads = useApp((state) => state.threads);
+  // Every connected computer's threads (ADR-115).
+  const threads = useApp((state) => everyThreadScoped(state));
   const approvals = useMcp((state) => state.approvals);
   // Memory is a Labs feature; its tab shows only while it is on.
   const memoryOn = useMemoryOn();

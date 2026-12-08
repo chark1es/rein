@@ -153,6 +153,62 @@ export function mergeMachineRows(
   return { threads, hosts };
 }
 
+/** What `everyThreadScoped` read last, by identity. */
+let lastEvery: {
+  focus: MachineKey | null;
+  threads: Record<string, ThreadSummary>;
+  others: Record<MachineKey, { threads: Record<string, ThreadSummary> }>;
+  result: Record<string, ThreadSummary>;
+} | null = null;
+
+/**
+ * Every connected computer's threads under scoped ids, the computer in front
+ * included (ADR-115). The ids stay the same whichever computer is in front,
+ * so a watcher that remembers threads (the notifier) never sees one thread
+ * under two ids, or two threads under one.
+ */
+export function everyThreadScoped(input: {
+  focus?: MachineKey | null;
+  threads: Record<string, ThreadSummary>;
+  elsewhere?: Record<MachineKey, { threads: Record<string, ThreadSummary> }>;
+}): Record<string, ThreadSummary> {
+  const state = { focus: input.focus ?? null, threads: input.threads, elsewhere: input.elsewhere ?? {} };
+  if (
+    lastEvery !== null &&
+    lastEvery.focus === state.focus &&
+    lastEvery.threads === state.threads &&
+    Object.keys(lastEvery.others).length === Object.keys(state.elsewhere).length &&
+    Object.entries(state.elsewhere).every(
+      ([key, slice]) => lastEvery?.others[key]?.threads === slice.threads,
+    )
+  ) {
+    return lastEvery.result;
+  }
+  const result: Record<string, ThreadSummary> = {};
+  const add = (key: MachineKey, threads: Record<string, ThreadSummary>) => {
+    for (const summary of Object.values(threads)) {
+      const copy = scopedSummary(key, summary);
+      result[copy.thread_id] = copy;
+    }
+  };
+  // Before a computer is in front (boot), its threads keep their own ids.
+  if (state.focus !== null) add(state.focus, state.threads);
+  else Object.assign(result, state.threads);
+  for (const [key, slice] of Object.entries(state.elsewhere)) add(key, slice.threads);
+  lastEvery = { focus: state.focus, threads: state.threads, others: state.elsewhere, result };
+  return result;
+}
+
+/**
+ * A merged-list id made stable: a plain id names the computer in front's
+ * thread, so it is scoped with that computer.
+ */
+export function stableThreadId(id: string, front: MachineKey | null): string {
+  const { machine, threadId } = splitThreadId(id);
+  const key = machine ?? front;
+  return key === null ? id : scopedThreadId(key, threadId);
+}
+
 /** What `mergedRows` read last, by identity. */
 let lastMerge: {
   threads: Record<string, ThreadSummary>;
@@ -170,9 +226,12 @@ let lastMerge: {
 export function mergedRows(state: {
   threads: Record<string, ThreadSummary>;
   hosts: Record<string, HostSummary>;
-  elsewhere: Record<MachineKey, { threads: Record<string, ThreadSummary>; hosts: Record<string, HostSummary> }>;
+  elsewhere?: Record<
+    MachineKey,
+    { threads: Record<string, ThreadSummary>; hosts: Record<string, HostSummary> }
+  >;
 }): { threads: Record<string, ThreadSummary>; hosts: Record<string, HostSummary> } {
-  const others: MachineRows[] = Object.entries(state.elsewhere).map(([key, slice]) => ({
+  const others: MachineRows[] = Object.entries(state.elsewhere ?? {}).map(([key, slice]) => ({
     key,
     threads: slice.threads,
     hosts: slice.hosts,

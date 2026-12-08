@@ -337,7 +337,7 @@ export function ThreadRow({
               {machine ? (
                 <span className="q-row-machine" title={t("row.onMachine", { name: machine.name })}>
                   <EntityAvatar
-                    seed={machineSeed(machine.key)}
+                    seed={machineSeed(machine.seed)}
                     kind="machine"
                     label={machine.name}
                     size={12}

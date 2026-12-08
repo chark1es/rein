@@ -75,7 +75,6 @@
       "unreachableMobile": "无法连接 <b>{{name}}</b>。断开连接以停止使用它。",
       "none": "还没有主机。在一台机器上运行 <code>{{command}}</code>。"
     },
-    "disconnect": "断开与 {{name}} 的连接",
     "signIn": "登录 rein-connect…",
     "pair": "配对设备…",
     "manage": "管理主机",

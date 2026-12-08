@@ -75,7 +75,6 @@
       "unreachableMobile": "<b>{{name}}</b> に到達できません。使うのをやめるには切断してください。",
       "none": "ホストはまだありません。マシンで <code>{{command}}</code> を実行してください。"
     },
-    "disconnect": "{{name}} から切断",
     "signIn": "rein-connect にサインイン…",
     "pair": "デバイスをペアリング…",
     "manage": "ホストを管理",

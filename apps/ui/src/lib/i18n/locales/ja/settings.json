@@ -516,7 +516,6 @@
     "offline": "オフライン",
     "disabled": "無効",
     "connecting": "接続中…",
-    "disconnect": "接続を切る",
     "connect": "接続",
     "switch": {
       "label": "{{name}} の有効化",

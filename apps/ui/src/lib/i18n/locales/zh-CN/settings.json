@@ -516,7 +516,6 @@
     "offline": "离线",
     "disabled": "已停用",
     "connecting": "正在连接…",
-    "disconnect": "断开连接",
     "connect": "连接",
     "switch": {
       "label": "{{name}} 启用状态",

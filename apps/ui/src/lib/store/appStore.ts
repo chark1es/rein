@@ -94,6 +94,7 @@ import {
   type ThreadLog,
 } from "./projection";
 import {
+  defaultNewThreadMachine,
   LOCAL_MACHINE,
   type MachineInfo,
   type MachineKey,
@@ -102,6 +103,7 @@ import {
   readAlwaysOn,
   splitThreadId,
   writeAlwaysOn,
+  writeLastNewThreadMachine,
 } from "./machines";
 import { forgetStreamPlaces } from "./streamPlaces";
 
@@ -932,6 +934,14 @@ function sameNewThreadTarget(a: NewThreadTarget | null, b: NewThreadTarget | nul
  */
 export function openNewThread(preset?: NewThreadTarget): void {
   if (!preset) {
+    // A new thread starts on the computer the last one started on, else on
+    // this device's own daemon (ADR-115). From an open thread it starts
+    // beside it, on that thread's computer, so nothing on screen goes away.
+    const state = getState();
+    if (state.ui.route.kind !== "thread") {
+      const preferred = defaultNewThreadMachine(connectedMachines(state), state.focus);
+      if (preferred !== null && preferred !== state.focus) focusMachine(preferred);
+    }
     setUi({ newThreadChooserOpen: true, paletteOpen: false });
     return;
   }
@@ -1475,6 +1485,19 @@ export function startConnection(): void {
 
 /** Each client's computer. */
 const clientKeys = new WeakMap<ReinClient, MachineKey>();
+const anyEventListeners = new Set<(envelope: EventEnvelope, key: MachineKey) => void>();
+
+/**
+ * Hears every connected computer's raw events with the computer they came
+ * from (ADR-115), for watchers of the whole inbox such as the notifier.
+ * `onAppEvent` stays the computer in front's alone.
+ */
+export function onAnyMachineEvent(
+  listener: (envelope: EventEnvelope, key: MachineKey) => void,
+): () => void {
+  anyEventListeners.add(listener);
+  return () => anyEventListeners.delete(listener);
+}
 const wiredClients = new WeakSet<ReinClient>();
 
 type BackgroundMachine = {
@@ -1548,6 +1571,8 @@ function wireClient(app: ReinClient): void {
 
   app.onEvent((envelope) => {
     enqueueEvent(envelope, app);
+    const key = clientKeys.get(app);
+    if (key !== undefined) for (const listener of [...anyEventListeners]) listener(envelope, key);
     if (app !== client) return;
     // A planned native rewind can still be refused when the next session
     // starts. The daemon journals that moment; say it once, live, and let a
@@ -2018,6 +2043,21 @@ export function everyThread(state: AppState): ThreadSummary[] {
   const all = Object.values(state.threads);
   for (const slice of Object.values(state.elsewhere)) all.push(...Object.values(slice.threads));
   return all;
+}
+
+/**
+ * Starts the next new thread on `key` (ADR-115): it comes to the front, and
+ * is remembered as the computer new threads start on. A thread open on
+ * another computer gives way to the list, since it is not this one's.
+ */
+export function chooseNewThreadMachine(key: MachineKey): boolean {
+  if (key !== getState().focus) {
+    const route = getState().ui.route;
+    if (!focusMachine(key)) return false;
+    if (route.kind === "thread") navigate({ kind: "inbox" }, { keepNewThread: true });
+  }
+  writeLastNewThreadMachine(key);
+  return true;
 }
 
 /** Test hook: every background computer goes, and the bookkeeping starts over. */
@@ -5267,6 +5307,9 @@ async function runStart(
       if (response.type === "thread_created") {
         reconcileCreatedThread(tempId, response.thread_id, response.summary);
       }
+      // The next new thread starts on this computer too (ADR-115).
+      const front = getState().focus;
+      if (front !== null) writeLastNewThreadMachine(front);
       return done();
     } catch (error) {
       const proto = toProtoError(error);

@@ -3,7 +3,13 @@ import type { ThreadSummary } from "@/gen";
 import type { InboxInput } from "@/lib/inbox";
 import { i18n } from "@/lib/i18n";
 import { useApp } from "@/lib/store/appStore";
-import { LOCAL_MACHINE, type MachineKey, machineOfRow, mergedRows } from "@/lib/store/machines";
+import {
+  LOCAL_MACHINE,
+  type MachineKey,
+  machineIdOf,
+  machineOfRow,
+  mergedRows,
+} from "@/lib/store/machines";
 
 /**
  * What `inboxForState` reads, selected field by field so the list is rebuilt
@@ -29,7 +35,12 @@ export function useInboxInput(): InboxInput {
 }
 
 /** A row's computer, as line two names it. */
-export type RowMachine = { key: MachineKey; name: string };
+export type RowMachine = {
+  key: MachineKey;
+  name: string;
+  /** Its rein-connect machine id, for its face: the same one Settings → Hosts shows. */
+  seed: string;
+};
 
 /**
  * Names each row's computer while more than one is connected (ADR-115); with
@@ -39,14 +50,21 @@ export function useRowMachine(): (thread: ThreadSummary) => RowMachine | null {
   const focus = useApp((state) => state.focus);
   const machines = useApp((state) => state.machines);
   const count = useApp((state) => Object.keys(state.elsewhere).length + (state.focus ? 1 : 0));
+  // This device's own daemon wears its account machine's face.
+  const own = useApp((state) =>
+    state.focus === LOCAL_MACHINE
+      ? state.daemonMachineId
+      : (state.elsewhere[LOCAL_MACHINE]?.daemonMachineId ?? null),
+  );
   return useCallback(
     (thread: ThreadSummary) => {
       if (count < 2) return null;
       const key = machineOfRow(thread.thread_id, focus);
       if (key === null) return null;
-      return { key, name: machineName(key, machines[key]?.name) };
+      const seed = machineIdOf(key) ?? own ?? key;
+      return { key, name: machineName(key, machines[key]?.name), seed };
     },
-    [count, focus, machines],
+    [count, focus, machines, own],
   );
 }
 

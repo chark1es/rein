@@ -194,7 +194,9 @@ export function ThreadStream({
   // shown: a thread opened again lands where it was left, measured rows and
   // all, and one never visited (or left at its end) opens at its end
   // (ADR-114). The place is per host, and kept only while its row is there.
-  const host = summary.host;
+  // Keyed by computer too: two computers can share a host name (ADR-115).
+  const front = useApp((state) => state.focus);
+  const host = `${front ?? ""}\u0000${summary.host}`;
   const place = useRef(recallPlace(host, threadId)).current;
   const isPhone = useIsPhone();
   const paddingStart = isPhone ? 8 : 28;

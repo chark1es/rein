@@ -85,7 +85,6 @@
       "unreachableMobile": "<b>{{name}}</b> no está accesible. Desconéctate para dejar de usarlo.",
       "none": "Aún no hay hosts. Ejecuta <code>{{command}}</code> en una máquina."
     },
-    "disconnect": "Desconectar de {{name}}",
     "signIn": "Iniciar sesión en rein-connect…",
     "pair": "Emparejar un dispositivo…",
     "manage": "Gestionar hosts",

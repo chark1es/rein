@@ -534,7 +534,6 @@
     "offline": "Sin conexión",
     "disabled": "Desactivado",
     "connecting": "Conectando…",
-    "disconnect": "Desconectar",
     "connect": "Conectar",
     "switch": {
       "label": "{{name}} activado",

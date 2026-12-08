@@ -41,7 +41,8 @@ import { hostEnabled, machineEnabled, mainHost } from "@/lib/host-switch";
 import { formatList, formatNumber, formatRelativeTime, i18n } from "@/lib/i18n";
 import { hasLocalDaemon } from "@/lib/platform/phoneStart";
 import { ADD_COMPUTER_ROUTE } from "@/lib/router";
-import { getClient, navigate, pushToast, useApp } from "@/lib/store/appStore";
+import { getState as getAppState, getClient, navigate, pushToast, useApp } from "@/lib/store/appStore";
+import { LOCAL_MACHINE } from "@/lib/store/machines";
 import { cn } from "@/lib/utils";
 import { vouchedForByAccount } from "./accountTrust";
 import { ConnectSignIn, SignOutButton } from "./ConnectSignIn";
@@ -49,6 +50,12 @@ import { useComputerSignIn, useComputerSignInControls } from "./computerSignIn";
 import { DeleteAccountButton } from "./DeleteAccount";
 import { entryHolds, entryLastSeen, groupDevices } from "./deviceGroups";
 import { UseThisMachineButton } from "./LocalMachineAction";
+import {
+  connectionOf,
+  keyForMachine,
+  presenceOf,
+  useMachineStateSignature,
+} from "./machineStatus";
 import { NetworkAccessSettings, networkAccessVisible } from "./NetworkAccess";
 import {
   DEFAULT_PAIR_SCOPES,
@@ -62,12 +69,13 @@ import {
 } from "./pairingScopes";
 import { QrCode } from "./QrCode";
 import { RelayLinkRow } from "./RelayLinkRow";
+import { addMachineBack, useRemovedMachines } from "./removedMachines";
 import { type RemoteError, signedInErrorText } from "./remoteError";
 import {
   activateMachine,
   createPairing,
   dismissPairing,
-  forgetMachine,
+  removeMachine,
   type RemoteBusy,
   refresh,
   renameDevice,
@@ -185,6 +193,10 @@ export function MachineRows({
   };
   // Each machine's rein version, and updating it from here (ADR-095).
   const { list: fleet, target } = useFleet(machines);
+  // Every computer connected here reports its own state (ADR-115).
+  useMachineStateSignature();
+  const removed = useRemovedMachines();
+  const app = getAppState();
   return (
     <div className="q-group">
       <div className="q-group-head">
@@ -215,10 +227,18 @@ export function MachineRows({
         </thead>
         <tbody>
           {machines.flatMap((machine, index) => {
-            const active = machine.id === activeId;
+            const key = keyForMachine(app, machine.id);
+            const own = connectionOf(app, key);
+            const thisComputer = key === LOCAL_MACHINE;
+            // In front: its threads open with no switch, like every other
+            // connected computer's; this only marks the one last opened.
+            const active = key === app.focus || (own === null && machine.id === activeId);
+            const ownConnection = active && own === null ? connection : own;
             const facts = fleet[index];
             const on = machineEnabled(machine);
-            const online = active ? connection.status === "online" : machine.online;
+            const removedHere = removed.has(machine.id);
+            const online = ownConnection ? ownConnection.status === "online" : machine.online;
+            const asleep = !online && presenceOf(app, key) === "asleep";
             const main = mainHost(machine);
             const rows = [
               <tr
@@ -242,17 +262,25 @@ export function MachineRows({
                 <td data-label={t("hosts.table.connection")} className="q-muted">
                   {!on
                     ? "—"
-                    : active
-                      ? pathLabel(connection.transport)
-                      : machine.online
-                        ? t("hosts.reachable")
-                        : "—"}
+                    : removedHere
+                      ? t("hosts.removedHere")
+                      : ownConnection && online
+                        ? pathLabel(ownConnection.transport)
+                        : machine.online
+                          ? t("hosts.reachable")
+                          : "—"}
                 </td>
                 <td data-label={t("hosts.table.presence")}>
                   {!on ? (
                     <Health tone="off">{t("hosts.disabled")}</Health>
                   ) : online ? (
                     <Health tone="on">{t("hosts.online")}</Health>
+                  ) : asleep ? (
+                    // Often offline while another computer is up: its usual
+                    // state, said quietly (T3's rule).
+                    <Health tone="off">
+                      {t("hosts.asleep")} · {relativeSeen(machine.last_seen, now)}
+                    </Health>
                   ) : (
                     <Health tone="danger">
                       {t("hosts.offline")} · {relativeSeen(machine.last_seen, now)}
@@ -263,12 +291,26 @@ export function MachineRows({
                   {facts && on ? <HostVersionCell machine={facts} target={target} /> : "—"}
                 </td>
                 <td data-label={t("hosts.table.latency")} className="r q-num q-muted">
-                  {active && on ? latencyText(connection.latencyMs) : "—"}
+                  {ownConnection && online && on ? latencyText(ownConnection.latencyMs) : "—"}
                 </td>
                 <td className="r">
-                  {!on ? null : active ? (
-                    <button type="button" className="q-btn secondary" onClick={forgetMachine}>
-                      {t("hosts.disconnect")}
+                  {!on ? null : thisComputer ? (
+                    <span className="q-muted">{t("hosts.thisComputer")}</span>
+                  ) : removedHere ? (
+                    <button
+                      type="button"
+                      className="q-btn secondary"
+                      onClick={() => addMachineBack(machine.id)}
+                    >
+                      {t("hosts.addBack")}
+                    </button>
+                  ) : own !== null || active ? (
+                    <button
+                      type="button"
+                      className="q-btn ghost"
+                      onClick={() => removeMachine(machine.id)}
+                    >
+                      {t("hosts.removeHere")}
                     </button>
                   ) : (
                     <button
