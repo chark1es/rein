@@ -652,6 +652,17 @@ async fn a_dictation_recording_is_transcribed_on_the_host_and_then_deleted() {
         .await
         .expect_err("dictation is off");
     assert_eq!(off.code, ProtoErrorCode::Unsupported);
+    // A failed attempt deletes the recording too: the device still has it,
+    // and the host never keeps audio it was sent.
+    let dropped = client
+        .request(ClientRequest::GetBlob {
+            id: blob.id.clone(),
+            range: None,
+            thumbnail: false,
+        })
+        .await
+        .expect_err("deleted after a failed attempt");
+    assert_eq!(dropped.code, ProtoErrorCode::NotFound);
 
     let ResponseBody::TextGenerator { generator } = client
         .request(ClientRequest::AddTextGenerator {
@@ -682,6 +693,15 @@ async fn a_dictation_recording_is_transcribed_on_the_host_and_then_deleted() {
         panic!("unexpected SetDictationSettings response");
     };
     assert!(settings.enabled());
+
+    // The device sends the recording again.
+    let upload = client
+        .upload("dictation.webm", Some("audio/webm"), &audio)
+        .await;
+    let blob = client
+        .commit(&upload, &content_hash(&audio))
+        .await
+        .expect("commit again");
 
     let answer = client
         .request(ClientRequest::TranscribeAudio {
